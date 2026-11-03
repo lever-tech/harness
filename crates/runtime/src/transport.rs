@@ -915,10 +915,10 @@ mod tests {
         let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("session");
         let (mut log, _) = lh_host::session::Session::open(&path).unwrap();
-        let environment = vec!["/bin/sh".into(), "-c".into()].try_into().unwrap();
+        let shell = vec!["/bin/sh".into(), "-c".into()].try_into().unwrap();
         log.start(
             Header {
-                environment,
+                shell,
                 created_ms: 0,
             },
             Frame {

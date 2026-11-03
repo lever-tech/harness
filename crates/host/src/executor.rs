@@ -24,7 +24,6 @@ use std::{
             process::{CommandExt, ExitStatusExt},
         },
     },
-    path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     sync::{Arc, Mutex, PoisonError},
     thread,
@@ -37,32 +36,18 @@ use std::{
 /// another process capturing the same values has no remembered keys.
 ///
 /// Retention is bounded by the distinct values already in this environment;
-/// dropping the last Arc releases it. Equality compares only launch values
-/// and the directory, never the mutable redaction state. Deliberately not Debug: values are secret.
+/// dropping the last Arc releases it. Equality compares only launch values,
+/// never the mutable redaction state. Deliberately not Debug: values are secret.
 pub struct Variables {
     values: Vec<(OsString, OsString)>,
-    /// The directory commands run in: the submitting `lh` process's. None
-    /// runs them in lh's own.
-    directory: Option<PathBuf>,
     fetched: Mutex<Vec<String>>,
 }
 impl Variables {
     pub fn new(values: Vec<(OsString, OsString)>) -> Self {
         Self {
             values,
-            directory: None,
             fetched: Mutex::new(Vec::new()),
         }
-    }
-    /// These variables, with commands run in `directory`.
-    pub fn at(self, directory: PathBuf) -> Self {
-        Self {
-            directory: Some(directory),
-            ..self
-        }
-    }
-    pub fn directory(&self) -> Option<&Path> {
-        self.directory.as_deref()
     }
     pub fn as_slice(&self) -> &[(OsString, OsString)] {
         &self.values
@@ -89,7 +74,7 @@ impl Variables {
 }
 /// Variables each terminal sets for itself: two views of one environment
 /// differ in them, so whether a process started for one serves the other
-/// leaves them out. The directory, not `PWD`, is where commands run.
+/// leaves them out. The shell, not `PWD`, says where commands run.
 const VOLATILE: [&str; 5] = ["PWD", "OLDPWD", "TERM_SESSION_ID", "SHLVL", "_"];
 /// Whether `name` is one each terminal sets for itself.
 pub fn volatile(name: &OsStr) -> bool {
@@ -97,18 +82,18 @@ pub fn volatile(name: &OsStr) -> bool {
 }
 impl Variables {
     /// Whether processes started with these variables serve `other`: the
-    /// same directory, and the same variables but the volatile ones.
+    /// same variables but the volatile ones.
     pub fn serves(&self, other: &Self) -> bool {
         let steady = |values: &'_ [(OsString, OsString)]| {
             let values = values.iter().filter(|(name, _)| !volatile(name));
             values.cloned().collect::<Vec<_>>()
         };
-        self.directory == other.directory && steady(&self.values) == steady(&other.values)
+        steady(&self.values) == steady(&other.values)
     }
 }
 impl PartialEq for Variables {
     fn eq(&self, other: &Self) -> bool {
-        self.values == other.values && self.directory == other.directory
+        self.values == other.values
     }
 }
 impl Eq for Variables {}
@@ -125,29 +110,28 @@ pub struct Input {
     pub bytes: u64,
     pub file: Arc<File>,
 }
-/// Runs `call` with only `variables`; stdout and stderr go to `sink`, and
+/// Runs `call` through its shell, in `/`, with only `variables`: the shell
+/// alone says where. Stdout and stderr go to `sink`, and
 /// about `keep` bytes from their start and end stay in memory. With
 /// `call.view`, stdout goes to `file` instead, up to `FILE_LIMIT`. Stdin is
 /// `stdin`, the input's file itself, so a command that reads none of it, or
 /// stops early, is never waited on.
 pub fn execute(
     (call, stdin): (&ShellCall, Option<&File>),
-    (variables, directory): (&[(OsString, OsString)], Option<&Path>),
+    variables: &[(OsString, OsString)],
     sink: &mut dyn Write,
     file: &mut Vec<u8>,
     (limit, keep): (usize, usize),
     flag: &Flag,
     clock: &Clock,
 ) -> Result<Run> {
-    let mut command = Command::new(&call.environment.program);
+    let mut command = Command::new(&call.shell.program);
     command
-        .args(&call.environment.args)
+        .args(&call.shell.args)
         .arg(&call.command)
+        .current_dir("/")
         .env_clear()
         .envs(variables.iter().cloned());
-    if let Some(directory) = directory {
-        command.current_dir(directory);
-    }
     let command = (command, stdin.map(File::try_clone).transpose()?);
     let timeout = Duration::from_secs(call.timeout.into());
     let streams = match call.view {
@@ -156,16 +140,16 @@ pub fn execute(
     };
     let mut run = supervise(command, streams, sink, (limit, keep), timeout, flag, clock)?;
     // The system's reason names no program, so a shell it could not start is
-    // named here, with the saved session field that sets it.
+    // named here, with the command that changes it.
     if run.error == Some(SPAWN_FAILED) {
-        let program = &call.environment.program;
-        let environment = |reason: String| {
+        let program = &call.shell.program;
+        let shell = |reason: String| {
             format!(
-                "{}: {reason} (set by the session's saved `environment`)",
+                "{}: {reason} (the session's shell; /shell changes it)",
                 program.display()
             )
         };
-        run.spawn_error = run.spawn_error.map(environment);
+        run.spawn_error = run.spawn_error.map(shell);
     }
     Ok(run)
 }
@@ -986,7 +970,7 @@ mod tests {
         ShellCall {
             tool_call_id: "c".into(),
             command: "true".into(),
-            environment: vec![program.into(), "-c".into()].try_into().unwrap(),
+            shell: vec![program.into(), "-c".into()].try_into().unwrap(),
             timeout: 1,
             view: false,
             input: None,
@@ -1188,7 +1172,7 @@ mod tests {
     }
 
     #[test]
-    fn another_terminal_in_the_same_directory_is_served_by_the_same_processes() {
+    fn another_terminal_with_the_same_variables_is_served_by_the_same_processes() {
         let terminal = |pwd: &str, session: &str, path: &str| {
             let values = [("PWD", pwd), ("TERM_SESSION_ID", session), ("SHLVL", "2")]
                 .into_iter()
@@ -1196,13 +1180,11 @@ mod tests {
             let values = values
                 .map(|(name, value)| (name.into(), value.into()))
                 .collect();
-            Variables::new(values).at("/work".into())
+            Variables::new(values)
         };
         let first = terminal("/work", "w1", "/bin");
-        assert!(first.serves(&terminal("/work/./", "w2", "/bin")));
+        assert!(first.serves(&terminal("/other", "w2", "/bin")));
         assert!(!first.serves(&terminal("/work", "w1", "/usr/bin")));
-        let elsewhere = Variables::new(first.as_slice().to_vec()).at("/other".into());
-        assert!(!first.serves(&elsewhere), "the directory decides, not PWD");
     }
 
     #[test]
@@ -1228,7 +1210,7 @@ mod tests {
             let mut file = Vec::new();
             execute(
                 (call, None),
-                (&[], None),
+                &[],
                 &mut std::io::sink(),
                 &mut file,
                 (64 * 1024, 64 * 1024),
@@ -1244,10 +1226,28 @@ mod tests {
         let (result, text) = missing.report((None, 1), 0, None);
         assert_eq!(result.status, Status::Failed);
         assert!(text.contains("/nonexistent/bash"), "{text}");
-        assert!(text.contains("session's saved `environment`"), "{text}");
-        // A shell that is there runs.
+        assert!(
+            text.contains("the session's shell; /shell changes it"),
+            "{text}"
+        );
+        // A shell that is there runs, in `/` whatever lh's own directory.
         let there = run(&shell_call("/bin/sh"));
         assert_eq!(there.error, None);
+        let mut sink = Vec::new();
+        let pwd = ShellCall {
+            command: "pwd".into(),
+            ..shell_call("/bin/sh")
+        };
+        let ran = execute(
+            (&pwd, None),
+            &[],
+            &mut sink,
+            &mut Vec::new(),
+            (1024, 1024),
+            &flag,
+            &clock,
+        );
+        assert_eq!((ran.unwrap().error, sink), (None, b"/\n".to_vec()));
     }
 
     #[test]
@@ -1499,7 +1499,7 @@ pub(crate) mod escaped_leader {
         let Some(ready) = std::env::var_os("LH_TEST_MCP") else {
             return;
         };
-        let ready = PathBuf::from(ready);
+        let ready = std::path::PathBuf::from(ready);
         // SAFETY: this process is the synthetic owned child. It changes only
         // its own group, within the session inherited from its direct parent.
         unsafe {

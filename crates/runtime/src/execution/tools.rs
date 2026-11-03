@@ -198,15 +198,14 @@ struct Executor<'a> {
     number: usize,
 }
 impl Executor<'_> {
-    /// How server `call.server` starts: in the commands' directory, with the
-    /// commands' environment, less lh's own variables, plus the ones it
-    /// names.
+    /// How server `call.server` starts: in the config's directory, with the
+    /// commands' variables, less lh's own, plus the ones it names.
     fn launch<'c>(&'c self, call: &'c McpCall) -> Launch<'c> {
         Launch {
             program: &call.program,
             args: &call.args,
             environment: scrub(&self.cfg.variables, &call.env, self.key.as_deref()),
-            directory: self.cfg.variables.directory(),
+            directory: self.cfg.path.parent(),
             logs: Some(&self.dir),
         }
     }
@@ -322,7 +321,7 @@ impl Executor<'_> {
     fn execute(&mut self, call: &ShellCall, input: Option<&Input>) -> (Message, Option<Error>) {
         let id = call.tool_call_id.clone();
         let artifact = lh_core::conversation::artifact(self.number);
-        let variables = (&self.variables()[..], self.cfg.variables.directory());
+        let variables = &self.variables()[..];
         let (dir, flag) = (&self.dir, &self.flag);
         let clock = &self.clock;
         let mut stdout = Vec::new();
@@ -428,7 +427,7 @@ mod tests {
             let endpoint = "http://127.0.0.1:1/model";
             let fields = json!({"endpoint": endpoint, "model": "fixture", "mcp": [offered], "mcp_servers": fake});
             write(&path, config(fields));
-            lh_host::config::Config::load(&path, None).unwrap()
+            crate::test_support::loaded(&path, None)
         };
         let selected = profile("fake echo");
         let all = profile("fake");
@@ -457,7 +456,7 @@ mod tests {
     #[test]
     fn shell_policy_and_reused_mcp_servers_use_each_submitting_environment() {
         use crate::execution::{Fixture, Task};
-        use lh_host::{clock::Clock, config::Config, mcp::Servers};
+        use lh_host::{clock::Clock, mcp::Servers};
         use lh_testkit::{config, mcp_command, tempdir, write};
 
         if without_shell() {
@@ -485,14 +484,14 @@ mod tests {
                 config(json!({
                     "endpoint": "http://127.0.0.1:1/model", "model": "fixture",
                     "api_key_command": "printf '%s' \"$LH_TEST_TOKEN\"",
-                    "environment": ["/bin/sh", "-c"], "proxy_env": false,
+                    "proxy_env": false,
                     "policy": {"shell": ["/bin/sh", "-c", policy]},
                     "mcp": ["fake"],
                     "mcp_servers": {"fake": {"command": command,
                         "env": ["SSH_AUTH_SOCK", "LINEAR_API_KEY", "LH_TEST_TOKEN"]}}
                 })),
             );
-            let mut cfg = Config::load(&path, None).unwrap();
+            let mut cfg = crate::test_support::loaded(&path, None);
             let homes = [
                 "HOME",
                 "XDG_CONFIG_HOME",
@@ -621,7 +620,7 @@ mod tests {
     #[test]
     fn a_cancel_after_the_policy_record_skips_the_call_and_the_log_loads() {
         use crate::execution::{self as turn, Fixture, Task};
-        use lh_host::{clock::Clock, config::Config, mcp::Servers};
+        use lh_host::{clock::Clock, mcp::Servers};
         use lh_testkit::{Peer, call, chat, config, records, response, tempdir, write};
         use serde_json::json;
         use std::sync::atomic::Ordering;
@@ -636,7 +635,7 @@ mod tests {
                 "policy": {"shell": {"true": "allow"}}, "mcp": ["fake"],
                 "mcp_servers": {"fake": {"command": ["/nonexistent/server"]}}});
             write(&path, config(file));
-            let cfg = Config::load(&path, None).unwrap();
+            let cfg = crate::test_support::loaded(&path, None);
             // The user cancels as the call's policy record is shown, before
             // it runs.
             let flag = Flag::new(false);
@@ -683,7 +682,7 @@ mod tests {
     #[test]
     fn ten_model_steps_share_one_connection() {
         use crate::execution::{self as turn, Fixture, Task};
-        use lh_host::{clock::Clock, config::Config, mcp::Servers};
+        use lh_host::{clock::Clock, mcp::Servers};
         use lh_testkit::{call, chat, config, read_request, tempdir, write};
         use serde_json::json;
         use std::{io::Write, net::TcpListener, thread};
@@ -707,9 +706,9 @@ mod tests {
         let tmp = tempdir();
         let path = tmp.path().join("config.json");
         let file = json!({"endpoint": endpoint, "model": "fixture", "allow_http": true,
-            "environment": ["/bin/sh", "-c"], "policy": {"shell": {"true": "allow"}}});
+            "policy": {"shell": {"true": "allow"}}});
         write(&path, config(file));
-        let cfg = Config::load(&path, None).unwrap();
+        let cfg = crate::test_support::loaded(&path, None);
         let flag = Flag::new(false);
         let mut emit = |_| Ok(());
         let (clock, servers) = (Clock::test(None), Servers::new(Clock::test(None)));
@@ -741,18 +740,20 @@ mod tests {
         );
     }
 
-    /// `check` on a noninteractive native turn in `tmp` with config `file`.
+    /// `check` on a noninteractive native turn in `tmp` with config `file`,
+    /// whose commands run through `launcher -c`.
     fn with_turn(
         tmp: &std::path::Path,
         file: Value,
-        lane: Option<Arc<crate::warming::Lane>>,
+        launcher: &str,
         check: impl FnOnce(&mut Turn),
     ) {
         use crate::execution::{Fixture, NativeHost, Task};
-        use lh_host::{clock::Clock, config::Config, mcp::Servers};
+        use lh_host::{clock::Clock, mcp::Servers};
         let path = tmp.join("config.json");
         lh_testkit::write(&path, lh_testkit::config(file));
-        let cfg = Config::load(&path, None).unwrap();
+        let mut cfg = crate::test_support::loaded(&path, None);
+        cfg.shell = Some(vec![launcher.into(), "-c".into()].try_into().unwrap());
         let clock = Clock::test(None);
         let servers = Servers::new(clock.clone());
         let host = crate::Host::new(Some(tmp), clock.clone()).unwrap();
@@ -763,9 +764,7 @@ mod tests {
             ..Fixture::new(&mut emit, &servers)
         };
         let (task, flag) = (Task::Prompt("go".into()), Flag::new(false));
-        let mut log = lane.map_or_else(NativeHost::default, |lane| {
-            NativeHost::new(lane, Arc::default())
-        });
+        let mut log = NativeHost::default();
         let session = tmp.join("session");
         std::thread::scope(|scope| {
             let effects = crate::execution::effects::Effects::new(scope).unwrap();
@@ -785,7 +784,7 @@ mod tests {
         Request::Shell(ShellCall {
             tool_call_id: "shell".into(),
             command: command.into(),
-            environment: turn.environment.clone(),
+            shell: turn.shell.clone(),
             timeout: 60,
             input: None,
             output: None,
@@ -799,14 +798,13 @@ mod tests {
     fn program_rules_see_the_launcher_and_the_childs_name_and_prompt() {
         // Denies a command through `ssh`, and a message to `kid` saying `hi`.
         let judge = r#"read -r call; case "$call" in
-            *'"environment":["ssh",'*|*'"name":"kid"'*'"prompt":"hi"'*) exit 2;; esac"#;
+            *'"shell":["ssh",'*|*'"name":"kid"'*'"prompt":"hi"'*) exit 2;; esac"#;
         let judge = json!(["/bin/sh", "-c", judge]);
         for (launcher, expected) in [("/bin/sh", Action::Allow), ("ssh", Action::Deny)] {
             let tmp = lh_testkit::tempdir();
             let file = json!({"endpoint": "http://127.0.0.1:1/model", "model": "fixture",
-                "environment": [launcher, "-c"],
                 "policy": {"shell": {".*": judge}, "agent": {".*": judge}}});
-            with_turn(tmp.path(), file, None, |turn| {
+            with_turn(tmp.path(), file, launcher, |turn| {
                 let request = shell(turn, "true");
                 let engine = engine(turn.cfg);
                 let decided = lh_engine::synthetic::decision(&engine, turn, &request);

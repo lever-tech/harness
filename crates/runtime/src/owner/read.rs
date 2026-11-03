@@ -670,7 +670,7 @@ mod tests {
             name,
             profile,
             effort: None,
-            environment: None,
+            shell: None,
         }
     }
     /// The first input, from the parent `dispatch`.
@@ -708,7 +708,7 @@ mod tests {
             &config,
             json!({"default":"chosen", "profiles":{"chosen":chosen}}),
         );
-        let cfg = lh_host::config::Config::load(&config, None).unwrap();
+        let cfg = crate::test_support::loaded(&config, None);
         lh_host::client::Launch::capture(&cfg).unwrap()
     }
 
@@ -727,16 +727,14 @@ mod tests {
             bytes += line.len() as u64 + 1;
             (start, bytes)
         };
-        append(
-            json!({"type":"session","version":14,"environment":["/bin/sh","-c"],"created_ms":7}),
-        );
+        append(json!({"type":"session","version":15,"shell":["/bin/sh","-c"],"created_ms":7}));
         append(
             json!({"type":"frame","endpoint":"http://127.0.0.1:1/model", "wire":"chat_completions",
             "model":"fixture","instructions":"private instructions", "tools":[],
             "effort":null,"max_tokens":null,"extra_body":null,"cache_ttl":null}),
         );
         append(
-            json!({"type":"settings","profile":"fixture","name":"owner name","effort":null,"environment":null}),
+            json!({"type":"settings","profile":"fixture","name":"owner name","effort":null,"shell":null}),
         );
         append(json!({"type":"started","at_ms":9}));
         let user =
@@ -811,7 +809,7 @@ mod tests {
         let (mut log, _) = Log::open(path).unwrap();
         log.start(
             Header {
-                environment: vec!["/bin/sh".into(), "-c".into()].try_into().unwrap(),
+                shell: vec!["/bin/sh".into(), "-c".into()].try_into().unwrap(),
                 created_ms: 0,
             },
             Frame {
@@ -1260,7 +1258,7 @@ mod tests {
         let path = tmp.path().join("session");
         let mut log = journal(&path);
         let base = Settings {
-            environment: Some(vec!["/bin/sh".into(), "-c".into()].try_into().unwrap()),
+            shell: Some(vec!["/bin/sh".into(), "-c".into()].try_into().unwrap()),
             ..settings(Some("original name"))
         };
         log.append(Record::Settings(base.clone())).unwrap();

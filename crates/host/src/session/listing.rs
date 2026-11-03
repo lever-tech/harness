@@ -138,7 +138,7 @@ impl Facts {
             + self.settings.as_ref().map_or(0, |s| {
                 s.profile.len()
                     + s.name.as_ref().map_or(0, String::len)
-                    + s.environment.as_ref().map_or(0, |a| a.bytes())
+                    + s.shell.as_ref().map_or(0, |a| a.bytes())
             })
             + 512
     }
@@ -491,11 +491,11 @@ mod tests {
         let mut log = directory.file(LOG, Open::New).unwrap();
         append(
             &mut log,
-            json!({"type":"session","version":14,"environment":["/bin/sh","-c"],"created_ms":1}),
+            json!({"type":"session","version":15,"shell":["/bin/sh","-c"],"created_ms":1}),
         );
         append(
             &mut log,
-            json!({"type":"settings","name":null,"profile":"fixture","effort":null,"environment":null}),
+            json!({"type":"settings","name":null,"profile":"fixture","effort":null,"shell":null}),
         );
         append(
             &mut log,
@@ -543,11 +543,11 @@ mod tests {
         let mut log = directory.file(LOG, Open::New).unwrap();
         append(
             &mut log,
-            json!({"type":"session","version":14,"environment":["/bin/sh","-c"],"created_ms":1}),
+            json!({"type":"session","version":15,"shell":["/bin/sh","-c"],"created_ms":1}),
         );
         append(
             &mut log,
-            json!({"type":"settings","name":null,"profile":"far-before-tail","effort":null,"environment":null}),
+            json!({"type":"settings","name":null,"profile":"far-before-tail","effort":null,"shell":null}),
         );
         append(
             &mut log,
@@ -595,7 +595,7 @@ mod tests {
         log.set_len(0).unwrap();
         append(
             &mut log,
-            json!({"type":"session","version":14,"environment":["/bin/sh","-c"],"created_ms":2}),
+            json!({"type":"session","version":15,"shell":["/bin/sh","-c"],"created_ms":2}),
         );
         let row = row_cached(&mut cache, "id".into(), path).unwrap();
         assert_eq!(row.created_ms, 2);
@@ -631,13 +631,13 @@ mod tests {
         let mut log = dir.file(LOG, Open::New).unwrap();
         append(
             &mut log,
-            json!({"type":"session","version":14,
-            "environment":["/bin/sh","-c"],"created_ms":0}),
+            json!({"type":"session","version":15,
+            "shell":["/bin/sh","-c"],"created_ms":0}),
         );
         append(
             &mut log,
             json!({"type":"settings","name":"fixture",
-            "profile":"fixture","effort":null,"environment":null}),
+            "profile":"fixture","effort":null,"shell":null}),
         );
         append(
             &mut log,

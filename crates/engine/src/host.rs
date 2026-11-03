@@ -103,7 +103,8 @@ pub trait Host {
         forced: bool,
     ) -> Result<bool>;
 
-    fn environment(&self) -> &lh_core::argv::Argv;
+    /// The shell the session's commands run through.
+    fn shell(&self) -> &lh_core::argv::Argv;
     fn sync_decisions(&mut self) -> Result<()>;
     fn sync_inputs(&mut self) -> Result<()>;
 

@@ -11,7 +11,7 @@ mod socket;
 use lh_core::authority::{Failure, Receipt, Returned};
 use lh_core::error::{Error, Result};
 use lh_core::event::Task;
-use lh_core::lock;
+use lh_core::{argv::Argv, lock};
 use lh_host::client::{Admit, Client, Stop};
 use lh_host::view;
 use lh_host::{
@@ -137,7 +137,7 @@ const COMMANDS: &[(&str, Run)] = &[
     // The browser cannot select a profile; choose it when starting the server.
     ("profile", unsupported),
     ("effort", effort),
-    ("environment", environment),
+    ("shell", shell),
     ("session", unsupported),
     ("rewind", unsupported),
     // `/remove` hides a session; the terminal UI owns that. A page is bound
@@ -386,7 +386,11 @@ impl Serve {
         self.maintenance.poke();
         Ok(self.lease(selected))
     }
-    fn reserve(&self, name: Option<String>) -> Result<String> {
+    /// A new session's page, named `name`, starting with the shell `from`,
+    /// else with what the profile's `shell` prints.
+    fn reserve(&self, name: Option<String>, from: Option<Argv>) -> Result<String> {
+        let mut cfg = self.cfg.clone();
+        cfg.shell = from;
         if self.stopped.load(Ordering::Acquire) {
             return Err(Error::new(Error::RUNTIME_DISCONNECTED));
         }
@@ -398,7 +402,7 @@ impl Serve {
         }
         loop {
             let mut view = View::new(
-                self.cfg.clone(),
+                cfg.clone(),
                 &self.config_path,
                 &self.sessions,
                 None,
@@ -425,9 +429,10 @@ impl Serve {
             return Ok(id);
         }
     }
-    fn navigation(&self, command: Command) -> Result<String> {
+    /// Where `/new` or `/session` goes; `/new` starts with the shell `from`.
+    fn navigation(&self, command: Command, from: Option<Argv>) -> Result<String> {
         match command.name {
-            "new" => self.reserve(command.arg),
+            "new" => self.reserve(command.arg, from),
             "session" => {
                 let id = command.arg.ok_or(Error::new("InvalidArgument"))?;
                 let view = self.view(&id)?;
@@ -440,7 +445,9 @@ impl Serve {
     fn landing(&self) -> Result<String> {
         match self.view(&self.initial) {
             Ok(_) => Ok(page(&self.initial)),
-            Err(error) if error.name() == Error::UNKNOWN_SESSION => Ok(page(&self.reserve(None)?)),
+            Err(error) if error.name() == Error::UNKNOWN_SESSION => {
+                Ok(page(&self.reserve(None, None)?))
+            }
             Err(error) => Err(error),
         }
     }
@@ -626,9 +633,9 @@ struct View {
     /// The settings this server last read or wrote, so it writes only what
     /// changed; another view's changes in the log stay.
     settled: Option<Settings>,
-    /// The launcher the session's commands run through: taken from the log
-    /// and never changed here, since an editor belongs to a terminal.
-    launcher: Option<lh_core::argv::Argv>,
+    /// The shell the session's commands run through, once `/shell` here or
+    /// in another view changed it from the header's.
+    launcher: Option<Argv>,
     /// Log bytes this server is current with: a turn never answers what the
     /// user did not see. Another view's records advance it only as a client
     /// reads them; a write of this server's own, as it makes it.
@@ -690,7 +697,8 @@ struct View {
 }
 impl View {
     /// The session at `session`, or a new one under `sessions`; `name` names
-    /// it, else it keeps the one it was given.
+    /// it, else it keeps the one it was given. One with no log starts with
+    /// `cfg`'s shell, else with what the profile's `shell` prints.
     fn new(
         cfg: Config,
         config_path: &Path,
@@ -741,6 +749,7 @@ impl View {
             Some(path) => path.to_owned(),
             None => session::fresh(sessions)?,
         };
+        view::start(&mut server.cfg, &server.path, &server.clock)?;
         if server.path.exists() {
             let view::Prepared { client, facts, .. } = view::open(
                 &server.cfg,
@@ -754,7 +763,7 @@ impl View {
                 .name
                 .take()
                 .or_else(|| facts.settings.as_ref()?.name.clone());
-            server.launcher = facts.settings.as_ref().and_then(|s| s.environment.clone());
+            server.launcher = facts.settings.as_ref().and_then(|s| s.shell.clone());
             server.settled = facts.settings.clone();
             server.seen = Some(facts.end);
             server.owner_facts = Some(facts);
@@ -879,7 +888,7 @@ impl View {
         self.follow();
     }
     /// The settings this server records: its name, profile, effort, and the
-    /// launcher the session runs through, which this server never changes.
+    /// shell the session runs through.
     fn settings(&self) -> Settings {
         view::settings(&self.cfg, self.name.clone(), self.launcher.clone())
     }
@@ -1176,10 +1185,23 @@ fn name(serve: &mut View, name: Option<String>) -> Result<bool> {
     serve.note(&note);
     Ok(true)
 }
-/// `/environment`: the launcher is edited in `$EDITOR`, which the terminal
-/// lh runs in has and a browser does not.
-fn environment(_: &mut View, _: Option<String>) -> Result<bool> {
-    Err(Error::new("EditorUnavailable"))
+/// `/shell TEXT`: the shell this session's commands run through from now
+/// on, one word per line. `prompt` answers `/shell` alone.
+fn shell(serve: &mut View, text: Option<String>) -> Result<bool> {
+    let next = Argv::read(&text.ok_or(Error::new("InvalidArgument"))?)?;
+    let note = format!("shell {}", next.line());
+    if !serve.busy && !serve.path.join(session::LOG).exists() {
+        // No header yet: the first turn writes this one.
+        serve.cfg.shell = Some(next);
+    } else {
+        let previous = serve.launcher.replace(next);
+        if let Err(error) = serve.save_settings() {
+            serve.launcher = previous;
+            return Err(error);
+        }
+    }
+    serve.note(&note);
+    Ok(true)
 }
 /// `/effort [VALUE]`: set the reasoning effort.
 fn effort(serve: &mut View, value: Option<String>) -> Result<bool> {
@@ -1942,22 +1964,23 @@ impl Reading {
     }
 }
 impl View {
+    /// The shell the session's commands run through: the one recorded
+    /// after the header, else the header's, else the one it starts with.
+    fn shell(&self) -> Option<&Argv> {
+        let facts = self.owner_facts.as_ref();
+        let header = facts.and_then(|facts| facts.header.as_ref());
+        view::launcher(&self.cfg, self.launcher.as_ref(), header.map(|h| &h.shell))
+    }
     /// The session's facts as this server resolved them: what a page's banner
     /// and its colour tokens read. It follows the snapshot, and says the same
     /// thing on every connection.
     fn facts(&self) -> AuthorityEvent {
-        let header = self
-            .owner_facts
-            .as_ref()
-            .and_then(|facts| facts.header.as_ref())
-            .map(|header| &header.environment);
-        let launcher = view::launcher(&self.cfg, self.launcher.as_ref(), header);
         AuthorityEvent::Meta {
             facts: view::banner(
                 &self.cfg,
                 self.name.clone(),
                 session::id::id(&self.sessions, &self.path),
-                launcher,
+                self.shell(),
                 view::page_colors(&self.cfg),
             ),
             auto: self.cfg.auto,
@@ -2723,10 +2746,16 @@ fn prompt(
         .as_ref()
         .filter(|command| matches!(command.name, "new" | "session"))
     {
-        let id = server.navigation(Command {
-            name: command.name,
-            arg: command.arg.clone(),
-        })?;
+        let from = (command.name == "new")
+            .then(|| lock(serve).shell().cloned())
+            .flatten();
+        let id = server.navigation(
+            Command {
+                name: command.name,
+                arg: command.arg.clone(),
+            },
+            from,
+        )?;
         return http::json(
             stream,
             200,
@@ -2756,6 +2785,18 @@ fn prompt(
                 return Err(Error::new("SessionChanged"));
             }
             let prompt = rewind(&mut serve, command.arg)?;
+            return http::json(
+                stream,
+                200,
+                &json!({"ok": true, "reload": false, "rewound": prompt}),
+            );
+        }
+        Some(Command {
+            name: "shell",
+            arg: None,
+        }) => {
+            let shell = serve.shell().ok_or(Error::new("ShellMissing"))?;
+            let prompt = format!("/shell\n{}", shell.text());
             return http::json(
                 stream,
                 200,
@@ -2919,7 +2960,7 @@ mod tests {
                 "endpoint": "http://127.0.0.1:1", "allow_http": true, "model": "fixture",
             })),
         );
-        let cfg = Config::load(&config_path, None).unwrap();
+        let cfg = loaded(&config_path);
         let sessions = dir.join("sessions");
         file::create_dir(&sessions).unwrap();
         View::new(
@@ -2933,12 +2974,19 @@ mod tests {
         )
         .unwrap()
     }
+    /// The configuration at `path`, its new sessions' shell chosen: no test
+    /// runs the profile's `shell` command for every view it opens.
+    fn loaded(path: &Path) -> Config {
+        let mut cfg = Config::load(path, None).unwrap();
+        cfg.shell = Some(vec!["/bin/sh".into(), "-c".into()].try_into().unwrap());
+        cfg
+    }
     /// `path`'s log, begun with `cfg`'s header and frame.
     fn begun(path: &Path, cfg: &Config) -> session::Session {
         let (mut log, _) = session::Session::open(path).unwrap();
-        let environment = cfg.profile.environment.clone();
+        let shell = vec!["/bin/sh".into(), "-c".into()].try_into().unwrap();
         let header = lh_core::record::Header {
-            environment,
+            shell,
             created_ms: 0,
         };
         log.start(header, lh_config::settings::frame(cfg, &[]))
@@ -3010,7 +3058,7 @@ mod tests {
     /// Reserve enough fresh views to evict every unpinned one.
     fn fill(server: &Serve) {
         for _ in 0..VIEW_LIMIT {
-            server.reserve(None).unwrap();
+            server.reserve(None, None).unwrap();
         }
     }
     /// The bearer header of a local access.
@@ -3610,7 +3658,7 @@ mod tests {
             json!({"incarnation": list["incarnation"], "run": list["run"]})
         }
         fn other_view(&self) -> Client {
-            let cfg = Config::load(&self.dir.join("config.json"), None).unwrap();
+            let cfg = loaded(&self.dir.join("config.json"));
             let sessions = self.dir.join("sessions");
             let clock = self.clock.clone();
             Client::open(
@@ -3641,7 +3689,7 @@ mod tests {
     fn remade_wire(dir: &Path, url: &str, policy: Value, model: &str, wire: Option<&str>) {
         let mut config = config(json!({
             "allow_http": true,
-            "environment": ["/bin/sh", "-c"],
+            "shell": "printf '%s\\n' /bin/sh -c",
             "endpoint": format!("{url}/model"),
             "model": model,
             "policy": policy,
@@ -3661,7 +3709,7 @@ mod tests {
     /// A server over the `dir/config.json` already written.
     fn listen(dir: &Path) -> Server {
         let path = dir.join("config.json");
-        let cfg = Config::load(&path, None).unwrap();
+        let cfg = loaded(&path);
         let (sessions, clock) = (dir.join("sessions"), Clock::test(None));
         let start = lh_runtime::START;
         let serve = Serve::new(cfg, &path, &sessions, None, None, clock.clone(), start).unwrap();
@@ -3726,7 +3774,7 @@ mod tests {
     /// A listener's entry over the `dir/config.json` already written.
     fn fresh_entry(dir: &Path) -> Serve {
         let path = dir.join("config.json");
-        let cfg = Config::load(&path, None).unwrap();
+        let cfg = loaded(&path);
         let (sessions, clock) = (dir.join("sessions"), Clock::test(None));
         Serve::new(cfg, &path, &sessions, None, None, clock, lh_runtime::START).unwrap()
     }
@@ -5196,7 +5244,7 @@ mod tests {
         let (tmp, server) = offline();
         let mut pinned = vec![server.view(&server.initial).unwrap()];
         for _ in 1..VIEW_LIMIT {
-            let id = server.reserve(None).unwrap();
+            let id = server.reserve(None, None).unwrap();
             pinned.push(server.view(&id).unwrap());
         }
         assert_eq!(server.views.lock().unwrap().entries.len(), VIEW_LIMIT);
@@ -5220,7 +5268,7 @@ mod tests {
     fn session_locks_are_independent_and_arbitrary_urls_cannot_create_sessions() {
         let (tmp, server) = offline();
         let first = server.view(&server.initial).unwrap();
-        let second = server.reserve(None).unwrap();
+        let second = server.reserve(None, None).unwrap();
         let _held = first.lock().unwrap();
         assert!(server.views.try_lock().is_ok());
         let help = Some(json!({"text": "/help"}));
@@ -5301,7 +5349,7 @@ mod tests {
         let first = server.view(&server.initial).unwrap();
         start_view(&mut first.lock().unwrap(), Task::Prompt("first".into()));
         let target = wait_question(&first);
-        let second_id = server.reserve(None).unwrap();
+        let second_id = server.reserve(None, None).unwrap();
         let second = server.view(&second_id).unwrap();
         start_view(&mut second.lock().unwrap(), Task::Prompt("second".into()));
         let second_target = wait_question(&second);
@@ -5732,7 +5780,7 @@ mod tests {
     /// A fresh view over the `dir/config.json` already written.
     fn new_view(dir: &Path) -> View {
         let config = dir.join("config.json");
-        let cfg = Config::load(&config, None).unwrap();
+        let cfg = loaded(&config);
         let (sessions, clock) = (dir.join("sessions"), Clock::test(None));
         View::new(
             cfg,
@@ -5751,14 +5799,14 @@ mod tests {
             .any(|record| record["message"]["content"] == text)
     }
     /// A view of `dir/sessions/one`, begun with saved settings named `name`
-    /// and launched by `environment`.
+    /// and run through `shell`.
     fn saved_view(
         dir: &Path,
         name: Option<&str>,
-        environment: Option<lh_core::argv::Argv>,
+        shell: Option<lh_core::argv::Argv>,
     ) -> (View, PathBuf) {
         let config_path = dir.join("config.json");
-        let cfg = Config::load(&config_path, None).unwrap();
+        let cfg = loaded(&config_path);
         let path = dir.join("sessions/one");
         file::create_dir(path.parent().unwrap()).unwrap();
         let mut log = begun(&path, &cfg);
@@ -5767,7 +5815,7 @@ mod tests {
             name,
             profile,
             effort,
-            environment,
+            shell,
         };
         log.append(Record::Settings(settings)).unwrap();
         drop(log);
@@ -5855,7 +5903,7 @@ mod tests {
             assert_eq!(facts["facts"]["colors"], colors);
         }
         let saved = || session::list::recorded(&path).unwrap().1.unwrap();
-        assert_eq!(saved().environment, Some(launcher.clone()));
+        assert_eq!(saved().shell, Some(launcher.clone()));
         // The config now names another model: the effort alone changes.
         remade(tmp.path(), &peer.url, json!({}), "edited");
         let mut next = Config::load(&config_path, None).unwrap();
@@ -5873,7 +5921,7 @@ mod tests {
         let frame = log.iter().rev().find(|r| r["type"] == "frame").unwrap();
         assert_eq!(frame["model"], "fixture");
         assert_eq!(frame["effort"], "low");
-        assert_eq!(saved().environment, Some(launcher));
+        assert_eq!(saved().shell, Some(launcher));
         assert_eq!(saved().effort, Some(Effort::Low));
         assert_eq!(saved().name.as_deref(), Some("kept"));
         assert!(peer.finish().is_empty());
@@ -5929,7 +5977,7 @@ mod tests {
         assert!(!serve.busy);
         assert!(serve.pending.is_empty());
         let entry = fresh_entry(tmp.path());
-        let fresh = entry.reserve(None).unwrap();
+        let fresh = entry.reserve(None, None).unwrap();
 
         let fresh = entry.view(&fresh).unwrap();
         let fresh = fresh.lock().unwrap();
@@ -6773,7 +6821,7 @@ mod tests {
             name: None,
             profile: "other".into(),
             effort: None,
-            environment: None,
+            shell: None,
         }))
         .unwrap();
         drop(view);
@@ -6875,8 +6923,7 @@ mod tests {
             ("/q", "UnsupportedCommand"),
             ("/profile fixture", "UnsupportedCommand"),
             ("/remove", "UnsupportedCommand"),
-            // An editor belongs to the terminal lh runs in, not to a browser.
-            ("/environment", "EditorUnavailable"),
+            ("/shell ./sh\n-c", "InvalidArgv"),
         ] {
             let (status, body) = server.prompt(line);
             assert_eq!(status, 400, "{line}");
@@ -6889,6 +6936,15 @@ mod tests {
         // A session that does not exist yet keeps its name for its first turn.
         let list = server.observation();
         assert_eq!(list["name"], "plan");
+        // `/shell` alone returns the shell in effect, as text to change and
+        // send back; `/shell TEXT` sets it, one word per line.
+        let (status, body) = server.prompt("/shell");
+        assert_eq!(status, 200, "{body}");
+        let shell = body["rewound"].as_str().unwrap().to_owned();
+        assert!(shell.starts_with("/shell\n"), "{shell}");
+        assert_eq!(server.prompt("/shell /bin/sh\n-c").1["reload"], true);
+        let body = server.prompt("/shell").1;
+        assert_eq!(body["rewound"], "/shell\n/bin/sh\n-c\n");
     }
 
     /// A record another view of the session appends.
@@ -6914,7 +6970,7 @@ mod tests {
             name: Some(name.into()),
             profile: "fixture".into(),
             effort: None,
-            environment: None,
+            shell: None,
         })
     }
     /// One turn: the prompt, and the events until its `done`.
@@ -7881,14 +7937,14 @@ mod tests {
             let (tmp, mut server) = offline();
             server.start = |_, _| Err(Error::new("RuntimeStopping"));
             for _ in 0..VIEW_LIMIT {
-                server.reserve(None).unwrap();
+                server.reserve(None, None).unwrap();
             }
             if existing {
                 file::create_dir(&server.initial_path).unwrap();
                 std::fs::write(
                     server.initial_path.join(session::LOG),
                     concat!(
-                        "{\"type\":\"session\",\"version\":14,\"environment\":[\"/bin/sh\",\"-c\"],\"created_ms\":1}\n",
+                        "{\"type\":\"session\",\"version\":15,\"shell\":[\"/bin/sh\",\"-c\"],\"created_ms\":1}\n",
                         "{\"type\":\"frame\",\"endpoint\":\"http://127.0.0.1:1\",\"wire\":\"chat_completions\",\"model\":\"fixture\",\"instructions\":\"private\",\"tools\":[]}\n",
                         "{\"type\":\"settings\",\"profile\":\"fixture\"}\n"
                     ),
@@ -7943,7 +7999,7 @@ mod tests {
         let (_tmp, mut server) = offline();
         server.start = |_, _| Err(Error::new("RuntimeStopping"));
         for _ in 0..VIEW_LIMIT {
-            server.reserve(None).unwrap();
+            server.reserve(None, None).unwrap();
         }
         assert!(!server.initial_path.exists());
         assert!(
@@ -8194,14 +8250,7 @@ mod tests {
     fn browser_choices_reject_private_and_host_only_operations_before_lookup() {
         let (tmp, server) = offline();
         let used = server.views.lock().unwrap().used;
-        for name in [
-            "frame",
-            "messages",
-            "profile",
-            "environment",
-            "q",
-            "unknown",
-        ] {
+        for name in ["frame", "messages", "profile", "shell", "q", "unknown"] {
             let (status, failure, _) = exchange(
                 &server,
                 &Access::local(),

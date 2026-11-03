@@ -158,7 +158,7 @@ pub enum AuthorityEvent {
     /// logged record; this one tells a view without reading the log again.
     Settings(wire::RecordedSettings),
     /// The session's facts as its host last resolved them: the profile line,
-    /// the environment, the colours, and whether every call is allowed.
+    /// the shell, the colours, and whether every call is allowed.
     Meta {
         facts: crate::meta::Meta,
         #[serde(default)]

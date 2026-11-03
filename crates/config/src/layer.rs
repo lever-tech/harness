@@ -58,8 +58,8 @@ pub struct Layer {
     /// The request and reply format; default `chat_completions`.
     pub wire: Option<Wire>,
     /// A shell command that prints the key, at most 4096 bytes. It runs once
-    /// per turn, in the config's directory, outside the launcher. Left out
-    /// for a server that wants no key.
+    /// per turn, in the config's directory, outside the session's shell.
+    /// Left out for a server that wants no key.
     pub api_key_command: Option<String>,
     /// Output cap; required on `anthropic_messages`. The provider is the
     /// authority on its own smaller ceiling, and names it in a 400.
@@ -126,10 +126,13 @@ pub struct Layer {
     /// does; see Policy below. A profile's replaces the file's whole, and the
     /// file's replaces the default's, which allows every `agent` call.
     pub policy: Option<Policy>,
-    /// The launcher a profile's commands run through: the program, then its
-    /// arguments, with the command appended last. A session keeps the launcher
-    /// it saved, which `/environment` edits.
-    pub environment: Option<Argv>,
+    /// A shell command that prints the shell a new session's commands run
+    /// through, one word per line: the program, then its arguments, with
+    /// each command appended last. It runs once, in `/bin/sh` where the `lh`
+    /// that starts the session runs, at most 4096 bytes; the session keeps
+    /// what it printed, which `/shell` edits. By default, commands run in
+    /// `bash` where the session started; see Shell below.
+    pub shell: Option<String>,
     /// Allow plain HTTP to any host, keys included; a loopback host needs no
     /// setting.
     pub allow_http: Option<bool>,
@@ -260,7 +263,7 @@ pub(crate) const FILE_ONLY: [&str; 7] = [
 ];
 /// Fields only a profile may set, never the file: `hidden` where a document is
 /// read, the other two in the merge.
-pub(crate) const PROFILE_ONLY: [&str; 3] = ["hidden", "rules", "environment"];
+pub(crate) const PROFILE_ONLY: [&str; 3] = ["hidden", "rules", "shell"];
 /// A key's actions: one name, or a list of them.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(untagged)]
@@ -399,8 +402,8 @@ impl std::ops::Deref for EnvName {
 
 impl Layer {
     /// This layer's paths against `base`, the directory of the file that
-    /// names them. A program without a slash, of the environment or an MCP
-    /// server or a policy program, is left for `PATH`.
+    /// names them. A program without a slash, of an MCP server or a policy
+    /// program, is left for `PATH`.
     pub(crate) fn resolve(&mut self, base: &Path) -> Result<()> {
         let at = |field: &'static str| {
             move |path: &mut PathBuf| -> Result<()> {
@@ -425,11 +428,6 @@ impl Layer {
                 .into_iter()
                 .flatten()
                 .try_for_each(at("tool_descriptions"))?;
-        }
-        if let Some(environment) = &mut self.environment
-            && environment.program.to_string_lossy().contains('/')
-        {
-            at("environment")(&mut environment.program)?;
         }
         for server in self.mcp_servers.iter_mut().flat_map(BTreeMap::values_mut) {
             let program = &mut server.command.program;
@@ -457,16 +455,16 @@ pub(crate) fn keys_over_builtin(file: Option<BTreeMap<String, Chain>>) -> BTreeM
     keys.extend(file.unwrap_or_default());
     keys
 }
+/// The shell command a profile that names none runs: commands run in the
+/// directory the session started in.
+pub const SHELL: &str = "printf '%s\\n' env -C \"$PWD\" bash -c";
 /// The default's layer, without its example profiles.
 pub(crate) fn builtin() -> Layer {
     let layer = yaml::document::<Layer>(DEFAULT.as_bytes());
     let mut layer = layer.expect("the default configuration parses");
-    // The launcher is a profile's, so the shipped default cannot set it at
-    // the file's level: a profile that names none runs this.
-    layer.environment = layer.environment.or_else(|| {
-        let argv = vec!["bash".to_owned(), "-c".to_owned()];
-        Some(argv.try_into().expect("the built-in launcher is valid"))
-    });
+    // The shell is a profile's, so the shipped default cannot set it at the
+    // file's level: a profile that names none runs this.
+    layer.shell = layer.shell.or_else(|| Some(SHELL.into()));
     Layer {
         default: None,
         profiles: None,

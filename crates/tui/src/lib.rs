@@ -159,8 +159,8 @@ struct Ui<'a> {
     /// Instructions edited with ctrl-g, here or in another view: this
     /// session's own until it applies the config or another opens.
     instructions: Option<String>,
-    /// The launcher the session's commands run through, once `/environment`
-    /// or a profile switch changed it from the header's.
+    /// The shell the session's commands run through, once `/shell` changed
+    /// it from the header's.
     launcher: Option<Argv>,
     header_launcher: Option<Argv>,
     path: PathBuf,
@@ -395,8 +395,10 @@ impl<'a> Ui<'a> {
     /// Make `cfg` the config, with the keys it binds.
     fn use_config(&mut self, mut cfg: Config) {
         // A config read again keeps this process's `--auto`: only the user
-        // who passed it can lift it.
+        // who passed it can lift it. The shell is the session's, not the
+        // file's.
         cfg.auto = self.cfg.auto;
+        cfg.shell = self.cfg.shell.take();
         Self::bound(&mut self.state, &cfg);
         self.cfg = cfg;
     }
@@ -413,7 +415,7 @@ impl<'a> Ui<'a> {
             &self.cfg,
             self.name.clone(),
             session::id::id(self.sessions, &self.path),
-            &self.launcher_in_effect(),
+            self.launcher_in_effect().as_ref(),
             None,
         );
         let host = Host {
@@ -791,7 +793,7 @@ impl<'a> Ui<'a> {
         Ok(false)
     }
     /// What the executable snippet at `path` prints: run locally, never
-    /// through the environment, in lh's own directory with the commands'
+    /// through the session's shell, in lh's own directory with the commands'
     /// variables and time limit.
     /// A turn goes on meanwhile; Ctrl-C stops the snippet.
     fn output(&mut self, path: &Path, limit: usize, term: &mut Terminal) -> Result<Vec<u8>> {
@@ -1131,10 +1133,7 @@ impl<'a> Ui<'a> {
         if command.name == "q" {
             return true;
         }
-        // `/environment` is the one command that needs the terminal an
-        // editor takes over, so it is answered here.
         let result = match command.name {
-            "environment" => self.edit_environment(term),
             "transcript" => self.transcript(term),
             _ => self.command(command, confirmed),
         };
@@ -1162,6 +1161,7 @@ impl<'a> Ui<'a> {
             }
             ("name", arg) => self.set_name(arg.as_deref())?,
             ("new", name) => self.new_session(name)?,
+            ("shell", text) => self.shell(text.as_deref())?,
             // Mutations of the selected history still need its writer free.
             _ if self.working() => return Err(Error::new("Busy")),
             ("remove", _) => self.remove(confirmed)?,
@@ -1471,7 +1471,7 @@ impl<'a> Ui<'a> {
         })();
         match loaded {
             Ok((facts, frame, end)) => {
-                self.header_launcher = facts.header.as_ref().map(|h| h.environment.clone());
+                self.header_launcher = facts.header.as_ref().map(|h| h.shell.clone());
                 if changed && end > 0 {
                     self.state.note("the log changed; shown again");
                 }
@@ -1557,7 +1557,7 @@ impl<'a> Ui<'a> {
     }
     /// Re-read the configuration and adopt a profile, the current one too:
     /// its whole frame is recorded, so where requests go and what the model
-    /// sees follow it, and the session runs through that profile's launcher.
+    /// sees follow it. The session keeps its shell.
     /// A switch that costs something asks first, unless `confirmed`.
     fn switch(&mut self, name: &str, confirmed: bool) -> Result<()> {
         let (mut next, dropped) = self.next(name)?;
@@ -1565,11 +1565,7 @@ impl<'a> Ui<'a> {
         // Everything that can fail comes before anything changes.
         let cache = self.cache(&next);
         if let Some(cost) = cache.as_ref().filter(|_| !confirmed) {
-            let question = format!(
-                "profile {} · environment {}: {cost}",
-                next.name,
-                next.profile.environment.line()
-            );
+            let question = format!("profile {}: {cost}", next.name);
             let command = Command {
                 name: "profile",
                 arg: Some(name.into()),
@@ -1593,18 +1589,17 @@ impl<'a> Ui<'a> {
             ..Reframe::default()
         };
         self.state.keys = next.ui.keys.clone();
-        // The switch is the user's, so it moves the session to the new
-        // profile's place, replacing an `/environment` override.
-        self.launcher = Some(next.profile.environment.clone());
         self.settings_dirty = true;
         (self.cfg, self.reframe, self.instructions) = (next, whole, None);
         self.settle();
         Ok(())
     }
     /// Use the session at `path` with `cfg`, named `name` if given. A
-    /// recorded session supplies its own launcher; a missing one starts with
-    /// the profile's. Nothing changes on failure.
-    fn open(&mut self, cfg: Config, path: PathBuf, name: Option<String>) -> Result<()> {
+    /// recorded session keeps its own shell; a missing one starts with
+    /// `cfg`'s, else with what the profile's `shell` prints. Nothing changes
+    /// on failure.
+    fn open(&mut self, mut cfg: Config, path: PathBuf, name: Option<String>) -> Result<()> {
+        view::start(&mut cfg, &path, &self.clock)?;
         let opened = self.prepare(cfg, path, name)?;
         let worker = Worker::attached(
             opened.client.clone(),
@@ -1669,11 +1664,8 @@ impl<'a> Ui<'a> {
         let recorded = facts.settings.as_ref();
         let profile = cfg.name.clone();
         self.name = name.or_else(|| recorded?.name.clone());
-        self.launcher = recorded.and_then(|recorded| recorded.environment.clone());
-        self.header_launcher = facts
-            .header
-            .as_ref()
-            .map(|header| header.environment.clone());
+        self.launcher = recorded.and_then(|recorded| recorded.shell.clone());
+        self.header_launcher = facts.header.as_ref().map(|header| header.shell.clone());
         // Opening changes neither the profile nor the frame, even where the
         // config no longer has the profile the session used last.
         self.settled = recorded.map(|recorded| Settings {
@@ -1730,9 +1722,9 @@ impl<'a> Ui<'a> {
         }
     }
     /// This session's id, as the startup line and the notes show it.
-    /// Start a session here, optionally named, with this profile read anew.
-    /// Nothing is written yet, so the name waits for the first turn, like
-    /// `/name` before one.
+    /// Start a session here, optionally named, with this profile read anew
+    /// and this session's shell. Nothing is written yet, so the name waits
+    /// for the first turn, like `/name` before one.
     fn new_session(&mut self, name: Option<String>) -> Result<()> {
         if name
             .as_deref()
@@ -1740,7 +1732,8 @@ impl<'a> Ui<'a> {
         {
             return Err(Error::new("InvalidName"));
         }
-        let (cfg, _) = self.next(&self.cfg.name)?;
+        let (mut cfg, _) = self.next(&self.cfg.name)?;
+        cfg.shell = self.launcher_in_effect();
         self.open(cfg, session::fresh(self.sessions)?, name)
     }
     /// `/remove`: hide this session, and its child sessions, then start a new
@@ -2074,54 +2067,28 @@ impl<'a> Ui<'a> {
         self.lend(term, &editor, &file.0, "EditorFailed")?;
         lh_host::file::read(&file.0, limit)
     }
-    /// `/environment`: edit the launcher this session's commands run through
-    /// in `$EDITOR`, one word per line, the program first. Text that reads
-    /// back unchanged, or not at all, changes nothing and says why, and the
-    /// note names the launcher in effect, which is what the editor showed.
-    fn edit_environment(&mut self, term: &mut Terminal) -> Result<()> {
-        let current = self.launcher_in_effect();
-        if current.program.to_str().is_none() {
-            let note = "environment unchanged: its program is not text";
-            self.state.note(note);
+    /// `/shell TEXT`: the shell this session's commands run through from
+    /// now on, one word per line. Bare `/shell` puts the one in effect in the
+    /// prompt, to change and send.
+    fn shell(&mut self, text: Option<&str>) -> Result<()> {
+        let Some(text) = text else {
+            let current = self
+                .launcher_in_effect()
+                .ok_or(Error::new("ShellMissing"))?;
+            self.state
+                .prompt
+                .replace(format!("/shell\n{}", current.text()));
             return Ok(());
-        }
-        let text = edit::launcher(&current);
-        // The launcher in effect must fit the one grammar an editor shows, or
-        // an edit would split a word and run something else.
-        match edit::argv(&text) {
-            Ok(read) if read == current => {}
-            Ok(_) => {
-                self.state
-                    .note("environment unchanged: a word holds a line break");
-                return Ok(());
-            }
-            Err(error) => {
-                let name = error.name();
-                self.state.note(&format!("environment unchanged: {name}"));
-                return Ok(());
-            }
-        }
-        let back = self.edit_text(term, &text, edit::LIMIT)?;
-        if back == text {
-            self.state.note("environment unchanged");
-            return Ok(());
-        }
-        let next = match edit::argv(&back) {
-            Ok(next) => next,
-            Err(error) => {
-                let name = error.name();
-                self.state.note(&format!("environment unchanged: {name}"));
-                return Ok(());
-            }
         };
+        let next = Argv::read(text)?;
         self.launcher = Some(next.clone());
         self.settings_dirty = true;
         if self.header_launcher.is_none() {
             // No header yet, so no record to append to: the runtime holds the
-            // launcher until the header the first turn writes takes it.
-            self.cfg.profile.environment.clone_from(&next);
+            // shell until the header the first turn writes takes it.
+            self.cfg.shell = Some(next.clone());
             let mut base = self.settings();
-            base.environment = None;
+            base.shell = None;
             let settled = self.settings();
             let result = self
                 .worker()
@@ -2132,18 +2099,19 @@ impl<'a> Ui<'a> {
             }
         }
         self.settle();
-        self.state.note(&format!("environment {}", next.line()));
+        self.state.note(&format!("shell {}", next.line()));
         Ok(())
     }
-    /// The launcher this session's commands run through: the one recorded
-    /// here or by another view, else the header's, else the profile's.
-    fn launcher_in_effect(&self) -> Argv {
+    /// The shell this session's commands run through: the one recorded
+    /// here or by another view, else the header's, else the one it starts
+    /// with.
+    fn launcher_in_effect(&self) -> Option<Argv> {
         view::launcher(
             &self.cfg,
             self.launcher.as_ref(),
             self.header_launcher.as_ref(),
         )
-        .clone()
+        .cloned()
     }
 }
 
@@ -2272,10 +2240,10 @@ mod tests {
             "policy": {"shell": {"(pwd|true)( [^;&|<>$`()\n]*)?": "allow"}}});
         for (field, value) in extra.as_object().unwrap() {
             match field.as_str() {
-                // Rules and a launcher are a profile's own, so the fixture's
-                // go with it; a place is a profile, so every one takes it.
+                // Rules are a profile's own, so the fixture's go with it; a
+                // shell is every profile's.
                 "rules" => file["profiles"]["fixture"][field] = value.clone(),
-                "environment" => {
+                "shell" => {
                     for profile in file["profiles"].as_object_mut().unwrap().values_mut() {
                         profile[field] = value.clone();
                     }
@@ -2655,19 +2623,28 @@ mod tests {
         assert_eq!(ui.enter("/name parser"), "name parser\n");
         assert_eq!(ui.enter("/name .hidden"), "InvalidName");
         assert_eq!(ui.state.meta.name.as_deref(), Some("parser"));
-        // The banner names the launcher the profile's commands go through.
-        assert_eq!(ui.state.meta.environment, "bash -c");
+        // The banner names the shell the profile's command printed.
+        let cwd = std::env::current_dir().unwrap();
+        let words = ["env", "-C", cwd.to_str().unwrap(), "bash", "-c"].map(String::from);
+        let shell = Argv::try_from(words.to_vec()).unwrap();
+        assert_eq!(ui.state.meta.shell, shell.line());
+        // `/shell` alone puts it in the prompt, one word per line, to change
+        // and send; a program not named plainly is refused.
+        ui.enter("/shell");
+        assert_eq!(ui.state.prompt.text, format!("/shell\n{}", shell.text()));
+        ui.state.prompt.set(String::new());
+        assert_eq!(ui.enter("/shell ./sh"), "InvalidArgv");
         assert!(!ui.path.exists());
         ui.enter("run it");
         let path = ui.path.clone();
         let start = log(&path);
         assert!(start[0]["created_ms"].as_u64().unwrap() > 0);
-        assert_eq!(start[0]["environment"], json!(["bash", "-c"]));
+        assert_eq!(start[0]["shell"], json!(words));
         // The frame follows the header: what every request carries.
         let frame = ["type", "model", "effort"].map(|key| start[1][key].clone());
         assert_eq!(frame, ["frame", "fixture", "high"]);
         let expected = json!({"type":"settings","name":"parser","profile":"fixture","effort":null,
-            "environment":null});
+            "shell":null});
         assert_eq!(settings(&path), expected);
         // Effort: listed, changed in place with what it costs the cache, and
         // back to the provider's own; each change records a frame.
@@ -2842,8 +2819,7 @@ mod tests {
         assert_eq!(ui.list("/profile"), listed);
         // A switch that costs asks first, with the cost; no keeps everything.
         assert_eq!(ui.enter("/profile oth"), "", "a unique match is enough");
-        let environment = ui.cfg.profile.environment.line();
-        let question = format!("profile other · environment {environment}: {costs}");
+        let question = format!("profile other: {costs}");
         assert_eq!(ui.state.question(), Some(question.as_str()));
         ui.press(Code::Char('n'));
         let kept = (ui.state.question(), ui.cfg.name.as_str());
@@ -3080,7 +3056,9 @@ mod tests {
             "tool_descriptions": tools});
         let (config, sessions) = config_in(tmp.path(), &peer.url, extra);
         let mut ui = Ui::test(&config, &sessions, None, None);
-        let shell = lh_config::settings::frame(&ui.cfg, &[]).tools[0]["description"].clone();
+        let tools = lh_config::settings::frame(&ui.cfg, &[]).tools;
+        let tools = lh_core::conversation::placed(&tools, ui.cfg.shell.as_ref().unwrap());
+        let shell = tools[0]["description"].clone();
         fs::remove_file(&config).unwrap();
         fs::remove_file(&prompt).unwrap();
         let shown = ui.enter("one");
@@ -3288,7 +3266,11 @@ mod tests {
             "printf ready > {at}/started; read value < {at}/wait; printf wrong > {at}/completed"
         );
         let peer = Peer::start(vec![calls(&command), text("done")]);
-        let extra = json!({"environment": [shell, "-c"], "policy": {"shell": "allow"}});
+        let shell = format!(
+            "printf '%s\\n' {} -c",
+            lh_core::text::shell_word(shell.to_str().unwrap())
+        );
+        let extra = json!({"shell": shell, "policy": {"shell": "allow"}});
         let (config, sessions) = config_in(tmp.path(), &peer.url, extra);
         let mut ui = Ui::test(&config, &sessions, None, None);
         let home = |name: &str, dir: &str| (name.into(), tmp.path().join(dir).into());
@@ -3845,7 +3827,7 @@ mod tests {
         let peer = Peer::start(vec![text("one"), read, text("two")]);
         // The command runs through the POSIX shell, as the binary fixtures do.
         let extra = json!({"policy": {"shell": "allow"}, "media": ["image/png"],
-            "environment": ["/bin/sh", "-c"]});
+            "shell": "printf '%s\\n' /bin/sh -c"});
         let (config, sessions) = config_in(tmp.path(), &peer.url, extra);
         set(&config, "other.media", json!(["image/jpeg"]));
         fs::write(tmp.path().join("shot.png"), png()).unwrap();
@@ -4023,7 +4005,7 @@ mod physical_acceptance {
         let encode = |record| [serde_json::to_vec(&record).unwrap(), b"\n".to_vec()].concat();
         let mut append = |bytes: &[u8]| file.write_all(bytes).unwrap();
         let head = [
-            json!({"type":"session","version":14,"environment":["/bin/sh","-c"],"created_ms":1}),
+            json!({"type":"session","version":15,"shell":["/bin/sh","-c"],"created_ms":1}),
             json!({"type":"frame","endpoint":endpoint,"wire":"chat_completions",
                 "model":"fixture","instructions":"private","tools":[]}),
             json!({"type":"settings","profile":"fixture"}),

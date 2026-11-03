@@ -52,7 +52,7 @@ pub struct Launch<'a> {
     pub program: &'a Path,
     pub args: &'a [String],
     pub environment: Vec<(OsString, OsString)>,
-    /// Where it runs: the submitting `lh` process's directory, else lh's.
+    /// Where it runs: the config's directory, else lh's.
     pub directory: Option<&'a Path>,
     pub logs: Option<&'a Directory>,
 }

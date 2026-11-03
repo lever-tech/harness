@@ -243,7 +243,7 @@ pub struct Session {
     pub id: String,
     pub name: Option<String>,
     pub head: String,
-    pub environment: String,
+    pub shell: String,
     pub compact_at: Option<u64>,
     pub auto: bool,
     pub http: bool,

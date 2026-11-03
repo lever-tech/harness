@@ -400,7 +400,7 @@ fn an_idle_turn_uses_the_submitting_views_path_marker_and_environment() {
     let provider = Provider::start(vec![established, call, finished]);
     configure(tmp.path(), &provider.url());
     let (config, mut value) = config_file(tmp.path());
-    value["profiles"]["fixture"]["environment"] = json!(["shared-launcher", "-c"]);
+    value["profiles"]["fixture"]["shell"] = lh_testkit::shell(&json!(["shared-launcher", "-c"]));
     write(&config, value);
     // Each view's PATH finds its own launcher, which records its tag and
     // the view's variable in that view's marker.

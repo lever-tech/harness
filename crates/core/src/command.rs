@@ -47,7 +47,7 @@ commands
 /name [TEXT]  name this session, or clear the name
 /profile [TEXT]  switch profile, or pick one
 /effort [VALUE]  set reasoning effort, or pick one
-/environment  edit the launcher in effect for this session, one word per line; /profile replaces it
+/shell [TEXT]  set the shell this session's commands run through, one word per line; alone, put it in the prompt to edit
 /session [TEXT]  open a session by id, name, or profile, or pick one
 /rewind [N]  drop the last N prompts and edit the first, or pick how many
 /remove  hide this session, and its child sessions, then start a new one; their files stay
@@ -237,7 +237,12 @@ mod tests {
             ("session k7m2x9qd", "session", Some("k7m2x9qd")),
             ("session my plan", "session", Some("my plan")),
             ("compact ", "compact", None),
-            ("environment", "environment", None),
+            ("shell", "shell", None),
+            (
+                "shell env\n-C\n/srv\nbash\n-c\n",
+                "shell",
+                Some("env\n-C\n/srv\nbash\n-c"),
+            ),
             ("cache", "cache", None),
             (
                 "compact  keep the plan\n and the tests\n",
@@ -249,14 +254,7 @@ mod tests {
             assert_eq!(parse_default(text), Ok(Command { name, arg }), "{text:?}");
         }
         assert!(parse_default("cache on").is_err());
-        let bad = [
-            "environment bash",
-            "rewind x y",
-            "help y",
-            "rewind x",
-            "remove now",
-            "q q",
-        ];
+        let bad = ["rewind x y", "help y", "rewind x", "remove now", "q q"];
         for bad in bad {
             let error = parse_default(bad).unwrap_err();
             assert_eq!(error.name(), "InvalidArgument", "{bad}");
@@ -325,7 +323,7 @@ mod tests {
         )));
         assert!(entries.contains(&("q", "q", "quit")));
         assert!(entries.iter().any(|(name, usage, what)| {
-            *name == "environment" && *usage == "environment" && what.contains("launcher")
+            *name == "shell" && *usage == "shell [TEXT]" && what.contains("one word per line")
         }));
     }
 }

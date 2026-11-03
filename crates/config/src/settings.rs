@@ -10,7 +10,6 @@ use crate::{
     prompts::Prompts,
 };
 use lh_core::{
-    argv::Argv,
     color::Colors,
     command::Aliases,
     error::{Error, Fact, Result},
@@ -41,7 +40,7 @@ pub const RETRY_MAX: u32 = 4;
 /// chunk, in seconds.
 pub const IDLE_TIMEOUT_S: u32 = 120;
 /// Refuse a file-level field only a profile may set: a file-level `rules`
-/// would be a default no model wrote, and a file-level launcher a program no
+/// would be a default no model wrote, and a file-level shell a program no
 /// profile named.
 fn profile_only(file: &Layer) -> Result<()> {
     match PROFILE_ONLY.into_iter().find(|field| file.sets(field)) {
@@ -73,7 +72,8 @@ pub struct Profile {
     pub agents: Vec<String>,
     pub max_running_agents: Int<1, 64>,
     pub extra_body: Option<Map<String, Value>>,
-    pub environment: Argv,
+    /// The command that prints a new session's shell.
+    pub shell: String,
 }
 
 /// The rest of the settings, merged: the file's, the profile's over them,
@@ -113,6 +113,14 @@ pub struct UiSettings {
 /// endpoint and model.
 fn need<T>(value: Option<T>, field: &'static str) -> Result<T> {
     value.ok_or_else(|| Error::new("InvalidConfig").field(field))
+}
+/// A shell command: some text, at most 4096 bytes, without a NUL.
+fn shell(command: Option<String>) -> Result<String> {
+    let command = need(command, "shell")?;
+    match command.trim().is_empty() || command.len() > 4096 || command.contains('\0') {
+        true => Err(Error::new("InvalidConfig").field("shell")),
+        false => Ok(command),
+    }
 }
 impl File {
     /// The settings of `layer`, merged, leaving its profile fields.
@@ -199,7 +207,7 @@ impl Profile {
             agents: layer.agents.take().unwrap_or_default(),
             max_running_agents: need(layer.max_running_agents, "max_running_agents")?,
             extra_body: layer.extra_body.take(),
-            environment: need(layer.environment.take(), "environment")?,
+            shell: shell(layer.shell.take())?,
         })
     }
     /// The MCP servers this profile shows, each once, in order.

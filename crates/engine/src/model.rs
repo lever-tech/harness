@@ -229,13 +229,18 @@ impl Engine {
             attempt += 1;
         }
     }
-    /// The request body for the conversation so far, its files read back.
+    /// The request body for the conversation so far, its files read back,
+    /// with the shell tool naming the session's shell.
     fn request(&self, host: &mut dyn Host, frame: &Frame) -> Result<Body> {
         let mut urls = host.media(&self.settings.profile.media)?;
+        let placed = Frame {
+            tools: lh_core::conversation::placed(&frame.tools, host.shell()),
+            ..frame.clone()
+        };
         let messages = &host.history().messages;
         let warm = self.settings.file.cache_warming != Mode::Off;
         body(
-            frame,
+            &placed,
             messages,
             &mut urls,
             &self.cache_key,

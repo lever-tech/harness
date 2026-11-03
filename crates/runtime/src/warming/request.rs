@@ -136,7 +136,7 @@ mod tests {
         }));
         settings["profiles"]["fixture"]["prompt_cache"] = json!({"short":300,"long":3600});
         write(&path, settings);
-        let cfg = Config::load(&path, None).unwrap();
+        let cfg = crate::test_support::loaded(&path, None);
         let extra = match wire {
             Wire::AnthropicMessages => json!({
                 "thinking":{"type":"adaptive","display":"summarized"},

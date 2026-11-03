@@ -413,7 +413,10 @@ impl View {
                 Cmd::Submit { id, text, .. } => Some((*id, Pending::Submit(text.clone()))),
                 Cmd::Command { id, command, .. } => Some((
                     *id,
-                    if command.name == "rewind" {
+                    // `/shell` alone puts the shell's words back in the prompt.
+                    if command.name == "rewind"
+                        || (command.name == "shell" && command.arg.is_none())
+                    {
                         Pending::Rewind
                     } else {
                         Pending::Command

@@ -268,7 +268,7 @@ fn fixture(root: &Path, endpoint: &str) -> PathBuf {
     };
     append(
         json!({"type":"session", "version":lh_host::session::VERSION,
-        "environment":["/bin/sh", "-c"], "created_ms":0}),
+        "shell":["/bin/sh", "-c"], "created_ms":0}),
     );
     append(
         json!({"type":"frame", "endpoint":endpoint, "wire":"chat_completions",
@@ -276,7 +276,7 @@ fn fixture(root: &Path, endpoint: &str) -> PathBuf {
         "tools":[], "extra_body":null, "cache_ttl":null}),
     );
     append(
-        json!({"type":"settings", "name":null, "profile":"fixture", "effort":null, "environment":null}),
+        json!({"type":"settings", "name":null, "profile":"fixture", "effort":null, "shell":null}),
     );
     let text = "dense fixture content with ordinary rows\n".repeat(800);
     let mut turn = 0;

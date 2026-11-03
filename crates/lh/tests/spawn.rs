@@ -67,7 +67,7 @@ const TESTS: &[(&str, fn())] = tests![
     a_file_past_its_limit_stops_the_command,
     a_command_that_closes_its_pipes_is_waited_for,
     a_stopped_command_runs_to_its_limit_then_sees_the_term,
-    a_call_inherits_the_directory_lh_runs_in,
+    a_call_starts_in_the_root_since_only_its_shell_says_where,
     a_shell_that_cannot_start_says_why,
     the_model_reads_whole_characters_and_is_told_what_was_cut,
     key_command_prints_one_valid_key_or_fails,
@@ -149,7 +149,7 @@ fn harness(args: &[String]) -> i32 {
 fn worker() -> PathBuf {
     std::env::current_exe().expect("this binary")
 }
-/// A program and its arguments, as a config names an environment.
+/// A program and its arguments, as a session names its shell.
 fn argv(program: &Path, args: &[&str]) -> Argv {
     let args = args.iter().map(|arg| (*arg).to_owned()).collect();
     Argv {
@@ -172,7 +172,7 @@ fn shell_call(environment: &Argv, command: &str, timeout: u32) -> ShellCall {
     ShellCall {
         tool_call_id: "call".into(),
         command: command.into(),
-        environment: environment.clone(),
+        shell: environment.clone(),
         timeout,
         input: None,
         output: None,
@@ -238,7 +238,7 @@ fn run_call(
     let clock = Clock::test(Some(file));
     let run = execute(
         (call, stdin),
-        (&environment, None),
+        &environment,
         &mut output,
         &mut Vec::new(),
         bounds,
@@ -314,7 +314,7 @@ fn a_process_that_left_the_group_keeps_the_call_exited() {
     let (flag, clock) = (Flag::new(false), Clock::test(None));
     let run = execute(
         (&call, None),
-        (&[], None),
+        &[],
         &mut output,
         &mut Vec::new(),
         (1024, 1024),
@@ -358,7 +358,7 @@ fn view_png(steps: &[&str]) {
     let flag = Flag::new(false);
     let run = execute(
         (&call, None),
-        (&[], None),
+        &[],
         &mut text,
         &mut file,
         (1024, 1024),
@@ -469,12 +469,10 @@ fn a_stopped_command_runs_to_its_limit_then_sees_the_term() {
     assert_eq!(result.status, Status::Timeout, "{text:?} {result:?}");
     assert!(text.ends_with("bye"), "{text:?}");
 }
-fn a_call_inherits_the_directory_lh_runs_in() {
-    // Nothing sets a directory on the child: every OS gives it its parent's.
+fn a_call_starts_in_the_root_since_only_its_shell_says_where() {
     let (result, text) = run(&["cwd"], 5, 1024, &Flag::new(false));
     assert_eq!(result.status, Status::Exited);
-    let here = std::env::current_dir().expect("a directory");
-    assert_eq!(text, format!("exit 0\n\n{}\n", here.display()));
+    assert_eq!(text, "exit 0\n\n/\n");
 }
 fn a_shell_that_cannot_start_says_why() {
     let flag = Flag::new(false);
@@ -678,7 +676,11 @@ fn inherited_fd_case(mode: &str, probe: &str) {
         let peer =
             lh_testkit::Peer::start(replies.iter().map(|r| lh_testkit::response(r)).collect());
         let config = serde_json::json!({"endpoint": peer.url, "model": "fixture", "wire": "chat_completions",
-            "environment": [worker(), WORKER, "fd-probe=closed"], "policy": {"shell": "allow"}});
+            "policy": {"shell": "allow"}});
+        // The probe reads its manifest where the bootstrap wrote it.
+        let shell = serde_json::json!(["env", "-C", path, worker(), WORKER, "fd-probe=closed"]);
+        let mut config = config;
+        config["shell"] = lh_testkit::shell(&shell);
         lh_testkit::write(&path.join("config"), lh_testkit::config(config));
         command.arg(crate::lh(path).get_program());
         command.args("run --config config --session ./session --prompt-file -".split(' '));

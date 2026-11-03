@@ -364,8 +364,9 @@ const NOTES: &[&str] = &[
      it in the status line. policy check still reports the configured policy.",
     "Policy rules are regexes over a call's whole text: the last match wins, \
      and a call none matches asks. Rules are not a sandbox.",
-    "A session keeps its launcher, not a working directory. Older logs are \
-     not converted.",
+    "A new session runs its profile's shell command once, here, and keeps the \
+     shell it prints, not a working directory; /shell changes it. Older logs \
+     are not converted.",
 ];
 /// The row above the commands, and the row that says where the rest of the
 /// reference is: both wrapped with the prose they are.
@@ -677,7 +678,7 @@ impl Run {
         let _signals = Signals::install()?;
         let path = session(invocation)?.expect("required by grammar");
         let paths = Paths::discover()?;
-        let (cfg, inspection) = prepare(
+        let (mut cfg, inspection) = prepare(
             &config_path(invocation)?,
             Some(&path),
             &paths,
@@ -686,14 +687,11 @@ impl Run {
         )?;
         let client = match inspection {
             Some(inspection) => inspection.into_client(&cfg)?,
-            None => lh_host::client::Client::open(
-                &cfg,
-                &path,
-                &paths.sessions,
-                None,
-                Clock::from_env(),
-                START,
-            )?,
+            None => {
+                let clock = Clock::from_env();
+                lh_host::view::start(&mut cfg, &path, &clock)?;
+                lh_host::client::Client::open(&cfg, &path, &paths.sessions, None, clock, START)?
+            }
         };
         if invocation.get("session") == Some("new") {
             writeln!(

@@ -33,8 +33,12 @@ pub const RESUME: &str = include_str!("prompts/resume.md");
 pub struct Config {
     settings: settings::Config,
     /// Host variables and fetched-key redaction shared with delegated children.
-    /// A shared runtime supplies the submitting view's environment context.
+    /// A shared runtime supplies the submitting view's variables.
     pub variables: Arc<Variables>,
+    /// The shell a new session from this configuration starts with, once a
+    /// view chose it: the session's it came from, or what `view::start` ran
+    /// the profile's `shell` command for. None names no new session.
+    pub shell: Option<lh_core::argv::Argv>,
 }
 /// A configuration is its settings: the host adds only its variables.
 impl Deref for Config {
@@ -116,6 +120,7 @@ impl Config {
         Ok(Self {
             settings,
             variables,
+            shell: None,
         })
     }
 
@@ -503,8 +508,8 @@ mod tests {
             assert_eq!(restored.file.command_timeout_s, cfg.file.command_timeout_s);
             let (a, b) = (&restored.profile, &cfg.profile);
             assert_eq!(
-                (&a.model, &a.endpoint, &a.environment),
-                (&b.model, &b.endpoint, &b.environment)
+                (&a.model, &a.endpoint, &a.shell),
+                (&b.model, &b.endpoint, &b.shell)
             );
             assert_eq!(
                 (&restored.name, &restored.profiles),
@@ -595,7 +600,7 @@ mod tests {
             "\n    notify: false  # file\n",
             // A null is unset, so the default applies and says so.
             "\n    command_timeout_s: 60  # default\n",
-            "\n    environment: [\"bash\",\"-c\"]  # default\n",
+            "\n    shell: \"printf '%s\\\\n' env -C \\\"$PWD\\\" bash -c\"  # default\n",
         ] {
             assert!(shown.contains(line), "{line}{shown}");
         }
@@ -662,7 +667,7 @@ mod tests {
                     },
                     "child": {
                         "model": "child-model", "agents": ["grandchild"],
-                        "environment": ["./launchers/child", "-c"],
+                        "shell": "printf '%s\\n' ./child",
                         "rules": ["child.md"], "mcp": ["files"]
                     },
                     "grandchild": {"model": "grandchild-model", "agents": []},
@@ -695,11 +700,7 @@ mod tests {
             assert_eq!(again.profiles, original.profiles, "{name}");
             assert!(frame(&original, &[]) == frame(&again, &[]), "{name}");
             let (a, o) = (&again.profile, &original.profile);
-            assert_eq!(
-                (&a.agents, &a.environment),
-                (&o.agents, &o.environment),
-                "{name}"
-            );
+            assert_eq!((&a.agents, &a.shell), (&o.agents, &o.shell), "{name}");
             let (a, o) = (&again.file, &original.file);
             assert_eq!(a.command_timeout_s, o.command_timeout_s, "{name}");
             assert_eq!(again.ui.notify, original.ui.notify, "{name}");
@@ -714,10 +715,7 @@ mod tests {
         let child = Config::load(&path, Some("child")).unwrap();
         assert_eq!(child.file.command_timeout_s.0, 17);
         assert!(!child.ui.notify);
-        assert_eq!(
-            child.profile.environment.program,
-            included.join("launchers/child")
-        );
+        assert_eq!(child.profile.shell, "printf '%s\\n' ./child");
         assert_eq!(Config::load(&copy, None).unwrap().name, "parent");
     }
 
@@ -798,7 +796,7 @@ mod tests {
         assert_eq!(cfg.name, "claude");
         assert_eq!(cfg.profiles, ["chatgpt", "claude", "openrouter"]);
         assert_eq!(cfg.prompts.instructions, INSTRUCTIONS);
-        assert_eq!(cfg.profile.environment.program, Path::new("bash"));
+        assert_eq!(cfg.profile.shell, lh_config::layer::SHELL);
         Config::load(&path, Some("openrouter")).unwrap();
         // ChatGPT ships without a model: the placeholder is refused.
         let error = Config::load(&path, Some("chatgpt")).err().unwrap();
@@ -1111,67 +1109,54 @@ profiles:
     }
 
     #[test]
-    fn a_profiles_launcher_is_an_argv_resolved_like_any_other_program() {
-        let argv = |cfg: Config| {
-            let environment = cfg.profile.environment.clone();
-            (environment.program, environment.args)
-        };
-        // The built-in default names a program, not a path: PATH decides
-        // where it is, so one file serves every system.
-        let default = argv(config(profile(json!({}))).unwrap());
-        assert_eq!(default, ("bash".into(), vec!["-c".to_owned()]));
-        // A profile's wins whole; a program without a slash is left for PATH.
-        let ssh = json!({"environment": ["ssh", "-T", "box"]});
-        let resolved = argv(config(profile(ssh.clone())).unwrap());
-        assert_eq!(
-            resolved,
-            ("ssh".into(), vec!["-T".to_owned(), "box".to_owned()])
-        );
-        // Two profiles keep two launchers: a place is a profile.
+    fn a_profiles_shell_is_a_command_kept_as_written() {
+        let shell = |cfg: Config| cfg.profile.shell.clone();
+        let default = shell(config(profile(json!({}))).unwrap());
+        assert_eq!(default, "printf '%s\\n' env -C \"$PWD\" bash -c");
+        // A profile's wins whole, and two profiles keep two.
+        let ssh = json!({"shell": "printf '%s\\n' ssh -T box"});
         let mut places = profile(ssh.clone());
         places["default"] = json!("a");
-        places["profiles"]["b"] =
-            profile(json!({"environment": ["env", "-C", "/srv", "sh"]}))["profiles"]["a"].clone();
-        let here = config(places.clone()).unwrap();
+        places["profiles"]["b"] = profile(json!({"shell": "./pick"}))["profiles"]["a"].clone();
+        assert_eq!(
+            shell(config(places.clone()).unwrap()),
+            "printf '%s\\n' ssh -T box"
+        );
         let there = from_source(
             Path::new("/tmp/config.yaml"),
             Some("b"),
             places.to_string().into(),
         );
-        assert_eq!(here.profile.environment.program, Path::new("ssh"));
-        assert_eq!(
-            there.unwrap().profile.environment.args,
-            ["-C", "/srv", "sh"]
-        );
-        // One with a slash is relative to the file. Whether it is there is
-        // the spawn's to say, not the parse's: a config loads with a program
-        // no system has, and only a call that needs it fails.
-        let missing = profile(json!({"environment": ["./missing"]}));
-        assert_eq!(argv(config(missing).unwrap()).0, Path::new("/tmp/missing"));
-        for bad in [json!([]), json!([""]), json!(["/bin/sh", "a\0b"])] {
-            assert_eq!(error(profile(json!({"environment": bad}))), "InvalidYaml");
+        assert_eq!(shell(there.unwrap()), "./pick");
+        let long = "a".repeat(4097);
+        for bad in ["", " \n", "a\0b", &long] {
+            fails(
+                config(profile(json!({"shell": bad}))),
+                "InvalidConfig",
+                "field `shell`",
+            );
         }
-        // A file-level launcher is refused, since a session starts through
-        // one profile's: in `run`'s load path and in a command's alike.
+        // A file-level shell is refused, since a session starts through one
+        // profile's: in `run`'s load path and in a command's alike.
         let mut file = profile(json!({}));
-        file["environment"] = json!(["ssh", "-T", "box"]);
-        let field = "field `environment`";
+        file["shell"] = json!("printf '%s\\n' ssh -T box");
+        let field = "field `shell`";
         fails(config(file.clone()), "InvalidConfig", field);
         let (tmp, path) = dir(&file);
         fails(Config::load(&path, None), "InvalidConfig", field);
         fails(Config::file(&path), "InvalidConfig", field);
-        // `config show` names the profile as where the launcher came from.
+        // `config show` names the profile as where the shell came from.
         let own = tmp.path().join("own.yaml");
         put(&own, profile(ssh));
         let shown = Config::show(&own, None).unwrap();
-        let line = shown.lines().find(|line| line.contains("environment: "));
+        let line = shown.lines().find(|line| line.contains("shell: "));
         assert!(line.unwrap_or_default().ends_with("# profile"), "{shown}");
-        // A field lh no longer reads fails as unknown, naming it.
-        put(&path, profile(json!({"shell": "/bin/sh"})));
+        // The old launcher field is unknown.
+        put(&path, profile(json!({"environment": ["/bin/sh", "-c"]})));
         fails(
             Config::load(&path, None),
             "InvalidYaml",
-            "unknown field `shell`",
+            "unknown field `environment`",
         );
     }
 

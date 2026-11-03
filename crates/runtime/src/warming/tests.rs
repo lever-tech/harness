@@ -31,7 +31,7 @@ fn fixture(endpoint: &str) -> Config {
             },
         })),
     );
-    Config::load(&path, None).unwrap()
+    crate::test_support::loaded(&path, None)
 }
 
 fn prepared(cfg: &Config, source: u64) -> Prepared {

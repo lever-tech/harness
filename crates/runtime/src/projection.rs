@@ -33,7 +33,15 @@ pub(crate) fn project_frame(
     session: &Path,
     taken: &[lh_core::media::Kind],
 ) -> Result<lh_core::projection::Preview> {
-    let unsent = crate::execution::model::dropped(new, &history.messages, session, taken)?;
+    // Requests carry the shell tool naming the session's shell.
+    let placed = Frame {
+        tools: (history.shell()).map_or_else(
+            || new.tools.clone(),
+            |shell| lh_core::conversation::placed(&new.tools, shell),
+        ),
+        ..new.clone()
+    };
+    let unsent = crate::execution::model::dropped(&placed, &history.messages, session, taken)?;
     let mut result = lh_core::projection::Preview {
         fields: Vec::new(),
         change: None,

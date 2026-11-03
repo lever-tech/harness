@@ -211,8 +211,8 @@ mod tests {
             .file(super::super::LOG, crate::file::Open::New)
             .unwrap();
         for record in [
-            serde_json::json!({"type":"session","version":14,"environment":["/bin/sh","-c"],"created_ms":0}),
-            serde_json::json!({"type":"settings","name":name,"profile":"fixture","effort":null,"environment":null}),
+            serde_json::json!({"type":"session","version":15,"shell":["/bin/sh","-c"],"created_ms":0}),
+            serde_json::json!({"type":"settings","name":name,"profile":"fixture","effort":null,"shell":null}),
         ] {
             serde_json::to_writer(&mut log, &record).unwrap();
             writeln!(log).unwrap();

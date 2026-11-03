@@ -34,7 +34,7 @@ use lh_host::clock::Clock;
 use std::{os::unix::ffi::OsStrExt, path::Path, sync::Arc};
 
 /// A question read out of the request that asks it: what the user decides
-/// on, the launcher a command runs through among it.
+/// on, the shell a command runs through among it.
 pub fn question(
     id: u64,
     run: u64,
@@ -52,7 +52,7 @@ pub fn question(
                 call.command.clone(),
                 format!(
                     "via {} · timeout {}s{input}{}",
-                    call.environment.line(),
+                    call.shell.line(),
                     call.timeout,
                     if call.view {
                         " · view: stdout goes to the model as a file"
@@ -326,7 +326,7 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let mut cfg = Config::load(&config_path, None).unwrap();
+        let mut cfg = crate::test_support::loaded(&config_path, None);
         cfg.variables = Arc::new(Variables::new(vec![("SYNTHETIC".into(), "only".into())]));
         cfg
     }
@@ -449,8 +449,7 @@ mod tests {
             "all six resolved prompts survive the launch snapshot"
         );
         assert_eq!(actual.variables.as_slice(), cfg.variables.as_slice());
-        let here = std::env::current_dir().unwrap();
-        assert_eq!(actual.variables.directory(), Some(here.as_path()));
+        assert_eq!(actual.shell, cfg.shell);
     }
     #[test]
     fn launch_bounds_reject_duplicate_names_nuls_counts_bytes_and_relative_paths() {
@@ -480,14 +479,15 @@ mod tests {
             limit(&|bad| bad.variables = variables.clone());
         }
         limit(&|bad| bad.config = b"relative".to_vec());
-        limit(&|bad| bad.directory = b"relative".to_vec());
+        let long = vec!["x".repeat(lh_core::argv::LAUNCHER_LIMIT + 1)];
+        limit(&|bad| bad.shell = Some(long.clone().try_into().unwrap()));
     }
     #[test]
     fn question_is_complete_raw_presentation_and_shows_the_launcher() {
         let request = Request::Shell(ShellCall {
             tool_call_id: "call-1".into(),
             command: "printf '\u{1b}'\nsecond line".into(),
-            environment: Argv {
+            shell: Argv {
                 program: "/usr/bin/ssh".into(),
                 args: vec!["-T".into(), "box 1".into()],
             },

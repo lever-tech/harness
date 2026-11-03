@@ -308,7 +308,7 @@ mod tests {
             used_agent: false,
             prompts: 25,
             header: Some(Header {
-                environment: vec!["/bin/sh".into(), "-c".into()].try_into().unwrap(),
+                shell: vec!["/bin/sh".into(), "-c".into()].try_into().unwrap(),
                 created_ms: 0,
             }),
             settings: None,

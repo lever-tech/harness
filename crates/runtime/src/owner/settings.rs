@@ -68,7 +68,7 @@ impl Session {
             if machine.pending.empty() {
                 return Ok((true, None));
             }
-            // The fallback never takes the profile's launcher: a settlement
+            // The fallback never takes a new session's shell: a settlement
             // of a name edit must not write a config value into a session
             // whose header already holds its own. Before any run here, the
             // view's own change names the profile.
@@ -79,7 +79,7 @@ impl Session {
                     name: None,
                     profile,
                     effort,
-                    environment: None,
+                    shell: None,
                 });
             (machine.pending.clone(), machine.revision, fallback)
         };

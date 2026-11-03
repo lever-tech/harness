@@ -20,9 +20,9 @@ pub struct Meta {
     /// The session's id as the startup line shows it, for a notification
     /// when it has no name.
     pub id: String,
-    /// The launcher the session's commands run through, as its banner
+    /// The shell the session's commands run through, as its banner
     /// shows it: the program and its arguments, shell-quoted.
-    pub environment: String,
+    pub shell: String,
     /// The session runs with `--auto`, so every call is allowed.
     pub auto: bool,
     /// The colours the config gives, unless the host draws none. A page
@@ -40,7 +40,7 @@ mod tests {
         assert_eq!(meta.name, None);
         assert_eq!(meta.id, "");
         assert_eq!(meta.head, "");
-        assert_eq!(meta.environment, "");
+        assert_eq!(meta.shell, "");
         assert_eq!(meta.compact_at, None);
         assert!(!meta.http && !meta.notify);
         let named = Meta {

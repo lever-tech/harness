@@ -3,9 +3,9 @@
 //! Reading and writing the log itself is the host's, and so is the provider
 //! state each reply is checked against.
 use crate::{
-    argv::{Argv, LAUNCHER_LIMIT},
+    argv::Argv,
     conversation::{Message, PROMPT_LIMIT, Role},
-    error::{Error, Result},
+    error::Result,
     policy::{Action, Approval},
     text,
     trace::Trace,
@@ -26,36 +26,20 @@ const DETAIL_LIMIT: usize = 4096;
 /// The most bytes of a policy record's `why`.
 pub const WHY_LIMIT: usize = 8192;
 
-/// The command launcher the session began with, fixed for a loaded turn.
-/// `/environment` records a later one as a settings record; lh edits neither.
-/// Target context belongs to the launcher, whatever it is: a directory, a
-/// host, a database. Where requests go and what the model sees are frames.
+/// The shell the session began with, fixed for a loaded turn. `/shell`
+/// records a later one as a settings record; lh edits neither. Where
+/// commands run belongs to the shell, whatever it is: a directory, a host, a
+/// database. Where requests go and what the model sees are frames.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Header {
-    pub environment: Argv,
+    pub shell: Argv,
     /// When the session began, unix milliseconds.
     pub created_ms: u64,
 }
 impl Header {
-    /// A launcher whose program names a path names it absolute and plain:
-    /// no `.` or `..` part, no doubled or trailing `/`.
     pub fn validate(&self) -> Result<()> {
-        use std::path::{Component, PathBuf};
-        self.environment
-            .validate()
-            .map_err(|e| e.field("environment"))?;
-        let program = &self.environment.program;
-        let plain = || {
-            program.is_absolute()
-                && (program.components())
-                    .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
-                && program.components().collect::<PathBuf>().as_os_str() == program.as_os_str()
-        };
-        if program.to_str().unwrap().contains('/') && !plain() {
-            return Err(Error::new("InvalidArgv").field("environment"));
-        }
-        Ok(())
+        self.shell.shell().map_err(|e| e.field("shell"))
     }
 }
 
@@ -231,15 +215,15 @@ pub struct McpRecord {
     pub arguments: Option<Map<String, Value>>,
 }
 /// What a turn runs with and the request never carries: the session's name,
-/// the profile and explicit effort that answer, and the launcher its
-/// commands run through once `/environment` changed it from the header's.
+/// the profile and explicit effort that answer, and the shell its commands
+/// run through once `/shell` changed it from the header's.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
     pub name: Option<String>,
     pub profile: String,
     pub effort: Option<Effort>,
-    pub environment: Option<Argv>,
+    pub shell: Option<Argv>,
 }
 impl Settings {
     /// Whether this is news against what a host last read or wrote. One
@@ -249,10 +233,7 @@ impl Settings {
         settled != Some(self)
     }
     pub fn valid(&self) -> bool {
-        let applies = self
-            .environment
-            .as_ref()
-            .is_none_or(|argv| argv.validate().is_ok() && argv.bytes() <= LAUNCHER_LIMIT);
+        let applies = self.shell.as_ref().is_none_or(|argv| argv.shell().is_ok());
         applies
             && self.name.as_deref().is_none_or(text::valid_label)
             && text::valid_label(&self.profile)

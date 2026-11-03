@@ -2265,26 +2265,26 @@ mod tests {
         Session::new(path, root.join("sessions"), Clock::test(None))
     }
     fn settings(name: Option<String>, profile: String) -> Settings {
-        let (effort, environment) = (None, None);
+        let (effort, shell) = (None, None);
         Settings {
             name,
             profile,
             effort,
-            environment,
+            shell,
         }
     }
     fn renamed(base: &Settings, name: &str) -> Settings {
         let name = Some(name.into());
         Settings {
             name,
-            environment: None,
+            shell: None,
             ..base.clone()
         }
     }
     fn sh_header() -> lh_core::record::Header {
-        let environment = vec!["/bin/sh".into(), "-c".into()].try_into().unwrap();
+        let shell = vec!["/bin/sh".into(), "-c".into()].try_into().unwrap();
         lh_core::record::Header {
-            environment,
+            shell,
             created_ms: 0,
         }
     }
@@ -2366,11 +2366,11 @@ mod tests {
             owner.resident_facts();
         }
     }
-    /// A new log at `path`, begun with `cfg`'s environment and frame.
+    /// A new log at `path`, begun with `cfg`'s shell and frame.
     fn started_log(path: &Path, cfg: &Config) -> session::Session {
-        let environment = cfg.profile.environment.clone();
+        let shell = cfg.shell.clone().unwrap();
         let header = lh_core::record::Header {
-            environment,
+            shell,
             created_ms: 0,
         };
         log_at(path, header, lh_config::settings::frame(cfg, &[]))
@@ -2651,7 +2651,7 @@ mod tests {
             serde_json::from_slice(&fs::read(&cfg.path).unwrap()).unwrap();
         edit(&mut value);
         fs::write(&cfg.path, serde_json::to_vec(&value).unwrap()).unwrap();
-        Config::load(&cfg.path, None).unwrap()
+        crate::test_support::loaded(&cfg.path, None)
     }
     /// The view "initial" admits `text` on a thread, as client `0..01`.
     fn admit_initial(
@@ -2856,9 +2856,9 @@ mod tests {
             .collect();
         let (mut writer, created) = session::Session::open(&session.path).unwrap();
         if created {
-            let environment = cfg.profile.environment.clone();
+            let shell = cfg.shell.clone().unwrap();
             let header = lh_core::record::Header {
-                environment,
+                shell,
                 created_ms: 0,
             };
             writer
@@ -3005,9 +3005,9 @@ mod tests {
         let cfg = config_at(path, "http://127.0.0.1:1/chat/completions");
         let clock = Clock::test(None);
         let owner = Session::new(path.join("session"), path.join("sessions"), clock.clone());
-        let environment = cfg.profile.environment.clone();
+        let shell = cfg.shell.clone().unwrap();
         let header = lh_core::record::Header {
-            environment,
+            shell,
             created_ms: clock.wall_ms(),
         };
         log_at(&owner.path, header, lh_config::settings::frame(&cfg, &[]));
@@ -3616,7 +3616,6 @@ mod tests {
                     _ => json!({"shell":"allow"}),
                 };
                 let profile = &mut value["profiles"][&cfg.name];
-                profile["environment"] = json!(["/bin/sh", "-c"]);
                 if seam == "renewal" {
                     let once = tmp.path().join("key-once");
                     let once = once.display();
@@ -3828,7 +3827,7 @@ mod tests {
                 }
             }),
         );
-        let mut cfg = Config::load(&config, None).unwrap();
+        let mut cfg = crate::test_support::loaded(&config, None);
         cfg.variables = Arc::new(Variables::new(Vec::new()));
         cfg
     }
@@ -3852,7 +3851,7 @@ mod tests {
     }
     /// The interactive configuration of the tree's `profile`.
     fn profile(cfg: &Config, profile: &str) -> Launch {
-        let mut cfg = Config::load(&cfg.path, Some(profile)).unwrap();
+        let mut cfg = crate::test_support::loaded(&cfg.path, Some(profile));
         cfg.variables = Arc::new(Variables::new(Vec::new()));
         Launch::capture(&cfg).unwrap()
     }
@@ -5059,7 +5058,7 @@ mod tests {
         let path = tmp.path().join("session");
         lh_host::file::create_dir(&path).unwrap();
         let header =
-            json!({"type":"session", "version":0, "environment":["/bin/sh","-c"], "created_ms":0});
+            json!({"type":"session", "version":0, "shell":["/bin/sh","-c"], "created_ms":0});
         let mut bytes = serde_json::to_vec(&header).unwrap();
         bytes.push(b'\n');
         lh_host::file::create_file(&path.join(LOG), &bytes).unwrap();
@@ -5976,7 +5975,6 @@ mod tests {
         session.attach("view", Some("before".into())).unwrap();
         let servers = lock(&session.machine).servers.as_ref().unwrap().clone();
         let expected_variables = launch.load().unwrap().variables;
-        assert!(expected_variables.directory().is_some());
         let path = cfg.path.clone();
         let (threads, observed) = std::sync::mpsc::channel();
         before_finish(&session, move |session| {
@@ -6891,7 +6889,7 @@ mod tests {
             let mut launch = Launch::capture(&cfg).unwrap();
             if invalid_launch {
                 // The run guard must precede configuration restoration too.
-                launch.directory.clear();
+                launch.config.clear();
             }
             for mut admit in compactions(end) {
                 admit.expected = Some(7);

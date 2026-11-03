@@ -16,7 +16,7 @@ pub(crate) struct SettingsChange {
     pub(crate) name: Option<Option<String>>,
     pub(crate) profile: Option<String>,
     pub(crate) effort: Option<Option<Effort>>,
-    pub(crate) environment: Option<Option<Argv>>,
+    pub(crate) shell: Option<Option<Argv>>,
     pub(crate) frame_effort: Option<Effort>,
 }
 impl SettingsChange {
@@ -43,9 +43,9 @@ impl SettingsChange {
             effort: base
                 .is_none_or(|base| base.effort != now.effort)
                 .then_some(now.effort),
-            environment: base
-                .is_none_or(|base| base.environment != now.environment)
-                .then(|| now.environment.clone()),
+            shell: base
+                .is_none_or(|base| base.shell != now.shell)
+                .then(|| now.shell.clone()),
             frame_effort: effort,
         })
     }
@@ -53,7 +53,7 @@ impl SettingsChange {
         self.name.is_none()
             && self.profile.is_none()
             && self.effort.is_none()
-            && self.environment.is_none()
+            && self.shell.is_none()
             && self.frame_effort.is_none()
     }
     pub(crate) fn merge(&mut self, next: Self) {
@@ -66,8 +66,8 @@ impl SettingsChange {
         if next.effort.is_some() {
             self.effort = next.effort;
         }
-        if next.environment.is_some() {
-            self.environment = next.environment;
+        if next.shell.is_some() {
+            self.shell = next.shell;
         }
         if next.frame_effort.is_some() {
             self.frame_effort = next.frame_effort;
@@ -83,8 +83,8 @@ impl SettingsChange {
         if let Some(effort) = self.effort {
             now.effort = effort;
         }
-        if let Some(environment) = &self.environment {
-            now.environment.clone_from(environment);
+        if let Some(shell) = &self.shell {
+            now.shell.clone_from(shell);
         }
     }
 }
@@ -113,7 +113,7 @@ pub(crate) fn reframe(history: &History, change: Reframe) -> Result<(Settings, F
     }
     Ok((settings, frame))
 }
-/// A run records config/effort while retaining the launcher's explicit log authority.
+/// A run records config/effort while retaining the shell's explicit log authority.
 pub(crate) fn continued(history: &History, cfg: &Config, name: Option<&str>) -> Settings {
     let logged = history.settings.as_ref();
     Settings {
@@ -122,6 +122,6 @@ pub(crate) fn continued(history: &History, cfg: &Config, name: Option<&str>) -> 
             .or_else(|| logged.and_then(|s| s.name.clone())),
         profile: cfg.name.clone(),
         effort: cfg.effort,
-        environment: logged.and_then(|s| s.environment.clone()),
+        shell: logged.and_then(|s| s.shell.clone()),
     }
 }

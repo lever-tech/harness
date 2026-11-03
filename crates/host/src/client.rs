@@ -1044,7 +1044,7 @@ impl Client {
     }
 }
 
-// Paths and environment use Unix bytes, not lossy UTF-8. These are private
+// Paths and variables use Unix bytes, not lossy UTF-8. These are private
 // transport data and are never included in diagnostics or spawn arguments.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1057,8 +1057,8 @@ pub struct Launch {
     /// snapshot.
     pub effort: Option<Effort>,
     pub variables: Vec<(Vec<u8>, Vec<u8>)>,
-    /// The submitting process's directory, where its commands run.
-    pub directory: Vec<u8>,
+    /// The shell a new session starts with, as the view chose it.
+    pub shell: Option<lh_core::argv::Argv>,
     /// `--auto`, which belongs to the submitting process, not the file.
     pub auto: bool,
 }
@@ -1076,7 +1076,7 @@ impl Launch {
                 .iter()
                 .map(|(key, value)| (key.as_bytes().into(), value.as_bytes().into()))
                 .collect(),
-            directory: std::env::current_dir()?.into_os_string().into_vec(),
+            shell: cfg.shell.clone(),
         };
         launch.validate()?;
         Ok(launch)
@@ -1086,8 +1086,12 @@ impl Launch {
         let path = |bytes: &[u8]| {
             !bytes.is_empty() && bytes.len() <= 4096 && !bytes.contains(&0) && bytes[0] == b'/'
         };
+        let shell = self
+            .shell
+            .as_ref()
+            .is_none_or(|shell| shell.shell().is_ok());
         if !path(&self.config)
-            || !path(&self.directory)
+            || !shell
             || !lh_core::text::valid(&self.profile, 128)
             || !lh_core::text::valid(&self.model, 256)
             || self.variables.len() > 4096
@@ -1113,21 +1117,19 @@ impl Launch {
     pub fn load(&self) -> Result<Config> {
         self.validate()?;
         let path = PathBuf::from(OsString::from_vec(self.config.clone()));
-        let variables = Arc::new(
-            Variables::new(
-                self.variables
-                    .iter()
-                    .map(|(key, value)| {
-                        (
-                            OsString::from_vec(key.clone()),
-                            OsString::from_vec(value.clone()),
-                        )
-                    })
-                    .collect(),
-            )
-            .at(PathBuf::from(OsString::from_vec(self.directory.clone()))),
-        );
+        let variables = Arc::new(Variables::new(
+            self.variables
+                .iter()
+                .map(|(key, value)| {
+                    (
+                        OsString::from_vec(key.clone()),
+                        OsString::from_vec(value.clone()),
+                    )
+                })
+                .collect(),
+        ));
         let mut cfg = Config::restore(&path, &self.profile, self.snapshot.clone(), variables)?;
+        cfg.shell.clone_from(&self.shell);
         cfg.profile.model.clone_from(&self.model);
         cfg.effort = self.effort;
         cfg.auto = self.auto;

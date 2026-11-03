@@ -324,14 +324,14 @@ mod tests {
             name: Some(name.into()),
             profile: "fixture".into(),
             effort: None,
-            environment: None,
+            shell: None,
         }))
     }
     /// A log of a header and `names`, and each record's end.
     fn log(path: &Path, names: impl IntoIterator<Item = String>) -> Vec<u64> {
         let header = serde_json::json!({"type":"session",
             "version": lh_host::session::VERSION,
-            "environment":["/bin/sh","-c"], "created_ms":0});
+            "shell":["/bin/sh","-c"], "created_ms":0});
         let mut bytes = line(&header);
         let mut ends = vec![bytes.len() as u64];
         for name in names {

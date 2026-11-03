@@ -44,13 +44,13 @@ fn generate(path: &Path) -> (usize, usize) {
     let mut log = BufWriter::new(directory.file(LOG, file::Open::New).unwrap());
     let mut prefix = Vec::new();
     for value in [
-        json!({"type":"session", "version":14,
-            "environment":["/bin/sh", "-c"], "created_ms":0}),
+        json!({"type":"session", "version":15,
+            "shell":["/bin/sh", "-c"], "created_ms":0}),
         json!({"type":"frame", "endpoint":"http://127.0.0.1:1/model",
             "wire":"chat_completions", "model":"fixture", "instructions":"fixture",
             "effort":null, "max_tokens":null, "tools":[], "extra_body":null, "cache_ttl":null}),
         json!({"type":"settings", "name":null, "profile":"fixture",
-            "effort":null, "environment":null}),
+            "effort":null, "shell":null}),
     ] {
         prefix.extend(line(value));
     }

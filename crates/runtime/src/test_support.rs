@@ -14,8 +14,15 @@ pub(crate) fn config_at(path: &Path, endpoint: &str) -> Config {
             "endpoint": endpoint, "model": "synthetic",
         })),
     );
-    let mut cfg = Config::load(&config_path, None).unwrap();
+    let mut cfg = loaded(&config_path, None);
     cfg.variables = Arc::new(Variables::new(Vec::new()));
+    cfg
+}
+/// The configuration at `path`, with the shell a new session starts with
+/// already chosen, as a view would: `/bin/sh -c`.
+pub(crate) fn loaded(path: &Path, profile: Option<&str>) -> Config {
+    let mut cfg = Config::load(path, profile).unwrap();
+    cfg.shell = Some(vec!["/bin/sh".into(), "-c".into()].try_into().unwrap());
     cfg
 }
 /// A reply whose one shell call `id` runs `printf never-executed`.

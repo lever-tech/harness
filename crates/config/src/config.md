@@ -21,7 +21,7 @@ other profiles with their own overrides. Keeping those profiles and their
 shared inheritance preserves delegation; unused placeholders need not validate
 or have their prompt files read. Each line ends in `# file`, `# profile`,
 `# default`, the include that set it, or `# derived` for what lh works out,
-such as `compact_threshold`. The launcher and every key's actions are included;
+such as `compact_threshold`. The shell command and every key's actions are included;
 paths, including MCP executables, retain their original file's resolved base.
 The output uses one read of the config and includes, never mixed generations.
 A field no layer sets and no default supplies is left out.
@@ -35,8 +35,9 @@ entries replace the built-in action list of the keys it names.
 
 A profile is chosen by `--profile`, else the file's `default`, else the only
 profile not `hidden`, or the only one there is. A session keeps the
-model, rules, tools, and launcher it started with until `/profile` applies a
-changed file; policy rules and limits apply at once.
+model, rules, and tools it started with until `/profile` applies a changed
+file; policy rules and limits apply at once. It keeps its shell through any
+`/profile`; only `/shell` changes it.
 
 A file may take settings from others: `include: [shared.yaml]` applies each
 listed file beneath this one, later ones over earlier ones, every path
@@ -157,6 +158,27 @@ built-in `claude` and `openrouter` profiles: the first refresh would fall at
 54 minutes, after the idle window closed. Prices are local estimates, never a promise of a cache hit
 or a bill.
 
+## Shell
+
+```yaml
+profiles:
+  claude:
+    shell: printf '%s\n' env -C "$PWD" bash -c   # the default
+  box:
+    shell: printf '%s\n' ssh -T box
+```
+
+A new session's commands run through the words `shell` prints, one per line,
+each command appended last. It runs once, in `/bin/sh`, with the variables and
+directory of the `lh` that starts the session, for at most `command_timeout_s`;
+a failure, or output that names no program, starts no session. The session
+keeps what it printed, shows it in its banner, and names it in the shell
+tool's description, so the model knows where it works: it holds no secret.
+Commands start in `/`, so only the shell says where they run. `/new` and
+children keep the shell of the session they come from, and `/profile` keeps
+it. `/shell` with words, one per line, replaces it; alone, it puts the words
+in the prompt to edit.
+
 ## MCP servers
 
 ```yaml
@@ -170,8 +192,10 @@ profiles:
 ```
 
 A server name is 1 to 64 of `A-Z a-z 0-9 _ -`. `command` is `[PROGRAM,
-ARG...]`, never empty. `env` names variables the server gets even where
-commands would not: 1 to 128 of `A-Z a-z 0-9 _`, never starting with a digit.
+ARG...]`, never empty, and starts in the config's directory, not the shell's:
+a server that works on a project names it in its arguments. `env` names
+variables the server gets even where commands would not: 1 to 128 of
+`A-Z a-z 0-9 _`, never starting with a digit.
 A tool pattern is a tool name of 1 to 128 of `A-Z a-z 0-9 _ . -`, or a start
 ending in `*`.
 
@@ -195,7 +219,7 @@ policy:
   same regex twice is refused.
 - A rule's value is `allow`, `ask`, `deny`, or a program as `[PROGRAM,
   ARG...]`. The program gets the call as JSON on its stdin (`tool`, `text`,
-  `profile`, the launcher as `environment`, and per call `arguments`,
+  `profile`, the session's `shell`, and per call `arguments`,
   `input`, or a child's `name` and `prompt`), with only its own variables;
   exit 0 allows, exit 2 denies and the start of its stderr is the reason,
   anything else asks. It has 10 seconds.

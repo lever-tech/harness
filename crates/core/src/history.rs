@@ -213,9 +213,15 @@ impl History {
         };
         self.output(name).map(artifact).or_else(attached)
     }
-    /// The session record: where its commands run.
+    /// The session record: the shell it began with.
     pub fn header(&self) -> Option<&Header> {
         self.header.as_ref()
+    }
+    /// The shell its commands run through: one `/shell` recorded after the
+    /// header, else the header's.
+    pub fn shell(&self) -> Option<&crate::argv::Argv> {
+        let recorded = self.settings.as_ref().and_then(|s| s.shell.as_ref());
+        recorded.or(self.header.as_ref().map(|header| &header.shell))
     }
     /// Applies one record, or fails and changes nothing.
     pub fn apply(&mut self, record: Record) -> Result<()> {
@@ -902,9 +908,9 @@ pub(crate) mod tests {
     }
     /// A kept history whose frame has `instructions`.
     pub(crate) fn framed(instructions: &str) -> History {
-        let environment = vec!["/bin/sh".into(), "-c".into()].try_into().unwrap();
+        let shell = vec!["/bin/sh".into(), "-c".into()].try_into().unwrap();
         let mut history = History::new(Header {
-            environment,
+            shell,
             created_ms: 0,
         });
         history.keep = true;

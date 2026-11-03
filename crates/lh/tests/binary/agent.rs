@@ -80,8 +80,8 @@ fn configure(dir: &Path, mut config: Value) {
     config
         .as_object_mut()
         .unwrap()
-        .entry("environment")
-        .or_insert(json!(["/bin/sh", "-c"]));
+        .entry("shell")
+        .or_insert(lh_testkit::sh());
     write(&dir.join("config"), lh_testkit::config(config));
 }
 /// The built-in compaction prompt, for a config that sets no `compact`.
@@ -824,14 +824,17 @@ fn invalid_configuration_and_cli_do_not_create_sessions() {
             "lh: InvalidYaml: unknown field `unknown`",
         ),
         (
-            "shell",
-            json!("/bin/sh"),
-            "lh: InvalidYaml: unknown field `shell`",
-        ),
-        (
             "environment",
-            json!([]),
-            "lh: InvalidYaml: profiles.fixture: InvalidArgv",
+            json!(["/bin/sh", "-c"]),
+            "lh: InvalidYaml: unknown field `environment`",
+        ),
+        ("shell", json!(" "), "lh: InvalidConfig"),
+        // The command runs, but a session cannot start with what it prints.
+        ("shell", json!("exit 3"), "lh: ShellFailed"),
+        (
+            "shell",
+            lh_testkit::shell(&json!(["./sh", "-c"])),
+            "lh: InvalidArgv",
         ),
     ] {
         let mut config = json!({"endpoint":"http://127.0.0.1:1","model":"fixture"});
@@ -962,13 +965,13 @@ fn auto_allows_what_policy_denies_and_its_record_names_no_rule() {
     assert_eq!(last["decision"], json!("allow"), "{last}");
     assert!(last.get("rule").is_none(), "{last}");
 }
-/// A launcher belongs to a profile: a file-level one is refused, naming the
+/// A shell belongs to a profile: a file-level one is refused, naming the
 /// field and the file, in `lh run` and in a command that only reads the file.
 #[test]
-fn a_file_level_launcher_is_refused_by_every_load_path() {
+fn a_file_level_shell_is_refused_by_every_load_path() {
     let tmp = lh_testkit::tempdir();
     // Written as text: the fixtures' helper would move it into the profile.
-    let config = r#"{"default": "fixture", "allow_http": true, "environment": ["/bin/sh", "-c"],
+    let config = r#"{"default": "fixture", "allow_http": true, "shell": "printf sh",
             "policy": {"shell": "allow"},
             "profiles": {"fixture": {"endpoint": "http://127.0.0.1:1", "model": "fixture"}}}"#;
     fs::write(tmp.path().join("config"), config).unwrap();
@@ -981,7 +984,7 @@ fn a_file_level_launcher_is_refused_by_every_load_path() {
         assert_eq!(output.status.code(), Some(1), "{args:?}");
         let stderr = stderr(&output);
         assert!(stderr.starts_with("lh: InvalidConfig\n"), "{stderr}");
-        let field = "\n  in: field `environment` of ~/config\n";
+        let field = "\n  in: field `shell` of ~/config\n";
         assert!(stderr.contains(field), "{stderr}");
     }
     // A refused configuration starts nothing.
@@ -1099,7 +1102,7 @@ fn command_environment_excludes_selected_and_known_secrets() {
         &conf,
         json!({"endpoint":peer.url,"model":"fixture","allow_http":true,
             "api_key_command":"pwd > key-cwd; printenv FIXTURE_KEY","policy":allow(),
-            "environment":[bash, "-c"]}),
+            "shell":lh_testkit::shell(&json!([bash, "-c"]))}),
     );
     // A startup file that prints would corrupt the key, so no shell reads one.
     fs::write(dir.join("noise"), "echo noise").unwrap();
@@ -1133,9 +1136,9 @@ fn command_environment_excludes_selected_and_known_secrets() {
 }
 
 #[test]
-fn the_environment_runs_commands_and_the_key_command_stays_local() {
+fn the_shell_runs_commands_and_the_key_command_stays_local() {
     // `echo` is no shell: it says the text back, unparsed. It is named
-    // without a path, as the environment's program is: PATH finds it.
+    // without a path, as the shell's program may be: PATH finds it.
     for (argv, command, expected) in [
         (
             json!(["echo", "said"]),
@@ -1154,27 +1157,27 @@ fn the_environment_runs_commands_and_the_key_command_stays_local() {
         let (tmp, peer) = fixture(
             replies,
             json!({"api_key_command":"printf synthetic-local",
-                "policy":{"shell":"allow"},"environment":argv}),
+                "policy":{"shell":"allow"},"shell":lh_testkit::shell(&argv)}),
         );
         assert_eq!(run(tmp.path(), "fixture").status.code(), Some(0), "{argv}");
         let requests = peer.finish();
-        // Through the environment, the key command would print its own text.
+        // Through the shell, the key command would print its own text.
         let head = &requests[0].head;
         assert!(head.contains("Bearer synthetic-local"), "{argv}");
         let said = tool_result(&requests[1], "one");
         assert!(said.starts_with(expected), "{argv}: {said}");
     }
 }
-/// A launcher that prints its identity, directory, fixed argument and literal
+/// A shell that prints its identity, directory, fixed argument and literal
 /// command instead of executing model text. Only the named POSIX shell runs.
 fn probe(name: &str) -> Value {
     let script = "printf '%s|' \"$0\"; pwd; printf '[%s]' \"$@\"";
     json!(["/bin/sh", "-c", script, name, "fixed arg"])
 }
-/// What a probe named `name` prints, run in `dir` with `command`.
-fn probed(name: &str, dir: &Path, command: &str) -> String {
-    let dir = dir.canonicalize().unwrap();
-    format!("{name}|{}\n[fixed arg][{command}]", dir.display())
+/// What a probe named `name` prints, run with `command`: in `/`, where every
+/// command starts, since only its shell says where it runs.
+fn probed(name: &str, command: &str) -> String {
+    format!("{name}|/\n[fixed arg][{command}]")
 }
 /// A real executable that delegates to the POSIX shell. A symlink to a shell
 /// that dispatches on its own name (busybox) fails when the name changes.
@@ -1187,9 +1190,9 @@ fn probes(ids: &[&str]) -> Vec<Vec<u8>> {
     let turn = |id| [response(&chat(Some(call(id)))), response(&chat(None))];
     ids.iter().flat_map(turn).collect()
 }
-/// A fixture whose commands run through `environment`.
-fn launched(replies: Vec<Vec<u8>>, environment: Value) -> (lh_testkit::TempDir, Peer) {
-    let extra = json!({"environment":environment,"policy":{"shell":"allow"},
+/// A fixture whose new sessions run their commands through `shell`.
+fn launched(replies: Vec<Vec<u8>>, shell: Value) -> (lh_testkit::TempDir, Peer) {
+    let extra = json!({"shell":lh_testkit::shell(&shell),"policy":{"shell":"allow"},
         "api_key_command":"printf synthetic-key"});
     fixture(replies, extra)
 }
@@ -1205,7 +1208,7 @@ fn edited_session_header(bytes: &[u8], edit: impl FnOnce(&mut Value)) -> Vec<u8>
 }
 
 #[test]
-fn a_new_session_records_its_resolved_environment() {
+fn a_new_session_records_the_shell_its_command_printed_where_lh_runs() {
     let tmp = lh_testkit::tempdir();
     let dir = tmp.path();
     for path in ["settings", "bin"] {
@@ -1214,24 +1217,35 @@ fn a_new_session_records_its_resolved_environment() {
     shell_launcher(&dir.join("bin/launcher"));
     let calls = json!([call(0, "probe", "literal; $HOME")]);
     let peer = Peer::start(vec![response(&chat(Some(calls))), response(&chat(None))]);
-    let mut environment = probe("relative");
-    environment[0] = json!("../bin/../bin/launcher");
+    let mut shell = probe("printed");
+    // The command runs where lh runs, not where the config is: `$PWD` is
+    // `dir`, and the shell expands it.
+    let printed = lh_testkit::shell(&shell);
+    let printed = printed
+        .as_str()
+        .unwrap()
+        .replacen("'/bin/sh'", "\"$PWD/bin/launcher\"", 1);
     configure(
         &dir.join("settings"),
         json!({"endpoint":peer.url,"model":"fixture","allow_http":true,
             "api_key_command":"printf synthetic-key","policy":{"shell":"allow"},
-            "environment":environment}),
+            "shell":printed}),
     );
     let args = turn("settings/config", "./session", "inspect the launcher");
     lh_testkit::succeeded(&lh_testkit::output(lh(dir).args(args)));
     let log = log(dir);
-    environment[0] = json!(dir.join("bin/launcher"));
+    let program = log[0]["shell"][0].as_str().unwrap().to_owned();
+    assert!(Path::new(&program).ends_with("bin/launcher"), "{program}");
+    assert_eq!(
+        fs::canonicalize(&program).unwrap(),
+        fs::canonicalize(dir.join("bin/launcher")).unwrap()
+    );
+    shell[0] = json!(program);
     assert_eq!(log[0]["version"], lh_host::session::VERSION);
-    assert_eq!(log[0]["environment"], environment);
+    assert_eq!(log[0]["shell"], shell);
     assert!(log[0].get("cwd").is_none(), "a session names no directory");
     assert!(log[0]["created_ms"].is_u64());
-    // A command inherits lh's own directory; the process prints it.
-    let expected = probed("relative", dir, "literal; $HOME");
+    let expected = probed("printed", "literal; $HOME");
     assert_eq!(read(dir, "session/tool-0.bin"), expected.as_bytes());
     let requests = peer.stop();
     assert_eq!(requests.len(), 2);
@@ -1242,10 +1256,10 @@ fn a_new_session_records_its_resolved_environment() {
 }
 
 #[test]
-fn a_bare_saved_environment_program_is_looked_up_on_path_each_turn() {
-    let mut environment = probe("bare");
-    environment[0] = json!("fixture-launcher");
-    let (tmp, peer) = launched(probes(&["first", "second"]), environment.clone());
+fn a_bare_saved_shell_program_is_looked_up_on_path_each_turn() {
+    let mut shell = probe("bare");
+    shell[0] = json!("fixture-launcher");
+    let (tmp, peer) = launched(probes(&["first", "second"]), shell.clone());
     let dir = tmp.path();
     for bin in ["first-bin", "second-bin"] {
         fs::create_dir(dir.join(bin)).unwrap();
@@ -1256,7 +1270,7 @@ fn a_bare_saved_environment_program_is_looked_up_on_path_each_turn() {
     };
     lh_testkit::succeeded(&launch("first-bin", "first"));
     let before = read(dir, "session/conversation.jsonl");
-    assert_eq!(log(dir)[0]["environment"], environment);
+    assert_eq!(log(dir)[0]["shell"], shell);
     // The first lookup result is gone. A saved absolute executable would
     // fail now, whereas the saved bare name resolves in this run's PATH.
     fs::remove_file(dir.join("first-bin/fixture-launcher")).unwrap();
@@ -1264,7 +1278,7 @@ fn a_bare_saved_environment_program_is_looked_up_on_path_each_turn() {
     assert!(read(dir, "session/conversation.jsonl").starts_with(&before));
     let requests = peer.stop();
     assert_eq!(requests.len(), 4);
-    let expected = format!("exit 0\n\n{}", probed("bare", dir, "probe"));
+    let expected = format!("exit 0\n\n{}", probed("bare", "probe"));
     for (request, id) in [(&requests[1], "first"), (&requests[3], "second")] {
         assert_eq!(tool_result(request, id), expected);
         assert!(request.head.contains("Bearer synthetic-key"));
@@ -1272,10 +1286,10 @@ fn a_bare_saved_environment_program_is_looked_up_on_path_each_turn() {
     assert_prefix_stable("chat_completions", &requests);
 }
 
-/// Config and profile changes never replace a session's saved environment;
-/// an idle edit of the session's own header does, from the next turn.
+/// Config and profile changes never replace a session's saved shell; an
+/// idle edit of the session's own header does, from the next turn.
 #[test]
-fn only_a_header_edit_replaces_a_saved_environment() {
+fn only_a_header_edit_replaces_a_saved_shell() {
     let original = probe("saved");
     let (tmp, peer) = launched(
         probes(&["first", "config", "profile", "after"]),
@@ -1287,30 +1301,30 @@ fn only_a_header_edit_replaces_a_saved_environment() {
     let before = fs::read(&path).unwrap();
     let header = log(dir)[0].clone();
     let mut config = config_of(dir);
-    config["profiles"]["fixture"]["environment"] = probe("changed-config");
+    config["profiles"]["fixture"]["shell"] = lh_testkit::shell(&probe("changed-config"));
     write(&dir.join("config"), &config);
     lh_testkit::succeeded(&run(dir, "config changed"));
     config["default"] = json!("fixture");
     config["profiles"]["replacement"] = config["profiles"]["fixture"].clone();
-    config["profiles"]["replacement"]["environment"] = probe("changed-profile");
+    config["profiles"]["replacement"]["shell"] = lh_testkit::shell(&probe("changed-profile"));
     write(&dir.join("config"), config);
     let profile = ["--profile", "replacement"];
     lh_testkit::succeeded(&run_with(dir, "profile changed", &profile));
     assert!(fs::read(&path).unwrap().starts_with(&before));
     let log = log(dir);
     assert_eq!(log[0], header);
-    assert_eq!(log[0]["environment"], original);
+    assert_eq!(log[0]["shell"], original);
     assert_eq!(of_type(&log, "frame").len(), 1);
     let settings = of_type(&log, "settings").pop().unwrap();
     assert_eq!(settings["profile"], "replacement");
     let edited = edited_session_header(&fs::read(&path).unwrap(), |header| {
-        header["environment"] = probe("owner-edited");
+        header["shell"] = probe("owner-edited");
     });
     fs::write(&path, &edited).unwrap();
     lh_testkit::succeeded(&run(dir, "after the idle source edit"));
     assert!(fs::read(&path).unwrap().starts_with(&edited));
     let header = &records(&path)[0];
-    assert_eq!(header["environment"], probe("owner-edited"));
+    assert_eq!(header["shell"], probe("owner-edited"));
     assert_eq!(header["created_ms"], log[0]["created_ms"]);
     let requests = peer.stop();
     assert_eq!(requests.len(), 8);
@@ -1320,14 +1334,16 @@ fn only_a_header_edit_replaces_a_saved_environment() {
         (5, "profile", "saved"),
         (7, "after", "owner-edited"),
     ] {
-        let expected = format!("exit 0\n\n{}", probed(name, dir, "probe"));
+        let expected = format!("exit 0\n\n{}", probed(name, "probe"));
         assert_eq!(tool_result(&requests[index], id), expected);
     }
-    assert_prefix_stable("chat_completions", &requests);
+    // The shell tool names the session's shell: the edit changes the prefix.
+    assert_prefix_stable("chat_completions", &requests[..6]);
+    assert_prefix_stable("chat_completions", &requests[6..]);
 }
 
 #[test]
-fn a_saved_environment_controls_dash_validation_after_config_changes() {
+fn a_saved_shell_controls_dash_validation_after_config_changes() {
     for allowed in [false, true] {
         let (mut saved, mut changed) = (probe("saved-dash"), probe("changed-dash"));
         let dashed = if allowed { &mut saved } else { &mut changed };
@@ -1340,21 +1356,16 @@ fn a_saved_environment_controls_dash_validation_after_config_changes() {
         lh_testkit::succeeded(&run(dir, "create"));
         let before = read(dir, "session/conversation.jsonl");
         let mut config = config_of(dir);
-        config["profiles"]["fixture"]["environment"] = changed;
+        config["profiles"]["fixture"]["shell"] = lh_testkit::shell(&changed);
         write(&dir.join("config"), config);
         lh_testkit::succeeded(&run(dir, "dash after config edit"));
         assert!(read(dir, "session/conversation.jsonl").starts_with(&before));
-        assert_eq!(log(dir)[0]["environment"], saved);
+        assert_eq!(log(dir)[0]["shell"], saved);
         let requests = peer.stop();
         assert_eq!(requests.len(), 4);
         let result = tool_result(&requests[3], "dash");
         if allowed {
-            let dir = dir.canonicalize().unwrap();
-            let expected = format!(
-                "exit 0\n\nsaved-dash|{}\n[fixed arg][--][-n x]",
-                dir.display()
-            );
-            assert_eq!(result, expected);
+            assert_eq!(result, "exit 0\n\nsaved-dash|/\n[fixed arg][--][-n x]");
         } else {
             let refused = "not run: a command must not start with \"-\"";
             assert!(result.starts_with(refused), "{result}");
@@ -1366,7 +1377,7 @@ fn a_saved_environment_controls_dash_validation_after_config_changes() {
 /// Invalid or legacy session headers, and a torn tail after one, are refused
 /// as they are: never repaired, copied aside, or sent.
 #[test]
-fn invalid_saved_environments_refuse_without_changing_session_bytes() {
+fn invalid_saved_shells_refuse_without_changing_session_bytes() {
     let (tmp, peer) = fixture(
         vec![response(&chat(None)); 2],
         json!({"api_key_command":"printf synthetic-key"}),
@@ -1376,7 +1387,7 @@ fn invalid_saved_environments_refuse_without_changing_session_bytes() {
     let path = log_path(dir);
     let original = fs::read(&path).unwrap();
     let current = format!("expected: {}", ::lh_host::session::VERSION);
-    for (name, environment, errors) in [
+    for (name, shell, errors) in [
         ("missing", None, &["InvalidJson"][..]),
         ("empty", Some(json!([])), &["InvalidJson"]),
         (
@@ -1392,9 +1403,9 @@ fn invalid_saved_environments_refuse_without_changing_session_bytes() {
     ] {
         let mut changed = edited_session_header(&original, |header| {
             let object = header.as_object_mut().unwrap();
-            object.remove("environment");
-            if let Some(environment) = environment {
-                object.insert("environment".into(), environment);
+            object.remove("shell");
+            if let Some(shell) = shell {
+                object.insert("shell".into(), shell);
             }
             if name == "legacy" {
                 object.insert("version".into(), json!(9));
@@ -1423,11 +1434,11 @@ fn invalid_saved_environments_refuse_without_changing_session_bytes() {
     assert_eq!(sent, 1, "invalid headers never reach the provider");
 }
 
-/// No `environment` is set, so the shipped default, bash, runs commands: a
+/// No `shell` is set, so the shipped default, bash, runs commands: a
 /// dash would make it read the command as one of its own options, and only
 /// bash sets `BASH_VERSION`, where another shell prints the empty line.
 #[test]
-fn the_shipped_default_environment_is_bash_and_rejects_a_leading_dash() {
+fn the_shipped_default_shell_is_bash_and_rejects_a_leading_dash() {
     if lh_testkit::bash().is_none() {
         eprintln!("skipped: bash not on PATH, so the default cannot run");
         return;
@@ -1710,7 +1721,7 @@ fn a_session_keeps_its_frame_until_the_config_is_applied() {
     let replies = [chat(None), chat(None), stream("openai_responses", None)];
     let (tmp, peer) = fixture(
         replies.iter().map(|reply| response(reply)).collect(),
-        json!({"rules":["rules.md"],"policy":null,"environment":null}),
+        json!({"rules":["rules.md"],"policy":null,"shell":null}),
     );
     let dir = tmp.path();
     fs::write(dir.join("rules.md"), "original instructions\n").unwrap();
@@ -1799,7 +1810,7 @@ fn another_model_drops_reasoning_only_where_the_wire_checks_the_model() {
         let replies = (0..count).map(|_| response(&stream(wire, None))).collect();
         let (tmp, peer) = fixture(
             replies,
-            json!({"wire":wire,"max_tokens":64,"policy":null,"environment":null}),
+            json!({"wire":wire,"max_tokens":64,"policy":null,"shell":null}),
         );
         let dir = tmp.path();
         lh_testkit::succeeded(&run_in(dir));
@@ -2112,15 +2123,15 @@ fn fixture(replies: Vec<Vec<u8>>, extra: Value) -> (lh_testkit::TempDir, Peer) {
         "allow_http":true,"policy":allow()});
     let config_map = config.as_object_mut().unwrap();
     config_map.extend(extra.as_object().unwrap().clone());
-    let environment = config_map.get("environment").is_some_and(Value::is_null);
+    let default_shell = config_map.get("shell").is_some_and(Value::is_null);
     config_map.retain(|_, value| !value.is_null());
     configure(tmp.path(), config);
-    if environment {
+    if default_shell {
         let mut config = config_of(tmp.path());
         config["profiles"]["fixture"]
             .as_object_mut()
             .unwrap()
-            .remove("environment");
+            .remove("shell");
         write(&tmp.path().join("config"), config);
     }
     (tmp, peer)
@@ -3560,13 +3571,13 @@ fn gone(pid: libc::pid_t) -> bool {
 /// to each profile.
 fn team(dir: &Path, (lead, worker): (&Peer, &Peer), (more, extra): (Value, Value)) {
     // A team's commands run through the POSIX shell, as `configure` says.
+    let shell = lh_testkit::sh();
     let mut config = json!({"default":"lead","allow_http":true,
         "policy":{"shell":"allow","agent":"allow"},
         "profiles":{
             "lead":{"endpoint":lead.url,"model":"lead-model","agents":["worker"],
-                "environment":["/bin/sh","-c"]},
-            "worker":{"endpoint":worker.url,"model":"worker-model",
-                "environment":["/bin/sh","-c"]}}});
+                "shell":shell},
+            "worker":{"endpoint":worker.url,"model":"worker-model","shell":shell}}});
     for (profile, fields) in [("lead", more), ("worker", extra)] {
         for (key, value) in fields.as_object().unwrap() {
             config["profiles"][profile][key] = value.clone();
@@ -3715,7 +3726,7 @@ fn a_wait_returns_when_one_child_is_done_and_leaves_the_rest_running() {
     // The second child holds until a file that never comes, so it still runs
     // when its sibling is done.
     let second = Peer::start(vec![calling("hold", &hold(dir)), finished()]);
-    let shell = json!(["/bin/sh", "-c"]);
+    let shell = lh_testkit::sh();
     write(
         &dir.join("config"),
         json!({
@@ -3724,9 +3735,9 @@ fn a_wait_returns_when_one_child_is_done_and_leaves_the_rest_running() {
             "policy": {"shell": "allow", "agent": "allow"},
             "profiles": {
                 "lead": {"endpoint": lead.url, "model": "lead-model",
-                    "agents": ["a", "b"], "environment": shell},
-                "a": {"endpoint": first.url, "model": "a-model", "environment": shell},
-                "b": {"endpoint": second.url, "model": "b-model", "environment": shell},
+                    "agents": ["a", "b"], "shell": shell},
+                "a": {"endpoint": first.url, "model": "a-model", "shell": shell},
+                "b": {"endpoint": second.url, "model": "b-model", "shell": shell},
             }
         }),
     );
@@ -3751,7 +3762,7 @@ fn a_wait_returns_when_one_child_is_done_and_leaves_the_rest_running() {
 }
 
 #[test]
-fn new_children_inherit_the_parent_environment_and_existing_children_keep_their_own() {
+fn new_children_inherit_the_parent_shell_and_existing_children_keep_their_own() {
     let tmp = lh_testkit::tempdir();
     let dir = tmp.path();
     let send = |name: &str, prompt: &str, id: &str| {
@@ -3777,26 +3788,26 @@ fn new_children_inherit_the_parent_environment_and_existing_children_keep_their_
     team(dir, (&lead, &worker), keys);
     let mut config = config_of(dir);
     let inherited = probe("parent-saved");
-    config["profiles"]["lead"]["environment"] = inherited.clone();
+    config["profiles"]["lead"]["shell"] = lh_testkit::shell(&inherited);
     write(&dir.join("config"), &config);
     lh_testkit::succeeded(&run(dir, "delegate first"));
     let parent_before = read(dir, "session/conversation.jsonl");
     let child_path = dir.join("session/agents/w/conversation.jsonl");
-    assert_eq!(child_log(dir, "w")[0]["environment"], inherited);
+    assert_eq!(child_log(dir, "w")[0]["shell"], inherited);
     let edited = edited_session_header(&fs::read(&child_path).unwrap(), |header| {
-        header["environment"] = probe("child-saved");
+        header["shell"] = probe("child-saved");
     });
     fs::write(&child_path, &edited).unwrap();
     for profile in ["lead", "worker"] {
-        config["profiles"][profile]["environment"] = probe(profile);
+        config["profiles"][profile]["shell"] = lh_testkit::shell(&probe(profile));
     }
     write(&dir.join("config"), config);
     let prompt = "delegate after config and profile edits";
     lh_testkit::succeeded(&run_with(dir, prompt, &["--profile", "lead"]));
     assert!(read(dir, "session/conversation.jsonl").starts_with(&parent_before));
     assert!(fs::read(&child_path).unwrap().starts_with(&edited));
-    assert_eq!(child_log(dir, "w")[0]["environment"], probe("child-saved"));
-    assert_eq!(child_log(dir, "fresh")[0]["environment"], inherited);
+    assert_eq!(child_log(dir, "w")[0]["shell"], probe("child-saved"));
+    assert_eq!(child_log(dir, "fresh")[0]["shell"], inherited);
     let (lead, worker) = (lead.stop(), worker.stop());
     assert_eq!((lead.len(), worker.len()), (5, 6));
     for (index, id, name) in [
@@ -3804,15 +3815,17 @@ fn new_children_inherit_the_parent_environment_and_existing_children_keep_their_
         (3, "existing", "child-saved"),
         (5, "fresh", "parent-saved"),
     ] {
-        let expected = format!("exit 0\n\n{}", probed(name, dir, "probe"));
+        let expected = format!("exit 0\n\n{}", probed(name, "probe"));
         assert_eq!(tool_result(&worker[index], id), expected);
         assert!(worker[index].head.contains("Bearer synthetic-worker"));
     }
     assert!(tool_result(&lead[3], "wait-existing").contains("w (worker): done"));
     assert!(tool_result(&lead[4], "wait-fresh").contains("fresh (worker): done"));
     assert_prefix_stable("chat_completions", &lead);
-    assert_prefix_stable("chat_completions", &worker[..4]);
-    assert_prefix_stable("chat_completions", &worker[4..]);
+    // The shell tool names the session's shell: the edit changes the prefix.
+    for turn in worker.chunks(2) {
+        assert_prefix_stable("chat_completions", turn);
+    }
 }
 
 #[test]

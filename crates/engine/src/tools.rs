@@ -151,10 +151,10 @@ impl Engine {
         let (mcp, agent) = (offered("mcp").is_some(), offered("agent").is_some());
         match call.tool(view, mcp, agent)? {
             Tool::Shell(args) => {
-                let environment = host.environment();
-                // A leading dash would be an option of the environment's own,
+                let shell = host.shell();
+                // A leading dash would be an option of the shell's own,
                 // unless its argv ends in `--`.
-                if args.command.starts_with('-') && !environment.takes_dash() {
+                if args.command.starts_with('-') && !shell.takes_dash() {
                     return Err("a command must not start with \"-\": the program \
                                 that runs it would read it as an option"
                         .into());
@@ -162,7 +162,7 @@ impl Engine {
                 let shell = ShellCall {
                     tool_call_id: call.id.clone(),
                     command: args.command,
-                    environment: environment.clone(),
+                    shell: shell.clone(),
                     timeout: timeout(args.timeout),
                     input: args.input,
                     output: args.output,
@@ -416,7 +416,7 @@ impl Engine {
             Verdict::Program(program) => {
                 let mut input = json!({
                     "tool": tool, "text": text, "profile": self.settings.name,
-                    "environment": host.environment().words(),
+                    "shell": host.shell().words(),
                 });
                 match request {
                     Request::Mcp(call) => {

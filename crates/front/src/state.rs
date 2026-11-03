@@ -4028,11 +4028,11 @@ impl Core {
             }
             None => session.push((Style::Secondary, safe(&self.meta.id))),
         }
-        let environment = Line(vec![(
+        let shell = Line(vec![(
             Style::Secondary,
-            safe(&format!("environment {}", self.meta.environment)),
+            safe(&format!("shell {}", self.meta.shell)),
         )]);
-        [title, Line(session), environment]
+        [title, Line(session), shell]
     }
     /// The banner when the screen fits it: three rows holding the logo's
     /// pixels beside the facts, inset two cells from each side. The logo is
@@ -4069,10 +4069,10 @@ impl Core {
             parts.push((Style::Secondary, safe(name)));
         }
         parts.push((Style::Secondary, safe(&self.meta.id)));
-        if !self.meta.environment.is_empty() {
+        if !self.meta.shell.is_empty() {
             parts.push((
                 Style::Secondary,
-                safe(&format!("environment {}", self.meta.environment)),
+                safe(&format!("shell {}", self.meta.shell)),
             ));
         }
         Line::parts(parts)

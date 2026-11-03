@@ -965,6 +965,20 @@ pub fn shell_schema(text: &str, timeout: u32, media: &[Kind]) -> Value {
         "type":"object","properties":properties,"required":["command"],"additionalProperties":false
     }})
 }
+/// The tools a request carries, with the shell tool's description naming
+/// the shell its commands run through: the session's, which a frame never
+/// holds, so the model knows where it works and `/shell` reaches it.
+pub fn placed(tools: &[Value], shell: &crate::argv::Argv) -> Vec<Value> {
+    let mut tools = tools.to_vec();
+    for tool in &mut tools {
+        if tool["name"] == "shell"
+            && let Some(Value::String(text)) = tool.get_mut("description")
+        {
+            *text += &format!(" Commands run as the last argument of: `{}`.", shell.line());
+        }
+    }
+    tools
+}
 /// The fields every tool shares: `timeout` and `output`.
 fn shared(properties: &mut Value, timeout: u32) {
     let output = format!(
@@ -1314,5 +1328,17 @@ mod tests {
             transcript.push(&user).unwrap_err().name(),
             "InvalidTranscript"
         );
+    }
+
+    #[test]
+    fn the_shell_tool_names_the_sessions_shell_and_no_other_tool_changes() {
+        let shell: crate::argv::Argv = vec!["env".into(), "-C".into(), "/srv/a b".into()]
+            .try_into()
+            .unwrap();
+        let other = json!({"name": "mcp", "description": "servers"});
+        let tools = placed(&[shell_schema(SHELL, 60, &[]), other.clone()], &shell);
+        let text = tools[0]["description"].as_str().unwrap();
+        assert!(text.ends_with(" Commands run as the last argument of: `env -C '/srv/a b'`."));
+        assert_eq!(tools[1], other);
     }
 }

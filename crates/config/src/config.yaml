@@ -22,7 +22,7 @@ default: claude
 cache_warming: streaming
 # A profile is a provider and model. It may set fields the manual marks both
 # or profile, never file-only ones; a field replaces the file's whole value.
-# `rules` and `environment` are a profile's own.
+# `rules` and `shell` are a profile's own.
 # hidden: true keeps a child-only profile out of the /profile list.
 profiles:
   # Claude, with the prompt cached; check current prices.
@@ -37,12 +37,12 @@ profiles:
     # Metadata sends no parameters and does not enable provider caching.
     # Missing tiers stay unknown. Only a recorded cache_ttl: 1h uses long;
     # all other requests use short. Each lifetime is 1 to 86400 seconds.
-    # The launcher this profile's commands run through: the program, then its
-    # arguments, with the command last. Unset, ["bash", "-c"]. A program
-    # without a slash is found on PATH at each spawn; set a path to pin it. A
-    # session keeps the launcher it saved, which /environment edits. E.g.
-    # environment: ["ssh", "-T", "host"], or a place of its own:
-    # environment: ["env", "-C", "/srv/project", "bash", "-c"]
+    # A command that prints the shell a new session's commands run through,
+    # one word per line, each command appended last. It runs once, where the
+    # lh that starts the session runs; the session keeps what it printed,
+    # which /shell edits. Unset, commands run where the session started:
+    # shell: printf '%s\n' env -C "$PWD" bash -c
+    # Elsewhere: printf '%s\n' ssh -T host, or any program of yours.
     extra_body:
       thinking:
         type: adaptive

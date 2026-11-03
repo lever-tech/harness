@@ -57,6 +57,34 @@ pub fn command_key_with_environment(
     flag: &Flag,
     clock: &Clock,
 ) -> Result<String> {
+    let failed = "ApiKeyCommandFailed";
+    let bytes = printed(
+        command,
+        cwd,
+        variables,
+        (8193, timeout),
+        failed,
+        (flag, clock),
+    )?;
+    let key = String::from_utf8(bytes).map_err(|_| Error::new(failed))?;
+    let key = key.strip_suffix('\n').unwrap_or(&key);
+    token(key)?;
+    variables.remember(key);
+    Ok(key.to_owned())
+}
+
+/// What `command` prints, at most `limit` bytes: run in `/bin/sh` in `cwd`
+/// with only `variables` and no startup file (`BASH_ENV`, `ENV`), in its own
+/// process group with no input and its stderr discarded, for at most
+/// `timeout`; anything else fails as `failed`. Cancel kills it.
+pub fn printed(
+    command: &str,
+    cwd: &Path,
+    variables: &Variables,
+    (limit, timeout): (usize, Duration),
+    failed: &'static str,
+    (flag, clock): (&Flag, &Clock),
+) -> Result<Vec<u8>> {
     let mut shell = Command::new("/bin/sh");
     shell
         .arg("-c")
@@ -65,13 +93,7 @@ pub fn command_key_with_environment(
         .env_clear()
         .envs(variables.iter().cloned());
     shell.env_remove("BASH_ENV").env_remove("ENV");
-    let failed = "ApiKeyCommandFailed";
-    let bytes = executor::output(shell, (8193, timeout), failed, flag, clock)?;
-    let key = String::from_utf8(bytes).map_err(|_| Error::new(failed))?;
-    let key = key.strip_suffix('\n').unwrap_or(&key);
-    token(key)?;
-    variables.remember(key);
-    Ok(key.to_owned())
+    executor::output(shell, (limit, timeout), failed, flag, clock)
 }
 
 /// The key `command` prints, run on this machine in the config's directory
