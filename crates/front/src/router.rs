@@ -185,6 +185,8 @@ impl View {
                 !listed && !typed && self.local.confirm.is_none() && self.core.asking()
             }
             Bound::ListClose | Bound::ListUp | Bound::ListDown | Bound::ListFill => listed,
+            Bound::ListFold | Bound::ListUnfold => (self.local.pick.as_ref())
+                .is_some_and(|pick| pick.can_fold(bound == Bound::ListUnfold)),
             Bound::ListPick => self
                 .local
                 .pick
@@ -304,6 +306,12 @@ impl View {
                 self.route_take(true)
             }
             Bound::ListFill if listed => self.route_take(false),
+            Bound::ListFold | Bound::ListUnfold => {
+                if let Some(pick) = self.local.pick.as_mut() {
+                    pick.fold(bound == Bound::ListUnfold);
+                }
+                Action::None
+            }
             Bound::PromptSend => {
                 let send_now = !listed
                     && self.core.prompt.text.trim().is_empty()
@@ -636,7 +644,7 @@ mod tests {
                         "y" | "n" | "v" | "esc" | "enter" | "tab" | "ctrl+c" | "ctrl+d"
                         | "ctrl+g" | "up" | "down" | "ctrl+p" | "ctrl+n" | "pgup" | "pgdn"
                         | "shift+up" | "shift+down" | "ctrl+down" | "alt+up" | "alt+down"
-                        | "ctrl+left" | "ctrl+right" => Action::None,
+                        | "ctrl+left" | "ctrl+right" | "left" | "right" => Action::None,
                         other => panic!("missing literal oracle for {other}"),
                     };
                     assert_eq!(action, expected, "{context:?} {caps:?} {name}");
@@ -680,6 +688,33 @@ mod tests {
                 }
             }
         }
+    }
+    #[test]
+    fn left_and_right_fold_a_session_list_else_move_the_cursor() {
+        let mut v = view(Capabilities::TERMINAL);
+        let items = [("a", 0), ("a/x", 1)].map(|(value, depth)| Item {
+            value: value.into(),
+            label: value.into(),
+            depth,
+            ..Item::default()
+        });
+        v.core.prompt.set("/session ".into());
+        v.local.pick = Some(Pick::new(Kind::Argument, "/session ", items.into(), ""));
+        let shown = |v: &View| v.local.pick.as_ref().unwrap().matches().len();
+        assert_eq!(shown(&v), 1, "a child starts folded");
+        let (left, right) = (Key::new(Code::Left), Key::new(Code::Right));
+        assert!(v.captures(right) && !v.captures(left));
+        v.route_key(right, Moment::default());
+        assert_eq!(shown(&v), 2);
+        assert_eq!(v.core.prompt.cursor, "/session ".len(), "the cursor stays");
+        v.route_key(left, Moment::default());
+        assert_eq!(shown(&v), 1);
+        v.route_key(left, Moment::default());
+        assert_eq!(
+            v.core.prompt.cursor,
+            "/session".len(),
+            "nothing to fold: it moves"
+        );
     }
     #[test]
     fn ordered_list_override_empty_chain_and_twice_noop() {

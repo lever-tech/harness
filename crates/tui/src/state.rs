@@ -1417,13 +1417,14 @@ pub(crate) mod tests {
     fn a_finished_calls_row_and_its_wrapped_rows_open_the_file_its_output_went_to() {
         let long = format!("echo {}", "x".repeat(115));
         for (command, start, width, nth, elapsed) in [
-            ("pwd", "$ pwd", 80, 0, Some(1_200)),
-            (&*long, "$ echo", 40, 1, None),
+            ("pwd", " └ $ pwd", 80, 0, Some(1_200)),
+            (&*long, " └ $ echo", 40, 1, None),
         ] {
             let mut ui = state();
+            ui.core.open_block("c1");
             let call = call(&ui, "c1", "shell", command, Some("c1.out"));
             ui.result(&call, &tool("c1", exited(None, elapsed), "output"));
-            let row = took(&mut ui).remove(0);
+            let row = took(&mut ui).remove(1);
             assert!(row.starts_with(start), "{row:?}");
             // The row a click lands on opens the file, never the output's text.
             let clicked = click_row(&mut ui, width, start, nth);
@@ -1434,6 +1435,7 @@ pub(crate) mod tests {
     #[test]
     fn a_denied_calls_row_names_the_rule_that_denied_it() {
         let mut ui = wide(120);
+        ui.core.open_block("one");
         say(&mut ui, calls(&[("one", "git push")]));
         let why = r#"shell rule 3 "git push.*": deny"#;
         let policy = de!({"tool_call_id": "one", "command": "git push", "decision": "deny",
@@ -1442,7 +1444,7 @@ pub(crate) mod tests {
         let skipped = ToolResult::skipped(lh_core::conversation::Skip::Denied);
         say(&mut ui, tool("one", skipped, ""));
         let rows = took(&mut ui);
-        let denied = |row: &String| row.starts_with("$ git push") && row.contains(why);
+        let denied = |row: &String| row.starts_with(" └ $ git push") && row.contains(why);
         assert!(rows.iter().any(denied), "{rows:?}");
     }
 
@@ -1915,17 +1917,18 @@ pub(crate) mod tests {
         );
         let mut message = calls(&[("one", "print 1..4")]);
         message.content = Some("hello world and more\nnext".into());
+        ui.core.open_block("one");
         say(&mut ui, message);
         assert_eq!(
             took(&mut ui),
-            ["hello world and more", "next"],
+            ["hello world and more", "next", "", " ▾ 1 call"],
             "the durable message replaces, rather than duplicates, provisional text"
         );
         ui.local.width = 40;
         assert_eq!(
             texts(&ui.tail()),
-            ["", "⢄ print 1..4  0s"],
-            "a running call is a block of its own, set apart from the text"
+            [" └ ⢄ print 1..4  0s"],
+            "a running call hangs under its block's header, set apart from the text"
         );
         assert_eq!(
             pins(&ui, 10)[..2],
@@ -1937,7 +1940,7 @@ pub(crate) mod tests {
         let lines = ui.take();
         assert_eq!(
             texts(&lines),
-            ["", "$ print 1..4"],
+            [" ▾ 1 call", " └ $ print 1..4"],
             "`$` leads, then the command; no output is printed"
         );
         assert!(quiet(&lines[1]), "success is quiet: all of it in secondary");
@@ -1946,7 +1949,14 @@ pub(crate) mod tests {
         ui.local.width = 30;
         say(&mut ui, tool("two", exited(Some(1), None), "exit 1"));
         let lines = ui.take();
-        assert_eq!(texts(&lines), [format!("$ {}  exit 1", "x".repeat(80))]);
+        let shown = texts(&lines);
+        assert_eq!(
+            shown[shown.len() - 2..],
+            [
+                " ├ $ print 1..4".to_owned(),
+                format!(" └ $ {}  exit 1", "x".repeat(80))
+            ]
+        );
         assert!(spans(lines.last().unwrap()).ends_with("|Accent:exit 1"));
         // Thinking is never shown; the turn's end line follows directly.
         think(&mut ui, "hmm", 123_400);
@@ -1956,12 +1966,12 @@ pub(crate) mod tests {
         finish(&mut ui, Err(Error::new(Error::CANCELLED)), 0);
         let lines = ui.take();
         let shown = texts(&lines);
-        // The end of the turn is a row the user reads: the calls above it
-        // fold into one row, and the end line follows it.
-        assert_eq!(lines.len(), 2, "{shown:?}");
-        assert!(shown[0].starts_with("▸ 2 calls · x"), "{:?}", shown[0]);
-        assert_eq!(shown[1], "cancelled · 0.0s");
-        assert!(quiet(&lines[1]), "a record, so all of it is secondary");
+        // The end of the turn is a row the user reads: it follows the
+        // block, whose header already counts its calls.
+        assert_eq!(shown, ["cancelled · 0.0s"]);
+        assert!(quiet(&lines[0]), "a record, so all of it is secondary");
+        let body: Vec<_> = ui.core.body.iter().map(|row| row.text()).collect();
+        assert!(body.iter().any(|row| row == " ▾ 2 calls"), "{body:?}");
         assert_eq!(ui.activity, None);
     }
 
@@ -2101,7 +2111,7 @@ pub(crate) mod tests {
         assert!(ui.phase().unwrap().contains("tooling"), "{:?}", ui.phase());
         let rows = texts(&ui.tail());
         assert!(
-            has(&rows, "⢄ list  0s") && !rows.iter().any(|row| row.contains("thinking")),
+            has(&rows, " ▸ 1 call") && !rows.iter().any(|row| row.contains("thinking")),
             "{rows:?}"
         );
         say(&mut ui, tool("one", ToolResult::new(EXITED), ""));
@@ -2145,21 +2155,29 @@ pub(crate) mod tests {
         let mut ui = wide(60);
         say(&mut ui, text(Role::User, "go"));
         say(&mut ui, calls(&[("one", "run"), ("two", "run")]));
-        for id in ["one", "two"] {
-            say(&mut ui, tool(id, exited(Some(0), Some(600)), "exit 0"));
-        }
-        // No row the user reads follows the calls yet: they stand, and the
-        // view has nothing to take back.
-        let stand = ["go", "", "$ run  0.6s", "$ run  0.6s"];
-        assert_eq!(
-            took(&mut ui),
-            stand,
-            "the rows stand while nothing the user reads follows them"
-        );
+        // The header stands from the calls' start, folded: it counts them
+        // and its time grows with theirs, and no command shows.
+        assert_eq!(took(&mut ui), ["go"]);
+        assert_eq!(texts(&ui.tail()), ["", " ▸ 2 calls"]);
+        ui.clock.advance(Duration::from_millis(300));
+        assert_eq!(texts(&ui.tail()), ["", " ▸ 2 calls 0.6s"]);
+        say(&mut ui, tool("one", exited(Some(0), Some(600)), "exit 0"));
+        // Only the blank that sets the block apart lands: the header stays
+        // live while a call runs.
+        assert_eq!(took(&mut ui), [""]);
+        assert_eq!(texts(&ui.tail()), [" ▸ 2 calls 0.9s"]);
+        say(&mut ui, tool("two", exited(Some(0), Some(600)), "exit 0"));
+        // The last call to land takes the header into the transcript.
+        assert_eq!(took(&mut ui), [" ▸ 2 calls 1.2s"]);
+        assert!(ui.tail().is_empty());
         say(&mut ui, text(Role::Assistant, "done"));
-        // The reply folds them: the rows the screen shows go back, and the one
-        // row that counts them takes their place.
-        assert_eq!(took(&mut ui), ["▸ 2 calls · 1.2s · run", "", "done"]);
+        assert_eq!(took(&mut ui), ["", "done"]);
+        // A click on the live header opens the block while its calls run.
+        say(&mut ui, calls(&[("three", "sleep")]));
+        assert_eq!(texts(&ui.tail()), ["", " ▸ 1 call"]);
+        assert_eq!(click_row(&mut ui, 60, " ▸ 1 call", 0), Action::Relay);
+        assert_eq!(took(&mut ui), ["", " ▾ 1 call"]);
+        assert_eq!(texts(&ui.tail()), [" └ ⢄ sleep  0s"]);
         let mut ui = wide(60);
         let reasoning = |output, answer| {
             let mut usage = usage(900, 40);
@@ -2169,16 +2187,37 @@ pub(crate) mod tests {
         };
         say(&mut ui, text(Role::User, "go"));
         attempt(&mut ui, reasoning([120, 5_000], [4_120, 5_000]));
-        assert_eq!(took(&mut ui), ["go", "", "Thinking 4s"]);
+        assert_eq!(took(&mut ui), ["go", "", " ▸ 1 thought 4s · 30 tokens"]);
         // Reasoning that took under a second is a burst, not a section.
         attempt(&mut ui, reasoning([100, 900], [600, 900]));
         assert!(ui.take().is_empty(), "a burst of thinking says nothing");
-        // Thinking between calls is part of their block, and folds with it.
+        // Thinking between calls is part of their block, which counts both.
         say(&mut ui, calls(&[("one", "run")]));
         say(&mut ui, tool("one", exited(Some(0), Some(100)), "exit 0"));
-        assert_eq!(took(&mut ui), ["$ run  0.1s"]);
+        let header = " ▸ 1 call 0.1s · 1 thought 4s · 30 tokens";
+        assert_eq!(took(&mut ui), [header]);
+        attempt(&mut ui, reasoning([0, 2_000], [1_000, 2_000]));
+        let header = " ▸ 1 call 0.1s · 2 thoughts 5s · 60 tokens";
+        assert_eq!(took(&mut ui), [header]);
         say(&mut ui, text(Role::Assistant, "done"));
-        assert_eq!(took(&mut ui), ["▸ 1 call · 0.1s · run", "", "done"]);
+        assert_eq!(took(&mut ui), ["", "done"]);
+        // Opened, the block shows each call and thought as a tree.
+        let mut ui = wide(60);
+        say(&mut ui, text(Role::User, "go"));
+        ui.core.open_block("one");
+        say(&mut ui, calls(&[("one", "run")]));
+        say(&mut ui, tool("one", exited(Some(0), Some(100)), "exit 0"));
+        attempt(&mut ui, reasoning([120, 5_000], [4_120, 5_000]));
+        say(&mut ui, calls(&[("two", "run")]));
+        say(&mut ui, tool("two", exited(Some(0), Some(100)), "exit 0"));
+        let tree = [
+            " ▾ 2 calls 0.2s · 1 thought 4s · 30 tokens",
+            " ├ $ run  0.1s",
+            " ├ thought 4s · 30 tokens",
+            " └ $ run  0.1s",
+        ];
+        let body: Vec<_> = ui.core.body.iter().map(|row| row.text()).collect();
+        assert_eq!(body[body.len() - 4..], tree);
     }
 
     #[test]
@@ -2190,21 +2229,18 @@ pub(crate) mod tests {
             ui.calls.push(call);
         }
         // An agent turns as an agent does: a second set of frames.
-        let running = ["⢄ run  0s", "⢄ mcp run  0s", "⠋ agent run  0s"];
+        let running = [" ├ ⢄ run  0s", " ├ ⢄ mcp run  0s", " └ ⠋ agent run  0s"];
         assert_eq!(texts(&ui.tail())[..3], running);
         ui.clock.advance(Duration::from_millis(125));
         assert_eq!(ui.tick(), Some((0, 1)));
-        let running = ["⢂ run  0s", "⢂ mcp run  0s", "⠙ agent run  0s"];
+        let running = [" ├ ⢂ run  0s", " ├ ⢂ mcp run  0s", " └ ⠙ agent run  0s"];
         assert_eq!(texts(&ui.tail())[..3], running);
         say(&mut ui, tool("one", exited(Some(0), None), "exit 0"));
-        assert_eq!(took(&mut ui), ["$ run"]);
+        assert_eq!(took(&mut ui), [" ▸ 1 call"]);
         assert_eq!(texts(&ui.tail())[..2], running[1..]);
         ui.unanswered();
-        let lost = "no result: it may have run";
-        assert_eq!(
-            took(&mut ui),
-            [format!("$ mcp run  {lost}"), format!("$ agent run  {lost}")]
-        );
+        assert_eq!(took(&mut ui), [" ▸ 3 calls"]);
+        assert!(ui.tail().is_empty());
     }
 
     #[test]
@@ -2230,22 +2266,45 @@ pub(crate) mod tests {
     #[test]
     fn a_command_shows_its_first_line_and_a_wide_one_wraps_instead_of_being_cut() {
         let mut ui = wide(40);
+        ui.core.open_block("one");
         say(&mut ui, calls(&[("one", "for w in top\ndo echo w\ndone")]));
         assert_eq!(
             texts(&ui.tail())[0],
-            "⢄ for w in top …  0s",
+            " └ ⢄ for w in top …  0s",
             "a command shows its first line"
         );
         say(&mut ui, tool("one", saved("tool-1.bin"), "exit 0\n\nw\n"));
-        assert_eq!(took(&mut ui), ["$ for w in top …"]);
+        assert_eq!(took(&mut ui), [" ▾ 1 call", " └ $ for w in top …"]);
         let mut ui = wide(20);
+        ui.core.open_block("one");
         let commit = calls(&[("one", "git commit -m 'fix the long thing'")]);
         say(&mut ui, commit);
-        let rows = ["⢄ git commit -m 'fix", "the long thing'  0s"];
+        let rows = [
+            " └ ⢄ git commit -m",
+            "     'fix the long",
+            "     thing'  0s",
+        ];
         assert_eq!(
             texts(&ui.tail()),
             rows,
-            "live screen rows break between words, with no injected indentation"
+            "live screen rows break between words, hanging under the command"
+        );
+        let mut ui = wide(20);
+        ui.core.open_block("one");
+        say(
+            &mut ui,
+            calls(&[("one", "git commit -m 'fix the long thing'"), ("two", "ls")]),
+        );
+        let rows = [
+            " ├ ⢄ git commit -m",
+            " │   'fix the long",
+            " │   thing'  0s",
+            " └ ⢄ ls  0s",
+        ];
+        assert_eq!(
+            texts(&ui.tail()),
+            rows,
+            "a branch's stem runs down its wrapped rows"
         );
     }
 
@@ -2255,16 +2314,19 @@ pub(crate) mod tests {
         for width in [1, 2, 20, 40, 80] {
             for kind in ["shell", "mcp", "agent"] {
                 let mut ui = wide(width);
+                ui.core.open_block("one");
                 let call = call(&ui, "one", kind, command, None);
                 ui.result(&call, &tool("one", exited(Some(0), Some(100)), ""));
                 let label = kind
                     .strip_prefix("shell")
                     .map_or(format!("{kind} "), String::from);
-                assert_eq!(took(&mut ui), [format!("$ {label}{command}  0.1s")]);
+                let done = format!(" └ $ {label}{command}  0.1s");
+                assert_eq!(took(&mut ui), [" ▾ 1 call 0.1s".into(), done.clone()]);
                 ui.calls.push(call);
                 ui.unanswered();
-                let lost = format!("$ {label}{command}  no result: it may have run");
-                assert_eq!(took(&mut ui), [lost]);
+                let lost = format!(" └ $ {label}{command}  no result: it may have run");
+                let header = " ▾ 2 calls 0.1s".into();
+                assert_eq!(took(&mut ui), [header, done.replace('└', "├"), lost]);
             }
         }
     }
@@ -3258,12 +3320,19 @@ pub(crate) mod tests {
             result("b", Some("stdout was empty")),
             result("c", None),
         ];
-        replay(&mut ui, &messages);
+        replay(&mut ui, &messages[..1]);
+        ui.core.open_block("a");
+        for message in &messages[1..] {
+            say(&mut ui, message.clone());
+        }
         let lines = took(&mut ui);
         let line = |command: &str| lines.iter().find(|l| l.starts_with(command)).unwrap();
-        assert!(line("$ a").contains("image/png 1x1, 10 bytes"), "{lines:?}");
-        assert!(line("$ b").contains("no file: stdout was empty"));
-        assert!(!line("$ c").contains("no file"));
+        assert!(
+            line(" ├ $ a").contains("image/png 1x1, 10 bytes"),
+            "{lines:?}"
+        );
+        assert!(line(" ├ $ b").contains("no file: stdout was empty"));
+        assert!(!line(" └ $ c").contains("no file"));
         // A refusal in a conversation that holds files says how to fix it.
         let refused = Error::new("HttpStatus").with(Fact::Status(400));
         finish(&mut ui, Err(refused.clone()), 0);

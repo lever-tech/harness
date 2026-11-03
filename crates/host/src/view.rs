@@ -474,7 +474,7 @@ fn sessions(sessions: &Path, path: &Path) -> Result<Vec<lh_core::command::Choice
             inventory.incompatible.to_string(),
         )));
     }
-    let mut items: Vec<lh_core::command::Choice> = (inventory.entries.iter())
+    let items: Vec<lh_core::command::Choice> = (inventory.entries.iter())
         .map(|entry| {
             let settings = entry.settings.as_ref();
             let name = settings.and_then(|s| s.name.clone());
@@ -503,13 +503,27 @@ fn sessions(sessions: &Path, path: &Path) -> Result<Vec<lh_core::command::Choice
                 current: entry.path == path,
                 running: entry.busy,
                 done: entry.done,
+                depth: entry.id.matches('/').count(),
             }
         })
         .collect();
-    // The sessions that want a reader first: the ones that run, then the
-    // ones that finished unseen; the rest keep the newest first.
-    items.sort_by_key(|item| (!item.running, !item.done));
-    Ok(items)
+    Ok(ranked(items))
+}
+
+/// Each session leads its children, as the inventory lists them. The
+/// sessions that want a reader come first: the ones that run, or whose
+/// children do, then the ones that finished unseen; the rest keep the newest
+/// first.
+fn ranked(items: Vec<lh_core::command::Choice>) -> Vec<lh_core::command::Choice> {
+    let mut trees: Vec<Vec<lh_core::command::Choice>> = Vec::new();
+    for item in items {
+        match trees.last_mut() {
+            Some(tree) if item.depth > 0 => tree.push(item),
+            _ => trees.push(vec![item]),
+        }
+    }
+    trees.sort_by_key(|tree| (!tree.iter().any(|item| item.running), !tree[0].done));
+    trees.concat()
 }
 
 /// The day a session began, `2026-10-04`, in the local time zone, the one
@@ -540,6 +554,30 @@ pub fn date(ms: u64) -> String {
 #[cfg(test)]
 mod choice_tests {
     use super::*;
+
+    #[test]
+    fn sessions_rank_as_trees_and_children_stay_under_their_parent() {
+        let item = |value: &str, running, done| lh_core::command::Choice {
+            value: value.into(),
+            running,
+            done,
+            depth: value.matches('/').count(),
+            ..Default::default()
+        };
+        let items = vec![
+            item("a", false, false),
+            item("b", false, true),
+            item("c", false, false),
+            item("c/y", true, false),
+            item("c/y/z", false, false),
+        ];
+        let values: Vec<_> = ranked(items).into_iter().map(|item| item.value).collect();
+        assert_eq!(
+            values,
+            ["c", "c/y", "c/y/z", "b", "a"],
+            "a running child lifts its tree, and its children stay under it"
+        );
+    }
 
     #[test]
     fn public_choices_refresh_profiles_and_refuse_missing_authority() {

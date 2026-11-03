@@ -5,6 +5,7 @@ use crate::{
     width::columns,
 };
 use lh_core::command::{Aliases, entries};
+use std::collections::BTreeSet;
 
 /// Rows shown at most, the count above them aside.
 pub const ROWS: usize = 8;
@@ -52,10 +53,16 @@ pub struct Pick {
     word: String,
     /// The chosen row, an index into the matches.
     selected: usize,
+    /// The items whose children show, by value: a child folds under its
+    /// parent until the arrows open it.
+    open: BTreeSet<String>,
+    /// Some item has a depth: rows draw the tree.
+    tree: bool,
 }
 impl Pick {
     pub fn new(kind: Kind, head: &str, mut items: Vec<Item>, word: &str) -> Self {
         items.truncate(ITEM_LIMIT);
+        let tree = items.iter().any(|item| item.depth > 0);
         let mut pick = Self {
             kind,
             start: head.len(),
@@ -63,9 +70,71 @@ impl Pick {
             items,
             word: word.into(),
             selected: 0,
+            open: BTreeSet::new(),
+            tree,
         };
+        // The current item is never folded away.
+        let mut at = pick.items.iter().position(|item| item.current);
+        while let Some(parent) = at.and_then(|index| pick.parent(index)) {
+            pick.open.insert(pick.items[parent].value.clone());
+            at = Some(parent);
+        }
         pick.selected = pick.first();
         pick
+    }
+    /// The item `index` stands under, the nearest shallower one before it.
+    fn parent(&self, index: usize) -> Option<usize> {
+        let depth = self.items.get(index)?.depth;
+        (0..index).rev().find(|&at| self.items[at].depth < depth)
+    }
+    fn parents(&self, index: usize) -> bool {
+        (self.items.get(index + 1)).is_some_and(|next| next.depth > self.items[index].depth)
+    }
+    /// What `list.fold` or `list.unfold` does to the choice: the item whose
+    /// children it hides or shows. Folding a child folds its parent. A
+    /// filtered list is flat and folds nothing.
+    fn folding(&self, open: bool) -> Option<usize> {
+        if !self.word.is_empty() {
+            return None;
+        }
+        let index = *self.matches().get(self.selected)?;
+        let shown = self.open.contains(&self.items[index].value);
+        match (open, self.parents(index), shown) {
+            (true, true, false) | (false, true, true) => Some(index),
+            (false, _, _) => self.parent(index),
+            (true, _, _) => None,
+        }
+    }
+    pub fn can_fold(&self, open: bool) -> bool {
+        self.folding(open).is_some()
+    }
+    /// Hide or show the choice's children, keeping the choice on the item
+    /// that folded.
+    pub fn fold(&mut self, open: bool) {
+        let Some(index) = self.folding(open) else {
+            return;
+        };
+        let value = self.items[index].value.clone();
+        match open {
+            true => self.open.insert(value),
+            false => self.open.remove(&value),
+        };
+        let matches = self.matches();
+        self.selected = matches.iter().position(|&at| at == index).unwrap_or(0);
+    }
+    /// The label a row shows: under a tree, indented by depth, and a parent
+    /// marked with the arrow that says whether its children show.
+    fn label(&self, index: usize) -> String {
+        let item = &self.items[index];
+        if !self.tree {
+            return safe(&item.label);
+        }
+        let mark = match self.parents(index) && self.word.is_empty() {
+            false => "  ",
+            true if self.open.contains(&item.value) => "▾ ",
+            true => "▸ ",
+        };
+        format!("{}{mark}{}", "  ".repeat(item.depth), safe(&item.label))
     }
     /// The current item with no filter, else the best match.
     fn first(&self) -> usize {
@@ -78,6 +147,21 @@ impl Pick {
     /// Items whose label or detail holds the word, ignoring case: labels
     /// that start with it first, else in their own order.
     pub fn matches(&self) -> Vec<usize> {
+        if self.word.is_empty() {
+            // Unfiltered, a folded item's children are hidden.
+            let mut folded: Option<usize> = None;
+            return (0..self.items.len())
+                .filter(|&index| {
+                    let depth = self.items[index].depth;
+                    if folded.is_some_and(|at| depth > at) {
+                        return false;
+                    }
+                    folded = (self.parents(index) && !self.open.contains(&self.items[index].value))
+                        .then_some(depth);
+                    true
+                })
+                .collect();
+        }
         let word = self.word.to_lowercase();
         let mut found: Vec<(bool, usize)> = (self.items.iter().enumerate())
             .filter_map(|(index, item)| {
@@ -160,7 +244,10 @@ impl Pick {
                 .iter()
                 .skip(first)
                 .take(shown)
-                .map(|index| self.items[*index].clone())
+                .map(|&index| Item {
+                    label: self.label(index),
+                    ..self.items[index].clone()
+                })
                 .collect(),
         }
     }
@@ -175,7 +262,7 @@ impl Pick {
         let count = format!("{}/{}", matches.len(), self.items.len());
         let labels = matches
             .iter()
-            .map(|&index| columns(&safe(&self.items[index].label)))
+            .map(|&index| columns(&self.label(index)))
             .max()
             .unwrap_or(0);
         let aligned = MARKERS + labels + GAP + DETAIL_MIN <= width;
@@ -196,7 +283,7 @@ impl Pick {
                 (false, false, true) => Line::raw(Style::Accent, format!("{DONE} ")),
                 (false, false, false) => Line::raw(Style::Secondary, "  ".into()),
             };
-            let label = safe(&item.label);
+            let label = self.label(index);
             let pad = match aligned && !item.detail.is_empty() {
                 true => labels - columns(&label),
                 false => 0,
@@ -355,6 +442,42 @@ mod tests {
         let long = vec![item("name", &"d".repeat(200), false)];
         let rows = Pick::new(Kind::Argument, "", long, "").rows(30, 5);
         assert!(rows.iter().all(|row| columns(&row.text()) <= 30));
+    }
+
+    #[test]
+    fn children_fold_under_their_parent_and_the_arrows_turn_them() {
+        let session = |value: &str, depth, current| Item {
+            depth,
+            ..item(value, "", current)
+        };
+        let items = vec![
+            session("a", 0, false),
+            session("a/x", 1, false),
+            session("a/x/y", 2, false),
+            session("b", 0, false),
+            session("c", 0, false),
+            session("c/z", 1, true),
+        ];
+        let mut pick = Pick::new(Kind::Argument, "/session ", items, "");
+        // Children are folded, but never away from the current session.
+        let shown = ["    ▸ a", "      b", "    ▾ c", "› *     c/z", "4/6"];
+        assert_eq!(texts(&pick), shown);
+        assert!(!pick.can_fold(true), "a leaf has nothing to unfold");
+        // Folding a child folds its parent and chooses it.
+        pick.fold(false);
+        assert_eq!(pick.chosen().unwrap().value, "c");
+        assert!(!pick.can_fold(false) && pick.can_fold(true));
+        pick.choose(0);
+        pick.fold(true);
+        let values: Vec<_> = (pick.matches().iter())
+            .map(|&i| pick.items[i].value.as_str())
+            .collect();
+        assert_eq!(values, ["a", "a/x", "b", "c"], "one level at a time");
+        assert_eq!(pick.chosen().unwrap().value, "a");
+        // A filtered list is flat: everything that matches, nothing folds.
+        pick.filter("y");
+        assert_eq!(pick.chosen().unwrap().value, "a/x/y");
+        assert!(!pick.can_fold(false) && !pick.can_fold(true));
     }
 
     #[test]

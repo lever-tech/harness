@@ -440,6 +440,11 @@ export class Transcript {
       case "call": {
         const line = make("div");
         line.className = `lh-call lh-${row.status ?? "done"}`;
+        // A tree item's wrapped rows hang under its text, and a branch's
+        // stem runs down beside them to the next item.
+        const tree = /^ ([├└]) /.exec(textOf(row))?.[1];
+        if (tree) line.classList?.add?.(tree === "├" ? "lh-branch" : "lh-last");
+        if (row.fold) line.classList?.add?.("lh-fold");
         const content = d.createElement(row.fold ? "button" : "span");
         group.callText = content;
         if (row.fold) {

@@ -261,6 +261,7 @@ actions are:
 | `list.up`, `list.down` | A list is open: move its choice |
 | `list.pick` | A list is open: put its choice in the prompt and send it, or run it |
 | `list.fill` | A list is open: put its choice in the prompt without sending it |
+| `list.fold`, `list.unfold` | The session list is open and unfiltered: hide the children of its choice, or of the parent its choice is under; show them |
 | `prompt.send` | Send the prompt, or queue it; an empty prompt interrupts and sends what is queued. Closes a list |
 | `prompt.complete` | Complete a `/` command or a `$` snippet, or list them |
 | `prompt.clear` | The prompt holds text: clear it, so Up brings it back |

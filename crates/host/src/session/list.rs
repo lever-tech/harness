@@ -240,6 +240,9 @@ pub fn inventory(sessions: &Path, limit: usize) -> Result<Inventory> {
         }
         visited += 1;
         match cache::row(id.clone(), path.clone()) {
+            // A finished child is its parent's to read, not the user's: only
+            // a session the user started waits for them.
+            Ok(row) if depth > 0 => result.entries.push(Listing { done: false, ..row }),
             Ok(row) => result.entries.push(row),
             Err(error) if error.name() == "UnsupportedVersion" => result.incompatible += 1,
             Err(_) => result.unavailable += 1,

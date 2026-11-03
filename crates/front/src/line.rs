@@ -387,7 +387,13 @@ impl Line {
                 1,
             );
         }
-        let indent = if leading < width { leading } else { 0 };
+        let tree = stem(&text).filter(|stem| columns(stem) < width);
+        let indent = match tree {
+            Some(stem) => columns(stem),
+            None if leading < width => leading,
+            None => 0,
+        };
+        let style = self.0.first().map_or(Style::Plain, |(style, _)| *style);
         let spans: Vec<usize> = if requested.is_empty() {
             Vec::new()
         } else {
@@ -409,7 +415,10 @@ impl Line {
             }
             index += 1;
             started(index, byte);
-            *current = requested.contains(&index).then(|| self.slice(0..indent));
+            *current = requested.contains(&index).then(|| match tree {
+                Some(stem) => Line::raw(style, stem.into()),
+                None => self.slice(0..indent),
+            });
         };
         let mut used = 0;
         let mut at = first;
@@ -556,6 +565,18 @@ pub fn clip(text: &str, width: usize) -> String {
 /// Token counts: `850`, `1k`, `1.1k`, `12k`, `1200k`. One decimal below
 /// 10k, none from there, and never a trailing `.0`. Never millions: a context
 /// that big still moves in steps of 1k.
+/// What a tree item's wrapped rows hang from: the stem goes on under a
+/// branch, and the last item's rows hang clear, both under the item's text,
+/// two columns past the glyph.
+pub(crate) fn stem(text: &str) -> Option<&'static str> {
+    if text.starts_with(" ├ ") {
+        Some(" │   ")
+    } else if text.starts_with(" └ ") {
+        Some("     ")
+    } else {
+        None
+    }
+}
 pub fn tokens(tokens: u64) -> String {
     if tokens < 1000 {
         return tokens.to_string();
@@ -847,6 +868,27 @@ mod tests {
             visited += 1;
         });
         visited
+    }
+
+    #[test]
+    fn a_tree_items_wrapped_rows_keep_the_stem_under_its_text() {
+        let item = |glyph: &str| {
+            Line::raw(Style::Secondary, glyph.into()).and(Style::Plain, "$ aaa bbb ccc".into())
+        };
+        let rows = |line: Line| line.wrap(10).iter().map(Line::text).collect::<Vec<_>>();
+        assert_eq!(rows(item(" ├ ")), [" ├ $ aaa", " │   bbb", " │   ccc"]);
+        assert_eq!(rows(item(" └ ")), [" └ $ aaa", "     bbb", "     ccc"]);
+        // The stem keeps the glyph's style.
+        assert_eq!(
+            item(" ├ ").wrap(10)[1].0[0],
+            (Style::Secondary, " │   ".into())
+        );
+        // Too narrow for a stem, the row wraps as any other.
+        let narrow: Vec<_> = item(" ├ ").wrap(5).iter().map(Line::text).collect();
+        assert!(
+            narrow.iter().all(|row| !row.starts_with(" │   ")),
+            "{narrow:?}"
+        );
     }
 
     #[test]

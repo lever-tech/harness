@@ -77,7 +77,7 @@ fn seeded(records: &[Record], window: usize) -> Core {
 fn closed_details_keep_only_sources_and_completed_refills_restore_literal_rows() {
     let records = records("printf hello");
     let mut core = seeded(&records, WINDOW_BYTES);
-    let closed = ["go", "", "▸ 1 call · printf hello", "", "answer"];
+    let closed = ["go", "", " ▸ 1 call", "", "answer"];
     assert_eq!(texts(&core), closed);
     assert_eq!(core.groups.len(), 1);
     toggle(&mut core);
@@ -92,14 +92,7 @@ fn closed_details_keep_only_sources_and_completed_refills_restore_literal_rows()
         "descriptor is not completed materialization"
     );
     refill(&mut core, &records);
-    let opened = [
-        "go",
-        "",
-        "▾ 1 call · printf hello",
-        "$ printf hello",
-        "",
-        "answer",
-    ];
+    let opened = ["go", "", " ▾ 1 call", " └ $ printf hello", "", "answer"];
     assert_eq!(texts(&core), opened);
     assert_eq!(
         core.body_bytes,
@@ -147,7 +140,7 @@ fn fragmented_command_details_use_the_same_window_without_retained_copies() {
     let mut core = seeded(&records, 128 * 1024);
     toggle(&mut core);
     refill(&mut core, &records);
-    assert!(texts(&core).iter().any(|row| row.starts_with("▾ 1 call")));
+    assert!(texts(&core).iter().any(|row| row.starts_with(" ▾ 1 call")));
     assert!(core.body_bytes <= core.budget());
     assert!(core.body_metadata <= WINDOW_METADATA);
     assert!(core.body.len() <= WINDOW_ROWS);

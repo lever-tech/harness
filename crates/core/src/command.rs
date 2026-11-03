@@ -13,6 +13,13 @@ pub struct Choice {
     pub current: bool,
     pub running: bool,
     pub done: bool,
+    /// How deep in a tree it stands: a child session is one under its
+    /// parent, and the picker folds it there.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub depth: usize,
+}
+fn is_zero(depth: &usize) -> bool {
+    *depth == 0
 }
 
 /// The keys, then the `/` commands. Each line is one key or group of them and
@@ -42,6 +49,7 @@ ctrl-a, ctrl-e  jump to the line's start or end
 typing /  list the commands, filtered as you type
 tab  complete a / command or $ snippet, or list them
 in a list  typing filters, up and down move, enter picks, tab fills in, esc closes
+left, right  in the session list, fold or unfold a session's children
 commands
 /new [TEXT]  start a new session, named TEXT
 /name [TEXT]  name this session, or clear the name
