@@ -1,7 +1,8 @@
 //! One moved canonical assistant text and a bounded sparse parser index. This
 //! is source scratch, not a second transcript: no rendered rows rest here.
-//! Core still owns spacing between blocks, seam filtering, continuation pieces
-//! and their window. Interior visits do not manufacture an end-of-message flush.
+//! `Core` still owns spacing between blocks, seam filtering, continuation
+//! pieces and their window, and an interior visit never manufactures an
+//! end-of-message flush.
 use crate::{
     line::{Origin, Row, Spacing, Style, safe_borrowed},
     markdown::{Blocks, Checkpoint as MarkdownCheckpoint},
@@ -17,12 +18,12 @@ use std::{mem::size_of, ops::Range};
 
 const CHECKPOINT_ROWS: usize = 256;
 const CHECKPOINT_BYTES: usize = FRAGMENT_BYTES;
-// A raw byte can produce at most one logical row, apart from the final line.
-// Every added mark advances at least one of these two independent strides.
+// A raw byte yields at most one logical row, apart from the final line, and
+// every added mark advances at least one of the two independent strides.
 const MAX_CHECKPOINTS: usize = TEXT_LIMIT / CHECKPOINT_ROWS + TEXT_LIMIT / CHECKPOINT_BYTES + 3;
 
 /// An owner-validated source identity. Equality does not replace checking that
-/// its edit revision is still authoritative before adopting a staged page.
+/// its edit revision is still authoritative before a staged page adopts it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Key {
     pub(crate) revision: [u64; 2],
@@ -31,9 +32,10 @@ pub(crate) struct Key {
 }
 
 /// One logical row. `gap` is Core's pending blank-before-text decision, not a
-/// source row. Feed this through Core's ordinary text/block append path, with
-/// its existing before/after filter and continuation::fragments; never insert
-/// it directly as an uncharged piece or number a second source ordinal.
+/// source row. It goes through Core's ordinary text and block append path, with
+/// its before/after filter and `continuation::fragments`; it never goes in
+/// directly as an uncharged piece, and it never numbers a second source
+/// ordinal.
 pub(crate) struct TextRow {
     pub(crate) row: Row,
     pub(crate) gap: bool,
@@ -53,9 +55,9 @@ struct Checkpoint {
 }
 
 /// At most one of these belongs to a view's active canonical record. Moving
-/// between records/reseeding invalidates it; dropping it frees source AND marks.
-/// Do not Clone it, retain one per historical record, or exempt its allocations
-/// from staging/decoder scratch and the existing metadata allowance.
+/// between records or reseeding invalidates it, and dropping it frees both the
+/// source and the marks. It is not `Clone`: keeping one per historical record
+/// would escape the staging and decoder scratch and the metadata allowance.
 pub(crate) struct TextReplay {
     key: Key,
     text: String,
@@ -68,17 +70,17 @@ pub(crate) struct TextReplay {
     #[cfg(test)]
     counts: Cell<Counts>,
 }
-/// Reserve this much of the EXISTING metadata allowance during construction,
-/// before the first callback can fill staging rows. Replace the reservation
-/// with metadata_bytes() after construction; it is not an added allowance.
+/// This much of the metadata allowance is reserved during construction, before
+/// the first callback can fill staging rows. `metadata_bytes()` replaces the
+/// reservation afterwards, because this is no added allowance.
 pub(crate) const METADATA_LIMIT: usize =
     size_of::<TextReplay>() + MAX_CHECKPOINTS * size_of::<Checkpoint>();
 
 impl TextReplay {
-    /// Index the existing parser once, optionally emitting that initial fold
-    /// directly into a bounded staging Core. Text is MOVED out of the decoded
-    /// record; checkpoint lookahead retains only raw ranges into this String.
-    /// This is the complete text of one message, with no preceding live parser.
+    /// Indexes the parser once over the complete text of one message, with no
+    /// preceding live parser, optionally emitting that initial fold directly
+    /// into a bounded staging `Core`. The text is moved out of the decoded
+    /// record, and checkpoint lookahead keeps only raw ranges into it.
     pub(crate) fn new(
         key: Key,
         text: String,
@@ -92,9 +94,9 @@ impl TextReplay {
         if key.index == u64::MAX || key.source.start > key.source.end {
             return Err(changed());
         }
-        // A decoder may have spare capacity larger than the lawful text. Keep
-        // its allocation in the usual case; never reject a lawful length just
-        // because its producer over-reserved. This conversion drops the spare.
+        // A decoder may leave spare capacity larger than the lawful text: keep
+        // the allocation in the usual case, never reject a lawful length because
+        // its producer over-reserved, and drop the spare in this conversion.
         let text = if text.capacity() > TEXT_LIMIT {
             text.into_boxed_str().into_string()
         } else {
@@ -147,29 +149,33 @@ impl TextReplay {
     pub(crate) fn key(&self) -> Key {
         self.key
     }
-    /// Logical source ordinals, excluding Core's source-less spacing rows.
+    /// The logical source ordinals, excluding Core's source-less spacing rows.
     pub(crate) fn rows(&self) -> u64 {
         self.rows
     }
-    /// Source capacity, not length: charge to the reused decoded-source scratch.
+    /// The source's capacity rather than its length, charged to the reused
+    /// decoded-source scratch.
     pub(crate) fn source_bytes(&self) -> usize {
         self.text.capacity()
     }
-    /// Includes unused checkpoint slots. Add this to the existing metadata
-    /// accounting before retaining/adopting the index; no extra 4 MiB allowance.
+    /// Includes the unused checkpoint slots. This is added to the metadata
+    /// accounting before the index is retained or adopted, and it earns no extra
+    /// 4 MiB allowance.
     pub(crate) fn metadata_bytes(&self) -> usize {
         size_of::<Self>() + self.checkpoints.capacity() * size_of::<Checkpoint>()
     }
-    /// Release all checkpoint storage while returning the original owned text.
-    /// Plain Drop releases both; an Option owner should take/drop it on reset,
-    /// source/revision change, record transition and return-to-latest.
+    /// Releases all checkpoint storage while returning the owned text. Plain
+    /// `Drop` releases both; an `Option` owner takes or drops it on reset, on a
+    /// source or revision change, on a record transition, and on
+    /// return-to-latest.
     pub(crate) fn into_source(self) -> String {
         self.text
     }
-    /// Visit logical ordinals [start,end), restoring the nearest earlier mark.
-    /// A rendered-byte seam inside row R needs R included here; Core then cuts
-    /// that row using its ORIGINAL rendered UTF-8 byte offsets, not raw offsets.
-    /// This has no row vector/window and no fake EOF at an interior boundary.
+    /// Visits the logical ordinals `[start,end)`, restoring the nearest earlier
+    /// mark. A rendered-byte seam inside row R needs R included here, and `Core`
+    /// then cuts that row using its original rendered UTF-8 byte offsets, not
+    /// raw offsets. There is no row vector or window here, and no fake EOF at an
+    /// interior boundary.
     pub(crate) fn visit(
         &self,
         key: Key,
@@ -252,8 +258,8 @@ impl Scan {
             let blank = safe_borrowed(raw).trim().is_empty() && !self.blocks.fenced();
             let rows = self.blocks.push(raw, style)?;
             self.previous = Some(self.offset..end);
-            // len+1 means every real input line, including a final empty line,
-            // was consumed. Only that state is allowed to flush the parser.
+            // len+1 means every real input line, a final empty one included,
+            // was consumed, and only that state may flush the parser.
             self.offset = end + 1;
             #[cfg(test)]
             {
@@ -346,7 +352,6 @@ pub(crate) mod tests {
     fn replay(text: impl Into<String>, style: Style) -> TextReplay {
         TextReplay::new(key(), text.into(), style, None, |_| {}).unwrap()
     }
-    /// Visits exactly row `ordinal`, which must be that literal row.
     fn one(replay: &TextReplay, ordinal: u64, mut check: impl FnMut(TextRow)) {
         let mut count = 0;
         let visited = replay.visit(key(), ordinal..ordinal + 1, |text| {
@@ -357,7 +362,6 @@ pub(crate) mod tests {
         visited.unwrap();
         assert_eq!(count, 1);
     }
-    /// The one continuation piece of row `ordinal` between `start` and `stop`.
     fn piece(replay: &TextReplay, ordinal: u64, start: Option<u64>, stop: Option<u64>) -> Row {
         let mut pieces = Vec::new();
         one(replay, ordinal, |text| {

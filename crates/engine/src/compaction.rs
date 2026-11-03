@@ -1,7 +1,7 @@
 //! Compaction: one summary response without tool execution, then an edit
-//! that only deletes. It keeps the system prompt, the compaction prompt, and
+//! that only deletes. It keeps the system prompt, the compaction prompt and
 //! the summary. Automatic mid-run compaction sends the resume prompt; an
-//! explicit compaction stops unless the user submitted more work.
+//! explicit one stops unless the user submitted more work.
 use crate::{Engine, Run, host::Host, model::log};
 use lh_core::{
     conversation::{Message, Prompt, Role},
@@ -14,9 +14,9 @@ use lh_core::{
 impl Engine {
     /// Compacts once the last response reached `compact_threshold`. `resume`
     /// sends the resume prompt so the run goes on after the summary; without
-    /// it the summary is the run's last word. A failure of the compaction
-    /// itself is reported and the run goes on; it is not retried in this
-    /// run. A cancel or a failed log write stops the run.
+    /// it the summary is the run's last word. A failed compaction is reported,
+    /// not retried in this run, and the run goes on. A cancel or a failed log
+    /// write stops the run.
     ///
     /// Called after a batch, and once at the start of a prompt run: a reply
     /// that ends a run leaves no batch behind it, so the check happens one

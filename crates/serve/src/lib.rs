@@ -1,8 +1,8 @@
-//! `lh serve`: session-qualified browser views over local HTTP or a private
-//! Unix backend for a same-host authenticated TLS proxy.
-//! A persistent browser entry and view of the same local authority as the
-//! terminal. Loopback TCP requires a per-start private-file capability;
-//! external authenticated HTTPS ingress uses the private Unix backend.
+//! `lh serve` gives session-qualified browser views over local HTTP, or over a
+//! private Unix backend for a same-host authenticated TLS proxy. It is a
+//! persistent browser entry into the same local authority the terminal uses.
+//! Loopback TCP requires a per-start private-file capability, and external
+//! authenticated HTTPS ingress uses the private Unix backend.
 #![deny(unreachable_pub, clippy::pub_use)]
 mod http;
 mod local;
@@ -49,14 +49,14 @@ use std::{
 
 /// The port `serve` listens on without `--port`.
 pub const PORT: u16 = 8790;
-/// Maximum whole artifact body; larger artifacts are refused, never clipped.
+/// The maximum whole artifact body. A larger artifact is refused, never clipped.
 const ARTIFACT_LIMIT: usize = 16 * 1024 * 1024;
-/// Transient notes one view keeps for the clients that read after them.
+/// The transient notes one view keeps for the clients that read after them.
 const NOTE_COUNT: usize = 64;
 /// Warnings one view keeps: the authority's own memory, bounded the same way.
 const WARNING_COUNT: usize = 256;
-/// `/`: the capability hop. It carries only the session id, and the script
-/// moves the fragment capability to the session page, which strips it there.
+/// `/` is the capability hop. It carries only the session id, and its script moves
+/// the fragment capability to the session page, which strips it there.
 const BOOT: &str = r#"<!doctype html>
 <html lang="en">
 <meta charset="utf-8">
@@ -69,9 +69,8 @@ const BOOT: &str = r#"<!doctype html>
 </body>
 </html>
 "#;
-/// The page the portable core runs in, at `/s/ID/` and `/s/ID/app.html`: no
-/// inline script and no inline style, so its policy admits only this origin's
-/// files.
+/// The page the portable core runs in, at `/s/ID/` and `/s/ID/app.html`. It has no
+/// inline script and no inline style, so its policy admits only this origin's files.
 const APP_PAGE: &str = "app.html";
 const APP: &str = r#"<!doctype html>
 <html lang="en">
@@ -91,11 +90,11 @@ const APP: &str = r#"<!doctype html>
 </body>
 </html>
 "#;
-/// The meta a page reads to know how it is authorized: a local listener hands
-/// the tab a capability, and a proxy leaves authorization to itself.
+/// The meta a page reads to know how it is authorized: a local listener hands the tab
+/// a capability, and a proxy leaves authorization to itself.
 const ACCESS_META_CAPABILITY: &str = "name=\"lh-access\" content=\"capability\"";
 const ACCESS_META_PROXY: &str = "name=\"lh-access\" content=\"proxy\"";
-/// The browser bundle: the page's controller and the modules it imports, at
+/// The browser bundle: the page's controller and the modules it imports, served at
 /// the origin root so every session's page loads one copy.
 const APP_JS: &str = include_str!("../../../web/app.mjs");
 /// The transcript's painter: logical rows in, elements out.
@@ -105,32 +104,29 @@ const COMPOSER_JS: &str = include_str!("../../../web/composer.mjs");
 /// `/`: the capability hop from the startup link to the session's page.
 const BOOT_JS: &str = include_str!("../../../web/boot.mjs");
 const TRANSPORT_JS: &str = include_str!("../../../web/transport.mjs");
-/// The browser bundle: the C ABI wrapper, the renderer an embedding host
-/// names, and one stylesheet for the page.
+/// The browser bundle holds the C ABI wrapper, the renderer an embedding host names,
+/// and one stylesheet for the page.
 const LH_JS: &str = include_str!("../../../web/lh.mjs");
 const JSON_JS: &str = include_str!("../../../web/json.mjs");
 const LH_CSS: &str = include_str!("../../../web/lh.css");
-/// The WebAssembly client this build embeds: distribution selects a checked
-/// artifact through `LH_WASM`. Only an absent optional local artifact may omit it.
+/// The WebAssembly client this build embeds. Distribution selects a checked artifact
+/// through `LH_WASM`, and only an absent optional local artifact may omit it.
 // One storage owner across bundle hashing and serving, not a const whose
 // materializations can duplicate the complete module in separate codegen units.
 static WASM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/lh.wasm"));
 /// What `/lh.wasm` says when this build carries no client.
 const WASM_ABSENT: &str = "this build of lh serves no WebAssembly client: rebuild with LH_WASM set to a lh-wasm artifact\n";
 
-/// The command aliases a page offers: each alias, to its command.
 fn ui_commands(cfg: &Config) -> std::collections::BTreeMap<String, String> {
     let rows = cfg.ui.commands.rows();
     rows.map(|(alias, name, _)| (alias.to_owned(), name.to_owned()))
         .collect()
 }
-/// Locks `mutex`, taking it even from a holder that panicked.
-/// What one `/` command does here, and whether the client must read the
-/// session again.
+/// What one `/` command does here, and whether the client must read the session again.
 type Run = fn(&mut View, Option<String>) -> Result<bool>;
 /// Every `/` command and what the web client does with it. The grammar is
-/// `command::HELP`; this is the other half, and a test holds the two
-/// together. `prompt` serves new, session, rewind and compact before here.
+/// `command::HELP`, this table is the other half, and a test holds the two together.
+/// `prompt` serves new, session, rewind and compact before here.
 const COMMANDS: &[(&str, Run)] = &[
     ("new", unsupported),
     ("name", name),
@@ -153,11 +149,11 @@ const COMMANDS: &[(&str, Run)] = &[
     ("q", unsupported),
 ];
 
-/// At most eight HTTP session adapters, below the runtime's 32 sessions / 64
-/// clients. Fresh, uncreated session reservations occupy the same slots.
+/// At most eight HTTP session adapters, below the runtime's 32 sessions and 64
+/// clients. A fresh, uncreated session reservation occupies the same slots.
 const VIEW_LIMIT: usize = 8;
 type SharedView = Arc<Mutex<View>>;
-/// An HTTP/cache lookup pin. Publish its release only AFTER dropping the Arc,
+/// An HTTP or cache lookup pin. Its release is published only AFTER the Arc drops,
 /// so maintenance cannot miss the transition to an unpinned cached adapter.
 #[derive(Clone)]
 struct ViewLease {
@@ -190,8 +186,8 @@ impl Views {
         *used = self.used;
         Some(view.clone())
     }
-    /// Return the evicted adapter so its connection closes after unlocking
-    /// the map. Requests and event streams pin their Arc until they end.
+    /// Returns the evicted adapter so its connection closes after the map unlocks.
+    /// Requests and event streams pin their Arc until they end.
     fn insert(&mut self, id: String, view: SharedView) -> Result<Option<SharedView>> {
         let evicted = if self.entries.len() >= VIEW_LIMIT {
             let victim = self
@@ -211,10 +207,10 @@ impl Views {
     }
 }
 
-/// A prepared loopback endpoint. Acquire before applying explicit session
-/// settings, just like Private::bind. Either standard loopback address selects
-/// the port; both families are held before minting an unpredictable origin.
-/// The owned private startup link is removed on drop.
+/// A prepared loopback endpoint, acquired before explicit session settings are
+/// applied, as `Private::bind` is. Either standard loopback address selects the
+/// port, and both families are held before minting an unpredictable origin. The owned
+/// private startup link is removed on drop.
 pub struct Local {
     bound: local::Bound,
     host: String,
@@ -226,7 +222,7 @@ impl Local {
         local_bind(address)?;
         let bound = local::Bound::bind(address.port())?;
         let port = bound.ipv4.local_addr()?.port();
-        // Origin and Bearer entropy are independent, and minted only after
+        // Origin and Bearer entropy are independent, and both are minted only after
         // every available localhost resolver destination is exclusively held.
         let host = local::host(port)?;
         let capability = Arc::new(local::Capability::new()?);
@@ -244,8 +240,8 @@ impl Local {
     }
 }
 
-/// A checked and acquired private ingress backend. Construct it before
-/// applying explicit session changes, so invalid ingress has no log effects.
+/// A checked and acquired private ingress backend. Construct it before explicit
+/// session changes are applied, so invalid ingress has no log effects.
 pub struct Private {
     backend: lh_host::socket::PrivateSocket,
     access: Access,
@@ -260,8 +256,8 @@ impl Private {
     }
 }
 
-/// A persistent listener, not a persistent session execution owner. Selection
-/// belongs to /s/ID/ pages; the bounded map contains only transport adapters.
+/// A persistent listener, not a persistent session execution owner. Selection belongs
+/// to /s/ID/ pages, and the bounded map contains only transport adapters.
 pub struct Serve {
     cfg: Config,
     config_path: PathBuf,
@@ -331,9 +327,9 @@ impl Serve {
         if let Some(view) = lock(&self.views).get(id) {
             return Ok(self.lease(view));
         }
-        // Resolve and load outside the map lock. The startup reservation has
-        // a stable ID even if evicted before its first authenticated use; no
-        // other nonexistent session is invented by a request.
+        // Resolution and loading happen outside the map lock. The startup reservation
+        // has a stable ID even if it is evicted before its first authenticated use, and
+        // no request invents another nonexistent session.
         let path = if id == self.initial {
             self.initial_path.clone()
         } else {
@@ -463,28 +459,28 @@ impl Serve {
             let Some(view) = view else {
                 continue;
             };
-            // A request/stream lease notifies again after releasing this lock
-            // and its pin, so a skipped adapter needs no retry timer.
+            // A request or stream lease notifies again after it releases this lock and
+            // its pin, so a skipped adapter needs no retry timer.
             let Ok(mut state) = view.try_lock() else {
                 continue;
             };
             if let Some(next) = state.expire_recipients() {
                 due = Some(due.map_or(next, |due| due.min(next)));
             }
-            // Seed once, then use the same Watch for busy views with or
-            // without a stream. The worker holds only a Weak while waiting.
+            // This seeds once and then uses the same Watch for busy views with or
+            // without a stream. The worker holds only a Weak while it waits.
             state.watched(&view);
             if state.streams == 0 && !state.busy && Arc::strong_count(&view) == 2 {
-                // Map + this tick only: neither a browser stream/request nor
-                // accepted work needs an attachment. The listener stays up;
-                // a later request opens/autostarts the authority lazily.
+                // Only the map and this tick hold the view: neither a browser stream or
+                // request nor accepted work needs an attachment. The listener stays up,
+                // and a later request opens or autostarts the authority lazily.
                 state.detach();
             }
         }
         due.map(|due| due.saturating_duration_since(self.clock.now()))
     }
-    /// End only transport ownership, never accepted session execution. Wake
-    /// streams too: a local stop Flag need not be the process-global flag.
+    /// Ends only transport ownership, never accepted session execution. It wakes the
+    /// streams too, because a local stop Flag need not be the process-global flag.
     fn shutdown(&self) {
         self.stopped.store(true, Ordering::Release);
         let views: Vec<_> = lock(&self.views)
@@ -500,16 +496,16 @@ impl Serve {
             state.changed.bump();
         }
     }
-    /// Consume the endpoint acquired before any session-setting mutations.
-    /// Print only the private link's pathname, never its secret or URL.
+    /// Consumes the endpoint acquired before any session-setting mutation, and prints
+    /// only the private link's pathname, never its secret or URL.
     pub fn run(self, local: Local) -> Result<()> {
         let _signals = cancel::Signals::install()?;
         local.announce(&mut std::io::stderr())?;
         self.listen(local, &cancel::CANCELLED)
     }
-    /// Private same-user backend for a same-host authenticated TLS proxy.
-    /// CLI must require --socket and --origin together, excluding --bind/port.
-    /// Host and Origin must be forwarded unchanged by the proxy.
+    /// A private same-user backend for a same-host authenticated TLS proxy. The CLI
+    /// must require --socket and --origin together, excluding --bind and port, and the
+    /// proxy must forward Host and Origin unchanged.
     pub fn run_socket(self, private: Private) -> Result<()> {
         let Private { backend, access } = private;
         let listener = http::Listener::Unix(backend.listener.try_clone()?);
@@ -583,8 +579,8 @@ fn web_id(id: &str) -> bool {
 fn page(id: &str) -> String {
     format!("/s/{id}/")
 }
-/// No decoding or normalization: IDs are plain path components, including
-/// PARENT/CHILD IDs. Page paths end in /; actions split from the right.
+/// This decodes and normalizes nothing: IDs are plain path components, including
+/// PARENT/CHILD IDs. A page path ends in /, and an action splits from the right.
 fn selected(path: &str) -> Result<(&str, &str)> {
     let rest = path.strip_prefix("/s/").ok_or(Error::new("NotFound"))?;
     let last = rest.rsplit_once('/').ok_or(Error::new("NotFound"))?;
@@ -606,7 +602,7 @@ fn selected(path: &str) -> Result<(&str, &str)> {
     Ok((id, action))
 }
 
-/// A receiving capability survives a disconnected stream briefly for ACK/reconnect.
+/// A receiving capability survives a disconnected stream briefly, for an ACK or a reconnect.
 const RECIPIENT_GRACE: std::time::Duration = std::time::Duration::from_secs(300);
 struct Recipient {
     client: Client,
@@ -622,8 +618,8 @@ struct ApplicationAck {
     generation: u64,
 }
 
-/// Everything the routes share. One lock: a turn is one at a time, and what
-/// it leaves behind is small.
+/// Everything the routes share. One lock covers it, because a turn runs one at a time
+/// and what it leaves behind is small.
 struct View {
     cfg: Config,
     config_path: PathBuf,
@@ -658,7 +654,6 @@ struct View {
     /// What one of this server's own `/` commands said, for the clients that
     /// read after it. A note is transient, so it is bounded and numbered.
     notes: Vec<(u64, String)>,
-    /// The number of the newest note.
     said: u64,
     /// The streams a browser holds open on this view. An input whose origin
     /// is gone is only claimed while one is reading.
@@ -696,9 +691,9 @@ struct View {
     start: lh_host::client::Start,
 }
 impl View {
-    /// The session at `session`, or a new one under `sessions`; `name` names
-    /// it, else it keeps the one it was given. One with no log starts with
-    /// `cfg`'s shell, else with what the profile's `shell` prints.
+    /// The session at `session`, or a new one under `sessions`. `name` names it, else it
+    /// keeps the one it was given. One with no log starts with `cfg`'s shell, else with
+    /// what the profile's `shell` prints.
     fn new(
         cfg: Config,
         config_path: &Path,
@@ -716,8 +711,8 @@ impl View {
             name,
             settled: None,
             launcher: None,
-            // A session with no log is followed from zero, as the terminal
-            // UI follows one it just made: the guard stays on.
+            // A session with no log is followed from zero, as the terminal UI follows one
+            // it just made, so the guard stays on.
             seen: Some(0),
             owner_facts: None,
             lost: false,
@@ -771,7 +766,7 @@ impl View {
         }
         Ok(server)
     }
-    /// Retire only disconnected capabilities, without acknowledging their offers.
+    /// Retires only disconnected capabilities, without acknowledging their offers.
     /// Native detach re-orphans their input after any in-flight ACK clone ends.
     fn expire_recipients(&mut self) -> Option<std::time::Instant> {
         let now = self.clock.now();
@@ -790,13 +785,13 @@ impl View {
         due
     }
     fn detach(&mut self) {
-        // Drop without ACK: the runtime re-orphans anything not delivered.
+        // The client drops without an ACK, so the runtime re-orphans anything not delivered.
         self.client = None;
         self.status = None;
         self.unwatch();
-        // A new Client replays the native latest-256 warnings, even when
-        // reattaching to the same runtime. Never relabel a retired cache's
-        // warnings with a replacement authority's incarnation.
+        // A new client replays the native latest 256 warnings, even when it reattaches
+        // to the same runtime, and a retired cache's warnings are never relabelled with a
+        // replacement authority's incarnation.
         self.warnings.clear();
         self.returned.clear();
         self.queued.clear();
@@ -830,13 +825,12 @@ impl View {
         }
         Ok(())
     }
-    /// The id of the session it serves.
     fn id(&self) -> String {
         session::id::id(&self.sessions, &self.path)
     }
-    /// Say what a command did, where a client that reads after it sees it.
-    /// A note is not durable, so it is bounded, and every client holds its
-    /// own place in the ones this server has said.
+    /// Says what a command did, where a client that reads after it sees it. A note is
+    /// not durable, so it is bounded, and every client holds its own place in the ones
+    /// this server has said.
     fn note(&mut self, content: &str) {
         self.said += 1;
         self.notes.push((self.said, content.into()));
@@ -844,24 +838,23 @@ impl View {
             self.notes.remove(0);
         }
     }
-    /// Refuse what only a free session can do: one turn at a time.
+    /// Refuses what only a free session can do, because one turn runs at a time.
     fn idle(&self) -> Result<()> {
         match self.busy {
             true => Err(Error::new("Busy")),
             false => Ok(()),
         }
     }
-    /// This server wrote `range` of the log: it has seen it, and following
-    /// goes on from there.
+    /// This server wrote `range` of the log, so it has seen it and following goes on from
+    /// there.
     fn wrote(&mut self, range: std::ops::Range<u64>) {
         self.seen = Some(range.end);
-        // The runtime did not make this change: every view of the session
-        // is told.
+        // The runtime did not make this change, so every view of the session is told.
         if let Some(client) = &self.client {
             let _ = client.wake();
         }
     }
-    /// Refresh metadata from the sole owner, without a physical suffix scan.
+    /// Refreshes metadata from the sole owner, without a physical suffix scan.
     fn follow(&mut self) {
         let Some(client) = &self.client else {
             return;
@@ -887,8 +880,8 @@ impl View {
     fn reread(&mut self) {
         self.follow();
     }
-    /// The settings this server records: its name, profile, effort, and the
-    /// shell the session runs through.
+    /// The settings this server records: its name, profile, effort, and the shell the
+    /// session runs through.
     fn settings(&self) -> Settings {
         view::settings(&self.cfg, self.name.clone(), self.launcher.clone())
     }
@@ -905,18 +898,16 @@ impl View {
             self.note(&note);
         }
     }
-    /// The attached runtime client.
     fn owner(&self) -> Result<&Client> {
         self.client.as_ref().ok_or(Error::new("RuntimeUnavailable"))
     }
-    /// The runtime client, attached now if it is not.
     fn client(&mut self) -> Result<Client> {
         self.connected()?;
         self.owner().cloned()
     }
-    /// Admits `task` as the caller observed the session in `target`. A prompt
-    /// waits for a running turn's next pause, as one typed in the terminal UI
-    /// does; `exact` also holds the caller to the run it observed.
+    /// Admits `task` as the caller observed the session in `target`. A prompt waits
+    /// for a running turn's next pause, as one typed in the terminal UI does, and
+    /// `exact` also holds the caller to the run it observed.
     fn admit(
         &mut self,
         task: Task,
@@ -926,8 +917,8 @@ impl View {
         self.connected()?;
         self.applied();
         self.follow();
-        // This View's mutex excludes all other polls of its Client. Check
-        // the caller's observation after polling, then admit without another
+        // This View's mutex excludes every other poll of its Client, so the caller's
+        // observation is checked after polling and the admission follows without another
         // poll. Non-queuing owner admission atomically rejects a racing run.
         match exact {
             true => self.check_target(target)?,
@@ -956,10 +947,10 @@ impl View {
         }
         Ok(())
     }
-    /// An admission was accepted: what the authority holds now, which every
-    /// client's follower reads by, replaces what it held before.
-    /// A run that already ended stays this view's target until the watch,
-    /// which asks again at once, says so.
+    /// An admission was accepted, so what the authority holds now, which every
+    /// client's follower reads by, replaces what it held before. A run that already
+    /// ended stays this view's target until the watch, which asks again at once, says
+    /// so.
     fn admitted(&mut self, receipt: &lh_host::client::Admission) {
         self.admissions += 1;
         self.applied();
@@ -968,8 +959,8 @@ impl View {
             self.busy = true;
         }
     }
-    /// Ask the common authority without retaining an execution owner. Its
-    /// callbacks never wait on HTTP clients; SSE keeps this view's replay.
+    /// Asks the common authority without retaining an execution owner. Its callbacks
+    /// never wait on HTTP clients, and SSE keeps this view's replay.
     fn applied(&mut self) {
         let Some(client) = self.client.as_ref() else {
             return;
@@ -977,11 +968,11 @@ impl View {
         let status = client.status(self.streams > 0);
         self.apply(status);
     }
-    /// A Client observation has consumed these memory-only events already.
-    /// Drain into the existing bounded store before rejecting obsolete facts;
-    /// ordinary status application then cannot publish the same reply twice.
-    /// Background watch consumption is deferred until this View is locked,
-    /// so a foreground status observes retained older warnings first as well.
+    /// A Client observation has consumed these memory-only events, so they drain
+    /// into the bounded store before obsolete facts are rejected, and status
+    /// application cannot publish the same reply twice. Background watch consumption
+    /// waits until this View is locked, so a foreground status sees retained older
+    /// warnings first.
     fn retain_warnings(&mut self, warnings: &mut Vec<(u64, String)>) -> bool {
         if warnings.is_empty() {
             return false;
@@ -992,7 +983,6 @@ impl View {
         }
         true
     }
-    /// Take what the authority answered, or that it went away.
     fn apply(&mut self, status: Result<lh_host::client::Status>) {
         let mut status = match status {
             Ok(status) => {
@@ -1004,18 +994,18 @@ impl View {
                 self.pending.clear();
                 self.busy = false;
                 self.run = None;
-                // Transport loss is not an observed idle authority. Keep
-                // the last actual target until a successful attach.
+                // Transport loss is not an observed idle authority, so the last actual
+                // target stays until a successful attach.
                 self.detach();
                 return;
             }
         };
         self.retain_warnings(&mut status.warnings);
-        // The whole pending set every time: a client that joined late reads
-        // what waits, and one that answered elsewhere reads the removal.
+        // The whole pending set goes every time: a client that joined late reads what
+        // waits, and one that answered elsewhere reads the removal.
         let (_, _) = Question::replace(&mut self.pending, status.questions);
-        // The whole waiting set every time, as the pending questions are:
-        // a status is what the authority holds now, not a delta.
+        // The whole waiting set goes every time, as the pending questions do, because a
+        // status is what the authority holds at this moment, not a delta.
         self.queued = status.queued;
         for returned in status.returned {
             self.returned.insert(returned.sequence, returned);
@@ -1028,8 +1018,8 @@ impl View {
         if let Some(failure) = &self.failure
             && self.failed != Some(failure.run)
         {
-            // The one thing no file of the session may hold: the words a
-            // refusal or an unwind carried.
+            // This is the one thing no file of the session may hold: the words a refusal
+            // or an unwind carried.
             self.failed = Some(failure.run);
             match &failure.error {
                 Some(error) => {
@@ -1050,7 +1040,7 @@ impl View {
             self.note(&format!("{} not recorded", error.name()));
         }
     }
-    /// Run a `/` command; true when the client must read the session again.
+    /// Runs a `/` command, and answers true when the client must read the session again.
     fn command(&mut self, command: Command) -> Result<bool> {
         let (_, run) = COMMANDS
             .iter()
@@ -1058,9 +1048,9 @@ impl View {
             .ok_or(Error::new("UnknownCommand"))?;
         run(self, command.arg)
     }
-    /// Record the settings the client changed, where they differ from the
-    /// ones this server last read or wrote. A session that does not exist yet,
-    /// or whose log holds nothing yet, keeps them for its first turn.
+    /// Records the settings the client changed, where they differ from the ones this
+    /// server last read or wrote. A session that does not exist yet, or whose log holds
+    /// nothing yet, keeps them for its first turn.
     fn save_settings(&mut self) -> Result<()> {
         let settings = self.settings();
         if !settings.differs(self.settled.as_ref()) {
@@ -1088,9 +1078,9 @@ impl View {
         }
         Ok(())
     }
-    /// Send from `cfg` from now on. Its effort goes through the authority,
-    /// which records it and changes only the effort of the session's frame,
-    /// now or after accepted work.
+    /// Sends from `cfg` from here on. Its effort goes through the authority, which
+    /// records it and changes only the effort of the session's frame, at once or after
+    /// accepted work.
     fn apply_effort(&mut self, mut cfg: Config) -> Result<()> {
         cfg.auto = self.cfg.auto;
         self.follow();
@@ -1124,8 +1114,8 @@ impl View {
         }
         Ok(())
     }
-    /// Drop the last `count` prompts and return the first to this requester.
-    /// Only the count is broadcast; the body belongs to the HTTP completion.
+    /// Drops the last `count` prompts and returns the first to this requester. Only the
+    /// count is broadcast, because the body belongs to the HTTP completion.
     fn rewind(&mut self, count: usize) -> Result<String> {
         self.connected()?;
         let seen = self.seen.ok_or(Error::new("SessionChanged"))?;
@@ -1222,7 +1212,6 @@ fn rewind(serve: &mut View, count: Option<String>) -> Result<String> {
     };
     serve.rewind(count)
 }
-/// `N prompts`, or one.
 fn prompts(count: usize) -> String {
     match count {
         1 => "1 prompt".into(),
@@ -1897,13 +1886,13 @@ impl Changed {
         *lock(&self.version) += 1;
         self.signal.notify_all();
     }
-    /// Wake every waiter without a change: one whose stream ended stops.
+    /// Wakes every waiter without a change, so one whose stream ended stops.
     fn nudge(&self) {
         let _version = lock(&self.version);
         self.signal.notify_all();
     }
-    /// Wait until the version passes `since`, `ended` is set, or `wait`
-    /// passes; true when it changed.
+    /// Waits until the version passes `since`, `ended` is set, or `wait` passes, and
+    /// answers true when it changed.
     fn wait(&self, since: u64, ended: &AtomicBool, wait: std::time::Duration) -> bool {
         let version = lock(&self.version);
         let (version, _) = self
@@ -1916,8 +1905,8 @@ impl Changed {
     }
 }
 /// One browser connection's own reading of the session: its place in the log
-/// and the run's live lines, and what it has already been told. Nothing here
-/// is shared, so two devices each continue from where each of them stopped.
+/// and the run's live lines, and what it has already been told. Nothing is
+/// shared, so two devices each continue from where each stopped.
 struct Reading {
     cursor: Cursor,
     seed: Option<(lh_core::Head, u64, u64)>,
@@ -1930,14 +1919,14 @@ struct Reading {
     said: u64,
     returned: u64,
     control: Option<(String, Option<u64>)>,
-    /// Whether this connection has been told what it is attached to. A
-    /// session that has not begun keeps no log to read, so a fresh view is
-    /// sent once, and not again at every look.
+    /// Whether this connection has been told what it is attached to. A session that has
+    /// not begun keeps no log to read, so a fresh view is sent once, and not again at
+    /// every look.
     started: bool,
     /// The last complete status sent, so idle policy changes are news too.
     status: Option<AuthorityEvent>,
-    /// The session's facts as this connection was last told them: a change
-    /// that no snapshot follows, a browser's `/effort` among them, is news.
+    /// The session's facts as this connection was last told them: a change that no
+    /// snapshot follows, a browser's `/effort` among them, is news.
     facts: Option<AuthorityEvent>,
     settings: Option<AuthorityEvent>,
     recipient: Option<String>,
@@ -1971,9 +1960,9 @@ impl View {
         let header = facts.and_then(|facts| facts.header.as_ref());
         view::launcher(&self.cfg, self.launcher.as_ref(), header.map(|h| &h.shell))
     }
-    /// The session's facts as this server resolved them: what a page's banner
-    /// and its colour tokens read. It follows the snapshot, and says the same
-    /// thing on every connection.
+    /// The session's facts as this server resolved them: what a page's banner and its
+    /// colour tokens read. It follows the snapshot and says the same thing on every
+    /// connection.
     fn facts(&self) -> AuthorityEvent {
         AuthorityEvent::Meta {
             facts: view::banner(
@@ -1986,14 +1975,13 @@ impl View {
             auto: self.cfg.auto,
         }
     }
-    /// What one browser connection reads next, written in the authority's
-    /// wire. A frame and a trace carry what no view may see.
+    /// What one browser connection reads next, written in the authority's wire. A frame
+    /// and a trace carry what no view may see.
     fn frames(&mut self, reading: &mut Reading) -> Result<Vec<Vec<u8>>> {
         let pieces = self.reading(reading)?;
         let status = self.status();
         let mut out = Vec::new();
-        // The facts go out right after a snapshot; between snapshots, when
-        // they changed.
+        // The facts go out right after a snapshot, and between snapshots when they changed.
         let mut reset = false;
         for (resume, event) in &pieces {
             let id = resume.as_ref().map(Cursor::id);
@@ -2043,7 +2031,7 @@ impl View {
         }
         Ok(out)
     }
-    /// What the authority holds right now, as one status.
+    /// What the authority holds at this moment, as one status.
     fn status(&self) -> AuthorityEvent {
         AuthorityEvent::Status {
             incarnation: self
@@ -2067,10 +2055,9 @@ impl View {
             log_failed: self.log_failed,
         }
     }
-    /// What one browser connection reads next: the session again from its
-    /// bounded tail, or the records and live lines it has not read, and then
-    /// the little that no file of the session holds. Each piece carries the
-    /// cursor that resumes after it.
+    /// What one browser connection reads next: the session again from its bounded tail,
+    /// or the records and live lines it has not read, and then the little that no file of
+    /// the session holds. Each piece carries the cursor that resumes after it.
     fn reading(&mut self, reading: &mut Reading) -> Result<Vec<(Option<Cursor>, AuthorityEvent)>> {
         let Some(incarnation) = self
             .client
@@ -2079,8 +2066,8 @@ impl View {
         else {
             return Ok(Vec::new());
         };
-        // The authority and run this client may control, before the records
-        // that belong to it: an admission is not a thing the log holds.
+        // The authority and run this client may control come before the records that
+        // belong to it, because an admission is not a thing the log holds.
         let now = (incarnation.clone(), self.run);
         let mut out = Vec::new();
         if reading.control.is_some() && reading.control.as_ref() != Some(&now) {
@@ -2093,20 +2080,20 @@ impl View {
                 },
             ));
         }
-        // A client told the session before it began reads it from its
-        // start, as a fresh one reads what follows the head.
+        // A client that was told the session before it began reads it from its start, as
+        // a fresh one reads what follows the head.
         if reading.cursor.incarnation.is_empty() || (reading.cursor.log == 0 && !reading.started) {
             out.extend(self.snapshot(reading, &incarnation, false)?);
         } else if reading.cursor.incarnation != incarnation {
-            // The log survives a runtime replacement, but its live lines
-            // and upstream warning sequences belong to that incarnation.
+            // The log survives a runtime replacement, but its live lines and upstream
+            // warning sequences belong to that incarnation.
             reading.cursor.incarnation = incarnation.clone();
             reading.cursor.run = 0;
             reading.cursor.live = 0;
             reading.warned = 0;
         }
-        // A client that joins mid-turn reads the session's tail and then
-        // the part of the reply the turn has not recorded yet.
+        // A client that joins mid-turn reads the session's tail and then the part of the
+        // reply the turn has not recorded yet.
         if reading.seed.is_some() {
             out.extend(self.materialize(reading, &incarnation)?);
         }
@@ -2122,9 +2109,9 @@ impl View {
             return Ok(out);
         }
         out.extend(self.notices(reading, &incarnation));
-        // The exact authority and run this client may control, at the log
-        // length it has now read: never a permission grant. A settings change
-        // is no news for the target, so it brings no frame of its own.
+        // The exact authority and run this client may control, at the log length it has
+        // read so far: never a permission grant. A settings change is no news for the
+        // target, so it brings no frame of its own.
         let spoke = (out.iter()).any(|piece| {
             !matches!(
                 piece.1,
@@ -2150,15 +2137,15 @@ impl View {
         incarnation: &str,
     ) -> Vec<(Option<Cursor>, AuthorityEvent)> {
         let mut out = Vec::new();
-        // Question IDs restart with the authority, independently of the log
-        // cursor or a document reset. Never deduplicate B's call against A's,
-        // or label A's vanished question as a resolution from B.
+        // Question IDs restart with the authority, independently of the log cursor or a
+        // document reset, so B's call is never deduplicated against A's, and A's vanished
+        // question is never labelled as a resolution from B.
         if reading.questions_incarnation != incarnation {
             reading.questions.clear();
             reading.questions_incarnation = incarnation.to_owned();
         }
-        // The approvals this client has not been told about, then the ones
-        // that went away: a browser shows a call and its resolution by id.
+        // The approvals this client has not been told about come first, then the ones that
+        // went away, because a browser shows a call and its resolution by id.
         let (resolved, added) = Question::replace(
             &mut reading.questions,
             self.pending.values().cloned().collect(),
@@ -2230,9 +2217,9 @@ impl View {
         }
         out
     }
-    /// The next chunk of records and live lines this connection has not
-    /// read, in the one order the runtime keeps. A log that no longer goes
-    /// on from what it read sends it back to the snapshot head.
+    /// The next chunk of records and live lines this connection has not read, in the one
+    /// order the runtime keeps. A log that no longer goes on from what it read sends it
+    /// back to the snapshot head.
     fn advance(
         &mut self,
         reading: &mut Reading,
@@ -2290,9 +2277,9 @@ impl View {
             (next.log, next.run, next.live);
         Ok(out)
     }
-    /// Take the settings another view recorded, and tell the client reading
-    /// now: the log holds the record, and this saves it reading again for what
-    /// the session calls itself.
+    /// Takes the settings another view recorded and tells the client reading now: the
+    /// log holds the record, and this saves the client reading again for what the session
+    /// calls itself.
     fn took_settings(
         &mut self,
         out: &mut Vec<(Option<Cursor>, AuthorityEvent)>,
@@ -2307,18 +2294,18 @@ impl View {
             ));
         }
     }
-    /// Read the session again from the bounded tail a fresh view keeps: a
-    /// client with no cursor, one this server did not write, and one whose
-    /// log no longer goes on from what it had read. `reset` replaces what the
-    /// client showed, so only a client that had a place is told to.
+    /// Reads the session again from the bounded tail a fresh view keeps: for a client
+    /// with no cursor, one this server did not write, and one whose log no longer goes on
+    /// from what it had read. `reset` replaces what the client showed, so only a client
+    /// that had a place is told to.
     fn snapshot(
         &mut self,
         reading: &mut Reading,
         incarnation: &str,
         reset: bool,
     ) -> Result<Vec<(Option<Cursor>, AuthorityEvent)>> {
-        // Compare before replacing the cursor. A same-authority snapshot
-        // keeps warning progress; an explicit reset below keeps its existing
+        // The comparison happens before the cursor is replaced: a same-authority
+        // snapshot keeps warning progress, and an explicit reset below keeps its existing
         // suppression rule, with the retained warnings sent in Status.
         if reading.cursor.incarnation != incarnation {
             reading.warned = 0;
@@ -2328,7 +2315,7 @@ impl View {
             ..Cursor::default()
         };
         if reset {
-            // What this connection was told is replaced with the session.
+            // What this connection was told is replaced with the session itself.
             reading.questions.clear();
             reading.control = None;
 
@@ -2345,14 +2332,14 @@ impl View {
         }
         self.owner_facts = Some(start.facts);
         let head = start.head;
-        // No resumable cursor or control boundary until every continuation is
-        // materialized. A disconnect mid-seed starts from a fresh descriptor.
+        // There is no resumable cursor or control boundary until every continuation is
+        // materialized, so a disconnect mid-seed starts from a fresh descriptor.
         reading.seed = Some((head, 0, 0));
         self.begins(reading, reset)
     }
-    /// Tell a client what it is attached to: the first time, and whenever
-    /// what it showed is replaced. A session with no log to read is looked at
-    /// again and again, so only a client that has not been told is.
+    /// Tells a client what it is attached to: the first time, and whenever what it showed
+    /// is replaced. A session with no log to read is looked at again and again, so only a
+    /// client that has not been told is.
     fn begins(
         &mut self,
         reading: &mut Reading,
@@ -2381,9 +2368,9 @@ impl View {
             ),
         ])
     }
-    /// The bounded state a client starts from: the authority it is attached
-    /// to, the run, the log boundary this server has read, whether a turn
-    /// still runs, and where this connection's own reading stopped.
+    /// The bounded state a client starts from: the authority it is attached to, the run,
+    /// the log boundary this server has read, whether a turn still runs, and where this
+    /// connection's own reading stopped.
     fn bounded(&self, reading: &Reading) -> Result<Snapshot> {
         Ok(Snapshot {
             incarnation: reading.cursor.incarnation.clone(),
@@ -2402,7 +2389,7 @@ impl View {
                 .clone(),
         })
     }
-    /// At most 2 MiB of payload per service step; giant records carry exact
+    /// At most 2 MiB of payload per service step: giant records carry exact
     /// continuations, never an oversized event or a hidden full-tail read.
     fn materialize(
         &mut self,
@@ -2415,8 +2402,8 @@ impl View {
             if *index == head.records {
                 reading.cursor.log = head.end;
                 self.seen = Some(self.seen.unwrap_or(0).max(head.end));
-                // The head is the owner's newer word on the log's end than
-                // a status it answered before.
+                // The head is the owner's newer word on the log's end than a status it
+                // answered before.
                 if let Some(status) = &mut self.status {
                     status.seen = status.seen.max(Some(head.end));
                 }
@@ -2451,9 +2438,9 @@ impl View {
 }
 /// How long a stream waits with nothing to send before it says lh is there.
 const PING: std::time::Duration = std::time::Duration::from_secs(25);
-/// Read the session for one connection until it goes away. A client that
-/// reconnects itself sends the id of the last event it read; one that opens
-/// the stream afresh says where from, or nowhere.
+/// Reads the session for one connection until it goes away. A client that reconnects
+/// sends the id of the last event it read, and one that opens the stream afresh says
+/// where from, or nowhere.
 fn watch(
     serve: &Arc<Mutex<View>>,
     request: &http::Request,
@@ -2465,13 +2452,13 @@ fn watch(
             .header("last-event-id")
             .or_else(|| request.query("from")),
     )?);
-    // While the stream is open the view keeps its attachment: the listener
-    // detaches only views nothing holds.
+    // While the stream is open the view keeps its attachment, because the listener
+    // detaches only views that nothing holds.
     reading.recipient = request.header("x-lh-view").map(str::to_owned);
     let pinned = Pinned::hold(serve, reading.recipient.as_deref())?;
     let changed = lock(serve).changed.clone();
-    // A browser sends nothing more on its stream, so input there means it
-    // went away: that ends this stream's wait, and only its own.
+    // A browser sends nothing more on its stream, so input there means it went away,
+    // which ends this stream's wait and only its own.
     let ended = AtomicBool::new(false);
     let done = Wake::new()?;
     let fd = stream.as_raw_fd();
@@ -2537,7 +2524,7 @@ fn stream_view(
         if reading.more {
             continue;
         }
-        // Wait, outside the view's lock, until the view changes.
+        // The stream waits outside the view's lock until the view changes.
         if !changed.wait(since, ended, PING) && !ended.load(Ordering::Acquire) {
             // Nothing new for a while: the client must know lh is there.
             stream.write_all(b": ping\n\n")?;
@@ -2547,8 +2534,8 @@ fn stream_view(
 }
 impl Drop for View {
     fn drop(&mut self) {
-        // A weak worker still owns its Client while blocked; explicitly close
-        // it when eviction drops the adapter, rather than waiting for WATCH.
+        // A weak worker still owns its Client while it is blocked, so it is closed
+        // explicitly when eviction drops the adapter, rather than waiting for WATCH.
         self.unwatch();
     }
 }
@@ -2600,8 +2587,8 @@ impl View {
         }
     }
 }
-/// Upgrade only while folding, never across the blocking owner wait. Release
-/// the internal pin before notifying maintenance, including stale/error paths.
+/// Upgrades only while folding, never across the blocking owner wait. The internal pin
+/// is released before maintenance is notified, including on stale and error paths.
 fn watching(
     weak: &std::sync::Weak<Mutex<View>>,
     watch: &Arc<Client>,
@@ -2635,9 +2622,9 @@ fn watching(
             wake: wake.clone(),
         };
         let mut view = lock(&serve);
-        // The raw reply has consumed nothing. Serialize observation with
-        // foreground status application, fencing both the exact Client and
-        // authority before touching any cursor, offer or observed run.
+        // The raw reply has consumed nothing, so observation is serialized with
+        // foreground status application, fencing both the exact client and the authority
+        // before any cursor, offer or observed run is touched.
         let attached = view
             .client
             .as_ref()
@@ -2649,8 +2636,8 @@ fn watching(
                 if !ended && view.admissions == before && *version != since {
                     watch.observe_status(status);
                 } else {
-                    // Same-client retired/admission-obsolete replies may
-                    // salvage warnings, never regress run/offered metadata.
+                    // A same-client retired or admission-obsolete reply may salvage
+                    // warnings, but it never regresses run or offered metadata.
                     watch.observe_warnings(status);
                 }
                 changed = view.retain_warnings(&mut status.warnings);
@@ -2691,7 +2678,7 @@ fn watching(
         }
     }
 }
-/// A request changed what this server holds: the streams read it now.
+/// A request changed what this server holds, so the streams read it now.
 fn woken(view: &Arc<Mutex<View>>) {
     let view = lock(view);
     view.changed.bump();
@@ -2700,8 +2687,8 @@ fn woken(view: &Arc<Mutex<View>>) {
     }
 }
 
-/// Public argument choices use the same native host builders. The browser's
-/// existing profile boundary is an allowlist, never a second row formatter.
+/// Public argument choices use the same native host builders. The browser's existing
+/// profile boundary is an allowlist, never a second row formatter.
 fn choices(serve: &SharedView, name: &str, stream: &mut Stream) -> Result<()> {
     let mut serve = lock(serve);
     serve.connected()?;
@@ -2716,8 +2703,8 @@ fn choices(serve: &SharedView, name: &str, stream: &mut Stream) -> Result<()> {
     } = &mut *serve;
     let mut rows = view::choices(cfg, config_path, sessions, path, client.as_ref(), name)?;
     if name == "session" {
-        // Choice rows intentionally contain no private settings. One separately
-        // bounded metadata pass retains the established public profile filter.
+        // Choice rows intentionally contain no private settings, and one separately
+        // bounded metadata pass keeps the established public profile filter.
         let allowed = file::missing(session::list::inventory(sessions, 64))?;
         rows.retain(|row| {
             web_id(&row.value)
@@ -2763,8 +2750,8 @@ fn prompt(
         );
     }
     let mut serve = lock(serve);
-    // Help and a fresh name need no attachment. Commands with execution/log
-    // preconditions must observe the authority even if this adapter was idle.
+    // Help and a fresh name need no attachment, but a command with execution or log
+    // preconditions must observe the authority even when this adapter was idle.
     if parsed.as_ref().is_some_and(|command| {
         !matches!(command.name, "help" | "q" | "profile")
             && (command.name != "name" || serve.path.exists() || serve.busy)
@@ -2778,9 +2765,9 @@ fn prompt(
             let target = asked.target.as_ref().ok_or(Error::new("InvalidArgument"))?;
             serve.check_target(target)?;
             serve.idle()?;
-            // A different browser may have advanced this adapter. Require
-            // equality with the caller's observation, then retain rewind's
-            // own writer/log checks rather than substituting that newer seen.
+            // A different browser may have advanced this adapter, so this requires
+            // equality with the caller's observation and then keeps rewind's own writer and
+            // log checks rather than substituting that newer seen.
             if serve.seen != Some(target.seen) {
                 return Err(Error::new("SessionChanged"));
             }
@@ -2827,8 +2814,8 @@ fn prompt(
             "seen": serve.seen.unwrap_or(0)}),
     )
 }
-/// Deferred destination identity. Public Record reads, never private Frame or
-/// Message, supply the scratch; no full record or link is cached by this view.
+/// Deferred destination identity. Public Record reads, never private Frame or Message,
+/// supply the scratch, and this view caches no full record or link.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SourceLink {
@@ -2919,9 +2906,8 @@ fn cancel(serve: &Arc<Mutex<View>>, target: Target, stream: &mut Stream) -> Resu
     };
     http::json(stream, 200, &json!({"ok": running, "children": children}))
 }
-/// `GET /artifact/NAME`: what a call's output was saved as, in this session.
-/// Only the names lh gives its own files are served, so no request can reach
-/// another file.
+/// `GET /artifact/NAME`: what a call's output was saved as, in this session. Only the
+/// names lh gives its own files are served, so no request can reach another file.
 fn artifact(serve: &Arc<Mutex<View>>, name: &str, stream: &mut Stream) -> Result<()> {
     let number = name
         .strip_prefix("tool-")
@@ -2951,7 +2937,6 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    /// A browser adapter without a runtime or network connection.
     fn offline_view(dir: &Path) -> View {
         let config_path = dir.join("config.json");
         write(
@@ -2981,7 +2966,6 @@ mod tests {
         cfg.shell = Some(vec!["/bin/sh".into(), "-c".into()].try_into().unwrap());
         cfg
     }
-    /// `path`'s log, begun with `cfg`'s header and frame.
     fn begun(path: &Path, cfg: &Config) -> session::Session {
         let (mut log, _) = session::Session::open(path).unwrap();
         let shell = vec!["/bin/sh".into(), "-c".into()].try_into().unwrap();
@@ -2993,21 +2977,17 @@ mod tests {
             .unwrap();
         log
     }
-    /// A portable browser view of `width` by `height` cells.
     fn browser(width: u16, height: u16) -> lh_front::View {
         let size = lh_front::Size { width, height };
         lh_front::View::new(Default::default(), Default::default(), size)
     }
-    /// How many rows of the browser's window read exactly `text`.
     fn shown(browser: &lh_front::View, text: &str) -> usize {
         let window = browser.core.window();
         window.iter().filter(|row| row.text() == text).count()
     }
-    /// `event` as it reaches a page: through the wire and back.
     fn rewired(event: AuthorityEvent) -> AuthorityEvent {
         json::parse(&json::encode(&event, FRAME).unwrap()).unwrap()
     }
-    /// Every table cell of `browser`'s window.
     fn cells(browser: &lh_front::View) -> impl Iterator<Item = &lh_front::line::Cell> {
         let rows = browser.core.window().iter();
         rows.filter_map(|row| match &row.kind {
@@ -3016,7 +2996,6 @@ mod tests {
         })
         .flatten()
     }
-    /// Fold every display record `seed` names into `core`.
     fn seeded(client: &Client, seed: &mut lh_core::projection::Seed, core: &mut lh_front::Core) {
         while let Some((index, offset)) = seed.pending() {
             let fragment = (client.display_fragment(seed.head.revision, index, offset)).unwrap();
@@ -3026,19 +3005,16 @@ mod tests {
             }
         }
     }
-    /// Attach `view` and give it a fresh owner watch.
     fn watched(view: &mut View) -> Arc<Client> {
         view.connected().unwrap();
         let watch = Arc::new(view.client.as_ref().unwrap().watcher());
         view.watch = Some(watch.clone());
         watch
     }
-    /// Another view's client of `state`'s session.
     fn terminal(state: &View) -> Client {
         let (cfg, clock) = (&state.cfg, state.clock.clone());
         Client::open(cfg, &state.path, &state.sessions, None, clock, state.start).unwrap()
     }
-    /// Yield until `done` holds, failing with `what` after HANG.
     fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
         let deadline = Instant::now() + HANG;
         while !done() {
@@ -3046,22 +3022,18 @@ mod tests {
             thread::yield_now();
         }
     }
-    /// Whether a runtime is attached under `dir`.
     fn runtime(dir: &Path) -> bool {
         lh_host::client::socket_path(dir).unwrap().exists()
     }
-    /// No runtime attached and no session written under `dir`.
     fn inert(dir: &Path) {
         assert!(!runtime(dir));
         assert_eq!(std::fs::read_dir(dir.join("sessions")).unwrap().count(), 0);
     }
-    /// Reserve enough fresh views to evict every unpinned one.
     fn fill(server: &Serve) {
         for _ in 0..VIEW_LIMIT {
             server.reserve(None, None).unwrap();
         }
     }
-    /// The bearer header of a local access.
     fn capability(access: &Access) -> String {
         let Access::Local { capability, .. } = access else {
             unreachable!()
@@ -3084,7 +3056,6 @@ mod tests {
         let tmp = tempdir();
         let mut serve = offline_view(tmp.path());
         let mut reading = Reading::new(Cursor::default());
-        // The page's key and command map, then the status.
         assert_eq!(serve.frames(&mut reading).unwrap().len(), 2);
         assert!(serve.frames(&mut reading).unwrap().is_empty());
         serve.warming = lh_core::warming::Status {
@@ -3103,7 +3074,6 @@ mod tests {
             if warming == serve.warming)
         );
         assert!(serve.frames(&mut reading).unwrap().is_empty());
-        // `/cache` attaches and reports the owner's warming.
         cache(&mut serve, None).unwrap();
         let expected = lh_front::state::cache_diagnostic(
             &serve.warming,
@@ -3212,7 +3182,6 @@ mod tests {
         let tmp = tempdir();
         let mut serve = offline_view(tmp.path());
         let mut log = begun(&serve.path, &serve.cfg);
-        // The view's own settings: attaching writes nothing.
         log.append(Record::Settings(serve.settings())).unwrap();
         log.append(said("FIRST PROMPT")).unwrap();
         let dense = "dense history\n".repeat(TEXT_LIMIT / 14);
@@ -3440,7 +3409,6 @@ mod tests {
         peer.finish();
     }
 
-    /// A server on a loopback port, and the flag that stops it.
     struct Server {
         port: u16,
         authorization: String,
@@ -3448,7 +3416,6 @@ mod tests {
         id: String,
         stop: Arc<cancel::Flag>,
         dir: PathBuf,
-        /// The clock the server and its turn share: a test moves it.
         clock: Clock,
         /// The offset the last event stream ended at: the next one resumes
         /// there, as the client does with the id of the last event it read.
@@ -3457,7 +3424,6 @@ mod tests {
         view: std::sync::Weak<Mutex<View>>,
     }
     impl Server {
-        /// One request: its status, and its body.
         fn request(&self, method: &str, path: &str, body: Option<&str>) -> (u16, Value) {
             let mut body = body.unwrap_or("").to_owned();
             let path = self.scoped(path);
@@ -3494,7 +3460,6 @@ mod tests {
                 format!("/s/{}{path}", self.id)
             }
         }
-        /// A request as written: the client's content type is part of it.
         fn raw(&self, request: &str) -> (u16, Value) {
             let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
             stream.set_read_timeout(Some(HANG)).unwrap();
@@ -3511,8 +3476,6 @@ mod tests {
             let status = head.split(' ').nth(1).unwrap().parse().unwrap();
             (status, serde_json::from_str(body).unwrap_or(Value::Null))
         }
-        /// A turn the browser prompts, answering each approval it reads
-        /// with `answer`.
         fn prompted(&self, text: &str, mut answer: impl FnMut(&Value)) -> Vec<Value> {
             let open = || assert_eq!(self.prompt(text).0, 200);
             let act = |events: &[Value]| {
@@ -3522,14 +3485,12 @@ mod tests {
             };
             self.events(open, act, ended)
         }
-        /// A prompt as a page posts it.
         fn prompt(&self, text: &str) -> (u16, Value) {
             self.post("/prompt", &json!({ "text": text }))
         }
         fn post(&self, path: &str, body: &Value) -> (u16, Value) {
             self.request("POST", path, Some(&body.to_string()))
         }
-        /// The stream from where the last one ended, with `headers`.
         fn opened(&self, headers: &str) -> String {
             let (id, at, host) = (&self.id, self.at.borrow(), &self.host);
             format!("GET /s/{id}/view?from={at} HTTP/1.1\r\nhost: {host}\r\n{headers}\r\n")
@@ -3635,14 +3596,12 @@ mod tests {
             }
             events
         }
-        /// The session this server serves.
         fn session(&self) -> PathBuf {
             self.dir.join("sessions").join(&self.id)
         }
         fn observation(&self) -> Value {
             view_state(&self.view.upgrade().expect("selected fixture view"))
         }
-        /// A fresh receiving capability.
         fn recipient(&self) -> String {
             let (status, answer) = self.request("POST", "/receive", Some("null"));
             assert_eq!(status, 200, "{answer}");
@@ -3671,7 +3630,6 @@ mod tests {
             )
             .unwrap()
         }
-        /// The records of that session.
         fn log(&self) -> Vec<Value> {
             records(&self.session().join("conversation.jsonl"))
         }
@@ -3681,11 +3639,9 @@ mod tests {
             self.stop.store(true, Ordering::Relaxed);
         }
     }
-    /// `dir/config.json` sending to `url` with `model`, as a file edit.
     fn remade(dir: &Path, url: &str, policy: Value, model: &str) {
         remade_wire(dir, url, policy, model, None);
     }
-    /// `remade` with the provider protocol named, for the wire a test needs.
     fn remade_wire(dir: &Path, url: &str, policy: Value, model: &str, wire: Option<&str>) {
         let mut config = config(json!({
             "allow_http": true,
@@ -3701,12 +3657,10 @@ mod tests {
         }
         write(&dir.join("config.json"), config);
     }
-    /// `dir/config.json` sending to `url`, and a server over `dir`.
     fn server(dir: &Path, url: &str, policy: Value) -> Server {
         remade(dir, url, policy, "fixture");
         listen(dir)
     }
-    /// A server over the `dir/config.json` already written.
     fn listen(dir: &Path) -> Server {
         let path = dir.join("config.json");
         let cfg = loaded(&path);
@@ -3734,34 +3688,28 @@ mod tests {
             view,
         }
     }
-    /// An answer to the question `event` names.
     fn answer(event: &Value, choice: &str) -> Value {
         let (incarnation, run, id) = (&event["incarnation"], &event["run"], &event["id"]);
         json!({"incarnation": incarnation, "run": run, "id": id, "choice": choice})
     }
-    /// The run an approval or control `event` names, as a cancel targets it.
     fn run_of(event: &Value) -> Value {
         json!({"incarnation": event["incarnation"], "run": event["run"]})
     }
-    /// The control identity of an observed `state`, as a page targets it.
     fn target(state: &Value) -> Value {
         let (incarnation, run, seen) = (&state["incarnation"], &state["run"], &state["seen"]);
         json!({"incarnation": incarnation, "run": run, "seen": seen})
     }
 
-    /// A listener's entry whose provider is unreachable.
     fn offline() -> (lh_testkit::TempDir, Serve) {
         let tmp = tempdir();
         let server = entry(tmp.path(), "http://127.0.0.1:1");
         (tmp, server)
     }
-    /// A listener's entry whose provider replies `replies`.
     fn entered(replies: Vec<Vec<u8>>) -> (lh_testkit::TempDir, Peer, Serve) {
         let (tmp, peer) = (tempdir(), Peer::start(replies));
         let server = entry(tmp.path(), &peer.url);
         (tmp, peer, server)
     }
-    /// A served session whose provider replies `replies`, under `policy`.
     fn served(replies: Vec<Vec<u8>>, policy: Value) -> (lh_testkit::TempDir, Peer, Server) {
         let (tmp, peer) = (tempdir(), Peer::start(replies));
         let server = server(tmp.path(), &peer.url, policy);
@@ -3771,19 +3719,16 @@ mod tests {
         remade(dir, url, json!({}), "fixture");
         fresh_entry(dir)
     }
-    /// A listener's entry over the `dir/config.json` already written.
     fn fresh_entry(dir: &Path) -> Serve {
         let path = dir.join("config.json");
         let cfg = loaded(&path);
         let (sessions, clock) = (dir.join("sessions"), Clock::test(None));
         Serve::new(cfg, &path, &sessions, None, None, clock, lh_runtime::START).unwrap()
     }
-    /// A local, authorized request through the real router.
     fn send(server: &Serve, method: &str, path: &str, payload: Option<Value>) -> (u16, Value) {
         let (status, body, _) = exchange(server, &Access::local(), method, path, payload);
         (status, body)
     }
-    /// The real receiving route, without changing legacy stream fixtures.
     fn receiving(server: &Serve, access: &Access, requested: Option<&str>) -> String {
         let (status, answer, _) = exchange(
             server,
@@ -4193,7 +4138,6 @@ mod tests {
         client.observe_status(&mut status);
         status
     }
-    /// The warning notices `view` publishes to `reading`.
     fn noticed(view: &View, reading: &mut Reading, incarnation: &str) -> Vec<(u64, String)> {
         let notices = view.notices(reading, incarnation).into_iter();
         let notice = |(_, event)| match event {
@@ -4840,18 +4784,15 @@ mod tests {
             !state.busy
         });
     }
-    /// Wait until `client`'s authority runs nothing.
     fn wait_stopped(client: &Client) {
         wait_for("the run did not stop", || {
             client.status(true).unwrap().busy.is_none()
         });
     }
-    /// Wait until `run` of `client`'s authority completes.
     fn completed(client: &Client, run: u64) {
         let outcome = wait_finished(client, run).outcome;
         assert_eq!(outcome, Some(lh_core::record::Outcome::Completed));
     }
-    /// Admit `text` as a prompt to `view`, observing it first.
     fn admitted(view: &mut View, text: &str) -> lh_host::client::Admission {
         let target = observed(view);
         view.admit(Task::Prompt(text.into()), &target, false)
@@ -4879,7 +4820,6 @@ mod tests {
         assert_eq!(returned.len(), 1);
         returned.remove(0)
     }
-    /// The frames one browser connection reads, decoded.
     fn read(state: &mut View, reading: &mut Reading) -> Vec<Value> {
         state
             .frames(reading)
@@ -4897,12 +4837,11 @@ mod tests {
             })
             .collect()
     }
-    /// A connection that has read nothing yet.
     fn fresh() -> Reading {
         Reading::new(Cursor::default())
     }
-    /// A browser that holds the view open: it is a live recipient, and the
-    /// listener does not detach it.
+    /// A browser that holds the view open: a live recipient the listener does
+    /// not detach.
     fn watch(view: &SharedView) -> Pinned {
         Pinned::hold(view, None).unwrap()
     }
@@ -5171,7 +5110,6 @@ mod tests {
         drop(previous);
         let current = Local::bind(tmp.path(), "127.0.0.1:0".parse().unwrap()).unwrap();
         let port = current.bound.ipv4.local_addr().unwrap().port();
-        // The old name, at the port that listens now.
         let old_host = format!("lh-{old_name}.localhost:{port}");
         let name = name(&current.host);
         assert_ne!(name, old_name);
@@ -5549,7 +5487,6 @@ mod tests {
                     assert!(!finished.recorded);
                     wait_idle(&view);
                 } else {
-                    // A stale prompt is refused before acceptance.
                     assert_eq!(status, 409, "{text}: {accepted}");
                     assert_eq!(accepted["error"], "SessionChanged");
                 }
@@ -5777,7 +5714,6 @@ mod tests {
         assert_eq!(peer.finish().len(), 2);
     }
 
-    /// A fresh view over the `dir/config.json` already written.
     fn new_view(dir: &Path) -> View {
         let config = dir.join("config.json");
         let cfg = loaded(&config);
@@ -5793,13 +5729,10 @@ mod tests {
         )
         .unwrap()
     }
-    /// Whether a record of `log` has a message saying `text`.
     fn said_in(log: &[Value], text: &str) -> bool {
         log.iter()
             .any(|record| record["message"]["content"] == text)
     }
-    /// A view of `dir/sessions/one`, begun with saved settings named `name`
-    /// and run through `shell`.
     fn saved_view(
         dir: &Path,
         name: Option<&str>,
@@ -6350,15 +6283,12 @@ mod tests {
         assert_eq!(body["error"], "InvalidJson");
     }
 
-    /// A model reply asking to run `command` as call `id`.
     fn asks(id: &str, command: &str) -> Vec<u8> {
         response(&chat(Some(json!([call(0, id, command)]))))
     }
-    /// A model reply that finishes the turn.
     fn finished() -> Vec<u8> {
         response(&chat(None))
     }
-    /// A peer whose one `reply` waits for `release`, and `reached` once asked.
     fn held(reply: String) -> (Peer, mpsc::Receiver<()>, mpsc::Sender<()>) {
         let (ready, reached) = mpsc::channel();
         let (release, waiting) = mpsc::channel::<()>();
@@ -6609,7 +6539,7 @@ mod tests {
                         .last()
                         .is_some_and(|event| event["type"] == "approval")
                 {
-                    // A turn with no running child stops whole, as before.
+                    // A turn with no running child stops whole.
                     assert_eq!(
                         server.post("/cancel", &stale).1,
                         json!({"ok": true, "children": 0})
@@ -6947,7 +6877,6 @@ mod tests {
         assert_eq!(body["rewound"], "/shell\n/bin/sh\n-c\n");
     }
 
-    /// A record another view of the session appends.
     fn said(text: &str) -> Record {
         let message = Message::text(Role::User, text.into());
         Record::Message {
@@ -6955,7 +6884,6 @@ mod tests {
             message,
         }
     }
-    /// An assistant reply a log holds.
     fn replied(text: &str) -> Record {
         let message = Message::text(Role::Assistant, text.into());
         Record::Message {
@@ -6964,7 +6892,6 @@ mod tests {
         }
     }
 
-    /// The settings another view of the session records.
     fn named(name: &str) -> Record {
         Record::Settings(Settings {
             name: Some(name.into()),
@@ -6973,15 +6900,12 @@ mod tests {
             shell: None,
         })
     }
-    /// One turn: the prompt, and the events until its `done`.
     fn turn_of(server: &Server, prompt: &str) -> Vec<Value> {
         server.prompted(prompt, |_| {})
     }
-    /// The last turn end the stream saw.
     fn done_of(events: &[Value]) -> &Value {
         (events.iter().rfind(|event| event["type"] == "done")).expect("a done event")
     }
-    /// Whether the stream saw a turn end and the authority run nothing after.
     fn ended(events: &[Value]) -> bool {
         count(events, "done") > 0 && idle(events).is_some()
     }
@@ -7045,19 +6969,15 @@ mod tests {
             }
         }
     }
-    /// Whether some event holds every field `pattern` names.
     fn has(events: &[Value], pattern: Value) -> bool {
         events.iter().any(|event| fits(event, &pattern))
     }
-    /// The first event of `kind`, failing with `what`.
     fn first<'a>(events: &'a [Value], kind: &str, what: &str) -> &'a Value {
         (events.iter().find(|event| event["type"] == kind)).expect(what)
     }
-    /// How many events hold every field `pattern` names.
     fn matching(events: &[Value], pattern: Value) -> usize {
         events.iter().filter(|event| fits(event, &pattern)).count()
     }
-    /// The fixture provider's reply, as a message record.
     fn finished_message() -> Value {
         json!({"type": "message", "message": {"role": "assistant", "content": "finished"}})
     }
@@ -7067,14 +6987,11 @@ mod tests {
             None => value == pattern,
         }
     }
-    /// How many events of `kind` the stream sent.
     fn count(events: &[Value], kind: &str) -> usize {
         (events.iter())
             .filter(|event| event["type"] == kind)
             .count()
     }
-    /// The records the authority's wire carried, including fully assembled
-    /// seed records, in their original event order.
     /// Whether the view stream recorded one turn end and then said status.
     fn settled(events: &[Value]) -> bool {
         let last = events.last().is_some_and(|event| event["type"] == "status");
@@ -7126,13 +7043,11 @@ mod tests {
             _ => None,
         }
     }
-    /// The wrapper a record came in, which is where its offset is.
     fn recorded_with<'a>(events: &'a [Value], kind: &str) -> Vec<&'a Value> {
         (events.iter())
             .filter(|event| event["type"] == "recorded" && event["record"]["type"] == kind)
             .collect()
     }
-    /// The prompts the stream sent, in order.
     fn asked(events: &[Value]) -> Vec<&str> {
         (events.iter())
             .filter(|event| event["type"] == "message" && event["message"]["role"] == "user")
@@ -7260,7 +7175,7 @@ mod tests {
         assert_eq!(asked(&events), ["hello"]);
         // Observe authority exit without upgrading the adapter's weak Arc:
         // even a short-lived upgrade can repeatedly coincide with the idle
-        // tick and itself prevent the detach this assertion is waiting for.
+        // tick and prevent the detach this assertion is waiting for.
         wait_for("idle browser kept the authority attached", || {
             !runtime(tmp.path())
         });
@@ -7372,7 +7287,6 @@ mod tests {
         assert_eq!(asked(&second), ["two"], "{second:?}");
     }
 
-    /// A Claude stream that thinks `secret`, then says "finished".
     fn thinking(secret: &str) -> String {
         let values = vec![
             json!({"type":"message_start","message":{"id":"msg-fixture","type":"message","role":"assistant","content":[],"usage":{"input_tokens":3,"output_tokens":1}}}),
@@ -7435,7 +7349,7 @@ mod tests {
             ),
             "{events:?}"
         );
-        // The last word is what the authority holds now, not a delta.
+        // The last word is what the authority holds at this moment, not a delta.
         let status = events.last().unwrap();
         assert_eq!(status["type"], "status");
         assert_eq!(status["returned"], json!([]));

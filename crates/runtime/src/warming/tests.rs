@@ -1,5 +1,5 @@
-//! The driver: replay material, jobs and billing. The policy's own tests
-//! are `lh_engine::warming`'s.
+//! These tests cover the driver: replay material, jobs and billing. The policy's
+//! own tests live in `lh_engine::warming`.
 use super::*;
 use crate::record::Attempt;
 use lh_core::usage::Usage;
@@ -40,7 +40,6 @@ fn prepared(cfg: &Config, source: u64) -> Prepared {
     request::prepare(cfg, &frame, &Arc::from(&warm[..]), "s", source).unwrap()
 }
 
-/// A lane whose real request reported usage, sending to `endpoint`.
 fn ready(mode: Mode, endpoint: &str, notify: Arc<dyn Fn() + Send + Sync>) -> (Arc<Lane>, Clock) {
     let cfg = fixture(endpoint);
     let clock = Clock::test(None);
@@ -83,9 +82,8 @@ fn metered(clock: &Clock, error: Option<&str>) -> Warm {
     }
 }
 
-/// Launches the due refresh, then puts in its place a worker that cannot
-/// finish before release. finish_active joins it, so no completion timing
-/// is involved.
+/// Launches the due refresh, then puts in its place a worker that cannot finish before
+/// release, so `finish_active` joins it and no completion timing is involved.
 fn fake_job(
     lane: &Lane,
     clock: &Clock,
@@ -103,7 +101,7 @@ fn fake_job(
         }
     });
     let mut inner = lock(&lane.inner);
-    // The launched one goes nowhere: it is let go, never joined.
+    // The launched job goes nowhere: the test drops it and never joins it.
     inner.job = Some(Job {
         flag: flag.clone(),
         handle,
@@ -128,8 +126,8 @@ fn a_due_refresh_sends_the_snapshot_with_the_current_key_and_bills_once() {
     clock.advance(Duration::from_millis(1));
     lane.tick(true, true, false, false, Some(SOURCE));
     assert!(lane.retained());
-    // Told when it ends, the writer takes its billing: the join only
-    // waits for the worker to exit.
+    // The writer is told when the refresh ends and then takes its billing, so the join waits only
+    // for the worker to exit.
     finished.recv().unwrap();
     let (records, warning) = lane.finish_active();
     assert_eq!(warning, None);
@@ -316,7 +314,6 @@ fn a_failed_or_panicking_worker_warns_once_and_is_never_retried() {
         Some("refresh worker failed")
     );
     assert!(!lane.retained());
-    // Another failure, after a new real request, is not said again.
     let cfg = fixture(NOWHERE);
     let client = Arc::new(Client::new(None, false, clock.clone()).unwrap());
     lane.real_request(prepared(&cfg, SOURCE), Connection::fixed(client, None));

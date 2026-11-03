@@ -203,7 +203,6 @@ impl Decoder {
         self.retained += bytes;
         Ok(())
     }
-    /// Streamed text of a `message` or `reasoning` item.
     fn delta(&mut self, value: &Value, kind: &str) -> Result<()> {
         if self.streaming(value, text(value, "item_id")?)?.kind != kind {
             return Err(Error::new("InvalidStream"));
@@ -466,7 +465,6 @@ mod tests {
         let prompt = include_str!("../../../config/src/prompts/shell.md");
         vec![conversation::shell_schema(prompt, 60, &[])]
     }
-    /// The request body for `messages` with no files, cap or effort.
     fn sent(messages: &[Message]) -> Result<Value> {
         effort(messages, None)
     }

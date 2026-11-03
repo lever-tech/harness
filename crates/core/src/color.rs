@@ -131,7 +131,6 @@ impl From<Color> for Accent {
 }
 impl<'de> Deserialize<'de> for Accent {
     fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> std::result::Result<Self, D::Error> {
-        /// A color, or a pool of them.
         #[derive(Deserialize)]
         #[serde(untagged)]
         enum OneOrMany {

@@ -26,7 +26,6 @@ pub(crate) fn refill(core: &mut Core, records: &[Record]) {
 fn texts(core: &Core) -> Vec<String> {
     core.body.iter().map(Row::text).collect()
 }
-/// Clicks the first fold header.
 fn toggle(core: &mut Core) {
     core.row_click(*core.folds.keys().next().unwrap());
 }
@@ -145,7 +144,7 @@ fn fragmented_command_details_use_the_same_window_without_retained_copies() {
     assert!(core.body_metadata <= WINDOW_METADATA);
     assert!(core.body.len() <= WINDOW_ROWS);
     assert!(core.groups.values().all(|details| details.through == 3));
-    // Metadata contains only source coordinates. Its size does not grow with
-    // either the 40 KiB command or its expanded string allocation.
+    // Metadata holds only source coordinates; its size ignores both the 40 KiB
+    // command and its expanded string allocation.
     assert!(std::mem::size_of::<Details>() < 128);
 }

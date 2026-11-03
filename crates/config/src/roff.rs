@@ -1,12 +1,12 @@
 //! Roff, the format `man` reads: what `lh --man` prints, and what an install
 //! writes as `lh.1`.
 //!
-//! A page is escapes and macros. Text that came from a doc comment must not be
-//! read as markup, so `text` escapes what would be: the backslash, the hyphen
-//! (a minus sign in a page, and a place a line may break), and a leading dot or
-//! apostrophe (which starts a control line). The manual is written in markdown,
-//! so `prose` turns that same text into the macros a page needs: a heading, a
-//! paragraph, a bullet, an example, rather than a second copy of the words.
+//! A page is escapes and macros. Text from a doc comment must not be read as
+//! markup, so `text` escapes what would be: the backslash, the hyphen (a minus
+//! sign in a page, and a place a line may break), and a leading dot or
+//! apostrophe (which starts a control line). The manual is markdown, so `prose`
+//! turns that same text into the macros a page needs — a heading, a paragraph,
+//! a bullet, an example — not a second copy of the words.
 
 /// `input` as the page reads it, guarded against a leading control line.
 pub fn text(input: &str) -> String {

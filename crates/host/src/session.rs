@@ -132,7 +132,6 @@ impl Session {
     pub fn release(&mut self) {
         self.journal.release();
     }
-    /// The length of the log as loaded and written so far.
     pub fn bytes(&self) -> u64 {
         self.journal.applied_end()
     }
@@ -160,7 +159,7 @@ impl Session {
 }
 
 /// A journal adapter borrowing the engine's sole fold on its session thread.
-/// It holds no History of its own and never escapes to an effect worker.
+/// It holds no History and never escapes to an effect worker.
 pub struct Writer<'a> {
     pub journal: &'a mut Journal,
     pub history: &'a mut History,
@@ -203,7 +202,6 @@ impl Writer<'_> {
         }
         Ok(true)
     }
-    /// Writes the session record, then the first frame.
     pub fn start(&mut self, header: Header, frame: Frame) -> Result<()> {
         header.validate()?;
         // A log begun from nothing extends the empty fold a view may have
@@ -711,7 +709,6 @@ pub fn children(path: &Path) -> Vec<(String, PathBuf)> {
     children.sort();
     children
 }
-/// Lock an existing session to change it, and load it.
 fn change(path: &Path, flag: &Flag) -> Result<Session> {
     let mut session = Session::existing(path)?;
     session.load(flag)?;
@@ -817,7 +814,6 @@ mod tests {
         let session = start(&path);
         (tmp, path, session)
     }
-    /// The existing session at `path`, loaded.
     fn reopen(path: &Path) -> Session {
         let (mut session, created) = Session::open(path).unwrap();
         assert!(!created);
@@ -884,7 +880,6 @@ mod tests {
         }
         taken
     }
-    /// Whether the session appends `record`.
     fn takes(session: &mut Session, record: Value) -> bool {
         serde_json::from_value(record).is_ok_and(|r| session.append(r).is_ok())
     }

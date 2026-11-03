@@ -1,5 +1,5 @@
-//! Pure UI state: the prompt, `:` commands, and the rows a turn adds to the
-//! transcript. Nothing here touches the terminal.
+//! Pure UI state: the prompt, `:` commands, and the rows a turn adds to the transcript.
+//! Nothing here touches the terminal.
 mod ask;
 mod transcript;
 
@@ -36,8 +36,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Profile facts shown; set from the configuration. The portable core owns
-/// them; the host's own sit beside them in [`Host`].
+/// The profile facts the portable core owns; the host's own sit beside them in
+/// [`Host`].
 #[allow(clippy::useless_attribute, clippy::pub_use)]
 pub(crate) use lh_core::meta::Meta;
 use lh_core::policy::Approval;
@@ -46,12 +46,10 @@ pub(crate) use lh_front::state::{Action, Click, Frame, Pinned, Program, Selectio
 #[cfg(test)]
 use lh_front::state::{COMPACTING, Call, ModelActivity, duration};
 
-/// The session's facts on this host: where its commands run, what `$name`
-/// completes to, and how a notification goes out. A browser keeps only
-/// [`Meta`].
+/// Holds what only a host with a terminal knows; a browser keeps only [`Meta`].
 #[derive(Clone, Default)]
 pub(crate) struct Host {
-    /// `$name` snippet dirs and files, in order; empty lists no names.
+    /// The `$name` snippet dirs and files, in the order they are searched.
     pub(crate) snippets: Vec<PathBuf>,
     /// The working directory: where `$./` paths start.
     pub(crate) cwd: PathBuf,
@@ -66,9 +64,7 @@ pub(crate) struct State {
     pub(crate) view: lh_front::View,
     /// The host's own facts, which the core never reads.
     pub(crate) host: Host,
-    /// Times the turn and its calls.
     clock: Clock,
-    /// The id of the newest core row a test has already read with `take`.
     #[cfg(test)]
     taken: Option<u64>,
     /// Physical Record requests during explicit paging, never descriptor reads.
@@ -88,8 +84,8 @@ impl DerefMut for State {
     }
 }
 
-/// Each OSC 777 in `raw` wrapped for tmux, with every escape doubled; the
-/// bell that precedes it goes as it is.
+/// Wraps each OSC 777 in `raw` for tmux, doubling every escape; the bell that precedes it
+/// goes as it is.
 fn wrap(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut rest = raw;
@@ -105,15 +101,14 @@ fn wrap(raw: &str) -> String {
     out.push_str(rest);
     out
 }
-/// How soon a second press of a key must come to act as `twice`, in
-/// milliseconds of the session's clock.
+/// A second press within this many milliseconds of the session's clock acts as `twice`.
 const TWICE: u64 = 1000;
 /// Rows one notch of the wheel moves the transcript.
 const WHEEL: usize = 3;
 use lh_front::state::SPIN;
 
-/// What the program calls itself, taken from the crate's own constants: the
-/// name has the title and the version in it already, so none is written twice.
+/// The program names itself from the crate's own constants: its name already holds the title
+/// and the version, so neither is written twice.
 pub(crate) const PROGRAM: Program = Program {
     name: std::borrow::Cow::Borrowed(lh_host::NAME),
     title: std::borrow::Cow::Borrowed(lh_host::TITLE),
@@ -144,9 +139,8 @@ impl State {
             replay_payloads: 0,
         }
     }
-    /// The rows the transcript gained since the last call, as lines: a test's
-    /// window into what a turn wrote, now that the window itself is the
-    /// core's.
+    /// Returns the rows the transcript gained since the last call, as lines: a test's window into
+    /// what a turn wrote.
     #[cfg(test)]
     pub(crate) fn take(&mut self) -> Vec<Line> {
         // A fold takes rows back and puts a newly numbered header in their
@@ -166,11 +160,9 @@ impl State {
         self.taken = self.view.core.body.last().map(|row| row.id).or(self.taken);
         rows
     }
-    /// The running turn's time on this view's clock.
     pub(crate) fn turn_time(&self) -> Option<Duration> {
         self.since.map(|since| self.clock.elapsed(since))
     }
-    /// The top rule's text at this view's width and turn time.
     #[cfg(test)]
     pub(crate) fn rule(&self) -> String {
         self.view
@@ -178,13 +170,12 @@ impl State {
             .top_rule(self.local.limit(), self.turn_time())
             .text()
     }
-    /// The running turn's phase at this view's turn time.
     #[cfg(test)]
     pub(crate) fn phase(&self) -> Option<String> {
         self.view.core.phase(self.turn_time())
     }
-    /// The whole frame, at this view's width, height, and clock. The core
-    /// holds the window; this view holds only the wrap cache.
+    /// Draws the whole frame at this view's width, height and clock, where the core holds the
+    /// window and this view holds only the wrap cache.
     pub(crate) fn frame(&mut self, width: usize, height: usize) -> Frame {
         let now = self.clock.moment();
         self.view.tick(now.millis());
@@ -192,16 +183,14 @@ impl State {
         self.view.local.height = height;
         self.view.core.frame(&mut self.view.local, now, &PROGRAM)
     }
-    /// The session dropped `count` prompts; the first of them returns to the
-    /// prompt. A draft there moves to prompt history.
+    /// The session dropped `count` prompts, and the first of them returns to the prompt, where a
+    /// draft moves to prompt history.
     pub(crate) fn rewound(&mut self, count: usize, prompt: String) {
         self.prompt.replace(prompt);
         self.usage.last = None;
         let prompts = plural(count, "prompt");
         self.note(&format!("rewound {prompts}; the model no longer sees them"));
     }
-    /// `text` in place of the `$` word from `start` to the cursor, or why
-    /// there is none.
     pub(crate) fn insert(&mut self, start: usize, text: Result<String>) {
         self.message.clear();
         let cursor = self.prompt.cursor;
@@ -221,8 +210,6 @@ impl State {
             other => other,
         }
     }
-    /// Complete the shared router's `$` word: one file replaces it, several
-    /// open a list, and no match leaves the word as typed.
     fn snippet(&mut self, start: usize, rest: &str, room: usize) -> Action {
         match snippet::complete(rest, &self.host) {
             Ok(None) => {}
@@ -254,7 +241,6 @@ impl State {
         Action::None
     }
 
-    /// Open a list for `/name`'s argument, with the prompt as `/name TEXT`.
     pub(crate) fn offer(&mut self, name: &str, text: &str, items: Vec<Item>) {
         let head = format!("/{name} ");
         self.prompt.set(format!("{head}{text}"));
@@ -266,7 +252,6 @@ impl State {
         let rows = self.view.local.pick.as_ref()?.rows(1000, 1000);
         Some(rows.iter().map(Line::text).collect())
     }
-    /// The question a costly command waits on.
     #[cfg(test)]
     pub(crate) fn question(&self) -> Option<&str> {
         self.view
@@ -275,14 +260,10 @@ impl State {
             .as_ref()
             .map(|confirm| confirm.question.as_str())
     }
-    /// The turn's thread ended; its `done` record already drew the line.
-    /// An error's facts follow it.
-    /// Show the newest records of a session as they first showed, and offer
-    /// its prompts as history.
-    /// Materialize only the captured edit-aware interval, one bounded owner
-    /// fragment at a time, through the same portable fold as a browser.
-    /// `started_ms` times an open turn on the wall clock its record wrote;
-    /// without it the turn is timed from this opening.
+    /// Shows the newest records of a session as they first showed, and offers its prompts as
+    /// history. Materializes only the captured edit-aware interval, one bounded owner fragment
+    /// at a time, through the portable fold a browser uses. `started_ms` times an open turn on
+    /// the wall clock its record wrote; without it the turn is timed from this opening.
     pub(crate) fn replay_owner(
         &mut self,
         client: &lh_host::client::Client,
@@ -306,8 +287,8 @@ impl State {
         }
         reloaded.map(|()| end)
     }
-    /// Answer every owner read the view's replays name, one at a time, with
-    /// the same bounded fragments a page host reads.
+    /// Answers every owner read the view's replays name, one at a time, with the same bounded
+    /// fragments a page host reads.
     pub(crate) fn drive(&mut self, client: &lh_host::client::Client) -> Result<()> {
         self.view.now = self.clock.moment();
         while let Some(read) = self.view.need() {
@@ -323,8 +304,8 @@ impl State {
         }
         Ok(())
     }
-    /// Page older, or `newer`, through the owner: false when there is no seam,
-    /// or when a forward page found nothing before Latest.
+    /// Pages older, or `newer`, through the owner; false when there is no seam, or when a forward
+    /// page found nothing before Latest.
     pub(crate) fn page_owner(
         &mut self,
         client: &lh_host::client::Client,
@@ -344,9 +325,8 @@ impl State {
         }
         Ok(true)
     }
-    /// The bell and notification to write before the next frame, once. tmux
-    /// passes the notification on only wrapped, with `allow-passthrough on`;
-    /// the bell goes as it is.
+    /// Returns the bell and the notification to write before the next frame, once. tmux passes
+    /// the notification on only wrapped, with `allow-passthrough on`; the bell goes as it is.
     pub(crate) fn take_notification(&mut self) -> String {
         let raw = self.view.core.take_notification();
         match self.host.tmux {
@@ -359,21 +339,19 @@ impl State {
         let into = self.turn_time()?.as_millis() % SPIN.as_millis();
         Some(SPIN - Duration::from_millis(into as u64))
     }
-    /// What the redraw loop watches of a running turn: its whole seconds and
-    /// the spinner's step. The screen is redrawn when either changes.
+    /// Returns what the redraw loop watches of a running turn, its whole seconds and the spinner's
+    /// step; the screen is redrawn when either changes.
     pub(crate) fn tick(&self) -> Option<(u64, u128)> {
         let elapsed = self.clock.elapsed(self.since?);
         Some((elapsed.as_secs(), elapsed.as_millis() / SPIN.as_millis()))
     }
-    /// Switching views drops local presentation only; the authority keeps
-    /// accepted and queued input, including its recovery disposition.
+    /// Switching views drops local presentation only; the authority keeps accepted and queued
+    /// input, including its recovery disposition.
     pub(crate) fn select(&mut self) {
         self.view.invalidate_presentation();
         let now = self.clock.moment();
         self.view.core.select(&mut self.view.local, now)
     }
-    /// The transcript's unfinished rows, after the log, wrapped at this
-    /// view's width.
     #[cfg(test)]
     pub(crate) fn tail(&self) -> Vec<Line> {
         lh_front::grid::rows(
@@ -382,9 +360,9 @@ impl State {
         )
     }
 
-    /// What a key or a paste does. A question that waits takes it first, and
-    /// what the question does not take is read as if none waited: the reader
-    /// can still scroll, close a list, and write the next prompt.
+    /// What a key or a paste does. A waiting question takes it first, and what it does not take
+    /// is read as if none waited: the reader can still scroll, close a list, and write the next
+    /// prompt.
     pub(crate) fn press(&mut self, input: &Input, now: Instant) -> Action {
         match input {
             Input::Key(key) => {
@@ -398,8 +376,6 @@ impl State {
             Input::Mouse(_) => Action::None,
         }
     }
-    /// What `input`, read at `now`, does to the call waiting: the core's own
-    /// answer, with this view's clock mark and the lists it has open.
     #[cfg(test)]
     pub(crate) fn answer(&mut self, input: &Input, now: Instant) -> Action {
         let moment = self.clock.moment_at(now);
@@ -408,26 +384,20 @@ impl State {
             _ => Action::None,
         }
     }
-    /// A click on screen row `row` of the transcript, as the last frame drew
-    /// it: the file a finished call wrote, or a block of calls the row folds
-    /// or opens. A row that has neither does nothing.
+    /// A click on transcript row `row`, as the last frame drew it: it opens the file a finished
+    /// call wrote, or folds or opens a block of calls.
     pub(crate) fn row_click(&mut self, row: usize) -> Action {
         match self.view.local.row_id(row) {
             Some(id) => self.view.core.row_click(id),
             None => Action::None,
         }
     }
-    /// What a click at `column` of `row`, counted from the screen's top,
-    /// does: the pinned rows' own answer.
     pub(crate) fn hit(&self, column: usize, row: usize, height: usize) -> Option<Click> {
         self.pinned(height).hit(column, row, height)
     }
-    /// A mouse event: the wheel scrolls the transcript, and the primary
-    /// button acts on what the row it pressed says a click does. `None` when
-    /// the event asked for nothing.
     pub(crate) fn mouse(&mut self, mouse: &Mouse, now: Instant) -> Option<Action> {
-        // A drag and a release act on no row: they are the selection's, not a
-        // press's, and they leave the status line's message alone.
+        // A drag and a release act on no row: they are the selection's, not a press's, and they
+        // leave the status line's message alone.
         match mouse.code {
             Code::WheelUp | Code::WheelDown | Code::Click => self.message.clear(),
             _ => return None,
@@ -443,8 +413,8 @@ impl State {
             }
             _ => {}
         }
-        // A second press on the same cell, soon after the first, takes the
-        // list's choice rather than only marking it.
+        // A second press on the same cell, soon after the first, takes the list's choice rather
+        // than only marking it.
         let mark = self.clock.moment_at(now);
         let twice = self
             .view
@@ -464,7 +434,6 @@ impl State {
                 name: "session",
                 arg: None,
             })),
-            // A running child's row changes the session shown.
             Click::Child(id) => Some(Action::Run(Command {
                 name: "session",
                 arg: Some(id),
@@ -503,8 +472,6 @@ impl State {
             }
         }
     }
-    /// The rows pinned under the transcript, what a click on each does, and
-    /// the cursor's place among them.
     pub(crate) fn pinned(&self, height: usize) -> Pinned {
         self.view.core.pinned(
             &self.view.local,
@@ -583,13 +550,11 @@ pub(crate) mod tests {
             elapsed_ms,
         });
     }
-    /// A successful exit whose output went to this artifact.
     fn saved(artifact: &str) -> ToolResult {
         let mut result = exited(Some(0), None);
         result.artifact = Some(artifact.into());
         result
     }
-    /// A child agent of the session, as the strip shows it.
     fn child(id: &str, busy: bool) -> lh_front::state::Child {
         let name = id.rsplit('/').next().unwrap_or(id).into();
         let activity = busy.then_some("generating");
@@ -643,8 +608,6 @@ pub(crate) mod tests {
         );
         ui.view.presented(presentation);
     }
-    /// A click on the `nth` screen row, counted from the first, that starts
-    /// with `text`, as a frame `width` columns wide drew it.
     fn click_row(ui: &mut State, width: usize, text: &str, nth: usize) -> Action {
         let frame = ui.frame(width, 30);
         let row = (frame.rows.iter().enumerate())
@@ -667,7 +630,6 @@ pub(crate) mod tests {
     macro_rules! de {
         ($($json:tt)+) => { serde_json::from_value(serde_json::json!($($json)+)).unwrap() };
     }
-    /// The record of a message, taken as input from no one.
     fn msg(message: Message) -> Record {
         let input = None;
         Record::Message { input, message }
@@ -679,7 +641,6 @@ pub(crate) mod tests {
         let inputs = Vec::new();
         Record::Started { inputs, at_ms }
     }
-    /// A whole completed turn: its prompt and its reply.
     fn turn(user: &str, assistant: &str) -> Vec<Record> {
         let (user, assistant) = (rec(Role::User, user), rec(Role::Assistant, assistant));
         let done = Record::done(&Ok(Outcome::Completed), 1500);
@@ -688,7 +649,6 @@ pub(crate) mod tests {
     fn usage(prompt_tokens: u64, completion_tokens: u64) -> Usage {
         de!({"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens})
     }
-    /// An exited result with this exit code and time.
     fn exited(exit_code: Option<i32>, elapsed_ms: Option<u64>) -> ToolResult {
         let mut result = ToolResult::new(EXITED);
         (result.exit_code, result.elapsed_ms) = (exit_code, elapsed_ms);
@@ -697,7 +657,6 @@ pub(crate) mod tests {
     fn tool(id: &str, result: ToolResult, content: &str) -> Message {
         Message::tool(id.into(), result, content.into())
     }
-    /// A reply of shell calls, each an id and its command.
     fn calls(calls: &[(&str, &str)]) -> Message {
         let mut reply = text(Role::Assistant, "");
         for (id, command) in calls {
@@ -725,13 +684,11 @@ pub(crate) mod tests {
     fn begin(ui: &mut State) {
         ui.update(Event::Record(begun(0)));
     }
-    /// A turn that began and asked its model.
     fn requested(ui: &mut State) {
         begin(ui);
         ui.since = Some(ui.clock.moment());
         ui.update(Event::Requested);
     }
-    /// The UI's own turn, asking its model.
     fn working(ui: &mut State) {
         ui.activity = Some("working");
         ui.since = Some(ui.clock.moment());
@@ -743,13 +700,11 @@ pub(crate) mod tests {
         record.body_sha256 = "0123456789abcdef".into();
         ui.update(Event::Record(Record::Attempt(record)));
     }
-    /// A default attempt, changed.
     fn tried(change: impl FnOnce(&mut Attempt)) -> Attempt {
         let mut attempt = Attempt::default();
         change(&mut attempt);
         attempt
     }
-    /// A turn's end, `ms` after it began, as the turn draws it.
     fn finish(ui: &mut State, result: Result<Outcome>, ms: u64) {
         ui.update(Event::Record(Record::done(&result, ms)));
         ui.finished(&result);
@@ -757,8 +712,8 @@ pub(crate) mod tests {
     fn status(ui: &State, width: usize) -> String {
         ui.view.core.status(width, ui.local.pick.is_some()).text()
     }
-    /// `records` seeded as an owner's whole log, through the begin, display
-    /// and end a host drives.
+    /// `records` seeded as an owner's whole log, through the begin, display and end a host
+    /// drives.
     pub(crate) fn seed_log(
         core: &mut Core,
         local: &mut Local,
@@ -787,7 +742,6 @@ pub(crate) mod tests {
         seed_log(&mut canvas, &mut Local::default(), records, now, None);
         canvas
     }
-    /// A session's messages shown as the terminal opens it: every record.
     fn replay(ui: &mut State, messages: &[Message]) {
         let records: Vec<_> = messages.iter().cloned().map(msg).collect();
         let now = ui.clock.moment();
@@ -800,7 +754,6 @@ pub(crate) mod tests {
         lh_front::grid::Frame::from_lines(size, frame.rows, frame.cursor)
     }
 
-    /// A session log at `path`, started with the fixture's header and frame.
     pub(crate) fn started(path: &std::path::Path, argv: &[&str]) -> lh_host::session::Session {
         let mut log = lh_host::session::Session::open(path).unwrap().0;
         let header = de!({"shell": argv, "created_ms": 0});
@@ -877,8 +830,7 @@ pub(crate) mod tests {
         (native, view)
     }
 
-    /// A page host answers each read its window asks; the number of
-    /// Record payloads it moved.
+    /// A page host answers each read its window asks; the number of Record payloads it moved.
     fn portable_page(
         view: &mut lh_front::View,
         client: &lh_host::client::Client,
@@ -1058,7 +1010,7 @@ pub(crate) mod tests {
         });
     }
 
-    /// Feed the real append end through each adapter's canonical follow path.
+    /// Feeds the real append end through each adapter's canonical follow path.
     fn follow_views(
         client: &lh_host::client::Client,
         native: &mut State,
@@ -1131,7 +1083,6 @@ pub(crate) mod tests {
         ui.cancel_refused();
         let note = "another lh process runs this turn; this view cannot stop it";
         assert!(has(&took(&mut ui), note));
-        // A view that shows no other process's turn says nothing at all.
         let mut ui = state();
         ui.cancel_refused();
         assert!(ui.take().is_empty());
@@ -1231,8 +1182,8 @@ pub(crate) mod tests {
         ui.prompt.set(String::new());
         assert_eq!(hits(&mut ui, "up"), "Quit::0");
     }
-    /// Each key these specs name, pressed in turn: what it did, and the
-    /// prompt's text and cursor after it.
+    /// Each key these specs name, pressed in turn: what it did, and the prompt's text and cursor
+    /// after it.
     fn hits(ui: &mut State, keys: &str) -> String {
         let hit = |ui: &mut State, key| {
             let action = ui.key(Key::parse(key).unwrap());
@@ -1414,7 +1365,6 @@ pub(crate) mod tests {
         assert_eq!(pick.chosen().unwrap().label, "two");
         assert!(matches!(click(&mut ui, row), Some(Action::Run(_))));
         assert!(ui.local.pick.is_none(), "taken, so closed");
-        // A question's hints answer it, each with its own key.
         // A completed paint, never elapsed time, authorizes the first click.
         let asked = ui.clock.now();
         ui.ask_display(question(1, 2), asked);
@@ -1476,7 +1426,6 @@ pub(crate) mod tests {
         assert!(ui.phase().is_none());
     }
 
-    /// Whether any row of the input frame is a queued prompt's.
     fn queued_in_frame(ui: &State) -> bool {
         pins(ui, 10).iter().any(|line| line.starts_with('»'))
     }
@@ -1698,7 +1647,6 @@ pub(crate) mod tests {
         assert_eq!(tab(&mut ui), Action::None);
         assert_eq!(ui.prompt.text, "/name ");
         assert!(listed_closed(&ui));
-        // Enter runs the choice.
         open(&mut ui);
         press(&mut ui, "hel");
         assert_eq!(press(&mut ui, "\r"), run("help", None));
@@ -1859,9 +1807,9 @@ pub(crate) mod tests {
             matches!(chosen, Action::Snippet(0, word, _, _) if word == "review.md"),
             "Enter expands the choice"
         );
-        // No match leaves the word, and that Tab takes no tab with it,
-        // as a `/` line with no match does; a Tab outside a `$` word is
-        // still a tab. An unreadable path names no error in the message.
+        // No match leaves the word and takes no tab with it, as a `/` line with no match
+        // does; a Tab outside a `$` word is still a tab. An unreadable path names no error
+        // in the message.
         for (keys, left) in [
             ("$gone\t", "$gone"),
             ("plain\t", "plain\t"),
@@ -1880,16 +1828,15 @@ pub(crate) mod tests {
         let all = |ui: &mut State| ui.take().iter().map(spans).collect::<Vec<_>>();
         let reply = "**bold** and `code`\n# Heading\n```\nraw **x**\n```\n";
         stream(&mut ui, reply);
-        // A heading keeps its `#`s, so its level is still there to read, and
-        // the whole row carries the accent. The fence's own rows keep their
-        // backticks in the secondary color, and its content is as the model
-        // wrote it, in the foreground one.
+        // A heading keeps its `#`s, so its level is still there to read, and the whole row
+        // carries the accent. The fence's rows keep their backticks in the secondary color
+        // and its content as the model wrote it, in the foreground one.
         let shown = "Bold:bold|Plain: and |Code:code\nAccent:# Heading\nSecondary:```";
         let shown = format!("{shown}\nPlain:raw **x**\nSecondary:```");
         assert_eq!(all(&mut ui).join("\n"), shown);
-        // A fence left open ends with the message that opened it: the next
-        // reply is plain text again. The closing row never came, so the only
-        // rows are the opening one and the code under it.
+        // A fence left open ends with the message that opened it: the next reply is plain
+        // text again. The closing row never came, so the rows are the opening one and the
+        // code under it.
         stream(&mut ui, "```\nstill code");
         say(&mut ui, text(Role::Assistant, "```\nstill code"));
         assert_eq!(all(&mut ui), ["Secondary:```", "Plain:still code"]);
@@ -2061,7 +2008,6 @@ pub(crate) mod tests {
         let mut ui = wide(60);
         working(&mut ui);
         ui.clock.advance(Duration::from_secs(75));
-        // The row holds the spinner, the word, and the clock.
         assert!(ui.rule().contains("⡠ requested 1m15s"));
         // The word goes first, and the clock stays; the timed spinner exactly
         // fits twelve columns; then the clock: the spinner is what is left.
@@ -2484,12 +2430,12 @@ pub(crate) mod tests {
         let osc = "\x1b]777;notify;lh;approval waiting (abcd1234)\x07";
         let plain = |name| notifying(name, true, false);
         assert_eq!(asked(plain(None), 2), vec![format!("\x07{osc}"); 2]);
-        // A named session is named; tmux passes the notification on only
-        // wrapped, with each escape doubled.
+        // A named session is named; tmux passes the notification on only wrapped, with each escape
+        // doubled.
         let named = "\x07\x1b]777;notify;lh;approval waiting (parser)\x07";
         assert_eq!(asked(plain(Some("parser")), 1), [named]);
-        // A name cannot end the body early: no extra `;`, and ESC and BEL
-        // come out as escapes, so the sequence has one BEL, its own.
+        // A name cannot end the body early: no extra `;`, and ESC and BEL come out as escapes, so
+        // the sequence has one BEL, its own.
         let escaped = "\x07\x1b]777;notify;lh;approval waiting (a,b\\u{1b}\\u{7}c)\x07";
         assert_eq!(asked(plain(Some("a;b\x1b\x07c")), 1), [escaped]);
         let tmux = "\x07\x1bPtmux;\x1b\x1b]777;notify;lh;approval waiting (abcd1234)\x07\x1b\\";
@@ -2541,8 +2487,8 @@ pub(crate) mod tests {
     #[test]
     fn a_long_approval_wraps_under_its_own_rows_and_keeps_its_text() {
         let mut ui = wide(20);
-        // Plain text with a wide letter: kept as it is, never as escape
-        // bytes; a newline starts a row that hangs under `? `.
+        // Plain text with a wide letter: kept as it is, never as escape bytes; a newline starts a
+        // row that hangs under `? `.
         let command = "echo \u{4e16}\u{754c}\nsecond line that is long";
         ui.ask(&shell(command), None, WHY, Instant::now());
         let rows = pins(&ui, 40);
@@ -2551,9 +2497,8 @@ pub(crate) mod tests {
         // the width wraps, still hanging.
         let hung = ["? echo \u{4e16}\u{754c}", "  second line that", "  is long"];
         assert_eq!(rows[at..at + 3], hung);
-        // Every row of the question, before the screen's height decides how
-        // many the strip shows: nothing is lost but the width's breaks, and
-        // the keys are the last row of it.
+        // Every row of the question, before the screen's height decides how many the strip shows:
+        // nothing is lost but the width's breaks, and the keys are the last row of it.
         let all = texts(&ui.question_rows(19, None));
         assert_eq!(all[0], "? echo \u{4e16}\u{754c}");
         assert!(all.last().unwrap().starts_with("y runs it once"));
@@ -2582,7 +2527,6 @@ pub(crate) mod tests {
         let child = Some("w".into());
         let second = lh_runtime::question(1, 0, &shell("second"), child, WHY.into());
         ui.ask_display(second, start);
-        // The question and its details.
         let shown = |ui: &State| {
             let rows = pins(ui, 10);
             let at = rows.iter().position(|row| row.starts_with("? ")).unwrap();
@@ -2703,10 +2647,10 @@ pub(crate) mod tests {
         ];
         assert_eq!(texts(&ui.local.head), head);
         assert_eq!(took(&mut ui), ["go"]);
-        // A small screen: the facts are the same; the name's glyphs are the
-        // logo, and one row holds the program, the session and its launcher.
-        // The name and launcher need 43 cells with the logo, the gap and the
-        // two cells at each side; 42 keeps them on one row at the left edge.
+        // A small screen: the facts are the same; the name's glyphs are the logo, and one
+        // row holds the program, the session and its launcher. Name and launcher need 43
+        // cells with the logo, the gap and the two cells at each side; 42 keeps them on one
+        // row at the left edge.
         ui.local.width = 42;
         replay(&mut ui, &[]);
         let row = format!("{} · parser · k7m2x9qd · shell bash -c", lh_host::NAME);
@@ -2728,9 +2672,8 @@ pub(crate) mod tests {
         assert_eq!(took(&mut ui), ["again"], "one blank row, not two");
     }
 
-    /// Each row the frame draws fits the width it is drawn at, at the widths
-    /// a terminal is used at: the rules are never shorter than what they
-    /// carry, and no row runs past the edge.
+    /// Each row the frame draws fits the width it is drawn at, at the widths a terminal is used
+    /// at: the rules are never shorter than what they carry, and no row runs past the edge.
     #[test]
     fn every_row_fits_the_width_it_is_drawn_at() {
         let long = "a prompt long enough to wrap several times at forty columns, \
@@ -2941,9 +2884,8 @@ pub(crate) mod tests {
         assert_eq!(control(&mut ui, 'p'), Action::None);
         assert!(chosen(&ui).unwrap() < low, "ctrl+p steps the list up");
         assert_eq!(ui.local.pick.as_ref().unwrap().kind, Kind::Command);
-        // Typing after the key filters the list; Tab fills the prompt where
-        // the cursor is and runs nothing: the words are the user's to change
-        // before they run.
+        // Typing after the key filters the list; Tab fills the prompt where the cursor is
+        // and runs nothing: the words are the user's to change before they run.
         let open = |ui: &mut State| {
             ui.prompt.set("look at ".into());
             control(ui, 'p');
@@ -3357,7 +3299,6 @@ pub(crate) mod tests {
         assert!(took(&mut ui).iter().any(|l| l == hint));
     }
 
-    /// The rows of the input's frame, and where its top and bottom rules are.
     fn framed(ui: &State) -> (Vec<Line>, Vec<String>, usize, usize) {
         let rows = ui.pinned(24).rows;
         let shown = texts(&rows);
@@ -3367,10 +3308,9 @@ pub(crate) mod tests {
         (rows, shown, top, bottom)
     }
 
-    /// The input's frame is the accent: both rules, the phase in the top one,
-    /// and the session's name in its own style at the bottom rule's end. The
-    /// words between the rules keep the foreground color, however loud the
-    /// frame around them is.
+    /// The input's frame is the accent: both rules, the phase in the top one, and the session's
+    /// name in its own style at the bottom rule's end. The words between keep the foreground
+    /// color, however loud the frame around them.
     #[test]
     fn every_input_frame_row_is_accent_and_the_typed_text_keeps_the_foreground() {
         let mut ui = wide(60);
@@ -3408,10 +3348,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// Only the prompt's own rows stand between the two rules: the question,
-    /// the children and the way back from a scroll are the strip above them.
-    /// The picker opens under the bottom rule, and the status line stays the
-    /// last row.
+    /// Only the prompt's own rows stand between the two rules: the question, the children and
+    /// the way back from a scroll are the strip above them. The picker opens under the bottom
+    /// rule, and the status line stays the last row.
     #[test]
     fn only_input_is_between_the_rules_and_the_picker_renders_under_them() {
         let mut ui = wide(60);
@@ -3486,8 +3425,8 @@ pub(crate) mod tests {
         let priced = "fast \u{b7} 1.1k ctx \u{b7} $0.42 \u{b7} HTTP allowed";
         assert_eq!(status(&ui, 80), priced);
     }
-    /// Host-timed portable projection probe; the portable crate cannot read a clock.
-    /// The measured frame must contain the rows, not an empty State.
+    /// A host-timed probe of the portable projection, since the portable crate cannot read a
+    /// clock: the measured frame must paint the rows, not an empty state.
     #[test]
     #[ignore = "measurement, not a gate"]
     fn ten_megabytes_fold_and_grid_frame() {

@@ -77,7 +77,7 @@ impl Head {
             .map(|(_, v)| v.as_slice())
     }
     /// `retry-after` in seconds; the date form is ignored. A number too large
-    /// for a u64 saturates: it is still a very long wait.
+    /// for a u64 saturates: it is still a long wait.
     pub(super) fn retry_after(&self) -> Option<u64> {
         let digits = self.values("retry-after").next()?;
         if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
@@ -136,15 +136,12 @@ impl Head {
 }
 
 pub(super) enum Framing {
-    /// Bytes left.
     Length(u64),
     Chunked(Chunks),
     Close,
 }
 pub(super) enum Chunks {
-    /// A size line is next.
     Size,
-    /// Bytes left in this chunk, then its line end.
     Data(u64),
     Done,
 }
@@ -214,11 +211,9 @@ fn part(reader: &mut impl Read, buf: &mut [u8], left: &mut u64) -> io::Result<us
     *left -= count as u64;
     Ok(count)
 }
-/// A byte a header name may hold.
 pub(super) fn token(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
 }
-/// Any control byte but tab.
 fn controls(bytes: &[u8]) -> bool {
     bytes.iter().any(|&b| b.is_ascii_control() && b != b'\t')
 }

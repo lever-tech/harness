@@ -1,6 +1,6 @@
-//! The one row window, with amortized front retirement. Retired slots hold no
-//! strings, links, cells, origins or interaction targets. There is no second
-//! content window: callers still see exactly one contiguous logical slice.
+//! The one row window, with amortized retirement at the front. A retired slot
+//! holds no strings, links, cells, origins, or interaction targets. With no
+//! second content window, callers see one contiguous logical slice.
 use crate::line::{Line, Row, RowKind};
 use std::{
     ops::{Deref, DerefMut, Range},
@@ -50,8 +50,8 @@ impl Rows {
         self.compact();
         self.rows.shrink_to(capacity);
     }
-    /// The vector's unused slots are real metadata too, including retired
-    /// front slots. Tighten ONLY when their actual charge needs it.
+    /// The vector's unused slots are real metadata, retired front slots
+    /// included. The window tightens only when that charge makes it.
     pub(crate) fn unused_bytes(&self) -> usize {
         (self.rows.capacity() - self.len()) * std::mem::size_of::<Row>()
     }

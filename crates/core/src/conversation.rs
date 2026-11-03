@@ -325,7 +325,6 @@ impl Call {
         };
         Ok(AgentArguments { action, output })
     }
-    /// The arguments as an object of only `known` fields.
     fn fields(&self, known: &[&str]) -> std::result::Result<Map<String, Value>, String> {
         let value = json::strict(self.function.arguments.as_bytes())
             .map_err(|e| format!("invalid arguments: {e}"))?;
@@ -363,7 +362,6 @@ fn named(name: &str) -> bool {
 pub fn number(name: &str) -> bool {
     name.bytes().all(|b| b.is_ascii_digit())
 }
-/// What a JSON value is, in words.
 fn kind(value: &Value) -> &'static str {
     match value {
         Value::Null => "null",
@@ -374,7 +372,6 @@ fn kind(value: &Value) -> &'static str {
         Value::Object(_) => "an object",
     }
 }
-/// A call's own time limit, if it gave one.
 fn timeout(value: Option<Value>) -> std::result::Result<Option<u32>, String> {
     let Some(value) = value else {
         return Ok(None);
@@ -388,7 +385,6 @@ fn timeout(value: Option<Value>) -> std::result::Result<Option<u32>, String> {
         )),
     }
 }
-/// The name a call saves its output under, if it gave one.
 fn output(value: Option<Value>) -> std::result::Result<Option<String>, String> {
     match value {
         None => Ok(None),
@@ -418,7 +414,7 @@ pub fn tool_named(name: &str) -> bool {
 }
 /// Arguments a provider would not take back become `{}`: a provider that
 /// parses them would reject every later request. Returns why, with the start
-/// of what the model sent. `long` means the stream sent more than was kept.
+/// of what the model sent. `long` says the stream sent more than was kept.
 pub fn repair(arguments: &mut String, long: bool) -> Option<String> {
     let why = object(arguments, long).err()?;
     let shown = text::prefix(arguments, 256);
@@ -507,7 +503,6 @@ pub struct Message {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<Media>,
 }
-/// A prompt from the config.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Prompt {
@@ -531,11 +526,9 @@ impl Message {
             files: Vec::new(),
         }
     }
-    /// A user message the user wrote.
     pub fn typed(&self) -> bool {
         self.role == Role::User && self.prompt.is_none()
     }
-    /// The result of the call `id`: its record and the text the model reads.
     pub fn tool(id: String, result: ToolResult, content: String) -> Self {
         Self {
             tool_call_id: Some(id),
@@ -564,7 +557,6 @@ pub enum Status {
     /// The user wrote or changed this result.
     Edited,
 }
-/// Why a call was skipped.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Skip {
@@ -573,7 +565,6 @@ pub enum Skip {
     ApprovalRequired,
     /// The turn stopped before it ran.
     NotRun,
-    /// It cannot run, for the reason in `error`.
     Invalid,
 }
 /// Why the executor stopped short, in `error`. The last two stop the batch:
@@ -628,7 +619,6 @@ impl ToolResult {
             ..Self::new(Status::Skipped)
         }
     }
-    /// A call that cannot run, and why.
     pub fn invalid(reason: &str) -> Self {
         Self {
             error: Some(text::prefix(reason, REASON_LIMIT).into()),

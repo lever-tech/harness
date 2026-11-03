@@ -91,7 +91,6 @@ pub struct Response<'a> {
     pub codex_turn_state: Option<String>,
     /// Whether the body may be an event stream, by its `content-type`.
     pub event_stream: bool,
-    /// Body bytes read so far.
     pub bytes: usize,
     body: Body<BufReader<Stream<'a>>>,
     limit: usize,
@@ -295,7 +294,6 @@ impl Client {
         Ok(stream)
     }
 }
-/// A client TLS config trusting `roots`.
 fn config(roots: RootCertStore) -> Result<Arc<ClientConfig>> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let tls = ClientConfig::builder_with_provider(provider)
@@ -306,7 +304,6 @@ fn config(roots: RootCertStore) -> Result<Arc<ClientConfig>> {
     Ok(Arc::new(tls))
 }
 impl<'a> Unsent<'a> {
-    /// Sends the request and waits for the response head.
     pub fn send(mut self) -> Result<Response<'a>> {
         self.stream.write_all(&self.bytes)?;
         self.stream.flush()?;
@@ -361,7 +358,6 @@ fn request(url: &Url, options: &Request<'_>) -> Result<Vec<u8>> {
     head.push_str("\r\n");
     Ok(head.into_bytes())
 }
-/// Asks the proxy for a tunnel to the URL's host and port.
 fn tunnel<'a>(mut stream: Stream<'a>, url: &Url) -> Result<Stream<'a>> {
     let authority = format!("{}:{}", url.host, url.port);
     stream.write_all(

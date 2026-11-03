@@ -33,7 +33,7 @@ pub fn token(value: &str) -> Result<()> {
 /// The key an `api_key_command` prints. It runs in `/bin/sh` in `cwd`, on
 /// this machine whatever the commands' environment, in its own process
 /// group with no input and its stderr discarded, for at most `timeout`; one
-/// trailing newline is dropped. Cancel kills it. Unlike a tool call it sees
+/// trailing newline is dropped, and cancel kills it. Unlike a tool call it sees
 /// every variable, keys included, but no startup file (`BASH_ENV`, `ENV`)
 /// that could print into the key.
 pub fn command_key(
@@ -47,7 +47,7 @@ pub fn command_key(
     command_key_with_environment(command, cwd, &variables, timeout, flag, clock)
 }
 /// Like `command_key`, with only the supplied host variables. Held key
-/// values are remembered only in this context, shared by delegated children;
+/// values are remembered only here, shared by delegated children;
 /// no registry or fetched-key state crosses a process boundary.
 pub fn command_key_with_environment(
     command: &str,

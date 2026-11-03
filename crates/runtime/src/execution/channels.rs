@@ -1,5 +1,5 @@
-//! Borrowed native I/O only. Run identity, policy and completion state live
-//! on the engine adapter, never in an event sink/controller facade.
+//! These channels carry borrowed native I/O only. Run identity, policy and completion
+//! state live on the engine adapter, never in an event sink or controller facade.
 use super::*;
 pub(crate) struct Channels<'a, 'resources> {
     pub(crate) mailbox: Option<&'a mut crate::Mailbox>,
@@ -36,8 +36,8 @@ pub(super) fn report(
             Event::Generating => live.append(Kind::State {
                 name: Phase::Generating,
             }),
-            // The text streamed so far is not kept: the line says so,
-            // and a reader drops what it showed.
+            // The text streamed so far is not kept: the line is a phase change, and the reader
+            // drops what it showed.
             Event::Dropped => live.append(Kind::State {
                 name: Phase::Dropping,
             }),
@@ -61,9 +61,9 @@ pub(super) fn report(
                 content: content.clone(),
                 elapsed_ms: Some(*elapsed_ms),
             }),
-            // Warnings may echo provider text and never enter the live lines.
-            // Notes belong to a view's status line, resets to its reader, and
-            // records already have their canonical journal representation.
+            // Warnings may echo provider text, so they never enter the live lines. A note belongs
+            // to a view's status line, a reset to its reader, and a record has its canonical
+            // journal representation.
             Event::Warning { .. } | Event::Note { .. } | Event::Reset | Event::Record(_) => {}
         }
     }

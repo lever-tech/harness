@@ -16,14 +16,12 @@ use std::{
 const RETRIES: usize = ::lh_config::settings::RETRY_MAX as usize;
 const WIRES: [&str; 3] = ["chat_completions", "openai_responses", "anthropic_messages"];
 
-/// `lh run` of one prompt with JSON output.
 fn turn<'a>(config: &'a str, session: &'a str, prompt: &'a str) -> [&'a str; 8] {
     let flags = ["run", "--config", config, "--session", session, "--prompt"];
     [
         flags[0], flags[1], flags[2], flags[3], flags[4], flags[5], prompt, "--json",
     ]
 }
-/// `lh run` of one prompt with `dir/config` and `dir/session`, to add to.
 fn turned(dir: &Path, prompt: &str) -> Command {
     let mut command = lh(dir);
     command.args(turn("config", "./session", prompt));
@@ -32,22 +30,18 @@ fn turned(dir: &Path, prompt: &str) -> Command {
 fn run(dir: &Path, prompt: &str) -> Output {
     lh_testkit::output(&mut turned(dir, prompt))
 }
-/// `run` with more arguments.
 fn run_with(dir: &Path, prompt: &str, args: &[&str]) -> Output {
     lh_testkit::output(turned(dir, prompt).args(args))
 }
-/// A file under `dir`, whole.
 fn read(dir: &Path, path: &str) -> Vec<u8> {
     fs::read(dir.join(path)).unwrap()
 }
 fn log_path(dir: &Path) -> PathBuf {
     dir.join("session/conversation.jsonl")
 }
-/// The records of `dir`'s session.
 fn log(dir: &Path) -> Vec<Value> {
     records(&log_path(dir))
 }
-/// The records of one type.
 fn of_type<'a>(log: &'a [Value], kind: &str) -> Vec<&'a Value> {
     log.iter().filter(|r| r["type"] == kind).collect()
 }
@@ -65,14 +59,12 @@ fn stderr(output: &Output) -> String {
 fn stdout(output: &Output) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
-/// `dir/config`, parsed.
 fn config_of(dir: &Path) -> Value {
     serde_json::from_slice(&read(dir, "config")).unwrap()
 }
-/// Write `dir/config` from a flat single-profile configuration.
-/// Claude needs a reply limit; fixtures that set none get one. Commands run
-/// through the POSIX shell, so a machine without bash runs these tests too:
-/// the shipped default bash is one test's subject, not every fixture's.
+/// Claude needs a reply limit, so fixtures that set none get one. Commands run
+/// through the POSIX shell, so these tests run on a machine without bash: the
+/// shipped default, bash, is one test's subject, not every fixture's.
 fn configure(dir: &Path, mut config: Value) {
     if config["wire"] == "anthropic_messages" && config.get("max_tokens").is_none() {
         config["max_tokens"] = 1024.into();
@@ -84,7 +76,6 @@ fn configure(dir: &Path, mut config: Value) {
         .or_insert(lh_testkit::sh());
     write(&dir.join("config"), lh_testkit::config(config));
 }
-/// The built-in compaction prompt, for a config that sets no `compact`.
 const COMPACT: &str = include_str!("../../../host/src/prompts/compact.md");
 /// A policy that lets the fixtures' commands run: one `sh -c` script in quotes,
 /// or a plain command whose arguments do not chain, redirect, or expand.
@@ -183,9 +174,9 @@ fn each_wire_executes_and_continues_with_recorded_output() {
         assert!(String::from_utf8_lossy(&requests[1].body).contains("result-token"));
         assert_prefix_stable(wire, &requests);
         let body = body(&requests[2]);
-        // The system message is the user's instructions alone: nothing about
-        // the session, its working directory, or the system is injected. On
-        // Responses it is the `instructions`; on Claude, the `system`.
+        // The system message is the user's instructions alone: nothing of the
+        // session, its working directory, or the system is injected. On
+        // Responses it is `instructions`; on Claude, `system`.
         let (system, input) = match wire {
             "chat_completions" => {
                 let messages = body["messages"].as_array().unwrap();
@@ -238,7 +229,6 @@ fn each_wire_executes_and_continues_with_recorded_output() {
         let first = lh_testkit::body(&requests[0]);
         assert_eq!(first["model"], "fixture");
         if wire == "chat_completions" {
-            // The tool schema asks for no caption.
             let tool = &first["tools"][0]["function"];
             assert_eq!(tool["parameters"]["required"], json!(["command"]));
             assert!(
@@ -271,7 +261,6 @@ fn png() -> Vec<u8> {
     ]
     .concat()
 }
-/// The media file a session's log records, and its path.
 fn media(dir: &Path) -> (Value, PathBuf) {
     let log = log(dir);
     let media = log
@@ -282,9 +271,9 @@ fn media(dir: &Path) -> (Value, PathBuf) {
     let artifact = dir.join(format!("session/media-{hash}.png"));
     (media.clone(), artifact)
 }
-/// Each request repeats the one before it and only adds to its end, across
-/// process restarts too, so prefix caches keep hitting. Equal values encode to
-/// equal bytes: object keys are sorted.
+/// Each request repeats the one before and only appends, across restarts too,
+/// so prefix caches keep hitting. Equal values encode to equal bytes: object
+/// keys are sorted.
 #[test]
 fn a_view_call_sends_its_file_and_a_later_turn_needs_it_unchanged() {
     let png = png();
@@ -313,7 +302,6 @@ fn a_view_call_sends_its_file_and_a_later_turn_needs_it_unchanged() {
         assert_eq!(stored.len(), 1);
         assert_eq!(fs::read(&stored[0]).unwrap(), png);
         lh_testkit::succeeded(&run(dir, "again"));
-        // A provider's refusal says how to remove the files.
         let output = run(dir, "too big");
         let fix = format!(
             "lh: the conversation holds files: open it with `lh --config config --session {}` and remove them with Esc",
@@ -365,7 +353,6 @@ fn a_view_call_sends_its_file_and_a_later_turn_needs_it_unchanged() {
         fails("UnsupportedMedia");
     }
 }
-/// A config with a second, Claude, profile `native` at `url`.
 fn with_native(dir: &Path, url: &str, profile: Value) -> Value {
     let mut config = config_of(dir);
     config["default"] = json!("fixture");
@@ -560,7 +547,6 @@ fn explicit_profile_media_preflight_refuses_before_any_log_write_or_request() {
     assert_eq!(read(dir, "session/conversation.jsonl"), original);
 }
 
-/// A view call that gives no file says why, and how stdout starts.
 #[test]
 fn a_view_call_without_a_file_says_why() {
     for wire in WIRES {
@@ -641,7 +627,6 @@ fn ask_deny_and_unanswerable_calls_never_execute() {
                 assert!(log.contains(r#""reason":"approval_required""#));
             }
             if mode == "partial" {
-                // Calls from a broken stream are never kept.
                 assert!(!log.contains("tool_calls"));
             }
         }
@@ -674,13 +659,11 @@ fn calls_that_cannot_run_are_answered_and_the_turn_goes_on() {
         let output = run(tmp.path(), "fixture");
         assert!(output.status.success(), "{wire}: {}", stderr(&output));
         assert_eq!(read(tmp.path(), "marker"), b"ran");
-        // The log loads again.
         let output = run_in(tmp.path());
         assert!(output.status.success(), "{wire}: {}", stderr(&output));
         let requests = peer.finish();
         assert_eq!(requests.len(), 3, "{wire}");
         let items = items(&requests[1]);
-        // What each call's result says, and the arguments sent back.
         let result = |id: &str| {
             tool_result(&requests[1], id)
                 .lines()
@@ -848,7 +831,6 @@ fn invalid_configuration_and_cli_do_not_create_sessions() {
         if field != "unknown" {
             continue;
         }
-        // A run that never started still ends with exactly one `done`.
         let done: Value = serde_json::from_str(stdout(&result).trim()).unwrap();
         let facts = [&done["type"], &done["outcome"], &done["error"]];
         assert_eq!(facts, [&json!("done"), &Value::Null, &json!("InvalidYaml")]);
@@ -877,7 +859,6 @@ fn invalid_configuration_and_cli_do_not_create_sessions() {
     assert_eq!(help(&["--help", "--json"]), Some(2));
     assert_eq!(help(&["--help"]), Some(0));
 }
-/// Make `path` an executable script.
 fn script(path: &Path, body: &str) {
     fs::write(path, body).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
@@ -987,7 +968,6 @@ fn a_file_level_shell_is_refused_by_every_load_path() {
         let field = "\n  in: field `shell` of ~/config\n";
         assert!(stderr.contains(field), "{stderr}");
     }
-    // A refused configuration starts nothing.
     assert!(!tmp.path().join("s").exists());
 }
 
@@ -1127,7 +1107,6 @@ fn command_environment_excludes_selected_and_known_secrets() {
     );
     // lh sets neither its config nor its session directory.
     assert_eq!(read(dir, "session/tool-0.bin"), b"||||||");
-    // The key command runs in the config's directory, never where lh runs.
     assert!(conf.join("key-cwd").is_file());
     assert!(!dir.join("key-cwd").exists());
     let log = logged(dir);
@@ -1184,13 +1163,11 @@ fn probed(name: &str, command: &str) -> String {
 fn shell_launcher(path: &Path) {
     script(path, "#!/bin/sh\nexec /bin/sh \"$@\"\n");
 }
-/// Turns that each run `probe` once, as call `id`.
 fn probes(ids: &[&str]) -> Vec<Vec<u8>> {
     let call = |id: &&str| json!([call(0, id, "probe")]);
     let turn = |id| [response(&chat(Some(call(id)))), response(&chat(None))];
     ids.iter().flat_map(turn).collect()
 }
-/// A fixture whose new sessions run their commands through `shell`.
 fn launched(replies: Vec<Vec<u8>>, shell: Value) -> (lh_testkit::TempDir, Peer) {
     let extra = json!({"shell":lh_testkit::shell(&shell),"policy":{"shell":"allow"},
         "api_key_command":"printf synthetic-key"});
@@ -1434,9 +1411,9 @@ fn invalid_saved_shells_refuse_without_changing_session_bytes() {
     assert_eq!(sent, 1, "invalid headers never reach the provider");
 }
 
-/// No `shell` is set, so the shipped default, bash, runs commands: a
-/// dash would make it read the command as one of its own options, and only
-/// bash sets `BASH_VERSION`, where another shell prints the empty line.
+/// No `shell` is set, so the shipped default, bash, runs commands: dash would
+/// read the command as one of its own options, and only bash sets
+/// `BASH_VERSION`, where another shell prints an empty line.
 #[test]
 fn the_shipped_default_shell_is_bash_and_rejects_a_leading_dash() {
     if lh_testkit::bash().is_none() {
@@ -1483,7 +1460,6 @@ fn proxy_variables_count_only_with_proxy_env() {
     assert!(head.contains("host: origin.invalid:8080\r\n"), "{head}");
 }
 
-/// Signal the child this test started and still holds.
 fn signal(child: &std::process::Child, signal: libc::c_int) {
     // SAFETY: the child is not reaped, so its PID is still this fixture's.
     assert_eq!(unsafe { libc::kill(child.id() as libc::pid_t, signal) }, 0);
@@ -1605,9 +1581,9 @@ fn unread_stdout_pipe_does_not_prevent_cancellation() {
     };
     let mut socket = flooding.recv_timeout(lh_testkit::HANG).unwrap();
     socket.set_nonblocking(true).unwrap();
-    // The complete request and the flood were observed by the provider.
-    // Never read stdout: poll its spare writer until the pipe really exerts
-    // backpressure, without guessing its capacity or sleeping for readiness.
+    // The provider observed the complete request and the flood. Never read
+    // stdout: poll its spare writer until the pipe exerts backpressure, without
+    // guessing its capacity or sleeping for readiness.
     let fd = writer.as_raw_fd();
     let mut writable = libc::pollfd {
         fd,
@@ -1656,11 +1632,9 @@ fn unread_stdout_pipe_does_not_prevent_cancellation() {
 fn run_in(path: &Path) -> Output {
     run(path, "next message")
 }
-/// The session's log, as text.
 fn logged(path: &Path) -> String {
     fs::read_to_string(log_path(path)).unwrap()
 }
-/// The prompts a session's log records.
 fn prompts(session: &Path) -> usize {
     let log = records(&session.join("conversation.jsonl"));
     log.iter()
@@ -1758,7 +1732,6 @@ fn a_session_keeps_its_frame_until_the_config_is_applied() {
         "{}",
         stdout(&unapplied)
     );
-    // Applied, another endpoint and wire continue the session.
     changed["profiles"]["fixture"]["endpoint"] = json!(different);
     write(&dir.join("config"), &changed);
     let applied = run_with(dir, "applied", &["--profile", "fixture"]);
@@ -1785,8 +1758,6 @@ fn a_session_keeps_its_frame_until_the_config_is_applied() {
     assert_eq!(before.to_string(), after.to_string());
     assert_eq!(old.as_array().unwrap()[..], new.as_array().unwrap()[..2]);
     assert!(old.to_string().contains("original instructions"));
-    // Applied, the whole conversation goes to the new endpoint, as its wire
-    // sends it.
     let head = &requests[2].head;
     assert!(head.starts_with("POST /different "), "{head}");
     assert_eq!(bodies[2]["model"], "different-model");
@@ -1801,7 +1772,7 @@ fn a_session_keeps_its_frame_until_the_config_is_applied() {
 
 /// Responses' reasoning goes back only to the model that wrote it; Claude's
 /// API keeps what another model can read, but thinking goes back only while
-/// the prefix before it, the system message included, is the same.
+/// the prefix before it, system message included, is unchanged.
 #[test]
 fn another_model_drops_reasoning_only_where_the_wire_checks_the_model() {
     for wire in WIRES {
@@ -2136,25 +2107,22 @@ fn fixture(replies: Vec<Vec<u8>>, extra: Value) -> (lh_testkit::TempDir, Peer) {
     }
     (tmp, peer)
 }
-/// How many `--json` events of `kind` a run printed.
 fn kinds(output: &Output, kind: &str) -> usize {
     let kind = |line: &&str| serde_json::from_str::<Value>(line).unwrap()["type"] == kind;
     stdout(output).lines().filter(kind).count()
 }
-/// The assistant replies a log holds.
 fn answers(log: &[Value]) -> Vec<&Value> {
     log.iter()
         .filter(|r| r["message"]["role"] == "assistant")
         .collect()
 }
-/// A chat stream that stops after one delta.
 fn cut(delta: Value) -> String {
     events(&[json!({"choices":[{"index":0,"delta":delta,"finish_reason":null}]})])
 }
 
 /// Chat and Responses continue a broken stream from the text it showed;
-/// Claude takes no reply to continue from: a broken stream drops what it
-/// showed, and the retry sends the same request.
+/// Claude has no reply to continue from, so a broken stream drops what it
+/// showed and the retry sends the same request.
 #[test]
 fn broken_stream_continues_from_the_text_already_shown() {
     for wire in WIRES {
@@ -2186,7 +2154,6 @@ fn broken_stream_continues_from_the_text_already_shown() {
         let last = input.as_array().unwrap().last().unwrap();
         assert_eq!(last["role"], "assistant", "{wire}");
         assert!(last.to_string().contains("shown-text"), "{wire}");
-        // The log holds the kept text and the answer, each once.
         let log = log(tmp.path());
         let assistant = answers(&log);
         assert_eq!(assistant.len(), 2, "{wire}");
@@ -2194,7 +2161,6 @@ fn broken_stream_continues_from_the_text_already_shown() {
         assert!(assistant[0]["usage"].is_null());
     }
 }
-/// A Claude stream that breaks after showing some text.
 fn claude_cut() -> String {
     lh_testkit::named(&[
         json!({"type":"message_start","message":{"id":"m","type":"message","role":"assistant","content":[],"usage":{"input_tokens":3,"output_tokens":1}}}),
@@ -2211,11 +2177,11 @@ fn a_broken_claude_stream_out_of_retries_drops_nothing_more() {
     let (tmp, peer) = fixture(replies, json!({"wire":"anthropic_messages"}));
     let output = run_in(tmp.path());
     assert_eq!(output.status.code(), Some(1));
-    // Each retry was preceded by a drop, and the last attempt by none: a drop
-    // follows the attempt it undoes, before the next request. The live
-    // follower may replay earlier attempts' lines after the last one (ledger
-    // RT07, M16), each from its `requested`, so only what comes before such a
-    // replay is the last attempt's own; the log's attempts count the retries.
+    // Each retry follows a drop, the last attempt none: a drop comes after the
+    // attempt it undoes, before the next request. The live follower may replay
+    // earlier attempts' lines after the last one (ledger RT07, M16), each from
+    // its `requested`, so only what precedes such a replay belongs to the last
+    // attempt; the log's attempts count the retries.
     let stdout = stdout(&output);
     let types: Vec<String> = (stdout.lines())
         .map(|line| serde_json::from_str::<Value>(line).unwrap()["type"].to_string())
@@ -2322,7 +2288,6 @@ fn persisted_thought_only_chat_work_continues_with_a_native_tool_loop() {
         "stored thinking is never projected away"
     );
     let attempts = of_type(&after, "attempt");
-    // The first run's two replies, the broken one's retries, then two here.
     assert_eq!(attempts.len(), 2 + RETRIES + 2);
     for attempt in &attempts[2 + RETRIES..] {
         assert_eq!(attempt["unsent_thinking"], 1, "{attempt}");
@@ -2364,9 +2329,9 @@ fn blank_final_replies_retry_without_changing_history_on_each_wire() {
     }
 }
 
-/// The log alone answers the questions an analysis asks of a past session:
-/// what answered, which turn each record belongs to, which request each reply
-/// came from, what each command did, and how the turn ended.
+/// The log alone answers an analysis of a past session: what answered, which
+/// turn each record belongs to, which request each reply came from, what each
+/// command did, and how the turn ended.
 #[test]
 fn the_log_numbers_turns_and_carries_the_facts() {
     let calls = json!([
@@ -2431,7 +2396,6 @@ fn the_log_numbers_turns_and_carries_the_facts() {
         );
         assert_eq!(attempt["body_sha256"].as_str().unwrap().len(), 16);
     }
-    // What each command did.
     let tools = log.iter().filter(|r| r["message"]["role"] == "tool");
     for (index, tool) in tools.enumerate() {
         let result = &tool["message"]["result"];
@@ -2441,7 +2405,6 @@ fn the_log_numbers_turns_and_carries_the_facts() {
         let timed = result["elapsed_ms"].is_u64() && result["error"].is_null();
         assert!(timed, "{result}");
     }
-    // How the turn ended, and when.
     let done = log.last().unwrap();
     assert_eq!(done["outcome"], "completed");
     assert!(done["error"].is_null() && done["ms"].is_u64(), "{done}");
@@ -2454,7 +2417,6 @@ fn the_log_numbers_turns_and_carries_the_facts() {
     assert_eq!(printed, log[2..]);
 }
 
-/// The head of a streamed reply of `length` bytes.
 fn streaming(length: impl std::fmt::Display) -> String {
     format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
@@ -2608,9 +2570,7 @@ fn interrupted_calls_are_closed_and_the_session_continues() {
         let expected = format!("{interrupted}\nthe output so far is input \"{n}\"");
         assert_eq!(message["content"], expected);
     }
-    // The result's record stays local.
     assert!(messages[3].get("result").is_none());
-    // Nothing ran again.
     assert_eq!(read(dir, "counter"), b"xyz");
     let artifacts: Vec<_> = (log(dir).iter())
         .filter_map(|r| r["message"].get("result"))
@@ -2716,7 +2676,6 @@ fn claude_over_openrouter_sends_the_cache_marker_logs_its_counts_and_signed_thin
     assert!(reply.get("reasoning").is_none(), "{reply}");
 }
 
-/// A reply that thinks, signed `sig`, then answers `text` or makes `calls`.
 fn thought(sig: &str, end: Value) -> String {
     let detail = json!({"type":"reasoning.text","text":"hm","signature":sig,"index":0});
     let thinking = json!({"choices":[{"index":0,"delta":{"reasoning_details":[detail]}}]});
@@ -2812,9 +2771,9 @@ fn a_compacted_summary_does_not_send_its_thinking_back() {
     assert_eq!(signed(&requests[3]), [false, true]);
 }
 
-/// A provider's wait after 429 or 5xx: a retry waits at least that long, and
-/// a wait longer than the longest retry delay, 8s, fails at once, naming it;
-/// so does a wait too long for a u64, naming the longest wait.
+/// A provider's wait after 429 or 5xx: a retry waits at least that long; a wait
+/// longer than the longest retry delay, 8s, fails at once naming it, as does a
+/// wait too long for a u64, naming the longest wait.
 #[test]
 fn a_provider_wait_is_kept_or_ends_the_call() {
     let busy = |status: &str, wait: &str| {
@@ -2864,8 +2823,7 @@ fn error_reply(status: &str) -> Vec<u8> {
 
 #[test]
 fn model_requests_are_not_capped_by_a_step_budget() {
-    // Far more requests than the removed 16/128 model-request bound: the turn
-    // keeps going until the model stops calling tools.
+    // The turn keeps going until the model stops calling tools.
     let call = |i| json!([call(0, &format!("call-{i}"), "sh -c 'printf x >> counter'")]);
     let mut replies: Vec<_> = (0..20).map(|i| response(&chat(Some(call(i))))).collect();
     replies.push(response(&chat(None)));
@@ -2875,12 +2833,10 @@ fn model_requests_are_not_capped_by_a_step_budget() {
     assert_eq!(peer.finish().len(), 21);
 }
 
-/// A final answer `text` that reports 100 prompt tokens.
 fn answer(wire: &str, text: &str) -> Vec<u8> {
     let stream = stream(wire, None).replace("\"finished\"", &json!(text).to_string());
     reported(wire, &stream, 100)
 }
-/// `stream` reporting `prompt` prompt tokens and 5 completion tokens.
 fn reported(wire: &str, stream: &str, prompt: u64) -> Vec<u8> {
     let chat = wire == "chat_completions";
     let mut values: Vec<Value> = (stream.lines())
@@ -2936,15 +2892,12 @@ fn sent(wire: &str, captured: &lh_testkit::Captured) -> Vec<(String, String)> {
     }));
     sent
 }
-/// The last text a request sends.
 fn last_sent(wire: &str, captured: &lh_testkit::Captured) -> String {
     sent(wire, captured).pop().unwrap().1
 }
-/// A pair of `sent`.
 fn said(role: &str, text: &str) -> (String, String) {
     (role.into(), text.into())
 }
-/// A `compacted` event that removed nothing, failing with `error`.
 fn failed_compaction(error: &str) -> String {
     format!(r#""type":"compacted","removed":0,"error":"{error}""#)
 }
@@ -3012,7 +2965,6 @@ fn a_failed_compaction_changes_nothing_and_the_turn_goes_on() {
         answer(wire, "after the failure"),
     ];
     let (tmp, peer) = fixture(replies, json!({"compact_threshold":100}));
-    // The turn compacts after the batch, fails, and still succeeds.
     let output = run(tmp.path(), "first");
     lh_testkit::succeeded(&output);
     assert_eq!(kinds(&output, "compacting"), 1);
@@ -3303,7 +3255,6 @@ fn a_failed_automatic_compaction_is_not_retried_in_the_same_turn() {
     assert_eq!(summaries, 1);
     assert_eq!(requests.len(), 4);
 }
-/// `lh run` of one JSON prompt in `session`, with more arguments.
 fn run_at(dir: &Path, session: &str, prompt: &str, args: &[&str]) -> Output {
     lh_testkit::output(lh(dir).args(turn("config", session, prompt)).args(args))
 }
@@ -3339,8 +3290,8 @@ fn a_scripted_run_names_its_session_like_the_ui_does() {
 }
 
 /// A script resumes a session by id, as the UI's `Resume:` line does: as
-/// created, typed in capitals (exactly first, then folded), and a leading
-/// `~/` is the home directory, which lh sets to the test's.
+/// created, in capitals (exact first, then folded), with a leading `~/` as the
+/// home directory, which lh sets to the test's.
 #[test]
 fn a_session_id_is_found_as_typed_and_a_home_path_expands() {
     let wire = "chat_completions";
@@ -3366,7 +3317,6 @@ fn a_session_id_is_found_as_typed_and_a_home_path_expands() {
     assert!(dir.join("s/conversation.jsonl").is_file());
     let requests = peer.finish();
     assert_eq!(requests.len(), 6);
-    // Each id continued its own session's history.
     for (n, answer) in [(1, "first"), (4, "third")] {
         let sent = sent(wire, &requests[n]);
         let continued = sent.contains(&said("assistant", answer));
@@ -3422,7 +3372,6 @@ fn a_chat_only_turn_compacts_at_the_next_prompt_without_losing_it() {
         let answered = output.contains(r#""content":"second answer""#);
         assert!(answered, "the user is answered, not summarized: {output}");
         let requests = peer.finish();
-        // The first turn's request, the compaction, and the answered prompt.
         assert_eq!(requests.len(), 3, "{wire}");
         // The compaction request is the first turn's reply, results, and the
         // summary prompt; the user's second prompt follows the edit.
@@ -3446,7 +3395,6 @@ fn a_chat_only_turn_compacts_at_the_next_prompt_without_losing_it() {
     }
 }
 
-/// The `attempt` event a run printed.
 fn attempt_event(output: &Output) -> Value {
     let out = stdout(output);
     let mut events = out
@@ -3560,15 +3508,13 @@ fn a_run_without_config_uses_the_default_one_or_says_how_to_make_it() {
     peer.finish();
 }
 
-/// Whether process `pid` is gone, waiting up to the hang bound for it.
 fn gone(pid: libc::pid_t) -> bool {
     // SAFETY: signal 0 only checks that the process exists.
     lh_testkit::until(|| unsafe { libc::kill(pid, 0) } != 0)
 }
 
-/// Write `dir/config`: profile `lead`, the default, may start `worker`
-/// children, and each talks to its own peer. `lead` and `worker` add fields
-/// to each profile.
+/// Writes `dir/config`: profile `lead`, the default, may start `worker`
+/// children, and each talks to its own peer. Both add fields to each profile.
 fn team(dir: &Path, (lead, worker): (&Peer, &Peer), (more, extra): (Value, Value)) {
     // A team's commands run through the POSIX shell, as `configure` says.
     let shell = lh_testkit::sh();
@@ -3585,7 +3531,6 @@ fn team(dir: &Path, (lead, worker): (&Peer, &Peer), (more, extra): (Value, Value
     }
     write(&dir.join("config"), config);
 }
-/// An `agent` call.
 fn agent(index: usize, id: &str, arguments: Value) -> Value {
     tool_call(index, id, "agent", arguments)
 }
@@ -3598,27 +3543,22 @@ fn delegate() -> Vec<u8> {
     ]);
     response(&chat(Some(calls)))
 }
-/// A reply that calls `command` as call `id`.
 fn calling(id: &str, command: &str) -> Vec<u8> {
     response(&chat(Some(json!([call(0, id, command)]))))
 }
 fn finished() -> Vec<u8> {
     response(&chat(None))
 }
-/// A command that runs until `dir/go` exists.
 fn hold(dir: &Path) -> String {
     let go = dir.join("go");
     format!("sh -c 'until [ -e {} ]; do sleep 0.01; done'", go.display())
 }
-/// Wait, up to the hang bound, until `done`.
 fn until(what: &str, done: impl Fn() -> bool) {
     assert!(lh_testkit::until(done), "{what} never came");
 }
-/// Wait until `dir`'s session log holds `text`.
 fn logs(dir: &Path, text: &str) -> bool {
     lh_testkit::until(|| fs::read_to_string(log_path(dir)).is_ok_and(|log| log.contains(text)))
 }
-/// `lh run` of one prompt in `dir`, started and left running.
 fn spawned(dir: &Path, prompt: &str) -> std::process::Child {
     (turned(dir, prompt))
         .stdout(std::process::Stdio::null())
@@ -3626,7 +3566,6 @@ fn spawned(dir: &Path, prompt: &str) -> std::process::Child {
         .spawn()
         .unwrap()
 }
-/// The records of child `name`'s session.
 fn child_log(dir: &Path, name: &str) -> Vec<Value> {
     records(&dir.join(format!("session/agents/{name}/conversation.jsonl")))
 }
@@ -3743,9 +3682,9 @@ fn a_wait_returns_when_one_child_is_done_and_leaves_the_rest_running() {
     );
     lh_testkit::succeeded(&run(dir, "delegate"));
     let lead = lead.finish();
-    // The result carries the exit line first, then what the wait says. The
-    // wait ended on the child that finished, and said which one still runs
-    // and how to wait for it again.
+    // The result carries the exit line first, then what the wait says: the wait
+    // ended on the child that finished, and named one still running and how to
+    // wait for it again.
     let answer = tool_result(&lead[1], "wait");
     for said in [
         "a is done; the others still run",
@@ -3755,7 +3694,6 @@ fn a_wait_returns_when_one_child_is_done_and_leaves_the_rest_running() {
     ] {
         assert!(answer.contains(said), "{answer}");
     }
-    // The model chose to act: it stopped the child it did not need.
     assert!(tool_result(&lead[2], "stop-b").contains("b stopped"));
     first.finish();
     second.stop();
@@ -4088,7 +4026,6 @@ fn stopped_by(signal: libc::c_int) {
         terminal.quit();
     }
     assert!(gone(pid), "the grandchild's command outlived the tree");
-    // Each log ends its turn.
     for log in ["session", "session/agents/w"] {
         let last = records(&dir.join(log).join("conversation.jsonl"))
             .pop()
@@ -4131,12 +4068,10 @@ fn a_child_never_sees_its_own_key_or_the_parents() {
 fn mcp_server() {
     lh_testkit::mcp_server();
 }
-/// A chat completions call to `tool` with `arguments`.
 fn tool_call(index: usize, id: &str, tool: &str, arguments: Value) -> Value {
     let arguments = arguments.to_string();
     json!({"index":index,"id":id,"type":"function","function":{"name":tool,"arguments":arguments}})
 }
-/// The names of the tools a request declares.
 fn declared(captured: &lh_testkit::Captured) -> Vec<String> {
     let body = body(captured);
     let tools = body["tools"].as_array().unwrap().iter();
@@ -4145,7 +4080,6 @@ fn declared(captured: &lh_testkit::Captured) -> Vec<String> {
         .map(|tool| name(tool).trim_matches('"').to_owned())
         .collect()
 }
-/// The messages or items a request sends; on Claude, each message's blocks.
 fn items(captured: &lh_testkit::Captured) -> Vec<Value> {
     let body = body(captured);
     let items = body["messages"].as_array().or(body["input"].as_array());
@@ -4158,7 +4092,6 @@ fn items(captured: &lh_testkit::Captured) -> Vec<Value> {
     }
     flat
 }
-/// What the tool result for call `id` in a request says.
 fn tool_result(captured: &lh_testkit::Captured, id: &str) -> String {
     let items = items(captured);
     let found = items.iter().find(|item| {
@@ -4170,18 +4103,15 @@ fn tool_result(captured: &lh_testkit::Captured, id: &str) -> String {
     let text = found.get("content").or(found.get("output")).unwrap();
     text.as_str().unwrap().to_owned()
 }
-/// The fake MCP server's command in `dir`, and the log of what it was sent.
 fn fake_mcp(dir: &Path) -> (PathBuf, Vec<String>) {
     let log = dir.join("mcp.log");
     let clock = lh_testkit::clock(dir);
     let command = lh_testkit::mcp_command("agent::mcp_server", &log, &clock, "2025-06-18");
     (log, command)
 }
-/// An `mcp` call.
 fn mcp(index: usize, id: &str, arguments: Value) -> Value {
     tool_call(index, id, "mcp", arguments)
 }
-/// What a call to a tool the server does not have says.
 fn no_tool(tool: &str) -> String {
     format!(r#"not run: server "fake" has no tool "{tool}"; list them with {{"server":"fake"}}"#)
 }

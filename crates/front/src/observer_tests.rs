@@ -5,7 +5,8 @@ use std::time::Duration;
 fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
 }
-// The writer's synchronized-output begin and end, spelled out independently.
+// The writer's synchronized-output begin and end markers, spelled out here so
+// this test shares no constant with the writer.
 const S: &str = "\x1b[?2026h";
 const E: &str = "\x1b[?2026l";
 
@@ -13,7 +14,7 @@ const E: &str = "\x1b[?2026l";
 fn split_coalesced_and_trailing_frames_keep_their_own_evidence() {
     let bytes = format!("prelude{E}{S}first{E}{S}second{E}{S}third{E}");
     let bytes = bytes.as_bytes();
-    // The last byte always arrives at 2 ms, so quiet starts there.
+    // The last byte always arrives at 2 ms, so the quiet window starts there.
     for cut in 0..bytes.len() {
         let mut observer = Observer::default();
         let fence = observer.expect(b"second");

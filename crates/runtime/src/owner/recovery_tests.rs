@@ -1,5 +1,5 @@
-//! Independent delivery protocol facts. No model/provider/tool fixtures: a
-//! receipt is not completion, and recovery must never construct work.
+//! These tests fix the delivery protocol alone, with no model, provider or tool
+//! fixture: a receipt is not completion, and recovery must never construct work.
 use super::*;
 fn attached(state: &mut State, id: &str, receiver: Receiver) {
     state.views.insert(
@@ -111,8 +111,8 @@ fn completed_generation_is_idempotent_and_parent_origins_never_become_human_draf
     assert_eq!(state.returned.len(), 1);
 }
 
-/// Literal journals, not admission/recovery helpers, define both identities.
-/// Exercise inode replacement AND an in-place rewrite while keeping the view.
+/// The journal file alone defines both identities, so the test writes literal journals rather than
+/// calling admission or recovery helpers.
 #[test]
 fn an_old_generation_never_acknowledges_a_replacement_ledgers_same_numeric_input() {
     use std::io::Write;

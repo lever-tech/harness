@@ -33,9 +33,9 @@ impl Question {
             why,
         }
     }
-    /// Replace a complete snapshot. Resolve removed/replaced questions before
-    /// presenting the added IDs. A run change never reuses the old target.
-    /// Keys sort by global question ID, then run, preserving authority order.
+    /// Replace a complete snapshot. Resolve removed and replaced questions
+    /// before presenting the added IDs. A run change never reuses the old
+    /// target. Keys sort by global question ID, then run, in authority order.
     /// Keep delivery and answers out of this fold: views are not approvers.
     pub fn replace(
         current: &mut std::collections::BTreeMap<(u64, u64), Self>,
@@ -89,8 +89,8 @@ pub const LOG_FAILED: &str = "log failed · reopen";
 
 /// A warning or a detail line the authority published, with the sequence it
 /// published at. Ephemeral: a warning may echo what the provider said, so no
-/// file holds one, and a view that joins after it still reads it from the
-/// status. Nothing replays it, and a reset clears whatever a view kept.
+/// file holds one, and a view that joins later still reads it from the status.
+/// Nothing replays it; a reset clears whatever a view kept.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Notice {
     pub seq: u64,
@@ -169,7 +169,7 @@ impl Failure {
     /// What the turn reported, in the shape a caller keeps: an outcome, or
     /// the name of the error the authority may not spell out. These three
     /// say something the view acts on; anything else is the turn's own
-    /// failure, which the log or this record already told it.
+    /// failure, which the log or this record told it.
     pub fn result(&self) -> Result<Outcome> {
         failure_result(self.outcome, self.error.as_deref())
     }

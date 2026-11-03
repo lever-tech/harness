@@ -1,14 +1,12 @@
-//! Owner-side frame validation against the engine's one resident fold.
+//! The owner validates a frame against the engine's one resident fold.
 use lh_config::settings::frame;
 use lh_core::{error::Result, history::History, record::Frame, usage::Cost};
 use lh_engine::frame::{change, changed};
 use lh_host::config::Config;
 use std::path::Path;
 
-/// What applying `cfg` to the session `history` holds changes, in words,
-/// such as "changes model, tools; re-reads ~N tokens, $X": the frame's
-/// fields, then what `change` says, or why it cannot send. The new frame is
-/// built once (TRN13).
+/// Says what applying `cfg` to `history` changes, such as "changes model, tools;
+/// re-reads ~N tokens, $X", or why it cannot send. The new frame is built once (TRN13).
 pub(crate) fn note(cfg: &Config, history: &History, session: &Path) -> Option<String> {
     let old = history.frame.as_ref()?;
     let new = frame(cfg, &history.messages);
@@ -25,7 +23,7 @@ pub(crate) fn note(cfg: &Config, history: &History, session: &Path) -> Option<St
         }
     }
 }
-/// The sole owner's preview: validate the target once and retain only counts.
+/// The sole owner's preview validates the target once and keeps only counts.
 pub(crate) fn project_frame(
     history: &History,
     new: &Frame,
@@ -33,7 +31,7 @@ pub(crate) fn project_frame(
     session: &Path,
     taken: &[lh_core::media::Kind],
 ) -> Result<lh_core::projection::Preview> {
-    // Requests carry the shell tool naming the session's shell.
+    // A request carries a shell tool that names the session's shell.
     let placed = Frame {
         tools: (history.shell()).map_or_else(
             || new.tools.clone(),

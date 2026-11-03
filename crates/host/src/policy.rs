@@ -23,7 +23,6 @@ use std::{
     time::Duration,
 };
 
-/// How long a program rule may take to decide.
 pub const PROGRAM_TIMEOUT: Duration = Duration::from_secs(10);
 /// Bytes of a program's stderr lh reads; past them, it asks.
 const STDERR_LIMIT: usize = 64 * 1024;

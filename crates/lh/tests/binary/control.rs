@@ -1,5 +1,4 @@
 //! One-shot controls exercise the real CLI and the terminal's shared authority.
-//! Reuses the sibling terminal tests' PTY and gated offline provider.
 use crate::tui::{Pty, chat, configure, ready, session_path, shared};
 use serde_json::{Value, json};
 use std::{
@@ -71,7 +70,6 @@ fn success(output: Output) -> Value {
     assert_eq!(output.stdout.iter().filter(|b| **b == b'\n').count(), 1);
     let value: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["version"], 1);
-    // The response is one compact JSON line.
     assert_eq!(
         serde_json::to_vec(&value).unwrap().len() + 1,
         output.stdout.len()
@@ -86,18 +84,15 @@ fn rejected(output: Output, code: i32, name: &str) {
     assert!(named, "{output:?}");
 }
 
-/// The contents of the user messages among `messages`.
 fn users<'a>(messages: impl IntoIterator<Item = &'a Value>) -> Vec<&'a Value> {
     let users = messages.into_iter().filter(|m| m["role"] == "user");
     users.map(|m| &m["content"]).collect()
 }
 
-/// The `done` records of a log.
 fn dones(records: &[Value]) -> Vec<&Value> {
     records.iter().filter(|r| r["type"] == "done").collect()
 }
 
-/// How many records are of `kind`.
 fn kinds(records: &[Value], kind: &str) -> usize {
     records.iter().filter(|r| r["type"] == kind).count()
 }
@@ -190,7 +185,6 @@ fn busy_status_is_read_only_and_file_or_stdin_send_survives_its_caller() {
         assert_eq!(suffix[0]["type"], "accepted");
         assert_eq!(suffix[0]["input"], receipt["input"]);
 
-        // Reuse the original target after ordinary progress in the same run.
         provider.reply();
         provider.arrived(1, &mut [&mut terminal]);
         let progressed = status(tmp.path(), at, &mut [&mut terminal]);
@@ -288,7 +282,6 @@ fn lost_receipt_output_preserves_one_orphan_for_a_real_receiving_view() {
     expected["queued"] = json!(1);
     expected["seen"] = waiting["seen"].clone();
     expected["log"] = json!({"bytes":fs::metadata(&log).unwrap().len()});
-    // Lost output neither retried nor cancelled the admission.
     assert_eq!(waiting, expected);
     let cancelled = success(invoke(
         tmp.path(),
@@ -316,7 +309,6 @@ fn lost_receipt_output_preserves_one_orphan_for_a_real_receiving_view() {
     assert!(lh_testkit::until(
         || lh_testkit::runtime_socket(tmp.path()).is_none()
     ));
-    // The orphan returned rather than executed.
     let records = lh_testkit::records(&log);
     assert_eq!(
         users(records.iter().map(|r| &r["message"])),
@@ -325,7 +317,6 @@ fn lost_receipt_output_preserves_one_orphan_for_a_real_receiving_view() {
     let done = dones(&records);
     assert_eq!(done.len(), 1);
     assert_eq!(done[0]["error"], "Cancelled");
-    // The lost receipt duplicated no inference.
     assert_eq!(provider.finish().len(), 1);
 }
 
@@ -416,8 +407,6 @@ fn stale_targets_refuse_live_successors_and_exact_cancel_spares_a_sibling() {
     assert_eq!(sibling_provider.finish().len(), 1);
 }
 
-/// Control options and malformed tokens use the usual CLI errors, and status
-/// refuses unknown ids, paths and empty directories; none creates a session.
 #[test]
 fn control_options_malformed_tokens_and_unknown_sessions_are_refused() {
     let tmp = lh_testkit::tempdir();
@@ -728,7 +717,6 @@ fn config_free_cancel_without_home_reports_lost_output_as_uncertain() {
     let done = dones(&records);
     assert_eq!(done.len(), 1);
     assert_eq!(done[0]["error"], "Cancelled");
-    // A lost cancel reply does not resubmit work.
     assert_eq!(provider.finish().len(), 1);
 }
 

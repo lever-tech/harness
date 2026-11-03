@@ -1,43 +1,38 @@
-//! Direct, deterministic native acceptance inputs; never a production API.
+//! Direct, deterministic native acceptance inputs, never a production API.
 use super::*;
 pub(crate) struct Fixture<'a> {
     pub(crate) mailbox: Option<&'a mut crate::Mailbox>,
     pub(crate) input: Option<lh_engine::input::Id>,
-    /// Set when this turn faulted the session's log: a write or sync failed,
-    /// so no follow-up may start before the session is reopened.
+    /// Set when this turn faulted the session's log: a write or sync failed, and no follow-up may
+    /// start before the session reopens.
     pub(crate) faulted: bool,
-    /// Parent dispatch identity, independent of this child's tracing setting.
+    /// The parent's dispatch identity, independent of this child's tracing setting.
     pub(crate) origin: Option<Origin>,
     pub(crate) registry: Option<Arc<Registry>>,
     pub(crate) parent: Option<Parent>,
     pub(crate) emit: &'a mut dyn FnMut(Event) -> Result<()>,
-    /// The turn's live lines, which a reader that joined mid-turn follows.
-    /// Every reported event that the log does not hold is added here.
+    /// The turn's live lines, which a reader that joined mid-turn follows: every reported event the
+    /// log does not hold.
     pub(crate) live: Option<Live>,
     pub(crate) run: u64,
     /// The MCP servers this lh process started; they outlive the turn.
     pub(crate) servers: &'a Servers,
-    /// The sessions root, if known: a child's id names its parent only
+    /// The sessions root, if known, because a child's id names its parent only
     /// under it.
     pub(crate) sessions: Option<&'a Path>,
     #[cfg(test)]
     pub(crate) commands: Option<&'a FixtureCommands>,
-    /// The log length the user last saw, so a turn never answers what they
-    /// did not see: a log of another length, or one gone, fails with
-    /// `SessionChanged` before anything is written. Direct offline or
-    /// library callers may omit it.
+    /// The log length the user last saw, so a turn never answers what they did not see:
+    /// another length, or a log gone, fails with `SessionChanged` before any write. Direct
+    /// offline or library callers may omit it.
     pub(crate) seen: Option<u64>,
-    /// Where the log ends after the turn's Done, when the log took it and
-    /// made it durable.
+    /// Where the log ends after the turn's Done, once the log took it and made it durable.
     pub(crate) done_at: Option<u64>,
-    /// Where the log ends after each record the turn reports, for whoever
-    /// publishes those records.
+    /// Where the log ends after each record the turn reports, for whoever publishes them.
     pub(crate) end: Option<&'a std::sync::atomic::AtomicU64>,
 }
 
 impl<'b> Fixture<'b> {
-    /// A fixture that reports to `emit` and holds nothing else; a test
-    /// names only the fields it sets.
     pub(crate) fn new(emit: &'b mut dyn FnMut(Event) -> Result<()>, servers: &'b Servers) -> Self {
         Self {
             mailbox: None,

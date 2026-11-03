@@ -55,7 +55,6 @@ impl Store {
         let lock = dir.file("lock", if create { Open::Either } else { Open::Write })?;
         Ok((dir, lock))
     }
-    /// The file's bytes, or `None` if it does not exist.
     pub fn read(&self, name: &str, limit: usize) -> Result<Option<Vec<u8>>> {
         let Some(file) = missing(self.dir.file(name, Open::Read))? else {
             return Ok(None);
@@ -122,13 +121,11 @@ pub fn fill(bytes: &mut [u8]) -> Result<()> {
     (ring::rand::SystemRandom::new().fill(bytes)).map_err(|_| Error::new("RandomFailed"))
 }
 
-/// The SHA-256 digest of `bytes`.
 pub fn sha256(bytes: &[u8]) -> [u8; 32] {
     let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
     digest.as_ref().try_into().expect("a 32-byte digest")
 }
 
-/// `None` where the file does not exist.
 pub fn missing<T>(result: Result<T>) -> Result<Option<T>> {
     match result {
         Err(error) if error.name() == Error::FILE_NOT_FOUND => Ok(None),
@@ -188,7 +185,6 @@ pub fn directory(path: &Path) -> Result<()> {
 pub fn executable(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.mode() & 0o111 != 0)
 }
-/// `path` against the current directory.
 pub fn absolute(path: &Path) -> Result<PathBuf> {
     lh_config::document::resolve(&std::env::current_dir()?, path)
 }
@@ -236,7 +232,6 @@ impl Directory {
     pub fn path(&self) -> &Path {
         &self.path
     }
-    /// `error`, naming `name` inside this directory.
     fn named(&self, name: &str, error: Error) -> Error {
         error.path(self.path.join(name))
     }
@@ -376,7 +371,6 @@ pub fn unlock(file: &File) {
 pub fn lock(file: &File) -> Result<bool> {
     taken(file.try_lock())
 }
-/// Whether a lock that does not wait was taken: false if another holds it.
 pub(crate) fn taken(tried: std::result::Result<(), std::fs::TryLockError>) -> Result<bool> {
     match tried {
         Ok(()) => Ok(true),

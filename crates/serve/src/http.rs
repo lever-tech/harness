@@ -1,5 +1,5 @@
 //! A minimal HTTP/1.1 server: one request per connection, no TLS, no
-//! keep-alive, no compression. The request head and every body read are
+//! keep-alive and no compression. The request head and every body read are
 //! bounded, and a connection that stops talking is dropped.
 use lh_core::error::{Error, Result};
 use lh_core::text;
@@ -21,19 +21,19 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Bytes of a request line and its headers together, and how many headers.
+/// The bytes of a request line and its headers together, and how many headers.
 const HEAD_LIMIT: usize = 8 * 1024;
 const HEADERS: usize = 32;
 /// Encoded request bytes: JSON can escape each decoded UTF-8 byte as six
 /// bytes, plus the existing envelope. The decoded prompt limit stays unchanged.
 pub(super) const BODY_LIMIT: usize = 6 * lh_core::conversation::PROMPT_LIMIT + 4 * 1024;
-/// Absolute allowance for each ingress phase; writes have this finite stall bound.
+/// The absolute allowance for each ingress phase, and the finite stall bound for writes.
 const TIMEOUT: Duration = Duration::from_secs(30);
-/// Connections answered at once; further ones are refused. A browser holds
-/// one open for the event stream.
+/// Connections answered at once, after which further ones are refused. A browser
+/// holds one open for the event stream.
 const CONNECTIONS: usize = 16;
 
-/// Concrete transports only: local TCP or a private same-host proxy socket.
+/// Only concrete transports: local TCP or a private same-host proxy socket.
 pub(super) enum Stream {
     Tcp(TcpStream),
     Unix(UnixStream),
@@ -162,7 +162,6 @@ impl Listener {
     }
 }
 
-/// What one request asks: the method, the target, its headers, and its body.
 pub(super) struct Request {
     pub(super) method: String,
     pub(super) target: String,
@@ -170,18 +169,16 @@ pub(super) struct Request {
     pub(super) body: Vec<u8>,
 }
 impl Request {
-    /// The path of the target, without its query.
     pub(super) fn path(&self) -> &str {
         self.target.split('?').next().unwrap_or("")
     }
-    /// The value of the header `name`, lowercased, when it came once.
     pub(super) fn header(&self, name: &str) -> Option<&str> {
         let mut found = (self.headers.iter()).filter(|(key, _)| key == name);
         let value = found.next()?.1.as_str();
         found.next().is_none().then_some(value)
     }
-    /// The query's `name` value, as written: every value lh reads is a number
-    /// or a plain name, so nothing is percent-decoded.
+    /// The query's `name` value, as written: every value lh reads is a number or a
+    /// plain name, so nothing is percent-decoded.
     pub(super) fn query(&self, name: &str) -> Option<&str> {
         let query = self.target.split_once('?')?.1;
         let mut values = (query.split('&'))
@@ -192,8 +189,8 @@ impl Request {
         values.next().is_none().then_some(value)
     }
 }
-/// Whether the client has closed its end: a stream that is readable and
-/// holds nothing is gone, and nothing more would reach it.
+/// Whether the client has closed its end: a stream that is readable and holds
+/// nothing is gone, and nothing more would reach it.
 pub(super) fn gone(stream: &Stream) -> bool {
     let mut fd = libc::pollfd {
         fd: stream.as_raw_fd(),
@@ -218,14 +215,14 @@ pub(super) fn gone(stream: &Stream) -> bool {
     }
 }
 
-/// One request, and the connection to answer on: the whole response, its head
-/// included, is the handler's.
+/// One request and the connection to answer on: the whole response, its head
+/// included, belongs to the handler.
 pub(super) type Handler = dyn Fn(Request, Stream) + Send + Sync;
-/// Check access from the head before allocating or waiting for a body.
+/// Checks access from the head before anything allocates or waits for a body.
 pub(super) type Gate = dyn Fn(&Request) -> Result<()> + Send + Sync;
 
-/// Bounded accepts stay independent of maintenance: slow metadata cannot
-/// block new connections, and neither loop needs an idle polling interval.
+/// Bounded accepts stay independent of maintenance: slow metadata cannot block a
+/// new connection, and neither loop needs an idle polling interval.
 pub(super) fn listen(
     mut listener: Listener,
     stop: &lh_host::cancel::Flag,
@@ -246,8 +243,8 @@ fn serving(
     tick: &(dyn Fn() -> Option<Duration> + Sync),
     accept: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    // Register before either loop's final check. This sticky shared event is
-    // never drained by a subscriber.
+    // The event registers before either loop's final check, and no subscriber
+    // drains this sticky shared event.
     let cancelled = stop.wake_fd()?;
     let done = AtomicBool::new(false);
     struct End<'a>(&'a AtomicBool, &'a lh_host::clock::Wake);
@@ -267,7 +264,7 @@ fn serving(
         accept()
     })
 }
-/// Sleep until a lifecycle/cancel event or the nearest disconnected recipient
+/// Sleeps until a lifecycle or cancel event, or the nearest disconnected recipient
 /// deadline. With no due capability there is no periodic maintenance wake.
 pub(super) fn maintain(
     stop: &lh_host::cancel::Flag,
@@ -316,8 +313,8 @@ fn accept_loop(
     Ok(())
 }
 
-/// Sleep until a listener is ready or cancellation is published. There is
-/// no deadline while no request exists; ingress keeps its own finite bounds.
+/// Sleeps until a listener is ready or cancellation is published. There is no
+/// deadline while no request exists, because ingress keeps its own finite bounds.
 fn wait(listener: &Listener, cancelled: RawFd) -> Result<()> {
     let mut fds = [
         libc::pollfd {
@@ -348,7 +345,7 @@ fn wait(listener: &Listener, cancelled: RawFd) -> Result<()> {
     match ready {
         -1 => {
             let error = io::Error::last_os_error();
-            // A signal is not a failure: the stop flag decides.
+            // A signal is not a failure, because the stop flag decides.
             match error.kind() {
                 io::ErrorKind::Interrupted => Ok(()),
                 _ => Err(error.into()),
@@ -357,8 +354,8 @@ fn wait(listener: &Listener, cancelled: RawFd) -> Result<()> {
         _ => Ok(()),
     }
 }
-/// A productive drip cannot renew the request allowance. Each actual socket
-/// read uses the remaining absolute budget, including refills inside BufReader.
+/// A productive drip cannot renew the request allowance: each actual socket read
+/// uses the remaining absolute budget, including refills inside BufReader.
 struct Ingress<'a> {
     stream: &'a mut Stream,
     deadline: &'a Cell<Instant>,
@@ -382,10 +379,9 @@ impl Read for Ingress<'_> {
         Ok(read)
     }
 }
-/// Read one request from `stream` and let `handle` answer it.
 fn one(mut stream: Stream, handle: &Handler, gate: &Gate) -> Result<()> {
-    // On macOS accept inherits the listener's nonblocking mode. Request
-    // reads use timeouts, not WouldBlock: a header may arrive in pieces.
+    // On macOS accept inherits the listener's nonblocking mode, so request reads
+    // use timeouts instead of WouldBlock: a header may arrive in pieces.
     stream.prepare()?;
     let deadline = Cell::new(Instant::now() + TIMEOUT);
     let mut ingress = Ingress {
@@ -409,7 +405,6 @@ fn one(mut stream: Stream, handle: &Handler, gate: &Gate) -> Result<()> {
     handle(request, stream);
     Ok(())
 }
-/// Tell a client lh is at its limit, then let it go.
 fn refuse(mut stream: Stream) -> Result<()> {
     stream.prepare()?;
     reply(
@@ -464,7 +459,7 @@ fn read_phases(
         }
         let method = parsed.method.ok_or(Error::new("InvalidRequest"))?;
         let target = parsed.path.ok_or(Error::new("InvalidRequest"))?;
-        // Keep our byte limits and no-controls target policy local.
+        // The byte limits and the no-controls target policy stay local to this server.
         if !text::valid(method, 16)
             || !text::valid(target, 2048)
             || target.bytes().any(|byte| byte.is_ascii_control())
@@ -485,16 +480,16 @@ fn read_phases(
             .collect::<Result<Vec<_>>>()?;
         break (method.to_owned(), target.to_owned(), headers);
     };
-    // Release the raw head before allocating its body.
+    // The raw head is released before the body is allocated.
     drop(head);
     let mut length = None;
     for (name, value) in &headers {
         if name == "transfer-encoding" {
-            // No chunked/other transfer coding, even when CL is also present.
+            // Chunked and other transfer codings are refused, even when a length is present.
             return Err(Error::new("InvalidRequest"));
         }
         if name == "content-length" {
-            // A single decimal field: no duplicate, sign, list or Unicode OWS.
+            // A content length is a single decimal field: no duplicate, sign, list or Unicode OWS.
             if length.is_some()
                 || value.is_empty()
                 || !value.bytes().all(|byte| byte.is_ascii_digit())
@@ -531,8 +526,8 @@ fn read_phases(
     Ok(request)
 }
 
-/// The policy every response that is not a page gets: it loads nothing, and
-/// it cannot be framed or run a worker.
+/// The policy every response that is not a page gets: it loads nothing and cannot
+/// be framed or run a worker.
 const DEFAULT_POLICY: &str = "frame-ancestors 'none'; worker-src 'none'";
 /// The policy the browser bundle's page and assets get: no inline script or
 /// style, no worker, no frame, and the module may instantiate WebAssembly.
@@ -541,7 +536,6 @@ pub(super) const APP_POLICY: &str = "default-src 'none'; script-src 'self' 'wasm
      style-src 'self'; connect-src 'self'; worker-src 'none'; frame-ancestors 'none'; \
      object-src 'none'; base-uri 'none'; form-action 'none'";
 
-/// Write one response and flush it: the connection closes after it.
 pub(super) fn reply(
     stream: &mut Stream,
     status: u16,
@@ -591,8 +585,8 @@ fn cached_response(
     stream.shutdown();
     Ok(())
 }
-/// The page the portable core runs in: its own modules, its own stylesheet,
-/// and the one stream it reads. Nothing inline, so nothing needs a hash.
+/// Serves the page the portable core runs in: its own modules, its own stylesheet
+/// and the one stream it reads. Nothing is inline, so nothing needs a hash.
 pub(super) fn app(stream: &mut Stream, page: &str) -> Result<()> {
     response(
         stream,
@@ -603,7 +597,7 @@ pub(super) fn app(stream: &mut Stream, page: &str) -> Result<()> {
         "",
     )
 }
-/// Immutable only because the URL includes the whole bundle's content hash.
+/// The response is immutable only because the URL includes the whole bundle's content hash.
 pub(super) fn asset(
     stream: &mut Stream,
     content_type: &str,
@@ -626,8 +620,8 @@ pub(super) fn asset(
         "private, max-age=31536000, immutable",
     )
 }
-/// A bundle file this build does not carry: one line saying so, under the
-/// same policy, and never a page that could run something.
+/// A bundle file this build does not carry: one line saying so, under the same
+/// policy, and never a page that could run something.
 pub(super) fn missing_asset(stream: &mut Stream, note: &str) -> Result<()> {
     response(
         stream,
@@ -638,7 +632,6 @@ pub(super) fn missing_asset(stream: &mut Stream, note: &str) -> Result<()> {
         "",
     )
 }
-/// A JSON response.
 pub(super) fn json(stream: &mut Stream, status: u16, value: &impl Serialize) -> Result<()> {
     reply(
         stream,
@@ -647,8 +640,8 @@ pub(super) fn json(stream: &mut Stream, status: u16, value: &impl Serialize) -> 
         &serde_json::to_vec(value)?,
     )
 }
-/// The head of the authority's event stream. It names the schema it speaks,
-/// so a client that reads a newer one knows what it is reading.
+/// The head of the authority's event stream. It names the schema it speaks, so a
+/// client that reads a newer one knows what it is reading.
 pub(super) fn view_events(stream: &mut Stream) -> Result<()> {
     stream_head(stream, Some("lh-wire-1"))
 }
@@ -700,11 +693,9 @@ mod tests {
     fn parse(bytes: &[u8]) -> Result<Request> {
         read(&mut io::Cursor::new(bytes), &|_| Ok(()))
     }
-    /// The error `parse` refuses `bytes` with.
     fn refused(bytes: &[u8]) -> &'static str {
         parse(bytes).err().unwrap().name()
     }
-    /// A loopback client and the server end it connected to.
     fn pair() -> (TcpStream, TcpStream) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -754,8 +745,8 @@ mod tests {
         });
         let _ipv4 =
             TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), lh_testkit::HANG).unwrap();
-        // connect() returning does not guarantee accept-queue readiness on
-        // both families yet. Assert fairness only after both queues are ready.
+        // connect() returning does not guarantee accept-queue readiness on both
+        // families yet, so assert fairness only after both queues are ready.
         for socket in std::iter::once(&bound.ipv4).chain(bound.ipv6.iter()) {
             let mut ready = libc::pollfd {
                 fd: socket.as_raw_fd(),
@@ -810,7 +801,7 @@ mod tests {
                 format!("POST /s/literal/prompt HTTP/1.1\r\ncontent-length: {size}\r\n\r\n")
                     .into_bytes();
             if size > BODY_LIMIT {
-                // No body: the encoded bound must decide before any body read.
+                // No body is sent, because the encoded bound must decide before any body read.
                 assert_eq!(refused(&request), "BodyTooLong");
                 continue;
             }
@@ -831,7 +822,7 @@ mod tests {
     #[test]
     fn denied_heads_never_allocate_or_wait_for_a_body() {
         for length in [1, BODY_LIMIT, BODY_LIMIT + 1] {
-            // No body is supplied. Authentication, not EOF or size, decides.
+            // No body is supplied, because authentication decides, not EOF or size.
             let head =
                 format!("POST /s/private/prompt HTTP/1.1\r\ncontent-length: {length}\r\n\r\n");
             let denied = read(&mut io::Cursor::new(head), &|request| {
@@ -894,15 +885,15 @@ mod tests {
                 match waits.get() {
                     1 => {
                         assert_eq!(due, None);
-                        // Insertion after the idle tick, before the untimed wait.
+                        // This inserts a deadline after the idle tick and before the untimed wait.
                         deadline.set(Some(300_000));
                         wake.poke();
                     }
                     2 => {
                         assert_eq!(due, Some(Duration::from_secs(300)));
                         assert_eq!(clock.moment().millis(), 0);
-                        // Renewal after the old deadline was captured must wake
-                        // without consuming time, then rearm at the new deadline.
+                        // A renewal after the old deadline was captured must wake without
+                        // consuming time and then rearm at the new deadline.
                         deadline.set(Some(600_000));
                         wake.poke();
                     }
@@ -927,7 +918,6 @@ mod tests {
             },
         );
         assert_eq!(waits.get(), 4);
-        // A stop published by the tick must not enter even a long expiry wait.
         maintain(
             &lh_host::cancel::Flag::new(false),
             &done,
@@ -1294,7 +1284,7 @@ mod tests {
     #[test]
     fn an_accepted_socket_is_blocking_before_the_handler_runs() {
         let (mut client, accepted) = pair();
-        // Reproduce the mode macOS inherits from a nonblocking listener.
+        // This reproduces the mode macOS inherits from a nonblocking listener.
         accepted.set_nonblocking(true).unwrap();
         client
             .write_all(b"GET / HTTP/1.1\r\nhost: localhost\r\n\r\n")

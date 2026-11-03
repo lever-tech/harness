@@ -1,4 +1,4 @@
-//! Small explicit grammar; help and validation share the same command table.
+//! A small explicit grammar: help and validation share one command table.
 mod control;
 use lh_config::roff;
 use lh_core::error::{Error, Fact, Result};
@@ -22,9 +22,9 @@ use lh_host::{
     output, session,
 };
 use lh_tui as ui;
-/// This binary's own detached `__runtime`; its unit tests, which have none,
-/// serve from a thread. Cargo unifies dev features into the binary the
-/// integration tests run, so `testing` must not choose this.
+/// The binary's own detached `__runtime`; unit tests, which have none, serve
+/// from a thread. Cargo unifies dev features into the integration-test binary,
+/// so `testing` must not choose this.
 #[cfg(not(test))]
 const START: lh_host::client::Start = lh_host::client::spawn;
 #[cfg(test)]
@@ -40,13 +40,11 @@ use std::{
 
 type Spec = (&'static str, &'static str, &'static str, Handler);
 type Handler = fn(&Invocation<'_>, &mut dyn Write) -> Result<u8>;
-/// Each command's words, usage, what it is for in one line, and its handler.
-/// The usage is also the grammar:
-/// every `--name` is an option and takes the value named after it in
-/// capitals, `A|B` for a value of either kind. A bare option is required;
-/// `(a | b)` takes exactly one of its options and `[a | b]` at most one.
-/// Capitals after no option are values in that order, `[A]` an optional one;
-/// after `--`, every argument is a value.
+/// Each command's words, usage, one-line purpose, and handler.
+/// The usage is also the grammar: `--name` is an option taking the value named
+/// in capitals, and `A|B` takes either kind. A bare option is required,
+/// `(a | b)` exactly one of them, `[a | b]` at most one. Capitals after no
+/// option are ordered values, `[A]` optional; after `--` all are values.
 const SPECS: &[Spec] = &[
     (
         "",
@@ -133,8 +131,8 @@ const SPECS: &[Spec] = &[
         default_config,
     ),
 ];
-/// The groups of a usage line: whether one option is required, and each
-/// option's name and whether it takes a value.
+/// A usage line's groups: whether one is required, plus each option's name
+/// and whether it takes a value.
 fn groups(usage: &str) -> Vec<(bool, Vec<(&str, bool)>)> {
     let (mut groups, mut inside) = (Vec::new(), false);
     let mut tokens = usage.split(' ').peekable();
@@ -157,8 +155,7 @@ fn groups(usage: &str) -> Vec<(bool, Vec<(&str, bool)>)> {
     }
     groups
 }
-/// The values of a usage line that follow no option, and whether each is
-/// required.
+/// A usage line's values that follow no option, and whether each is required.
 fn positionals(usage: &str) -> Vec<(&str, bool)> {
     let tokens: Vec<&str> = usage.split(' ').collect();
     let option = |token: &str| token.trim_start_matches(['[', '(']).starts_with("--");
@@ -174,7 +171,6 @@ fn positionals(usage: &str) -> Vec<(&str, bool)> {
 struct Invocation<'a> {
     spec: &'static Spec,
     options: BTreeMap<&'a str, &'a str>,
-    /// The values that follow no option, in order.
     values: Vec<&'a str>,
     listen: SocketAddr,
 }
@@ -327,8 +323,8 @@ fn parse(args: &[String]) -> Result<Invocation<'_>> {
     }
     Ok(invocation)
 }
-/// The facts the help text adds to the commands: what a reader needs before
-/// the first one, and where the rest is.
+/// The facts help adds before the commands: what a reader needs first, and
+/// where the rest is.
 const NOTES: &[&str] = &[
     "Bare lh opens the terminal UI in a new session; --session resumes one, by \
      id, unique recorded name, or a path that starts with /, ./, ../ or ~/.",
@@ -368,12 +364,12 @@ const NOTES: &[&str] = &[
      shell it prints, not a working directory; /shell changes it. Older logs \
      are not converted.",
 ];
-/// The row above the commands, and the row that says where the rest of the
-/// reference is: both wrapped with the prose they are.
+/// The row above the commands and the row naming the rest of the reference,
+/// each wrapped with its prose.
 const TITLE: &str = "lh — lever harness: streaming inference, rule-checked commands, private logs";
 const DETAILS: &str = "lh config help covers every config field.";
-/// The flags that are not commands: what each does, as the help text and the
-/// page both list it.
+/// The flags that are not commands, and what each does, as help and the page
+/// list them.
 const FLAGS: &[(&str, &str)] = &[
     (
         "lh --help | lh -h | lh help",
@@ -382,15 +378,14 @@ const FLAGS: &[(&str, &str)] = &[
     ("lh --version", "print the program's name and version"),
     ("lh --man", "print this manual as a man page"),
 ];
-/// The column the help text wraps at, and what sets its rows apart: a
-/// command's usage continues under its own words, what it does under those,
-/// and a note's continuation under its text.
+/// The column help wraps at, and what sets its rows apart: a usage continues
+/// under its words, its description under those, a note under its text.
 const HELP_WIDTH: usize = 78;
 const DESCRIPTION_INDENT: &str = "    ";
 const NOTE_INDENT: &str = "  ";
 
-/// The words a command's row opens with: its own, then a space before the
-/// usage when it has one, so a command with no options ends its words.
+/// The words a row opens with, plus a space before its usage, so a command
+/// with no options ends its words.
 fn row_lead(words: &str, usage: &str) -> String {
     let space = if words.is_empty() || usage.is_empty() {
         ""
@@ -400,8 +395,8 @@ fn row_lead(words: &str, usage: &str) -> String {
     format!("  lh {words}{space}")
 }
 
-/// What `--help` prints: every command with its usage line, which is also the
-/// grammar, a one-line description of each, and the notes a reader needs first.
+/// What `--help` prints: every command with its usage line, which is also its
+/// grammar, a one-line description, and the notes a reader needs first.
 fn help(out: &mut dyn Write) -> Result<()> {
     for row in wrap(TITLE, HELP_WIDTH) {
         writeln!(out, "{row}")?;
@@ -456,9 +451,9 @@ fn help_spec(args: &[String]) -> Option<&'static Spec> {
     let words = args.join(" ");
     SPECS.iter().find(|spec| spec.0 == words)
 }
-/// What `--man` prints: one page, the one `man lh` shows, with the commands,
-/// the notes they need, and the config manual below them. Its prose is never
-/// wrapped here: a page wraps for the width whoever reads it has.
+/// What `--man` prints: the page `man lh` shows, with the commands, their
+/// notes, and the config manual below. Its prose is never wrapped here: the
+/// page's width is the reader's.
 fn man_page(out: &mut dyn Write) -> Result<()> {
     writeln!(out, ".TH LH 1")?;
     writeln!(out, ".SH NAME")?;
@@ -509,8 +504,8 @@ fn man_page(out: &mut dyn Write) -> Result<()> {
     out.flush()?;
     Ok(())
 }
-/// One command or flag as a page entry: its words on the tag line, the usage
-/// it takes, then what it does.
+/// One command or flag as a page entry: its words on the tag line, its usage,
+/// then what it does.
 fn entry(out: &mut dyn Write, words: &str, usage: &str, what: &str) -> Result<()> {
     writeln!(out, ".TP")?;
     writeln!(out, ".B \"{}\"", roff::text(words))?;
@@ -522,8 +517,8 @@ fn entry(out: &mut dyn Write, words: &str, usage: &str, what: &str) -> Result<()
     Ok(())
 }
 
-/// The narrowest a help row of prose gets, however narrow the screen the text
-/// is read on: the text wraps for the reader, never for the writer.
+/// The narrowest a help row of prose gets, however narrow the screen: the text
+/// wraps for the reader, never for the writer.
 const COMPACT: usize = 20;
 
 /// `text` broken at its spaces into rows of at most `width` columns. A word
@@ -532,8 +527,8 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
     let mut rows = vec![String::new()];
     let mut used = 0;
     for unit in units(text) {
-        // A unit wider than the whole row, a long option and its value, is
-        // broken after all: the row has to fit.
+        // A unit wider than the row, such as a long option and its value, breaks
+        // anyway: the row has to fit.
         let pieces: Vec<String> = match unit.len() > width {
             true => (unit.split(' ')).map(str::to_owned).collect(),
             false => vec![unit],
@@ -557,8 +552,8 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
 }
 
 /// The units of `text`: its words, except that a `[…]` or `(…)` group is one
-/// unit however many words it holds, so a usage line never breaks between an
-/// option and the value it takes.
+/// unit however long, so a usage line never breaks between an option and its
+/// value.
 fn units(text: &str) -> Vec<String> {
     let mut units = Vec::new();
     let mut unit = String::new();
@@ -601,8 +596,8 @@ pub fn main() -> u8 {
     let mut config = None;
     let result = (|| {
         let raw: Vec<_> = std::env::args_os().skip(1).collect();
-        // Private host paths are Unix bytes; do not force a state root through
-        // the ordinary user-facing UTF-8 command grammar.
+        // Private host paths are Unix bytes: a state root must not go through the
+        // user-facing UTF-8 command grammar.
         if let [command, option, root] = raw.as_slice()
             && command == "__runtime"
             && option == "--root"
@@ -673,7 +668,7 @@ impl Run {
         out: &mut dyn Write,
         json: bool,
     ) -> Result<Record> {
-        // Stdin remains under ordinary signal behavior until we own actual work.
+        // Stdin keeps ordinary signal behavior until this process owns work.
         let prompt = prompt(invocation)?.expect("required by grammar");
         let _signals = Signals::install()?;
         let path = session(invocation)?.expect("required by grammar");
@@ -835,9 +830,9 @@ impl Run {
         Ok(completed)
     }
 }
-/// Durable records and the run's live lines come in log order, as the
-/// runtime follows them for every view. A closed output detaches; an
-/// explicit INT/TERM requests this exact run's cancel.
+/// Durable records and the run's live lines arrive in log order, as the
+/// runtime follows them for every view. A closed output detaches; INT/TERM
+/// requests this exact run's cancel.
 fn follow_scripted(
     client: &lh_host::client::Client,
     admission: &lh_host::client::Admission,
@@ -851,23 +846,22 @@ fn follow_scripted(
         live: 0,
         only: true,
     };
-    // Session::start stores its initial frame without emitting it: the
-    // public stream skips it, and shows later frame changes.
+    // `Session::start` stores its initial frame without emitting it: the public
+    // stream skips it and shows later frame changes.
     let mut bootstrap = log_end == 0;
     let clock = Clock::default();
     let mut stopping = None;
     let mut stops = 0;
     let mut own_returned = None;
     let wake = FollowWake::new()?;
-    // The session's version this caller has read through.
     let mut since = 0;
     let result = (|| loop {
         if cancel::check(&cancel::CANCELLED).is_err() {
             if !cancel::requested() {
                 return Err(Error::new("Detached"));
             }
-            // Each INT/TERM is one cancel: the second stops the children
-            // the first left running. The grace runs from the first.
+            // Each INT/TERM is one cancel; the second stops the children the first left
+            // running, and the grace runs from the first.
             while stops < cancel::requests().min(2) {
                 let _ = client.stop(run);
                 stops += 1;
@@ -879,9 +873,8 @@ fn follow_scripted(
                 return Err(Error::new(Error::CANCELLED));
             }
         }
-        // What no file holds, whole: the run, the end it reported, the
-        // warnings, and the input sent back to this one-shot caller, once
-        // the session changes.
+        // What no file holds, whole: the run, the end it reported, the warnings, and
+        // the input returned to this one-shot caller once the session changes.
         let status;
         let wait = stopping.map_or(lh_host::client::WATCH, |end| {
             end.saturating_duration_since(clock.now())
@@ -899,9 +892,9 @@ fn follow_scripted(
         }
         let through = status.seen.unwrap_or(0);
         drain_scripted(&mut cursor, through, client, &mut bootstrap, emit)?;
-        // This connection's own run end: no later run of another view hides
-        // it. Everything the run wrote was applied before it was published,
-        // so the drain above read it all.
+        // This connection's own run end, which no later run of another view hides:
+        // everything the run wrote was applied before it was published, so the drain
+        // above read it all.
         let finished = status
             .ended
             .clone()
@@ -910,8 +903,8 @@ fn follow_scripted(
             return Ok((finished, own_returned));
         }
         if status.busy != Some(run) {
-            // The authority no longer runs this turn and does not name its
-            // end: this process never saw it finish.
+            // The authority no longer runs this turn and names no end: this process never
+            // saw it finish.
             return Err(Error::new("RuntimeResultLost"));
         }
     })();
@@ -1035,7 +1028,6 @@ fn prepare(
     };
     Ok((cfg, None))
 }
-/// The file `--config` names, else the default one the UI uses.
 fn config_path(invocation: &Invocation<'_>) -> Result<PathBuf> {
     match invocation.get("config") {
         Some(path) => file::absolute(Path::new(path)),
@@ -1215,7 +1207,6 @@ fn client(invocation: &Invocation<'_>) -> Result<Client> {
     let (ca, proxy_env) = file.map_or((None, false), |f| (f.ca_file, f.proxy_env));
     Client::new(ca.as_deref(), proxy_env, Clock::from_env())
 }
-/// The login `--auth-dir` names, else the default one.
 fn auth_dir(invocation: &Invocation<'_>) -> Result<PathBuf> {
     match invocation.get("auth-dir") {
         Some(dir) => Ok(dir.into()),
@@ -1340,10 +1331,9 @@ fn bind(invocation: &Invocation<'_>) -> Result<SocketAddr> {
     }
     Ok(SocketAddr::new(host, port))
 }
-/// `policy check`: which rule decides `TEXT` for `TOOL`, `shell`, `mcp` or
-/// `agent`,
-/// with the profile's policy. Exit 0 for allow, 3 for deny, 4 for ask or a
-/// program, which only a turn runs.
+/// `policy check`: which rule decides `TEXT` for `TOOL` (`shell`, `mcp` or
+/// `agent`), with the profile's policy. Exit 0 for allow, 3 for deny, 4 for ask
+/// or a program, which only a turn runs.
 fn check(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     let path = config_path(invocation)?;
     let cfg = missing(
@@ -1410,8 +1400,8 @@ fn tools(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
         .collect();
     let _signals = Signals::install()?;
     let clock = Clock::from_env();
-    // A server never sees a turn's key, under any name: each key command
-    // runs, as a turn's does, so that no profile's key reaches one.
+    // A server never sees a turn's key under any name: each key command runs as a
+    // turn's does, so no profile's key reaches one.
     let mut commands: Vec<(&Config, &str)> = Vec::new();
     for cfg in cfgs.iter().filter(|cfg| {
         let reaches = cfg.profile.servers();
@@ -1578,9 +1568,9 @@ mod tests {
         );
     }
 
-    /// The page is the one `man lh` shows: a name, a synopsis, every command
-    /// with the usage it takes, the notes, and the config manual under them.
-    /// A page has no table anywhere, and no prose wrapped by the writer.
+    /// The page `man lh` shows: a name, a synopsis, every command with its usage,
+    /// the notes, and the config manual under them. A page has no table anywhere,
+    /// and no prose the writer wrapped.
     #[test]
     fn the_man_page_holds_every_command_and_every_field() {
         let mut out = Vec::new();

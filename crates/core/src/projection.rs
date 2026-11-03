@@ -113,11 +113,10 @@ pub enum Read {
         revision: [u64; 2],
         index: u64,
     },
-    /// The records and live lines after `cursor`, in the one order the
-    /// session wrote them, through log length `through`: the `seen` of the
-    /// status a view acts on, so what it shows never runs ahead of it.
-    /// `offset` continues a record too large for one reply, which then
-    /// comes alone, in parts.
+    /// The records and live lines after `cursor`, in the order the session
+    /// wrote them, through log length `through`: the `seen` of the status a
+    /// view acts on, so what it shows never runs ahead of it. `offset`
+    /// continues a record too large for one reply, which then comes in parts.
     Follow {
         cursor: Follow,
         offset: u64,
@@ -373,7 +372,7 @@ impl Preview {
 }
 
 /// Encodes only the requested range into retained storage. The writer discards
-/// the prefix and stops after one lookahead byte; it never creates the complete
+/// the prefix and stops after one lookahead byte, never creating the complete
 /// serialized record before fragmenting it. Byte boundaries may split UTF-8/JSON
 /// escapes; only the final bounded decoder assembles them.
 pub fn fragment(

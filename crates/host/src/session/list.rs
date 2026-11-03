@@ -165,7 +165,6 @@ pub struct Listing {
     pub read_bytes: u64,
     pub header_read_bytes: u64,
     pub seen_read_bytes: u64,
-    /// The newest settings, if any were recorded.
     pub settings: Option<Settings>,
     /// The runtime reports active work (or a foreign writer holds the log).
     pub busy: bool,

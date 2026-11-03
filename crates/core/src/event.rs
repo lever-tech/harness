@@ -18,11 +18,11 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
-    /// A model request is starting, before any output has arrived.
+    /// A model request starts, before any output arrives.
     Requested,
     /// The request's first output arrived: text, reasoning, or tool arguments.
     Generating,
-    /// Streamed text. It is final once its message record arrives.
+    /// Streamed text, final once its message record arrives.
     Text {
         content: String,
     },
@@ -39,15 +39,15 @@ pub enum Event {
     /// A compaction prompt was sent; the reply that follows is its summary.
     Compacting,
     /// The end of compaction: the messages removed, or its failure. A failed
-    /// log can leave already-written messages active instead of restoring history.
+    /// log leaves already-written messages active instead of restoring history.
     Compacted {
         removed: usize,
         #[serde(flatten)]
         failure: Failure,
     },
     /// A `/` command ran outside a turn; `content` says what it did. The
-    /// terminal UI shows this on its status line instead, so only the web
-    /// client receives one.
+    /// terminal UI shows it on its status line instead, so only the web client
+    /// receives one.
     Note {
         content: String,
     },
@@ -58,11 +58,9 @@ pub enum Event {
     Record(Record),
 }
 
-/// What a run does.
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "type", content = "content", rename_all = "snake_case")]
 pub enum Task {
-    /// Answer a prompt.
     Prompt(String),
     /// Compact with this text, else the compaction prompt.
     Compact(Option<String>),
@@ -70,7 +68,7 @@ pub enum Task {
 /// Where one client has read: the log's length and how many of the run's
 /// live lines. The incarnation, the run, and `seen` beside it in `Snapshot`
 /// are the rest of the identity a control names, so a client whose values no
-/// longer match resets from a bounded snapshot instead of guessing.
+/// longer match resets from a bounded snapshot rather than guessing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Cursor {
     pub log: u64,
@@ -94,9 +92,9 @@ pub struct Snapshot {
 }
 
 /// A captured, edit-aware display interval and exact lifetime facts through
-/// `end`. Its payload arrives in checked fragments; receiving this descriptor
-/// alone never means the seed has been materialized. Trailing rowless warming
-/// records need no replay: their totals are already authoritative here.
+/// `end`. Its payload arrives in checked fragments; the descriptor alone never
+/// means the seed is materialized. Trailing rowless warming records need no
+/// replay: their totals are authoritative here.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct Head {
     pub end: u64,
@@ -115,7 +113,7 @@ pub struct Head {
 
 /// What the session authority publishes: one schema for every front end. The
 /// TUI folds it natively and the browser folds it over `/view`; `Unknown`
-/// keeps a newer authority's event readable to an older client instead of
+/// keeps a newer authority's event readable to an older client rather than
 /// failing the stream.
 ///
 /// The authority's identity travels with every control: an answer or a cancel
@@ -137,16 +135,17 @@ pub enum AuthorityEvent {
         entries: Vec<authority::Returned>,
     },
 
-    /// The bounded state a client starts from; the fields are `Snapshot`'s.
     Snapshot(Snapshot),
     /// One bounded redacted record fragment of the snapshot's declared
     /// display interval. No resumable cursor is published until that interval
-    /// is completely materialized. Fragments never carry private messages.
+    /// is fully materialized. Fragments never carry private messages.
     Projection {
         fragment: crate::projection::Fragment,
     },
-    /// One log record, at its log offset.
-    Recorded { at: u64, record: wire::Recorded },
+    Recorded {
+        at: u64,
+        record: wire::Recorded,
+    },
     /// One live line of the run writing it, at its offset. Reasoning text
     /// never arrives: `wire::redact` keeps the presence, not the payload.
     Live {
@@ -164,7 +163,6 @@ pub enum AuthorityEvent {
         #[serde(default)]
         auto: bool,
     },
-    /// A call waits for an answer, in this run, at this question.
     Approval {
         incarnation: String,
         run: u64,
@@ -227,7 +225,9 @@ pub enum AuthorityEvent {
     },
     /// The replay no longer covers this view: discard what it kept, notices
     /// included, and start again from the bounded snapshot that follows.
-    Reset { snapshot: Snapshot },
+    Reset {
+        snapshot: Snapshot,
+    },
     /// An event this build does not know, and one whose fields it cannot read,
     /// as the object that came: a view ignores it rather than failing the
     /// stream, and re-encodes it unchanged.

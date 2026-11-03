@@ -11,7 +11,6 @@ use proc_macro2::TokenStream as Tokens;
 use quote::quote;
 use syn::{Data, DeriveInput, Fields, Lit, LitStr, Meta, parse_macro_input};
 
-/// The fields' table, the merge over them, and the lookup by name.
 #[proc_macro_derive(Fields)]
 pub fn fields(input: TokenStream) -> TokenStream {
     expand(&parse_macro_input!(input as DeriveInput))
@@ -71,7 +70,6 @@ fn expand(input: &DeriveInput) -> syn::Result<Tokens> {
             pub(crate) fn over(self, under: Self) -> Self {
                 Self { #(#merges),* }
             }
-            /// Whether this layer sets `field`.
             pub(crate) fn sets(&self, field: &str) -> bool {
                 match field {
                     #(#set,)*

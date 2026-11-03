@@ -106,7 +106,7 @@ fn decode<D: Decode + Default>(reply: &mut dyn Reply, started: Moment) -> Exchan
     let mut accounted = false;
     let result = match (head.status, head.event_stream) {
         (200, true) => {
-            // Read + observe borrow one response, never the engine or owner.
+            // Reading and observing borrow one response, never the engine or owner.
             // The framing reader invokes the callback after releasing its read.
             let mut reader = BufReader::new(&mut *reply);
             let result = wire::decode(&mut decoder, &mut reader, &mut |decoder, reader| {
@@ -313,7 +313,6 @@ mod tests {
                 Wire::OpenaiResponses => "ScriptedReadFailure",
                 _ => rejection,
             };
-            // A failed read is never trusted.
             for (raw, expected) in [(prefix.clone(), cut), (prefix + &terminal, rejection)] {
                 let failed = failed_read(wire, raw);
                 assert_eq!(failed, (expected.into(), false), "{wire:?}: {reason}");

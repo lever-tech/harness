@@ -1,6 +1,7 @@
-//! One bounded foreground effect worker. It never receives History, a journal,
-//! a view controller or an engine callback. Raw transport backpressure is separate from
-//! the admission/control wake; the session thread alone decodes and writes.
+//! One bounded foreground effect worker handles every effect. It never receives
+//! History, a journal, a view controller or an engine callback. Raw transport
+//! backpressure is separate from the admission and control wake; the session thread
+//! alone decodes and writes.
 use super::{ActiveFlag, Connection};
 use lh_core::error::{Error, Result};
 use lh_core::lock;
@@ -118,8 +119,8 @@ impl Raw {
         }
     }
 }
-/// Only the engine owns this end. The producer's Arc must not keep an
-/// abandoned bounded queue alive while the enclosing thread scope joins.
+/// Only the engine owns this end: a producer's Arc must not keep an abandoned
+/// bounded queue alive while the enclosing thread scope joins.
 pub(super) struct Consumer(Arc<Raw>);
 impl std::ops::Deref for Consumer {
     type Target = Raw;
@@ -132,8 +133,8 @@ impl Drop for Consumer {
         self.0.cancel();
     }
 }
-/// Tasks keep the current native run flag. Signal it before scope joins on
-/// unwind, including the first credential wait before a Turn exists.
+/// A task keeps the current native run flag, and this guard signals it before the
+/// scope joins on unwind, including the first credential wait before a Turn exists.
 pub(super) struct CancelOnUnwind<'a>(pub(crate) &'a Flag);
 impl Drop for CancelOnUnwind<'_> {
     fn drop(&mut self) {

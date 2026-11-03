@@ -5,12 +5,8 @@ use lh_core::live::Level;
 use lh_core::text;
 use serde::{Deserialize, Serialize};
 
-/// What a span is, which picks its color: the text to read, the user's own
-/// words, with a secondary background through their last character, what
-/// surrounds them, what needs attention, the session's name, which fills its
-/// own background, the reply's own emphasis, in the foreground, set bold or
-/// italic by the terminal, and a link's URL, in the accent, set clickable
-/// where the terminal takes OSC 8.
+/// What a span is, which picks its color: the terminal and the page each map a
+/// style to their own face.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Style {
@@ -44,9 +40,9 @@ pub struct Link {
     pub target: Option<usize>,
 }
 
-/// The blank-row rule a row belongs to: the old two-valued kind, kept exactly
-/// as it was. A change of `Spacing` sets a row apart with one blank row; rows
-/// of one spacing, and calls, lists, fences and notes, never add one.
+/// The blank-row rule a row belongs to. A change of `Spacing` sets a row apart
+/// with one blank row; rows of one spacing, and calls, lists, fences, and notes,
+/// never add one.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Spacing {
@@ -58,7 +54,6 @@ pub enum Spacing {
     Call,
 }
 
-/// The tool a call row names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Tool {
@@ -85,8 +80,7 @@ impl Tool {
     }
 }
 
-/// How a call ended, as the record's result says: still waiting, done
-/// quietly, or needing attention.
+/// How a call ended, as the record's result says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CallStatus {
@@ -118,7 +112,7 @@ pub enum RowKind {
     },
     FenceBody,
     FenceClose,
-    /// One row of a table: the grid draws the box, and a page a `<table>`.
+    /// One row of a table. The grid draws the box, and a page gets a `<table>`.
     Table {
         header: bool,
         cells: Vec<Cell>,
@@ -137,7 +131,6 @@ pub enum RowKind {
     },
 }
 impl RowKind {
-    /// The kind's name on the wire.
     pub fn name(&self) -> &'static str {
         match self {
             RowKind::User => "user",
@@ -191,9 +184,9 @@ impl Origin {
     }
 }
 
-/// A retained slice of ONE logical row. Offsets are width-independent UTF-8
-/// bytes. Tables count a one-byte cell boundary too, so even empty cells have
-/// distinct, reloadable positions. No slice owns its evicted prefix/suffix.
+/// A retained slice of one logical row. Offsets are width-independent UTF-8
+/// bytes. Tables also count a one-byte cell boundary, so even an empty cell has
+/// a distinct, reloadable position. No slice owns its evicted prefix or suffix.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Part {
     pub start: u64,
@@ -224,8 +217,7 @@ impl From<Line> for Cell {
     }
 }
 
-/// One transcript row, before any width is known: what it is, its text as
-/// spans, the links that text holds, and the spacing it keeps.
+/// One transcript row, before any width is known.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Row {
     /// Ascending for a row the transcript appends; a row read back from a log
@@ -314,11 +306,11 @@ impl Line {
     pub fn new(style: Style, text: &str) -> Self {
         Self::raw(style, safe(text))
     }
-    /// Text that is already escaped.
+    /// The text is used as given, so it must be escaped already.
     pub fn raw(style: Style, text: String) -> Self {
         Self(vec![(style, text)])
     }
-    /// Escaped parts, with ` · ` in secondary between them.
+    /// Escaped parts, with ` · ` in the secondary style between them.
     pub fn parts(parts: impl IntoIterator<Item = (Style, String)>) -> Self {
         let mut line = Self(Vec::new());
         for (index, part) in parts.into_iter().enumerate() {
@@ -329,7 +321,7 @@ impl Line {
         }
         line
     }
-    /// Add escaped text.
+    /// Appends one span of text that is escaped already.
     pub fn and(mut self, style: Style, text: String) -> Self {
         self.0.push((style, text));
         self
@@ -337,7 +329,7 @@ impl Line {
     pub fn text(&self) -> String {
         self.0.iter().map(|(_, text)| text.as_str()).collect()
     }
-    /// The longest prefix that fits in `width` columns.
+    /// Trims the line to the longest prefix that fits in `width` columns.
     pub fn clip(mut self, width: usize) -> Self {
         let text = self.text();
         let end = clip_end(&text, width);
@@ -360,10 +352,10 @@ impl Line {
         let (rows, _) = self.wrap_range(width, 0..usize::MAX, |_, byte| starts.push(byte));
         (rows, starts)
     }
-    /// Count every screen row, but own styled Lines only in `requested`.
-    /// Report source starts as they are crossed, without retaining a dense
-    /// per-wrap vector. Gaps, hanging indent and cross-span display clusters
-    /// follow this one policy for full, measured and viewport projections.
+    /// Counts every screen row but owns styled `Line`s only in `requested`, and
+    /// reports source starts as it crosses them without keeping a dense per-wrap
+    /// vector. Gaps, hanging indent, and cross-span display clusters follow this
+    /// one policy for the full, measured, and viewport projections.
     pub(crate) fn wrap_range(
         &self,
         width: usize,
@@ -373,8 +365,8 @@ impl Line {
         let text = self.text();
         let width = width.max(1);
         let leading = text.bytes().take_while(|b| *b == b' ').count();
-        // An overwide leading gap is omitted, not rendered at source byte 0.
-        // Exact-width gaps retain their existing row policy, including blanks.
+        // An overwide leading gap is omitted, not rendered at source byte 0,
+        // while an exact-width gap keeps the row policy, blank rows included.
         let first = if leading > width { leading } else { 0 };
         started(0, first);
         if text.is_empty() {
@@ -589,7 +581,6 @@ pub fn tokens(tokens: u64) -> String {
         format!("{value:.0}k")
     }
 }
-/// `1 line`, `2 lines`.
 pub fn plural(count: usize, word: &str) -> String {
     let s = if count == 1 { "" } else { "s" };
     format!("{count} {word}{s}")
@@ -616,7 +607,6 @@ impl Wrapped {
             end: start,
         }
     }
-    /// Reuse one row's text and cell scratch throughout the walk.
     fn reset(&mut self, prefix: &str, start: usize) {
         self.text.clear();
         self.text.push_str(prefix);
@@ -628,7 +618,7 @@ impl Wrapped {
     fn gap(&self) -> Gap {
         (self.text.len(), self.marks.len())
     }
-    /// Drop the gap this row ends with, retaining its source-side caret seam.
+    /// Drops the gap this row ends with, and keeps its source-side caret seam.
     fn cut(&mut self, (bytes, marks): Gap) {
         if let Some(&(offset, _, _)) = self.marks.get(marks) {
             self.end = offset;
@@ -654,9 +644,9 @@ impl Wrapped {
     }
 }
 
-/// One layout for drawing, counting, caret placement and native vertical
-/// movement. Only one reusable row of scratch is held, never all offscreen
-/// rows or their cell maps. The next source start identifies soft-wrap seams.
+/// One layout for drawing, counting, caret placement, and native vertical
+/// movement. It holds one reusable row of scratch, never all the offscreen rows
+/// or their cell maps, and the next source start identifies soft-wrap seams.
 fn walk_layout(
     text: &str,
     prefix: &str,
@@ -829,8 +819,6 @@ mod tests {
         lines.iter().map(Line::text).collect()
     }
 
-    /// `line.wrap_range` over `requested`, with the row starts it measured,
-    /// which must be every row's start whatever was requested.
     fn ranged(
         line: &Line,
         width: usize,
@@ -846,7 +834,6 @@ mod tests {
         shown
     }
 
-    /// The caret row, column and row total of a layout that retains no rows.
     fn counted(
         text: &str,
         prefix: &str,
@@ -859,7 +846,6 @@ mod tests {
         (row, column, total)
     }
 
-    /// Walks the layout, checking ranks run in order; returns how many rows.
     fn walked(text: &str, width: usize, mut check: impl FnMut(usize, &Wrapped)) -> usize {
         let mut visited = 0;
         walk_layout(text, "", "", width, |rank, row, _| {
@@ -878,12 +864,10 @@ mod tests {
         let rows = |line: Line| line.wrap(10).iter().map(Line::text).collect::<Vec<_>>();
         assert_eq!(rows(item(" ├ ")), [" ├ $ aaa", " │   bbb", " │   ccc"]);
         assert_eq!(rows(item(" └ ")), [" └ $ aaa", "     bbb", "     ccc"]);
-        // The stem keeps the glyph's style.
         assert_eq!(
             item(" ├ ").wrap(10)[1].0[0],
             (Style::Secondary, " │   ".into())
         );
-        // Too narrow for a stem, the row wraps as any other.
         let narrow: Vec<_> = item(" ├ ").wrap(5).iter().map(Line::text).collect();
         assert!(
             narrow.iter().all(|row| !row.starts_with(" │   ")),
@@ -1177,12 +1161,8 @@ mod tests {
             ("abcdefgh", "", "", 4, vec!["abcd", "efgh"]),
             ("ab cdefgh", "", "", 4, vec!["ab", "cdef", "gh"]),
             ("  abc", "", "", 4, vec!["  ab", "c"]),
-            // The hang starts every row after the first, at its own width.
             ("abcd", "? ", "  ", 3, vec!["? a", "  b", "  c", "  d"]),
-            // A control character becomes several columns of text, and a tab
-            // four spaces.
             ("a\x1b\tb", "", "", 80, vec!["a\\u{1b}    b"]),
-            // Wrapped rows start at the left when there is no hang.
             ("abcd", "\u{203a} ", "", 3, vec!["\u{203a} a", "bcd"]),
         ] {
             let (rows, ..) = layout(text, prefix, hang, width, 0);
@@ -1375,8 +1355,8 @@ mod tests {
         for width in [1, 2] {
             assert_eq!(clip(cell, width), "");
             for (prefix, hang) in [("", ""), ("$ ", "  ")] {
-                // Existing layout policy: one atomic cell may exceed the row,
-                // even after indentation. This does not emulate terminal wrap.
+                // Layout policy lets one atomic cell exceed the row, even after
+                // indentation. This does not emulate terminal wrap.
                 for (at, expected_row, expected_column) in [
                     (0, 0, columns(prefix)),
                     (cell.len(), 1, columns(hang)),
@@ -1434,24 +1414,16 @@ mod tests {
         assert_eq!(rows[0].0[0], (Style::Accent, "$ ".into()));
         assert_eq!(rows[1].0, [(Style::Plain, "file".into())]);
         assert_eq!(rows[2].0, [(Style::Bold, "done".into())]);
-        // What already fits is the line itself; no text is one blank row.
         assert_eq!(line.wrap(80), std::slice::from_ref(&line));
         assert_eq!(Line(Vec::new()).wrap(10), [Line(Vec::new())]);
         let wrapped = |style, text: &str, width| texts(&Line::raw(style, text.into()).wrap(width));
-        // A cell wider than the row keeps a row of its own.
         assert_eq!(wrapped(Style::Plain, "\u{17d8}a", 1), ["\u{17d8}", "a"]);
-        // A word no row can hold is cut where the row fills.
         let url = wrapped(Style::Plain, "see https://example.com/a/b now", 10);
         assert_eq!(url, ["see", "https://ex", "ample.com/", "a/b now"]);
-        // The line's own indentation hangs under every row it takes, as an
-        // indented code row reads.
         let code = wrapped(Style::Secondary, "    one two three", 9);
         assert_eq!(code, ["    one", "    two", "    three"]);
-        // A break never leaves the space it broke at at a row's end, and a
-        // row never starts with it.
         let prose = wrapped(Style::Plain, "one two   three", 5);
         assert_eq!(prose, ["one", "two", "three"]);
-        // Wide characters count their columns.
         assert_eq!(wrapped(Style::Plain, "中文字 ab", 7), ["中文字", "ab"]);
     }
 

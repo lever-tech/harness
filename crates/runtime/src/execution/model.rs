@@ -1,6 +1,5 @@
-//! The native host: what one attempt sends and how its reply streams back,
-//! the session's files, the credential, the journal and the views, for the
-//! engine's model calls.
+//! The native host for the engine's model calls: what one attempt sends and how its
+//! reply streams back, plus the session's files, the credential, the journal and the views.
 use super::{Event, Task, Turn, effects::Fact};
 use lh_core::{
     conversation::Message,
@@ -77,8 +76,8 @@ impl Host for Turn<'_, '_, '_> {
             lh_host::session::journal::Sync::Fence(lh_host::session::journal::Fence::Accepted)
         };
         self.session.append_with(record, sync).inspect_err(|error| {
-            // Ledger backpressure rejects before any write. Only an actual
-            // journal failure may fault accepted work and its follow-ups.
+            // Ledger backpressure rejects before any write, so only an actual journal failure may
+            // fault accepted work and its follow-ups.
             if self.session.journal.failed {
                 self.fault(error);
             }
@@ -118,8 +117,8 @@ impl Host for Turn<'_, '_, '_> {
             let result = match &mut self.child_watch {
                 Some((current, set)) if *current == watch => {
                     let channels = &self.channels;
-                    // A stopped run's wait is for its children: its own
-                    // stop must not wake it again and again.
+                    // A stopped run's wait is for its children, so its own stop
+                    // must not wake it again and again.
                     let flag = (!stopped).then_some(&*self.flag);
                     set.wait(&self.clock, flag, until, || {
                         if (channels.mailbox.as_ref()).is_some_and(|m| m.child_work(stopped)) {
@@ -319,7 +318,7 @@ impl Host for Turn<'_, '_, '_> {
         self.reply = None;
     }
     fn credential(&mut self, renew: bool) -> Result<Renewal> {
-        // Commands lose any variable that holds either key: both were fetched.
+        // Commands lose any variable that holds either key, because both were fetched.
         let cfg = self.cfg.clone();
         let connection = self.connection.clone();
         let flag = self.flag.clone();
@@ -356,7 +355,7 @@ impl Host for Turn<'_, '_, '_> {
         let Some(mailbox) = (self.channels.mailbox.as_mut()).filter(|m| m.interactive()) else {
             return Ok(None);
         };
-        // Paused before the question is published.
+        // The lanes pause before the question is published.
         self.lane.iter().for_each(|lane| lane.pause(true));
         let Some((_, answer)) = mailbox.ask(request, why)? else {
             return Ok(None);
@@ -425,8 +424,8 @@ impl Host for Turn<'_, '_, '_> {
 }
 
 impl<'scope> Turn<'_, '_, 'scope> {
-    /// Wait for `poll`, servicing admission and reads: the mailbox wakes on
-    /// any effect's end, a bare turn waits for its own with `own`.
+    /// Waits for `poll` while servicing admission and reads: the mailbox wakes on any
+    /// effect's end, and a bare turn waits for its own with `own`.
     fn block<T>(&mut self, mut poll: impl FnMut(&mut Self) -> Option<T>, own: impl Fn(&Self)) -> T {
         loop {
             lh_engine::admission::service(self);
@@ -445,12 +444,10 @@ impl<'scope> Turn<'_, '_, 'scope> {
     fn settle<T>(&mut self, pending: &super::effects::Pending<T>) -> Result<T> {
         self.block(|_| pending.poll(), |_| pending.wait())
     }
-    /// Runs `run` on the effect thread and waits for it.
     fn perform<T: Send + 'scope>(&mut self, run: impl FnOnce() -> T + Send + 'scope) -> Result<T> {
         let pending = self.task(run)?;
         self.settle(&pending)
     }
-    /// The running attempt's next fact.
     fn fact(&mut self) -> Result<Fact> {
         self.block(
             |turn| {
@@ -464,7 +461,6 @@ impl<'scope> Turn<'_, '_, 'scope> {
             |turn| turn.reply.as_ref().expect("running attempt").wait(),
         )
     }
-    /// Start one attempt on the effect thread, feeding warming its body.
     fn send(&mut self, request: ModelRequest<'_>) -> Result<super::effects::Consumer> {
         // One parse of the endpoint's host for every backend rule (TRN16).
         let backend = backend_host(request.endpoint);
@@ -505,8 +501,8 @@ impl<'scope> Turn<'_, '_, 'scope> {
             wake,
         )
     }
-    /// The newest frame, which a started session always has: where requests
-    /// go, how, and what they carry.
+    /// The newest frame, which a started session always has: where requests go, how, and what
+    /// they carry.
     pub(super) fn frame(&self) -> &Frame {
         self.session
             .history
@@ -516,16 +512,15 @@ impl<'scope> Turn<'_, '_, 'scope> {
     }
 }
 
-// The synchronous URL oracle owns its thread; other tests/effect workers
+// The synchronous URL oracle owns its thread, so other tests and effect workers
 // cannot change this counter. Tests compare deltas rather than reset it.
 #[cfg(test)]
 std::thread_local! {
     static MEDIA_CONTENT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The conversation's files as data URLs, each read back and checked: still
-/// there, unchanged, and of a type in `taken`. `encoded` keeps them for the
-/// run.
+/// The conversation's files as data URLs, each read back and checked: still there,
+/// unchanged, and of a type in `taken`. `encoded` keeps them for the run.
 fn urls(
     taken: &[lh_core::media::Kind],
     messages: &[Message],
@@ -533,8 +528,8 @@ fn urls(
     encoded: &mut HashMap<String, String>,
 ) -> Result<Urls> {
     let files = || messages.iter().flat_map(|m| &m.files);
-    // What the files take in a body is summed before any is read (R09):
-    // a URL is about 4/3 of its file.
+    // What the files take in a body is summed before any is read (R09), because a
+    // URL is about 4/3 of its file.
     let (mut unread, mut size) = (Vec::new(), 0u64);
     let mut seen = std::collections::HashSet::new();
     for media in files() {
@@ -578,10 +573,10 @@ fn urls(
     Ok(urls)
 }
 
-/// Replies whose thinking a request with `frame` would leave out, in the
-/// session at `path`: seals that do not go, and reasoning a changed prefix
-/// drops. The target profile's media policy and files are checked too. The
-/// frame's instructions are the system message, as recording it makes.
+/// The replies whose thinking a request with `frame` would leave out, in the session at
+/// `path`: seals that do not go, and reasoning a changed prefix drops. The target profile's
+/// media policy and files are checked too, and the frame's instructions are the system
+/// message, as recording it makes.
 pub(crate) fn dropped(
     frame: &Frame,
     messages: &[Message],
@@ -599,9 +594,9 @@ pub(crate) fn dropped(
     Ok(lh_engine::model::body(frame, &messages, &mut urls, &key, file::sha256, false)?.unsent)
 }
 
-/// What a request of `wire` to the backend at HTTPS host `backend` carries
-/// besides its body: the stream it accepts, `key`, and the backend's own
-/// headers for `session` and the run's routing token.
+/// What a request of `wire` to the backend at HTTPS host `backend` carries besides its
+/// body: the stream it accepts, `key`, and that backend's own headers for `session` and the
+/// run's routing token.
 pub(crate) fn headers(
     wire: Wire,
     backend: Option<&str>,
@@ -624,10 +619,10 @@ pub(crate) fn headers(
     headers
 }
 
-/// OpenCode routes and caches by a per-conversation ID and asks clients to
-/// send one in a header. No other origin receives that header. ChatGPT needs
-/// `session-id` as well as the Responses body cache key, and takes the run's
-/// routing token back. The headers a known backend wants, by its HTTPS host.
+/// The headers a known backend wants, by its HTTPS host. OpenCode routes and caches by a
+/// per-conversation ID and asks clients to send one in a header, and no other origin
+/// receives that header. ChatGPT needs `session-id` as well as the Responses body cache key,
+/// and takes the run's routing token back.
 fn backend_headers(
     backend: Option<&str>,
     key: Option<&str>,
@@ -696,8 +691,8 @@ mod tests {
     const CODEX: &str = "https://chatgpt.com/backend-api/codex/responses";
     const PRIVATE: &str = "synthetic-routing-";
 
-    /// A real TLS exchange for the exact ChatGPT hostname, with normal SAN
-    /// verification and only a loopback CONNECT peer. No test-only host bypass.
+    /// A real TLS exchange for the exact ChatGPT hostname, with normal SAN verification and
+    /// only a loopback CONNECT peer. No test-only host bypass.
     struct CodexPeer {
         proxy: Peer,
         requests: Arc<Mutex<Vec<Captured>>>,
@@ -756,14 +751,12 @@ mod tests {
             key.eq_ignore_ascii_case(name).then(|| value.trim())
         })
     }
-    /// The routing states `requests` sent.
     fn states(requests: &[Captured]) -> Vec<Option<&str>> {
         requests
             .iter()
             .map(|r| header(r, "x-codex-turn-state"))
             .collect()
     }
-    /// A complete answer, with the routing `state`.
     fn answered(state: Option<&str>) -> Vec<u8> {
         reply(200, state, &stream(None))
     }
@@ -781,7 +774,6 @@ mod tests {
             assert!(!leaked, "routing state persisted in {}", path.display());
         }
     }
-    /// One fixture run of the prompt "ask" (or `prompt`) at `path`.
     fn ran(
         cfg: &Config,
         prompt: &str,
@@ -807,7 +799,7 @@ mod tests {
             cache_ttl: None,
         }
     }
-    /// Direct model calls in a valid, logged turn, without running tools.
+    /// Runs direct model calls in a valid, logged turn, without running tools.
     fn in_turn<T>(
         cfg: &Config,
         path: &Path,
@@ -862,8 +854,8 @@ mod tests {
         in_turn(&cfg, &tmp.path().join("session"), |_, _, turn| {
             let old = turn.watch_children(&[]).unwrap();
             turn.flag.store(true, Ordering::Release);
-            // A stale boundary deterministically exercises the same deferred
-            // error slot as a failed LockWatch, without a kernel fault hook.
+            // A stale boundary deterministically exercises the same deferred error
+            // slot as a failed LockWatch, without a kernel fault hook.
             let boundary = |watch| Boundary::Child {
                 watch,
                 until: None,
@@ -877,8 +869,8 @@ mod tests {
             turn.log(Record::done(&Err(Error::new(Error::CANCELLED)), 0))
                 .unwrap();
             turn.flag.store(false, Ordering::Release);
-            // Driver::serve starts an eligible forced follow-up on this same
-            // Turn. Its first registration must not inherit the old failure.
+            // Driver::serve starts an eligible forced follow-up on this same Turn,
+            // and its first registration must not inherit the old failure.
             turn.begin_run(&Task::Prompt("forced follow-up".into()), None)
                 .unwrap();
             assert!(turn.child_watch.is_none() && turn.child_watch_error.is_none());
@@ -1016,8 +1008,6 @@ mod tests {
         private_files(tmp.path());
     }
 
-    /// UX10/R09: a file is read and encoded once per run, however many
-    /// requests send it; what the files take is summed before any is read.
     #[test]
     fn media_is_encoded_once_per_run_and_measured_before_it_is_read() {
         let tmp = tempdir();
@@ -1051,7 +1041,7 @@ mod tests {
             1,
             "same-SHA occurrences share one read"
         );
-        // Changed on disk mid-run: the run sends what it checked, unread.
+        // The file changed on disk mid-run, so the run sends what it checked, unread.
         private(media.file()).write_all(b"changed").unwrap();
         let cached_reads = reads();
         let mut again = urls(&[Kind::Png], &messages, &dir, &mut encoded).unwrap();
@@ -1110,9 +1100,6 @@ mod tests {
         assert_eq!(provider_said(&[0xff, 0xfe]), None);
     }
 
-    /// TRN08/H5: the host keeps the key its command printed for the
-    /// session, runs the command again only when the provider refuses the
-    /// key, and never for a turn a changed endpoint refuses.
     #[test]
     fn the_key_command_runs_once_per_session_until_the_provider_refuses_it() {
         let tmp = tempdir();
@@ -1451,8 +1438,6 @@ x: y"}}"#;
             assert!(!opencode(other), "{other}");
         }
     }
-    /// The rule reaches the wire: a request body built for an OpenCode
-    /// endpoint names a replayed thinking as `reasoning_content`.
     #[test]
     fn a_body_for_a_thinking_mode_backend_carries_its_field() {
         let mut reply = Message::text(Role::Assistant, "answer".into());

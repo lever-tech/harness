@@ -2,9 +2,11 @@
 //! exception to the window: replay deterministically recovers any byte seam.
 use crate::line::{Cell, Line, Link, Part, Row, RowKind};
 
-/// Payload quantum, unrelated to screen width or JSON transport fragments.
+/// The payload quantum follows neither screen width nor the size of a JSON
+/// transport fragment.
 const QUANTUM: usize = 64 * 1024;
-/// Each piece has finite span/link metadata even for punctuation-dense input.
+/// A piece holds at most this many spans and links, even for punctuation-dense
+/// input.
 const SPANS: usize = 128;
 
 fn len(line: &Line) -> usize {
@@ -18,8 +20,8 @@ pub(crate) fn fragments(
     stop: Option<u64>,
     mut emit: impl FnMut(Row),
 ) {
-    // Markers are visible source text, not giant repeated kind metadata.
-    // Normalize ALL list rows identically, independent of the window budget.
+    // A marker is visible source text, not kind metadata repeated on every
+    // piece. Every list row is normalized the same way, whatever the budget.
     if let RowKind::List { marker, .. } = &mut row.kind
         && !marker.is_empty()
     {
@@ -61,8 +63,8 @@ pub(crate) fn fragments(
         emit(row);
         return;
     }
-    // A destination is a source reference, not a repeated copy of a giant URL.
-    // Both native and browser consumers can resolve it through the owner seam.
+    // A destination is a source reference, not a giant URL copied into every
+    // piece: both consumers resolve it through the owner seam.
     let refs = |links: &mut Vec<Link>| {
         for (ordinal, link) in links.iter_mut().enumerate() {
             link.target = Some(ordinal);

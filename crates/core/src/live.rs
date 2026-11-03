@@ -16,7 +16,6 @@ pub enum Phase {
     Compacting,
 }
 
-/// What a `delta` streams.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Chunk {

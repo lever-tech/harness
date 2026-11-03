@@ -1,5 +1,5 @@
-//! One cleanup worker per registry. Admission reserves queue plus in-flight
-//! capacity before replacing a set; only this worker takes its server map.
+//! The registry has one cleanup worker. Admission reserves queue plus in-flight
+//! capacity before it replaces a set, and only the worker takes its server map.
 use super::owner::Session;
 use lh_core::error::{Error, Result};
 use lh_core::lock;
@@ -19,8 +19,8 @@ struct Pending {
     outstanding: usize,
     closing: bool,
     owners: usize,
-    // Final ownership transfer, bounded by Registry's existing session cap.
-    // These remain live owners until they can reserve retirement normally.
+    // Final ownership transfer, bounded by the registry's existing session cap.
+    // These owners stay live until they can reserve retirement normally.
     sessions: Vec<Arc<Session>>,
     #[cfg(test)]
     pause: Option<(
@@ -31,7 +31,7 @@ struct Pending {
 struct Shared {
     pending: Mutex<Pending>,
     changed: Condvar,
-    /// The registry's loop, told when cleanup finishes a step.
+    /// The registry's loop, which is told when cleanup finishes a step.
     wake: Option<Arc<Wake>>,
 }
 pub(super) struct Reaper {
@@ -62,8 +62,8 @@ impl Reaper {
             worker: Some(worker),
         }))
     }
-    /// Reserve before the caller changes anything. Failure neither takes a
-    /// server map nor signals a process; the old set remains fully usable.
+    /// Reserves capacity before the caller changes anything. A failure neither
+    /// takes a server map nor signals a process, so the old set remains fully usable.
     pub(crate) fn try_retire(&self, servers: &Arc<Servers>) -> Result<()> {
         let mut pending = lock(&self.shared.pending);
         if pending.outstanding >= SETS || self.worker.as_ref().is_none_or(JoinHandle::is_finished) {
@@ -115,9 +115,9 @@ impl Drop for Reaper {
     fn drop(&mut self) {
         lock(&self.shared.pending).closing = true;
         self.shared.changed.notify_one();
-        // Normal exit has already drained. An exceptional teardown transfers
-        // ownership to the worker; never turn a bounded authority return into
-        // a join of blocked trusted host/kernel cleanup (or a self-join).
+        // A normal exit has already drained. An exceptional teardown transfers ownership to
+        // the worker, and a bounded authority return must never become a join of blocked
+        // trusted host or kernel cleanup, or a self-join.
         if let Some(worker) = self.worker.take()
             && worker.is_finished()
         {
@@ -160,8 +160,8 @@ fn run(shared: Arc<Shared>, clock: Clock) {
             return;
         }
         drop(pending);
-        // Registry destruction is also off-loop. Do not wait for capacity
-        // here: drain queued sets first if a final owner cannot yet retire.
+        // Registry destruction is also off-loop: it never waits for capacity here, and it drains
+        // queued sets first if a final owner cannot yet retire.
         closing.retain(|session| {
             session.interrupt();
             session.maintain();

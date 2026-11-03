@@ -1,15 +1,13 @@
-//! `mk perf`: the performance budgets that exist so far, measured on a
-//! release build in a temporary HOME whose provider is a loopback peer,
-//! asked once, by P3. Prints one `budget:` row per measure against its target; a
-//! missed budget is a finding, not a failure. Real time is the point here, so
-//! the measurement main is no test. The cfg(test) regressions use only pure
-//! parsing, aggregation and supplied frame bytes/timestamps.
+//! `mk perf` measures the performance budgets that exist so far on a release build in a
+//! temporary HOME whose provider is a loopback peer, asked once, by P3. It prints one
+//! `budget:` row per measure against its target; a missed budget is a finding, not a
+//! failure. Real time is the point here, so the measurement main is no test. The cfg(test)
+//! regressions use only pure parsing, aggregation and supplied frame bytes and timestamps.
 //!
-//! P1 warm contentful attach to a real dense 20 MiB session.
-//! P2 key to frame: from a key written to the terminal to the end of the
-//! frame that shows it. P4 idle CPU: what the view and its runtime spend over
-//! 10 s with nothing to do. P3 admission to request: from the Enter that
-//! sends a prompt to the peer reading the request it makes.
+//! P1 attaches a warm view to a real dense 20 MiB session. P2 times a key from the
+//! terminal to the end of the frame that shows it. P4 measures what the view and its
+//! runtime spend over 10 s with nothing to do. P3 times admission to request, from the
+//! Enter that sends a prompt to the peer reading the request it makes.
 use lh_host::client::{self, Action, Command, Greeting, GreetingReply, Identity, Reply};
 use lh_testkit::terminal::{Frame, Observer};
 use serde_json::json;
@@ -48,8 +46,8 @@ fn main() {
         .expect("usage: perf PATH-TO-RELEASE-LH");
     let binary = std::env::var("LH_BIN").unwrap_or(binary);
     let tmp = lh_testkit::tempdir();
-    // Declared before the views: their owned children are reaped first on
-    // unwind, then only a live socket peer under this private root is stopped.
+    // Declared before the views: their owned children are reaped first on unwind, then only a
+    // live socket peer under this private root is stopped.
     let _panic_runtime = PanicRuntime(tmp.path());
     // The provider: it notes when each request has arrived, then answers.
     let peer = TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -66,8 +64,8 @@ fn main() {
         }
     });
     configure(tmp.path(), &endpoint);
-    // P1: fixture construction and cold owner validation are setup, not
-    // hidden in the attach interval. Keep a real selected owner resident.
+    // P1: fixture construction and cold owner validation are setup, not hidden in the attach
+    // interval. Keep a real selected owner resident.
     let setup = Instant::now();
     let fixture = fixture(tmp.path(), &endpoint);
     let mut warm = Pty::start(&binary, tmp.path(), Some(&fixture));
@@ -97,8 +95,8 @@ fn main() {
     );
     second.send(b"\x04");
     second.exit();
-    // P2/P3 use a fresh prompt: the dense P1 history must not induce a
-    // compaction request or change what admission-to-request measures.
+    // P2/P3 use a fresh prompt: the dense P1 history must not induce a compaction request or
+    // change what admission-to-request measures.
     let mut view = Pty::start(&binary, tmp.path(), None);
     let fence = view.observer.expect(b"");
     view.require_frame(
@@ -107,8 +105,8 @@ fn main() {
         "the view drew no first frame",
     );
     view.require_settled("the view never settled");
-    // Keep the runtime resident until this fresh view is attached, then retire
-    // P1's views and dense owner. P4 measures one idle view, not two.
+    // Keep the runtime resident until this fresh view is attached, then retire P1's views and
+    // dense owner. P4 measures one idle view, not two.
     drop(owner);
     warm.send(b"\x04");
     warm.exit();
@@ -170,8 +168,8 @@ fn main() {
         );
     }
 
-    // P3: one Enter, one request. A second wait retries detection only;
-    // it never resubmits or changes the original admission timestamp.
+    // P3: one Enter, one request. A second wait only retries detection; it never resubmits or
+    // changes the original admission timestamp.
     view.require_settled("P3 baseline never settled");
     assert_eq!(
         requests.load(Ordering::SeqCst),
@@ -239,8 +237,8 @@ fn configure(root: &Path, endpoint: &str) {
             json!({"version":1,"endpoint":endpoint,"model":"fixture","allow_http":true,"cache_warming":"off"}),
         ),
     );
-    // Diagnose configuration/profile drift before spawning a PTY or waiting
-    // for content. Do not silently retarget the independent fixture Settings.
+    // Diagnose configuration/profile drift before spawning a PTY or waiting for content. Do not
+    // silently retarget the independent fixture Settings.
     let cfg = lh_host::config::Config::load(&path, None)
         .expect("perf setup: synthetic configuration is invalid");
     assert_eq!(
@@ -249,8 +247,8 @@ fn configure(root: &Path, endpoint: &str) {
     );
 }
 
-/// A real ~20 MiB current-format session, generated without provider calls
-/// or the production journal writer/fold. Sentinels and length are independent.
+/// A real ~20 MiB current-format session, generated without provider calls or the production
+/// journal writer/fold. Sentinels and length are independent.
 fn fixture(root: &Path, endpoint: &str) -> PathBuf {
     let path = root.join("state/lh/sessions/p1");
     lh_host::file::create_dir(&path).unwrap();
@@ -298,9 +296,9 @@ fn fixture(root: &Path, endpoint: &str) -> PathBuf {
     log.sync_all().unwrap();
     path
 }
-/// Open the selected session and request validated resident facts using the
-/// selected *lh binary's* identity, not the perf executable's build identity.
-/// The returned socket keeps that selected owner resident throughout P1.
+/// Opens the selected session and requests validated resident facts using the selected *lh
+/// binary's* identity, not the perf executable's build identity. The returned socket keeps that
+/// selected owner resident throughout P1.
 fn warm_owner(binary: &str, root: &Path, path: &Path) -> (UnixStream, libc::pid_t) {
     let binary = std::fs::canonicalize(binary).expect("selected lh executable");
     let executable = Identity {
@@ -409,8 +407,8 @@ impl std::fmt::Display for Usage {
     }
 }
 impl Usage {
-    /// About nothing: no more than one switch a second, and under a
-    /// millisecond of CPU a second. Linux has a switch proxy, not wakeups.
+    /// About nothing: no more than one switch a second, and under a millisecond of CPU a second.
+    /// Linux has a switch proxy, not wakeups.
     fn quiet(&self) -> bool {
         let seconds = IDLE.as_secs();
         let quiet = match self.activity {
@@ -540,10 +538,10 @@ mod linux {
         old_forks: u64,
         forks: u64,
     ) -> Result<Switches, &'static str> {
-        // Equal endpoint TID sets alone miss a thread born AND reaped between
-        // samples, or a reused TID. Linux's global 'processes' counter counts
-        // fork/clone, including threads. Any change invalidates this evidence;
-        // unrelated system activity can conservatively make P4 unmeasured.
+        // Equal endpoint TID sets alone miss a thread born AND reaped between samples, or a reused
+        // TID. Linux's global 'processes' counter counts fork/clone, including threads. Any change
+        // invalidates this evidence; unrelated system activity can conservatively make P4
+        // unmeasured.
         if forks != old_forks {
             return Err("process/thread creation; complete lifecycle evidence unavailable");
         }
@@ -664,8 +662,8 @@ mod linux {
     }
 }
 
-/// Panic cleanup is scoped to the freshly created synthetic root. Never use
-/// process names, process groups, or a PID file to find a runtime to signal.
+/// Panic cleanup is scoped to the freshly created synthetic root. Never use process names,
+/// process groups, or a PID file to find a runtime to signal.
 struct PanicRuntime<'a>(&'a Path);
 impl Drop for PanicRuntime<'_> {
     fn drop(&mut self) {
@@ -730,8 +728,8 @@ impl Pty {
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave.try_clone().unwrap()));
         let slave_fd = slave.as_raw_fd();
-        // SAFETY: setsid and TIOCSCTTY are async-signal-safe and allocate
-        // nothing; `slave_fd` stays open across the fork until exec.
+        // SAFETY: setsid and TIOCSCTTY are async-signal-safe and allocate nothing; `slave_fd` stays
+        // open across the fork until exec.
         unsafe {
             command.pre_exec(move || {
                 if libc::setsid() == -1 || libc::ioctl(slave_fd, libc::TIOCSCTTY as _, 0) == -1 {
@@ -776,8 +774,8 @@ impl Pty {
             captured.len()
         );
     }
-    /// Drain finite quanta without throwing away observation state. Sustained
-    /// output cannot trap a call here forever, and nothing is discarded unread.
+    /// Drain finite quanta without throwing away observation state. Sustained output cannot trap a
+    /// call here forever, and nothing is discarded unread.
     fn drain(&mut self) -> usize {
         let mut bytes = [0; 65536];
         let mut total = 0;
@@ -816,8 +814,8 @@ impl Pty {
             if let Some(frame) = self.observer.frame_after(fence) {
                 return Some(frame);
             }
-            // A startup failure is evidence now, not a reason to spend the
-            // entire timeout waiting for a frame from an exited owned child.
+            // A startup failure is evidence now, not a reason to spend the entire timeout waiting
+            // for a frame from an exited owned child.
             if self.child.try_wait().expect("PTY child status").is_some() {
                 return None;
             }
@@ -860,8 +858,8 @@ impl Pty {
 
 impl Drop for Pty {
     fn drop(&mut self) {
-        // Child owns this exact process; an already-reaped handle cannot signal
-        // a recycled PID. Reap before the synthetic runtime/root guard drops.
+        // Child owns this exact process; an already-reaped handle cannot signal a recycled PID.
+        // Reap before the synthetic runtime/root guard drops.
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -981,8 +979,8 @@ mod tests {
         let added = Threads::from([(1, counts(10, 1)), (2, counts(20, 2)), (3, counts(0, 0))]);
         assert!(linux::delta(&before, &missing, 100, 100).is_err());
         assert!(linux::delta(&before, &added, 100, 100).is_err());
-        // Endpoint sets can be identical after a short-lived thread or TID
-        // reuse. Creation evidence must still invalidate the interval.
+        // Endpoint sets can be identical after a short-lived thread or TID reuse. Creation evidence
+        // must still invalidate the interval.
         assert!(linux::delta(&before, &before, 100, 101).is_err());
         assert!(linux::delta(&before, &before, 100, 99).is_err());
         assert!(linux::delta(&Threads::new(), &Threads::new(), 100, 100).is_err());

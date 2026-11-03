@@ -33,7 +33,6 @@ impl Pty {
     pub(super) fn start(root: &Path, args: &[&str]) -> Self {
         Self::with_env(root, args, &[])
     }
-    /// `start`, with `env` added to lh's environment.
     fn with_env(root: &Path, args: &[&str], env: &[(&str, &str)]) -> Self {
         let (mut master, mut slave) = (-1, -1);
         let mut size = libc::winsize {
@@ -149,7 +148,6 @@ impl Pty {
             }
         }
     }
-    /// Whether `path` appears while the screen is read.
     fn sees(&mut self, path: &Path) -> bool {
         lh_testkit::until(|| {
             self.read();
@@ -166,14 +164,12 @@ impl Pty {
             .map_or(0, |(at, _)| at);
         &self.output[at..]
     }
-    /// Press the first screen row that contains `text`.
     fn click_row(&mut self, text: &str) {
         let shown = self.shown();
         let row = shown.lines().position(|row| row.contains(text));
         let row = row.unwrap_or_else(|| panic!("no row {text:?}: {shown:?}"));
         self.send(format!("\x1b[<0;2;{}M", row + 1).as_bytes());
     }
-    /// The screen as it stands, for an assertion about what is shown.
     pub(super) fn shown(&mut self) -> String {
         self.read();
         self.screen.text()
@@ -284,7 +280,6 @@ impl Pty {
         self.until(" in, ");
         self.idle();
     }
-    /// Quit with Ctrl-D and check the terminal is restored.
     pub(super) fn quit(&mut self) {
         self.send(b"\x04");
         self.finish(0);
@@ -363,7 +358,6 @@ struct Screen {
 const SCREEN: (usize, usize) = (24, 120);
 
 impl Screen {
-    /// Every row, trailing blanks dropped.
     fn text(&self) -> String {
         (self.rows.iter())
             .map(|row| {
@@ -373,7 +367,6 @@ impl Screen {
             .collect::<Vec<_>>()
             .join("\n")
     }
-    /// The rows written after `since`, a byte of the output.
     fn text_since(&self, since: usize) -> String {
         let rows: Vec<String> = (self.rows.iter().zip(&self.written))
             .filter(|(_, written)| **written > since)
@@ -387,8 +380,6 @@ impl Screen {
     fn touch(&mut self, row: usize, at: usize) {
         self.written[row] = at + 1;
     }
-    /// The background of every cell of `row`, as the SGR parameters that set
-    /// it: empty for the terminal's own.
     fn ink(&self, row: usize) -> &[String] {
         &self.background[row]
     }
@@ -745,7 +736,6 @@ pub(super) fn configure(root: &Path, endpoint: &str) {
 /// A rule for the commands these tests send: a plain command with plain
 /// arguments, or one `sh -c` script in quotes.
 const ALLOW: &str = r"(mkdir|touch|printf|cat|sleep|pwd|true)( [^;&|<>$`()\n]*)?|sh -c '[^']*'";
-/// Replaces the policy of the config `configure` wrote.
 fn rules(root: &Path, policy: Value) {
     let (path, mut config) = config_file(root);
     config["policy"] = policy;
@@ -790,14 +780,12 @@ pub(super) fn session_path(root: &Path) -> PathBuf {
 fn log(path: &Path) -> Vec<Value> {
     lh_testkit::records(&path.join("conversation.jsonl"))
 }
-/// Each tool result's status and skip reason.
 fn statuses(records: &[Value]) -> Vec<(Option<&str>, Option<&str>)> {
     (records.iter().map(|v| &v["message"]["result"]))
         .filter(|r| r.is_object())
         .map(|r| (r["status"].as_str(), r["reason"].as_str()))
         .collect()
 }
-/// The settings a session's log holds last.
 fn settings(path: &Path) -> Value {
     let log = log(path);
     log.into_iter()
@@ -829,9 +817,7 @@ fn find(output: &str, text: &str) -> Option<usize> {
     }
     plain.find(text).map(|start| ends[start + text.len() - 1])
 }
-/// The spinner's frames, as the top rule and a running call draw them.
 const SPINNER: [char; 7] = ['⢄', '⢂', '⢁', '⡁', '⡈', '⡐', '⡠'];
-/// The words a phase shows: this view's request, or a turn it follows.
 const PHASES: [&str; 7] = [
     "requested",
     "generating",
@@ -844,7 +830,6 @@ const PHASES: [&str; 7] = [
 /// The rule cells before a phase, and the space that sets the phase off from
 /// them: no rule row without one has that space.
 const RULE: &str = "─── ";
-/// A row the phase fills.
 fn phase(row: &str) -> bool {
     row.starts_with(RULE) && PHASES.iter().any(|word| row.contains(word))
 }
@@ -900,7 +885,6 @@ fn approval_is_explicit_once_only_and_deny_continues_without_changing_config() {
     // of the first, whose unchanged row the frame does not write again.
     tui.until(approval);
     assert!(tui.shown().contains("? mkdir once"), "{}", tui.shown());
-    // No call ran before the batch was decided.
     assert!(!tmp.path().join("once").exists());
     assert!(!log(&path).iter().any(|v| v["type"] == "policy"));
     tui.send(b"n");
@@ -909,13 +893,11 @@ fn approval_is_explicit_once_only_and_deny_continues_without_changing_config() {
     tui.send(b"n");
     tui.until("approval completed");
     tui.idle();
-    // The reply folds the batch; opening it shows the declined call.
     tui.click_row(" ▸ 3 calls");
     tui.until("$ mkdir once  not run: the user declined");
     tui.quit();
     assert!(tmp.path().join("once").is_dir());
     assert!(path.join("tool-0.bin").is_file());
-    // The same command did not reuse the old approval.
     assert!(!path.join("tool-1.bin").exists());
     assert!(!tmp.path().join("never").exists());
     assert_eq!(fs::read(&config).unwrap(), original_config);
@@ -1023,8 +1005,6 @@ fn explicit_cancel_closes_approval_batch_but_view_loss_requires_reattach_and_can
     }
 }
 
-/// A click acts on the row it lands on; a drag over text a click cannot act
-/// on copies it.
 #[test]
 fn a_click_acts_on_its_row_and_a_drag_over_plain_text_copies_it() {
     let tmp = lh_testkit::tempdir();
@@ -1090,8 +1070,6 @@ fn reply_text_arrives_while_the_turn_runs_not_after_it() {
     tui.until(&ready());
     tui.send(b"what is it\r");
     tui.until("first half of the answer");
-    // The turn still runs: the phase is in the top rule, and the reply is
-    // not finished.
     tui.until_running();
     assert!(
         !tui.shown().contains("and the second half"),
@@ -1136,8 +1114,6 @@ fn a_lost_runtime_keeps_the_draft_and_a_new_one_follows() {
     assert_eq!(peer.finish().len(), 1);
 }
 
-/// A prompt file given at start is sent as if typed. One that cannot be read
-/// fails before the frame change the flags ask for is recorded.
 #[test]
 fn a_prompt_file_is_sent_as_if_typed_and_an_unreadable_one_changes_nothing() {
     let tmp = lh_testkit::tempdir();
@@ -1212,7 +1188,6 @@ fn default_flow_streams_shows_output_edits_continues_and_restores_terminal() {
     // neither its command nor its output shows until the reader opens it.
     tui.until(" ▸ 1 call");
     tui.until("plain reply");
-    // Each turn ends with its time, tokens, and cost.
     // A cost rounds up: 2k in and 200 out is $0.0024, shown as $0.003.
     // The status row may be drawn before the turn's row or after it: once
     // the turn is over, both stand.
@@ -1248,7 +1223,6 @@ fn default_flow_streams_shows_output_edits_continues_and_restores_terminal() {
     reopened.until("$0.004");
     reopened.idle();
     reopened.quit();
-    // Opening history did not write to it.
     assert_eq!(
         before,
         fs::read(session.join("conversation.jsonl")).unwrap()
@@ -1267,24 +1241,19 @@ fn a_block_of_calls_folds_into_one_row_a_click_opens() {
     tui.until(&ready());
     // The fold comes with the turn's records, after the reply streamed.
     tui.turn("go", "all done");
-    // The reply that follows the call folds it into one row, which answers
-    // with the call it holds rather than the command's own row.
     let shown = tui.shown();
     assert!(
         !shown.lines().any(|row| row.contains("$ printf one")),
         "{shown:?}"
     );
-    // A press on that row opens it: the rows it folded come back under it.
     tui.click_row(" ▸ 1 call");
     tui.until(" ▾ 1 call");
     tui.until("$ printf one");
     tui.idle();
-    // A press on the opened row folds it again.
     tui.click_row(" ▾ 1 call");
     tui.until(" ▸ 1 call");
     tui.idle();
     tui.quit();
-    // Opening a row asks the model nothing.
     assert_eq!(peer.finish().len(), 2);
 }
 
@@ -1329,7 +1298,6 @@ printf waited > "$1"
     let mut open = fs::OpenOptions::new();
     open.read(true).write(true).custom_flags(libc::O_NONBLOCK);
     let mut release = Release(open.open(&fifo).unwrap());
-    // The tool reaches its gate, then the editor releases it.
     tui.send(b"first\r");
     assert!(tui.sees(&tmp.path().join("tool-entered")));
     let session = session_path(tmp.path());
@@ -1359,14 +1327,12 @@ printf waited > "$1"
     assert_eq!(peer.finish().len(), 3);
 }
 
-/// The config file `configure` wrote under `root`, and its contents.
 pub(super) fn config_file(root: &Path) -> (PathBuf, Value) {
     let path = root.join("config/lh/config.yaml");
     let config = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     (path, config)
 }
 
-/// The bodies of the requests `peer` saw.
 fn bodies(peer: Peer) -> Vec<String> {
     let requests = peer.finish();
     requests
@@ -1375,7 +1341,6 @@ fn bodies(peer: Peer) -> Vec<String> {
         .collect()
 }
 
-/// An executable `path` holding the shell text `body`.
 fn script(path: &Path, body: &str) {
     use std::os::unix::fs::PermissionsExt;
     fs::write(path, format!("#!/bin/sh\n{body}")).unwrap();
@@ -1411,7 +1376,6 @@ fn an_executable_snippet_inserts_what_it_prints_and_ctrl_c_stops_it() {
     tui.idle();
     let sessions = tmp.path().join("state/lh/sessions");
     assert!(!sessions.exists() || fs::read_dir(&sessions).unwrap().next().is_none());
-    // Ctrl-C stops a slow one and leaves its word as typed.
     tui.send(b" $slow\t");
     tui.until("running the snippet; Ctrl-C stops it");
     tui.send(b"\x03");
@@ -1428,8 +1392,6 @@ fn an_executable_snippet_inserts_what_it_prints_and_ctrl_c_stops_it() {
     assert!(!body.contains(KEY), "{body}");
 }
 
-/// Ctrl-G edits the whole conversation in $VISUAL: before the first prompt
-/// only the system message, then every message.
 #[test]
 fn ctrl_g_edits_the_whole_conversation() {
     let tmp = lh_testkit::tempdir();
@@ -1446,8 +1408,6 @@ fn ctrl_g_edits_the_whole_conversation() {
     fs::write(&editor, copy).unwrap();
     let mut tui = Pty::start(tmp.path(), &[]);
     tui.until(&ready());
-    // Before the first prompt the editor holds the system message and the
-    // prompt, and no message to edit.
     tui.send(b"\x07");
     tui.until("edited: 1 changed");
     let text = fs::read_to_string(&shown).unwrap();
@@ -1466,7 +1426,6 @@ fn ctrl_g_edits_the_whole_conversation() {
     );
     tui.turn("alpha", "alpha reply");
     tui.turn("beta", "beta reply");
-    // Text without blocks is discarded, even when the editor repeats it.
     fs::write(&editor, "printf 'nothing\\n' > \"$1\"\n").unwrap();
     // ctrl-g edits the whole conversation only once the view holds no turn:
     // the reader's word on that comes a poll after the phase row leaves.
@@ -1612,7 +1571,6 @@ fn a_name_given_while_a_call_runs_survives_quitting_then() {
     assert_eq!(done[0]["outcome"], "completed");
     assert!(done[0]["error"].is_null());
     assert_eq!(statuses(&records), [(Some("exited"), None)]);
-    // Renaming starts no inference.
     let requests = provider.finish();
     assert_eq!(requests.len(), 2);
     for request in requests {
@@ -1629,14 +1587,11 @@ fn a_name_given_while_a_call_runs_survives_quitting_then() {
     }
 }
 
-/// The index of the screen row that is exactly `text`.
 fn row_of(rows: &[&str], text: &str) -> usize {
     let at = rows.iter().position(|row| *row == text);
     at.unwrap_or_else(|| panic!("no row {text:?}: {rows:?}"))
 }
 
-/// One session as the screen lays it out: the input on the last rows, filled
-/// prompts with an unfilled separator, aligned tables, and a rewind repaint.
 #[test]
 fn the_screen_lays_out_prompts_replies_and_tables_and_a_rewind_repaints_it() {
     let tmp = lh_testkit::tempdir();
@@ -1717,7 +1672,6 @@ fn the_screen_lays_out_prompts_replies_and_tables_and_a_rewind_repaints_it() {
     assert_eq!(peer.finish().len(), 3);
 }
 
-/// NO_COLOR turns every color the terminal's own: no row sets one.
 #[test]
 fn no_color_leaves_every_row_in_the_terminal_colors() {
     let tmp = lh_testkit::tempdir();
@@ -1738,7 +1692,6 @@ fn no_color_leaves_every_row_in_the_terminal_colors() {
     tui.quit();
 }
 
-/// The default background still gives the session name an accent badge.
 #[test]
 fn the_name_has_an_accent_badge_with_the_terminal_default_background() {
     let tmp = lh_testkit::tempdir();
@@ -1755,7 +1708,6 @@ fn the_name_has_an_accent_badge_with_the_terminal_default_background() {
     tui.quit();
 }
 
-/// The row that opens a session, the window title, and the name's badge.
 #[test]
 fn the_banner_the_title_and_the_badge_show_the_session() {
     let tmp = lh_testkit::tempdir();
@@ -1804,14 +1756,11 @@ fn the_banner_the_title_and_the_badge_show_the_session() {
         accent.is_some(),
         "the badge carries an accent of the pool as its background"
     );
-    // The empty prompt is blank, with no hint of keys; a draft shows, and
-    // erasing it leaves the prompt blank again.
     tui.send(b"a draft");
     tui.until("a draft");
     tui.send(&[8; 7]);
     tui.idle();
     assert!(!tui.output.contains("enter sends"));
-    // Clearing the name takes the title back to plain.
     tui.send(b"/name\r");
     tui.until(&format!("\x1b]2;{NAME}\x07"));
     tui.quit();
@@ -1864,7 +1813,6 @@ fn a_complete_spinner_tick_writes_at_most_three_cell_rows() {
         tui.until(&label);
         tui.until("\x1b[?2026l");
         let frames = synchronized_frames(&tui.output[before..]);
-        // The advanced spinner is in a complete synchronized frame.
         let frame = frames
             .into_iter()
             .find(|frame| find(frame, &label).is_some())
@@ -1879,8 +1827,6 @@ fn a_complete_spinner_tick_writes_at_most_three_cell_rows() {
     assert_eq!(provider.finish().len(), 1);
 }
 
-/// Paging back reads older rows and leaves the input taking keys; `esc`
-/// returns to the newest row, and the old row leaves the screen with it.
 #[test]
 fn paging_up_shows_older_rows_and_keeps_the_input_live() {
     let tmp = lh_testkit::tempdir();
@@ -1899,23 +1845,17 @@ fn paging_up_shows_older_rows_and_keeps_the_input_live() {
         // takes another prompt.
         tui.idle();
     }
-    // Three turns fill more rows than the transcript has: the first is gone.
     assert!(!tui.shown().contains("reply 0"));
-    // A page back, twice, reaches it, with the rows between.
     tui.send(b"\x1b[5~");
     tui.send(b"\x1b[5~");
     tui.until("reply 0");
     assert!(tui.shown().contains("three"), "{:?}", tui.shown());
-    // The input still takes keys while the reader looks back.
     tui.send(b"typing");
     tui.until("typing");
-    // The badge says which key returns to the newest row, and it does: the
-    // row in sight leaves the screen.
     let shown = tui.shown();
     assert!(shown.contains("↓ latest message · ctrl+down"), "{shown:?}");
     tui.send(b"\x1b[1;5B");
     tui.absent("reply 0");
-    // Clear the draft, then quit with Ctrl-D.
     tui.send(b"\x03");
     tui.quit();
     peer.finish();
@@ -2008,8 +1948,6 @@ fn shell_sets_what_this_sessions_commands_run_through() {
     peer.finish();
 }
 
-/// A call that is already running keeps the shell the turn froze: the change
-/// is the next turn's.
 #[test]
 fn a_running_call_keeps_the_shell_the_turn_froze() {
     let tmp = lh_testkit::tempdir();
@@ -2033,7 +1971,6 @@ fn a_running_call_keeps_the_shell_the_turn_froze() {
     tui.until("launcher-edited");
     fs::write(&go, "").unwrap();
     tui.until("held reply");
-    // The running call kept the shell the turn froze.
     assert_eq!(
         fs::read_to_string(tmp.path().join("ran")).unwrap(),
         "first\n"
@@ -2063,8 +2000,6 @@ fn failures_before_the_screen_is_taken_leave_the_terminal_alone() {
     }
 }
 
-/// The newest readable session's profile and effort return on the next
-/// start, unless the config names a default or a flag says otherwise.
 #[test]
 fn the_effort_used_last_returns_on_the_next_start() {
     let tmp = lh_testkit::tempdir();
@@ -2104,7 +2039,6 @@ fn the_effort_used_last_returns_on_the_next_start() {
     head(&[], "first high").quit();
     head(&["--profile", "second"], "second high").quit();
     head(&["--effort", "low"], "first low").quit();
-    // A newer session that does not load is no memory: the one before it is.
     let newest = run("first", "low");
     head(&[], "first low").quit();
     fs::write(newest.join("conversation.jsonl"), "not json\n").unwrap();

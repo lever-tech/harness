@@ -68,7 +68,7 @@ pub struct DocRow {
     pub part: line::Part,
     pub action: Option<Act>,
     pub fold: bool,
-    /// This row continues the logical row before it (`grid::continues`).
+    /// This row continues the logical row before it, as `grid::continues` reports.
     pub joins: bool,
     pub revision: Option<[u64; 2]>,
     pub live_source: Option<LiveSource>,
@@ -196,7 +196,7 @@ pub struct Doc {
     pub first_changed: Option<u64>,
     pub window_first: u64,
     pub detached: bool,
-    /// The window has an older, or a newer, seam a page may read from.
+    /// The window has an older or a newer seam a page may read from.
     pub older: bool,
     pub newer: bool,
     pub live_gen: u64,
@@ -256,14 +256,15 @@ pub struct Turn {
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct Usage {
-    /// None when the combined token count cannot be represented.
+    /// The turn's count, `None` when the combined token count cannot be represented.
     pub turn: Option<u64>,
     pub total: Option<u64>,
     pub label: String,
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct Queue {
-    /// Bodies are projected once, as logical queued rows in Doc.live.
+    /// The number of queued messages. Their bodies are projected once, as
+    /// logical queued rows in `Doc.live`.
     pub count: usize,
 }
 #[derive(Clone, Debug, Serialize)]
@@ -334,7 +335,7 @@ pub struct Ui {
     pub approval: Option<Ask>,
     pub pick: Option<crate::pick::PickView>,
     pub delivery_ack: Option<DeliveryAck>,
-    /// The send button's semantic action at this exact projected boundary.
+    /// The send button's semantic action at this projected boundary.
     pub send: Act,
     pub can_send: bool,
     pub labels: Labels,

@@ -1,4 +1,4 @@
-//! Serial idle-start and busy-queue admission over the resident writer.
+//! Admission serializes an idle start and a busy queue over the resident writer.
 use super::*;
 impl Session {
     pub(crate) fn admit_key_report(
@@ -25,9 +25,9 @@ impl Session {
         if state.shutting_down {
             return Err(Error::new("RuntimeStopping"));
         }
-        // Controls have no durable prompt identity to reconcile first, nor
-        // has a prompt to a session without a log. Refuse stale idle targets
-        // before changing the view, the owner or the disk.
+        // A control has no durable prompt identity to reconcile, and neither has a prompt
+        // to a session without a log, so a stale idle target is refused before the view,
+        // the owner or the disk changes.
         if state.busy.is_none()
             && admit.expected.is_some()
             && (!matches!(&admit.task, Task::Prompt(_)) || fence.is_none())
@@ -130,8 +130,8 @@ impl Session {
             }))
         }
     }
-    /// Queue into exactly the observed busy run, then release every admission
-    /// lock before awaiting the resident engine's durable receipt.
+    /// Queues into exactly the observed busy run, then releases every admission lock before it
+    /// awaits the resident engine's durable receipt.
     fn queue_busy(
         &self,
         machine: MutexGuard<'_, Machine>,
@@ -165,8 +165,8 @@ impl Session {
             .recv()
             .map_err(|_| Error::new("RuntimeEngineFailed"))?
     }
-    /// A read-only complete boundary before admission locks. The resident
-    /// writer independently verifies it under its existing journal lock.
+    /// Reads a complete boundary before the admission locks are taken; the resident writer verifies
+    /// it independently under its journal lock.
     pub(super) fn fence(&self) -> Result<Option<u64>> {
         session::complete_end(&self.path)
     }
@@ -189,8 +189,8 @@ impl Session {
             .as_ref()
             .is_some_and(|variables| !variables.serves(&cfg.variables))
         {
-            // Capacity is reserved before taking/swapping anything. The
-            // worker alone takes the old map and batch-stops its processes.
+            // Capacity is reserved before anything is taken or swapped; the worker alone takes the
+            // old map and batch-stops its processes.
             if let Some(servers) = &machine.servers {
                 self.reaper.try_retire(servers)?;
                 machine.servers = None;
@@ -211,8 +211,8 @@ impl Session {
             if state.shutting_down {
                 return Err(Error::new("RuntimeStopping"));
             }
-            // The admission guard may name a physical complete boundary.
-            // Only the resident validated/applied fold may publish it to views.
+            // The admission guard may name a physical complete boundary, but only the resident
+            // fold, once validated and applied, publishes it to views.
             state.busy = Some(run);
             state.log_failed = false;
             state.restarted = None;

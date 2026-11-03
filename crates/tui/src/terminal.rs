@@ -1,5 +1,5 @@
-//! The terminal: the alternate screen, a frame per redraw, and lending it to
-//! another program.
+//! The terminal owns the alternate screen, draws one frame per redraw, and lends
+//! the screen to another program.
 use super::{
     canvas::Canvas,
     input::Keys,
@@ -25,21 +25,19 @@ const END: &str = "\x1b[?7h\x1b[?2026l";
 const MARK: &str = "\x1b(B";
 const TITLE: &str = "\x1b]2;";
 const RESET: &str = "\x1b[0m";
-/// The alternate screen, then bracketed paste, unambiguous keys (the kitty
-/// protocol) so Shift-Enter is not Enter, and the mouse: the wheel, the
-/// clicks, and the drags. A drag on a row no click acts on selects its text
-/// in the frame, so the terminal's own selection is only needed from the
-/// keyboard. A terminal keeps one key-flag stack per screen, so the flags are
-/// pushed after the alternate screen is taken and popped before it is left:
-/// the shell's screen never keeps them.
+/// The alternate screen, then bracketed paste, unambiguous keys (the kitty protocol) so Shift-Enter
+/// is not Enter, and the mouse: the wheel, the clicks and the drags. A drag on a row no click acts
+/// on selects its text in the frame, so the terminal's own selection is only needed from the
+/// keyboard. A terminal keeps one key-flag stack per screen, so the flags are pushed after the
+/// alternate screen is taken and popped before it is left: the shell's screen never keeps them.
 const ENTER: &str = "\x1b[?1049h\x1b[?2004h\x1b[>1u\x1b[?1002h\x1b[?1006h";
 const LEAVE: &str = "\x1b[?2004l\x1b[<1u\x1b[?1002l\x1b[?1006l\x1b[?1049l";
-/// Save the window title on the terminal's stack, and take it back.
+/// Saves the window title on the terminal's stack, and takes it back again.
 const PUSH_TITLE: &str = "\x1b[22;0t";
 const POP_TITLE: &str = "\x1b[23;0t";
-/// Whether the title is saved: popped once, though a panic restores twice.
+/// Records whether the title is saved, since a panic restores twice but pops once.
 static TITLE_SAVED: AtomicBool = AtomicBool::new(false);
-/// The terminal settings before raw mode, for every restore.
+/// Holds the terminal settings from before raw mode, for every restore.
 static COOKED: OnceLock<libc::termios> = OnceLock::new();
 
 pub fn require_terminal() -> Result<()> {
@@ -52,25 +50,17 @@ pub fn require_terminal() -> Result<()> {
     Ok(())
 }
 
-/// Raw mode, and the alternate screen, which the previous screen comes back
-/// from on exit. The screen holds two regions: the transcript, the log and the
-/// turn's unfinished rows, from the top down, and the input with the status
-/// line under its last row. Each frame projects both regions, but writes only
-/// changed rows. Resize and lending invalidate the retained paint.
-/// `lost` is a failure to take the terminal back, which ends the UI at the next
-/// draw.
+/// Takes the terminal into raw mode and the alternate screen, which the previous screen
+/// comes back from on exit. The screen holds the transcript, the log and the turn's unfinished
+/// rows from the top down, with the input and its status line under them; a frame writes only
+/// the rows that changed, and a resize or a lend throws the retained paint away.
 pub(crate) struct Terminal {
-    /// The reader asked for rows older than the ones kept, and asked the
-    /// frame to read them back.
+    /// The reader asked for rows older than the ones kept and wants them read back.
     wants: bool,
-    /// A failure to take the terminal back, which ends the UI at the next draw.
     lost: Option<Error>,
-    /// The size at the last draw.
     size: (u16, u16),
-    /// The window title at the last draw; written only when it changes.
     title: String,
-    /// The last frame's styled row strings, retained for diffs and selection.
-    /// Cluster geometry is derived on demand, never stored per cell.
+    /// The last frame, kept for the diff and for copying a selection.
     canvas: Option<Canvas>,
     sources: Vec<Option<(u64, usize)>>,
     presented: Option<lh_front::view::Presentation>,
@@ -81,8 +71,8 @@ impl Terminal {
     pub(crate) fn enter(colors: Drawn) -> Result<Self> {
         let size = size().unwrap_or((0, 0));
         raw()?;
-        // Hidden until the first frame places it, and hidden on every return to
-        // this screen, which leaves the cursor wherever the program stopped.
+        // The cursor stays hidden until the first frame places it, since a return to this screen
+        // leaves it wherever the program stopped.
         Ok(Self {
             wants: false,
             lost: None,
@@ -95,11 +85,10 @@ impl Terminal {
             keys: Keys::default(),
         })
     }
-    /// The reader is at the oldest row and asked to go on.
+    /// The reader is at the oldest row and asks for more.
     pub(crate) fn wants(&self) -> bool {
         self.wants
     }
-    /// Whether the size changed since the last draw.
     pub(crate) fn resized(&mut self) -> Result<bool> {
         if !cancel::take_resize() {
             return Ok(false);
@@ -128,8 +117,8 @@ impl Terminal {
         let repaint = state.local.take_repaint();
         let bell = state.take_notification();
         let frame = state.frame(width.into(), height.into());
-        // Frame installs actual dimensions before checking whether the exact
-        // question panel survived clipping. Capture still precedes painting.
+        // A frame installs its actual dimensions before it checks whether the exact question panel
+        // survived clipping, so the capture still precedes painting.
         let presentation = state.view.presentation();
         self.wants = frame.wants;
         self.sources = (0..frame.rows.len())
@@ -163,11 +152,11 @@ impl Terminal {
             None => out.push_str(HIDE),
         }
         out.push_str(END);
-        // Publish presentation only AFTER the complete synchronized frame was
-        // flushed. No key drained while painting can answer an unseen target.
+        // Publish presentation only AFTER the complete synchronized frame was flushed. No key
+        // drained while painting can answer an unseen target.
         show(&out)?;
-        // Never authorize a fresh target over queued input, even a flood larger
-        // than one finite batch. Keep ordinary typing; route it without consent.
+        // Never authorize a fresh target over queued input, even a flood larger than one finite
+        // batch. Keep ordinary typing; route it without consent.
         let presentation =
             if presentation.is_some() && presentation != self.presented && self.keys.pending()? {
                 None
@@ -178,8 +167,8 @@ impl Terminal {
         state.view.presented(presentation);
         self.title = title;
         self.canvas = Some(canvas);
-        // The notification follows publication: a key sent after it rang
-        // reaches a question that is already answerable, never the check.
+        // The notification follows publication: a key sent after it rang reaches a question that is
+        // already answerable, never the check.
         if !bell.is_empty() {
             show(&bell)?;
         }
@@ -206,10 +195,9 @@ impl Terminal {
         let breaks = lh_front::grid::copy_breaks(&state.core.body, canvas.width(), &sources);
         canvas.selected(selection, &breaks)
     }
-    /// Put `text` on the clipboard, as OSC 52 carries it: the sequence every
-    /// terminal with a copy path reads, and one that needs no program of its
-    /// own. A view inside tmux hands it the text too, since OSC 52 stops at
-    /// the pane tmux holds.
+    /// Puts `text` on the clipboard as OSC 52 carries it: the sequence every terminal with a copy
+    /// path reads, and one that needs no program of its own. A view inside tmux hands it the text
+    /// too, since OSC 52 stops at the pane tmux holds.
     pub(crate) fn copy(&self, text: &str, tmux: bool) -> Result<()> {
         show(&format!(
             "\x1b]52;c;{}\x1b\\",
@@ -217,18 +205,15 @@ impl Terminal {
         ))?;
         io::stdout().flush()?;
         if tmux {
-            // A tmux that refuses is no clipboard of tmux's, and it already
-            // has the sequence above: nothing here is worth failing a copy.
+            // A tmux that refuses is no clipboard of tmux's, and it already has the sequence above:
+            // nothing here is worth failing a copy.
             let _ = tmux_copy(text);
         }
         Ok(())
     }
-    /// Give the screen back, before anything is printed on it.
-    /// Hand the terminal to `program FILE` and take it back. While it runs,
-    /// `idle` is called until it returns false; each call waits a little,
-    /// and the caller repaints once the screen is back.
-    /// Fails with the program's error, `failed`, or the terminal's, which is
-    /// also kept.
+    /// Gives the screen to `program FILE` and takes it again on return. It calls `idle` while the
+    /// program runs, until `idle` returns false. It fails with the program's error or `failed`, or
+    /// with the terminal's, which it keeps for the next draw.
     pub(crate) fn lend(
         &mut self,
         program: &str,
@@ -254,10 +239,9 @@ impl Terminal {
                     child.wait()
                 });
                 self.reenter()?;
-                // A sequence cut by the hand-over is not a key, and the title is
-                // the program's again. What it left on the screen is not this
-                // view's: the next draw, after the view has read the log again,
-                // writes the transcript from the top.
+                // A sequence cut by the hand-over is not a key, and the title is the program's
+                // again. What it left on the screen is not this view's: the next draw, after the
+                // view has read the log again, writes the transcript from the top.
                 self.keys.clear();
                 self.keys.resume();
                 self.title.clear();
@@ -273,12 +257,11 @@ impl Terminal {
             Ok(Err(error)) => Err(error.into()),
         }
     }
-    /// Take the screen again, every row of it drawn again.
     fn reenter(&mut self) -> Result<()> {
         raw()?;
         show(HIDE)?;
-        // A new frame begins here: a test or reader waiting for the previous
-        // frame's cursor must not take it for this screen's.
+        // A new frame begins here: a test or reader waiting for the previous frame's cursor must
+        // not take it for this screen's.
         show(MARK)?;
         self.size = size()?;
         self.canvas = None;
@@ -291,10 +274,9 @@ fn show(frame: &str) -> Result<()> {
     out.flush()?;
     Ok(())
 }
-/// Hand `text` to the tmux the view runs in, which keeps it as its newest
-/// buffer and, on a tmux that can, writes it to the terminal outside tmux:
-/// the clipboard a selection is expected on. `-w` is newer than the pane, so
-/// a tmux without it keeps the buffer alone.
+/// Hands `text` to the tmux the view runs in, which keeps it as its newest buffer and, on a
+/// tmux that can, writes it to the terminal outside tmux: the clipboard a selection is
+/// expected on. `-w` is newer than the pane, so a tmux without it keeps the buffer alone.
 fn tmux_copy(text: &str) -> Option<()> {
     use std::io::Write as _;
     use std::process::{Command, Stdio};
@@ -317,7 +299,6 @@ fn tmux_copy(text: &str) -> Option<()> {
     None
 }
 
-/// Columns and rows.
 fn size() -> Result<(u16, u16)> {
     // SAFETY: TIOCGWINSZ fills the zeroed winsize it is given.
     unsafe {
@@ -328,8 +309,8 @@ fn size() -> Result<(u16, u16)> {
         Ok((size.ws_col, size.ws_row))
     }
 }
-/// Raw input and output: bytes as typed, no echo, no line editing, and no
-/// signals from keys.
+/// Puts the terminal in raw mode: bytes as typed, no echo, no line editing, and no signals
+/// from keys.
 fn raw() -> Result<()> {
     // SAFETY: termios is plain data that tcgetattr fills.
     unsafe {
@@ -347,7 +328,7 @@ fn raw() -> Result<()> {
     let saved = TITLE_SAVED.swap(true, Ordering::Relaxed);
     show(&format!("{ENTER}{}", if saved { "" } else { PUSH_TITLE }))
 }
-/// Safe to call at any time, also from the panic hook; leaving the alternate
+/// Restores the terminal, safely at any time, also from the panic hook: leaving the alternate
 /// screen twice prints nothing the second time.
 pub(crate) fn restore() {
     let saved = TITLE_SAVED.swap(false, Ordering::Relaxed);
@@ -363,9 +344,9 @@ impl Drop for Terminal {
         restore();
     }
 }
-/// A file holding `text` in a private directory of the temporary
-/// directory, both removed on drop. The directory keeps the file private
-/// even when an editor saves by writing a new file with looser modes.
+/// Holds `text` in a private directory of the temporary directory, both removed on drop. The
+/// directory keeps the file private even when an editor saves by writing a new file with
+/// looser modes.
 pub(crate) struct Temp(pub(crate) PathBuf);
 impl Temp {
     pub(crate) fn new(text: &str) -> Result<Self> {
@@ -385,7 +366,6 @@ impl Drop for Temp {
         }
     }
 }
-/// The first set variable, else `default`.
 pub(crate) fn program(names: &[&str], default: &str) -> String {
     names
         .iter()
@@ -393,8 +373,6 @@ pub(crate) fn program(names: &[&str], default: &str) -> String {
         .unwrap_or_else(|| default.into())
 }
 
-/// What a selection copies: the frame's cells from one end of it to the
-/// other, one line a row, the padding past the text of a row dropped.
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -501,9 +479,9 @@ pub(crate) mod tests {
         assert_eq!(observer.frame_after(fence).unwrap().sequence, 1);
     }
 
-    /// A terminal never drawn on, for tests of what commands do. Its viewport
-    /// is fixed, so no size is asked of the test runner's stdout, and it is
-    /// never dropped, so it never restores the test runner's terminal.
+    /// A terminal never drawn on, for tests of what commands do. Its viewport is fixed, so no
+    /// size is asked of the test runner's stdout, and it is never dropped, so it never restores the
+    /// test runner's terminal.
     pub(crate) fn undrawn() -> std::mem::ManuallyDrop<Terminal> {
         std::mem::ManuallyDrop::new(Terminal {
             wants: false,

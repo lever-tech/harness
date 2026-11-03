@@ -63,7 +63,7 @@ impl From<command::Command> for Command {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Cmd {
-    /// Move the document viewport by half a page, like Local::page.
+    /// Moves the document viewport by half a page, as `Local::page` does.
     Scroll {
         back: bool,
     },
@@ -181,7 +181,6 @@ pub enum Msg {
         base: String,
         text: String,
     },
-    /// A key, a paste, or a pointer event, at the host's clock.
     Input {
         at_ms: u64,
         input: Input,
@@ -196,7 +195,6 @@ pub enum Msg {
     Authority {
         event: AuthorityEvent,
     },
-    /// Page the transcript older, or `newer`, from its own seam.
     Page {
         newer: bool,
     },
@@ -356,7 +354,6 @@ impl View {
                 if let Err(error) = self.give(Some(serial), reply) {
                     self.core.fail(&error);
                 }
-                // A finished forward page with nothing newer to read follows.
                 if newer && self.page.is_none() && self.core.detached && !self.doc_newer() {
                     out.push(Cmd::Latest);
                 }
@@ -470,8 +467,8 @@ impl View {
         }
         out
     }
-    /// Normal effects share the existing slots/body budget. Cancel and
-    /// SendNow have one separately coalesced, body-free slot each.
+    /// Normal effects share the slot and body budget. Cancel and `SendNow` each
+    /// get one separately coalesced, body-free slot.
     fn effect_pressure(&self) -> bool {
         self.pending
             .values()
@@ -556,8 +553,8 @@ impl View {
         }
     }
 
-    /// `/session`, with the id a row names when it names one: the command the
-    /// host runs to change the session shown.
+    /// The `/session` command the host runs to change the session shown, with
+    /// the id a row names when it names one.
     fn session_command(&mut self, arg: Option<String>) -> Cmd {
         let (incarnation, run, seen) = self.identity();
         let id = self.next();
@@ -601,7 +598,6 @@ impl View {
         (self.incarnation.clone(), self.run, self.seen)
     }
 
-    /// One input event: a key, a paste, or the pointer.
     fn press(&mut self, at_ms: u64, input: &Input, out: &mut Vec<Cmd>) {
         match input {
             Input::Key(key) => self.key(*key, Moment::from_millis(at_ms), out),
@@ -777,7 +773,6 @@ impl View {
             // A press names a cell of the frame, which the page already holds
             // as hits; it calls `hit` with the one it landed on.
             Code::Click | Code::Drag | Code::Release => {}
-            // A pointer event carries no keyboard key.
             _ => {}
         }
     }
@@ -790,7 +785,6 @@ impl View {
         }
     }
 
-    /// The cancel a run this view shows running earns, and no other.
     fn cancel_cmd(&mut self) -> Option<Cmd> {
         if !self.busy
             || self
@@ -848,7 +842,6 @@ impl View {
         self.core.commands(&mut self.local);
     }
 
-    /// Filter the open list by the prompt's word, or close it.
     fn refilter(&mut self) {
         self.core.refilter(&mut self.local);
     }
@@ -1325,7 +1318,6 @@ mod tests {
             AuthorityEvent::Snapshot(snapshot)
         });
     }
-    /// Empties the prompt and presses Up, returning the recalled text.
     fn recall(v: &mut View, at_ms: u64) -> String {
         v.core.prompt.set(String::new());
         press(v, Code::Up, at_ms);

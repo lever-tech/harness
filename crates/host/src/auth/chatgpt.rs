@@ -89,7 +89,6 @@ fn save(store: &Store, record: &Record) -> Result<()> {
     record.validate()?;
     store.write(FILE, &json::encode(record, RECORD_LIMIT - 1)?)
 }
-/// Checks a token response and saves the record it gives.
 fn keep(store: &Store, bytes: &[u8], previous: Option<&Record>, clock: &Clock) -> Result<Record> {
     let record = from_tokens(bytes, previous)?;
     if !record.usable(clock)? {
@@ -431,7 +430,6 @@ mod tests {
     fn client(clock: Clock) -> Client {
         Client::new(None, false, clock).unwrap()
     }
-    /// The state of the saved login.
     fn state(path: &Path) -> State {
         load(&store(path, false)).unwrap().state
     }

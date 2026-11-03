@@ -5,7 +5,6 @@
 /// pointer, not a trait: there is one implementation.
 pub type Digest = fn(&[u8]) -> [u8; 32];
 
-/// `bytes` as lowercase hex.
 pub fn hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(2 * bytes.len());

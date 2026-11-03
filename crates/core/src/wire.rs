@@ -1,9 +1,9 @@
 //! The provider protocols. A profile speaks one wire: it turns the
 //! conversation into a request body, and the reply stream back into a message.
-//! Here are the wire values (which wire a profile speaks, the seal an edited
-//! reply keeps, how a backend wants a reply's reasoning named back, how long
-//! Claude keeps a cached prefix, the reasoning effort), the request bodies, the
-//! stream decoding, and the prefix hash, with its digest from the host.
+//! Here are the wire values (wire, the seal an edited reply keeps, the name a
+//! backend reads a reply's reasoning back under, how long Claude keeps a cached
+//! prefix, the reasoning effort), the request bodies, the stream decoding, and
+//! the prefix hash, with its digest from the host.
 //!
 //! It also holds what a record and a live line look like on the wire
 //! (`Recorded`, `redact`): a table of what a view is told, not the log with
@@ -31,8 +31,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{borrow::Cow, io::BufRead};
 
-/// Bytes one request body may take: a model request, or a refresh made
-/// from one.
+/// Bytes one request body may take: a model request, or a refresh of one.
 pub const BODY_LIMIT: usize = 512 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -103,7 +102,6 @@ pub enum Reasoning {
     Content,
 }
 impl Reasoning {
-    /// The request field the reasoning goes in.
     pub fn field(self) -> &'static str {
         match self {
             Self::Text => "reasoning",
@@ -123,8 +121,8 @@ pub enum CacheTtl {
 }
 
 /// Reasoning effort sent to the provider. `Default` is explicit: the parameter
-/// is omitted, which is also what an absent profile default means. `Disabled`
-/// is the wire's explicit `none`; models with mandatory reasoning reject it.
+/// is omitted, as an absent profile default does. `Disabled` is the wire's
+/// explicit `none`; models with mandatory reasoning reject it.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Effort {
@@ -256,7 +254,6 @@ impl Recorded {
             }
             // The profile a child keeps is in the child's own log.
             Record::Child { name, .. } => Self::Child { name: name.clone() },
-            // The record above is a `Done`, which `Done::of_record` takes.
             Record::Done { .. } => Self::Done(Done::of_record(record)?),
             Record::Frame(_)
             | Record::Trace(_)
@@ -319,7 +316,6 @@ impl RecordedMessage<'_> {
         }
     }
 }
-/// `Recorded::Message` for `message`, borrowing it.
 pub fn message_record(message: &Message) -> impl Serialize + '_ {
     #[derive(Serialize)]
     struct Envelope<'a> {
@@ -341,10 +337,8 @@ pub fn message_record(message: &Message) -> impl Serialize + '_ {
 #[serde(deny_unknown_fields)]
 pub struct RecordedPolicy {
     pub tool_call_id: String,
-    /// A shell call's command.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
-    /// An `mcp` call's server, tool, and arguments.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp: Option<McpRecord>,
     pub decision: Option<Action>,
@@ -429,7 +423,7 @@ fn is_zero(count: &usize) -> bool {
 }
 
 /// A turn's end as the wire carries it: what it reported, in one line, and how
-/// long it took. Where in lh the error was made stays with the error itself.
+/// long it took. Where in lh the error was made stays with the error.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Done {
@@ -444,7 +438,6 @@ pub struct Done {
     pub at_ms: Option<u64>,
 }
 impl Done {
-    /// The fields of a `done` record, or `None` for any other record.
     pub fn of_record(record: &Record) -> Option<Self> {
         let Record::Done {
             outcome,
@@ -521,11 +514,9 @@ pub fn redact(live: &Live) -> Live {
 const REPLAY_LIMIT: usize = 2 * 1024 * 1024;
 /// Items of one reply's provider state.
 const ITEM_LIMIT: usize = 64;
-/// Whether a reply's provider state is within both limits.
 fn bounded(items: &[Value]) -> bool {
     items.len() <= ITEM_LIMIT && crate::json::encode(&items, REPLAY_LIMIT).is_ok()
 }
-/// Append provider text within `limit` bytes.
 fn append(out: &mut String, text: &str, limit: usize) -> Result<()> {
     if text.len() > limit.saturating_sub(out.len()) {
         return Err(Error::new("ResponseLimit"));
@@ -533,7 +524,6 @@ fn append(out: &mut String, text: &str, limit: usize) -> Result<()> {
     out.push_str(text);
     Ok(())
 }
-/// The item index a stream event names under `key`, within the item limit.
 fn index(value: &Value, key: &str) -> Result<usize> {
     crate::json::field(value, key)?
         .as_u64()
@@ -541,7 +531,6 @@ fn index(value: &Value, key: &str) -> Result<usize> {
         .map(|i| i as usize)
         .ok_or(Error::new("InvalidResponseIndex"))
 }
-/// A reply with its provider state, and the readable reasoning in it.
 fn sealed(mut message: Message, replay: Replay) -> Result<Message> {
     message.reasoning = summary(&replay).filter(|text| !text.is_empty());
     let long = |text: &String| text.len() > crate::conversation::TEXT_LIMIT;
@@ -603,7 +592,6 @@ impl Prefix {
         serde_json::to_writer(&mut bytes, value).expect("a JSON value encodes");
         self.chain = (self.digest)(&bytes);
     }
-    /// Lowercase hex.
     pub fn hash(&self) -> String {
         hex(&self.chain)
     }
@@ -653,7 +641,6 @@ pub fn check(message: &Message) -> Result<()> {
         Wire::AnthropicMessages => anthropic::validate_replay(message),
     }
 }
-/// The request side of a wire.
 impl Wire {
     /// The request body to `to`. `digest` hashes the prefix and the call IDs
     /// Claude cannot take as they are.
@@ -734,13 +721,12 @@ impl Wire {
     }
 }
 
-/// Whether `message`'s seal, the provider's own copy, goes in a request
-/// to `endpoint` and `model`: only to the endpoint and wire that wrote it,
-/// except on Claude only to the same model, only while the reasoning still
-/// says what the seal does, and only while the seal still matches the
-/// reply's text and calls (`check`). Claude's API keeps what another model
-/// can read. Whether the prefix holds is checked as each wire builds the
-/// request.
+/// Whether `message`'s seal, the provider's own copy, goes in a request to
+/// `endpoint` and `model`: only to the endpoint and wire that wrote it, on
+/// Claude only to the same model, while the reasoning still says what the seal
+/// does, and while the seal matches the reply's text and calls (`check`).
+/// Claude's API keeps what another model can read. Each wire checks whether the
+/// prefix holds as it builds the request.
 fn seals(wire: Wire, endpoint: &str, model: &str, message: &Message) -> bool {
     let Some(replay) = &message.provider_state else {
         return false;
@@ -776,7 +762,6 @@ pub fn summary(replay: &Replay) -> Option<String> {
     }
 }
 
-/// A decoded reply.
 #[derive(Debug)]
 pub struct ModelResult {
     pub message: Message,
@@ -792,10 +777,10 @@ pub type Replaced = Vec<(String, String)>;
 pub trait Decode {
     /// Bytes in the largest event.
     const LIMIT: usize;
-    /// Takes one event. True at the stream's actual end marker. Supported
-    /// semantic finish failures are deferred to `result`, not returned before
-    /// terminal accounting and trailing framing can be validated. Malformed
-    /// protocol data still fails immediately.
+    /// Takes one event. True at the stream's actual end marker. A supported
+    /// semantic finish failure defers to `result`, never returned before
+    /// terminal accounting and trailing framing validate. Malformed protocol
+    /// data still fails immediately.
     fn event(&mut self, event: Event) -> Result<bool>;
     /// Discard output and drain accounting to the protocol's terminal marker.
     /// Unlike `event`, this never assembles or repairs an assistant message.
@@ -809,7 +794,6 @@ pub trait Decode {
     fn rejection(&self) -> Option<Error>;
     /// Metering observed so far, independently of a usable assistant message.
     fn usage(&self) -> Result<Option<Usage>>;
-    /// What streamed so far.
     fn out(&self) -> &Streamed;
     /// The text and reasoning streamed so far.
     fn shown(&self) -> (&str, &str) {
@@ -829,9 +813,6 @@ pub trait Decode {
         self.out().failure.as_deref()
     }
 }
-/// What a decoder streamed so far: the text, the reasoning its wire shows,
-/// the bytes of tool arguments, and the message of an error the provider
-/// streamed.
 #[derive(Default)]
 pub struct Streamed {
     content: String,
@@ -912,7 +893,6 @@ pub fn warm_body(wire: Wire, body: &mut Value) -> Result<Vec<u8>> {
     bytes.map_err(|_| Error::new("WarmRequestLimit"))
 }
 
-/// Decodes `input`, read `width` bytes at a time.
 #[cfg(test)]
 pub(crate) fn feed<D: Decode>(decoder: &mut D, input: &[u8], width: usize) -> Result<()> {
     let input = std::io::BufReader::with_capacity(width, input);
@@ -982,8 +962,6 @@ mod tests {
     fn an_effort_names_itself_leads_with_the_default_and_parses_its_own_labels() {
         assert_eq!(Effort::ALL.len(), 8);
         assert_eq!(Effort::ANTHROPIC.len(), 6);
-        // No `Default` impl: an absent effort is omitted, not sent.
-        // Only Claude's vocabulary leaves out `none` and `minimal`.
         assert!(!Effort::ANTHROPIC.contains(&Effort::Disabled));
         for effort in Effort::ALL {
             assert_eq!(Effort::parse(effort.label()), Some(effort));
@@ -991,7 +969,6 @@ mod tests {
         assert_eq!(Effort::parse("xhigh"), Some(Effort::XHigh));
         assert_eq!(Effort::parse("XHigh"), None);
         assert_eq!(Effort::parse(""), None);
-        // `default` sends nothing; every other effort sends its own label.
         assert_eq!(Effort::Default.wire(), None);
         assert_eq!(Effort::Disabled.wire(), Some("none"));
         assert_eq!(Effort::Max.wire(), Some("max"));
@@ -1040,14 +1017,12 @@ mod tests {
 
     #[test]
     fn an_edit_keeps_the_reasoning_items_that_still_say_what_they_did() {
-        // A sealed reply of `wire` holding `output`.
         let edited = |wire: Wire, output: Value, prefix: Option<&str>| {
             let mut replay = Replay::new(wire, serde_json::from_value(output).unwrap());
             (replay.endpoint, replay.model) = ("https://a".into(), "m".into());
             replay.prefix = prefix.map(Into::into);
             wire.edited(&replay)
         };
-        // Chat keeps none.
         assert_eq!(edited(Wire::ChatCompletions, json!([]), None), None);
         // Responses keeps its reasoning items, and nothing else.
         let items = json!([
@@ -1142,7 +1117,6 @@ mod recorded_tests {
         (value.as_object_mut().unwrap()).extend(fields.as_object().unwrap().clone());
         value
     }
-    /// `record` as it crosses the wire.
     fn crossed(record: &Record) -> Value {
         serde_json::to_value(Recorded::from_record(record).unwrap()).unwrap()
     }
@@ -1177,7 +1151,6 @@ mod recorded_tests {
         for name in names.into_iter().chain(["\"at\":"]) {
             assert!(!wire.contains(name), "{name} reached the wire");
         }
-        // The event adds the log offset it was read at, and nothing else.
         assert!(events.contains("\"at\":1"));
         assert!(!events.contains(SECRET));
         assert!(!events.contains("provider_state"));
@@ -1402,8 +1375,6 @@ pub(crate) mod codec_tests {
     use lh_testkit::{Pieces, Rng, fuzz};
     use std::io::BufReader;
 
-    /// Where a test sends: `endpoint` and `model`, with a 64-token cap and
-    /// cache key `key`.
     pub(crate) fn target<'a>(endpoint: &'a str, model: &'a str) -> Target<'a> {
         Target {
             endpoint,
@@ -1415,7 +1386,6 @@ pub(crate) mod codec_tests {
             reasoning: Reasoning::Text,
         }
     }
-    /// Sends `messages` of `wire` to `endpoint` and `model`, with `urls`.
     fn send_with(wire: Wire, to: &Target, messages: &[Message], urls: &mut Urls) -> Request {
         wire.request(to, Vec::new(), messages, urls, lh_testkit::sha256)
             .unwrap()
@@ -1428,12 +1398,9 @@ pub(crate) mod codec_tests {
             &mut Urls::default(),
         )
     }
-    /// Sends `messages` to endpoint `https://a` and model `m`, as a turn does.
     fn send_a(wire: Wire, messages: &[Message]) -> Request {
         send(wire, "https://a", "m", messages)
     }
-    /// Records `message`'s state as sent to `https://a` and model `m`, with the
-    /// prefix `first` was sent after.
     fn record(message: &mut Message, first: &Request) {
         let state = message.provider_state.as_mut().unwrap();
         (state.endpoint, state.model) = ("https://a".into(), "m".into());
@@ -1446,7 +1413,6 @@ pub(crate) mod codec_tests {
             Message::text(Role::User, "go".into()),
         ]
     }
-    /// An answer whose state is `output`, sealed by `wire`.
     fn sealed_reply(wire: Wire, output: Value) -> Message {
         let mut reply = Message::text(Role::Assistant, "answer".into());
         reply.provider_state = Some(Replay::new(wire, serde_json::from_value(output).unwrap()));
@@ -1565,8 +1531,6 @@ pub(crate) mod codec_tests {
 
     #[test]
     fn a_seal_stays_with_its_wire_and_model() {
-        // A reply sealed by `wire` for model "m" on endpoint "https://a",
-        // after the prefix a turn of `wire` would send.
         let sealed = |wire: Wire, output: Value, reasoning: &str| {
             let user = Message::text(Role::User, "hi".into());
             let first = send_a(wire, std::slice::from_ref(&user));
@@ -1738,7 +1702,6 @@ pub(crate) mod codec_tests {
         reasoning: Vec<String>,
         /// Reasoning the provider hid: no text, only its own copy of it.
         hidden: bool,
-        /// Call ID and the pieces of its arguments.
         calls: Vec<(String, Vec<String>)>,
     }
     /// Text with the characters JSON and SSE treat apart.
@@ -2109,7 +2072,6 @@ pub(crate) mod codec_tests {
             }
         });
     }
-    /// The `key` of each of `items` whose `field` is `value`.
     fn ids<'a>(items: &[&'a Value], field: &str, value: &str, key: &str) -> Vec<&'a str> {
         let items = items.iter().filter(|item| item[field] == value);
         items.map(|item| item[key].as_str().unwrap()).collect()

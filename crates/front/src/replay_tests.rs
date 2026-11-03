@@ -1,5 +1,5 @@
-//! Portable replay and transcript hit acceptance, moved from the native gate.
-//! Inputs and expected rows are literal; no host History, clock or State wrapper.
+//! Portable replay and transcript hit acceptance. The inputs and the expected
+//! rows are literal, and no host `History`, clock, or state wrapper is used.
 use crate::{
     line::{Line, Row, Style},
     state::{Action, Core, Local, Program},
@@ -35,7 +35,6 @@ fn records(messages: &[Message]) -> Vec<Record> {
     messages.iter().cloned().map(record).collect()
 }
 
-/// An assistant message saying `text` and calling shell `commands`.
 fn calling(text: &str, commands: &[(&str, &str)]) -> Message {
     let mut reply = Message::text(Role::Assistant, text.into());
     for (id, command) in commands {
@@ -55,8 +54,6 @@ fn exited(elapsed_ms: Option<u64>) -> ToolResult {
     }
 }
 
-/// "go", then a reply that says `text` and calls `command` twice, both
-/// results, and "done".
 fn two_calls(text: &str, command: &str, elapsed_ms: Option<u64>) -> Vec<Message> {
     vec![
         Message::text(Role::User, "go".into()),
@@ -67,7 +64,6 @@ fn two_calls(text: &str, command: &str, elapsed_ms: Option<u64>) -> Vec<Message>
     ]
 }
 
-/// A system prompt then `n` user and assistant pairs.
 fn chat(n: usize) -> Vec<Message> {
     let mut messages = vec![Message::text(Role::System, "sys".into())];
     for n in 0..n {
@@ -81,7 +77,6 @@ fn replay(core: &mut Core, local: &mut Local, messages: &[Message]) {
     core.seed_log(local, &records(messages));
 }
 
-/// Replays `messages` into a fresh core shown `width` columns wide.
 fn replayed(width: usize, messages: &[Message]) -> (Core, Local) {
     let mut core = Core::default();
     let mut local = local(width);
@@ -119,7 +114,6 @@ fn one_blank_line_sets_a_call_block_apart_from_the_reply_text() {
         ["go", "", "looking", "", " ▸ 2 calls 1.2s", "", "done"],
         "a block of calls is set apart from the text on either side"
     );
-    // A call block still ends the turn with nothing after it.
     let go = Message::text(Role::User, "go".into());
     let (core, _) = replayed(60, &[go, calling("", &[("one", "true")])]);
     assert_eq!(
@@ -141,8 +135,6 @@ fn a_block_of_calls_folds_into_one_row_and_a_click_opens_it() {
     assert_eq!(texts(&core.body), closed);
     let fold = |core: &mut Core| texts(&core.folded(&records).body);
     assert_eq!(fold(&mut core), closed);
-    // The row a click lands on opens the block again: the rows it showed
-    // come back under it, and its arrow turns over.
     let mut click = |core: &mut Core, text| click_row(core, &mut local, 80, text, 0, &records);
     assert_eq!(click(&mut core, folded), Action::Relay);
     let opened = " ▾ 2 calls 1.2s";
@@ -198,8 +190,6 @@ fn replay_replaces_what_the_screen_showed_and_asks_for_a_repaint() {
     let (mut core, mut local) = replayed(80, &messages);
     assert!(local.take_repaint());
     assert_eq!(core.body.last().unwrap().text(), "a2");
-    // The two last prompts were dropped: their rows are not added to the
-    // old transcript, and the draw is told to replace the screen.
     messages.truncate(3);
     replay(&mut core, &mut local, &messages);
     assert!(local.take_repaint());
@@ -226,8 +216,8 @@ fn replay_shows_calls_without_a_result() {
     let mut core = Core::default();
     let mut local = local(80);
     core.seed_log(&mut local, &records);
-    // The call the turn left without a result is the block's, before the
-    // turn's end, and opening the block shows it.
+    // The call the turn abandoned still belongs to the block, above the turn's
+    // end row.
     let closed = texts(&core.body);
     assert_eq!(closed[..3], ["q", "", " ▸ 2 calls"]);
     let end = closed.last().unwrap().clone();
@@ -266,27 +256,24 @@ fn the_newest_user_messages_first_row_is_the_one_the_top_pins() {
     ask(&mut core, "one more line");
     reply(&mut core, "reply");
     local.wrap(&core);
-    // The message's first row, not its last: a two-line message is one
-    // message, and its second line is not where it begins.
+    // The message's first row counts, not its last: a two-line message is
+    // still one message.
     assert_eq!((core.user_row, local.user_screen), (Some(2), Some(2)));
-    // Nothing to pin while the row is in sight; once it is above the
-    // viewport, the frame pins it; a view of one row has no room to pin
-    // anything over it.
+    // Nothing pins while the row is in sight. Once it is above the viewport the
+    // frame pins it, and a view of one row has no room to pin anything over
+    // it.
     for (top, pinned) in [(5, None), (3, None), (2, Some(2)), (1, None)] {
         assert_eq!(crate::state::sticky_at(Some(2), 5, top, 0), pinned, "{top}");
     }
-    // A later message takes its place, and a new one after it again.
     core.row(Line(Vec::new()));
     ask(&mut core, "two");
     reply(&mut core, "reply");
     local.wrap(&core);
     assert_eq!(core.user_row, Some(7), "the new message, after its blank");
     assert_eq!(local.user_screen, Some(7));
-    // A width change wraps the rows again and finds it there.
     local.width = 20;
     local.wrap(&core);
     assert_eq!((local.user_screen, local.row_total), (Some(7), 10));
-    // A row the budget pushes out takes its message with it.
     let mut core = Core::new(lh_core::meta::Meta::default(), 2);
     let mut local = self::local(40);
     ask(&mut core, "gone");
@@ -309,8 +296,6 @@ fn a_changed_banner_replaces_the_rows_the_view_opens_with() {
         head: vec![row("small"), Line(Vec::new())],
         ..local(40)
     };
-    // The one-row banner gives way to the three-row form, and the
-    // transcript under it keeps its place.
     local.wrap(&core);
     assert_eq!(local.head_rows.len(), 2);
     assert_eq!(

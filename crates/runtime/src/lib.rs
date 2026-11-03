@@ -1,7 +1,7 @@
-//! Private same-user session authority. The socket separates OS users, not
-//! trusted host commands running with this user's access. Uncommitted command
-//! routes and view projections are bounded memory; positive prompt receipts
-//! and acknowledgments follow journal sync. A lost response is never resubmitted.
+//! A private same-user session authority: the socket separates OS users, not the
+//! trusted host commands that run with this user's access. Uncommitted command routes
+//! and view projections are bounded memory; positive prompt receipts and acknowledgments
+//! follow journal sync. A lost response is never resubmitted.
 #![cfg(unix)]
 #![deny(unreachable_pub, clippy::pub_use)]
 mod children;
@@ -33,8 +33,8 @@ use lh_engine::tools::Request;
 use lh_host::clock::Clock;
 use std::{os::unix::ffi::OsStrExt, path::Path, sync::Arc};
 
-/// A question read out of the request that asks it: what the user decides
-/// on, the shell a command runs through among it.
+/// A question read out of the request that asks it: what the user decides on, with
+/// the shell a command runs through among it.
 pub fn question(
     id: u64,
     run: u64,
@@ -118,13 +118,13 @@ pub fn question(
 #[allow(clippy::useless_attribute, clippy::pub_use)]
 pub use lh_core::authority::Diagnostic;
 use lh_core::authority::Question;
-/// The authority's values: the portable core's, re-exported so this process,
-/// the socket, and a view fold one vocabulary.
+/// The authority's values, the portable core's own, re-exported so this process, the socket and a
+/// view fold one vocabulary.
 #[allow(clippy::useless_attribute, clippy::pub_use)]
 pub use lh_core::authority::{Failure, Finished, Receipt, Returned};
 
-/// `error`'s local diagnostics: its pretty report, and the raw path a failed
-/// turn would reopen. Only the host can name a path's bytes.
+/// The local diagnostics of `error`: its pretty report, and the raw path a failed turn
+/// would reopen. Only the host can name a path's bytes.
 pub(crate) fn diagnostic(error: &Error) -> Diagnostic {
     let files = error
         .facts()
@@ -140,11 +140,11 @@ pub(crate) fn diagnostic(error: &Error) -> Diagnostic {
         files,
     }
 }
-/// Bytes of a diagnostic's report.
+/// The bytes of a diagnostic's report.
 pub(crate) const DIAGNOSTIC_LIMIT: usize = 16 * 1024;
 
-/// An in-process authority for evaluation/library/test hosts, not public run. It opens no socket
-/// and has no approver, so a child ask returns ApprovalRequired. Keep this
+/// An in-process authority for evaluation, library and test hosts, not a public run. It
+/// opens no socket and has no approver, so a child ask returns ApprovalRequired. Keep this
 /// host alive for the entire root task and its child cleanup.
 pub struct Host {
     registry: Arc<registry::Registry>,
@@ -191,9 +191,9 @@ impl Drop for Host {
     }
 }
 
-/// Starts an authority for a view in a test binary, which has no `__runtime`
-/// command: a server thread. The real binary spawns its own `__runtime`
-/// ([`lh_host::client::spawn`]) even when its tests enable `testing`.
+/// Starts an authority for a view in a test binary, which has no `__runtime` command: a
+/// server thread. The real binary spawns its own `__runtime` ([`lh_host::client::spawn`])
+/// even when its tests enable `testing`.
 #[cfg(any(test, feature = "testing"))]
 pub const START: lh_host::client::Start = |root, clock| {
     let root = root.to_owned();
@@ -208,8 +208,8 @@ pub const START: lh_host::client::Start = |root, clock| {
     Ok(exited)
 };
 
-/// Tests reach the runtime through the calls every view makes: admission,
-/// status and watch. These name the admissions tests make most.
+/// Tests reach the runtime through the calls every view makes: admission, status and
+/// watch. These name the admissions tests make most.
 #[cfg(any(test, feature = "testing"))]
 pub mod testing {
     use crate::execution::Task;
@@ -231,15 +231,12 @@ pub mod testing {
         };
         client.admit(admit)
     }
-    /// Work against the run this view last saw.
     pub fn start(client: &Client, task: Task, seen: Option<u64>) -> Result<Admission> {
         admit(client, task, seen, client.current_run())
     }
-    /// A prompt against the run this view last saw.
     pub fn prompt(client: &Client, text: &str, seen: Option<u64>) -> Result<Admission> {
         start(client, Task::Prompt(text.into()), seen)
     }
-    /// A prompt for exactly the authority `incarnation` and run `run`.
     pub fn aimed(
         client: &Client,
         text: &str,
@@ -250,7 +247,7 @@ pub mod testing {
         client.target(incarnation)?;
         admit(client, Task::Prompt(text.into()), seen, run)
     }
-    /// A one-shot caller's admission, which owns its output.
+    /// A one-shot caller's admission, which owns its own output.
     pub fn scripted(
         client: &Client,
         task: Task,
@@ -279,8 +276,8 @@ pub fn main(root: &Path) -> Result<()> {
     }
 }
 
-/// A panic on any of the runtime's threads leaves one line in a private
-/// file beside its socket: where it happened, never what it held.
+/// A panic on any of the runtime's threads leaves one line in a private file beside its
+/// socket: where it happened, never what it held.
 fn note_panics(root: &Path) -> Result<()> {
     let name = lh_host::client::Identity::current()?.panic_name();
     let root = root.to_owned();

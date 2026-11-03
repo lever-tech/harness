@@ -648,7 +648,7 @@ impl Host for SyntheticHost {
                 break;
             }
             if self.release_after.is_some_and(|n| self.receipts >= n) {
-                // The scripted release follows receipt, exactly as the native
+                // The scripted release follows receipt, as the native
                 // queued scenario. No response head was available before it.
                 held = false;
             } else if self.release_after.is_none() || self.intent != Intent::Run {

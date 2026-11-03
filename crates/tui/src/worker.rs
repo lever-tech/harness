@@ -33,10 +33,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Called under the foreground Client mutex, after all watch transport
-/// locks have been released. Rejected replies contribute only warnings.
-/// A supplied snapshot still has to match every successful foreground launch;
-/// replay/source freshness is required before supplying it.
+/// Observes the watch's reply under the foreground Client mutex, after all watch transport locks
+/// have been released. Rejected replies contribute only warnings. A supplied snapshot must still
+/// match every successful foreground launch, and replay and source freshness are required first.
 fn observe_watch(
     client: &Client,
     watcher: &Client,
@@ -58,9 +57,8 @@ fn observe_watch(
     Ok(())
 }
 
-/// The bytes of session text one batch of messages carries, about: the
-/// reader sends a batch at this size or at the end of a round, whichever
-/// comes first, and the channel holds `BATCHES` of them.
+/// The bytes of session text one batch of messages carries, about: the reader sends a batch at this
+/// size or at the end of a round, whichever comes first, and the channel holds `BATCHES` of them.
 const BATCH_BYTES: usize = 256 * 1024;
 const BATCHES: usize = 8;
 
@@ -76,18 +74,16 @@ pub(crate) enum Message {
     /// Run, prompt-receipt watermark, and independent all-launch epoch.
     Observed(Option<u64>, u64, u64),
     Finished(runtime::Failure),
-    /// The children's spending, and one row per child, read off the UI
-    /// thread.
+    /// The children's spending and one row per child, read off the UI thread.
     Spending(UsageTotal, Vec<Child>),
     Warming(lh_core::warming::Status),
-    /// Whether the session's log is faulted, when that changes.
     LogFailed(bool),
     Failed(Error),
     /// The runtime stopped answering: the view reconnects.
     Lost(Error),
 }
-/// One bounded request and FIFO epoch: no new reader, connection or transcript.
-/// Old live batches cannot race a completed foreground owner seed into the view.
+/// Holds one bounded request and its FIFO epoch, which starts no new reader, connection or
+/// transcript. Old live batches cannot race a completed foreground owner seed into the view.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ReplayAt {
     epoch: u64,
@@ -137,8 +133,8 @@ impl Replay {
         }
     }
 }
-/// Snapshot taken under the foreground Client mutex, just before a watch.
-/// Prompt identities and launch freshness deliberately use separate counters.
+/// Holds a snapshot taken under the foreground Client mutex, just before a watch. Prompt
+/// identities and launch freshness use separate counters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct WatchAt {
     epoch: u64,
@@ -150,8 +146,8 @@ struct Launches {
     admitted: AtomicU64,
 }
 impl Launches {
-    /// Called under the foreground Client mutex for every successful launch,
-    /// including same-run queue admissions and receipt-less controls.
+    /// Runs under the foreground Client mutex for every successful launch, including same-run queue
+    /// admissions and receipt-less controls.
     fn accepted(&self, admission: &Admission) {
         if let Some(input) = &admission.receipt {
             self.admitted.store(input.id, Ordering::Relaxed);
@@ -167,8 +163,8 @@ impl Launches {
     fn current(&self, epoch: u64) -> bool {
         epoch == self.epoch.load(Ordering::Relaxed)
     }
-    /// A reply may have been fresh at the reader but queued across a launch.
-    /// Reject it before either Worker or the portable view observes its run.
+    /// Drops a reply that may have been fresh at the reader but queued across a launch, before
+    /// either the Worker or the portable view observes its run.
     fn take(&self, message: Message) -> Option<Message> {
         match message {
             Message::Observed(_, _, epoch) if !self.current(epoch) => None,
@@ -195,7 +191,6 @@ fn agent_row(clock: &Clock, sessions: &Path, agent: session::spending::Agent) ->
 pub(crate) struct Worker {
     pub(crate) started: Instant,
     pub(crate) receiver: Option<Receiver<Vec<Message>>>,
-    /// The messages of a batch not taken yet.
     inbox: VecDeque<Message>,
     replay: Replay,
     client: Arc<Mutex<Client>>,
@@ -208,13 +203,12 @@ pub(crate) struct Worker {
     stop_reader: Arc<Flag>,
     thread: Option<JoinHandle<()>>,
     clock: Clock,
-    /// The last ticket a finished round of the reader began after: each
-    /// round posts all it found before it counts. A test asks for a ticket
-    /// and waits for a round that began after it, not for time to pass.
+    /// The last ticket a finished round of the reader began after: each round posts all it
+    /// found before it counts. A test asks for a ticket and waits for a round that began after
+    /// it, not for time to pass.
     #[cfg(test)]
     rounds: Arc<AtomicU64>,
-    /// The tickets tests asked for; a new one makes the reader ask the
-    /// runtime again at once.
+    /// The tickets tests asked for; a new one makes the reader ask the runtime again at once.
     #[cfg(test)]
     asked: Arc<AtomicU64>,
     /// The watch answers the reader took: an idle view takes none.
@@ -222,8 +216,8 @@ pub(crate) struct Worker {
     watched: Arc<AtomicU64>,
 }
 impl Worker {
-    /// A view of the session at `path`. Its reader waits on the runtime's
-    /// watch, reads what changed and pokes `wake` once it has posted it.
+    /// Opens a view of the session at `path`. Its reader waits on the runtime's watch, reads what
+    /// changed and pokes `wake` once it has posted it.
     pub(crate) fn connect(
         cfg: &Config,
         path: &Path,
@@ -236,8 +230,8 @@ impl Worker {
         let client = Client::open(cfg, path, sessions, name, clock.clone(), START)?;
         Self::attached(client, path, sessions, seen, clock, wake)
     }
-    /// Reuse the connection that captured/materialized the seed. No detach
-    /// interval can discard the resident owner between prepare and following.
+    /// Reuses the connection that captured and materialized the seed, so no detach interval can
+    /// discard the resident owner between prepare and following.
     pub(crate) fn attached(
         client: Client,
         path: &Path,
@@ -305,9 +299,9 @@ impl Worker {
                             Ok(watched) => watched,
                             Err(error) => break 'round Message::Lost(error),
                         };
-                        // Only this exact attachment may consume the reply. Take
-                        // warnings now, before fallible owner reads, but never let
-                        // an obsolete watch overwrite foreground run/offer state.
+                        // Only this exact attachment may consume the reply. Take warnings now,
+                        // before fallible owner reads, but never let an obsolete watch overwrite
+                        // foreground run/offer state.
                         let observed = {
                             let client = lock(&foreground);
                             observe_watch(&client, &watcher, &mut status, &launched, None)
@@ -332,9 +326,9 @@ impl Worker {
                             since = 0;
                             continue 'read;
                         }
-                        // Status has no source revision. Query outside both
-                        // application locks, then revalidate the launch epoch and
-                        // exact replay request together before observing any run.
+                        // Status has no source revision. Query outside both application locks, then
+                        // revalidate the launch epoch and exact replay request together before
+                        // observing any run.
                         let facts = if replay.is_some() {
                             match watcher.facts() {
                                 Ok(facts) => Some(facts),
@@ -384,11 +378,12 @@ impl Worker {
                             Ok(ReplayState::Replaced) => true,
                             Err(error) => break 'round Message::Lost(error),
                         };
-                        // Never follow a replaced seed's status. Its FIFO barrier
-                        // releases exactly that request before the foreground reseeds.
-                        // What the files hold that the view has not seen, then what
-                        // no file holds, then the children: their spending changes
-                        // with the session, and each change reaches this watch too.
+                        // Never follow a replaced seed's status. Its FIFO
+                        // barrier releases exactly that request before the
+                        // foreground reseeds. What the files hold that the
+                        // view has not seen, then what no file holds, then
+                        // the children: their spending changes with the
+                        // session, and each change reaches this watch too.
                         let read = if replaced {
                             Ok(())
                         } else {
@@ -449,16 +444,16 @@ impl Worker {
     pub(crate) fn running(&self) -> bool {
         self.running.load(Ordering::Relaxed) != 0
     }
-    /// The run this view knows is live, as the authority last said and as a
-    /// turn's own end report corrects it.
+    /// Returns the run this view knows is live, as the authority last said and as a turn's own end
+    /// report corrects it.
     pub(crate) fn live(&self) -> Option<u64> {
         Some(self.running.load(Ordering::Relaxed)).filter(|run| *run != 0)
     }
     pub(crate) fn run(&self) -> Option<u64> {
         self.observed
     }
-    /// Applied by the foreground, never by the polling thread. The epoch
-    /// fences every successful launch, independently of prompt receipt ids.
+    /// The foreground applies this, never the polling thread. The epoch fences every successful
+    /// launch, independently of prompt receipt ids.
     pub(crate) fn observe(&mut self, run: Option<u64>, epoch: u64) {
         if self.launches.current(epoch) {
             if self.observed != run {
@@ -468,8 +463,8 @@ impl Worker {
             self.running.store(run.unwrap_or(0), Ordering::Relaxed);
         }
     }
-    /// This run is over, whatever a poll that predates our own admission
-    /// said. The next poll names what runs now, if anything.
+    /// Ends this run whatever a poll that predates our own admission said; the next poll names what
+    /// runs now, if anything.
     pub(crate) fn finished(&mut self, run: u64) {
         if self.observed == Some(run) {
             self.observed = None;
@@ -478,26 +473,23 @@ impl Worker {
             self.running.store(0, Ordering::Relaxed);
         }
     }
-    /// The count [`rounds`](Self::rounds) reaches once a round that began
-    /// after this call has posted all it found. The watch it waits on is
-    /// answered at once.
+    /// Returns the count [`rounds`](Self::rounds) reaches once a round that began after this call
+    /// has posted all it found. The watch it waits on is answered at once.
     #[cfg(test)]
     pub(crate) fn fresh(&self) -> Result<u64> {
         let ticket = self.asked.fetch_add(1, Ordering::SeqCst) + 1;
         lock(&self.client).wake()?;
         Ok(ticket)
     }
-    /// Tell every view of the session about a change this one made itself.
-    /// A runtime that cannot be asked is noticed by the reader.
+    /// Tells every view of the session about a change this one made itself. A runtime that cannot
+    /// be asked is noticed by the reader.
     pub(crate) fn wake(&self) {
         let _ = lock(&self.client).wake();
     }
-    /// The last ticket a finished round began after.
     #[cfg(test)]
     pub(crate) fn rounds(&self) -> u64 {
         self.rounds.load(Ordering::SeqCst)
     }
-    /// The watch answers the reader took.
     #[cfg(test)]
     pub(crate) fn watched(&self) -> u64 {
         self.watched.load(Ordering::SeqCst)
@@ -513,9 +505,9 @@ impl Worker {
             self.seen.fetch_max(end, Ordering::Relaxed);
         }
     }
-    /// Reuse this reader and owner after complete foreground materialization.
-    /// Read the live lines again from the new exact fence; queued old deltas are
-    /// dropped only until the producer's FIFO replay barrier arrives.
+    /// Reuses this reader and owner after a complete foreground materialization. It reads the live
+    /// lines again from the new exact fence, and drops queued old deltas only until the producer's
+    /// FIFO replay barrier arrives.
     pub(crate) fn replayed(&mut self, revision: [u64; 2], end: u64) {
         self.seen.store(end, Ordering::Relaxed);
         self.replay.request(revision, end);
@@ -530,13 +522,13 @@ impl Worker {
         }
         Ok(receipt.queued)
     }
-    /// A poll can finish before a foreground admission but be rendered after
-    /// it. Only reconcile admissions covered by that poll's captured fence.
+    /// Reconciles only the admissions a poll's captured fence covers, since a poll can finish
+    /// before a foreground admission but be rendered after it.
     pub(crate) fn pending(&mut self, receipts: &[runtime::Receipt], through: u64) -> Vec<String> {
         pending(&mut self.queued, receipts, through)
     }
-    /// The foreground has retained every full recovered prompt in its editor
-    /// and bounded history. Background polling or channel send is not delivery.
+    /// Acknowledges that the foreground retained every full recovered prompt in its editor and
+    /// bounded history: background polling or a channel send is not delivery.
     pub(crate) fn acknowledge(&self, through: u64) -> Result<()> {
         lock(&self.client).acknowledge(through)
     }
@@ -548,8 +540,8 @@ impl Worker {
     ) -> Result<()> {
         lock(&self.client).settle(base, now, effort).map(|_| ())
     }
-    /// Admits `task` against the run this worker observed: `exact` refuses it
-    /// once another run started, where a prompt would queue into that run.
+    /// Admits `task` against the run this worker observed: `exact` refuses it once another run
+    /// started, where a prompt would queue into that run.
     pub(crate) fn admit(
         &mut self,
         cfg: &Config,
@@ -576,7 +568,6 @@ impl Worker {
         self.started = self.clock.now();
         Ok(receipt)
     }
-    /// The next message the reader posted, if one waits.
     pub(crate) fn next(&mut self) -> std::result::Result<Message, TryRecvError> {
         loop {
             if self.inbox.is_empty() {
@@ -593,8 +584,8 @@ impl Worker {
             }
         }
     }
-    /// Wait up to `wait` for the reader to post something; true when a
-    /// message waits, false when the reader is gone.
+    /// Waits up to `wait` for the reader to post something; true when a message waits, false when
+    /// the reader is gone.
     pub(crate) fn wait(&mut self, wait: Duration) -> bool {
         if !self.inbox.is_empty() {
             return true;
@@ -616,8 +607,8 @@ impl Worker {
         }
         Ok(())
     }
-    /// Force delivery only to the run rendered by the foreground. Unlike a
-    /// plain stop, this permits the authority's explicitly requested follow-up.
+    /// Forces delivery only to the run the foreground rendered. Unlike a plain stop, this permits
+    /// the authority's explicitly requested follow-up.
     pub(crate) fn send_now(&self) -> Result<bool> {
         let Some(run) = self.observed else {
             return Ok(false);
@@ -630,10 +621,10 @@ impl Worker {
         }
         Ok(accepted)
     }
-    /// Ask the authority to cancel the run this view saw. None when this view
-    /// saw no run: another lh process then owns the turn it follows, and only
-    /// that process's runtime can cancel it. A transport error is the
-    /// caller's to show: it says nothing about whether the turn ended.
+    /// Asks the authority to cancel the run this view saw. It is `None` when this view saw no
+    /// run: another lh process then owns the turn it follows, and only that process's runtime
+    /// can cancel it. A transport error is the caller's to show, since it says nothing about
+    /// whether the turn ended.
     pub(crate) fn stop(&self) -> Result<Option<Stop>> {
         let Some(run) = self.run() else {
             return Ok(None);
@@ -663,8 +654,7 @@ impl Drop for Worker {
         }
     }
 }
-/// The reader's end of the channel, the batch it fills, and the view's wake
-/// pipe.
+/// Holds the reader's end of the channel, the batch it fills, and the view's wake pipe.
 struct Outbox {
     channel: SyncSender<Vec<Message>>,
     wake: Arc<Wake>,
@@ -680,12 +670,11 @@ impl Outbox {
             bytes: 0,
         }
     }
-    /// Add `message` to the batch.
     fn post(&mut self, message: Message) {
         self.batch.push(message);
     }
-    /// Add `message`, about `bytes` of session text, and send the batch
-    /// once it holds `BATCH_BYTES`.
+    /// Adds `message`, about `bytes` of session text, and sends the batch once it holds
+    /// `BATCH_BYTES`.
     fn carry(&mut self, message: Message, bytes: usize) -> Result<()> {
         self.post(message);
         self.bytes = self.bytes.saturating_add(bytes);
@@ -694,9 +683,8 @@ impl Outbox {
             false => Ok(()),
         }
     }
-    /// Send the batch, if it holds anything. A send that finds the channel
-    /// full wakes the view first, so a view that sleeps until it is woken
-    /// drains it.
+    /// Sends the batch, if it holds anything. A send that finds the channel full wakes the view
+    /// first, so a view that sleeps until it is woken drains it.
     fn send(&mut self) -> Result<()> {
         if self.batch.is_empty() {
             return Ok(());
@@ -712,17 +700,17 @@ impl Outbox {
         (self.channel.send(batch)).map_err(|_| Error::new("OutputFailed"))
     }
 }
-/// One thing the view shows: a record the log holds, or an event a turn
-/// reported while it ran, each at the log length it stood at.
+/// Holds one thing the view shows: a record the log holds, or an event a turn reported while it
+/// ran, each at the log length it stood at.
 pub(crate) struct Seen {
     pub(crate) log_end: Option<u64>,
     pub(crate) position: Option<lh_core::projection::LivePosition>,
     pub(crate) event: Event,
 }
 impl Seen {
-    /// Records at the cutoff are already shown; transient events at equality
-    /// belong to the live reply after that record. Check when applying, not
-    /// while reading: the view may have reread its log in the meantime.
+    /// Records at the cutoff are already shown, while transient events at equality belong to the
+    /// live reply after that record. Check this when applying, not while reading: the view may have
+    /// reread its log in the meantime.
     pub(crate) fn after(&self, cutoff: u64) -> bool {
         self.log_end.is_none_or(|end| match self.event {
             Event::Record(_) => end > cutoff,
@@ -730,10 +718,9 @@ impl Seen {
         })
     }
 }
-/// What the background thread reads: the session as the runtime follows it,
-/// and what no file holds — the approvals, the prompts waiting, the warnings,
-/// the run itself — from the authority's `Status`, whole, every time; and
-/// the children's spending and activity, from their logs.
+/// Holds what the background thread reads: the session as the runtime follows it, and what no file
+/// holds — the approvals, the prompts waiting, the warnings, the run itself — from the authority's
+/// `Status`, whole, every time, plus the children's spending and activity from their logs.
 struct Files {
     sessions: PathBuf,
     /// The view's clock: a child's record times its start on the wall clock,
@@ -753,11 +740,11 @@ struct Files {
     observed: Option<(Option<u64>, WatchAt)>,
     warming: Option<lh_core::warming::Status>,
     log_failed: Option<bool>,
-    /// The log length a failed read was last reported at: a log that stays
-    /// unreadable is announced once, not on every tick.
+    /// The log length a failed read was last reported at, so a log that stays unreadable is
+    /// announced once and not on every tick.
     trouble: Option<u64>,
-    /// The first `Status` names no news: an old end is not this view's,
-    /// unless the runtime says this view admitted that run.
+    /// Whether the first `Status` has come: an old end is not this view's, unless the runtime says
+    /// this view admitted that run.
     joined: bool,
 }
 impl Files {
@@ -792,9 +779,9 @@ impl Files {
         self.ended = None;
         outbox.post(Message::Replayed(epoch));
     }
-    /// An older status in the same source must wait, but a validated new
-    /// source cannot grow through an unrelated seed's byte offset. Release
-    /// that FIFO epoch before Resync so the foreground cannot suppress it.
+    /// An older status in the same source must wait, but a validated new source cannot grow through
+    /// an unrelated seed's byte offset. It releases that FIFO epoch before Resync, so the
+    /// foreground cannot suppress it.
     fn resume_replay(
         &mut self,
         at: ReplayAt,
@@ -814,7 +801,6 @@ impl Files {
             ReplayState::Current
         }
     }
-    /// Every chunk the runtime has applied, in the order it keeps.
     fn follow(
         &mut self,
         outbox: &mut Outbox,
@@ -842,9 +828,8 @@ impl Files {
                     outbox.post(Message::Resync);
                     return Ok(());
                 }
-                // A line this reader cannot pass: the view rereads the log
-                // whole. One report for this place, so a log that stays
-                // damaged is not announced every tick.
+                // A line this reader cannot pass: the view rereads the log whole. One report for
+                // this place, so a log that stays damaged is not announced every tick.
                 Err(_) => {
                     if self.trouble != Some(self.cursor.log) {
                         self.trouble = Some(self.cursor.log);
@@ -888,8 +873,8 @@ impl Files {
             }
         }
     }
-    /// The children's spending, and what each running child is doing: read
-    /// here, not on the UI thread.
+    /// Reads the children's spending, and what each running child is doing, here rather than on the
+    /// UI thread.
     fn children(&mut self, outbox: &mut Outbox, stop: &Flag, client: &Client) {
         let snapshot = self.spending.update(stop, |parts| {
             if parts.is_empty() {
@@ -911,9 +896,9 @@ impl Files {
         }
         self.discovering = snapshot.more;
     }
-    /// Serialized Client observation consumed these memory-only warnings.
-    /// Deliver them before rejecting status or attempting fallible reads;
-    /// normal status publication must not send the same warnings again.
+    /// Delivers the memory-only warnings a serialized Client observation consumed, before rejecting
+    /// a status or attempting fallible reads: normal status publication must not send the same
+    /// warnings again.
     fn warnings(outbox: &mut Outbox, warnings: &mut Vec<(u64, String)>) -> Result<()> {
         if warnings.is_empty() {
             return Ok(());
@@ -986,9 +971,9 @@ impl Files {
     }
 }
 
-/// Keep full local queue text only while the authority still holds its exact
-/// receipt, or while the snapshot predates that admission. Repeated identical
-/// prompts are separate receipts, never removed by matching their text.
+/// Keeps full local queue text only while the authority still holds its exact receipt, or while
+/// the snapshot predates that admission. Repeated identical prompts are separate receipts, and
+/// matching their text never removes one.
 fn pending(
     queued: &mut BTreeMap<u64, (runtime::Receipt, String)>,
     receipts: &[runtime::Receipt],
@@ -1011,12 +996,10 @@ mod tests {
     use lh_testkit::{HANG, Peer, TempDir, call, chat, response, tempdir, until};
     use serde_json::{Value, json};
     use std::io::Write;
-    /// An outbox, and what it sent, a message at a time.
     fn outbox() -> (Outbox, Receiver<Vec<Message>>) {
         let (channel, receiver) = mpsc::sync_channel(8);
         (Outbox::new(channel, Wake::new().unwrap()), receiver)
     }
-    /// A replay that asked for `end` of `revision`, and what it asked.
     fn fresh(revision: [u64; 2], end: u64) -> (Replay, ReplayAt) {
         let mut replay = Replay::default();
         replay.request(revision, end);
@@ -1027,15 +1010,13 @@ mod tests {
         sender.send().unwrap();
         receiver.try_iter().flatten().collect()
     }
-    /// What `replay` lets through of `messages`.
     fn kept(replay: &mut Replay, messages: Vec<Message>) -> Vec<Message> {
         messages
             .into_iter()
             .filter_map(|m| replay.take(m))
             .collect()
     }
-    /// The text of the one warning with no place in the log `messages` hold,
-    /// if that is all they hold.
+    /// The text of the one warning among `messages`, if that is all they hold.
     fn lone(messages: &[Message]) -> Option<&str> {
         match messages {
             [
@@ -1048,7 +1029,6 @@ mod tests {
             _ => None,
         }
     }
-    /// The warnings among `messages`.
     fn warnings(messages: &[Message]) -> Vec<&str> {
         (messages.iter())
             .filter_map(|message| match message {
@@ -1060,7 +1040,6 @@ mod tests {
             })
             .collect()
     }
-    /// A text delta read up to `log_end`.
     /// A value read from this JSON.
     macro_rules! de {
         ($($json:tt)+) => { serde_json::from_value(json!($($json)+)).unwrap() };
@@ -1110,7 +1089,6 @@ mod tests {
     fn yes() -> Input {
         Input::Key(lh_core::keys::Key::new(Code::Char('y')))
     }
-    /// A config of `fields` and the session `shared` its views attach to.
     struct Shared(#[allow(dead_code)] TempDir, Config, PathBuf, PathBuf, Clock);
     impl Shared {
         fn new(fields: Value) -> Self {
@@ -1560,9 +1538,9 @@ mod tests {
         assert_eq!(ui.state.answer(&yes(), clock.now()), second);
     }
 
-    /// Read what the worker posts, never applying it, until `done`: this is
-    /// about what transport progress alone may change. The run it last
-    /// observed goes in `named`.
+    /// Reads what the worker posts, never applying it, until `done`: this is about
+    /// what transport progress alone may change. The run it last observed goes in
+    /// `named`.
     fn read(
         worker: &mut Worker,
         named: &mut Option<u64>,

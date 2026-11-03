@@ -9,9 +9,9 @@ use std::{
     os::fd::{AsRawFd, FromRawFd},
 };
 
-/// Poll a slow pipe before small writes, without changing the inherited open-file
-/// description's flags. One writer owns CLI output. Hard filesystem/TTY stalls
-/// remain OS boundaries; ordinary pipe backpressure must not swallow cancellation.
+/// Polls a slow pipe before small writes without changing the inherited open-file
+/// description's flags; one writer owns CLI output. Ordinary pipe backpressure must
+/// not swallow cancellation; hard filesystem and TTY stalls remain OS boundaries.
 pub struct Stdout(File);
 impl Stdout {
     pub fn new() -> Result<Self> {
@@ -68,7 +68,7 @@ impl Write for Stdout {
     }
 }
 
-/// One JSON line, written whole: `Stdout` polls before every write.
+/// Writes one whole JSON line; `Stdout` polls before every write.
 pub fn json(out: &mut dyn Write, value: &impl Serialize) -> Result<()> {
     let mut line = serde_json::to_vec(value)?;
     line.push(b'\n');

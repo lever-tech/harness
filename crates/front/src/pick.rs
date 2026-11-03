@@ -7,19 +7,19 @@ use crate::{
 use lh_core::command::{Aliases, entries};
 use std::collections::BTreeSet;
 
-/// Rows shown at most, the count above them aside.
+/// This many rows show at most, and the count row is extra.
 pub const ROWS: usize = 8;
 /// The mark of a session that is running: the spinner's first frame, held,
 /// so a list reads as still.
 const RUNNING: char = '\u{2884}';
-/// The mark of a session that finished and was not shown since.
+/// This marks a session that finished and was not shown since.
 const DONE: char = '\u{2713}';
-/// Columns before a label: the marker and the current flag.
+/// The columns before a label: the selection marker and the current flag.
 const MARKERS: usize = 4;
 /// Columns between a label and its description.
 const GAP: usize = 2;
-/// Columns a description keeps when labels are aligned, else they wrap to
-/// the unaligned layout.
+/// The columns a description keeps when labels are aligned; below that the
+/// list wraps in the unaligned layout.
 const DETAIL_MIN: usize = 20;
 /// The owner admits up to 8192 rewind labels, separately charged modal data.
 /// A portable picker must preserve every label in that valid bounded reply.
@@ -45,18 +45,17 @@ pub enum Kind {
 
 pub struct Pick {
     pub kind: Kind,
-    /// Where the word starts in the prompt, and the text before it: when
-    /// that changes, the list closes.
+    /// Where the word starts in the prompt, and the text before it. When
+    /// either changes, the list closes.
     pub start: usize,
     pub head: String,
     items: Vec<Item>,
     word: String,
-    /// The chosen row, an index into the matches.
+    /// The chosen row, as an index into the matches.
     selected: usize,
     /// The items whose children show, by value: a child folds under its
     /// parent until the arrows open it.
     open: BTreeSet<String>,
-    /// Some item has a depth: rows draw the tree.
     tree: bool,
 }
 impl Pick {
@@ -82,7 +81,6 @@ impl Pick {
         pick.selected = pick.first();
         pick
     }
-    /// The item `index` stands under, the nearest shallower one before it.
     fn parent(&self, index: usize) -> Option<usize> {
         let depth = self.items.get(index)?.depth;
         (0..index).rev().find(|&at| self.items[at].depth < depth)
@@ -90,9 +88,9 @@ impl Pick {
     fn parents(&self, index: usize) -> bool {
         (self.items.get(index + 1)).is_some_and(|next| next.depth > self.items[index].depth)
     }
-    /// What `list.fold` or `list.unfold` does to the choice: the item whose
-    /// children it hides or shows. Folding a child folds its parent. A
-    /// filtered list is flat and folds nothing.
+    /// What folding or unfolding does to the choice: the item whose children
+    /// it hides or shows. Folding a child folds its parent, and a filtered list
+    /// is flat and folds nothing.
     fn folding(&self, open: bool) -> Option<usize> {
         if !self.word.is_empty() {
             return None;
@@ -108,7 +106,7 @@ impl Pick {
     pub fn can_fold(&self, open: bool) -> bool {
         self.folding(open).is_some()
     }
-    /// Hide or show the choice's children, keeping the choice on the item
+    /// Hides or shows the choice's children, and keeps the choice on the item
     /// that folded.
     pub fn fold(&mut self, open: bool) {
         let Some(index) = self.folding(open) else {
@@ -122,8 +120,8 @@ impl Pick {
         let matches = self.matches();
         self.selected = matches.iter().position(|&at| at == index).unwrap_or(0);
     }
-    /// The label a row shows: under a tree, indented by depth, and a parent
-    /// marked with the arrow that says whether its children show.
+    /// The label a row shows. Under a tree it is indented by depth, and a
+    /// parent carries the arrow that says whether its children show.
     fn label(&self, index: usize) -> String {
         let item = &self.items[index];
         if !self.tree {
@@ -136,7 +134,7 @@ impl Pick {
         };
         format!("{}{mark}{}", "  ".repeat(item.depth), safe(&item.label))
     }
-    /// The current item with no filter, else the best match.
+    /// The current item when there is no filter, else the best match.
     fn first(&self) -> usize {
         let matches = self.matches();
         (self.word.is_empty())
@@ -173,14 +171,13 @@ impl Pick {
         found.sort_by_key(|&(later, _)| later);
         found.into_iter().map(|(_, index)| index).collect()
     }
-    /// A new word: the choice starts over when it changed.
+    /// Takes a new word. The choice starts over when the word changed.
     pub fn filter(&mut self, word: &str) {
         if word != self.word {
             self.word = word.into();
             self.selected = self.first();
         }
     }
-    /// Move the choice one row, wrapping at either end.
     pub fn step(&mut self, down: bool) {
         let last = self.matches().len().saturating_sub(1);
         self.selected = match down {
@@ -206,14 +203,14 @@ impl Pick {
             })
             .unwrap_or(0);
     }
-    /// Choose the match at `index` in `matches`, as clicking its row does.
+    /// Chooses the match at `index` in `matches`, as a click on its row does.
     pub fn choose(&mut self, index: usize) {
         if index < self.matches().len() {
             self.selected = index;
         }
     }
-    /// The match a click on item row `row` of `rows(width, height)` chooses:
-    /// the count row that closes the list is no item.
+    /// The match a click on item row `row` of `rows(width, height)` chooses.
+    /// The count row that closes the list is no item.
     pub fn at(&self, row: usize, height: usize) -> Option<usize> {
         let shown = height.saturating_sub(1).clamp(1, ROWS);
         let top = self.selected.saturating_sub(shown - 1);
@@ -252,9 +249,8 @@ impl Pick {
         }
     }
     /// At most `height - 1` rows around the choice, each clipped to `width`,
-    /// and the count after them: the list ends with what it is. When the
-    /// widest label and a useful part of the description fit, the
-    /// descriptions start in one column.
+    /// and the count row after them. The descriptions start in one column when
+    /// the widest label and a useful part of the description leave room.
     pub fn rows(&self, width: usize, height: usize) -> Vec<Line> {
         let matches = self.matches();
         let shown = height.saturating_sub(1).clamp(1, ROWS);
@@ -274,9 +270,6 @@ impl Pick {
                 true => ("› ", Style::Plain),
                 false => ("  ", Style::Secondary),
             };
-            // The flag column: the current mark, else the spinner of a
-            // session that is running, else the tick of one that finished
-            // and was not shown since.
             let current = match (item.current, item.running, item.done) {
                 (true, _, _) => Line::raw(Style::Secondary, "* ".into()),
                 (false, true, _) => Line::raw(Style::Accent, format!("{RUNNING} ")),
@@ -298,14 +291,15 @@ impl Pick {
             }
             rows.push(line.clip(width));
         }
-        // The count closes the list: the rows under the prompt read down to
-        // the number of items the word leaves.
+        // The count row closes the list, so the rows under the prompt read
+        // down to the number of items the word leaves.
         rows.push(Line::new(Style::Secondary, &count));
         rows
     }
 }
 
-/// One canonical discovery row; aliases are searchable beside their command.
+/// One canonical discovery row, with any aliases searchable beside their
+/// command.
 pub fn commands(aliases: &Aliases) -> Vec<Item> {
     entries()
         .map(|(name, usage, what)| {
@@ -365,7 +359,8 @@ mod tests {
                 "3/3"
             ]
         );
-        // Detail matches too, but after labels that start with the word.
+        // The detail matches too, but it ranks after labels that start with
+        // the word.
         pick.filter("FA");
         assert_eq!(
             texts(&pick),
@@ -427,7 +422,6 @@ mod tests {
         assert_eq!(rows.len(), ROWS + 1, "bounded to ROWS");
         assert_eq!(rows.last().unwrap(), "20/20", "the count closes the list");
         assert_eq!(rows[rows.len() - 2], "›   s19");
-        // A short terminal shows fewer, still with the choice and the count.
         let rows: Vec<_> = pick.rows(80, 3).iter().map(Line::text).collect();
         assert_eq!(rows[1..], ["›   s19", "20/20"]);
         assert_eq!(rows.len(), 3);
@@ -463,7 +457,6 @@ mod tests {
         let shown = ["    ▸ a", "      b", "    ▾ c", "› *     c/z", "4/6"];
         assert_eq!(texts(&pick), shown);
         assert!(!pick.can_fold(true), "a leaf has nothing to unfold");
-        // Folding a child folds its parent and chooses it.
         pick.fold(false);
         assert_eq!(pick.chosen().unwrap().value, "c");
         assert!(!pick.can_fold(false) && pick.can_fold(true));
@@ -474,7 +467,6 @@ mod tests {
             .collect();
         assert_eq!(values, ["a", "a/x", "b", "c"], "one level at a time");
         assert_eq!(pick.chosen().unwrap().value, "a");
-        // A filtered list is flat: everything that matches, nothing folds.
         pick.filter("y");
         assert_eq!(pick.chosen().unwrap().value, "a/x/y");
         assert!(!pick.can_fold(false) && !pick.can_fold(true));

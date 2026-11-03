@@ -1,8 +1,8 @@
 //! One bounded owner replay: a checked cursor over owner sources, a staging
-//! canvas folded by the same Core, and the target its completed rows adopt
-//! into. Hosts only answer the reads it names, one `Read` at a time; no
+//! canvas that the same `Core` folds, and the target its completed rows adopt
+//! into. Hosts only answer the reads it names, one `Read` at a time, and no
 //! adapter folds a source or decides a seam. Native and page drive the same
-//! replays, older, newer, live, details and links alike.
+//! replays: older, newer, live, details, and links alike.
 use crate::{
     line::Origin,
     state::{Core, Detail, Local},
@@ -42,7 +42,7 @@ enum Cursor {
 
 pub struct Replay {
     pub(crate) target: Target,
-    /// The window seam the page continues; refused once it moved.
+    /// The window seam the page continues. The page is refused once it moves.
     origin: Option<Origin>,
     cursor: Cursor,
     pub(crate) canvas: Core,
@@ -90,8 +90,9 @@ impl Replay {
             freeze: false,
         }
     }
-    /// Resolve a large provisional destination through the SAME parser, not
-    /// by reparsing Markdown in the HTTP adapter or keeping its full href.
+    /// Resolves a large provisional destination through the same parser,
+    /// rather than reparsing Markdown in the HTTP adapter or keeping the full
+    /// href.
     pub fn link(source: LiveSource, row: u64, cell: Option<usize>, ordinal: usize) -> Result<Self> {
         let canvas = Core::link_canvas(&source, (row, cell, ordinal));
         Self::live(Target::Link, None, source, canvas)
@@ -131,8 +132,8 @@ impl Replay {
             }
         }
     }
-    /// Fold one owner fragment answering `need`; anything else is a changed
-    /// projection. A descriptor is the window's to check (`View::give`).
+    /// Folds one owner fragment that answers `need`; anything else is a
+    /// changed projection. A descriptor is the window's to check (`View::give`).
     pub fn give(&mut self, reply: Reply, now: Moment) -> Result<()> {
         let Reply::Fragment(fragment) = reply else {
             return Err(Error::new("ProjectionChanged"));
@@ -140,7 +141,8 @@ impl Replay {
         match &mut self.cursor {
             Cursor::Head(_) => return Err(Error::new("ProjectionChanged")),
             Cursor::Records(seed) => {
-                // A non-partial source ended: release before assembling another.
+                // This source streams no more text, so the replay is released
+                // before another canvas is assembled.
                 self.canvas.release_text_replay();
                 let (index, source) = (fragment.index, fragment.source);
                 if let Some(record) = seed.push(fragment)? {
@@ -177,9 +179,10 @@ impl Replay {
 }
 
 impl View {
-    /// Start paging older, or `newer`, from the window's own seam. `freeze`
+    /// Starts paging older, or `newer`, from the window's own seam. `freeze`
     /// keeps a page host's materialized interval still while its reads are
-    /// outstanding; a native host reads synchronously. False: nothing to page.
+    /// outstanding, where a native host reads synchronously. False means there
+    /// is nothing to page.
     pub fn page(&mut self, newer: bool, freeze: bool) -> Result<bool> {
         self.page = None;
         self.forward_end = None;
@@ -297,7 +300,7 @@ impl View {
         self.local.repaint = true;
         self.rebuilt();
     }
-    /// Start refilling the call block a click asked for.
+    /// Starts refilling the call block that a click asked for.
     pub fn relay(&mut self) -> Result<()> {
         let Some(query) = self.core.detail_query().cloned() else {
             return Ok(());
@@ -316,7 +319,7 @@ impl View {
             .into_iter()
             .find_map(|slot| slot.as_ref().and_then(Replay::need))
     }
-    /// Ask each replay's next read once, under a fresh correlation.
+    /// Asks each replay's next read once, under a fresh correlation.
     pub(crate) fn ask(&mut self, out: &mut Vec<crate::Cmd>) {
         for slot in [&mut self.page, &mut self.detail] {
             if let Some(replay) = slot
@@ -345,7 +348,7 @@ impl View {
                 })
             })
     }
-    /// A read failed or its host gave it up: that replay stops unadopted.
+    /// A read failed or its host gave it up, so that replay stops unadopted.
     pub fn read_failed(&mut self, serial: Option<u64>) {
         if let Some(replay) = self.slot(serial).and_then(Option::take)
             && let Some(query) = replay.detail()
@@ -353,8 +356,8 @@ impl View {
             self.core.detail_failed(query);
         }
     }
-    /// Fold the owner's answer to the read `serial` asked, or to `need`.
-    /// A stale answer is dropped; a failed one stops its replay.
+    /// Folds the owner's answer to the read `serial` asked, or to `need`. A
+    /// stale answer is dropped, and a failed one stops its replay.
     pub fn give(&mut self, serial: Option<u64>, reply: Reply) -> Result<()> {
         let now = self.now;
         let Some(slot) = self.slot(serial) else {
@@ -412,9 +415,9 @@ impl View {
         }
         self.join(replay)
     }
-    /// Check the owner's descriptor against the read that asked for it. A
-    /// cached canonical text adopts at once (true); otherwise its records
-    /// stage on the canvas, with the semantic context of the seam.
+    /// Checks the owner's descriptor against the read that asked for it. A
+    /// cached canonical text adopts at once and returns true; otherwise its
+    /// records stage on the canvas, with the semantic context of the seam.
     fn head(&mut self, replay: &mut Replay, read: &Read, head: lh_core::Head) -> Result<bool> {
         let (newer, origin) = (replay.newer(), replay.origin);
         let asked = match *read {

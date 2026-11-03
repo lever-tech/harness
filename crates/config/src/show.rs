@@ -15,7 +15,7 @@ use std::{collections::BTreeMap, path::Path};
 /// the other profiles it may delegate to or explicitly select. Each line
 /// names its origin. Original shared fields preserve those other profiles'
 /// inheritance; their own settings need not be valid until selected.
-/// `documents` are the ones `cfg` was parsed from; no file is reopened.
+/// `documents` are the ones `cfg` parsed from; no file is reopened.
 pub fn show(
     cfg: &Config,
     documents: &[Document],

@@ -1,6 +1,7 @@
-//! Width-dependent terminal projection of the one logical document. Cache
-//! retains layout metadata and viewport lines; Frame carries only styled
-//! spans, fill and cursor. Rules expand, tables box, queued prompts clip.
+//! A width-dependent terminal projection of the one logical document. `Cache`
+//! retains layout metadata and viewport lines, and `Frame` carries only styled
+//! spans, fill, and cursor. Rules expand to the width, tables get a box, and a
+//! queued prompt clips.
 use crate::line::{Line, Row, RowKind, Style};
 use crate::width::columns;
 use serde::{Deserialize, Serialize};
@@ -38,7 +39,8 @@ pub struct FrameRow<'a> {
     pub fill: Fill,
     pub spans: Vec<Span<'a>>,
 }
-/// Terminal projection only. No browser ABI, schema, hits, blocks or serde.
+/// A terminal projection only, with no browser ABI, schema, hits, blocks, or
+/// serde.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Frame<'a> {
     pub size: Size,
@@ -46,8 +48,9 @@ pub struct Frame<'a> {
     pub cursor: Option<Cursor>,
 }
 impl Frame<'static> {
-    /// Consume already wrapped semantic rows: no copied scene or second Style
-    /// vocabulary. Pointer geometry remains in Local, not the display frame.
+    /// Consumes semantic rows that are wrapped already: no copied scene, no
+    /// second `Style` vocabulary. Pointer geometry stays in `Local`, not in the
+    /// display frame.
     pub fn from_lines(size: Size, rows: Vec<Line>, cursor: Option<(usize, usize)>) -> Self {
         Self {
             size,
@@ -343,7 +346,7 @@ fn cached_layout(
         let mut last = 0;
         let (lines, height) = line.wrap_range(width, requested, |index, byte| {
             // Piece seams are ordered. Resolve each against the last screen
-            // start <= its byte, exactly like the full layout's partition.
+            // start <= its byte, like the full layout's partition.
             while offsets.len() < rows.len()
                 && (rows[offsets.len()].part.start - logical.part.start) as usize + prefix < byte
             {
@@ -363,7 +366,7 @@ fn cached_layout(
     (lines, offsets, height)
 }
 
-/// A source gap and the synthetic hanging cells omitted at a soft wrap.
+/// The source gap and the synthetic hanging cells that a soft wrap omits.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CopyBreak {
     pub gap: String,
@@ -579,8 +582,9 @@ pub fn rows(body: &[Row], width: usize) -> Vec<Line> {
     layout(body, width).0
 }
 
-/// Storage pieces are NOT new Markdown rows. Rejoin only the resident pieces
-/// in bounded projection scratch before wrapping; no synthetic spaces/borders.
+/// Storage pieces are not new Markdown rows. Only the resident pieces are
+/// rejoined, in bounded projection scratch, before wrapping, so no synthetic
+/// spaces or borders appear.
 pub(crate) fn layout(body: &[Row], width: usize) -> (Vec<Line>, Vec<usize>) {
     let mut logical = Vec::new();
     let mut owners = Vec::with_capacity(body.len());
@@ -814,8 +818,8 @@ fn ellipsis(line: &Line, width: usize) -> Line {
 pub fn table(rows: &[Row], width: usize) -> Vec<Line> {
     layout(rows, width).0
 }
-/// The same boxed table and the start of each logical row in it. A viewport
-/// anchor must name its own row, not the start of the entire table run.
+/// The same boxed table, and the start of each logical row in it: a viewport
+/// anchor must name its own row, not the start of the whole table run.
 #[cfg(test)]
 fn table_layout(rows: &[Row], width: usize) -> (Vec<Line>, Vec<usize>) {
     layout(rows, width)
@@ -905,7 +909,7 @@ fn column_geometry<'a>(
 }
 
 /// One logical row, without table borders. Both the full/copy projection and
-/// incremental cache use exactly this cell/fallback wrapping implementation.
+/// incremental cache use this cell/fallback wrapping implementation.
 fn table_row_layout(
     row: &Row,
     width: usize,
@@ -1111,7 +1115,6 @@ mod tests {
         });
         row
     }
-    /// The storage pieces of `row` under `budget`, numbered from one.
     fn pieces(row: Row, budget: usize) -> Vec<Row> {
         let mut body = Vec::new();
         crate::continuation::fragments(row, budget, None, None, |mut piece| {
@@ -1179,7 +1182,6 @@ mod tests {
                 "└──────┴───┘",
             ]
         );
-        // A row too narrow for its columns shows as it was written.
         let body = [table(
             0,
             false,
@@ -1243,7 +1245,6 @@ mod tests {
             letters(&texts(&rows(&body, 13)).join("")),
             letters("namestatenoteparserdonealongnotethatwraps")
         );
-        // A cell wider than its column wraps inside it.
         let body = [table(
             0,
             false,
@@ -1526,7 +1527,6 @@ mod tests {
             "only visible wrapped text is retained"
         );
     }
-    /// A window of 100 equal table rows and a cache that drew its tail.
     fn warm_table() -> (Vec<Row>, Cache) {
         let body: Vec<_> = (1..=100).map(|id| table_row(id, "same")).collect();
         let mut cache = Cache::default();
@@ -1912,8 +1912,6 @@ mod tests {
             .collect();
         assert_eq!(copy_breaks(&body, 4, &selected), expected);
     }
-    /// The screen row each literal source start falls on, and a selection of
-    /// `count` of them keyed by the piece that holds each start.
     fn selection(body: &[Row], starts: &[usize], count: usize) -> Vec<Option<(u64, usize)>> {
         let anchor = |byte: u64| {
             starts
@@ -2047,7 +2045,6 @@ mod tests {
         let keys = [(1, 0), (1, 1), (2, 0), (2, 1), (3, 0), (4, 0), (4, 1)].map(Some);
         let breaks = [None, soft(" ", 0), None, soft("", 0), None, None, None];
         assert_eq!(copy_breaks(&body, 6, &keys), breaks);
-        // A soft wrap omits generated hanging indent.
         let body = [para(1, "  first second")];
         assert_eq!(
             copy_breaks(&body, 8, &[Some((1, 0)), Some((1, 1))]),

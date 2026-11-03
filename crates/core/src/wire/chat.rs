@@ -208,8 +208,8 @@ impl Decoder {
             return Err(Error::new("UnsupportedResponse"));
         }
         // Reasoning traces are provider extensions the harness displays, records,
-        // and replays on later requests. They are bounded like content and
-        // tolerated, not rejected, so reasoning-capable providers work.
+        // and replays. They are bounded like content and tolerated, not
+        // rejected, so reasoning-capable providers work.
         append_reasoning(&mut self.out.reasoning, delta)?;
         self.details(delta)?;
         if let Some(content) = optional(delta, "content")? {
@@ -233,11 +233,11 @@ impl Decoder {
         Ok(())
     }
     /// Structured reasoning, kept to send back as it came: Claude's thinking
-    /// carries a signature, without which the next request cannot return
-    /// it. A `reasoning.` fragment with the index and type of the detail
-    /// before it extends that detail: its text joins, and its other fields
-    /// replace. Any other `reasoning.` fragment starts a detail. A detail of
-    /// another type is skipped: not kept, not sent back.
+    /// carries a signature, without which the next request cannot return it. A
+    /// `reasoning.` fragment with the index and type of the detail before it
+    /// extends that detail: its text joins, and its other fields replace. Any
+    /// other `reasoning.` fragment starts a detail; a detail of another type is
+    /// skipped, neither kept nor sent back.
     fn details(&mut self, delta: &Value) -> Result<()> {
         let Some(details) = present(delta, "reasoning_details") else {
             return Ok(());
@@ -269,7 +269,6 @@ impl Decoder {
         }
         Ok(())
     }
-    /// One tool call fragment, appended to the call at its index.
     fn call(&mut self, value: &Value) -> Result<()> {
         let index = field(value, "index")?
             .as_u64()
@@ -542,7 +541,6 @@ mod tests {
             lh_testkit::sha256,
         )
     }
-    /// The request for `messages` to model `m` with the shell tool.
     fn send(messages: &[Message]) -> Request {
         request(&model(), tool(), messages).unwrap()
     }
@@ -565,26 +563,22 @@ mod tests {
     fn result(id: &str, text: &str) -> Message {
         Message::tool(id.into(), ToolResult::new(Status::Exited), text.into())
     }
-    /// `reply` as the provider gave it to a request of `before`.
     fn after(before: &[Message], mut reply: Message) -> Message {
         if let Some(state) = &mut reply.provider_state {
             state.prefix = send(before).prefix;
         }
         reply
     }
-    /// A decoder that read all of `stream`.
     fn fed(stream: &str) -> Decoder {
         let mut decoder = Decoder::default();
         feed(&mut decoder, stream.as_bytes(), 64).unwrap();
         decoder
     }
-    /// What `stream` decodes to, or why it does not.
     fn decode(stream: &str) -> Result<ModelResult> {
         let mut decoder = Decoder::default();
         feed(&mut decoder, stream.as_bytes(), 64)?;
         decoder.result()
     }
-    /// `events` as a stream that ends with the terminator.
     fn stream(events: &[Value]) -> String {
         lh_testkit::events(events) + "data: [DONE]\n\n"
     }

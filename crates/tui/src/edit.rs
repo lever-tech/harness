@@ -1,28 +1,23 @@
-//! The conversation as text for `$EDITOR`, and back, git-rebase style. Each
-//! block starts with a marker line: `::: kind [N] [{arguments}] [-- info]`.
-//! `N` is the number of the message the block came from; new blocks have
-//! none. A shell block's arguments are its call's, as a JSON object, less the
-//! command. An mcp block's are its call's less `arguments`, which is its text.
-//! A file block follows its user or result block: its argument is
-//! the stored file's `sha256`, or a new one's text is a path. Info is only
-//! for reading. Unchanged messages are kept exactly as they were, so the
-//! cached prefix stays.
+//! The conversation as text for `$EDITOR`, and back, git-rebase style. Each block starts
+//! with a marker line: `::: kind [N] [{arguments}] [-- info]`. `N` is the number of the
+//! message the block came from; new blocks have none. A shell block's arguments are its
+//! call's, as a JSON object, less the command. An mcp block's are its call's less
+//! `arguments`, which is its text. A file block follows its user or result block: its
+//! argument is the stored file's `sha256`, or a new one's text is a path. Info is only for
+//! reading. Unchanged messages are kept exactly as they were, so the cached prefix stays.
 use lh_core::conversation::{Call, Message, Prompt, Role, Status, ToolResult};
 use lh_core::media::Media;
 use lh_core::{record::Entry, wire};
 use serde_json::{Map, Value};
 use std::collections::{HashSet, VecDeque};
 
-/// The largest text read back from the editor.
 pub(crate) const LIMIT: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Kind {
     System,
     User,
-    /// A compaction prompt; the reply after it is the summary.
     Compact,
-    /// The prompt that goes on with a turn a compaction cut.
     Resume,
     Reasoning,
     Assistant,
@@ -30,10 +25,10 @@ enum Kind {
     Mcp,
     Agent,
     Result,
-    /// A file of the user or result block above.
     File,
     Prompt,
-    /// A complete bounded authored message, including otherwise unrenderable calls.
+    /// Holds a whole bounded authored message, including calls that cannot be blocks of their
+    /// own.
     Message,
 }
 const KINDS: [(&str, Kind); 13] = [
@@ -55,7 +50,6 @@ impl Kind {
     fn name(self) -> &'static str {
         KINDS.iter().find(|(_, k)| *k == self).unwrap().0
     }
-    /// The order of the parts of one reply.
     fn rank(self) -> Option<u8> {
         match self {
             Kind::Reasoning => Some(0),
@@ -86,18 +80,16 @@ impl Block {
             line: 0,
         }
     }
-    /// Equal but for number, info, and trailing whitespace.
     fn same(&self, other: &Block) -> bool {
         self.kind == other.kind && self.args == other.args && norm(&self.text) == norm(&other.text)
     }
 }
-/// Text without line-end differences or trailing whitespace.
+/// Normalizes away line-end differences and trailing whitespace.
 fn norm(text: &str) -> String {
     let lines: Vec<&str> = text.lines().map(str::trim_end).collect();
     lines.join("\n").trim_matches('\n').into()
 }
 
-/// The blocks of message `n`, then its files.
 fn message_blocks(n: usize, message: &Message) -> Vec<Block> {
     let mut blocks = text_blocks(n, message);
     if blocks
@@ -142,7 +134,6 @@ fn text_blocks(n: usize, message: &Message) -> Vec<Block> {
         }
         Role::Tool => {
             let artifact = message.result.as_ref().and_then(|r| r.artifact.as_deref());
-            // The file that holds the whole output.
             vec![Block {
                 info: artifact.unwrap_or_default().into(),
                 args: message
@@ -156,7 +147,8 @@ fn text_blocks(n: usize, message: &Message) -> Vec<Block> {
         }
         Role::Assistant => {
             let mut blocks = Vec::new();
-            // Reasoning the provider hid is an empty block, to keep or delete.
+            // Reasoning the provider hid shows as an empty block, so the user can keep or delete
+            // it.
             let hidden = message.provider_state.as_ref().and_then(wire::summary);
             if let Some(reasoning) = &message.reasoning {
                 blocks.push(Block::new(Kind::Reasoning, n, reasoning));
@@ -199,7 +191,6 @@ fn text_blocks(n: usize, message: &Message) -> Vec<Block> {
             if blocks.is_empty() {
                 blocks.push(Block::new(Kind::Assistant, n, ""));
             }
-            // The rest of the reply joins the first block.
             for block in &mut blocks[1..] {
                 block.number = None;
             }
@@ -208,7 +199,6 @@ fn text_blocks(n: usize, message: &Message) -> Vec<Block> {
     }
 }
 
-/// An `mcp` call's block: its `arguments` object is the text, pretty.
 fn mcp_block(n: usize, mut args: Map<String, Value>) -> Block {
     let text = match args.remove("arguments") {
         Some(arguments @ Value::Object(_)) => {
@@ -227,7 +217,6 @@ fn mcp_block(n: usize, mut args: Map<String, Value>) -> Block {
     }
 }
 
-/// An `agent` call's block: its `prompt` is the text.
 fn agent_block(n: usize, mut args: Map<String, Value>) -> Block {
     let text = match args.remove("prompt") {
         Some(Value::String(prompt)) => prompt,
@@ -243,7 +232,6 @@ fn agent_block(n: usize, mut args: Map<String, Value>) -> Block {
     }
 }
 
-/// The conversation and the prompt as one text.
 pub(crate) fn render(messages: &[Message], prompt: &str) -> String {
     let mut all: Vec<Block> = (messages.iter().enumerate())
         .flat_map(|(n, message)| message_blocks(n, message))
@@ -288,12 +276,9 @@ fn marker(line: &str, fence: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
 }
 
-/// What the user made of the text.
 #[derive(Debug, PartialEq)]
 pub(crate) struct Edit {
-    /// The new conversation, or `None` if nothing changed.
     pub(crate) entries: Option<Vec<Entry>>,
-    /// The new instructions, if the system block changed.
     pub(crate) instructions: Option<String>,
     pub(crate) prompt: String,
     pub(crate) changed: usize,
@@ -301,9 +286,7 @@ pub(crate) struct Edit {
     pub(crate) removed: usize,
 }
 
-/// Read the text back against the messages it was made from; `attach` takes
-/// in a file the user adds. Errors are plain sentences for the top of the
-/// reopened text.
+/// Errors are plain sentences for the top of the reopened text.
 pub(crate) fn parse(
     text: &str,
     messages: &[Message],
@@ -381,7 +364,6 @@ pub(crate) fn parse(
     Ok(edit)
 }
 
-/// The text from the first block on, without anything written above it.
 pub(crate) fn body(text: &str) -> Option<&str> {
     let mut at = 0;
     for line in text.split_inclusive('\n') {
@@ -392,15 +374,12 @@ pub(crate) fn body(text: &str) -> Option<&str> {
     }
     None
 }
-/// The marker of a block line: three or more colons, then a space or the end.
 fn fence(line: &str) -> Option<&str> {
     let colons = line.len() - line.trim_start_matches(':').len();
     let rest = &line[colons..];
     (colons >= 3 && (rest.is_empty() || rest.starts_with(' '))).then(|| &line[..colons])
 }
 
-/// The blocks of the text, without blank lines around their text. Lines
-/// before the first marker are ignored.
 fn split(text: &str) -> Result<Vec<Block>, String> {
     let mut lines = text.lines().enumerate();
     let Some(fence) = lines
@@ -424,7 +403,6 @@ fn split(text: &str) -> Result<Vec<Block>, String> {
     blocks.last_mut().unwrap().text = text.join("\n").trim_matches('\n').into();
     Ok(blocks)
 }
-/// A marker line after its colons: kind, number, arguments, info.
 fn block(line: usize, rest: &str) -> Result<Block, String> {
     let fail = |what: String| Err(format!("line {line}: {what}"));
     let (name, mut rest) = word(rest);
@@ -475,15 +453,13 @@ fn block(line: usize, rest: &str) -> Result<Block, String> {
         line,
     })
 }
-/// The first word of `text`, and the text after it.
 fn word(text: &str) -> (&str, &str) {
     let text = text.trim_start();
     let (word, rest) = text.split_once(' ').unwrap_or((text, ""));
     (word, rest.trim_start())
 }
-/// Whether `next` continues the message that `head` starts and `last` ends:
-/// a file without a number under a user or result block, or, with no number
-/// or the head's, a later part of a reply.
+/// Tells whether `next` continues the message `head` starts and `last` ends: a file with no
+/// number under a user or result block, or a later part of a reply.
 fn joins(head: &Block, last: &Block, next: &Block) -> bool {
     if next.kind == Kind::File {
         return next.number.is_none() && matches!(head.kind, Kind::User | Kind::Result);
@@ -506,7 +482,6 @@ struct Builder<'a> {
     edit: Edit,
 }
 impl Builder<'_> {
-    /// The entry for one message's blocks.
     fn message(&mut self, blocks: &[Block]) -> Result<Entry, String> {
         let head = &blocks[0];
         let line = head.line;
@@ -574,8 +549,7 @@ impl Builder<'_> {
             _ => Ok(Entry::New(Box::new(message))),
         }
     }
-    /// A result answers the oldest call without one. One that only lost its
-    /// file keeps its result, and says the user removed it.
+    /// A result that only lost its file keeps its result, and says the user removed it.
     fn result(
         &mut self,
         blocks: &[Block],
@@ -633,9 +607,8 @@ impl Builder<'_> {
             }
         })
     }
-    /// The files under a user or result block. A kept one names its
-    /// `sha256`, which must be a file of the message it follows; a new one,
-    /// under a user block only, is a path.
+    /// Reads the files under a user or result block: a kept one names its `sha256`, which must be
+    /// a file of the message it follows, and a new one, under a user block only, is a path.
     fn files(
         &mut self,
         blocks: &[Block],
@@ -689,9 +662,9 @@ impl Builder<'_> {
         for block in blocks {
             match block.kind {
                 Kind::Reasoning => {
-                    // Thinking kept as it was stays byte for byte, so its
-                    // seal still goes back; changed, the seal no longer
-                    // says it, and goes back only if the change is undone.
+                    // Thinking kept as it was goes back byte for byte, so its seal still holds;
+                    // changed, the seal no longer says it, and goes back only if the change is
+                    // undone.
                     let reasoning = original.and_then(|m| m.reasoning.as_deref());
                     message.reasoning = match norm(reasoning.unwrap_or("")) == norm(&block.text) {
                         true => reasoning.map(Into::into),
@@ -719,8 +692,8 @@ impl Builder<'_> {
         message.tool_calls = calls;
         Ok(message)
     }
-    /// Existing IDs survive edits; explicit call_id permits authored reuse or
-    /// rebinding. Only a brand-new block without an ID receives a fresh name.
+    /// Existing IDs survive edits; explicit call_id permits authored reuse or rebinding. Only a
+    /// brand-new block without an ID receives a fresh name.
     fn call(&mut self, block: &Block, original: Option<&str>) -> Result<Call, String> {
         let line = block.line;
         let mut args = block.args.clone();
@@ -804,7 +777,6 @@ mod tests {
     fn chat(text: &str, messages: &[Message]) -> Result<Edit, String> {
         parse(text, messages, &mut |_| Err("no".into()))
     }
-    /// The new message at `n` of what `text` reads back as.
     fn made(text: &str, messages: &[Message], n: usize) -> Message {
         new_at(chat(text, messages).unwrap(), n)
     }
@@ -823,7 +795,6 @@ mod tests {
             })
             .collect()
     }
-    /// Each of `cases` fails to read back, saying its problem.
     fn fails(cases: impl IntoIterator<Item = (String, &'static str)>, messages: &[Message]) {
         for (text, problem) in cases {
             assert_eq!(chat(&text, messages).unwrap_err(), problem, "{text}");
@@ -865,7 +836,6 @@ mod tests {
         let bare = "::: mcp {\"call_id\":\"c2\",\"server\":\"git\"}\n\n";
         assert!(text.contains(bare), "{text}");
         assert_eq!(chat(&text, &messages).unwrap().entries, None);
-        // Changed arguments make a new mcp call.
         let reply = made(&text.replace("\"n\": 1", "\"n\": 2"), &messages, 2);
         let call = &reply.tool_calls[0];
         assert_eq!(call.function.name, "mcp");
@@ -874,7 +844,6 @@ mod tests {
         assert_eq!(arguments, changed);
         let server = &reply.tool_calls[1].function.arguments;
         assert_eq!(server, r#"{"server":"git"}"#);
-        // Text that is not an object, or arguments without a tool, fail.
         let untooled = "line 13: the mcp arguments are not valid: arguments need a tool to call: give tool too";
         let unparsed = "line 13: an mcp block's text is its arguments, a JSON object";
         let cases = [
@@ -894,7 +863,6 @@ mod tests {
         let edit = chat(&text, &messages).unwrap();
         assert_eq!((edit.entries, edit.instructions), (None, None));
         assert_eq!(edit.prompt, "next\nline");
-        // The instructions are the system block's text.
         let edit = chat(&text.replace("be brief", "be long"), &messages).unwrap();
         let instructions = Some("be long\n".to_owned());
         let read = (edit.entries, edit.instructions, edit.changed);
@@ -913,13 +881,11 @@ mod tests {
         let edit = chat(&whole().replace("\nhi\n", "\nhello\n"), &messages).unwrap();
         assert_eq!(entries(&edit), ["0", "hello", "2", "3", "4"]);
         assert_eq!(counts(&edit), (1, 0, 0));
-        // A changed result is the user's; its output file stays.
         let result = made(&whole().replace("\na\n", "\nb\n"), &messages, 3);
         assert_eq!(result.tool_call_id.as_deref(), Some("c1"));
         let result = result.result.unwrap();
         assert_eq!(result.status, Status::Edited);
         assert_eq!(result.artifact.as_deref(), Some("tool-0.bin"));
-        // Removing the last reply; adding a reply with a call and its result.
         let text = render(&messages[..4], "").replace(":::: prompt\n\n", "")
             + ":::: assistant\nagain\n:::: shell\npwd\n:::: result\nexit 0\n:::: prompt\n";
         let edit = chat(&text, &messages).unwrap();
@@ -935,7 +901,6 @@ mod tests {
         let edit = chat(&whole().replace(":::: prompt", called), &messages).unwrap();
         assert_eq!(entries(&edit), ["0", "1", "2", "3", "done", "exit 0"]);
         assert_eq!(counts(&edit), (1, 1, 0));
-        // A changed reply retains IDs; an unchanged result retains its occurrence.
         let edit = chat(&whole().replace("Looking.", "Look."), &messages).unwrap();
         assert_eq!(edit.entries.as_ref().unwrap()[3], Entry::Keep(3));
         assert_eq!(new_at(edit, 2).tool_calls[0].id, "c1");
@@ -974,13 +939,11 @@ mod tests {
         assert_eq!((tool.files.len(), &tool.result), (0, &messages[3].result));
         let removed = "exit 0\nremoved by the user: image/png 3x2, 2 KiB\n\na\n";
         assert_eq!(tool.content.as_deref(), Some(removed));
-        // Added under a user block, beside the one it had.
         let more = user.clone() + ":::: file\nshot.png\n";
         let edit = parse(&text.replace(&user, &more), &messages, &mut attach);
         let prompt = new_at(edit.unwrap(), 1);
         assert_eq!(prompt.files, [given, file('c', Some("shot.png"))]);
         assert_eq!(added, ["shot.png"]);
-        // A user block may hold only files.
         let bare = text.replace(&user, &user.replacen("hi\n", "", 1));
         let prompt = made(&bare, &messages, 1);
         let read = (prompt.content.as_deref(), &prompt.files[..]);
@@ -1027,8 +990,8 @@ mod tests {
     fn mistakes_are_explained_with_their_line() {
         let messages = conversation();
         let text = render(&messages, "");
-        // Each row: the text replaced, its replacement (`⏎` a newline), and
-        // the problem the parse names.
+        // Each row: the text replaced, its replacement (`⏎` a newline), and the problem the parse
+        // names.
         let table = r#"be brief| |line 1: the system block is empty
             :::: user 1|:::: user 9|line 4: there is no message 9
             :::: user 1|:::: note 1|line 4: unknown block kind "note"
@@ -1075,7 +1038,6 @@ mod tests {
         let edit = chat(&text, &messages).unwrap();
         assert_eq!((edit.entries, edit.prompt.as_str()), (None, tricky));
     }
-    /// A reply whose reasoning a `wire` seal of `output` carries.
     fn sealed(wire: Wire, output: Vec<Value>) -> Message {
         let mut reply = Message::text(Role::Assistant, "answer".into());
         reply.reasoning = Some("plan\n".into());
@@ -1109,7 +1071,6 @@ mod tests {
         let text = render(&messages, "");
         let hidden = "::: thinking 4 -- hidden by the provider\n";
         assert!(text.contains("::: thinking 2\nplan\n") && text.contains(hidden));
-        // New text keeps the thinking as it was, and the seal's reasoning.
         let changed = made(&text.replace("\nanswer\n", "\nbetter\n"), &messages, 2);
         assert_eq!(changed.reasoning.as_deref(), Some("plan\n"));
         let kept = changed.provider_state.as_ref().unwrap();
@@ -1122,16 +1083,13 @@ mod tests {
         let changed = made(&text.replace("\nplan\n", "\nother\n"), &messages, 2);
         assert_eq!(changed.reasoning.as_deref(), Some("other"));
         assert_eq!(changed.provider_state.as_ref().unwrap().output.len(), 1);
-        // Thinking written into the hidden block is the reply's own.
         let written = format!("{hidden}mine\n");
         let changed = made(&text.replace(hidden, &written), &messages, 4);
         assert_eq!(changed.reasoning.as_deref(), Some("mine"));
         assert!(changed.provider_state.is_some());
-        // Deleted, the thinking and its seal go.
         let changed = made(&text.replace("::: thinking 2\nplan\n", ""), &messages, 2);
         assert_eq!((changed.reasoning, changed.provider_state), (None, None));
         assert_eq!(changed.content.as_deref(), Some("answer"));
-        // Blank, it is none.
         let changed = made(&text.replace("\nplan\n", "\n \n"), &messages, 2);
         assert_eq!(changed.reasoning, None);
         // Thinking may be written into any reply.
@@ -1217,8 +1175,8 @@ mod tests {
             assert_eq!(edit.prompt, prompt.trim_matches('\n'));
         });
     }
-    /// Whatever the user makes of the text, it reads back as a valid
-    /// conversation or as a plain error, never a panic.
+    /// Whatever the user makes of the text, it reads back as a valid conversation or as a plain
+    /// error, never a panic.
     #[test]
     fn edited_text_reads_back_valid_or_fails() {
         let kinds = ["user", "assistant", "thinking", "shell", "result", "user 1"];

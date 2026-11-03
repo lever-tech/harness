@@ -20,7 +20,6 @@ use serde_json::{Map, Value, json};
 #[derive(Default)]
 pub struct Decoder {
     started: bool,
-    /// The content blocks as recorded, built from their deltas.
     blocks: Vec<Value>,
     /// The block streaming, by index.
     open: Option<usize>,
@@ -242,7 +241,6 @@ impl Decoder {
         };
         self.add(index, key, text(delta, name)?)
     }
-    /// Appends `piece` to the `key` of block `index`, and to what is shown.
     fn add(&mut self, index: usize, key: &str, piece: &str) -> Result<()> {
         if piece.len() > REPLAY_LIMIT - self.retained {
             return Err(Error::new("ResponseLimit"));
@@ -613,7 +611,6 @@ mod tests {
         let prompt = include_str!("../../../config/src/prompts/shell.md");
         vec![conversation::shell_schema(prompt, 60, &[])]
     }
-    /// `values` as named SSE events.
     fn stream(values: &[Value]) -> String {
         let event = |value: &Value| {
             format!(
@@ -638,7 +635,6 @@ mod tests {
         let result = conversation::ToolResult::new(conversation::Status::Exited);
         Message::tool(id.into(), result, text.into())
     }
-    /// `messages` to model `m` with an 8-token cap, with `png()` stored.
     fn send_png(messages: &[Message]) -> Result<Request> {
         let mut urls = Urls::default();
         urls.insert(png().sha256, "data:image/png;base64,AAAA".into());
@@ -649,7 +645,6 @@ mod tests {
         };
         request(&to, tool(), messages, &mut urls, lh_testkit::sha256)
     }
-    /// `messages` sent as a turn does, with an hour's cache.
     fn sent(messages: &[Message]) -> Request {
         send(messages, CacheTtl::OneHour).unwrap()
     }

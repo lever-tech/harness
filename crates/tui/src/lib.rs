@@ -1,5 +1,5 @@
-//! The terminal UI, on the alternate screen: the transcript from the top down,
-//! and the input with the status line under its last row.
+//! The UI draws on the alternate screen: the transcript from the top down, the input and its
+//! status line under the last row.
 #![cfg(unix)]
 #![deny(
     unreachable_pub,
@@ -69,26 +69,22 @@ use std::{
 use terminal::{Temp, Terminal, program, restore};
 use worker::{Message, Worker};
 
-/// Where a thread other than the UI's panicked, for after the terminal is
-/// restored.
+/// Where a thread other than the UI's panicked, for once the terminal is restored.
 static PANICKED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
-/// How often a view looks whether another process still holds the turn it
-/// follows: nothing tells it.
+/// How often a view checks whether another process still holds the turn it follows: nothing tells
+/// it.
 const FOLLOW: Duration = Duration::from_millis(250);
-/// How often a view whose runtime went away tries a new one.
 const RETRY: Duration = Duration::from_secs(1);
 const FRAME_INTERVAL: Duration = Duration::from_nanos(16_666_667);
 
-/// The rows the log's `[begin, end)` slice builds, and the offset they began
-/// at, or `None` when the slice holds no message and shows nothing.
+/// Returns the rows the log's `[begin, end)` slice builds and the offset they began at, or `None`
+/// when the slice holds no message.
 ///
-/// A slice starts at a message: folded from anywhere else, its first row would
-/// be built differently than the whole log's fold builds it, a fence, a list,
-/// or a table carrying over the cut. The rows before that message are read and
-/// dropped. The blank row a message puts before it belongs to the slice it
-/// opens, and reaches back over the one before it, so two slices meet with the
-/// one blank row a whole fold leaves.
+/// A slice starts at a message: folded elsewhere, its first row would differ from the whole log's
+/// fold (a fence, a list or a table carrying over the cut), so the rows before it are read and
+/// dropped. A message's blank row belongs to the slice it opens and reaches back over the one
+/// before it, so two slices meet with the one blank row a whole fold leaves.
 #[cfg(test)]
 fn backfilled(
     path: &Path,
@@ -127,7 +123,6 @@ const CTRL_C: Key = Key {
 
 use lh_host::client::FrameDraft as Reframe;
 
-/// A session checked and read, ready to become the current one.
 struct Opened {
     cfg: Config,
     path: PathBuf,
@@ -144,54 +139,52 @@ struct Ui<'a> {
     cfg: Config,
     config_path: &'a Path,
     sessions: &'a Path,
-    /// The session's name. Like the profile and effort, it is a setting:
-    /// recorded in the log, never sent.
+    /// The session's name. Like the profile and effort, it is a setting: recorded in the log,
+    /// never sent.
     name: Option<String>,
-    /// The settings as last recorded or taken from the log: what differs
-    /// now is the user's change here, still to be recorded.
+    /// The settings as last recorded or taken from the log: what differs now is this view's
+    /// change, still to be recorded.
     settled: Option<Settings>,
     settings_dirty: bool,
-    /// Questions that came while the terminal was lent: asked once it is
-    /// back, unless resolved or their run finished meanwhile.
+    /// Questions that came while the terminal was lent: asked once it is back, unless resolved
+    /// or their run ended meanwhile.
     asked: Vec<lh_core::authority::Question>,
     /// What the user changed here in the frame, still to be recorded.
     reframe: Reframe,
-    /// Instructions edited with ctrl-g, here or in another view: this
-    /// session's own until it applies the config or another opens.
+    /// Instructions edited with ctrl-g, here or in another view: this session's own until it
+    /// applies the config or another opens.
     instructions: Option<String>,
-    /// The shell the session's commands run through, once `/shell` changed
-    /// it from the header's.
+    /// The shell the session's commands run through, once `/shell` changed it from the
+    /// header's.
     launcher: Option<Argv>,
     header_launcher: Option<Argv>,
     path: PathBuf,
     /// The log could not be read whole. Noted once; reads go on each tick.
     lost: bool,
     completed: Option<u64>,
-    /// How many messages about the log's content this view applied: tests
-    /// read it to tell a reader that took something from one that did not.
+    /// How many messages about the log's content this view applied: tests tell a reader that
+    /// took something from one that did not.
     #[cfg(test)]
     taken: usize,
     state: State,
     worker: Option<Worker>,
-    /// Survives worker/socket replacement and session switching. Never evict
-    /// unconfirmed receipt identities merely because another view holds them.
+    /// Survives worker/socket replacement and session switching. Never evict unconfirmed
+    /// receipt identities because another view holds them.
     applied_recovery: Vec<(PathBuf, lh_core::authority::Receipt)>,
-    /// What the loop sleeps on beside its keys: the worker pokes it once it
-    /// posted what changed, and a resize pokes it too.
+    /// What the loop sleeps on beside its keys: the worker pokes it once it posted what
+    /// changed, a resize too.
     wake: Arc<Wake>,
-    /// The log length this view showed when its runtime went away, and when
-    /// it next tries a new one.
+    /// The log length this view showed when its runtime went away, and when it next tries a new
+    /// one.
     detached: Option<(u64, Instant)>,
     /// The first `open` is the startup line on stdout; later ones are notes.
     opened: bool,
     clock: Clock,
-    /// What NO_COLOR and COLORTERM ask, read once as the UI starts.
     env: palette::Env,
 }
 
-/// `cfg.effort`, if any, is kept across profile switches; `name` is the one
-/// given on the command line, recorded as the session opens (or as it is
-/// created, if it does not exist yet); `prompt` is sent as the UI starts, as
+/// `cfg.effort`, if any, survives profile switches; `name` is the command line's, recorded as the
+/// session opens (or at creation, if it does not exist yet); `prompt` is sent as the UI starts, as
 /// if typed.
 pub fn run(
     configuration: impl FnOnce() -> Result<(Config, Option<lh_host::client::Inspection>)> + Send,
@@ -202,10 +195,10 @@ pub fn run(
     prompt: Option<String>,
     clock: Clock,
 ) -> Result<()> {
-    // The hook is process-wide; this executable owns its UI. A panic on the
-    // UI's own thread restores the terminal and names where it happened. One
-    // on another thread leaves the UI running: its joiner fails by name, and
-    // the place is printed once the terminal is back.
+    // The hook is process-wide; this executable owns its UI. A panic on the UI's own
+    // thread restores the terminal and names where it happened. One on another thread
+    // leaves the UI running: its joiner fails by name, and the place is printed once
+    // the terminal is back.
     std::panic::set_hook(Box::new(|info| {
         let place = info
             .location()
@@ -236,8 +229,8 @@ pub fn run(
             drop(inspection);
             Ok(ui)
         });
-        // Config/session validation and runtime connection overlap the first
-        // frame. No model work or session append is performed by this screen.
+        // Config/session validation and runtime connection overlap the first frame. No
+        // model work or session append happens on this screen.
         let mut term = Terminal::enter(
             palette::Env::from_env().colors(&lh_core::color::Colors::default(), ""),
         )?;
@@ -271,9 +264,8 @@ pub fn run(
     result?;
     summary
 }
-/// A file the user adds in the editor: `path` from `cwd`, checked as a view
-/// call's stdout is, stored in the session at `session`, and named by its
-/// base name.
+/// Attaches a file the user adds in the editor, given as `path` from `cwd`: checked as a view
+/// call's stdout is, stored at `session`, and named by its base name.
 fn attach(
     path: &str,
     cwd: &Path,
@@ -295,10 +287,9 @@ fn attach(
     stored.map_err(|error| format!("{path}: {} while storing it", error.name()))?;
     Ok(media)
 }
-/// The item to step to among `open`, the sessions that run or finished
-/// unseen, from `here`, the one this view shows: the next, or the one before,
-/// wrapping round. `None` when that is the only such session, and the first or
-/// the last when this view shows none of them.
+/// Returns the item to step to among `open`, the sessions that run or finished unseen, from `here`,
+/// the one shown: the next, or the one before, wrapping round. It is `None` when that is the only
+/// one, and the first or the last when none is shown.
 fn stepped(open: &[usize], here: Option<usize>, back: bool) -> Option<usize> {
     let Some(at) = here.and_then(|here| open.iter().position(|&index| index == here)) else {
         return Some(match back {
@@ -313,7 +304,7 @@ fn stepped(open: &[usize], here: Option<usize>, back: bool) -> Option<usize> {
     (step != at).then_some(open[step])
 }
 
-/// `note`, then what it does to the provider's cache, if anything.
+/// Puts `note` first, then what the change does to the provider's cache, if any.
 fn noted(note: String, cache: Option<String>) -> String {
     match cache {
         Some(cache) => format!("{note}; {cache}"),
@@ -321,7 +312,7 @@ fn noted(note: String, cache: Option<String>) -> String {
     }
 }
 
-/// Join complete source pieces and hard code lines, never a clipped prefix.
+/// Joins complete source pieces and hard code lines; a clipped prefix gives no text.
 fn fence_text(body: &[lh_front::line::Row], at: usize) -> Option<String> {
     use lh_front::line::RowKind;
     let start = (0..=at)
@@ -358,7 +349,6 @@ fn fence_text(body: &[lh_front::line::Row], at: usize) -> Option<String> {
 }
 
 impl<'a> Ui<'a> {
-    /// The runtime worker this UI is attached to.
     fn worker(&self) -> Result<&Worker> {
         self.worker.as_ref().ok_or(Error::new("RuntimeUnavailable"))
     }
@@ -392,24 +382,18 @@ impl<'a> Ui<'a> {
             clock,
         })
     }
-    /// Make `cfg` the config, with the keys it binds.
     fn use_config(&mut self, mut cfg: Config) {
-        // A config read again keeps this process's `--auto`: only the user
-        // who passed it can lift it. The shell is the session's, not the
-        // file's.
+        // A config read again keeps this process's `--auto`: only the user who passed it
+        // can lift it. The shell is the session's, not the file's.
         cfg.auto = self.cfg.auto;
         cfg.shell = self.cfg.shell.take();
         Self::bound(&mut self.state, &cfg);
         self.cfg = cfg;
     }
-    /// The keys this view answers to and the other names its commands
-    /// answer to: the config's own, read once it changes.
     fn bound(state: &mut State, cfg: &Config) {
         state.keys = cfg.ui.keys.clone();
         state.core.aliases = cfg.ui.commands.clone();
     }
-    /// What the banner and the status line show of this session: its name,
-    /// the profile facts, and the launcher its commands run through.
     fn meta(&self) -> (Meta, Host) {
         let meta = view::banner(
             &self.cfg,
@@ -420,8 +404,8 @@ impl<'a> Ui<'a> {
         );
         let host = Host {
             snippets: self.cfg.ui.snippets.clone(),
-            // Local files a prompt names resolve against lh's own directory,
-            // which is the one a spawned command inherits.
+            // Local files a prompt names resolve against lh's own directory, the one a
+            // spawned command inherits.
             cwd: std::env::current_dir().unwrap_or_default(),
             home: std::env::var_os("HOME").map(PathBuf::from),
             // Set by tmux itself in every pane it runs.
@@ -429,8 +413,7 @@ impl<'a> Ui<'a> {
         };
         (meta, host)
     }
-    /// The command that reopens this session; it keeps its own profile and
-    /// model.
+    /// Builds the command that reopens this session, which keeps its own profile and model.
     fn resume_command(&self, default_config: &Path) -> String {
         let mut words = vec!["lh".to_owned()];
         if self.config_path != default_config {
@@ -441,9 +424,8 @@ impl<'a> Ui<'a> {
         words.push(format!("--session {}", lh_core::text::shell_word(&session)));
         words.join(" ")
     }
-    /// The config's colors as this terminal draws them, with this session's
-    /// accent from its pool: the session's id is the seed, so the color is
-    /// the same in every view and every rerun.
+    /// Draws the config's colors as this terminal shows them, with this session's accent from
+    /// its pool: its id is the seed, so the color is the same in every view and every rerun.
     fn colors(&self) -> Drawn {
         self.env.colors(&self.cfg.ui.colors, &self.state.meta.id)
     }
@@ -458,9 +440,9 @@ impl<'a> Ui<'a> {
         drop(term);
         result
     }
-    /// Read the log older than the rows the view kept, fold it into rows the
-    /// way a replay would, and put them in front of the ones it has, so
-    /// scrolling back reaches the session's first row (D19).
+    /// Reads the log older than the rows kept, folds it into rows as a replay would,
+    /// and puts them before the ones it has, so scrolling back reaches the session's
+    /// first row.
     fn backfill(&mut self) -> Result<()> {
         let worker = self.worker()?;
         match self.state.page_owner(&worker.owner(), false) {
@@ -473,15 +455,15 @@ impl<'a> Ui<'a> {
             Ok(false) => Err(Error::new("ProjectionHead")),
         }
     }
-    /// Show the log's newest records again, as a replay does, which is how a
-    /// new width finds the rows it reflowed.
+    /// Shows the log's newest records again, as a replay does: how a new width finds the rows
+    /// it reflowed.
     fn relaid(&mut self) -> Result<()> {
         self.state.local.wrap_width = 0;
         self.state.local.repaint = true;
         Ok(())
     }
-    /// A resize moves the rows a reflow put elsewhere; the next draw writes
-    /// every row again at the new width.
+    /// A resize moves the rows a reflow put elsewhere; the next draw writes every row again at
+    /// the new width.
     fn resized(&mut self, term: &mut Terminal) -> Result<bool> {
         if !term.resized()? {
             return Ok(false);
@@ -495,18 +477,18 @@ impl<'a> Ui<'a> {
         let mut dirty = true;
         // The running turn's seconds and spinner step, redrawn as either changes.
         let mut tick = None;
-        // Rendering follows physical display time; LH_CLOCK controls model
-        // and spinner policy, but must not freeze repaint after a key arrives.
+        // Rendering follows physical display time; LH_CLOCK controls model and spinner
+        // policy, but must not freeze repaint after a key arrives.
         let frame_clock = Clock::default();
         let mut next_frame = frame_clock.now();
         loop {
             cancel::check(&cancel::CANCELLED)?;
-            // The rows this tick adds began at the log length it read from:
-            // a read back continues where the oldest of them started.
+            // The rows this tick adds began at the log length it read from: a read back
+            // continues where the oldest of them started.
             dirty |= self.drain(Some(term))?;
             dirty |= self.released();
-            // A change the turn deferred applies as soon as this view learns
-            // the turn is over, whatever ended it.
+            // A change the turn deferred applies as soon as this view learns the turn
+            // is over, whatever ended it.
             if !self.working() {
                 self.settle();
             }
@@ -554,8 +536,8 @@ impl<'a> Ui<'a> {
                     // A question that waits takes a key or a paste first; what
                     // it does not take goes where it would without one.
                     Input::Key(_) | Input::Paste(_) => self.state.press(&input, self.clock.now()),
-                    // A drag holds the cells it crossed: the selection a press
-                    // on a row with no target began.
+                    // A drag holds the cells it crossed: the selection a press on a row with no
+                    // target began.
                     Input::Mouse(mouse) if mouse.code == Code::Drag => {
                         self.state.local.drag(&mouse);
                         Action::None
@@ -623,8 +605,8 @@ impl<'a> Ui<'a> {
         let origin = body[at].origin;
         let complete = fence_text(body, at);
         let text = complete.map(Ok).unwrap_or_else(|| -> Result<String> {
-            // A clipped code block comes from one bounded owner record. Replay
-            // only that source for copying, not the log or another History.
+            // A clipped code block comes from one bounded owner record. Replay only
+            // that source for copying, not the log or another History.
             let origin = origin.ok_or(Error::new("ProjectionHead"))?;
             let (revision, _, _) = self
                 .state
@@ -659,8 +641,8 @@ impl<'a> Ui<'a> {
         }
         true
     }
-    /// Apply once per full durable identity, independently of transport and
-    /// delivery generation. Failed acknowledgments never undo this record.
+    /// Applies each recovered prompt once per full durable identity, independently of transport
+    /// and delivery generation. Failed acknowledgments never undo this record.
     fn recover(&mut self, returned: &[lh_core::authority::Returned]) -> Result<Option<u64>> {
         let Some(first) = returned.first() else {
             return Ok(None);
@@ -690,7 +672,7 @@ impl<'a> Ui<'a> {
         );
         Ok(Some(generation))
     }
-    /// Do what a key asked for. True to exit.
+    /// Does what a key asked for; true means exit.
     fn act(&mut self, action: Action, term: &mut Terminal) -> Result<bool> {
         match action {
             Action::None => {}
@@ -792,10 +774,9 @@ impl<'a> Ui<'a> {
         }
         Ok(false)
     }
-    /// What the executable snippet at `path` prints: run locally, never
-    /// through the session's shell, in lh's own directory with the commands'
-    /// variables and time limit.
-    /// A turn goes on meanwhile; Ctrl-C stops the snippet.
+    /// Returns what the executable snippet at `path` prints: it runs locally, never
+    /// through the session's shell, in lh's own directory with the commands' variables
+    /// and time limit. A turn goes on meanwhile, and Ctrl-C stops it.
     fn output(&mut self, path: &Path, limit: usize, term: &mut Terminal) -> Result<Vec<u8>> {
         let cfg = self.cfg.clone();
         let (flag, clock) = (&cancel::Flag::new(false), self.clock.clone());
@@ -842,8 +823,8 @@ impl<'a> Ui<'a> {
             fault.map_or(output, Err)
         })
     }
-    /// Wait a little for the reader and fold what it posted, with nothing
-    /// painted. False when there is no reader to wait for.
+    /// Waits a little for the reader and folds what it posted, with nothing painted. It is
+    /// false when there is no reader to wait for.
     fn follow_lent(&mut self) -> Result<bool> {
         let Some(worker) = self.worker.as_mut() else {
             // Only an interrupt cuts the wait short, and the caller reads it.
@@ -871,9 +852,8 @@ impl<'a> Ui<'a> {
         self.state.since = Some(self.clock.moment_at(worker.started));
         Ok(())
     }
-    /// Read the config again before a turn: what it says applies at once,
-    /// but for the frame, which stays the session's until applied. One that
-    /// cannot be read leaves the last.
+    /// Reads the config again before a turn: what it says applies at once, but for the frame,
+    /// which stays the session's until applied. One that cannot be read leaves the last.
     fn refresh(&mut self) {
         let fresh = Config::load(self.config_path, Some(&self.cfg.name))
             .and_then(|cfg| view::continued(cfg, self.cfg.effort));
@@ -908,20 +888,19 @@ impl<'a> Ui<'a> {
         }
         // Presentation remains until the owner resolves the exact question.
     }
-    /// Note that a message about the log's content was applied: tests read
-    /// it to tell a reader that took something from one that did not.
+    /// Notes that a message about the log's content was applied: tests tell a reader that took
+    /// something from one that did not.
     fn took(&mut self) {
         #[cfg(test)]
         {
             self.taken += 1;
         }
     }
-    /// Fold one covered record/live event; return whether an Edit needs a new seed.
+    /// Folds one covered record or live event, and says whether an edit needs a new seed.
     fn recorded(&mut self, line: worker::Seen) -> bool {
         let mut reload = false;
-        // What this view already showed is not shown twice: a
-        // record it replayed itself, a line another read applied,
-        // or live lines read again from their start.
+        // What this view already showed is not shown twice: a record it replayed itself, a
+        // line another read applied, or live lines read again from their start.
         let seen = self.worker.as_ref().map_or(0, Worker::seen);
         let record = matches!(line.event, lh_core::event::Event::Record(_));
         if !line.after(seen) {
@@ -933,10 +912,10 @@ impl<'a> Ui<'a> {
         if matches!(&event, lh_core::event::Event::Record(Record::Done { .. })) {
             self.completed = end;
         }
-        // Another view's settings are news only while this view
-        // has none of its own waiting: its own goes over the log
-        // as it records it. While a turn of this view runs, the
-        // log's ones are older than what it records as it ends.
+        // Another view's settings are news only while this view has none
+        // waiting: its own goes over the log as it records it. During a
+        // turn here, the log's ones are older than what it records as it
+        // ends.
         if let lh_core::event::Event::Record(Record::Settings(settings)) = &event {
             let settings = settings.clone();
             if self.working() {
@@ -952,10 +931,9 @@ impl<'a> Ui<'a> {
         {
             self.take_frame(frame);
         }
-        // An edit another view made replaces the conversation:
-        // read the log whole, and replace the rows instead of
-        // adding to them. An edit of this view's own turn — a
-        // compaction — keeps the rows it shows.
+        // An edit another view made replaces the conversation: read the log
+        // whole and replace the rows, not add to them. An edit of this
+        // view's own turn — a compaction — keeps the rows it shows.
         if matches!(event, lh_core::event::Event::Record(Record::Edit { .. })) {
             if !self.working() {
                 reload = true;
@@ -972,7 +950,7 @@ impl<'a> Ui<'a> {
         }
         reload
     }
-    /// Apply the worker batch; questions wait while the terminal is lent.
+    /// Applies the worker batch; questions wait while the terminal is lent.
     fn drain(&mut self, mut term: Option<&mut Terminal>) -> Result<bool> {
         let mut changed = false;
         if term.is_some() {
@@ -981,9 +959,8 @@ impl<'a> Ui<'a> {
                 changed = true;
             }
         }
-        // An edit or a gap replaces the conversation. Read whole once the
-        // lines this batch carried are applied, so a note they hold is not
-        // lost to the replay.
+        // An edit or a gap replaces the conversation. Read whole once the lines this batch
+        // carried are applied, so a note they hold is not lost to the replay.
         let mut reload = false;
         for taken in 0.. {
             if taken == 64 {
@@ -1026,14 +1003,14 @@ impl<'a> Ui<'a> {
                     if let Some(worker) = &self.worker
                         && let Err(error) = worker.acknowledge(generation)
                     {
-                        // Application is already recorded. Repeated offers
-                        // retry only the acknowledgment, never insert twice.
+                        // Application is already recorded. Repeated offers retry only the
+                        // acknowledgment, never insert twice.
                         self.state.fail(&error);
                     }
                 }
                 Message::Observed(run, through, epoch) => {
-                    // Bookkeeping only: what runs is drawn from the records
-                    // and from this view's own start.
+                    // Bookkeeping only: what runs is drawn from the records and from this view's
+                    // own start.
                     if let Some(worker) = &mut self.worker {
                         worker.observe(run, epoch);
                         self.state.view.apply(lh_core::AuthorityEvent::Control {
@@ -1052,8 +1029,8 @@ impl<'a> Ui<'a> {
                 Message::Finished(failure) => {
                     self.took();
                     self.asked.retain(|question| question.run != failure.run);
-                    // The authority finished this run: a poll that predates
-                    // our own admission must not leave it as the target.
+                    // The authority finished this run: a poll that predates our
+                    // own admission must not leave it as the target.
                     if let Some(worker) = &mut self.worker {
                         worker.finished(failure.run);
                     }
@@ -1077,8 +1054,8 @@ impl<'a> Ui<'a> {
                     }
                 }
                 Message::Spending(total, agents) => {
-                    // The same counts and children are no news: a view that
-                    // is told them again has nothing to redraw.
+                    // The same counts and children are no news: a view told
+                    // them again has nothing to redraw.
                     if self.state.children == total && self.state.agents == agents {
                         continue;
                     }
@@ -1117,9 +1094,8 @@ impl<'a> Ui<'a> {
         }
         Ok(changed)
     }
-    /// Put the run's question to the user, unless a stop of that run came
-    /// first; keys typed before it flooded in are not its answer. Children a
-    /// stopped run waits for still ask.
+    /// Puts the run's question to the user, unless a stop of that run came first; keys typed
+    /// before it flooded in are not its answer. Children a stopped run waits for still ask.
     fn ask(&mut self, question: lh_core::authority::Question) {
         let Some(active) = self.worker.as_ref() else {
             return;
@@ -1129,8 +1105,8 @@ impl<'a> Ui<'a> {
         }
         self.state.ask_display(question, self.clock.now());
     }
-    /// Run a `/` command, `confirmed` once its cost was asked about. True to
-    /// exit. Failures show in the status line.
+    /// Runs a `/` command, `confirmed` once its cost was asked about. It is true to exit, and
+    /// failures show in the status line.
     fn run(&mut self, command: Command, confirmed: bool, term: &mut Terminal) -> bool {
         if command.name == "q" {
             return true;
@@ -1176,10 +1152,10 @@ impl<'a> Ui<'a> {
         }
         Ok(())
     }
-    /// What `/name text` picks: the choice whose value it is, else the one
-    /// choice it matches. `run` acts on it; else it goes into the prompt.
-    /// Several, or none to fill in, open the list. Typed text that matches
-    /// none is acted on as it is: a hidden profile, an id in any case.
+    /// Picks what `/name text` names: the choice whose value it is, else the one choice
+    /// it matches. `run` acts on it; else it goes into the prompt. Several, or none to
+    /// fill in, open the list. Text matching none is acted on as it is: a hidden
+    /// profile, an id in any case.
     fn choose(&mut self, name: &'static str, text: &str, run: bool, confirmed: bool) -> Result<()> {
         // A typed count is the count, never a match in a prompt's text.
         if name == "rewind" && run && !text.is_empty() {
@@ -1208,7 +1184,7 @@ impl<'a> Ui<'a> {
             }
         }
     }
-    /// Act on `/name value`, `confirmed` once its cost was asked about.
+    /// Acts on `/name value`, `confirmed` once its cost was asked about.
     fn apply(&mut self, name: &'static str, value: &str, confirmed: bool) -> Result<()> {
         if name == "effort" {
             return self.set_effort(value);
@@ -1226,7 +1202,7 @@ impl<'a> Ui<'a> {
             }
         }
     }
-    /// Shared host facts, not a second native picker implementation.
+    /// Builds the choices with the shared front end, not a second native picker.
     fn choices(&mut self, name: &str) -> Result<Vec<Item>> {
         let client = self.worker.as_ref().map(Worker::owner);
         view::choices(
@@ -1238,8 +1214,8 @@ impl<'a> Ui<'a> {
             name,
         )
     }
-    /// The wire the next request goes to: the newest frame's, unless a whole
-    /// frame of the config is still to be recorded, or there is none yet.
+    /// Returns the wire the next request goes to: the newest frame's, unless a whole frame of
+    /// the config is still to be recorded, or there is none yet.
     fn sending_wire(&self) -> Result<Wire> {
         if self.reframe.whole || !self.path.exists() {
             return Ok(self.cfg.profile.wire);
@@ -1270,8 +1246,8 @@ impl<'a> Ui<'a> {
             .note(&noted(format!("effort {}", effort.label()), cache));
         Ok(())
     }
-    /// Name the session. It is a setting, so a rename changes no
-    /// conversation. Before the session exists it waits for the first turn.
+    /// Names the session. A name is a setting, so a rename changes no conversation, and before
+    /// the session exists it waits for the first turn.
     fn set_name(&mut self, name: Option<&str>) -> Result<()> {
         if let Some(name) = name
             && !lh_core::text::valid_label(name)
@@ -1289,15 +1265,14 @@ impl<'a> Ui<'a> {
         self.state.note(&note);
         Ok(())
     }
-    /// The settings as they are now.
     fn settings(&self) -> Settings {
         view::settings(&self.cfg, self.name.clone(), self.launcher.clone())
     }
-    /// Record the settings the user changed here, if any, and the frame
-    /// when the user changed what the model sees; another view's changes in
-    /// the log stay. A running turn records them as it ends, and a session
-    /// not created yet with its first turn. A log that cannot take them does
-    /// not stop the command; the status line says why.
+    /// Records the settings the user changed here, if any, and the frame when the user
+    /// changed what the model sees; another view's changes in the log stay. A running
+    /// turn records them as it ends; a session not yet created records them with its
+    /// first turn. A log that refuses them still runs the command, and the status line
+    /// says why.
     fn settle(&mut self) {
         if !self.settings_dirty && !self.reframe.pending() {
             return;
@@ -1308,8 +1283,8 @@ impl<'a> Ui<'a> {
             return;
         }
         let busy = self.working();
-        // A whole frame is an idle-only explicit operation; preserve its staged
-        // intent rather than defer it behind accepted work.
+        // A whole frame is an idle-only explicit operation; preserve its staged intent
+        // rather than defer it behind accepted work.
         if busy && (self.reframe.whole || self.reframe.instructions.is_some()) {
             return;
         }
@@ -1371,11 +1346,8 @@ impl<'a> Ui<'a> {
             Err(error) => Some(format!("cannot send: {}", error.name())),
         }
     }
-    /// A turn another view started, whose writer died: no `Done` comes, so
-    /// the log's own lock says it ended. True if that changed anything.
-    /// The runtime went away: what it ran is its own, and the turn on
-    /// screen ends here. The draft and the returned input stay; a new
-    /// runtime follows.
+    /// The runtime went away: what it ran is its own, and the turn on screen ends here. The
+    /// draft and the returned input stay; a new runtime follows.
     fn lost(&mut self, error: &Error) {
         self.state.view.invalidate_presentation();
         self.state.asking.clear();
@@ -1388,8 +1360,8 @@ impl<'a> Ui<'a> {
         self.state.message = "runtime lost \u{b7} reconnecting".into();
         self.detached = Some((seen, Clock::default().now()));
     }
-    /// Attach to a new runtime once a lost one is due another try: now,
-    /// then once a second while none answers. True once attached.
+    /// Attaches to a new runtime once a lost one is due another try: now, then once a second
+    /// while none answers. It is true once attached.
     fn reconnect(&mut self) -> bool {
         let Some((seen, due)) = self.detached else {
             return false;
@@ -1421,10 +1393,10 @@ impl<'a> Ui<'a> {
             }
         }
     }
-    /// How long the loop sleeps when no key, worker or resize wakes it:
-    /// until the spinner's next step while a turn shows its time, a little
-    /// while another process's turn is followed or a lost runtime is due
-    /// another try, and otherwise until something happens.
+    /// Returns how long the loop sleeps when no key, worker or resize wakes it: until
+    /// the spinner's next step while a turn shows its time, a little while another
+    /// process's turn is followed or a lost runtime is due another try, else until
+    /// something happens.
     fn sleep(&self) -> Option<Duration> {
         let spin = (self.state.agents.iter().any(|agent| agent.busy))
             .then_some(lh_front::state::SPIN)
@@ -1445,8 +1417,8 @@ impl<'a> Ui<'a> {
         }
         false
     }
-    /// This view's owner command wrote `range`, with nothing unread before
-    /// it: the rendered boundary may advance only across this exact interval.
+    /// This view's owner command wrote `range`, with nothing unread before it: the rendered
+    /// boundary may advance only across this exact interval.
     fn wrote(&mut self, range: std::ops::Range<u64>) {
         let Some(worker) = &self.worker else {
             return;
@@ -1454,12 +1426,12 @@ impl<'a> Ui<'a> {
         if worker.seen() == range.start && range.end > range.start {
             worker.rendered(Some(range.end));
         }
-        // Also release this view's in-flight watch for prompt rendering.
+        // Release this view's in-flight watch so the prompt renders.
         worker.wake();
     }
-    /// Read the log whole again: it no longer goes on from what was read, or
-    /// it began elsewhere. One that cannot be read is noted once, and the
-    /// length read so far kept, so a prompt is still checked against it.
+    /// Reads the log whole again, because it no longer goes on from what was read or it
+    /// began elsewhere. One that cannot be read is noted once, and the length read so
+    /// far kept, so a prompt is still checked against it.
     fn reload(&mut self) -> bool {
         self.reload_view(true)
     }
@@ -1502,9 +1474,9 @@ impl<'a> Ui<'a> {
             }
         }
     }
-    /// Take the settings another view of the session recorded: its name,
-    /// profile, and effort. One this view cannot take is noted,
-    /// and its own kept, but not recorded: the user did not change it.
+    /// Takes the settings another view recorded: its name, profile, and effort. One
+    /// this view cannot take is noted, and its own kept but not recorded: the user did
+    /// not change it.
     fn adopt_settings(&mut self, settings: Settings) {
         if !settings.differs(self.settled.as_ref()) {
             return;
@@ -1523,9 +1495,8 @@ impl<'a> Ui<'a> {
         }
         (self.state.meta, self.state.host) = self.meta();
     }
-    /// Take the instructions of a frame another view of the session
-    /// recorded: ones it edited with ctrl-g are this session's here too, so a
-    /// turn here does not call them a config change.
+    /// Takes the instructions of a frame another view recorded: ones it edited with ctrl-g are
+    /// this session's here too, so a turn here does not call them a config change.
     fn take_frame(&mut self, frame: &Frame) {
         let own = Config::load(self.config_path, Some(&self.cfg.name));
         let own = own.map(|cfg| cfg.prompts.instructions.clone());
@@ -1535,8 +1506,8 @@ impl<'a> Ui<'a> {
         };
         (self.cfg.prompts.instructions).clone_from(&frame.instructions);
     }
-    /// Drop the last `count` prompts and what followed them: an edit, like
-    /// one made with ctrl-g. The first of them returns to the prompt.
+    /// Drops the last `count` prompts and what followed them, as an edit like ctrl-g's does.
+    /// The first of them returns to the prompt.
     fn rewind(&mut self, count: usize) -> Result<()> {
         let worker = self.worker()?;
         let (written, prompt) = worker.owner().rewind(worker.seen(), count)?;
@@ -1551,16 +1522,15 @@ impl<'a> Ui<'a> {
         self.state.rewound(count, prompt);
         Ok(())
     }
-    /// The configuration `/profile name` makes: the profile read anew, in
-    /// this directory, at this effort where it offers it; and the effort it
-    /// drops, if any.
+    /// Returns the configuration `/profile name` makes: the profile read anew, in this
+    /// directory, at this effort where it offers it, and the effort it drops, if any.
     fn next(&self, name: &str) -> Result<(Config, Option<Effort>)> {
         view::profile(&self.cfg, self.config_path, name)
     }
-    /// Re-read the configuration and adopt a profile, the current one too:
-    /// its whole frame is recorded, so where requests go and what the model
-    /// sees follow it. The session keeps its shell.
-    /// A switch that costs something asks first, unless `confirmed`.
+    /// Re-reads the configuration and adopts a profile, the current one too: its whole
+    /// frame is recorded, so where requests go and what the model sees follow it. The
+    /// session keeps its shell, and a switch that costs something asks first unless
+    /// `confirmed`.
     fn switch(&mut self, name: &str, confirmed: bool) -> Result<()> {
         let (mut next, dropped) = self.next(name)?;
         next.auto = self.cfg.auto;
@@ -1596,10 +1566,9 @@ impl<'a> Ui<'a> {
         self.settle();
         Ok(())
     }
-    /// Use the session at `path` with `cfg`, named `name` if given. A
-    /// recorded session keeps its own shell; a missing one starts with
-    /// `cfg`'s, else with what the profile's `shell` prints. Nothing changes
-    /// on failure.
+    /// Opens the session at `path` with `cfg`, named `name` if given. A recorded
+    /// session keeps its own shell; a missing one starts with `cfg`'s, else with what
+    /// the profile's `shell` prints. A failure changes nothing.
     fn open(&mut self, mut cfg: Config, path: PathBuf, name: Option<String>) -> Result<()> {
         view::start(&mut cfg, &path, &self.clock)?;
         let opened = self.prepare(cfg, path, name)?;
@@ -1617,7 +1586,7 @@ impl<'a> Ui<'a> {
         self.settle();
         Ok(())
     }
-    /// The checks and reads of `open`; nothing is written.
+    /// Runs the checks and reads of `open`; nothing is written.
     fn prepare(&self, cfg: Config, path: PathBuf, name: Option<String>) -> Result<Opened> {
         let view::Prepared {
             client,
@@ -1660,16 +1629,16 @@ impl<'a> Ui<'a> {
             seen,
             name,
         } = opened;
-        // The status line and every turn keep this process's `--auto`; a
-        // session opened later was read from a file that has no such field.
+        // The status line and every turn keep this process's `--auto`; a session opened later was
+        // read from a file that has no such field.
         cfg.auto = self.cfg.auto;
         let recorded = facts.settings.as_ref();
         let profile = cfg.name.clone();
         self.name = name.or_else(|| recorded?.name.clone());
         self.launcher = recorded.and_then(|recorded| recorded.shell.clone());
         self.header_launcher = facts.header.as_ref().map(|header| header.shell.clone());
-        // Opening changes neither the profile nor the frame, even where the
-        // config no longer has the profile the session used last.
+        // Opening changes neither the profile nor the frame, even where the config no longer has
+        // the profile the session used last.
         self.settled = recorded.map(|recorded| Settings {
             profile: cfg.name.clone(),
             effort: cfg.effort,
@@ -1704,8 +1673,8 @@ impl<'a> Ui<'a> {
             unpriced: facts.children > 0,
             ..lh_core::usage::UsageTotal::default()
         };
-        // What the replay showed is read: the reader goes on from here, and
-        // nothing this view has shown counts as unseen.
+        // What the replay showed is read: the reader goes on from here, and nothing this view has
+        // shown counts as unseen.
         if let Some(worker) = &self.worker {
             worker.rendered(Some(seen));
         }
@@ -1713,8 +1682,8 @@ impl<'a> Ui<'a> {
         if existing && let Some(observed) = self.completed {
             session::list::checked(&self.path, observed);
         }
-        // The first open already printed this on stdout as the startup
-        // line; a later one is a note, since the UI owns the screen by then.
+        // The first open already printed this on stdout as the startup line; a later one is a note,
+        // since the UI owns the screen by then.
         if std::mem::replace(&mut self.opened, true) {
             let new = if existing { "" } else { "new " };
             (self.state).note(&format!(
@@ -1723,10 +1692,9 @@ impl<'a> Ui<'a> {
             ));
         }
     }
-    /// This session's id, as the startup line and the notes show it.
-    /// Start a session here, optionally named, with this profile read anew
-    /// and this session's shell. Nothing is written yet, so the name waits
-    /// for the first turn, like `/name` before one.
+    /// Starts a session here, optionally named, with this profile read anew and this session's
+    /// shell. Nothing is written yet, so the name waits for the first turn, like `/name` before
+    /// one.
     fn new_session(&mut self, name: Option<String>) -> Result<()> {
         if name
             .as_deref()
@@ -1738,10 +1706,10 @@ impl<'a> Ui<'a> {
         cfg.shell = self.launcher_in_effect();
         self.open(cfg, session::fresh(self.sessions)?, name)
     }
-    /// `/remove`: hide this session, and its child sessions, then start a new
-    /// one, asking first. Its files stay, so nothing a model wrote is lost;
-    /// a session with no log has nothing to hide, and one outside the sessions
-    /// root is the user's own directory, which lh leaves alone.
+    /// Runs `/remove`: it hides this session and its child sessions, then starts a new one,
+    /// asking first. Files stay, so nothing a model wrote is lost; a session with no log has
+    /// nothing to hide, and one outside the sessions root is the user's own directory, which lh
+    /// leaves alone.
     fn remove(&mut self, confirmed: bool) -> Result<()> {
         let busy = self.worker.as_ref().map_or_else(
             || Ok(session::locked(&self.path)),
@@ -1777,18 +1745,18 @@ impl<'a> Ui<'a> {
             self.state.local.confirm(question, command);
             return Ok(());
         }
-        // The next session stands up first: the view is never between
-        // sessions. Nothing is deleted: the session and its children are
-        // marked removed, so the picker leaves them out and their files stay.
+        // The next session stands up first: the view is never between sessions. Nothing is
+        // deleted: the session and its children are marked removed, so the picker leaves
+        // them out and their files stay.
         self.new_session(None)?;
         session::removed_by(&path)?;
         self.state
             .note(&format!("removed session {id}: its files stay"));
         Ok(())
     }
-    /// The session after this one, or before it, among those that run or
-    /// finished unseen: Ctrl-Left and Ctrl-Right walk them, and the list
-    /// wraps. A view of no such session starts at the first, or the last.
+    /// Opens the session after this one, or before it, among those that run or finished unseen:
+    /// Ctrl-Left and Ctrl-Right walk them, and the list wraps. A view of no such session starts
+    /// at the first, or the last.
     fn step(&mut self, back: bool) -> Result<()> {
         let items = self.choices("session")?;
         let open: Vec<usize> = (items.iter().enumerate())
@@ -1808,7 +1776,7 @@ impl<'a> Ui<'a> {
         };
         self.resume(&items[target].value)
     }
-    /// Open the session with id `arg`, as typed in any case.
+    /// Opens the session with id `arg`, as typed in any case.
     fn resume(&mut self, arg: &str) -> Result<()> {
         let path = session::id::locate(self.sessions, arg)?;
         let cfg = view::resume(
@@ -1826,9 +1794,9 @@ impl<'a> Ui<'a> {
         drop(inspection);
         opened
     }
-    /// Edit the conversation and the prompt in `$VISUAL` or `$EDITOR`.
-    /// During a turn, only the prompt: the conversation is the turn's.
-    /// Failures show in the status line.
+    /// Edits the conversation and the prompt in `$VISUAL` or `$EDITOR`. During a turn it edits
+    /// only the prompt, since the conversation belongs to the turn, and failures show in the
+    /// status line.
     fn edit(&mut self, term: &mut Terminal) {
         let result = if self.working() {
             let text = self.state.prompt.text.clone();
@@ -1841,8 +1809,8 @@ impl<'a> Ui<'a> {
             self.state.fail(&error);
         }
     }
-    /// A release ends the selection a drag made: what it covered is on the
-    /// terminal's clipboard, and the frame draws none of it reversed.
+    /// A release ends the selection a drag made: what it covered is on the terminal's clipboard,
+    /// and the frame draws none of it reversed.
     fn copy(&mut self, term: &Terminal) {
         let Some(selection) = self.state.local.released() else {
             return;
@@ -1866,8 +1834,8 @@ impl<'a> Ui<'a> {
             .open(&file.0)?;
         for index in 0..facts.messages {
             let message = owner.message(facts.revision, index)?;
-            // Editor rendering is inert and preserves message roles, calls and
-            // attachments. One bounded message is held at a time.
+            // Editor rendering is inert and preserves message roles, calls and attachments. One
+            // bounded message is held at a time.
             for line in edit::render(&[message], "").lines() {
                 writeln!(output, "{}", line::safe(line))?;
             }
@@ -1877,8 +1845,8 @@ impl<'a> Ui<'a> {
         let pager = program(&["PAGER"], "less");
         self.lend(term, &pager, &file.0, "PagerFailed")
     }
-    /// Show the file a call wrote in the reader's pager: the output never
-    /// joins the transcript, so the row that names it is the way to it.
+    /// Shows the file a call wrote in the reader's pager: the output never joins the transcript, so
+    /// the row that names it is the way to it.
     fn view(&mut self, name: &str, term: &mut Terminal) {
         let path = match file::Directory::open(&self.path) {
             Ok(dir) => dir.path().join(name),
@@ -1892,8 +1860,8 @@ impl<'a> Ui<'a> {
             self.state.fail(&error);
         }
     }
-    /// Show `text` in the reader's pager, through a private file: the whole
-    /// call a question waits on, when the strip could not hold it.
+    /// Shows `text` in the reader's pager through a private file: the whole call a question waits
+    /// on, when the strip could not hold it.
     fn page(&mut self, text: &str, term: &mut Terminal) {
         let pager = program(&["PAGER"], "less");
         let shown =
@@ -1902,7 +1870,7 @@ impl<'a> Ui<'a> {
             self.state.fail(&error);
         }
     }
-    /// Present an already-committed editor save without constructing a second fold.
+    /// Previews an already-committed editor save without constructing a second fold.
     fn edited_preview(
         &mut self,
         client: &lh_host::client::Client,
@@ -1917,9 +1885,9 @@ impl<'a> Ui<'a> {
         let preview = client.preview(&current, frame.clone(), cost, &self.cfg.profile.media)?;
         self.state.unsent(preview.unsent);
         Ok(if instructions && prior.is_some_and(|old| old != &frame) {
-            // An edit invalidates the old context size. Only the owner's
-            // preview can supply current economics; never import the engine
-            // or reuse a pre-edit token estimate in this terminal adapter.
+            // An edit invalidates the old context size: only the owner's preview gives
+            // current economics. Never import the engine or reuse a pre-edit token
+            // estimate in this terminal adapter.
             Some(
                 preview
                     .note()
@@ -1929,12 +1897,11 @@ impl<'a> Ui<'a> {
             None
         })
     }
-    /// Reopens the text with the problem on top until it reads back. Text
-    /// without blocks, or unchanged since the problem, is discarded.
+    /// Reopens the text with the problem on top until it reads back. Text without blocks, or
+    /// unchanged since the problem, is discarded.
     fn edit_conversation(&mut self, term: &mut Terminal) -> Result<()> {
-        // A session with no log yet holds the system message and nothing
-        // else: the rules this turn would send stand in for it, so a chat can
-        // be framed before its first prompt.
+        // A session with no log yet holds the system message and nothing else: the rules this turn
+        // would send stand in for it, so a chat can be framed before its first prompt.
         let client = self.worker()?.owner();
         let facts = client.facts()?;
         let prior = client.frame(facts.revision)?;
@@ -1978,13 +1945,14 @@ impl<'a> Ui<'a> {
                     if let Some(written) = &edited {
                         self.wrote(written.clone());
                         self.state.usage.last = None;
-                        // The editor replaced the conversation: show what it
-                        // kept, not the rows it removed.
+                        // The editor replaced the conversation: show what it kept, not the rows it
+                        // removed.
                         self.reload();
                     }
                     // Existing conversation AND instructions were saved by the
                     // single checked owner Edit. Only a fresh chat stages them
-                    // for its first turn; never follow a save with another Frame.
+                    // for its first turn; never follow a save with another
+                    // Frame.
                     let mut cache = None;
                     if let Some(instructions) = edit.instructions.clone() {
                         self.cfg.prompts.instructions.clone_from(&instructions);
@@ -2020,8 +1988,8 @@ impl<'a> Ui<'a> {
                         self.state.note(&noted(note, cache));
                     }
                     self.state.edited(edit.prompt);
-                    // Keys typed while the editor had the terminal belong to
-                    // it, not to the screen it came back to.
+                    // Keys typed while the editor had the terminal belong to it, not to the screen
+                    // it came back to.
                     term.keys.drain()?;
                     term.keys.resume();
                     return Ok(());
@@ -2033,8 +2001,8 @@ impl<'a> Ui<'a> {
             }
         }
     }
-    /// Hand the terminal to `program FILE`. A running turn goes on: its
-    /// events are taken as they come, until one needs the terminal.
+    /// Hands the terminal to `program FILE`. A running turn goes on: its events are taken as they
+    /// come, until one needs the terminal.
     fn lend(
         &mut self,
         term: &mut Terminal,
@@ -2056,22 +2024,20 @@ impl<'a> Ui<'a> {
         if let Some(error) = fault {
             return Err(error);
         }
-        // The program had the screen: read the log again, so the next draw
-        // writes the transcript back from the top instead of leaving the
-        // program's own rows there.
+        // The program had the screen: read the log again, so the next draw writes the transcript
+        // back from the top instead of leaving the program's own rows there.
         self.relaid()?;
         result
     }
-    /// Edit `text` through a private file.
+    /// Edits `text` through a private file.
     fn edit_text(&mut self, term: &mut Terminal, text: &str, limit: usize) -> Result<String> {
         let file = Temp::new(text)?;
         let editor = program(&["VISUAL", "EDITOR"], "vi");
         self.lend(term, &editor, &file.0, "EditorFailed")?;
         lh_host::file::read(&file.0, limit)
     }
-    /// `/shell TEXT`: the shell this session's commands run through from
-    /// now on, one word per line. Bare `/shell` puts the one in effect in the
-    /// prompt, to change and send.
+    /// Sets the shell this session's commands run through from now on, one word per line. Bare
+    /// `/shell` puts the one in effect in the prompt, to change and send.
     fn shell(&mut self, text: Option<&str>) -> Result<()> {
         let Some(text) = text else {
             let current = self
@@ -2086,8 +2052,8 @@ impl<'a> Ui<'a> {
         self.launcher = Some(next.clone());
         self.settings_dirty = true;
         if self.header_launcher.is_none() {
-            // No header yet, so no record to append to: the runtime holds the
-            // shell until the header the first turn writes takes it.
+            // No header yet, so no record to append to: the runtime holds the shell until the
+            // header the first turn writes takes it.
             self.cfg.shell = Some(next.clone());
             let mut base = self.settings();
             base.shell = None;
@@ -2104,9 +2070,8 @@ impl<'a> Ui<'a> {
         self.state.note(&format!("shell {}", next.line()));
         Ok(())
     }
-    /// The shell this session's commands run through: the one recorded
-    /// here or by another view, else the header's, else the one it starts
-    /// with.
+    /// Returns the shell this session's commands run through: the one recorded here or by another
+    /// view, else the header's, else the one it starts with.
     fn launcher_in_effect(&self) -> Option<Argv> {
         view::launcher(
             &self.cfg,
@@ -2120,8 +2085,8 @@ impl<'a> Ui<'a> {
 #[cfg(test)]
 #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
 mod tests {
-    // What commands and turns do to the session, without a terminal: keys go
-    // through `State` and `act` as they do on screen.
+    // What commands and turns do to the session, without a terminal: keys go through `State` and
+    // `act` as they do on screen.
     use super::*;
     use lh_core::conversation::{Message, Role};
     use lh_host::client::Inspection;
@@ -2132,8 +2097,8 @@ mod tests {
 
     #[test]
     fn stepping_takes_the_next_or_the_previous_open_session_and_wraps() {
-        // Rows 1 and 3 of the list run or finished unseen. From one of the
-        // others the step starts at the first or the last, never at itself.
+        // Rows 1 and 3 of the list run or finished unseen. From one of the others the step starts
+        // at the first or the last, never at itself.
         let (on, off) = ([1, 3], [1]);
         let cases = [
             (&on[..], Some(1), false, Some(3)),
@@ -2153,7 +2118,6 @@ mod tests {
         }
     }
 
-    /// A PNG of 2x1 pixels, as far as lh checks one.
     fn png() -> Vec<u8> {
         let chunk = |kind: &[u8], data: &[u8]| {
             [&(data.len() as u32).to_be_bytes()[..], kind, data, &[0; 4]].concat()
@@ -2186,7 +2150,6 @@ mod tests {
         }
     }
 
-    /// A reply with `text`, and a call to `command` if given.
     fn reply(text: &str, command: Option<&str>, usage: Value) -> Vec<u8> {
         let mut delta = json!({ "content": text });
         if let Some(command) = command {
@@ -2205,9 +2168,8 @@ mod tests {
         let usage = json!({"prompt_tokens":1,"completion_tokens":1});
         reply("", Some(command), usage)
     }
-    /// A peer that answers `replies` in order, but at request `at` first says
-    /// it came, then waits: for a go, or, if its reply is empty, until the
-    /// client gives up on it.
+    /// A peer that answers `replies` in order, but at request `at` first says it came, then waits:
+    /// for a go, or, if its reply is empty, until the client gives up on it.
     fn held(replies: Vec<Vec<u8>>, at: usize) -> (Peer, mpsc::Receiver<()>, mpsc::Sender<()>) {
         let ((arrived, arrivals), (go, gate)) = (mpsc::channel(), mpsc::channel::<()>());
         let peer = Peer::serve(replies.len(), move |n, stream| {
@@ -2222,15 +2184,11 @@ mod tests {
         });
         (peer, arrivals, go)
     }
-    /// The configuration a non-strict resume of `path` reads.
     fn resume(config: &Path, path: &Path, sessions: &Path) -> (Config, Inspection) {
         let clock = Clock::test(None);
         let resumed = view::resume(config, path, sessions, None, false, clock, START);
         resumed.unwrap().unwrap()
     }
-    /// A config with profiles `fixture` (the default) and `other`, both at
-    /// `url`, `far` at another endpoint, and the fields in `extra`. Returns
-    /// the config and sessions paths.
     fn config_in(root: &Path, url: &str, extra: Value) -> (PathBuf, PathBuf) {
         let endpoint = format!("{url}/model");
         let rates = json!({"input_usd_per_million": 2.0, "output_usd_per_million": 10.0});
@@ -2242,8 +2200,8 @@ mod tests {
             "policy": {"shell": {"(pwd|true)( [^;&|<>$`()\n]*)?": "allow"}}});
         for (field, value) in extra.as_object().unwrap() {
             match field.as_str() {
-                // Rules are a profile's own, so the fixture's go with it; a
-                // shell is every profile's.
+                // Rules are a profile's own, so the fixture's go with it; a shell is every
+                // profile's.
                 "rules" => file["profiles"]["fixture"][field] = value.clone(),
                 "shell" => {
                     for profile in file["profiles"].as_object_mut().unwrap().values_mut() {
@@ -2256,26 +2214,22 @@ mod tests {
         lh_testkit::write(&root.join("config.json"), file);
         (root.join("config.json"), root.join("sessions"))
     }
-    /// `config_in` a fresh directory, which comes first.
     fn setup(url: &str, extra: Value) -> (TempDir, PathBuf, PathBuf) {
         let tmp = tempdir();
         let (config, sessions) = config_in(tmp.path(), url, extra);
         (tmp, config, sessions)
     }
-    /// Change the config file in place.
     fn edit(config: &Path, change: impl FnOnce(&mut Value)) {
         let mut file: Value = serde_json::from_slice(&fs::read(config).unwrap()).unwrap();
         change(&mut file);
         lh_testkit::write(config, file);
     }
-    /// Set the profile field at `path`, its keys joined by `.`.
     fn set(config: &Path, path: &str, value: Value) {
         let keys = path.split('.');
         edit(config, |file| {
             *keys.fold(&mut file["profiles"], |at, key| &mut at[key]) = value
         });
     }
-    /// Add the profile `claude`, at `url` on Anthropic's wire.
     fn claude(config: &Path, url: &str) {
         edit(config, |file| {
             file["profiles"]["claude"] = json!({"endpoint": format!("{url}/claude"),
@@ -2285,7 +2239,6 @@ mod tests {
     fn body(request: &Captured) -> String {
         String::from_utf8_lossy(&request.body).into_owned()
     }
-    /// What each request sent.
     fn sent(requests: &[Captured]) -> Vec<Value> {
         (requests.iter())
             .map(|r| serde_json::from_slice(&r.body).unwrap())
@@ -2297,14 +2250,12 @@ mod tests {
         sent.map(|body| body.pointer(pointer).cloned().unwrap_or_default())
             .collect()
     }
-    /// The texts of the prompts the user gave, of `messages`.
     fn users<'a>(messages: impl IntoIterator<Item = &'a Value>) -> Vec<&'a str> {
         (messages.into_iter())
             .filter(|m| m["role"] == "user" && m["prompt"].is_null())
             .map(|m| m["content"].as_str().unwrap())
             .collect()
     }
-    /// The user prompts request `n` sent.
     fn asked(requests: &[Captured], n: usize) -> Vec<String> {
         let request: Value = serde_json::from_slice(&requests[n].body).unwrap();
         let messages = request["messages"].as_array().unwrap();
@@ -2313,39 +2264,33 @@ mod tests {
     fn log(session: &Path) -> Vec<Value> {
         records(&session.join("conversation.jsonl"))
     }
-    /// The user prompts a session's log holds.
     fn logged(session: &Path) -> Vec<String> {
         let log = log(session);
         let messages = log.iter().map(|r| &r["message"]);
         users(messages).into_iter().map(str::to_owned).collect()
     }
-    /// The `field` of each record of `kind` in a session's log.
     fn of(session: &Path, kind: &str, field: &str) -> Vec<Value> {
         let log = log(session).into_iter().filter(|r| r["type"] == kind);
         log.map(|r| r[field].clone()).collect()
     }
-    /// The newest record of `kind` in a session's log.
     fn last(session: &Path, kind: &str) -> Value {
         let mut log = log(session).into_iter();
         log.rfind(|r| r["type"] == kind).unwrap()
     }
-    /// The newest frame of a session's log.
     fn frame(session: &Path) -> Value {
         last(session, "frame")
     }
-    /// The settings a session's log holds last.
     fn settings(session: &Path) -> Value {
         last(session, "settings")
     }
     fn count(dir: &Path) -> usize {
         fs::read_dir(dir).unwrap().count()
     }
-    /// Whether another program is refused the session.
     fn busy(session: &Path) -> bool {
         session::Session::existing(session).err().unwrap().name() == "SessionBusy"
     }
-    /// Date two sessions a day apart, oldest first, by their logs' mtime, as
-    /// listing reads them, not by the fixture clock: each one's date and size.
+    /// Dates two sessions a day apart, oldest first, by their logs' mtime as listing reads them,
+    /// not by the fixture clock, giving each one's date and size.
     fn dated(paths: [&Path; 2]) -> [(String, u64); 2] {
         let day = lh_host::clock::TEST_START_MS;
         [0, 1].map(|n| {
@@ -2356,12 +2301,10 @@ mod tests {
             (view::date(ms), fs::metadata(&log).unwrap().len())
         })
     }
-    /// Whether the status line shows a price.
     fn priced(ui: &Ui<'_>) -> bool {
         let pick = ui.state.local.pick.is_some();
         ui.state.view.core.status(200, pick).text().contains('$')
     }
-    /// Cut the log at `path` to `len` bytes.
     fn cut(log: &Path, len: u64) {
         let file = fs::OpenOptions::new().write(true).open(log);
         file.unwrap().set_len(len).unwrap();
@@ -2380,23 +2323,19 @@ mod tests {
             ui.open(cfg, path, name.map(str::to_owned)).unwrap();
             ui
         }
-        /// Type `line` and press Enter.
         fn key(&mut self, line: &str) {
             self.state.prompt.set(line.into());
             self.press(Code::Enter);
         }
-        /// Press one key and act on it.
         fn press(&mut self, code: Code) {
             let action = self.state.key(Key::new(code));
             assert!(!self.act(action, &mut terminal::tests::undrawn()).unwrap());
         }
-        /// Say yes to the question waiting, and what that showed.
         fn yes(&mut self) -> String {
             assert!(self.state.question().is_some(), "no question waits");
             self.press(Code::Char('y'));
             self.shown()
         }
-        /// `line`, which asks first, then what saying yes showed.
         fn confirmed(&mut self, line: &str) -> String {
             assert_eq!(
                 self.enter(line),
@@ -2420,35 +2359,30 @@ mod tests {
             self.settled();
             self.shown()
         }
-        /// Wait until no turn runs and nothing is under way.
         fn idle(&mut self) {
             self.pump(|ui| (!ui.working() && ui.state.activity.is_none()).then_some(()));
         }
-        /// The session owner's fixture writes `record` to the log.
         fn write(&self, record: Record) {
             let owner = self.worker.as_ref().unwrap().owner();
             owner.fixture(vec![record]).unwrap();
         }
-        /// The rule over the live area.
         fn rule(&self) -> String {
             let (limit, time) = (self.state.local.limit(), self.state.turn_time());
             self.state.view.core.top_rule(limit, time).text()
         }
-        /// Whether a prompt waits in the pinned rows.
         fn pinned(&self) -> bool {
             let pinned = self.state.pinned(20).rows;
             pinned.iter().any(|line| line.text().starts_with("» "))
         }
-        /// Take what the reader posts about a turn after its end: a turn ends
-        /// when its log says so, and what the authority reports about it,
-        /// its returned prompts and its warnings, is posted a poll later.
-        /// Done once a whole fresh poll brings nothing to apply.
+        /// Takes what the reader posts about a turn after its end: what the authority
+        /// reports, its returned prompts and its warnings, is posted a poll later. Done
+        /// once a whole fresh poll brings nothing.
         fn settled(&mut self) {
             assert!(until(|| !self.polled()), "the reader never went quiet");
         }
-        /// Take what the reader posted until a whole fresh poll brings nothing
-        /// more, as the running UI takes it on each tick. True if it applied
-        /// something about the log, or a turn another view ran let go.
+        /// Takes what the reader posted until a whole fresh poll brings nothing more, as
+        /// the running UI does on each tick. It is true if it applied something about the
+        /// log, or a turn another view ran let go.
         fn follow(&mut self) -> bool {
             let mut changed = false;
             let quiet = until(|| {
@@ -2461,9 +2395,9 @@ mod tests {
             assert!(quiet, "the reader never went quiet");
             changed
         }
-        /// Take what the reader posts until a poll that began after this call
-        /// has posted all it found: what was true when it was called is then
-        /// applied. True if anything was. Without a reader, what is waiting.
+        /// Takes what the reader posts until a poll that began after this call posted all
+        /// it found: what was true at the call is then applied. It is true if anything was;
+        /// with no reader, it is what waits.
         fn polled(&mut self) -> bool {
             let Some(worker) = &self.worker else {
                 return self.drain(Some(&mut terminal::tests::undrawn())).unwrap();
@@ -2496,14 +2430,12 @@ mod tests {
             assert!(came, "the reader stopped polling");
             applied
         }
-        /// The lines printed since last asked, and the status message.
         fn shown(&mut self) -> String {
             let lines = self.state.take().into_iter().map(|line| line.text() + "\n");
             lines.collect::<String>() + &std::mem::take(&mut self.state.message)
         }
-        /// What it shows, taken as it comes, until `done` says the rows shown
-        /// so far hold what is waited for: a wait on the rows themselves,
-        /// bounded by `HANG` as `pump` is.
+        /// What it shows, taken as it comes, until `done` says the rows shown so far hold what is
+        /// waited for: a wait on the rows themselves, bounded by `HANG` as `pump` is.
         fn shown_until(&mut self, mut done: impl FnMut(&str) -> bool) -> String {
             let mut shown = String::new();
             self.pump(|ui| {
@@ -2513,9 +2445,9 @@ mod tests {
             });
             shown
         }
-        /// Wait until it has read its log to its end, with no turn in flight:
-        /// what another view does next is checked against that, and a view
-        /// records its settings as another view's turn ends.
+        /// Waits until it has read its log to its end, with no turn in flight: what another
+        /// view does next is checked against that, and a view records its settings as
+        /// another view's turn ends.
         fn read_to_end(&mut self) {
             let log = self.path.join("conversation.jsonl");
             self.pump(|ui| {
@@ -2523,7 +2455,6 @@ mod tests {
                 (!ui.working() && ui.worker.as_ref().map_or(0, Worker::seen) >= end).then_some(())
             });
         }
-        /// Take the turn's events until `done` says so.
         fn pump<T>(&mut self, mut done: impl FnMut(&mut Self) -> Option<T>) -> T {
             let mut value = None;
             let came = until(|| {
@@ -2889,8 +2820,8 @@ mod tests {
         ui.press(Code::Enter);
         assert!(ui.shown().contains("four"));
         assert_eq!(ui.name.as_deref(), Some("planning"));
-        // Applying the same profile preserves selection. MCP lifetime now
-        // belongs to the shared authority, not an otherwise unused UI Arc.
+        // Applying the same profile preserves selection: MCP lifetime belongs to
+        // the shared authority, not to an otherwise unused UI Arc.
         let selected = ui.path.clone();
         assert_eq!(ui.enter("/profile far"), "profile far\n");
         assert_eq!(ui.path, selected);
@@ -2923,7 +2854,7 @@ mod tests {
     fn session_takes_an_id_whatever_it_looks_like() {
         let peer = Peer::start(vec![text("one"), text("two")]);
         let (_tmp, config, sessions) = setup(&peer.url, json!({}));
-        // A session note no longer names a directory: no OS gives one.
+        // A session note names no directory, since no OS gives one.
         lh_host::file::create_dir(&sessions).unwrap();
         let (padded, three) = (sessions.join("01"), sessions.join("3"));
         Ui::test(&config, &sessions, Some(&padded), None).enter("one");
@@ -3229,9 +3160,8 @@ mod tests {
             ui.worker.as_ref().unwrap().stopped(),
             "ignore buffered old approvals until the successor is observed"
         );
-        // The queued prompts go as the turn ends; this view learns the
-        // successor runs from its next poll, which is what clears the
-        // interrupted run's cancellation.
+        // The queued prompts go as the turn ends; this view learns the successor runs from its next
+        // poll, which is what clears the interrupted run's cancellation.
         ui.pump(|ui| {
             let idle = !ui.working() && ui.state.activity.is_none();
             (idle && !ui.worker.as_ref().is_some_and(Worker::stopped)).then_some(())
@@ -3388,8 +3318,8 @@ mod tests {
         assert!(shown.contains(&format!("new session {new_id}")), "{shown}");
         let removed = format!("removed session {id}: its files stay\n");
         assert!(shown.ends_with(&removed), "{shown}");
-        // The next turn writes the new session, and the old one stays listed
-        // nowhere while its files stay readable.
+        // The next turn writes the new session, and the old one stays listed nowhere while its
+        // files stay readable.
         let shown = ui.enter("two");
         assert!(shown.lines().any(|row| row == "two"), "{shown}");
         assert!(new.join(session::LOG).is_file());
@@ -3609,14 +3539,14 @@ mod tests {
         );
         assert_eq!(b.state.meta.head, "fixture low");
         assert!(!b.follow());
-        // A prompt sent before the view read what changed answers nothing,
-        // and comes back once the change is shown.
+        // A prompt sent before the view read what changed answers nothing, and comes back once the
+        // change is shown.
         b.enter("three");
         let shown = a.enter("four");
         assert!(shown.contains("the prompt is back") && shown.contains("SessionChanged"));
         assert_eq!(a.state.prompt.text, "four");
-        // A runtime resync may already have shown the new history while
-        // reporting refusal. Otherwise the ordinary tail reader supplies it.
+        // A runtime resync may already have shown the new history while reporting refusal.
+        // Otherwise the ordinary tail reader supplies it.
         a.follow();
         let followed = a.shown();
         assert_eq!((shown + &followed).matches("three\n\nthird\n").count(), 1);
@@ -3632,15 +3562,15 @@ mod tests {
             (a.name.as_deref(), a.cfg.name.as_str()),
             (Some("shared"), "fixture")
         );
-        // During another's turn the picker lists the session and opens it,
-        // and a prompt here is refused.
+        // During another's turn the picker lists the session and opens it, and a prompt here is
+        // refused.
         assert!(busy(&path));
         let inventory = session::list::inventory(&sessions, 8).unwrap();
         let row = inventory.entries.iter().find(|row| row.path == path);
         assert!(!row.unwrap().busy, "idle resident owner is not active work");
         assert!(a.enter("/session shared").contains("four"));
-        // Another view shows that turn too, as its own reader reaches it: a
-        // read no edit below can be ordered against, so wait for its rows.
+        // Another view shows that turn too, as its own reader reaches it: a read no edit below can
+        // be ordered against, so wait for its rows.
         let followed = b.shown_until(|shown| shown.lines().any(|row| row == "fourth"));
         assert!(followed.lines().any(|row| row == "four"), "{followed}");
         // Both views hold the log this edit changes before it is made.
@@ -3905,15 +3835,14 @@ mod tests {
         }
         log.bytes()
     }
-    /// A view 40 columns wide that holds `window` bytes of rows.
     fn view(window: Option<usize>) -> State {
         let mut state = State::new(Meta::default(), Host::default(), Clock::test(None));
         state.local.width = 40;
         state.core.window = window.unwrap_or(state.core.window);
         state
     }
-    /// Read `begin..end` of the log at `path` into `view` as the reader
-    /// scrolling up does: where the rows it gave start, if it gave any.
+    /// Reads `begin..end` of the log at `path` into `view` as the reader scrolling
+    /// up does, and gives where the rows it gave start, if it gave any.
     fn back(path: &Path, view: &mut State, begin: u64, end: u64) -> Option<u64> {
         let rows = backfilled(path, view, begin, end).unwrap();
         let at = rows.as_ref().map(|(at, _)| *at);
@@ -3964,9 +3893,9 @@ mod tests {
         assert!(window.core.body_bytes <= 4096);
         let newest = "the latest seed contains the newest prompt";
         assert!(has(&window, "q59"), "{newest}");
-        // The reader at the oldest row kept asks for more, and the view reads
-        // the log back a chunk at a time until the session's first prompt is
-        // in it, keeping no more than the budget as it goes.
+        // The reader at the oldest row kept asks for more, and the view reads the log back
+        // a chunk at a time until the session's first prompt is in it, keeping no more than
+        // the budget.
         while window.core.start() > 0 {
             let end = window.core.start();
             back(&path, &mut window, end.saturating_sub(4096), end);
@@ -4067,7 +3996,6 @@ mod physical_acceptance {
         assert!(bytes >= mib as u64 * 1024 * 1024);
         (cfg, path, bytes)
     }
-    /// Whether any of `rows` shows the literal final row.
     fn ends(rows: impl IntoIterator<Item = String>) -> bool {
         rows.into_iter().any(|row| row.contains(FINAL_ROW))
     }
@@ -4079,8 +4007,8 @@ mod physical_acceptance {
         file::create_file(&path.join(session::list::SEEN), b"0").unwrap();
         let observed = Observer::new(&sessions);
         lh_runtime::testing_maintenance(root.path(), |maintain| {
-            // Begin BEFORE real profile inspection, and force the eviction
-            // boundary that used to discard its cold fold.
+            // Begin before the real profile inspection, and force the eviction
+            // boundary that discards its cold fold.
             let clock = Clock::test(None);
             let resumed = view::resume(&cfg.path, &path, &sessions, None, false, clock, START);
             let (cfg, inspection) = resumed.unwrap().unwrap();

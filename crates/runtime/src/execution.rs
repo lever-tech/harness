@@ -1,7 +1,7 @@
-//! Native run resources for `lh_engine::Engine::serve`: the journal and live
-//! output, provider connection, native tools and children. The engine owns
-//! model progression, policy, input delivery and follow-up decisions. This
-//! adapter keeps no second execution loop.
+//! Native run resources for `lh_engine::Engine::serve`: the journal and live output,
+//! the provider connection, and the native tools and children. The engine owns model
+//! progression, policy, input delivery and follow-up decisions; this adapter keeps no
+//! second execution loop.
 mod agents;
 mod channels;
 mod child_wait;
@@ -51,15 +51,15 @@ use std::{
     sync::Arc,
 };
 
-/// What a turn reports and what a run does: the portable core's, re-exported
-/// so the worker, `--json`, and both front ends read one vocabulary.
+/// What a turn reports and what a run does: the portable core's own, re-exported so the
+/// worker, `--json` and both front ends read one vocabulary.
 pub(crate) use lh_core::event::{Event, Task};
 
-/// What a view shows while a session's log is faulted, and what the warning
-/// that faulted it begins with.
+/// What a view shows while a session's log is faulted, and what the warning that faulted
+/// it begins with.
 pub(crate) const LOG_FAILED: &str = lh_core::authority::LOG_FAILED;
 
-/// A follow-up's run, the log length its user saw, and its cancel flag.
+/// A follow-up carries its run, the log length its user saw, and its cancel flag.
 pub(crate) type Rebind = (u64, Option<u64>, Arc<Flag>);
 /// A direct caller lends its flag; the authority lends each new run its own.
 #[derive(Clone)]
@@ -76,8 +76,8 @@ impl std::ops::Deref for ActiveFlag<'_> {
         }
     }
 }
-/// Uncommitted arrivals for direct native adapter fixtures. Unlike the deleted
-/// Queue, draining this never accepts work; the actual journal transaction does.
+/// Uncommitted arrivals for direct native adapter fixtures. Draining this never accepts
+/// work; the actual journal transaction does.
 #[cfg(test)]
 pub(crate) struct FixtureCommands {
     commands: std::sync::Mutex<std::collections::VecDeque<lh_engine::admission::Command>>,
@@ -116,8 +116,8 @@ impl FixtureCommands {
     }
 }
 
-/// Immutable admission metadata. Completion and live publication are owned
-/// by the native adapter, not lent back through the caller's event callback.
+/// Immutable admission metadata. The native adapter owns completion and live publication,
+/// and neither returns through the caller's event callback.
 #[derive(Clone, Default)]
 pub(crate) struct RunStart {
     pub(crate) input: Option<lh_engine::input::Id>,
@@ -135,8 +135,8 @@ pub(crate) struct Ended {
     #[cfg(test)]
     pub(crate) done_at: Option<u64>,
 }
-/// Lend native resources to the resident engine, returning explicit completion
-/// facts. The engine is restored only after the borrowing adapter is dropped.
+/// Lends native resources to the resident engine and returns explicit completion facts.
+/// The engine is restored only after the borrowing adapter is dropped.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run(
     cfg: &Config,
@@ -235,10 +235,8 @@ pub(crate) fn run(
     }
 }
 
-/// Times `done` from `began`, the run's invocation, and stamps its wall
-/// time when the profile traces.
-/// The shell a new session starts with: the one its client chose, since only
-/// the client runs the profile's `shell` command, where the user is.
+/// The shell a new session starts with: the one its client chose, since only the client
+/// runs the profile's `shell` command, where the user is.
 fn new_shell(cfg: &Config) -> Result<lh_core::argv::Argv> {
     cfg.shell
         .clone()
@@ -264,8 +262,8 @@ fn build() -> lh_core::trace::Build {
     }
 }
 
-/// Records the settings `cfg` and `name` make, where they differ from the
-/// newest; a session keeps its name unless given one.
+/// Records the settings `cfg` and `name` make where they differ from the newest one; a
+/// session keeps its name unless it is given one.
 fn settle(
     session: &mut lh_host::session::Writer<'_>,
     cfg: &Config,
@@ -281,35 +279,32 @@ fn settle(
 
 struct Turn<'a, 'b: 'scope, 'scope> {
     effects: &'a effects::Effects<'scope>,
-    /// The running model attempt's reply.
     reply: Option<effects::Consumer>,
     operation: u64,
     child_watch: Option<(lh_engine::host::ChildWatch, child_wait::WaitSet)>,
     child_watch_error: Option<Error>,
-    /// When the first run's invocation began, before its preflight: its
-    /// Done counts from here, as Started does not.
+    /// When the first run's invocation began, before its preflight: its Done counts from
+    /// here, as Started does not.
     began: std::cell::Cell<Option<lh_core::time::Moment>>,
     cfg: &'a Config,
-    /// The host's connection: its client, and the key it fetched once.
     connection: Arc<Connection>,
     clock: Clock,
     session: lh_host::session::Writer<'a>,
     path: PathBuf,
-    /// The shell the session's commands run through, frozen from the
-    /// loaded session's settings record, else its header.
+    /// The shell the session's commands run through, frozen from the loaded session's
+    /// settings record, else from its header.
     shell: Argv,
-    /// The key requests carry, fetched once the cheap refusals passed.
+    /// The key requests carry, which is fetched once the cheap refusals have passed.
     key: Option<String>,
     name: Option<String>,
     agents: agents::Agents,
     #[cfg(test)]
     selected: Vec<u64>,
-    /// Frozen policy-batch fence; admissions/results may sync later bytes.
+    /// The frozen policy-batch fence, whose admissions and results may sync later bytes.
     decision_end: Option<u64>,
-    /// The owner's warming lane while the profile warms.
     lane: Option<Arc<crate::warming::Lane>>,
-    /// The data URLs of the conversation's files, by SHA-256: each is read
-    /// and encoded once per run.
+    /// The data URLs of the conversation's files, by SHA-256: each one is read and
+    /// encoded once per run.
     media: std::collections::HashMap<String, String>,
     channels: Channels<'a, 'b>,
     /// The current run's identity: the first run's, then each follow-up's.
@@ -321,8 +316,8 @@ struct Turn<'a, 'b: 'scope, 'scope> {
 }
 impl Drop for Turn<'_, '_, '_> {
     fn drop(&mut self) {
-        // Cancel tasks before fields (including Agents) drop or the effect
-        // scope joins. Consumer's own drop separately abandons/wakes raw I/O.
+        // Tasks cancel before fields, Agents included, drop or the effect scope
+        // joins, and Consumer's own drop separately abandons and wakes raw I/O.
         let _cancel = effects::CancelOnUnwind(&self.flag);
         if std::thread::panicking()
             && let Some(mailbox) = self.channels.mailbox.as_ref()
@@ -332,7 +327,6 @@ impl Drop for Turn<'_, '_, '_> {
     }
 }
 impl<'a, 'b: 'scope, 'scope> Turn<'a, 'b, 'scope> {
-    /// Everything a turn needs, checked, and its session open or started.
     #[allow(clippy::too_many_arguments)]
     fn open(
         cfg: &'a Config,
@@ -354,8 +348,8 @@ impl<'a, 'b: 'scope, 'scope> Turn<'a, 'b, 'scope> {
         } = host.lend(cfg, clock)?;
         cancel::check(flag)?;
         let mut seen = start.seen;
-        // A session this turn would start has no refusal to wait for: its
-        // key comes first, so a failing command leaves no session behind.
+        // A session this turn would start has no refusal to wait for, because its key comes
+        // first: a failing command leaves no session behind.
         let starts = matches!(task, Task::Prompt(_)) && seen.unwrap_or(0) == 0;
         let mut key = None;
         if starts && log.is_none() && !path.exists() {
@@ -371,8 +365,8 @@ impl<'a, 'b: 'scope, 'scope> Turn<'a, 'b, 'scope> {
                 effects,
             )?;
             key = credential;
-            // Only this resident writer advanced an otherwise absent session.
-            // An external creation still fails the original seen guard.
+            // Only this resident writer advanced an otherwise absent session, and an external
+            // creation still fails the original seen guard.
             if let Some(end) = advanced {
                 seen = Some(end);
             }
@@ -389,9 +383,9 @@ impl<'a, 'b: 'scope, 'scope> Turn<'a, 'b, 'scope> {
         if let Some(mailbox) = channels.mailbox.as_ref() {
             mailbox.loaded(session.history, session.bytes());
         }
-        // Reconciliation precedes stale view/log guards. A pending idle retry
-        // is explicitly refused, not started again; consumed/acked keys retain
-        // the ledger's StaleInput refusal. Neither path inserts a second input.
+        // Reconciliation precedes the stale view and log guards. A pending idle retry is
+        // explicitly refused rather than started again, and consumed or acked keys keep the
+        // ledger's StaleInput refusal. Neither path inserts a second input.
         let origin = start
             .origin
             .clone()
@@ -411,13 +405,13 @@ impl<'a, 'b: 'scope, 'scope> Turn<'a, 'b, 'scope> {
         if seen.is_some_and(|seen| seen != session.bytes()) {
             return Err(Error::new("SessionChanged"));
         }
-        // Only a turn that goes on to send warns: a refusal names itself.
+        // Only a turn that goes on to send warns, because a refusal names itself.
         if cfg.file.allow_http {
             (channels.emit)(Event::Warning {
                 content: "Plaintext HTTP explicitly enabled".into(),
             })?;
         }
-        // A session is never left without its header, even by a cancel.
+        // A session never ends up without its header, not even through a cancel.
         if created {
             let header = Header {
                 shell: new_shell(cfg)?,
@@ -425,14 +419,14 @@ impl<'a, 'b: 'scope, 'scope> Turn<'a, 'b, 'scope> {
             };
             session.start(header, frame(cfg, &[]))?;
         } else if session.history.frame.is_none() {
-            // Cut short before its frame: nothing else can follow the header.
+            // The turn was cut short before its frame, so nothing else can follow the header.
             session.frame(frame(cfg, &[]))?;
         }
         let shell = (session.history.shell().cloned()).expect("a started session has a header");
-        // The key comes after every refusal that needs none (TRN08) and before
-        // the input is accepted, so a refused key leaves a scripted caller its
-        // prompt; from the host while it has one for this profile. A changed
-        // endpoint needs none, as `start_task` refuses it.
+        // The key comes after every refusal that needs none (TRN08) and before the input is
+        // accepted, so a refused key leaves a scripted caller its prompt. It comes from the host
+        // while the host has one for this profile; a changed endpoint needs none, because
+        // `start_task` refuses it.
         let sent = session.history.frame.as_ref().map(|frame| &frame.endpoint);
         if key.is_none() && sent == Some(&cfg.profile.endpoint) {
             key = connection.credential(cfg, false, flag, clock)?;
@@ -480,8 +474,8 @@ impl Turn<'_, '_, '_> {
                     .into(),
             })?;
         }
-        // The frame changes only when the user applies it. An unchanged
-        // frame needs no advisory projection; sending still validates media.
+        // The frame changes only when the user applies it, so an unchanged frame needs no
+        // advisory projection, though sending still validates media.
         if self.frame() != &frame(self.cfg, &self.session.history.messages)
             && let Some(note) = note(
                 self.cfg,
@@ -489,8 +483,8 @@ impl Turn<'_, '_, '_> {
                 self.session.journal.dir.path(),
             )
         {
-            // Shared scripted turns also have a queue, but remain
-            // noninteractive. Advice follows the actual approver mode.
+            // Shared scripted turns also have a queue but remain noninteractive, so advice follows
+            // the actual approver mode.
             let apply = if self
                 .channels
                 .mailbox
@@ -507,9 +501,8 @@ impl Turn<'_, '_, '_> {
             );
             self.report(Event::Warning { content })?;
         }
-        // Requests go to the frame's endpoint with the profile's key, which
-        // belongs to the profile's endpoint: until the user applies a changed
-        // one, nothing is sent or written.
+        // Requests go to the frame's endpoint with the profile's key, which belongs to the
+        // profile's endpoint: until the user applies a changed one, nothing is sent or written.
         if self.frame().endpoint != self.cfg.profile.endpoint {
             let error = Error::new("EndpointChanged").field("endpoint");
             return Err(error.path(&self.cfg.path));
@@ -560,8 +553,8 @@ impl Turn<'_, '_, '_> {
         if let Some(command) = &initial {
             fenced.push(lh_engine::admission::accept(self, command, true)?);
         } else if let Some(key) = &self.start.input {
-            // Follow-ups retain the original durable identity; a Started fence
-            // is sticky, so never try to fence an already-fenced input again.
+            // Follow-ups retain the original durable identity, and a Started fence is sticky, so an
+            // already-fenced input is never fenced again.
             fenced.extend(
                 self.session
                     .history
@@ -582,7 +575,7 @@ impl Turn<'_, '_, '_> {
         if let Some(mailbox) = self.channels.mailbox.as_ref() {
             mailbox.fenced(&fenced);
         }
-        // Begun under the session lock: this turn is followed from here.
+        // The turn began under the session lock, so it is followed from here.
         self.live = self.start.live.clone();
         if let Some(live) = &self.live {
             live.begin(self.start.run, self.session.bytes());
@@ -602,27 +595,25 @@ impl Turn<'_, '_, '_> {
             message,
         })
     }
-    /// Append the record to the session, then report it.
     fn log(&mut self, record: Record) -> Result<()> {
         self.write(record.clone())?;
         self.emit(Event::Record(record))
     }
-    /// Append the record to the session: refresh billing first, and a user
-    /// message ends the warm prefix. A failed write faults the log.
+    /// Appends the record to the session, refresh billing first; a user message ends the warm
+    /// prefix. A failed write faults the log.
     fn write(&mut self, record: Record) -> Result<()> {
         if let Some(lane) = self.lane.clone() {
             self.warm_records(lane.billing(&record));
         }
         self.session.append(record).inspect_err(|error| {
-            // A write or sync that failed faults the log: say so with why.
+            // A failed write or sync faults the log, which then says so with why.
             if self.session.journal.failed {
                 self.fault(error);
             }
         })
     }
-    /// Append refresh billing. A refresh never changes the turn: a record
-    /// the log cannot take faults it, and the rest of the batch is dropped
-    /// rather than kept to be written again.
+    /// Appends refresh billing. A refresh never changes the turn: a record the log cannot take
+    /// faults it, and the rest of the batch is dropped rather than kept to be written again.
     fn warm_records(&mut self, records: Vec<crate::record::Warm>) {
         for warm in records {
             let record = Record::Warm(warm);
@@ -630,12 +621,12 @@ impl Turn<'_, '_, '_> {
                 self.fault(&error);
                 break;
             }
-            // Published or not, the record is in the log a view reads.
+            // Published or not, the record is in the log that a view reads.
             let _ = self.emit(Event::Record(record));
         }
     }
-    /// Fault the log after `error`: it takes no more records until the
-    /// session is reopened, and the user is told once.
+    /// Faults the log after `error`: it takes no more records until the session is reopened,
+    /// and the user is told once.
     fn fault(&mut self, error: &Error) {
         self.session.journal.failed = true;
         if let Some(mailbox) = self.channels.mailbox.as_ref() {
@@ -650,8 +641,8 @@ impl Turn<'_, '_, '_> {
         self.mark();
         self.report(event)
     }
-    /// Sets the log length every live line from here carries. Called after
-    /// the records a turn appends, and before an attempt streams.
+    /// Sets the log length every live line from here carries. A turn calls it after the records
+    /// it appends and before an attempt streams.
     fn mark(&mut self) {
         let at = self.session.bytes();
         if let Some(lane) = &self.lane {
@@ -664,9 +655,8 @@ impl Turn<'_, '_, '_> {
             live.mark(at);
         }
     }
-    /// `error`, noting the files if the provider refused the request, the
-    /// request outgrew lh's limit, or a stored file is gone or changed:
-    /// removing them may fix it.
+    /// `error`, noting the files if the provider refused the request, if the request outgrew
+    /// lh's limit, or if a stored file is gone or changed: removing them may fix it.
     fn files(&self, error: Error) -> Error {
         let refused = match error.name() {
             "HttpStatus" => (error.facts().iter()).any(|f| matches!(f, Fact::Status(400 | 413))),
@@ -694,7 +684,6 @@ mod tests {
     use serde_json::json;
     use std::sync::atomic::Ordering;
 
-    /// The configuration `path` holds once written with `fields`.
     fn configured(path: &Path, fields: serde_json::Value) -> Config {
         write(path, config(fields));
         crate::test_support::loaded(path, None)
@@ -705,13 +694,11 @@ mod tests {
             json!({"endpoint": "http://127.0.0.1:1/model", "model": "fixture"}),
         )
     }
-    /// The configuration at `root` for the model `peer` serves, over HTTP.
     fn served(root: &Path, peer: &Peer) -> Config {
         let endpoint = format!("{}/model", peer.url);
         let fields = json!({"endpoint": endpoint, "model": "fixture", "allow_http": true});
         configured(&root.join("config.json"), fields)
     }
-    /// One fixture run of `prompt` in the session at `path`.
     fn ran(
         cfg: &Config,
         prompt: &str,
@@ -723,11 +710,9 @@ mod tests {
         let (task, mut host) = (Task::Prompt(prompt.into()), NativeHost::default());
         run_fixture(cfg, &task, path, &mut host, None, sink, flag, clock)
     }
-    /// The messages `turn` holds.
     fn messages(turn: &Turn<'_, '_, '_>) -> serde_json::Value {
         serde_json::to_value(&turn.session.history.messages).unwrap()
     }
-    /// The error a "summarize" compaction of `turn` ends with.
     fn compaction_error(cfg: &Config, turn: &mut Turn<'_, '_, '_>) -> Error {
         let settings = lh_engine::settings::EngineSettings::of(cfg);
         let engine = lh_engine::Engine::open(settings, file::sha256, b"fixture");
@@ -737,7 +722,6 @@ mod tests {
             .unwrap_err()
     }
 
-    /// A turn served by `body`.
     fn followed(tmp: &std::path::Path, body: Vec<u8>) -> (Peer, Config, Clock) {
         let peer = Peer::start(vec![body]);
         let cfg = served(tmp, &peer);
@@ -782,10 +766,9 @@ mod tests {
         }
         let lines = live.lines();
         assert_eq!(lines.len(), events.len(), "a silent event writes no line");
-        // The `--json` line a reader writes from the lines is the line the
-        // daemon published, byte for byte: the inverse drops nothing a reader
-        // needs and invents nothing the log never held. `Kind::Compacted` is
-        // why a line cannot be a state alone: it carries the numbers.
+        // The `--json` line a reader writes from the lines is the line the daemon published, byte
+        // for byte: the inverse drops nothing a reader needs and invents nothing the log never
+        // held. `Kind::Compacted` is why a line cannot be a state alone: it carries the numbers.
         let line = |event: &Event| {
             let mut bytes = serde_json::to_vec(event).unwrap();
             bytes.push(b'\n');
@@ -805,8 +788,6 @@ mod tests {
         );
     }
 
-    /// TRN07: a finish reason that contradicts the calls is the provider's
-    /// final word, not a fault a repeat may fix: one attempt.
     #[test]
     fn a_finish_that_contradicts_the_calls_makes_one_attempt() {
         let tmp = tempdir();
@@ -848,8 +829,6 @@ mod tests {
         let result = ran(&cfg, "ask", &path, &mut sink, &flag, &clock);
         assert_eq!(result.unwrap(), Outcome::Completed);
         let lines = live.lines();
-        // The durable length only grows, so a line never claims to stand
-        // before a record the log already holds.
         assert!((lines.windows(2)).all(|pair| pair[0].at <= pair[1].at));
         let states: Vec<_> = (lines.iter())
             .filter_map(|line| match line.kind {
@@ -866,7 +845,6 @@ mod tests {
             })
             .collect();
         assert_eq!(text, "finished");
-        // No line claims to stand past the log the turn wrote.
         let log = std::fs::metadata(path.join("conversation.jsonl")).unwrap();
         assert!(lines.iter().all(|line| line.at <= log.len()));
     }
@@ -874,8 +852,8 @@ mod tests {
     #[test]
     fn a_turn_that_keeps_nothing_leaves_no_live_lines_and_no_text() {
         let tmp = tempdir();
-        // Text arrives, then the stream ends without a finish: the reply
-        // fails for good, and the log keeps none of it.
+        // Text arrives and then the stream ends without a finish, so the reply fails
+        // for good and the log keeps none of it.
         let delta = json!({"index": 0, "delta": {"content": "never kept"}, "finish_reason": null});
         let body = response(&lh_testkit::events(&[json!({"choices": [delta]})]));
         let (_peer, cfg, clock) = followed(tmp.path(), body);
@@ -892,17 +870,17 @@ mod tests {
         };
         let result = ran(&cfg, "ask", &path, &mut sink, &flag, &clock);
         assert!(result.is_err());
-        // The turn began, so its failure is in the log; once the turn ends
-        // no view joins a reply the turn did not keep.
+        // The turn began, so its failure is in the log; once the turn ends, no view
+        // joins a reply the turn did not keep.
         let log = std::fs::read(path.join(lh_host::session::LOG)).unwrap();
         assert!(String::from_utf8_lossy(&log).contains("\"type\":\"done\""));
         let lines = live.lines().len() as u64;
         assert!(lines > 0 && live.line(1, 0, lines).is_none());
     }
 
-    /// One reply with the next `kind` sync of its session failing, and a
-    /// refresh billed as the reply ends: the result, whether the turn
-    /// faulted the log, its warnings, and the log length it reported.
+    /// One reply whose session fails the next `kind` sync, with a refresh billed as the reply
+    /// ends: it gives the result, whether the turn faulted the log, its warnings, and the log
+    /// length it reported.
     fn planted(
         tmp: &std::path::Path,
         kind: &'static str,
@@ -991,7 +969,7 @@ mod tests {
         assert!(faulted);
         assert_eq!(warnings, [format!("{LOG_FAILED}: IoError")]);
         assert_eq!(seen, 0);
-        // Nothing follows the faulted refresh: not even the Done.
+        // Nothing follows the faulted refresh, not even the Done.
         let session = tmp.path().join("session");
         assert!(
             lh_host::session::history(&session, &Flag::new(false))
@@ -1052,7 +1030,7 @@ mod tests {
         cfg.variables = Arc::new(Variables::new(Vec::new()));
         let clock = Clock::test(None);
         let servers = Servers::new(clock.clone());
-        // One client's IDs ascend: the launch input precedes what it queued.
+        // One client's IDs ascend, and the launch input precedes what it queued.
         let initial = lh_host::client::admission_key().unwrap();
         let commands = FixtureCommands::default();
         commands.push("queued one").unwrap();
@@ -1356,8 +1334,8 @@ mod tests {
             turn.record(Message::text(Role::User, "work".into()))
                 .unwrap();
             let before = messages(&turn);
-            // A request failure would normally be recoverable. Failure to report
-            // its rollback must instead be fatal, even though the log is writable.
+            // A request failure would normally be recoverable. Failure to report its rollback must
+            // instead be fatal, even though the log is writable.
             let error = compaction_error(&cfg, &mut turn);
             assert_eq!(error.name(), "RestoreReportingFailed");
             assert!(!turn.session.journal.failed);

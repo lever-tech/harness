@@ -448,8 +448,8 @@ fn replacement_and_explicit_view_reset_invalidate_held_submit_completions() {
     assert!(v.core.prompt.text.is_empty());
 }
 
-// No completion is delivered here: the pressure is genuinely in-flight,
-// not already-admitted presentation bodies or fabricated bookkeeping.
+// No completion is delivered here: the pressure is in-flight, not admitted
+// presentation bodies or fabricated bookkeeping.
 fn hold_submissions(count: usize, text: &str) -> (View, Vec<(u64, Receipt)>) {
     let mut v = view();
     let held: Vec<_> = (1..=count)
@@ -468,7 +468,6 @@ fn hold_submissions(count: usize, text: &str) -> (View, Vec<(u64, Receipt)>) {
     (v, held)
 }
 
-/// The id of the one exact escape control `commands` hold.
 fn control_id(commands: &[Cmd], cancel: bool, run: u64) -> u64 {
     let (id, incarnation, target) = match commands {
         [

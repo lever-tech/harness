@@ -14,9 +14,9 @@ use lh_core::{
 };
 
 impl Engine {
-    /// Serve an admitted task and its eligible follow-ups using the same
-    /// engine and host. Each continuation gets fresh run state and must pass
-    /// the durable-Done fence before the native host can publish it.
+    /// Serve an admitted task and its eligible follow-ups on the same engine
+    /// and host. Each continuation gets fresh run state and passes the
+    /// durable-Done fence before the native host publishes it.
     pub fn serve(
         &mut self,
         host: &mut dyn Host,
@@ -69,7 +69,7 @@ impl Engine {
             };
             host.end_run(&end);
             // This Idle is an admission transaction: the native mailbox seals
-            // the just-finished interval while it returns its unconsumed input.
+            // the just-finished interval and returns its unconsumed input.
             crate::admission::service(host);
             let inbox = host.next(Boundary::Idle { due: None });
             input.accept(inbox.inputs)?;

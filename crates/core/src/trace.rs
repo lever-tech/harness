@@ -13,7 +13,6 @@ pub struct Build {
     pub dirty: Option<bool>,
 }
 impl Build {
-    /// Whether the recorded build-time facts are ones a report may show.
     pub fn valid(&self) -> bool {
         text::valid(&self.version, 64)
             && self.revision.as_deref().is_none_or(|revision| {

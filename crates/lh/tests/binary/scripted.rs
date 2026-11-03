@@ -27,7 +27,6 @@ impl Script {
     fn start(root: &Path, session: &Path, prompt: &str, name: &str, tag: &str) -> Self {
         Self::start_in(root, root, session, (prompt, name), tag)
     }
-    /// `start`, with `lh run` started in `dir`.
     fn start_in(
         root: &Path,
         dir: &Path,

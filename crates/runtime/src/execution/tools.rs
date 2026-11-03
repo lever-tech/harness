@@ -1,5 +1,5 @@
-//! Native execution of engine-approved tools: open saved input, discover
-//! allowed MCP tools, run effects, and capture their results.
+//! Native execution of engine-approved tools: open saved input, discover allowed
+//! MCP tools, run effects and capture their results.
 use super::{AgentCall, McpCall, Turn};
 use lh_core::conversation::{
     AgentArguments, Message, OUTPUT_LIMIT, SERVER_FAILED, Status, ToolResult,
@@ -28,8 +28,6 @@ use std::{
 
 use lh_core::tool::ShellCall;
 impl<'a, 'b: 'scope, 'scope> Turn<'a, 'b, 'scope> {
-    /// The saved output or attached file `name` refers to, opened; or why
-    /// there is none.
     pub(super) fn input(&self, name: &str) -> std::result::Result<Input, String> {
         let history = &self.session.history;
         let file = (history.input(name)).ok_or_else(|| format!("no output is named \"{name}\""))?;
@@ -47,7 +45,7 @@ impl<'a, 'b: 'scope, 'scope> Turn<'a, 'b, 'scope> {
             file: Arc::new(file),
         })
     }
-    /// Owned execution data only: no History, journal, view controller or callbacks.
+    /// Owned execution data only, with no History, journal, view controller or callbacks.
     fn executor(&self, id: &str) -> Result<Executor<'scope>> {
         Ok(Executor {
             cfg: self.cfg.clone(),
@@ -63,13 +61,12 @@ impl<'a, 'b: 'scope, 'scope> Turn<'a, 'b, 'scope> {
                 .expect("durable allow"),
         })
     }
-    /// Numbers the turn's next effect.
     pub(super) fn next_operation(&mut self) -> Result<u64> {
         self.operation = (self.operation.checked_add(1)).ok_or(Error::new("EffectIdLimit"))?;
         Ok(self.operation)
     }
-    /// Starts `run` on the effect thread as the next effect; its end wakes
-    /// the mailbox, if any.
+    /// Starts `run` on the effect thread as the next effect; its end wakes the mailbox,
+    /// if any.
     pub(super) fn task<T: Send + 'scope>(
         &self,
         run: impl FnOnce() -> T + Send + 'scope,
@@ -154,8 +151,8 @@ impl<'a, 'b: 'scope, 'scope> Turn<'a, 'b, 'scope> {
             .unwrap()
             .execute(call, input)
     }
-    /// What commands run with: the submitting environment, scrubbed now, so a key
-    /// a child fetched since is gone too.
+    /// What commands run with: the submitting environment, scrubbed here, so a key a child
+    /// fetched since is gone too.
     pub(super) fn variables(&self) -> Vec<(OsString, OsString)> {
         scrub(&self.cfg.variables, &[], self.key.as_deref())
     }
@@ -176,8 +173,8 @@ impl ToolCompletion {
     }
 }
 pub(super) type ToolEffect = super::effects::Pending<ToolCompletion>;
-/// Profile filtering borrows the one immutable server catalog; it never
-/// mutates a shared catalog or copies descriptions and schemas.
+/// Profile filtering borrows the one immutable server catalog, so it never mutates a
+/// shared catalog or copies descriptions and schemas.
 fn visible<'a>(
     cfg: &'a lh_host::config::Config,
     server: &'a str,
@@ -198,8 +195,8 @@ struct Executor<'a> {
     number: usize,
 }
 impl Executor<'_> {
-    /// How server `call.server` starts: in the config's directory, with the
-    /// commands' variables, less lh's own, plus the ones it names.
+    /// How the server of `call` starts: in the config's directory, with the commands'
+    /// variables, less lh's own, plus the ones it names.
     fn launch<'c>(&'c self, call: &'c McpCall) -> Launch<'c> {
         Launch {
             program: &call.program,
@@ -209,8 +206,8 @@ impl Executor<'_> {
             logs: Some(&self.dir),
         }
     }
-    /// The shared catalog of `call`'s server: as listed before, unless
-    /// `fresh`. Callers inspect only its borrowed visible definitions.
+    /// The shared catalog of `call`'s server, as listed before unless `fresh`; callers inspect
+    /// only its borrowed visible definitions.
     fn tools(
         &self,
         call: &McpCall,
@@ -220,9 +217,8 @@ impl Executor<'_> {
         let (server, launch) = (&call.server, self.launch(call));
         self.servers.tools(server, &launch, fresh, until)
     }
-    /// Why `call` names a tool its server does not list, if it does; a
-    /// server that cannot list its tools says why. Cancelled, it says
-    /// nothing: the policy step stops the batch.
+    /// Why `call` names a tool its server does not list, if it does; a server that cannot list
+    /// its tools says why. A cancelled call says nothing, because the policy step stops the batch.
     fn unknown(&self, call: &McpCall) -> Option<String> {
         let tool = call.tool.as_deref()?;
         let clock = &self.clock;
@@ -243,10 +239,9 @@ impl Executor<'_> {
             }
         }
     }
-    /// Run one `mcp` call: list, describe, or call, in what is left of its
-    /// time limit after `checking` its tool. What it gives is saved and read
-    /// like a command's output; a tool's error reads like exit 1. Returns
-    /// why the batch stops.
+    /// Runs one `mcp` call: list, describe, or call, in what is left of the time limit after
+    /// `checking` its tool. What it gives is saved and read like a command's output, and a tool's
+    /// error reads like exit 1. It answers why the batch stops.
     fn serve(&mut self, call: &McpCall, checking: Duration) -> (Message, Option<Error>) {
         let id = call.tool_call_id.clone();
         let number = self.number;
@@ -311,13 +306,11 @@ impl Executor<'_> {
         let stop = result.stop();
         (Message::tool(id, result, text), stop)
     }
-    /// A harness error as a `failed` result, with the artifact if the file
-    /// was made.
     pub(super) fn failed(&self, id: String, error: Error) -> (Message, Option<Error>) {
         executor::output_failed(&self.dir, self.number, id, error)
     }
-    /// Run one call. A harness error becomes a `failed` result, with the
-    /// artifact if the file was made. Returns why the batch stops.
+    /// Runs one call, turning a harness error into a `failed` result with the artifact if the
+    /// file was made, and answers why the batch stops.
     fn execute(&mut self, call: &ShellCall, input: Option<&Input>) -> (Message, Option<Error>) {
         let id = call.tool_call_id.clone();
         let artifact = lh_core::conversation::artifact(self.number);
@@ -363,8 +356,7 @@ impl Executor<'_> {
             Err(error) => self.failed(id, error),
         }
     }
-    /// The file a view call wrote to stdout, stored before its record; or
-    /// why there is none.
+    /// The file a view call wrote to stdout, stored before its record, or why there is none.
     fn attach(&self, run: &Run, stdout: &[u8]) -> Result<std::result::Result<Media, String>> {
         let why = match (run.status, run.exit.and_then(|e| e.code())) {
             (Status::Exited, Some(0)) if stdout.is_empty() => "stdout was empty".into(),
@@ -383,16 +375,16 @@ impl Executor<'_> {
         };
         Ok(Err(why))
     }
-    /// What commands run with: the submitting environment, scrubbed now, so a key
-    /// a child fetched since is gone too.
+    /// What commands run with: the submitting environment, scrubbed here, so a key a child
+    /// fetched since is gone too.
     pub(super) fn variables(&self) -> Vec<(OsString, OsString)> {
         scrub(&self.cfg.variables, &[], self.key.as_deref())
     }
 }
 /// How much of a refused file's stdout the model reads.
 const STDOUT_SLICE: usize = 4096;
-/// How a refused file starts, so the model sees what went wrong: a command
-/// may print its error to stdout.
+/// How a refused file starts, so the model sees what went wrong: a command may print its
+/// error to stdout.
 fn start(stdout: &[u8]) -> String {
     match stdout.len() {
         0 => String::new(),
@@ -678,7 +670,6 @@ mod tests {
         }
     }
 
-    /// H5: a turn's model calls go over one kept connection.
     #[test]
     fn ten_model_steps_share_one_connection() {
         use crate::execution::{self as turn, Fixture, Task};
@@ -740,8 +731,6 @@ mod tests {
         );
     }
 
-    /// `check` on a noninteractive native turn in `tmp` with config `file`,
-    /// whose commands run through `launcher -c`.
     fn with_turn(
         tmp: &std::path::Path,
         file: Value,
@@ -775,7 +764,6 @@ mod tests {
             check(&mut turn);
         })
     }
-    /// The engine for `cfg`.
     fn engine(cfg: &lh_host::config::Config) -> lh_engine::Engine {
         let settings = lh_engine::settings::EngineSettings::of(cfg);
         lh_engine::Engine::open(settings, lh_host::file::sha256, b"fixture")
@@ -792,11 +780,9 @@ mod tests {
         })
     }
 
-    /// TL03: a program rule sees where a command runs, and what a child is
-    /// told.
     #[test]
     fn program_rules_see_the_launcher_and_the_childs_name_and_prompt() {
-        // Denies a command through `ssh`, and a message to `kid` saying `hi`.
+        // This denies a command through `ssh`, and a message to `kid` saying `hi`.
         let judge = r#"read -r call; case "$call" in
             *'"shell":["ssh",'*|*'"name":"kid"'*'"prompt":"hi"'*) exit 2;; esac"#;
         let judge = json!(["/bin/sh", "-c", judge]);
@@ -836,7 +822,6 @@ mod tests {
         assert_eq!(start(b""), "");
         assert_eq!(start(b"usage: x\n"), r#"; it starts "usage: x\n""#);
         assert_eq!(start(b"\x89PNG\r\n"), r#"; it starts "\x89PNG\r\n""#);
-        // A command that prints its error to stdout keeps it in view.
         let error = format!("error: {}", "x".repeat(STDOUT_SLICE));
         let expected = format!("; it starts \"{}\"", &error[..STDOUT_SLICE]);
         assert_eq!(start(error.as_bytes()), expected);

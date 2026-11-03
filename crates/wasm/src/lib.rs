@@ -197,7 +197,6 @@ impl EnvProgram {
     }
 }
 
-/// The module's ABI version.
 #[unsafe(no_mangle)]
 pub extern "C" fn lh_abi_version() -> u32 {
     ABI_VERSION
@@ -275,7 +274,7 @@ pub unsafe extern "C" fn lh_step(id: u32, input: *const u8, len: usize, out: *mu
 
 /// Close the exact generation:0=closed,2=stale/unknown/already closed. A slot is
 /// retired at generation exhaustion, never wrapped to an old handle. The current
-/// JS wrapper may ignore this result and remain idempotent itself.
+/// JS wrapper may ignore this result and remain idempotent.
 #[unsafe(no_mangle)]
 pub extern "C" fn lh_dispose(id: u32) -> i32 {
     lock().dispose(id)

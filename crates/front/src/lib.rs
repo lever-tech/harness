@@ -22,7 +22,7 @@ mod text_replay;
 pub mod view;
 pub mod width;
 
-// The names both renderers use most, at the root.
+// These are the names both renderers use most, so they sit at the root.
 #[allow(clippy::useless_attribute, clippy::pub_use)]
 pub use env::Env;
 #[allow(clippy::useless_attribute, clippy::pub_use)]

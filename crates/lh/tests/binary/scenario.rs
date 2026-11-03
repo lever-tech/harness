@@ -19,8 +19,6 @@ use std::{
 /// What the key command prints, with the number of the run after a dash.
 pub(crate) const KEY: &str = "synthetic-scenario-key";
 
-/// What a table's play left: each `run` step's output, the requests, the
-/// session log, and the directory it ran in.
 pub(crate) struct Played {
     pub outputs: Vec<Output>,
     pub requests: Vec<Captured>,
@@ -28,7 +26,6 @@ pub(crate) struct Played {
     pub dir: lh_testkit::TempDir,
 }
 
-/// The bytes of one reply the table names.
 fn reply(wire: &str, spec: &Value) -> Vec<u8> {
     if let Some(http) = spec["http"].as_str() {
         return http.as_bytes().to_vec();
@@ -56,7 +53,6 @@ fn reply(wire: &str, spec: &Value) -> Vec<u8> {
     response(&stream(wire, calls))
 }
 
-/// One record as the tables name it: its type, and what it says.
 fn describe(record: &Value) -> String {
     let field = |name: &str| record[name].as_str().map(str::to_owned);
     match record["type"].as_str().unwrap_or("?") {
@@ -97,7 +93,6 @@ fn prefix_stable(wire: &str, requests: &[Captured]) {
     }
 }
 
-/// The table's run of `lh`, with its arguments, in `dir`.
 fn command(dir: &Path, step: &Value, verb: &str) -> Command {
     let mut command = lh(dir);
     command.args([
@@ -138,7 +133,6 @@ fn exited(output: &Output, expected: &Value, context: &str) {
     );
 }
 
-/// Plays one table, and checks what it says must follow.
 pub(crate) fn play(name: &str, table: &Value) -> Played {
     let wire = table["wire"]
         .as_str()
@@ -147,7 +141,6 @@ pub(crate) fn play(name: &str, table: &Value) -> Played {
     let tmp = lh_testkit::tempdir();
     let dir = tmp.path().to_path_buf();
     let flag = |spec: &Value, name: &str| spec[name].as_bool().unwrap_or(false);
-    // A spec with `times` stands for that many replies alike.
     let replies: Vec<(Vec<u8>, bool, bool)> = (table["replies"].as_array().unwrap().iter())
         .flat_map(|spec| {
             let one = (reply(&wire, spec), flag(spec, "hold"), flag(spec, "stall"));
@@ -162,12 +155,9 @@ pub(crate) fn play(name: &str, table: &Value) -> Played {
         let _ = arrived.send(n);
         let (bytes, hold, stall) = &replies[n];
         if *hold {
-            // Held until the table releases it, or the client goes away.
             let _ = released.recv_timeout(HANG);
         }
         let _ = stream.write_all(bytes);
-        // A reply that stops and goes silent: the client's clock moves on
-        // until it gives up and closes.
         if *stall {
             lh_testkit::until_closed(stream, || {
                 lh_testkit::advance(&clock, std::time::Duration::from_secs(30))
@@ -266,7 +256,6 @@ pub(crate) fn play(name: &str, table: &Value) -> Played {
         let expected: Vec<&str> = expected.iter().map(|r| r.as_str().unwrap()).collect();
         assert_eq!(records, expected, "{name}: records");
     }
-    // The effects of the calls, as the model read them back.
     let results: Vec<String> = (log.iter())
         .filter(|record| record["type"] == "message" && record["message"]["role"] == "tool")
         .map(|record| {
@@ -290,10 +279,8 @@ pub(crate) fn play(name: &str, table: &Value) -> Played {
             "{name}: result {n}: {got}"
         );
     }
-    // A key never reaches the log.
     let text = fs::read_to_string(dir.join("session/conversation.jsonl")).unwrap();
     assert!(!text.contains(KEY), "{name}: the key was recorded");
-    // Which run of the key command each request carried.
     if let Some(keys) = table["keys"].as_array() {
         let sent: Vec<Value> = (requests.iter())
             .map(|request| {
@@ -304,7 +291,6 @@ pub(crate) fn play(name: &str, table: &Value) -> Played {
             .collect();
         assert_eq!(&sent, keys, "{name}: keys");
     }
-    // The files the calls made, or must not have made.
     for (file, made) in table["files"].as_object().into_iter().flatten() {
         assert_eq!(
             dir.join(file).exists(),

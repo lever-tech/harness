@@ -1,4 +1,4 @@
-//! Embed exactly the selected WASM bytes, with no runtime filesystem fallback.
+//! The build embeds the selected WASM bytes; no runtime filesystem fallback.
 use std::{fs, io, path::Path};
 
 fn embed(named: &Path, asset: &Path, optional: bool) -> io::Result<()> {

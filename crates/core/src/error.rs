@@ -82,7 +82,7 @@ impl Error {
         self.facts.as_deref().map_or(&[], Vec::as_slice)
     }
 
-    /// The error with `fact`, unless it already has it: a cause passed up
+    /// The error with `fact`, unless it has it: a cause passed up
     /// through two layers that both know the path names it once.
     pub fn with(mut self, fact: Fact) -> Self {
         let facts = self.facts.get_or_insert_default();
@@ -143,7 +143,6 @@ impl Error {
         out
     }
 
-    /// The name and the system's or parser's reason.
     fn head(&self) -> String {
         let mut out = self.name.to_owned();
         for fact in self.facts() {
@@ -259,7 +258,6 @@ pub enum Class {
     Failed,
 }
 impl Class {
-    /// The class of the failure named `name`.
     pub fn of(name: &str) -> Self {
         match name {
             "NotFound" | Error::FILE_NOT_FOUND | Error::UNKNOWN_SESSION | "NotRegularFile" => {

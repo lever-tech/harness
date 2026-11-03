@@ -27,7 +27,7 @@ pub struct Agent {
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Snapshot {
-    /// Descendants only; the root's own inference/warming are already in head.
+    /// Descendants only; the root's own inference/warming are in head.
     pub total: UsageTotal,
     pub agents: Vec<Agent>,
     /// More never-attempted nodes remain in this discovery pass.

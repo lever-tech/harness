@@ -50,11 +50,9 @@ impl Argv {
         }
         Ok(())
     }
-    /// The bytes its program and arguments take together.
     pub fn bytes(&self) -> usize {
         self.program.as_os_str().len() + (self.args.iter()).map(String::len).sum::<usize>()
     }
-    /// The program and its arguments, as a config writes them.
     pub fn words(&self) -> Vec<String> {
         let program = self.program.to_string_lossy().into_owned();
         std::iter::once(program)
@@ -70,8 +68,8 @@ impl Argv {
             .map(|word| format!("{word}\n"))
             .collect()
     }
-    /// The shell `text` names: one word per line, empty lines dropped, and
-    /// one a session can keep.
+    /// The shell `text` names: one word per line, empty lines dropped, one a
+    /// session can keep.
     pub fn read(text: &str) -> Result<Self> {
         let words: Vec<String> = (text.lines())
             .filter(|line| !line.is_empty())
@@ -99,8 +97,7 @@ impl Argv {
         }
         Ok(())
     }
-    /// The shell as one row shows it: its words, shell-quoted, one after
-    /// the next.
+    /// The shell as one row shows it: its words, shell-quoted, in order.
     pub fn line(&self) -> String {
         (self.words().iter())
             .map(|word| crate::text::shell_word(word))

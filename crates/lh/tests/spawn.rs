@@ -38,7 +38,6 @@ use std::{
 };
 use worker::WORKER;
 
-/// The `lh` binary this package built, run in `dir` on its test clock.
 fn lh(dir: &std::path::Path) -> std::process::Command {
     lh_testkit::lh(env!("CARGO_BIN_EXE_lh"), dir)
 }
@@ -53,7 +52,6 @@ fn main() {
 
 /// Every test, by name. A test function left out is dead code, which Clippy
 /// refuses.
-/// Each name, paired with its test.
 macro_rules! tests {
     ($($name:ident),* $(,)?) => { &[$((stringify!($name), $name as fn())),*] };
 }
@@ -149,7 +147,6 @@ fn harness(args: &[String]) -> i32 {
 fn worker() -> PathBuf {
     std::env::current_exe().expect("this binary")
 }
-/// A program and its arguments, as a session names its shell.
 fn argv(program: &Path, args: &[&str]) -> Argv {
     let args = args.iter().map(|arg| (*arg).to_owned()).collect();
     Argv {
@@ -157,17 +154,14 @@ fn argv(program: &Path, args: &[&str]) -> Argv {
         args,
     }
 }
-/// The environment a call runs through: the worker, then `steps`.
 fn environment(steps: &[&str]) -> Argv {
     argv(&worker(), &[&[WORKER], steps].concat())
 }
-/// A program that runs `steps`.
 fn command(steps: &[&str]) -> Command {
     let mut command = Command::new(worker());
     command.arg(WORKER).args(steps);
     command
 }
-/// A call of `command`, run through `environment`.
 fn shell_call(environment: &Argv, command: &str, timeout: u32) -> ShellCall {
     ShellCall {
         tool_call_id: "call".into(),
@@ -179,8 +173,6 @@ fn shell_call(environment: &Argv, command: &str, timeout: u32) -> ShellCall {
         view: false,
     }
 }
-/// `supervise` with no cancel flag, `secs` to run, and the test clock at
-/// `clock`, if given.
 fn watch(
     command: (Command, Option<File>),
     streams: Streams<'_>,
@@ -196,8 +188,6 @@ fn watch(
     );
     supervise(command, streams, text, bounds, timeout, &flag, &clock).unwrap()
 }
-/// Runs `steps`, the last of them the command, and reports it as output 7,
-/// with the output in memory.
 fn run(steps: &[&str], timeout: u32, limit: usize, flag: &Flag) -> (ToolResult, String) {
     run_in(steps, timeout, (limit, 64 * 1024), flag)
 }
@@ -227,7 +217,6 @@ fn run_call(
     flag: &Flag,
 ) -> (ToolResult, String) {
     let mut output = Vec::new();
-    // A test clock the command moves through `LH_CLOCK`.
     let dir = tempdir();
     let file = dir.path().join("clock");
     // The executor clears the environment; the lh passes PATH in real runs.
@@ -249,7 +238,6 @@ fn run_call(
     assert_eq!(output.len(), run.total);
     run.report((call.output.as_deref(), call.timeout), 7, None)
 }
-/// Runs `steps`, the last of them the command, with `input` as its stdin.
 fn feed(steps: &[&str], timeout: u32, input: &[u8]) -> (ToolResult, String) {
     let (command, steps) = steps.split_last().expect("a command");
     let dir = tempdir();
@@ -505,7 +493,6 @@ fn the_model_reads_whole_characters_and_is_told_what_was_cut() {
     // 300 of them fit, though the head ends inside one.
     let (_, text) = run(&["euros=300"], 1024);
     assert_eq!(text, format!("exit 0\n\n{}", "€".repeat(300)));
-    // Lines are cut at line ends, and counted.
     let (_, text) = run(&["lines=10000"], 1024);
     let (_, output) = text.split_once("\n\n").unwrap();
     let lines: Vec<&str> = output.lines().collect();
@@ -520,7 +507,6 @@ fn the_model_reads_whole_characters_and_is_told_what_was_cut() {
         lines[gap],
         format!("[{} lines omitted; {full}]", after - before - 1)
     );
-    // Short output is whole.
     let (_, text) = run(&["lines=3"], 1024);
     assert_eq!(text, "exit 0\n\n1\n2\n3\n");
 }
@@ -546,14 +532,12 @@ fn key_command_prints_one_valid_key_or_fails() {
     ] {
         assert!(key(bad).is_err(), "{bad}");
     }
-    // The limit given is the limit.
     let late = format!("echo 60000 > '{}'; {hang}", file.display());
     assert_eq!(key(&late).unwrap_err().name(), "ApiKeyCommandFailed");
     let cancelled = command_key(&hang, cwd, minute, &Flag::new(true), &clock);
     assert_eq!(cancelled.unwrap_err().name(), "Cancelled");
 }
 fn an_input_is_the_commands_stdin_and_none_is_empty() {
-    // Directly, and through a wrapper.
     for steps in [&["cat"][..], &["wrap", "cat"][..]] {
         let (result, text) = feed(steps, 5, b"one\ntwo\n");
         assert_eq!(
@@ -737,8 +721,6 @@ fn inherited_fd_case(mode: &str, probe: &str) {
     }
 }
 
-/// Unprotected, inherited files and the connected socket stay usable; the
-/// startup protection marks them without closing them.
 fn inherited_descriptors_stay_usable_unprotected_and_when_marked() {
     for (mode, probe) in [
         ("inherit", "open"),
@@ -750,8 +732,6 @@ fn inherited_descriptors_stay_usable_unprotected_and_when_marked() {
     }
 }
 
-/// The binary's startup protects inherited files and the connected socket,
-/// above a lowered soft limit too, and works with a clean parent.
 fn binary_startup_protects_inherited_descriptors() {
     for mode in ["inherit", "limited", "clean"] {
         inherited_fd_case(mode, "closed");

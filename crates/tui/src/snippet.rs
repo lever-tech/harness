@@ -1,30 +1,29 @@
-//! `$` snippets for the prompt: the word before the cursor, replaced on Tab
-//! by a file's text. A name is the first match under the config's
-//! `snippets` entries, and one that is executable gives what it prints. A
-//! path starts with `/`, `~/`, or `./`, and only ever gives its text: a
-//! file anyone could leave there never runs.
+//! `$` snippets for the prompt: the word before the cursor, replaced on Tab by a
+//! file's text. A name is the first match under the config's `snippets` entries,
+//! and one that is executable gives what it prints. A path starts with `/`, `~/`,
+//! or `./`, and only ever gives its text: a file anyone could leave there never runs.
 use super::state::Host;
 use lh_core::error::{Error, Result};
 use lh_host::file;
 use std::path::{Path, PathBuf};
 
-/// Matching children examined per directory entry, and names listed when
-/// several match; both bound one Tab.
+/// Caps the matching children examined per directory entry and the names listed when several match;
+/// both bound one Tab.
 const SCAN_LIMIT: usize = 256;
 const LIST_LIMIT: usize = 64;
 
-/// What Tab on a `$` word finds.
+/// Holds what Tab on a `$` word finds.
 #[derive(Debug)]
 pub(crate) enum Found {
-    /// One file; `runs` when an executable one gives what it prints.
-    One { path: PathBuf, runs: bool },
-    /// Several names start with the word.
+    One {
+        path: PathBuf,
+        runs: bool,
+    },
     Many,
-    /// Complete the spelling first; this Tab never reads or executes it.
+    /// This Tab only completes the spelling; it never reads or executes the file.
     Prefix(String),
 }
 
-/// What Tab on the word `rest` does. `None` when no snippet matches.
 pub(crate) fn complete(rest: &str, host: &Host) -> Result<Option<Found>> {
     if let Some(path) = path(rest, host)? {
         if path.is_file() {
@@ -50,7 +49,7 @@ pub(crate) fn complete(rest: &str, host: &Host) -> Result<Option<Found>> {
         _ => Some(Found::Many),
     })
 }
-/// Bounded choices for either configured names or a literal path prefix.
+/// Lists the bounded choices a name or a literal path prefix matches.
 pub(crate) fn matching(rest: &str, host: &Host) -> Vec<(String, PathBuf)> {
     let Ok(Some(path)) = path(rest, host) else {
         return candidates(rest, &host.snippets);
@@ -83,7 +82,6 @@ pub(crate) fn matching(rest: &str, host: &Host) -> Vec<(String, PathBuf)> {
     out
 }
 
-/// A path form: `/`, `~/`, or `./`, folded; `None` when `rest` is a name.
 pub(crate) fn path(rest: &str, host: &Host) -> Result<Option<PathBuf>> {
     if rest.starts_with('/') {
         return lh_config::document::resolve(Path::new("/"), Path::new(rest)).map(Some);
@@ -103,9 +101,6 @@ pub(crate) fn path(rest: &str, host: &Host) -> Result<Option<PathBuf>> {
     Ok(None)
 }
 
-/// Files whose name starts with `prefix`, from the first entry with a match:
-/// a directory lists its children, files only, dotfiles skipped; a file
-/// entry matches by its own name.
 fn candidates(prefix: &str, entries: &[PathBuf]) -> Vec<(String, PathBuf)> {
     for entry in entries {
         let mut found: Vec<(String, PathBuf)> = Vec::new();
@@ -141,9 +136,7 @@ fn candidates(prefix: &str, entries: &[PathBuf]) -> Vec<(String, PathBuf)> {
     Vec::new()
 }
 
-/// The file's text, or what `run` gets it to print when it `runs` and is
-/// executable, trailing newlines dropped; empty would take the word with
-/// it, so it fails.
+/// Fails on empty text, which would take the word it replaces with it.
 pub(crate) fn text(
     path: &Path,
     room: usize,
@@ -176,14 +169,12 @@ mod tests {
             ..Host::default()
         }
     }
-    /// What Tab on `rest` inserts; an executable prints "ran".
     fn inserted(rest: &str, room: usize, host: &Host) -> Result<String> {
         match complete(rest, host)? {
             Some(Found::One { path, runs }) => text(&path, room, runs, || Ok(b"ran\n".to_vec())),
             _ => panic!("expected one file"),
         }
     }
-    /// The names Tab on `rest` lists.
     fn listed(rest: &str, host: &Host) -> Vec<String> {
         assert!(matches!(complete(rest, host), Ok(Some(Found::Many))));
         let found = candidates(rest, &host.snippets);
@@ -206,13 +197,11 @@ mod tests {
         std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
         let meta = meta(tmp.path());
         assert_eq!(inserted("notes", 100, &meta).unwrap(), "notes");
-        // An executable gives what it prints, not its text.
         assert!(
             matches!(complete("to", &meta).unwrap(), Some(Found::Prefix(word)) if word == "tool")
         );
         assert_eq!(inserted("tool", 100, &meta).unwrap(), "ran");
         assert_eq!(listed("review", &meta), ["review.md", "review.txt"]);
-        // The empty word lists every name; a dotfile is not one.
         assert_eq!(
             listed("", &meta),
             ["notes", "review.md", "review.txt", "tool"]
@@ -235,8 +224,8 @@ mod tests {
         let absolute = tmp.path().join("draft.md");
         let rest = absolute.to_str().unwrap();
         assert_eq!(inserted(rest, 100, &meta).unwrap(), "draft");
-        // Partial paths complete without reading/executing; a missing prefix
-        // leaves the user's word unchanged.
+        // A partial path completes without reading or executing it, and a prefix
+        // that matches nothing leaves the user's word unchanged.
         assert!(
             matches!(complete("./dra", &meta).unwrap(), Some(Found::Prefix(word)) if word == "./draft.md")
         );
@@ -257,12 +246,10 @@ mod tests {
         let error = |rest: &str, room| inserted(rest, room, &meta).unwrap_err().name();
         assert_eq!(error("empty", 100), "EmptySnippet");
         assert_eq!(error("big", 3), "InputLimit");
-        // A directory full of matches stays within its scan and list bounds.
         for n in 0..300 {
             std::fs::write(tmp.path().join(format!("c{n:03}")), "x").unwrap();
         }
         assert_eq!(listed("c", &meta).len(), LIST_LIMIT);
-        // Names that do not match never use up the scan.
         std::fs::write(tmp.path().join("zz"), "last").unwrap();
         assert_eq!(inserted("zz", 100, &meta).unwrap(), "last");
     }
@@ -277,8 +264,8 @@ mod tests {
             snippets: vec![other.path().to_path_buf(), tmp.path().join("stand.md")],
             ..meta(tmp.path())
         };
-        // `other`, listed first, wins the name; the plain file entry has
-        // the same name, so it only answers when no earlier entry matches.
+        // The earlier entry wins the name, so the plain file entry beside it
+        // only answers when nothing before it matches.
         assert!(
             matches!(complete("sta", &meta).unwrap(), Some(Found::Prefix(word)) if word == "stand.md")
         );

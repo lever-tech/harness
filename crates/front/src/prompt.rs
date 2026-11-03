@@ -11,7 +11,8 @@ use lh_core::{
 pub const INPUT_LIMIT: usize = lh_core::conversation::PROMPT_LIMIT;
 const HISTORY_LIMIT: usize = 1024 * 1024;
 
-/// Keep multiline text, never terminal escape sequences.
+/// The cleaned text keeps newlines and tabs and loses every other control
+/// character, so a terminal escape sequence never survives.
 pub fn clean(text: &str) -> String {
     text.replace("\r\n", "\n")
         .replace('\r', "\n")
@@ -25,51 +26,49 @@ pub struct Prompt {
     pub text: String,
     pub cursor: usize,
     /// The prompts sent before, and the one shown while stepping through
-    /// them; the end is the draft.
+    /// them. The end is the draft.
     history: Texts<String, { usize::MAX }, HISTORY_LIMIT>,
-    /// The text typed before stepping.
+    /// The text typed before stepping through the history.
     draft: String,
-    /// How many rows above the cursor the window over the prompt is shown:
-    /// zero follows the cursor, and any edit brings it back.
+    /// How many rows above the cursor the window over the prompt sits. Zero
+    /// follows the cursor, and any edit brings it back.
     pub scroll: usize,
 }
 impl Prompt {
-    /// Replace the whole text: an `$EDITOR` result, a recalled prompt, or
-    /// text returned to the prompt. The cursor goes to the end, and stepping
-    /// through sent prompts is forgotten. Unlike typing, a recalled prompt
-    /// keeps whatever length it was sent with.
+    /// Replaces the whole text and puts the cursor at its end, forgetting any
+    /// history step. Unlike typing, this keeps whatever length it was sent
+    /// with.
     pub fn set(&mut self, text: String) {
         self.text = text;
         self.focus(self.text.len());
         self.history.end();
     }
     /// A session switch: the prompts sent in the old session are not this
-    /// one's history. The draft, and the cursor in it, stay.
+    /// one's history. The draft and its cursor stay.
     pub fn forget(&mut self) {
         self.history = Texts::default();
         self.draft = self.text.clone();
     }
-    /// The prompt was sent: it is empty.
     pub fn sent(&mut self) {
         self.set(String::new());
         self.draft = String::new();
     }
-    /// Show `text`. A draft here moves to the sent prompts.
+    /// Shows `text`, and the draft it replaces moves into the sent prompts.
     pub fn replace(&mut self, text: String) {
         if !self.text.trim().is_empty() {
             self.remember(&self.text.clone());
         }
         self.set(text);
     }
-    /// Insert `text` at the cursor: a paste, or a snippet word that was all
-    /// there was. Fails at the prompt's limit.
+    /// Inserts `text` at the cursor, a paste or a snippet word that was all
+    /// there was, and fails at the prompt's limit.
     pub fn insert(&mut self, text: &str) -> Result<()> {
         let at = self.cursor;
         self.edit(at, at, &clean(text))
     }
-    /// Replace `start..end` with `text`: Tab's snippet. The cursor goes
-    /// after it. Fails at the prompt's limit. Returns whether the inserted
-    /// text was verbatim, so a textarea can resync after normalization.
+    /// Replaces `start..end` with Tab's snippet, and the cursor goes after
+    /// it. Fails at the prompt's limit. The returned flag says whether `text`
+    /// went in verbatim, so a textarea can resync after normalization.
     pub fn splice(&mut self, start: usize, end: usize, text: &str) -> Result<bool> {
         let cleaned = clean(text);
         self.edit(start, end, &cleaned)?;
@@ -80,15 +79,14 @@ impl Prompt {
         }
         Ok(cleaned == text)
     }
-    /// Erasing: Backspace, Delete, Ctrl-W, and Ctrl-U.
     fn erase(&mut self, start: usize, end: usize) {
-        // Erasing never passes the limit.
+        // Erasing never passes the limit, so the error is discarded.
         let _ = self.edit(start, end, "");
     }
-    /// Replace `start..end` with `text`; the cursor goes after it. Fails
-    /// past the prompt's limit, or for a range the text does not hold whole
-    /// (reversed, past its end, or inside a character), having changed
-    /// nothing: a range kept from an older text is refused, never applied.
+    /// Replaces `start..end` with `text` and moves the cursor after it. It
+    /// fails, having changed nothing, for a range the text does not hold whole
+    /// (reversed, past its end, or inside a character): a range kept from an
+    /// older text is refused, never applied.
     fn edit(&mut self, start: usize, end: usize, text: &str) -> Result<()> {
         let held =
             start <= end && self.text.is_char_boundary(start) && self.text.is_char_boundary(end);
@@ -99,9 +97,9 @@ impl Prompt {
             return Ok(());
         }
         let after = self.text.len() + text.len() - (end - start);
-        // A change that does not grow the text is taken even when the prompt
-        // is past its limit: a recalled prompt keeps the length it was sent
-        // with, and must stay editable. One that grows it must fit.
+        // A change that does not grow the text is taken even past the limit:
+        // a recalled prompt keeps the length it was sent with and must stay
+        // editable. One that grows the text must fit.
         if after > INPUT_LIMIT && after >= self.text.len() {
             return Err(Error::new("InputLimit"));
         }
@@ -109,15 +107,15 @@ impl Prompt {
         self.focus(start + text.len());
         Ok(())
     }
-    /// The cursor to the start or the end of the whole text: a click on the
-    /// count of the rows the prompt hides.
+    /// Moves the cursor to the start or the end of the whole text, as a click
+    /// on the count of rows the prompt hides does.
     pub fn leap(&mut self, start: bool) {
         self.focus(match start {
             true => 0,
             false => self.text.len(),
         });
     }
-    /// Move the window over the prompt one row further back, or nearer the
+    /// Moves the window over the prompt one row further back, or nearer the
     /// cursor, within the `total` rows the text takes.
     pub fn window(&mut self, back: bool, total: usize) {
         self.scroll = match back {
@@ -125,7 +123,6 @@ impl Prompt {
             false => self.scroll.saturating_sub(1),
         };
     }
-    /// Move the cursor without changing the text.
     fn focus(&mut self, at: usize) {
         self.cursor = at;
         self.scroll = 0;
@@ -136,8 +133,9 @@ impl Prompt {
         self.edit(at, at, text)
     }
 
-    /// One editing key. Enter here is a newline, as is Ctrl-J; sending is
-    /// the caller's. True when text, cursor, or history selection changed.
+    /// Applies one editing key and reports whether the text, the cursor, or
+    /// the history selection changed. Enter here is a newline, as is Ctrl-J;
+    /// sending is the caller's.
     pub fn key(&mut self, key: Key) -> Result<bool> {
         let (control, alt) = (key.control, key.alt);
         let at = self.cursor;
@@ -195,20 +193,21 @@ impl Prompt {
             .find('\n')
             .map_or(self.text.len(), |i| at + i)
     }
-    /// Back over blanks, then over one word: the shell's Ctrl-W.
+    /// Moves back over trailing blanks and then over one word, as the shell's
+    /// Ctrl-W does.
     fn word_back(&self, at: usize) -> usize {
         let text = self.text[..at].trim_end();
         text.trim_end_matches(|c: char| !c.is_whitespace()).len()
     }
-    /// The caret's rendered row and column, and total rows, without retaining
-    /// offscreen rendered rows. Drawing and native arrows use the same walk.
+    /// The caret's rendered row and column, and the total rows, without
+    /// retaining offscreen rows. Drawing and the native arrows share this walk.
     pub fn measure(&self, width: usize) -> (usize, usize, usize) {
         let (_, row, column, total) =
             crate::line::layout_range(&self.text, "", "", width, self.cursor, 0..0);
         (row, column, total)
     }
-    /// Native arrows follow the same wrapped display rows that are painted.
-    /// False at the outer edge lets the existing history behavior handle it.
+    /// The native arrows follow the same wrapped display rows that get
+    /// painted. False at the outer edge lets history recall handle the key.
     pub(crate) fn move_row(&mut self, width: usize, down: bool) -> bool {
         let Some(at) = crate::line::vertical(&self.text, width, self.cursor, down) else {
             return false;
@@ -216,7 +215,7 @@ impl Prompt {
         self.focus(at);
         true
     }
-    /// The same column on the line below or above, if there is one.
+    /// The same column on the line below or above, when there is one.
     fn vertical(&self, at: usize, down: bool) -> Option<usize> {
         let column = self.text[self.start(at)..at].chars().count();
         let start = if down {
@@ -236,7 +235,6 @@ impl Prompt {
         )
     }
 
-    /// Keep a sent prompt for Up and Down, within HISTORY_LIMIT bytes.
     pub fn remember(&mut self, text: &str) {
         if text.is_empty()
             || text.len() > HISTORY_LIMIT
@@ -247,9 +245,10 @@ impl Prompt {
         self.history.end();
         self.history.push(text.to_owned());
     }
-    /// Retain a complete recovery batch before acknowledging anything. Unlike
-    /// sent-prompt history, distinct receipts with equal text keep distinct
-    /// entries. A typing conflict leaves the draft, caret and scroll untouched.
+    /// Retains a complete recovery batch before acknowledging anything. Unlike
+    /// the sent-prompt history, two receipts with equal text stay distinct
+    /// entries, and a typing conflict leaves the draft, caret, and scroll
+    /// untouched.
     pub fn recover(&mut self, texts: &[&str]) -> Result<()> {
         let bytes = texts
             .iter()
@@ -259,9 +258,9 @@ impl Prompt {
             return Err(Error::new("RecoveryLimit"));
         }
         self.history.end();
-        // Empty attachment-only completions are accepted but have no text
-        // to recall. Every retained entry now consumes the history byte bound.
-        // Do not use remember(): equal nonempty receipts remain distinct.
+        // Empty attachment-only completions are accepted but carry no text to
+        // recall. Do not use remember() here: equal nonempty receipts must stay
+        // distinct.
         for text in texts.iter().copied().filter(|text| !text.is_empty()) {
             self.history.push(text.to_owned());
         }
@@ -279,7 +278,7 @@ impl Prompt {
             self.remember(&text);
         }
     }
-    /// Show the sent prompt before or after the one shown; past the newest
+    /// Shows the sent prompt before or after the one shown; past the newest
     /// is the draft.
     fn recall(&mut self, older: bool) -> bool {
         let (at, len) = (self.history.cursor(), self.history.len());
@@ -329,7 +328,6 @@ mod tests {
         };
         prompt.key(key).unwrap();
     }
-    /// The text, caret and scroll.
     fn shown(prompt: &Prompt) -> (&str, usize, usize) {
         (&prompt.text, prompt.cursor, prompt.scroll)
     }
@@ -480,7 +478,6 @@ mod tests {
         assert_eq!(prompt.cursor, 4, "Ctrl-A on the changed line");
         control(&mut prompt, 'e');
         assert_eq!(prompt.cursor, 8, "Ctrl-E after the inserted character");
-        // Down puts the cursor on the last line; its end is the text's end.
         press(&mut prompt, Code::Down);
         control(&mut prompt, 'e');
         assert_eq!(shown(&prompt), ("one\ntwoX\nthree", 14, 0));
@@ -566,7 +563,6 @@ mod tests {
 
     #[test]
     fn recall_returns_the_draft() {
-        // Stepping past the newest sent prompt returns the draft.
         let mut prompt = Prompt::default();
         prompt.remember("sent");
         type_text(&mut prompt, "draft");
@@ -576,14 +572,14 @@ mod tests {
         assert_eq!(prompt.text, "draft");
     }
 }
-/// A model of plain editing, against random keys and edits.
+/// A model of plain editing, checked against random keys and edits.
 #[cfg(test)]
 mod model {
     use super::*;
     use lh_core::keys::{Code, Key};
     use lh_testkit::{Rng, fuzz};
 
-    /// The text and cursor as characters: what the plain keys must do.
+    /// The text and cursor as characters, which is what the plain keys track.
     struct Model {
         chars: Vec<char>,
         cursor: usize,
@@ -628,7 +624,6 @@ mod model {
         let parts = ["a", " ", "é", "😀", "\n", "\t", "\r\n", "\x1b[A", "word "];
         (0..rng.below(6)).map(|_| *rng.pick(&parts)).collect()
     }
-    /// A random boundary in `prompt`.
     fn boundary(rng: &mut Rng, prompt: &Prompt) -> usize {
         let mut at = rng.below(prompt.text.len() + 1);
         while !prompt.text.is_char_boundary(at) {
@@ -636,7 +631,6 @@ mod model {
         }
         at
     }
-    /// Random keys and edits do what plain editing means.
     #[test]
     fn random_edits_match_a_model() {
         fuzz!(300, |rng| {
@@ -651,7 +645,6 @@ mod model {
                         shift,
                         ..Key::new(code)
                     };
-                    // Only typing can fail, and only past the limit.
                     let typed = match code {
                         Code::Char(ch) if !control => ch.len_utf8(),
                         Code::Enter | Code::Tab => 1,
@@ -742,7 +735,6 @@ mod model {
                         let range = count(start)..count(end);
                         let text = text(rng);
                         prompt.splice(start, end, &text).unwrap();
-                        // Replacing nothing with nothing is no change.
                         if !(range.is_empty() && clean(&text).is_empty()) {
                             model.cursor = range.start + clean(&text).chars().count();
                             model.chars.splice(range, clean(&text).chars());

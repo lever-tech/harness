@@ -54,8 +54,7 @@ pub(crate) fn scope(name: &str) -> &'static str {
 }
 
 /// The manual `lh config help` prints: the prose in `config.md`, with the field
-/// reference built from the fields themselves at the line that says
-/// `{{fields}}`.
+/// reference built from the fields at the line that says `{{fields}}`.
 pub fn manual() -> String {
     MANUAL.replace("{{fields}}", &reference())
 }
@@ -77,10 +76,8 @@ pub fn man() -> String {
 
 /// The field reference as a page reads it: the field's name on its own line,
 /// what its type takes and the layer that may set it under it, then its doc
-/// comment, indented two columns in.
-///
-/// Two columns is one fewer than the shortest name, so a name never shares its
-/// line with the phrase, and every entry reads the same.
+/// comment, indented two columns in — one fewer than the shortest name, so a
+/// name never shares its line with the phrase and every entry reads the same.
 fn reference_man() -> String {
     let mut out = String::new();
     for field in Layer::FIELDS {

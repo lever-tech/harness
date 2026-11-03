@@ -12,13 +12,10 @@ pub const TITLE: &str = "lever harness";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The program and its version, as the line that opens a session, the window
 /// title, and `--version` show them: `🭊🭊 lever harness v0.0.0`. The glyphs
-/// are part of the name; the version is the package's, the same one the user
-/// agent carries.
+/// are part of the name.
 pub const NAME: &str = concat!("🭊🭊 lever harness v", env!("CARGO_PKG_VERSION"));
 
-// ======== Primitives
-
-// Error names, never secrets.
+// Error names never carry secrets.
 pub mod error;
 
 // The cancel flag and signals.
@@ -38,8 +35,6 @@ pub mod output;
 
 // Private same-user Unix sockets: bind, connect, peer check.
 pub mod socket;
-
-// ======== Data and transports
 
 // Supervised shell commands.
 pub mod executor;

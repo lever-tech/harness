@@ -1,5 +1,5 @@
-//! One field-wise settings policy and frame decision for every native view.
-//! Decisions borrow the engine's fold; a view supplies intent, never a writer.
+//! Every native view uses one field-wise settings policy and one frame decision:
+//! a decision borrows the engine's fold, and a view supplies intent, never a writer.
 use lh_core::{
     argv::Argv,
     error::{Error, Result},
@@ -9,8 +9,8 @@ use lh_core::{
 };
 use lh_host::{client::Reframe, config::Config};
 
-/// One bounded field-wise patch, not a queue of stale whole settings. Later
-/// views replace only the fields they explicitly changed from their base.
+/// A field-wise patch, not a queue of stale whole settings: a later view replaces only the fields
+/// it changed from its base.
 #[derive(Clone, Default)]
 pub(crate) struct SettingsChange {
     pub(crate) name: Option<Option<String>>,
@@ -113,7 +113,8 @@ pub(crate) fn reframe(history: &History, change: Reframe) -> Result<(Settings, F
     }
     Ok((settings, frame))
 }
-/// A run records config/effort while retaining the shell's explicit log authority.
+/// A continued run takes config and effort from the launch; the shell its log recorded stays
+/// authoritative.
 pub(crate) fn continued(history: &History, cfg: &Config, name: Option<&str>) -> Settings {
     let logged = history.settings.as_ref();
     Settings {
