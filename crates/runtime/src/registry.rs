@@ -93,6 +93,9 @@ pub(super) struct Registry {
     /// way a concurrent caller does.
     #[cfg(test)]
     after_snapshot: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Runs between selecting a last reply and reading its message fragments.
+    #[cfg(test)]
+    before_message: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     pub(crate) start_child: Mutex<Option<StartChild>>,
 }
@@ -130,6 +133,8 @@ impl Registry {
             incarnation: lh_host::file::random()?,
             #[cfg(test)]
             after_snapshot: Mutex::new(None),
+            #[cfg(test)]
+            before_message: Mutex::new(None),
             #[cfg(test)]
             start_child: Mutex::new(None),
         }))
@@ -344,6 +349,10 @@ impl Registry {
         revision: [u64; 2],
         index: u64,
     ) -> Result<Message> {
+        #[cfg(test)]
+        if let Some(hook) = lock(&self.before_message).take() {
+            hook();
+        }
         let read = |offset| {
             let request = lh_core::projection::Read::Message {
                 revision,
@@ -365,6 +374,9 @@ impl Registry {
         path: &Path,
         mut facts: lh_core::projection::Facts,
     ) -> Result<Option<Message>> {
+        // Keep one owner across retries and every fragment. Otherwise maintenance can
+        // retire it after each read, so even freshly read facts name an obsolete epoch.
+        let _owner = self.session(path)?;
         for _ in 0..3 {
             let Some(index) = facts.last_assistant else {
                 return Ok(None);
@@ -654,6 +666,48 @@ mod tests {
         assert_eq!(stale_read.name(), "ProjectionChanged");
         let reply = registry.last_reply(&path, stale).unwrap().unwrap();
         assert_eq!(reply.content.as_deref(), Some("answer"));
+    }
+    #[test]
+    fn last_reply_keeps_a_reopened_owner_resident_through_retries_and_fragments() {
+        let tmp = tempdir();
+        let path = tmp.path().join("child");
+        let answer = "answer ".repeat(lh_core::projection::FRAGMENT_BYTES / 2);
+        let message = serde_json::json!({
+            "type": "message",
+            "message": {"role": "assistant", "content": answer},
+        });
+        logged(
+            &path,
+            &format!(
+                "{{\"type\":\"started\",\"at_ms\":1}}\n\
+                 {{\"type\":\"message\",\"message\":{{\"role\":\"user\",\"content\":\"ask\"}}}}\n\
+                 {message}\n\
+                 {{\"type\":\"done\",\"outcome\":\"completed\",\"error\":null,\"ms\":1}}\n"
+            ),
+        );
+        let previous = registry();
+        let facts = previous.facts(&path).unwrap();
+        previous.drain();
+
+        let registry = registry();
+        // A cold owner has no resident thread whose temporary reference could mask an
+        // unpinned lookup. Its first load will also invalidate the old facts naturally.
+        let owner = Arc::downgrade(&registry.session(&path).unwrap());
+        let (maintaining, held) = (Arc::downgrade(&registry), owner.clone());
+        *lock(&registry.before_message) = Some(Box::new(move || {
+            let registry = maintaining.upgrade().unwrap();
+            registry.maintain();
+            assert!(
+                held.upgrade().is_some(),
+                "maintenance must not evict the owner of an in-progress last reply"
+            );
+        }));
+        let reply = registry.last_reply(&path, facts.clone()).unwrap().unwrap();
+        assert_eq!(reply.content.as_deref(), Some(answer.as_str()));
+        let now = registry.facts(&path).unwrap();
+        assert_ne!(now.revision, facts.revision, "the stale facts were retried");
+        assert!(owner.upgrade().is_some());
+        registry.drain();
     }
     #[test]
     fn lifetime_locks_are_not_activity_and_probes_never_allocate_historical_owners() {
