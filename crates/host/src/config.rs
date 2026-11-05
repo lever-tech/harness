@@ -655,7 +655,8 @@ mod tests {
                 "ca_file": "roots.pem",
                 "mcp_servers": {"files": {
                     "command": ["./helpers/mcp", "--stdio"],
-                    "env": ["SYNTHETIC_HELPER"]
+                    "env": ["SYNTHETIC_HELPER"],
+                    "timeout_s": 9
                 }},
                 "profiles": {
                     "parent": {
@@ -709,6 +710,8 @@ mod tests {
             assert_eq!(server.command.program, included.join("helpers/mcp"));
             assert_eq!(server.command.args, ["--stdio"]);
             assert_eq!(&*server.env[0], "SYNTHETIC_HELPER");
+            // An exported file keeps the deadline the server sets.
+            assert_eq!(server.timeout_s.map(|own| own.0), Some(9), "{name}");
         }
         let child = Config::load(&path, Some("child")).unwrap();
         assert_eq!(child.file.command_timeout_s.0, 17);

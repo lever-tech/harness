@@ -311,6 +311,27 @@ mod tests {
     fn policy(text: &str) -> std::result::Result<Policy, serde_json::Error> {
         serde_json::from_str(text)
     }
+    #[test]
+    fn a_rule_that_names_a_server_decides_its_list_and_describe() {
+        let rules = policy(r#"{"mcp": {"files": "deny", "git": "allow"}}"#).unwrap();
+        // A list is decided on the server alone, a describe and a call on
+        // server and tool: a rule for the server reaches no describe.
+        assert!(rules.mcp.decide("files").is_some());
+        assert!(rules.mcp.decide("git").is_some());
+        assert!(rules.mcp.decide("other").is_none());
+        assert!(rules.mcp.decide("files read").is_none());
+        assert!(rules.mcp.decide("git log").is_none());
+        assert_eq!(
+            Rules::verdict(rules.mcp.decide("files")).to_string(),
+            "deny"
+        );
+        assert_eq!(Rules::verdict(rules.mcp.decide("git")).to_string(), "allow");
+        // A rule that names the tool reaches the describe and the call.
+        let named = policy(r#"{"mcp": {"git .*": "ask"}}"#).unwrap();
+        assert!(named.mcp.decide("git log").is_some());
+        assert!(named.mcp.decide("git").is_none());
+    }
+
     /// What the shell rules of `policy` do with `command`, and which rule
     /// decided.
     fn shell(policy: &Policy, command: &str) -> (String, Option<usize>) {

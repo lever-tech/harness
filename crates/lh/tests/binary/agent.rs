@@ -4175,7 +4175,7 @@ fn mcp_lists_and_describes_freely_and_every_call_asks() {
         assert_eq!(result("read"), format!("exit 0\n\n{listed}"), "{wire}");
         let describe = result("describe");
         assert!(
-            describe.contains("Second line.\n\ninputSchema: {"),
+            describe.contains("Second line.\n\ninput: {"),
             "{wire}: {describe}"
         );
         let server = r#"not run: unknown server "other"; the servers are fake"#;
@@ -4406,14 +4406,303 @@ fn checking_an_mcp_tool_takes_from_the_calls_time_limit() {
     command.env("LH_TEST_MCP_LIST_MS", "20000");
     lh_testkit::succeeded(&lh_testkit::output(&mut command));
     let result = tool_result(&peer.finish()[1], "echo");
-    // The limit passes during the second page or once it is in: the clock
-    // moves before the page arrives, so either may be seen first.
-    let listing = result.contains("did not list its tools within 30s");
-    assert!(result.starts_with("timed out") || listing, "{result}");
+    // The limit passes while the list is read, so the call has no time left
+    // and never goes out.
+    assert!(result.starts_with("timed out"), "{result}");
     // So the call never went out.
     let seen = fs::read_to_string(&log).unwrap();
     assert!(seen.contains(r#""method":"tools/list""#), "{seen}");
     assert!(!seen.contains(r#""method":"tools/call""#), "{seen}");
+}
+
+#[test]
+fn a_call_runs_when_the_server_cannot_list_and_a_dead_server_says_why() {
+    let tmp = lh_testkit::tempdir();
+    let dir = tmp.path();
+    let (log, command) = fake_mcp(dir);
+    let calls = json!([
+        mcp(
+            0,
+            "echo",
+            json!({"server":"fake","tool":"echo","arguments":{"text":"hi"}})
+        ),
+        mcp(
+            1,
+            "dead",
+            json!({"server":"dead","tool":"echo","arguments":{}})
+        ),
+    ]);
+    let peer = Peer::start(vec![response(&chat(Some(calls))), finished()]);
+    let servers = json!({
+        "fake": {"command":command,"env":["LH_TEST_MCP_LIST_FAIL"]},
+        "dead": {"command":["/nonexistent/server"]},
+    });
+    configure(
+        dir,
+        json!({"endpoint":peer.url,"model":"fixture","allow_http":true,
+            "mcp":["fake","dead"],"mcp_servers":servers,"policy":{"mcp":"allow"}}),
+    );
+    let mut run = turned(dir, "go");
+    run.env("LH_TEST_MCP_LIST_FAIL", "1");
+    lh_testkit::succeeded(&lh_testkit::output(&mut run));
+    let requests = peer.finish();
+    // A failed listing is no evidence against the call: the server's own
+    // answer is, and this one works.
+    assert_eq!(
+        tool_result(&requests[1], "echo"),
+        "exit 0\n\n{\"text\":\"hi\"}"
+    );
+    let seen = fs::read_to_string(&log).unwrap();
+    assert!(seen.contains(r#""method":"tools/list""#), "{seen}");
+    assert!(seen.contains(r#""method":"tools/call""#), "{seen}");
+    // A server that never starts fails the call with its own reason, not
+    // with a listing error, and not by hanging.
+    let dead = tool_result(&requests[1], "dead");
+    assert!(dead.starts_with("the MCP server failed"), "{dead}");
+    assert!(dead.contains("/nonexistent/server did not start"), "{dead}");
+}
+
+#[test]
+fn mcp_tools_says_when_a_servers_list_is_past_the_size_lh_keeps() {
+    let tmp = lh_testkit::tempdir();
+    let dir = tmp.path();
+    let (_, fake) = fake_mcp(dir);
+    let profile = json!({"endpoint":"http://127.0.0.1:9","model":"fixture","mcp":["fake"]});
+    let server = json!({"command":fake,"env":["LH_TEST_MCP_LIST","LH_TEST_MCP_FAT"]});
+    let config = json!({"default":"a","allow_http":true,
+        "mcp_servers":{"fake":server},"profiles":{"a":profile}});
+    write(&dir.join("config"), config);
+    let mut command = lh(dir);
+    // 1100 tools of 16 KiB are one line of 18 MB: past what lh reads.
+    command.env("LH_TEST_MCP_LIST", "1,1100");
+    command.env("LH_TEST_MCP_FAT", "1");
+    let output = lh_testkit::output(command.args(["mcp", "tools", "--config", "config"]));
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let said = format!("{}{}", stdout(&output), stderr(&output));
+    assert!(
+        said.contains("its answer was past the size lh keeps"),
+        "{said}"
+    );
+}
+
+#[test]
+fn a_tool_the_server_stopped_naming_is_reported_as_gone() {
+    let tmp = lh_testkit::tempdir();
+    let dir = tmp.path();
+    let (_, command) = fake_mcp(dir);
+    // Describing it is the first use: the list the call is checked against
+    // still has `fail`, and the list it is described from does not.
+    let calls = json!([mcp(0, "gone", json!({"server":"fake","tool":"fail"}))]);
+    let peer = Peer::start(vec![response(&chat(Some(calls))), finished()]);
+    let server = json!({"command":command,"env":["LH_TEST_MCP_LIST_CHANGED"]});
+    configure(
+        dir,
+        json!({"endpoint":peer.url,"model":"fixture","allow_http":true,
+            "mcp":["fake"],"mcp_servers":{"fake":server},"policy":{"mcp":"allow"}}),
+    );
+    let mut run = turned(dir, "go");
+    run.env("LH_TEST_MCP_LIST_CHANGED", "1");
+    lh_testkit::succeeded(&lh_testkit::output(&mut run));
+    let requests = peer.finish();
+    assert_eq!(
+        tool_result(&requests[1], "gone"),
+        "exit 1\n\nserver \"fake\" no longer lists tool \"fail\"\n"
+    );
+}
+
+#[test]
+fn mcp_tools_says_how_many_tools_it_left_out() {
+    let tmp = lh_testkit::tempdir();
+    let dir = tmp.path();
+    let (_, fake) = fake_mcp(dir);
+    let profile = json!({"endpoint":"http://127.0.0.1:9","model":"fixture","mcp":["fake"]});
+    let server = json!({"command":fake,"env":["LH_TEST_MCP_LIST","LH_TEST_MCP_FAT"]});
+    let config = json!({"default":"a","allow_http":true,
+        "mcp_servers":{"fake":server},"profiles":{"a":profile}});
+    write(&dir.join("config"), config);
+    let mut command = lh(dir);
+    // 600 tools of 16 KiB are one line of 9.4 MiB, which lh reads, and
+    // twice the catalog it keeps.
+    command.env("LH_TEST_MCP_LIST", "1,600");
+    command.env("LH_TEST_MCP_FAT", "1");
+    let output = lh_testkit::output(command.args(["mcp", "tools", "--config", "config"]));
+    lh_testkit::succeeded(&output);
+    let said = stdout(&output);
+    let listed = (said.lines())
+        .filter(|line| line.starts_with("fake t0_"))
+        .count();
+    assert!(listed > 0 && listed < 600, "{listed}: {said}");
+    // The header says how many it left out, and it is the whole line.
+    let left = format!("fake · {} more tools were too large to keep", 600 - listed);
+    assert_eq!(said.lines().next(), Some(left.as_str()), "{said}");
+    assert_eq!(said.lines().count(), listed + 1, "{said}");
+}
+
+#[test]
+fn mcp_tools_lists_for_the_servers_own_timeout() {
+    let tmp = lh_testkit::tempdir();
+    let dir = tmp.path();
+    let (_, fake) = fake_mcp(dir);
+    let profile = json!({"endpoint":"http://127.0.0.1:9","model":"fixture","mcp":["fake"]});
+    let server = json!({"command":fake,"env":["LH_TEST_MCP_LIST_MS"],"timeout_s":1});
+    let config = json!({"default":"a","allow_http":true,
+        "mcp_servers":{"fake":server},"profiles":{"a":profile}});
+    write(&dir.join("config"), config);
+    let mut command = lh(dir);
+    // Listing moves the clock 5 s, past the server's own 1 s deadline.
+    command.env("LH_TEST_MCP_LIST_MS", "5000");
+    let output = lh_testkit::output(command.args(["mcp", "tools", "--config", "config"]));
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let said = format!("{}{}", stdout(&output), stderr(&output));
+    assert!(said.contains("no list within 1s"), "{said}");
+}
+
+#[test]
+fn a_tool_the_catalog_left_out_is_not_refused() {
+    let tmp = lh_testkit::tempdir();
+    let dir = tmp.path();
+    let (_, command) = fake_mcp(dir);
+    let calls = json!([
+        mcp(
+            0,
+            "deep",
+            json!({"server":"fake","tool":"t0_599","arguments":{}})
+        ),
+        mcp(1, "nodesc", json!({"server":"fake","tool":"t0_599"})),
+        mcp(2, "list", json!({"server":"fake"})),
+    ]);
+    let peer = Peer::start(vec![response(&chat(Some(calls))), finished()]);
+    let server = json!({"command":command,
+        "env":["LH_TEST_MCP_LIST","LH_TEST_MCP_FAT"]});
+    configure(
+        dir,
+        json!({"endpoint":peer.url,"model":"fixture","allow_http":true,
+            "mcp":["fake"],"mcp_servers":{"fake":server},"policy":{"mcp":"allow"}}),
+    );
+    let mut run = turned(dir, "go");
+    // 600 tools of 16 KiB: the catalog keeps about 510, so `t0_599` is one
+    // it left out, and the catalog is no evidence against calling it.
+    run.env("LH_TEST_MCP_LIST", "1,600");
+    run.env("LH_TEST_MCP_FAT", "1");
+    lh_testkit::succeeded(&lh_testkit::output(&mut run));
+    let requests = peer.finish();
+    assert_eq!(tool_result(&requests[1], "deep"), "exit 0\n\nt0_599");
+    // Nothing describes it, and the text says why instead of "no tool".
+    let described = tool_result(&requests[1], "nodesc");
+    assert!(described.contains("has no description here"), "{described}");
+    assert!(
+        described.contains("more tools than lh keeps"),
+        "{described}"
+    );
+    // A list in a turn says how many tools it left out, too.
+    let listed = tool_result(&requests[1], "list");
+    let kept = (listed.lines())
+        .filter(|line| line.starts_with("t0_"))
+        .count();
+    assert!(kept > 0 && kept < 600, "{kept}");
+    let left = format!("… {} more tools were too large to keep", 600 - kept);
+    assert!(listed.trim_end().ends_with(&left), "{listed}");
+}
+
+#[test]
+fn an_answer_past_the_limit_is_saved_short_and_says_the_server_survives() {
+    let tmp = lh_testkit::tempdir();
+    let dir = tmp.path();
+    let (_, command) = fake_mcp(dir);
+    let calls = json!([
+        mcp(
+            0,
+            "huge",
+            json!({"server":"fake","tool":"huge","arguments":{}})
+        ),
+        mcp(
+            1,
+            "after",
+            json!({"server":"fake","tool":"echo","arguments":{}})
+        ),
+    ]);
+    let peer = Peer::start(vec![response(&chat(Some(calls))), finished()]);
+    let server = json!({"command":command,"env":["LH_TEST_MCP_OVERSIZED"]});
+    configure(
+        dir,
+        json!({"endpoint":peer.url,"model":"fixture","allow_http":true,
+            "mcp":["fake"],"mcp_servers":{"fake":server},"policy":{"mcp":"allow"}}),
+    );
+    let mut run = turned(dir, "go");
+    run.env("LH_TEST_MCP_OVERSIZED", "1");
+    lh_testkit::succeeded(&lh_testkit::output(&mut run));
+    let requests = peer.finish();
+    let huge = tool_result(&requests[1], "huge");
+    // The headline says output passed the limit, which would read as a
+    // stopped tool: the note says what was kept and that it is still there.
+    let head = "stopped: output passed 16 MiB";
+    assert!(huge.starts_with(head), "{:.120}", huge);
+    assert!(
+        huge.contains("the server is still running"),
+        "{:.200}",
+        huge
+    );
+    assert!(huge.contains("xxxx"), "the start is kept");
+    // And the server answers the next call.
+    assert_eq!(tool_result(&requests[1], "after"), "exit 0\n\n{}");
+}
+
+#[test]
+fn a_call_without_a_timeout_runs_for_the_servers_deadline() {
+    let tmp = lh_testkit::tempdir();
+    let dir = tmp.path();
+    let (log, command) = fake_mcp(dir);
+    let call = |id: &str, timeout: Option<u32>| {
+        let mut arguments = json!({"server":"fake","tool":"echo","arguments":{}});
+        if let Some(timeout) = timeout {
+            arguments["timeout"] = timeout.into();
+        }
+        json!([mcp(0, id, arguments)])
+    };
+    let bare = json!([mcp(0, "bare", json!({"server":"fake"}))]);
+    let named = json!([mcp(0, "named", json!({"server":"fake","timeout":60}))]);
+    let replies = [
+        response(&chat(Some(bare))),
+        finished(),
+        response(&chat(Some(named))),
+        finished(),
+        response(&chat(Some(call("plain", None)))),
+        finished(),
+        response(&chat(Some(call("kept", Some(60))))),
+        finished(),
+    ];
+    let peer = Peer::start(replies.into());
+    let server = json!({"command":command,"timeout_s":2,"env":["LH_TEST_MCP_LIST_MS"]});
+    configure(
+        dir,
+        json!({"endpoint":peer.url,"model":"fixture","allow_http":true,
+            "mcp":["fake"],"mcp_servers":{"fake":server},"policy":{"mcp":"allow"}}),
+    );
+    for prompt in ["bare", "named", "plain", "kept"] {
+        let mut run = turned(dir, prompt);
+        // Listing moves the clock five seconds, past the server's two.
+        run.env("LH_TEST_MCP_LIST_MS", "5000");
+        lh_testkit::succeeded(&lh_testkit::output(&mut run));
+    }
+    let requests = peer.finish();
+    let stopped = tool_result(&requests[1], "bare");
+    assert!(stopped.starts_with("timed out"), "{stopped}");
+    assert!(stopped.contains("time limit 2s"), "{stopped}");
+    // A call that names its own deadline keeps it.
+    let listed = tool_result(&requests[3], "named");
+    assert!(listed.starts_with("exit 0\n"), "{listed}");
+    assert!(listed.contains("echo: "), "{listed}");
+    // A tool call that names no deadline runs for the server's two as well:
+    // even its existence check is past them, so it never goes out.
+    let plain = tool_result(&requests[5], "plain");
+    assert!(plain.starts_with("timed out"), "{plain}");
+    assert!(plain.contains("time limit 2s"), "{plain}");
+    let kept = tool_result(&requests[7], "kept");
+    assert_eq!(kept, "exit 0\n\n{}");
+    // Only `kept` reached the server: the plain call never went out.
+    let seen = fs::read_to_string(&log).unwrap();
+    let calls = seen.matches(r#""method":"tools/call""#).count();
+    assert_eq!(calls, 1, "{seen}");
 }
 
 /// Tracing never changes a wire request or a model-visible message.

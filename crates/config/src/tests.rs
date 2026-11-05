@@ -778,3 +778,29 @@ fn the_manual_is_built_from_the_fields_themselves() {
         assert!(manual.contains(&quoted), "{quoted} is not in the manual");
     }
 }
+
+/// A server may set the deadline a call that names no `timeout` gets, and an
+/// old file without one still parses.
+#[test]
+fn a_server_may_set_the_deadline_a_call_that_names_none_gets() {
+    let server = |fields: Value| {
+        let mut server = json!({"command": ["/bin/cat"]});
+        server
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        json!({"mcp_servers": {"fake": server}})
+    };
+    let cfg = top(server(json!({"timeout_s": 5}))).unwrap();
+    assert_eq!(
+        cfg.file.mcp_servers["fake"]
+            .timeout_s
+            .map(|timeout| timeout.0),
+        Some(5)
+    );
+    // Without one, the file's own deadline decides, and an old file parses.
+    let cfg = top(server(json!({}))).unwrap();
+    assert_eq!(cfg.file.mcp_servers["fake"].timeout_s, None);
+    // A deadline of zero is not a deadline.
+    assert!(top(server(json!({"timeout_s": 0}))).is_err());
+}

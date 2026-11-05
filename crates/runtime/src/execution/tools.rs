@@ -213,30 +213,30 @@ impl Executor<'_> {
         call: &McpCall,
         fresh: bool,
         until: (Instant, &Flag),
-    ) -> std::result::Result<Arc<[mcp::Tool]>, Failure> {
+    ) -> std::result::Result<Arc<mcp::Catalog>, Failure> {
         let (server, launch) = (&call.server, self.launch(call));
         self.servers.tools(server, &launch, fresh, until)
     }
-    /// Why `call` names a tool its server does not list, if it does; a server that cannot list
-    /// its tools says why. A cancelled call says nothing, because the policy step stops the batch.
+    /// Why `call` names a tool its server does not list, if it does. A server that cannot
+    /// list its tools, or lists more than lh keeps, is no evidence against the call: it
+    /// runs, and says why itself. A cancelled call says nothing, because the policy step
+    /// stops the batch.
     fn unknown(&self, call: &McpCall) -> Option<String> {
         let tool = call.tool.as_deref()?;
         let clock = &self.clock;
         let deadline = clock.now() + Duration::from_secs(call.timeout.into());
         let server = &call.server;
         match self.tools(call, false, (deadline, &self.flag)) {
-            Ok(tools) if visible(&self.cfg, server, &tools).any(|t| t.name == tool) => None,
+            Ok(catalog) if visible(&self.cfg, server, &catalog.tools).any(|t| t.name == tool) => {
+                None
+            }
+            // A catalog that left tools out is no evidence either: a name it
+            // does not hold may be one of those, so the call goes out.
+            Ok(catalog) if catalog.dropped > 0 => None,
             Ok(_) => Some(format!(
                 "server {server:?} has no tool {tool:?}; list them with {{\"server\":{server:?}}}"
             )),
-            Err(Failure::Cancelled) => None,
-            Err(Failure::Timeout) => Some(format!(
-                "server {server:?} did not list its tools within {}s",
-                call.timeout
-            )),
-            Err(Failure::Failed(why)) => {
-                Some(format!("server {server:?} could not list its tools: {why}"))
-            }
+            Err(_) => None,
         }
     }
     /// Runs one `mcp` call: list, describe, or call, in what is left of the time limit after
@@ -259,16 +259,31 @@ impl Executor<'_> {
         };
         let server = &call.server;
         let given = match (&call.tool, &call.arguments) {
-            (None, _) => self
-                .tools(call, true, until)
-                .map(|tools| (mcp::listing(visible(&self.cfg, server, &tools)), false)),
-            (Some(tool), None) => self.tools(call, false, until).map(|tools| {
-                match visible(&self.cfg, server, &tools).find(|t| t.name == *tool) {
+            (None, _) => self.tools(call, true, until).map(|catalog| {
+                (
+                    mcp::listing(visible(&self.cfg, server, &catalog.tools), catalog.dropped),
+                    false,
+                )
+            }),
+            (Some(tool), None) => self.tools(call, false, until).map(|catalog| {
+                match visible(&self.cfg, server, &catalog.tools).find(|t| t.name == *tool) {
                     Some(tool) => (mcp::describe(tool), false),
-                    None => (
-                        format!("server {server:?} no longer lists tool {tool:?}\n"),
-                        true,
-                    ),
+                    // A catalog that left tools out holds no schema for one
+                    // it never kept: the call, not the description, decides.
+                    None => match catalog.dropped {
+                        0 => (
+                            format!("server {server:?} no longer lists tool {tool:?}\n"),
+                            true,
+                        ),
+                        dropped => (
+                            format!(
+                                "server {server:?} lists more tools than lh keeps ({dropped} \
+                                 left out), so tool {tool:?} has no description here; call it \
+                                 with arguments\n"
+                            ),
+                            true,
+                        ),
+                    },
                 }
             }),
             (Some(tool), Some(arguments)) => {
@@ -279,6 +294,7 @@ impl Executor<'_> {
         };
         let bytes = match &given {
             Ok((text, _)) => text.as_bytes(),
+            Err(Failure::Oversized(bytes)) => bytes.as_slice(),
             Err(_) => b"",
         };
         let exit = |code: i32| Some(ExitStatus::from_raw(code << 8));
@@ -287,6 +303,17 @@ impl Executor<'_> {
             Ok((_, true)) => ((Status::Exited, None, exit(1)), None),
             Err(Failure::Timeout) => ((Status::Timeout, None, None), None),
             Err(Failure::Cancelled) => ((Status::Cancelled, None, None), None),
+            // Its answer was past the limit lh keeps: the start is saved, and
+            // the server is still running, so the headline alone would say
+            // something was stopped that never was.
+            Err(Failure::Oversized(_)) => (
+                (Status::Limit, Some("OutputLimit"), None),
+                Some(format!(
+                    "its answer was past the {} MiB lh keeps: the start is saved, and the \
+                     rest was skipped; the server is still running",
+                    OUTPUT_LIMIT / (1024 * 1024)
+                )),
+            ),
             Err(Failure::Failed(why)) => (
                 (Status::Failed, Some(SERVER_FAILED), None),
                 Some(format!("server {server:?}: {why}")),
@@ -428,21 +455,25 @@ mod tests {
             description: format!("{name} description"),
             input_schema: json!({"type":"object","properties":{"input":{"type":"string"}}}),
             output_schema: Some(json!({"type":"object"})),
+            schema_dropped: false,
         };
-        let catalog: Arc<[mcp::Tool]> = Arc::new([tool("echo"), tool("hidden")]);
-        let shown: Vec<_> = visible(&selected, "fake", &catalog).collect();
+        let catalog = mcp::Catalog {
+            tools: Arc::new([tool("echo"), tool("hidden")]),
+            dropped: 0,
+        };
+        let shown: Vec<_> = visible(&selected, "fake", &catalog.tools).collect();
         assert_eq!(shown.len(), 1);
-        assert!(std::ptr::eq(shown[0], &catalog[0]));
+        assert!(std::ptr::eq(shown[0], &catalog.tools[0]));
         assert!(std::ptr::eq(
             &shown[0].input_schema,
-            &catalog[0].input_schema
+            &catalog.tools[0].input_schema
         ));
-        let listing = mcp::listing(visible(&selected, "fake", &catalog));
+        let listing = mcp::listing(visible(&selected, "fake", &catalog.tools), catalog.dropped);
         assert_eq!(listing, "echo: echo description\n");
-        assert!(visible(&selected, "fake", &catalog).all(|tool| tool.name != "hidden"));
-        assert_eq!(visible(&all, "fake", &catalog).count(), 2);
+        assert!(visible(&selected, "fake", &catalog.tools).all(|tool| tool.name != "hidden"));
+        assert_eq!(visible(&all, "fake", &catalog.tools).count(), 2);
         let trimmed = "filtering one profile must not trim another's catalog";
-        assert_eq!(catalog.len(), 2, "{trimmed}");
+        assert_eq!(catalog.tools.len(), 2, "{trimmed}");
     }
 
     #[test]

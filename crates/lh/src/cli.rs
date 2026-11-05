@@ -1429,13 +1429,18 @@ fn tools(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
             directory: None,
             logs: None,
         };
-        let timeout = Duration::from_secs(cfg.file.command_timeout_s.0.into());
+        // A list of this server runs for its own deadline, as one in a turn.
+        let seconds = server
+            .timeout_s
+            .map_or(cfg.file.command_timeout_s.0, |own| own.0);
+        let timeout = Duration::from_secs(seconds.into());
         let until = (clock.now() + timeout, &cancel::CANCELLED);
         let listed = running.tools(name, &launch, true, until);
         let tools = listed.map_err(|failure| {
             let why = match failure {
                 McpFailure::Cancelled => return Error::new(Error::CANCELLED),
                 McpFailure::Timeout => format!("no list within {}s", timeout.as_secs()),
+                McpFailure::Oversized(_) => "its answer was past the size lh keeps".into(),
                 McpFailure::Failed(why) => why,
             };
             let server = Fact::Detail("server", name.to_string());
@@ -1443,7 +1448,16 @@ fn tools(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
                 .with(server)
                 .with(Fact::Detail("because", why))
         })?;
-        for tool in tools.iter() {
+        // A catalog that did not fit says so, as a turn's list does.
+        if tools.dropped > 0 {
+            let (word, verb) = match tools.dropped {
+                1 => ("tool", "was"),
+                _ => ("tools", "were"),
+            };
+            let left = format!("{} more {word} {verb} too large to keep", tools.dropped);
+            output::text(out, &format!("{} · {left}\n", &**name))?;
+        }
+        for tool in tools.tools.iter() {
             let states = cfgs.iter().map(|cfg| {
                 let text = format!("{} {}", &**name, tool.name);
                 let state = match cfg.profile.shows(name, &tool.name) {

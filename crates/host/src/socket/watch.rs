@@ -357,7 +357,7 @@ impl LockWatch {
     #[cfg(target_os = "linux")]
     fn linux(held: fs::File, identity: (u64, u64), pool: &LockPool) -> Result<Self> {
         use std::sync::Arc;
-        let mut locks = lh_core::lock(&pool);
+        let mut locks = lh_core::lock(pool);
         // Completed registrations must not mask a subsequent writer on
         // the same inode. Pending ones coalesce even after caller cancel.
         locks.retain(|weak| {

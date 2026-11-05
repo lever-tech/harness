@@ -786,6 +786,28 @@ fn synthetic_manual_approvals_are_per_call_and_allow_once_is_never_reused() {
 }
 
 #[test]
+fn synthetic_a_denied_list_or_describe_never_discovers_the_server() {
+    // A list carries the server's own text, so a rule can reach it: before
+    // this, only calls were decided and a denied server still listed.
+    let calls = json!([
+        {"index":0,"id":"list","type":"function","function":{
+            "name":"mcp", "arguments":json!({"server":"fake"}).to_string()}},
+        {"index":1,"id":"describe","type":"function","function":{
+            "name":"mcp", "arguments":json!({"server":"fake","tool":"echo"}).to_string()}},
+    ]);
+    let raw = lh_testkit::events(&[
+        json!({"choices":[{"index":0,"delta":{"tool_calls":calls},"finish_reason":"tool_calls"}]}),
+    ]) + "data: [DONE]\n\n";
+    let table = json!({"mcp":true,"config":{"policy":{"mcp":"deny"}},"replies":[{"raw":raw},{}],"steps":[{"run":"work","exit":0}]});
+    let played = synthetic::play(&table, settings(json!({})), lh_testkit::sha256).unwrap();
+    assert_eq!(played.exit, 0);
+    assert_eq!(played.discoveries, 0);
+    assert!(played.effects.is_empty());
+    assert!(played.results[0].contains("denied by policy"));
+    assert!(played.results[1].contains("denied by policy"));
+}
+
+#[test]
 fn synthetic_denied_mcp_never_discovers_or_runs_the_server() {
     let calls = json!([{"index":0,"id":"denied","type":"function","function":{
         "name":"mcp", "arguments":json!({"server":"fake","tool":"echo","arguments":{"marker":"never"}}).to_string()

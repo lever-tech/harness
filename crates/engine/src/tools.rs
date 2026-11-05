@@ -144,7 +144,8 @@ impl Engine {
         let offered = |name| frame.and_then(|frame| frame.tool(name));
         let view = offered("shell")
             .is_some_and(|shell| shell["parameters"]["properties"].get("view").is_some());
-        let timeout = |timeout: Option<u32>| timeout.unwrap_or(cfg.file.command_timeout_s.0);
+        let default = cfg.file.command_timeout_s.0;
+        let timeout = |timeout: Option<u32>| timeout.unwrap_or(default);
         let (mcp, agent) = (offered("mcp").is_some(), offered("agent").is_some());
         match call.tool(view, mcp, agent)? {
             Tool::Shell(args) => {
@@ -193,7 +194,9 @@ impl Engine {
                     env: server.env.iter().map(|name| name.to_string()).collect(),
                     tool: args.tool,
                     arguments: args.arguments,
-                    timeout: timeout(args.timeout),
+                    timeout: (args.timeout)
+                        .or(server.timeout_s.map(|timeout| timeout.0))
+                        .unwrap_or(default),
                     output: args.output,
                 }))
             }
@@ -350,10 +353,11 @@ impl Engine {
             Err(error) => Err(error),
         }
     }
-    /// Policy, then the approver for `ask`. Listing and describing MCP
-    /// tools are never gated; a call is checked as `SERVER TOOL`. A message
-    /// to a child is checked as its profile's name; waiting and stopping
-    /// are never gated.
+    /// Policy, then the approver for `ask`. An MCP list is checked as
+    /// `SERVER` and a describe or a call as `SERVER TOOL`; a list or a
+    /// describe that no rule matches is allowed unasked, as it always was. A
+    /// message to a child is checked as its profile's name; waiting and
+    /// stopping are never gated.
     pub(crate) fn decide(
         &self,
         host: &mut dyn Host,
@@ -386,17 +390,35 @@ impl Engine {
                 }
                 None => ("shell", call.command.clone(), &policy.shell),
             },
+            // A call carries its tool and arguments, and the rules decide it.
+            // A list or a describe is decided only by a rule that names it:
+            // without one it stays allowed, as it always was, so a profile
+            // that wrote rules for its tools still lists them unasked. A rule
+            // for the server, or a blanket one, now reaches both.
             Request::Mcp(McpCall {
                 server,
-                tool: Some(tool),
-                arguments: Some(_),
+                tool,
+                arguments,
                 ..
-            }) => ("mcp", format!("{server} {tool}"), &policy.mcp),
+            }) => {
+                let text = match tool {
+                    Some(tool) => format!("{server} {tool}"),
+                    None => server.clone(),
+                };
+                let call = tool.is_some() && arguments.is_some();
+                if !call && policy.mcp.decide(&text).is_none() {
+                    return Decided {
+                        decision: Some(Action::Allow),
+                        ..Decided::default()
+                    };
+                }
+                ("mcp", text, &policy.mcp)
+            }
             Request::Agent(AgentCall {
                 action: AgentAction::Send { profile, .. },
                 ..
             }) => ("agent", profile.clone().unwrap_or_default(), &policy.agent),
-            Request::Mcp(_) | Request::Agent(_) => {
+            Request::Agent(_) => {
                 return Decided {
                     decision: Some(Action::Allow),
                     ..Decided::default()

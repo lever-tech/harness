@@ -933,7 +933,7 @@ pub fn shell_schema(text: &str, timeout: u32, media: &[Kind]) -> Value {
         "command":{"type":"string","description":command},
         "input":{"type":"string","description":input},
     });
-    shared(&mut properties, timeout);
+    shared(&mut properties, Some(&format!("Leave out for {timeout}.")));
     if let Some(first) = media.first() {
         let image = media.iter().find(|kind| kind.pixels());
         let (names, ext) = (media::names(media), image.unwrap_or(first).extension());
@@ -969,15 +969,21 @@ pub fn placed(tools: &[Value], shell: &crate::argv::Argv) -> Vec<Value> {
     }
     tools
 }
-/// The fields every tool shares: `timeout` and `output`.
-fn shared(properties: &mut Value, timeout: u32) {
+/// The fields every tool shares: `timeout` and `output`. `default` says what
+/// leaving `timeout` out means, which differs by tool; `None` leaves the
+/// field to the tool that states its own.
+fn shared(properties: &mut Value, default: Option<&str>) {
     let output = format!(
         "Save the whole output under this name, for later calls' `input`, and \
          read only its size. For output you mean to process, not read. 1 to \
          {NAME_LIMIT} of A-Z a-z 0-9 _ . -, not only digits; a new call with the \
          same name replaces it."
     );
-    properties["timeout"] = json!({"type":"integer","minimum":1,"maximum":TIMEOUT_LIMIT,"description":format!("How long the call may run, in seconds. Leave out for {timeout}.")});
+    if let Some(default) = default {
+        let timeout = format!("How long the call may run, in seconds. {default}");
+        properties["timeout"] =
+            json!({"type":"integer","minimum":1,"maximum":TIMEOUT_LIMIT,"description":timeout});
+    }
     properties["output"] = json!({"type":"string","maxLength":NAME_LIMIT,"description":output});
 }
 /// The `mcp` tool: `text`, then the MCP `servers` the profile names; with
@@ -991,9 +997,14 @@ pub fn mcp_schema(text: &str, servers: &[&str], timeout: u32) -> Value {
     let mut properties = json!({
         "server":{"type":"string","description":"The server's name."},
         "tool":{"type":"string","description":"A tool's name, from the list."},
-        "arguments":{"type":"object","description":"The tool's arguments, as its input schema says; {} for none."},
+        "arguments":{"type":"object","description":"The tool's arguments, as the describe step shows; {} for none."},
     });
-    shared(&mut properties, timeout);
+    shared(
+        &mut properties,
+        Some(&format!(
+            "Leave out for the server's default, else {timeout}."
+        )),
+    );
     json!({"name":"mcp","description":description,"parameters":{
         "type":"object","properties":properties,"required":["server"],"additionalProperties":false
     }})
@@ -1017,7 +1028,7 @@ pub fn agent_schema(text: &str, profiles: &[String], cap: u32) -> Value {
         "wait":{"type":"array","items":{"type":"string"},"description":"Children to wait for until each is idle, [] for all: the result has each one's answer."},
         "stop":{"type":"boolean","description":"true stops the named child's current turn."},
     });
-    shared(&mut properties, 0);
+    shared(&mut properties, None);
     properties["timeout"] = json!({"type":"integer","minimum":0,"maximum":TIMEOUT_LIMIT,"description":"With wait, how many seconds to wait at most; 0 reads how each child stands without waiting. Leave out to wait until they are idle."});
     json!({"name":"agent","description":description,"parameters":{
         "type":"object","properties":properties,"required":[],"additionalProperties":false
@@ -1284,9 +1295,10 @@ mod tests {
         let seen = " The user sees each command and how it ended, not its output. \
             At most 16 calls run in one reply.";
         assert_eq!(literal["description"], format!("{RULES}{seen}"));
-        const TOOLS: &str = "Use the tools of an MCP server. Give only `server` to \
-            list its tools, add `tool` to read that tool's description and input \
-            schema, and add `arguments` to call it. The result reads like a \
+        const TOOLS: &str = "Use the tools of an MCP server: `server` lists them, \
+            `tool` reads a tool's description and input, `arguments` calls it, \
+            with or without a describe. Calls in a reply run in order; \
+            `timeout` stops the call and restarts the server. Results read like a \
             command's output.";
         let listed = mcp_schema(MCP, &["git", "files"], 60);
         assert_eq!(
@@ -1296,6 +1308,38 @@ mod tests {
         let none = mcp_schema(MCP, &[], 60);
         let empty = format!("{TOOLS} No server is available now.");
         assert_eq!(none["description"], empty);
+        // The arguments field names the describe step, not a schema the
+        // model never sees whole.
+        assert_eq!(
+            listed["parameters"]["properties"]["arguments"]["description"],
+            "The tool's arguments, as the describe step shows; {} for none."
+        );
+        // Leaving `timeout` out means the server's default for mcp, and the
+        // file's for a command.
+        let timeout =
+            |schema: &Value| schema["parameters"]["properties"]["timeout"]["description"].clone();
+        assert_eq!(
+            timeout(&listed),
+            "How long the call may run, in seconds. Leave out for the server's default, else 60."
+        );
+        assert_eq!(
+            timeout(&literal),
+            "How long the call may run, in seconds. Leave out for 60."
+        );
+    }
+
+    #[test]
+    fn the_mcp_declaration_stays_within_a_tenth_of_the_size_it_had() {
+        // The declaration as sent, before the prompt work: 1008 bytes, the
+        // plan's ~241 tokens. A tenth of it is the room the new sentences
+        // and fields have, so the tool stays cheap in every request.
+        const BEFORE: usize = 1008;
+        let now = mcp_schema(MCP, &[], 60).to_string().len();
+        let bound = BEFORE + BEFORE / 10;
+        assert!(
+            now <= bound,
+            "{now} bytes, past the {bound} of {BEFORE} plus a tenth"
+        );
     }
 
     #[test]
