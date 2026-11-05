@@ -30,7 +30,7 @@ const RULES = [
   {pattern:/\bannounce\(\s*["'`][^"'`]*[A-Za-z]/,why:"announcements must be core data",files:MODULES},
   {pattern:/`[^`]*(?:characters copied|not sent|turn|total|more waiting)[^`]*`/,why:"page-side count or outcome formatting is a second owner",files:MODULES},
   // The command list is the core's: a page that names one has two owners.
-  { pattern: /["'`]\/(session|new|name|profile|remove|rewind|compact|effort)\b/, why: "a page-side command list is a second owner", files: MODULES },
+  { pattern: /["'`]\/(session|new|name|profile|archive|delete|rewind|compact|effort)\b/, why: "a page-side command list is a second owner", files: MODULES },
 ];
 
 /** Every hit in one source, as `{line, why, text}`. */

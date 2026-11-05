@@ -136,10 +136,11 @@ const COMMANDS: &[(&str, Run)] = &[
     ("shell", shell),
     ("session", unsupported),
     ("rewind", unsupported),
-    // `/remove` hides a session; the terminal UI owns that. A page is bound
-    // to its session's id, and hiding it under the other pages of a shared
-    // session is not one viewer's call.
-    ("remove", unsupported),
+    // `/archive` hides a session and `/delete` removes it; the terminal UI owns
+    // both. A page is bound to its session's id, and hiding or deleting it under
+    // the other pages of a shared session is not one viewer's call.
+    ("archive", unsupported),
+    ("delete", unsupported),
     ("compact", unsupported),
     ("cache", cache),
     // The transcript pager belongs to the portable view's retained document.
@@ -6852,7 +6853,8 @@ mod tests {
             ("/bogus", "UnknownCommand"),
             ("/q", "UnsupportedCommand"),
             ("/profile fixture", "UnsupportedCommand"),
-            ("/remove", "UnsupportedCommand"),
+            ("/archive", "UnsupportedCommand"),
+            ("/delete", "UnsupportedCommand"),
             ("/shell ./sh\n-c", "InvalidArgv"),
         ] {
             let (status, body) = server.prompt(line);

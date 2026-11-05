@@ -289,10 +289,17 @@ impl Directory {
         rename().map_err(|error| self.named(to, error))
     }
     pub fn remove(&self, name: &str) -> Result<()> {
+        self.unlink(name, 0)
+    }
+    /// Removes the empty subdirectory `name`.
+    pub fn remove_dir(&self, name: &str) -> Result<()> {
+        self.unlink(name, libc::AT_REMOVEDIR)
+    }
+    fn unlink(&self, name: &str, flags: libc::c_int) -> Result<()> {
         let remove = || -> Result<()> {
             let name = name_c(name)?;
-            // SAFETY: one validated component, held descriptor, no directory removal.
-            if unsafe { libc::unlinkat(self.file.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+            // SAFETY: one validated component, held descriptor, and `flags` never follows it.
+            if unsafe { libc::unlinkat(self.file.as_raw_fd(), name.as_ptr(), flags) } != 0 {
                 return Err(std::io::Error::last_os_error().into());
             }
             Ok(())

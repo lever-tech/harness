@@ -202,8 +202,8 @@ keys:
     - session.next
 
 # Other names for the / commands, each an alias and the command it runs:
-# {"s": "session", "delete": "remove"} makes /s and /delete work as /session
-# and /remove. An alias is 1 to 32 letters, digits, - and _, starting with a
+# {"s": "session", "hide": "archive"} makes /s and /hide work as /session
+# and /archive. An alias is 1 to 32 letters, digits, - and _, starting with a
 # letter or a digit, and names a command the help lists, never another alias.
 # Help and the palette group aliases with their canonical command row.
 commands: {}

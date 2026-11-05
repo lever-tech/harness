@@ -139,10 +139,23 @@ pub fn argument(sessions: Option<&Path>, path: &Path) -> String {
     (sessions.and_then(|sessions| under(sessions, path)))
         .unwrap_or_else(|| path.to_string_lossy().into_owned())
 }
-/// Whether `path` is a session or a child session under `sessions`: lh made
-/// it there, so its files are lh's to delete with it.
+/// Whether `path` is a session or a child session under `sessions`, each
+/// component a real directory: lh made it there, so its files are lh's to
+/// delete with it. A link is never followed.
 pub fn under_root(sessions: &Path, path: &Path) -> bool {
-    under(sessions, path).is_some()
+    under(sessions, path).is_some() && real_components(sessions, path)
+}
+/// Whether each component of `path` under `sessions`, the last included, is a
+/// directory rather than a link.
+fn real_components(sessions: &Path, path: &Path) -> bool {
+    let Ok(rel) = path.strip_prefix(sessions) else {
+        return false;
+    };
+    let mut at = sessions.to_owned();
+    (rel.components()).all(|part| {
+        at.push(part);
+        std::fs::symlink_metadata(&at).is_ok_and(|meta| meta.is_dir())
+    })
 }
 /// The id that `find` maps to `path`, if `path` is a session or a child
 /// under `sessions`.
@@ -288,6 +301,31 @@ mod tests {
         let elsewhere = Path::new("/home/p/agents/a");
         assert_eq!(argument(Some(root), elsewhere), "/home/p/agents/a");
     }
+    #[test]
+    fn only_a_real_directory_under_the_root_is_a_session_to_delete() {
+        let tmp = lh_testkit::tempdir();
+        let (sessions, elsewhere) = (tmp.path().join("sessions"), tmp.path().join("elsewhere"));
+        std::fs::create_dir_all(elsewhere.join("agents/child")).unwrap();
+        std::fs::create_dir_all(sessions.join("real/agents")).unwrap();
+        symlink(&elsewhere, sessions.join("linked")).unwrap();
+        symlink(
+            elsewhere.join("agents/child"),
+            sessions.join("real/agents/child"),
+        )
+        .unwrap();
+        std::fs::write(sessions.join("plain"), b"").unwrap();
+        assert!(under_root(&sessions, &sessions.join("real")));
+        for path in [
+            sessions.join("linked"),
+            sessions.join("linked/agents/child"),
+            sessions.join("real/agents/child"),
+            sessions.join("plain"),
+            sessions.join("missing"),
+        ] {
+            assert!(!under_root(&sessions, &path), "{path:?}");
+        }
+    }
+
     #[test]
     fn session_ids_are_plain_names_and_children() {
         assert!(valid_id("a0cov4qv772CJn9K6RvxzA_ZATnaVtF-trHaYsTU_dY"));

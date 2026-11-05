@@ -3026,9 +3026,12 @@ pub(crate) mod tests {
             "prompt.send: send message or send queued messages now"
         );
         assert!(rows.iter().any(|row| row == enter));
-        let remove =
-            |row: &String| row.starts_with("/remove  ") && row.ends_with("their files stay");
-        assert!(rows.iter().any(remove));
+        let stays =
+            |row: &String| row.starts_with("/archive  ") && row.ends_with("their files stay");
+        assert!(rows.iter().any(stays));
+        let gone =
+            |row: &String| row.starts_with("/delete  ") && row.ends_with("their files are gone");
+        assert!(rows.iter().any(gone));
         let before = ui.core.window().to_vec();
         ui.frame(24, 24);
         assert_eq!(

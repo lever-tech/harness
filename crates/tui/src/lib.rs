@@ -1143,7 +1143,8 @@ impl<'a> Ui<'a> {
             ("shell", text) => self.shell(text.as_deref())?,
             // Mutations of the selected history still need its writer free.
             _ if self.working() => return Err(Error::new("Busy")),
-            ("remove", _) => self.remove(confirmed)?,
+            ("archive", _) => self.retire(false, confirmed)?,
+            ("delete", _) => self.retire(true, confirmed)?,
             ("compact", text) => {
                 // Like every command, not echoed: the turn shows its note.
                 self.state.begin();
@@ -1707,11 +1708,11 @@ impl<'a> Ui<'a> {
         cfg.shell = self.launcher_in_effect();
         self.open(cfg, session::fresh(self.sessions)?, name)
     }
-    /// Runs `/remove`: it hides this session and its child sessions, then starts a new one,
-    /// asking first. Files stay, so nothing a model wrote is lost; a session with no log has
-    /// nothing to hide, and one outside the sessions root is the user's own directory, which lh
-    /// leaves alone.
-    fn remove(&mut self, confirmed: bool) -> Result<()> {
+    /// Runs `/archive` and `/delete`: they end this session and its child sessions, then start
+    /// a new one. Archive hides them and keeps every file, so nothing a model wrote is lost;
+    /// delete removes them, so it asks first. A session with no log has nothing to end, and
+    /// one outside the sessions root is the user's own directory, which lh leaves alone.
+    fn retire(&mut self, delete: bool, confirmed: bool) -> Result<()> {
         let busy = self.worker.as_ref().map_or_else(
             || Ok(session::locked(&self.path)),
             |worker| worker.owner().activity(),
@@ -1719,40 +1720,51 @@ impl<'a> Ui<'a> {
         if busy {
             return Err(Error::new("Busy"));
         }
+        let verb = if delete { "delete" } else { "archive" };
         if !self.path.exists() {
             self.state
-                .said("nothing to remove: this session has no log");
+                .said(&format!("nothing to {verb}: this session has no log"));
             return Ok(());
         }
         if !session::id::under_root(self.sessions, &self.path) {
-            self.state
-                .said("not removed: this session is outside the sessions root");
+            self.state.said(&format!(
+                "not {verb}d: this session is outside the sessions root"
+            ));
             return Ok(());
         }
         let path = self.path.clone();
         let id = session::id::id(self.sessions, &path);
-        if !confirmed {
+        // Archive keeps every file, so it goes at once; delete asks first.
+        if delete && !confirmed {
             let question = match session::children(&path).len() {
-                0 => format!("remove session {id} from the list: its files stay"),
+                0 => format!("delete session {id}: its files are gone"),
                 n => format!(
-                    "remove session {id} and {} from the list: their files stay",
+                    "delete session {id} and {}: their files are gone",
                     plural(n, "child session")
                 ),
             };
             let command = Command {
-                name: "remove",
+                name: "delete",
                 arg: None,
             };
             self.state.local.confirm(question, command);
             return Ok(());
         }
-        // The next session stands up first: the view is never between sessions. Nothing is
-        // deleted: the session and its children are marked removed, so the picker leaves
-        // them out and their files stay.
+        // The next session stands up first: the view is never between sessions. Archive marks
+        // the old session and its children removed, so the picker leaves them out and their
+        // files stay; delete removes them.
         self.new_session(None)?;
-        session::removed_by(&path)?;
-        self.state
-            .said(&format!("removed session {id}: its files stay"));
+        let done = match delete {
+            false => {
+                session::removed_by(&path)?;
+                format!("archived session {id}: its files stay")
+            }
+            true => {
+                session::deleted_by(self.sessions, &path)?;
+                format!("deleted session {id}: its files are gone")
+            }
+        };
+        self.state.said(&done);
         Ok(())
     }
     /// Opens the session after this one, or before it, among those that run or finished unseen:
@@ -3287,30 +3299,23 @@ mod tests {
     }
 
     #[test]
-    fn remove_hides_the_session_and_starts_a_new_one_but_leaves_what_it_cannot_remove() {
+    fn archive_hides_the_session_and_starts_a_new_one_but_leaves_what_it_cannot_remove() {
         let peer = Peer::start(vec![text("one"), text("two")]);
         let (tmp, config, sessions) = setup(&peer.url, json!({}));
         let mut ui = Ui::test(&config, &sessions, None, None);
-        // Nothing was written, so there is nothing to delete.
-        let nothing = "nothing to remove: this session has no log";
-        assert_eq!(ui.enter("/remove"), nothing);
+        // Nothing was written, so there is nothing to archive.
+        let nothing = "nothing to archive: this session has no log";
+        assert_eq!(ui.enter("/archive"), nothing);
         assert!(!ui.path.exists());
         ui.enter("one");
         ui.enter("/name plan");
         let old = ui.path.clone();
         let id = session::id::id(&sessions, &old);
         assert!(old.join(session::LOG).is_file());
-        // A child session goes with it, and the question counts them.
+        // A child session goes with it, and archiving asks nothing.
         let child = old.join("agents").join("review");
         lh_host::file::create_dir(&child).unwrap();
-        // Nothing goes until the question is answered, and no keeps it.
-        let question =
-            format!("remove session {id} and 1 child session from the list: their files stay");
-        assert_eq!(ui.enter("/remove"), "");
-        assert_eq!(ui.state.question(), Some(question.as_str()));
-        ui.press(Code::Char('n'));
-        assert!(!old.join(session::REMOVED).exists());
-        let shown = ui.confirmed("/remove");
+        let shown = ui.enter("/archive");
         let new = ui.path.clone();
         let new_id = session::id::id(&sessions, &new);
         assert_ne!(new, old);
@@ -3321,8 +3326,8 @@ mod tests {
         assert_eq!(ui.name, None, "the name went with the session");
         assert_eq!(ui.state.meta.id, new_id);
         assert!(shown.contains(&format!("new session {new_id}")), "{shown}");
-        let removed = format!("removed session {id}: its files stay");
-        assert!(shown.ends_with(&removed), "{shown}");
+        let archived = format!("archived session {id}: its files stay");
+        assert!(shown.ends_with(&archived), "{shown}");
         // The next turn writes the new session, and the old one stays listed nowhere while its
         // files stay readable.
         let shown = ui.enter("two");
@@ -3340,14 +3345,50 @@ mod tests {
         fs::rename(&new, &outside).unwrap();
         let mut ui = Ui::test(&config, &sessions, Some(&outside), None);
         ui.shown();
-        let kept = "not removed: this session is outside the sessions root";
-        assert_eq!(ui.enter("/remove"), kept);
+        let kept = "not archived: this session is outside the sessions root";
+        assert_eq!(ui.enter("/archive"), kept);
         assert!(outside.join(session::LOG).is_file());
         assert_eq!((ui.path, peer.finish().len()), (outside, 2));
     }
 
     #[test]
-    fn remove_requires_idle_work_not_a_free_lifetime_lock() {
+    fn delete_removes_the_session_and_its_children_and_starts_a_new_one() {
+        let peer = Peer::start(vec![text("one")]);
+        let (_tmp, config, sessions) = setup(&peer.url, json!({}));
+        let mut ui = Ui::test(&config, &sessions, None, None);
+        // Nothing was written, so there is nothing to delete.
+        let nothing = "nothing to delete: this session has no log";
+        assert_eq!(ui.enter("/delete"), nothing);
+        assert!(!ui.path.exists());
+        ui.enter("one");
+        let old = ui.path.clone();
+        let id = session::id::id(&sessions, &old);
+        // A child session goes with it, and the question counts them.
+        let child = old.join("agents").join("review");
+        lh_host::file::create_dir(&child).unwrap();
+        lh_host::file::create_file(&child.join(session::LOG), b"").unwrap();
+        // Nothing goes until the question is answered, and no keeps it.
+        let question = format!("delete session {id} and 1 child session: their files are gone");
+        assert_eq!(ui.enter("/delete"), "");
+        assert_eq!(ui.state.question(), Some(question.as_str()));
+        ui.press(Code::Char('n'));
+        assert!(old.join(session::LOG).is_file() && child.join(session::LOG).is_file());
+        let shown = ui.confirmed("/delete");
+        let new = ui.path.clone();
+        let new_id = session::id::id(&sessions, &new);
+        assert_ne!(new, old);
+        // Gone: the session, its log and its child name nothing.
+        assert!(!old.exists() && !child.exists());
+        assert!(!new.exists(), "a new session is written by its first turn");
+        assert_eq!(ui.state.meta.id, new_id);
+        assert!(shown.contains(&format!("new session {new_id}")), "{shown}");
+        let deleted = format!("deleted session {id}: its files are gone");
+        assert!(shown.ends_with(&deleted), "{shown}");
+        assert_eq!(peer.finish().len(), 1);
+    }
+
+    #[test]
+    fn archive_requires_idle_work_not_a_free_lifetime_lock() {
         let (peer, arrived, go) = held(vec![text("one"), text("one")], 1);
         let (_tmp, config, sessions) = setup(&peer.url, json!({}));
         let mut ui = Ui::test(&config, &sessions, None, None);
@@ -3362,7 +3403,7 @@ mod tests {
         );
         ui.key("two");
         arrived.recv_timeout(HANG).unwrap();
-        assert_eq!(ui.remove(false).unwrap_err().name(), "Busy");
+        assert_eq!(ui.retire(false, false).unwrap_err().name(), "Busy");
         assert!(path.exists());
         go.send(()).unwrap();
         ui.idle();
@@ -3377,16 +3418,11 @@ mod tests {
         );
         let id = session::id::id(&sessions, &path);
         let before = fs::read(path.join(session::LOG)).unwrap();
-        assert_eq!(
-            ui.enter("/remove"),
-            "",
-            "the question waits once work is idle"
-        );
+        let shown = ui.enter("/archive");
+        let archived = format!("archived session {id}: its files stay");
+        assert!(shown.ends_with(&archived), "{shown}");
         assert_eq!(fs::read(path.join(session::LOG)).unwrap(), before);
-        let question = format!("remove session {id} from the list: its files stay");
-        assert_eq!(ui.state.question(), Some(question.as_str()));
-        assert_eq!(ui.path, path);
-        assert!(path.join(session::LOG).is_file() && !path.join(session::REMOVED).exists());
+        assert!(path.join(session::LOG).is_file() && path.join(session::REMOVED).is_file());
         assert_eq!(peer.finish().len(), 2);
     }
 
