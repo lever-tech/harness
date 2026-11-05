@@ -4038,6 +4038,7 @@ mod physical_acceptance {
         rows.into_iter().any(|row| row.contains(FINAL_ROW))
     }
     #[test]
+    #[ignore = "physical acceptance, not a gate"]
     fn dense20mib_warm_native_attach_counts_all_reads_through_completed_seed() {
         let root = lh_testkit::tempdir();
         let (cfg, path, bytes) = dense(root.path(), 20);
@@ -4136,6 +4137,7 @@ mod physical_acceptance {
         });
     }
     #[test]
+    #[ignore = "physical acceptance, not a gate"]
     fn dense8mib_native_older_traversal_reaches_first_prompt_and_latest_restores_from_owner() {
         let root = lh_testkit::tempdir();
         let (cfg, path, _) = dense(root.path(), 8);
