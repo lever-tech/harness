@@ -474,17 +474,17 @@ mod tests {
 
     #[test]
     fn aliases_are_searchable_under_one_canonical_command() {
-        let names = [("s", "session"), ("delete", "remove")];
+        let names = [("s", "session"), ("hide", "archive")];
         let names = names.map(|(alias, name)| (alias.to_owned(), name.to_owned()));
         let aliases = lh_core::command::Aliases::new(&names.into()).unwrap();
         let listed = commands(&aliases);
         assert_eq!(listed.len(), lh_core::command::entries().count());
         let values: Vec<_> = listed.iter().map(|item| item.value.as_str()).collect();
-        assert!(!values.contains(&"s") && !values.contains(&"delete"));
+        assert!(!values.contains(&"s") && !values.contains(&"hide"));
         let session = listed.iter().find(|item| item.value == "session").unwrap();
         assert!(session.detail.ends_with("aliases: s"));
-        let pick = Pick::new(Kind::Command, "/", listed, "delete");
-        assert_eq!(pick.chosen().unwrap().value, "remove");
+        let pick = Pick::new(Kind::Command, "/", listed, "hide");
+        assert_eq!(pick.chosen().unwrap().value, "archive");
     }
 }
 

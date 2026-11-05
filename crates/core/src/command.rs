@@ -58,7 +58,8 @@ commands
 /shell [TEXT]  set the shell this session's commands run through, one word per line; alone, put it in the prompt to edit
 /session [TEXT]  open a session by id, name, or profile, or pick one
 /rewind [N]  drop the last N prompts and edit the first, or pick how many
-/remove  hide this session, and its child sessions, then start a new one; their files stay
+/archive  hide this session, and its child sessions, then start a new one; their files stay
+/delete  delete this session, and its child sessions, then start a new one; their files are gone
 /compact [TEXT]  summarize without tools, drop older messages, and stop unless more work is queued; TEXT replaces the compaction prompt
 /cache  show cache warming status, economics, and refresh accounting
 /transcript  read the retained transcript in a pager
@@ -240,8 +241,9 @@ mod tests {
             ),
             ("profile  GLM 5.3 Flash ", "profile", Some("GLM 5.3 Flash")),
             ("rewind 2", "rewind", Some("2")),
-            ("remove", "remove", None),
-            (" remove ", "remove", None),
+            ("archive", "archive", None),
+            (" archive ", "archive", None),
+            ("delete", "delete", None),
             ("session k7m2x9qd", "session", Some("k7m2x9qd")),
             ("session my plan", "session", Some("my plan")),
             ("compact ", "compact", None),
@@ -262,7 +264,7 @@ mod tests {
             assert_eq!(parse_default(text), Ok(Command { name, arg }), "{text:?}");
         }
         assert!(parse_default("cache on").is_err());
-        let bad = ["rewind x y", "help y", "rewind x", "remove now", "q q"];
+        let bad = ["rewind x y", "help y", "rewind x", "archive now", "q q"];
         for bad in bad {
             let error = parse_default(bad).unwrap_err();
             assert_eq!(error.name(), "InvalidArgument", "{bad}");
@@ -276,14 +278,14 @@ mod tests {
     fn an_alias_runs_the_command_it_names_and_says_whose_name_it_is() {
         let aliases = Aliases::new(&BTreeMap::from([
             ("s".to_owned(), "session".to_owned()),
-            ("delete".to_owned(), "remove".to_owned()),
+            ("hide".to_owned(), "archive".to_owned()),
         ]))
         .unwrap();
         // A command keeps its own name, and a word it does not know stays
         // unknown.
         for (text, name, arg) in [
             ("s plan", "session", Some("plan")),
-            ("delete", "remove", None),
+            ("hide", "archive", None),
             ("session a", "session", Some("a")),
         ] {
             let arg = arg.map(str::to_owned);
@@ -293,7 +295,7 @@ mod tests {
         assert_eq!(unknown.name(), "UnknownCommand");
         // Completing offers both names, and says which take an argument.
         let names = names(&aliases);
-        for (name, takes) in [("session", true), ("s", true), ("delete", false)] {
+        for (name, takes) in [("session", true), ("s", true), ("hide", false)] {
             assert!(names.contains(&(name.to_owned(), takes)), "{name}");
         }
     }
@@ -325,9 +327,14 @@ mod tests {
         assert_eq!(entries.len(), usages().count());
         assert!(entries.contains(&("profile", "profile [TEXT]", "switch profile, or pick one")));
         assert!(entries.contains(&(
-            "remove",
-            "remove",
+            "archive",
+            "archive",
             "hide this session, and its child sessions, then start a new one; their files stay"
+        )));
+        assert!(entries.contains(&(
+            "delete",
+            "delete",
+            "delete this session, and its child sessions, then start a new one; their files are gone"
         )));
         assert!(entries.contains(&("q", "q", "quit")));
         assert!(entries.iter().any(|(name, usage, what)| {

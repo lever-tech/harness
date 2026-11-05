@@ -308,7 +308,7 @@ reading the user's config.
 `commands` gives the `/` commands other names:
 
 ```yaml
-commands: {s: session, delete: remove}
+commands: {s: session, hide: archive}
 ```
 
 An alias is 1 to 32 letters, digits, `-` and `_`, starting with a letter or a

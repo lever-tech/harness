@@ -555,6 +555,45 @@ pub fn removed_by(path: &Path) -> Result<()> {
     }
     Ok(())
 }
+/// Delete the session at `path`, and its children with it: nothing stays, so
+/// the id names nothing. Only a session under `sessions` goes, and a link is
+/// removed, never followed. A failure leaves the session marked, so the picker
+/// still leaves it out.
+pub fn deleted_by(sessions: &Path, path: &Path) -> Result<()> {
+    if !id::under_root(sessions, path) {
+        return Err(Error::new("OutsideSessions").path(path));
+    }
+    let dir = Directory::open(path)?;
+    file::replace_with(&dir, REMOVED, &[]).map_err(|error| error.path(path))?;
+    remove_tree(&dir)?;
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| Error::new("InvalidPath").path(path))?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| Error::new("InvalidPath").path(path))?;
+    let parent = Directory::open(parent)?;
+    parent.remove_dir(name)?;
+    parent.sync()
+}
+/// Removes what `dir` holds: a directory with its entries, and a link on its
+/// own, never followed.
+fn remove_tree(dir: &Directory) -> Result<()> {
+    for name in dir.entries()? {
+        let path = dir.path().join(&name);
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() => {
+                let child = Directory::open(&path)?;
+                remove_tree(&child)?;
+                dir.remove_dir(&name)?;
+            }
+            Ok(_) => dir.remove(&name)?,
+            Err(error) => return Err(Error::from(error).path(&path)),
+        }
+    }
+    dir.sync()
+}
 /// A session directory this build may mark: its log reads, or it has none.
 fn recognized(path: &Path) -> Result<Directory> {
     let dir = Directory::open(path)?;
@@ -1089,6 +1128,42 @@ mod tests {
         // The marker hides both, and both keep every file they had.
         assert!(is_removed(&path) && is_removed(&child));
         assert!(path.join(LOG).is_file() && child.join(LOG).is_file());
+    }
+
+    #[test]
+    fn deleted_by_removes_a_session_and_its_children_and_leaves_nothing() {
+        let (tmp, path, mut session) = fresh();
+        text(&mut session, Role::User, "q");
+        drop(session);
+        let child = path.join("agents").join("review");
+        crate::file::create_dir(&child).unwrap();
+        crate::file::create_file(&child.join(LOG), b"").unwrap();
+        crate::file::create_file(&path.join("tool-0.bin"), b"artifact").unwrap();
+        let root = tmp.path();
+        deleted_by(root, &path).unwrap();
+        assert!(!path.exists() && !child.exists());
+        assert!(root.is_dir(), "the sessions root stays");
+    }
+
+    #[test]
+    fn deleted_by_refuses_a_session_outside_the_root_and_follows_no_link() {
+        use std::os::unix::fs::symlink;
+        let (tmp, path, session) = fresh();
+        drop(session);
+        let outside = tmp.path().join("outside");
+        crate::file::create_dir(&outside).unwrap();
+        crate::file::create_file(&outside.join("keep"), b"keep").unwrap();
+        symlink(&outside, path.join("link")).unwrap();
+        let elsewhere = tmp.path().join("sessions");
+        assert_eq!(
+            deleted_by(&elsewhere, &path).unwrap_err().name(),
+            "OutsideSessions"
+        );
+        assert!(path.join(LOG).is_file() && outside.join("keep").is_file());
+        // Inside the root, the link goes on its own: what it names stays.
+        deleted_by(tmp.path(), &path).unwrap();
+        assert!(!path.exists());
+        assert!(outside.join("keep").is_file());
     }
 
     #[test]

@@ -26,7 +26,7 @@ impl Capabilities {
     pub(crate) fn command(self, name: &str) -> bool {
         match name {
             "q" => self.quit,
-            "profile" | "remove" => self != Self::PAGE,
+            "profile" | "archive" | "delete" => self != Self::PAGE,
             _ => true,
         }
     }
@@ -1228,7 +1228,7 @@ mod tests {
         .unwrap();
         v.route_key(Key::control('p'), Moment::default());
         let pick = v.local.pick.as_ref().unwrap().state(0);
-        let hidden = ["profile", "remove", "q", "leave"];
+        let hidden = ["profile", "archive", "delete", "q", "leave"];
         assert!(
             pick.items
                 .iter()
@@ -1236,7 +1236,7 @@ mod tests {
         );
         v.help();
         let text = v.core.transcript();
-        let host = ["/q ", "/profile ", "/remove "];
+        let host = ["/q ", "/profile ", "/archive ", "/delete "];
         assert!(
             !text
                 .lines()

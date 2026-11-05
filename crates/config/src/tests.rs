@@ -402,10 +402,10 @@ fn the_default_keys_are_the_built_in_table() {
 #[test]
 fn the_file_names_the_commands_and_its_profiles_may_not() {
     let mut file = profile(json!({}));
-    file["commands"] = json!({"s": "session", "delete": "remove"});
+    file["commands"] = json!({"s": "session", "hide": "archive"});
     let aliases = config(file.clone()).unwrap().ui.commands;
     assert_eq!(aliases.canonical("s"), Some("session"));
-    assert_eq!(aliases.canonical("delete"), Some("remove"));
+    assert_eq!(aliases.canonical("hide"), Some("archive"));
     assert_eq!(aliases.canonical("session"), Some("session"));
     assert_eq!(aliases.canonical("nope"), None);
     // A profile may not rename what the file names, and a refused alias
