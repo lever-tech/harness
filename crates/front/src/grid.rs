@@ -763,7 +763,7 @@ fn join(rows: &[Row]) -> Row {
 pub fn row(row: &Row, width: usize) -> Vec<Line> {
     let width = width.max(1);
     match &row.kind {
-        RowKind::Rule => vec![Line::raw(Style::Accent, DASH.to_string().repeat(width))],
+        RowKind::Rule => vec![Line::raw(Style::Secondary, DASH.to_string().repeat(width))],
         RowKind::Queued { .. } => vec![ellipsis(&row.line, width)],
         _ => row_line(row).wrap(width),
     }
@@ -1143,8 +1143,11 @@ mod tests {
     }
     #[test]
     fn a_rule_takes_the_rows_width() {
-        let rule = Row::new(0, RowKind::Rule, Line::raw(Style::Accent, "".into()));
-        assert_eq!(texts(&rows(&[rule], 12)), ["\u{2500}".repeat(12)]);
+        let rule = Row::new(0, RowKind::Rule, Line::raw(Style::Secondary, "".into()));
+        assert_eq!(
+            rows(&[rule], 12),
+            [Line::raw(Style::Secondary, "\u{2500}".repeat(12))]
+        );
     }
 
     #[test]
