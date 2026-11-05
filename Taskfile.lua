@@ -103,7 +103,8 @@ task("wasm-test", seq(
 ))
 task("test-release", seq(
   cargo("test", "--offline", "--locked", "--release", "--workspace"),
-  cargo("test", "--offline", "--locked", "--release", "-p", "lh-host", "--lib", "session::cold_open::generated_gib_cold_open", "--", "--exact", "--ignored", "--nocapture")
+  cargo("test", "--offline", "--locked", "--release", "-p", "lh-host", "--lib", "session::cold_open::generated_gib_cold_open", "--", "--exact", "--ignored", "--nocapture"),
+  cargo("test", "--offline", "--locked", "--release", "-p", "lh-tui", "--lib", "physical_acceptance::", "--", "--ignored", "--nocapture")
 ))
 -- The seeded tests with 20 times their cases, on new seeds; a failure prints
 -- the `LH_SEED` that replays it.
