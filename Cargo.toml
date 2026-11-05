@@ -37,6 +37,9 @@ undocumented_unsafe_blocks = "deny"
 # crates (core, front) fully. A cold build pays once.
 [profile.dev]
 opt-level = 1
+# Debug info lives beside the object files, not inside each binary: test
+# binaries stay small enough to link fast, and a debugger still finds it.
+split-debuginfo = "unpacked"
 [profile.dev.package."*"]
 opt-level = 3
 [profile.dev.package.lh-core]
