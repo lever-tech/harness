@@ -1,16 +1,9 @@
-# lh
+**Lever Harness**
 
-Lever Harness runs model conversations and rule-checked tools from a Unix
-executable. It streams replies in a terminal, scripts or a browser, and keeps
-messages, tool results and usage in private, append-only session logs.
+A lean, fast, and customizable harness for power users.
 
-Conversations can continue across models and providers, with protocol-specific
-state checked before replay. Media read through shell commands, MCP results and
-delegated child results feed back into session history and accounting. Policies
-control calls; they are not a sandbox.
+## Features
 
-Experimental: tested on macOS arm64 only.
-
-- [Open decisions](NOTES.md)
-- [Default configuration](crates/config/src/config.yaml); `lh config help` prints the manual
-- [Agent guide](AGENTS.md)
+- 3 tools: `shell`, `agent`, `mcp`.
+- `shell` is a generic interface to any REPL environment.
+- key-value store for large data with ability to pipe it around.
