@@ -4694,6 +4694,7 @@ mod tests {
             !servers
                 .tools("kept", &launch, false, until)
                 .unwrap()
+                .tools
                 .is_empty()
         );
         let (entered, release) = reaper.pause();

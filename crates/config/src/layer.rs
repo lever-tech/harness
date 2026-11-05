@@ -332,6 +332,10 @@ pub struct McpServer {
     /// Variables the server gets even where commands would not: names only.
     #[serde(default)]
     pub env: Vec<EnvName>,
+    /// How long a call that names no `timeout` may run: the file's
+    /// `command_timeout_s` when it says nothing.
+    #[serde(default)]
+    pub timeout_s: Option<Int<1, { lh_core::conversation::TIMEOUT_LIMIT }>>,
 }
 /// MCP tool names: a name, or a start ending in `*`; `*` alone is every
 /// tool.

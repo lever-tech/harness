@@ -796,10 +796,24 @@ pub fn mcp_command(test: &str, log: &Path, clock: &Path, version: &str) -> Vec<S
 /// without reading, then answers; `burst` answers, sends 128 notifications,
 /// and exits; `batch` sends a batch of notifications and one of requests,
 /// gives back the line lh answers with, and answers in a batch with a
-/// `ping`; `stubborn` makes it ignore TERM and its stdin closing. With
+/// `ping`; `stubborn` makes it ignore TERM and its stdin closing, and
+/// `deaf` makes it ignore both too and never answer. With
 /// `LH_TEST_MCP_LIST` set to `PAGES,TOOLS`, the list is that many pages of
 /// that many tools; with `LH_TEST_MCP_LIST_MS`, listing moves the clock that
-/// many milliseconds.
+/// many milliseconds; with `LH_TEST_MCP_NOISE` set to a count, it prints that
+/// many lines that are not messages before it reads; with
+/// `LH_TEST_MCP_LIST_CHANGED`, it sends `notifications/tools/list_changed`
+/// before each list answer, and from the second list of its default one on it
+/// lists `added` and no longer lists `fail`;
+/// with `LH_TEST_MCP_FAT`, each tool `LH_TEST_MCP_LIST` makes has a 16 KiB
+/// description and answers a call with its own name; with `LH_TEST_MCP_LIST_FAIL`,
+/// listing answers with an error; with `LH_TEST_MCP_OVERSIZED`, it lists
+/// `huge`, whose answer is 17 MiB, and `stale`, which answers an oversized
+/// line for an older id first, and only that line with `LH_TEST_MCP_STALE_MS`
+/// set, after moving the clock that many milliseconds; with
+/// `LH_TEST_MCP_BIG_SCHEMA`, it lists `big`,
+/// whose input and output schemas are 300 KiB; with `LH_TEST_MCP_INIT_PAD`
+/// set to a byte count, its `initialize` answer carries that many bytes more.
 pub fn mcp_server() {
     use std::{
         io::{BufRead, BufReader},
@@ -817,6 +831,16 @@ pub fn mcp_server() {
         .unwrap();
     let version = std::env::var("LH_TEST_MCP_VERSION").unwrap();
     let mut lines = BufReader::new(std::io::stdin()).lines();
+    // Lines that are not JSON-RPC, before anything else: a banner.
+    if let Some(count) = std::env::var("LH_TEST_MCP_NOISE")
+        .ok()
+        .and_then(|count| count.parse::<u32>().ok())
+    {
+        for _ in 0..count {
+            writeln!(out, "starting up").unwrap();
+        }
+        out.flush().unwrap();
+    }
     let mut send = |value: Value| {
         writeln!(out, "{value}").unwrap();
         out.flush().unwrap();
@@ -834,6 +858,16 @@ pub fn mcp_server() {
         fs::rename(next, clock).unwrap();
     };
     let mut stubborn = false;
+    let mut lists = 0u32;
+    // `signal(2)` from the C library std links; `SIGTERM` is 15 and
+    // `SIG_IGN` is 1 on Linux and macOS alike.
+    let ignore_term = || {
+        unsafe extern "C" {
+            fn signal(signal: i32, handler: usize) -> usize;
+        }
+        // SAFETY: ignoring a signal changes no memory.
+        unsafe { signal(15, 1) };
+    };
     while let Some(Ok(line)) = lines.next() {
         writeln!(log, "{line}").unwrap();
         let message: Value = serde_json::from_str(&line).unwrap();
@@ -846,13 +880,37 @@ pub fn mcp_server() {
             move_clock(by.parse().unwrap());
         }
         let result = match method {
-            "initialize" => json!({"protocolVersion": version, "capabilities": {"tools": {}},
-                "serverInfo": {"name": "fake", "version": "1"}}),
+            "initialize" => {
+                let mut result = json!({"protocolVersion": version, "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "fake", "version": "1"}});
+                let pad = std::env::var("LH_TEST_MCP_INIT_PAD")
+                    .ok()
+                    .and_then(|count| count.parse::<usize>().ok());
+                if let Some(pad) = pad {
+                    result["pad"] = "p".repeat(pad).into();
+                }
+                result
+            }
+            "tools/list" if std::env::var_os("LH_TEST_MCP_LIST_FAIL").is_some() => {
+                send(json!({"jsonrpc": "2.0", "id": id,
+                    "error": {"code": -32603, "message": "the list is not for you"}}));
+                continue;
+            }
             "tools/list" if list.is_some() => {
                 let (pages, tools) = list.unwrap();
                 let page: u64 = params["cursor"].as_str().map_or(0, |c| c.parse().unwrap());
+                let fat = std::env::var_os("LH_TEST_MCP_FAT").is_some();
                 let tools: Vec<_> = (0..tools)
-                    .map(|n| tool(&format!("t{page}_{n}"), ""))
+                    .map(|n| {
+                        let description = match fat {
+                            // A short first line, which is all a listing shows,
+                            // over a long one: a listing stays small as the
+                            // catalog grows.
+                            true => format!("d\n{}", "d".repeat(16 * 1024)),
+                            false => String::new(),
+                        };
+                        tool(&format!("t{page}_{n}"), &description)
+                    })
                     .collect();
                 let mut result = json!({"tools": tools});
                 if page + 1 < pages {
@@ -867,13 +925,33 @@ pub fn mcp_server() {
                 tool("ping", "Asks lh."),
                 tool("env", "Gives its environment."),
             ]}),
-            "tools/list" => json!({"tools": [
-                tool("echo", "Gives its arguments back.\nSecond line."),
-                tool("fail", "Fails."),
-                {"name": "structured", "inputSchema": {"type": "object"},
-                    "outputSchema": {"type": "object"}},
-                tool("bad name!", "Not a name lh passes on."),
-            ], "nextCursor": "2"}),
+            "tools/list" => {
+                lists += 1;
+                let mut result = json!({"tools": [
+                    tool("echo", "Gives its arguments back.\nSecond line."),
+                    tool("fail", "Fails."),
+                    {"name": "structured", "inputSchema": {"type": "object"},
+                        "outputSchema": {"type": "object"}},
+                    tool("bad name!", "Not a name lh passes on."),
+                ], "nextCursor": "2"});
+                let tools = result["tools"].as_array_mut().unwrap();
+                if lists > 1 && std::env::var_os("LH_TEST_MCP_LIST_CHANGED").is_some() {
+                    tools.push(tool("added", "Added later."));
+                    tools.retain(|tool| tool["name"] != "fail");
+                }
+                if std::env::var_os("LH_TEST_MCP_OVERSIZED").is_some() {
+                    tools.push(tool("huge", "A huge answer."));
+                    tools.push(tool("stale", "An old huge answer."));
+                }
+                if std::env::var_os("LH_TEST_MCP_BIG_SCHEMA").is_some() {
+                    let schema = json!({"type": "object", "properties": {
+                        "p": {"type": "string", "description": "s".repeat(300 * 1024)}
+                    }});
+                    tools.push(json!({"name": "big", "description": "Big schemas.",
+                        "inputSchema": schema, "outputSchema": schema}));
+                }
+                result
+            }
             "tools/call" => {
                 let text = |text: String| json!({"content": [{"type": "text", "text": text}]});
                 match params["name"].as_str().unwrap() {
@@ -887,6 +965,11 @@ pub fn mcp_server() {
                     }
                     "fail" => {
                         json!({"content": [{"type": "text", "text": "it failed"}], "isError": true})
+                    }
+                    "added" => text("added".into()),
+                    // A tool `LH_TEST_MCP_LIST` made: answer with its name.
+                    listed if listed.starts_with('t') && listed.contains('_') => {
+                        text(listed.into())
                     }
                     "structured" => json!({"content": [], "structuredContent": {"n": 1}}),
                     "parts" => json!({"content": [
@@ -903,6 +986,27 @@ pub fn mcp_server() {
                     }
                     "slow" => {
                         move_clock(3_600_000);
+                        continue;
+                    }
+                    "huge" => {
+                        let body = "x".repeat(17 * 1024 * 1024);
+                        send(json!({"jsonrpc": "2.0", "id": id,
+                            "result": {"content": [{"type": "text", "text": body}]}}));
+                        continue;
+                    }
+                    // An answer to a request lh gave up on, then this one's.
+                    "stale" => {
+                        let body = "x".repeat(17 * 1024 * 1024);
+                        send(json!({"jsonrpc": "2.0", "id": "older",
+                            "result": {"content": [{"type": "text", "text": body}]}}));
+                        // With `LH_TEST_MCP_STALE_MS`, only the old answer
+                        // comes, after the clock moves: a deadline, not a reply.
+                        if let Ok(by) = std::env::var("LH_TEST_MCP_STALE_MS") {
+                            move_clock(by.parse().unwrap());
+                            continue;
+                        }
+                        let fresh = text("fresh".into());
+                        send(json!({"jsonrpc": "2.0", "id": id, "result": fresh}));
                         continue;
                     }
                     "burst" => {
@@ -927,15 +1031,17 @@ pub fn mcp_server() {
                         continue;
                     }
                     "stubborn" => {
-                        // `signal(2)` from the C library std links; `SIGTERM`
-                        // is 15 and `SIG_IGN` is 1 on Linux and macOS alike.
-                        unsafe extern "C" {
-                            fn signal(signal: i32, handler: usize) -> usize;
-                        }
-                        // SAFETY: ignoring a signal changes no memory.
-                        unsafe { signal(15, 1) };
+                        ignore_term();
                         stubborn = true;
                         text("stubborn".into())
+                    }
+                    // Ignores TERM and its stdin closing, and never answers:
+                    // only a kill ends it.
+                    "deaf" => {
+                        ignore_term();
+                        stubborn = true;
+                        move_clock(3_600_000);
+                        continue;
                     }
                     "flood" => {
                         for n in 0..10_000 {
@@ -963,6 +1069,12 @@ pub fn mcp_server() {
             // Notifications need no answer.
             _ => continue,
         };
+        // A notice that changes the list is sent before the answer, so a
+        // reader sees it while the list is read, not after: one sent later
+        // may still be in flight when the catalog is kept.
+        if method == "tools/list" && std::env::var_os("LH_TEST_MCP_LIST_CHANGED").is_some() {
+            send(json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}));
+        }
         send(json!({"jsonrpc": "2.0", "id": id, "result": result}));
     }
     // A stubborn one outlives its stdin, its output open, until killed.

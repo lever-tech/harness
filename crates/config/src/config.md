@@ -195,7 +195,11 @@ A server name is 1 to 64 of `A-Z a-z 0-9 _ -`. `command` is `[PROGRAM,
 ARG...]`, never empty, and starts in the config's directory, not the shell's:
 a server that works on a project names it in its arguments. `env` names
 variables the server gets even where commands would not: 1 to 128 of
-`A-Z a-z 0-9 _`, never starting with a digit.
+`A-Z a-z 0-9 _`, never starting with a digit. `timeout_s` is the deadline of
+an `mcp` request that names no `timeout`, or of `lh mcp tools`' listing, in seconds from
+1 to 1800; without it, the profile's `command_timeout_s` decides. A server whose
+call times out is stopped and started again on the next call, so a tool may be
+interrupted.
 A tool pattern is a tool name of 1 to 128 of `A-Z a-z 0-9 _ . -`, or a start
 ending in `*`.
 
@@ -213,7 +217,10 @@ policy:
 
 - Each key is a [regex-lite](https://docs.rs/regex-lite) regex that must match
   a call's whole text: the command, `SERVER TOOL`, or the child's profile. A
-  command that reads a saved output is checked as `COMMAND < "NAME"`.
+  command that reads a saved output is checked as `COMMAND < "NAME"`. Listing
+  a server's tools is checked as `SERVER`, and describing or calling one as
+  `SERVER TOOL`; a list or a describe that no `mcp` rule matches runs
+  unasked, so a rule that matches them decides them.
 - The last rule that matches wins. A call no rule matches asks, and headless a
   call that asks stops with exit 4. One tool holds at most 256 rules, and the
   same regex twice is refused.

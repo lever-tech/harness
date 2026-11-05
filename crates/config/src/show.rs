@@ -179,10 +179,12 @@ fn resolved(name: &str, layer: &Layer) -> Option<String> {
                 .iter()
                 .map(|(name, server)| {
                     let env: Vec<&str> = server.env.iter().map(|name| &**name).collect();
-                    (
-                        &**name,
-                        json!({"command": server.command.words(), "env": env}),
-                    )
+                    let mut shown = json!({"command": server.command.words(), "env": env});
+                    // A deadline the file sets is part of what applies.
+                    if let Some(timeout) = server.timeout_s {
+                        shown["timeout_s"] = json!(timeout.0);
+                    }
+                    (&**name, shown)
                 })
                 .collect();
             json!(servers).to_string()

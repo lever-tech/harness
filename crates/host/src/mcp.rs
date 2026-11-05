@@ -15,10 +15,10 @@ use lh_core::{
 };
 use serde_json::{Map, Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     fs::File,
-    io::{self, BufReader, Read, Seek, SeekFrom, Write},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, ExitStatus, Stdio},
@@ -35,6 +35,17 @@ pub const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024
 /// Pages of one tool list, and tools in it.
 const PAGE_LIMIT: usize = 64;
 const TOOL_LIMIT: usize = 1024;
+/// Bytes lh keeps of one tool's description, one tool's schema, and a whole
+/// catalog: past them it cuts, drops and says so, instead of failing.
+const DESCRIPTION_LIMIT: usize = 8 * 1024;
+const SCHEMA_LIMIT: usize = 256 * 1024;
+const CATALOG_LIMIT: usize = 4 * 1024 * 1024;
+/// Lines in a row lh skips before it calls the stream broken.
+const NOISE_LIMIT: usize = 8;
+/// How lh skips the rest of a line past the output limit: in pieces this
+/// big, at most this many, so a runaway stream still ends.
+const DRAIN_LIMIT: usize = 64 * 1024;
+const DRAIN_PAGES: usize = 1024;
 /// Bytes of a server's stderr its log keeps.
 const LOG_LIMIT: u64 = 1024 * 1024;
 /// Lines waiting each way. A server that sends more than lh takes waits
@@ -89,6 +100,14 @@ pub struct Tool {
     pub description: String,
     pub input_schema: Value,
     pub output_schema: Option<Value>,
+    /// Its schema was too large to keep, so lh cannot show or check it.
+    pub schema_dropped: bool,
+}
+/// A server's tools, and how many its size limits left out.
+#[derive(Debug)]
+pub struct Catalog {
+    pub tools: Arc<[Tool]>,
+    pub dropped: usize,
 }
 
 /// Why a request got no answer.
@@ -96,6 +115,9 @@ pub struct Tool {
 pub enum Failure {
     Timeout,
     Cancelled,
+    /// It answered with a line past the output limit: the first
+    /// `OUTPUT_LIMIT` bytes of it, and the rest skipped.
+    Oversized(Vec<u8>),
     /// The server did not start, broke the protocol, or exited; in words.
     Failed(String),
 }
@@ -138,19 +160,32 @@ impl Servers {
         launch: &Launch,
         fresh: bool,
         until: (Instant, &Flag),
-    ) -> Result<Arc<[Tool]>, Failure> {
+    ) -> Result<Arc<Catalog>, Failure> {
         let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(stop) = stopped(&self.clock, until) {
             return Err(stop);
         }
         let server = self.ready(&mut running, name, launch, until)?;
-        if fresh || server.tools.is_none() {
-            server.tools = Some(server.list(until)?.into());
-        }
+        let cached = match fresh {
+            true => None,
+            false => server.tools.clone(),
+        };
+        let catalog = match cached {
+            Some(catalog) => catalog,
+            None => {
+                let catalog = Arc::new(server.list(until)?);
+                // A notice that came while the pages were read is not lost:
+                // the catalog is not kept, so the next use lists again.
+                if !server.changed {
+                    server.tools = Some(Arc::clone(&catalog));
+                }
+                catalog
+            }
+        };
         if let Some(stop) = stopped(&self.clock, until) {
             return Err(stop);
         }
-        Ok(Arc::clone(server.tools.as_ref().expect("listed")))
+        Ok(catalog)
     }
     pub fn call(
         &self,
@@ -201,6 +236,12 @@ enum Incoming {
         messages: Vec<Map<String, Value>>,
         batch: bool,
     },
+    /// A line that is not a JSON-RPC message: noted, skipped.
+    Noise(String),
+    /// A line past the output limit: its first `OUTPUT_LIMIT` bytes, the
+    /// rest of the line skipped, and the `id` they name when it is among
+    /// them, so a stale answer is not taken for the one waited for.
+    Oversized { id: Option<Value>, bytes: Vec<u8> },
     /// The server broke the protocol; in words. Nothing follows.
     Broken(String),
 }
@@ -214,7 +255,11 @@ struct Server {
     writer: Option<SyncSender<Vec<u8>>>,
     incoming: Receiver<Incoming>,
     next: u64,
-    tools: Option<Arc<[Tool]>>,
+    tools: Option<Arc<Catalog>>,
+    /// Lines it sent that were not messages, for the next failure to name.
+    noise: Vec<String>,
+    /// A notice said the list changed while its pages were being read.
+    changed: bool,
     /// It exited or broke the protocol: the next use starts it again.
     dead: bool,
     /// Its stderr goes to its log in the session directory.
@@ -264,6 +309,8 @@ impl Server {
             incoming,
             next: 0,
             tools: None,
+            noise: Vec::new(),
+            changed: false,
             dead: false,
             logged: launch.logs.is_some(),
             clock: clock.clone(),
@@ -284,7 +331,19 @@ impl Server {
             "capabilities": {},
             "clientInfo": {"name": NAME, "version": env!("CARGO_PKG_VERSION")},
         });
-        let reply = server.request("initialize", params, until)?;
+        // An answer lh cannot read whole is no start: it is stopped with
+        // the rest of a partial start, and reported as the server's own
+        // fault rather than as a kept output, so nothing says it still runs.
+        let reply =
+            server
+                .request("initialize", params, until)
+                .map_err(|failure| match failure {
+                    Failure::Oversized(_) => Failure::Failed(format!(
+                        "its answer to initialize was past the {} MiB lh keeps",
+                        OUTPUT_LIMIT / (1024 * 1024)
+                    )),
+                    failure => failure,
+                })?;
         let version = reply.get("protocolVersion").and_then(Value::as_str);
         if !version.is_some_and(|version| VERSIONS.contains(&version)) {
             let version = version.map_or("no version".into(), |v| {
@@ -319,9 +378,13 @@ impl Server {
             .map_err(failed)
     }
     /// Every page of the tool list, without tools whose names lh cannot
-    /// pass on.
-    fn list(&mut self, until: (Instant, &Flag)) -> Result<Vec<Tool>, Failure> {
+    /// pass on, and within the bytes lh keeps: a description past its limit
+    /// is cut, a schema past its limit is dropped, and a catalog past its
+    /// limit stops growing. The catalog says how many it left out.
+    fn list(&mut self, until: (Instant, &Flag)) -> Result<Catalog, Failure> {
+        self.changed = false;
         let (mut tools, mut cursor) = (Vec::new(), None);
+        let (mut kept, mut listed, mut dropped) = (0usize, 0usize, 0usize);
         for _ in 0..PAGE_LIMIT {
             let params = match &cursor {
                 Some(cursor) => json!({"cursor": cursor}),
@@ -341,18 +404,31 @@ impl Server {
                 if !tool_named(&name) {
                     continue;
                 }
+                listed += 1;
                 let description = match tool.remove("description") {
-                    Some(Value::String(description)) => description,
+                    Some(Value::String(description)) => cut(description, DESCRIPTION_LIMIT),
                     _ => String::new(),
                 };
-                tools.push(Tool {
-                    name,
-                    description,
-                    input_schema: tool.remove("inputSchema").unwrap_or_else(|| json!({})),
-                    output_schema: tool.remove("outputSchema"),
-                });
+                let (input_schema, schema_dropped) =
+                    match tool.remove("inputSchema").unwrap_or_else(|| json!({})) {
+                        schema if size(&schema) <= SCHEMA_LIMIT => (schema, false),
+                        _ => (json!({}), true),
+                    };
+                let output_schema =
+                    (tool.remove("outputSchema")).filter(|schema| size(schema) <= SCHEMA_LIMIT);
+                retain(
+                    &mut tools,
+                    (&mut kept, &mut dropped),
+                    Tool {
+                        name,
+                        description,
+                        input_schema,
+                        output_schema,
+                        schema_dropped,
+                    },
+                );
             }
-            if tools.len() > TOOL_LIMIT {
+            if listed > TOOL_LIMIT {
                 return Err(Failure::Failed(format!(
                     "it lists more than {TOOL_LIMIT} tools"
                 )));
@@ -362,7 +438,10 @@ impl Server {
                 .and_then(Value::as_str)
                 .map(str::to_owned);
             if cursor.is_none() {
-                return Ok(tools);
+                return Ok(Catalog {
+                    tools: tools.into(),
+                    dropped,
+                });
             }
         }
         Err(Failure::Failed(format!(
@@ -395,6 +474,18 @@ impl Server {
                 Ok(Incoming::Messages { messages, batch }) => {
                     self.answer(messages, batch, Some(&id))
                 }
+                Ok(Incoming::Noise(why)) => {
+                    self.note_noise(why);
+                    None
+                }
+                // An answer to a request lh gave up on: not this one's.
+                // It falls through to the deadline check below, as every
+                // other line does, so a server that keeps sending them
+                // cannot keep this request waiting past its deadline.
+                Ok(Incoming::Oversized {
+                    id: Some(stale), ..
+                }) if stale != id => None,
+                Ok(Incoming::Oversized { bytes, .. }) => return Err(Failure::Oversized(bytes)),
                 Ok(Incoming::Broken(why)) => return Err(self.died(&why)),
                 Err(RecvTimeoutError::Disconnected) => {
                     return Err(self.died("it exited before it answered"));
@@ -407,17 +498,22 @@ impl Server {
                 }
                 continue;
             };
-            if method == "initialize" {
+            match (&stop, method) {
                 // A server half started is not used again.
-                self.dead = true;
-            } else {
-                let reason = if stop == Failure::Cancelled {
-                    "cancelled by the user"
-                } else {
-                    "timed out"
-                };
-                let params = json!({"requestId": id, "reason": reason});
-                self.send(json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": params}));
+                (Failure::Cancelled, "initialize") => self.dead = true,
+                // A cancel keeps it, so it is told: the tool may still run.
+                (Failure::Cancelled, _) => {
+                    let params = json!({"requestId": id, "reason": "cancelled by the user"});
+                    self.send(json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": params}));
+                }
+                // A timeout stops it, and a server about to be killed cannot
+                // act on a notice: sending one would only race the kill. The
+                // tool may still be running, and lh cannot tell, so stopping
+                // the server is the only way a retry cannot run it twice.
+                _ => {
+                    self.dead = true;
+                    self.stop();
+                }
             }
             return Err(stop);
         }
@@ -433,7 +529,19 @@ impl Server {
         id: Option<&Value>,
     ) -> Option<Map<String, Value>> {
         let (mut answers, mut found) = (Vec::new(), None);
+        // Whatever came before was noise, and a message that arrives says
+        // the stream is well again: only the last few are kept, for a
+        // failure that happens before the next message.
+        self.noise.clear();
         for message in messages {
+            // The list changed: the next use lists again, so a tool its
+            // server withdrew stops being described and called.
+            if message.get("method").and_then(Value::as_str)
+                == Some("notifications/tools/list_changed")
+            {
+                self.tools = None;
+                self.changed = true;
+            }
             let Some(method) = message.get("method") else {
                 if found.is_none() && id.is_some() && message.get("id") == id {
                     found = Some(message);
@@ -466,6 +574,8 @@ impl Server {
                 Ok(Incoming::Messages { messages, batch }) => {
                     self.answer(messages, batch, None);
                 }
+                Ok(Incoming::Noise(why)) => self.note_noise(why),
+                Ok(Incoming::Oversized { .. }) => {}
                 Ok(Incoming::Broken(_)) | Err(TryRecvError::Disconnected) => {
                     self.dead = true;
                     return;
@@ -501,6 +611,14 @@ impl Server {
             _ => None,
         }
     }
+    /// Keeps the last `NOISE_LIMIT` lines that were not messages, for the
+    /// next failure to name.
+    fn note_noise(&mut self, why: String) {
+        self.noise.push(why);
+        if self.noise.len() > NOISE_LIMIT {
+            self.noise.remove(0);
+        }
+    }
     /// Stops a server that broke or exited; why, with how it exited and
     /// where its stderr is.
     fn died(&mut self, why: &str) -> Failure {
@@ -509,12 +627,19 @@ impl Server {
             Some(code) => format!(" (exit {code})"),
             None => " (killed)".into(),
         });
+        // One noise line is named, unless it is the reason already: a banner
+        // says nothing about a failure after a message arrived.
+        let noise = match self.noise.pop() {
+            Some(noise) if !why.contains(noise.as_str()) => format!("; it also sent {noise}"),
+            _ => String::new(),
+        };
+        self.noise.clear();
         Failure::Failed(match self.logged {
             true => format!(
-                "{why}{exit}; its stderr is in {} in the session directory",
+                "{why}{exit}{noise}; its stderr is in {} in the session directory",
                 log(&self.name)
             ),
-            false => format!("{why}{exit}"),
+            false => format!("{why}{exit}{noise}"),
         })
     }
     /// Stops it alone; how it exited.
@@ -595,10 +720,12 @@ fn reply(mut message: Map<String, Value>) -> Result<Value, Failure> {
         _ => Err(Failure::Failed("it answered without a result".into())),
     }
 }
-/// Passes on the messages of each line of `stdout`, one or a batch, until
-/// it ends, breaks the protocol, or lh stops taking them.
+/// Passes on what each line of `stdout` is: its messages, one or a batch, a
+/// line that is no message, an oversized one kept short, or why the stream
+/// broke, until it ends or lh stops taking them.
 fn read(stdout: impl Read, sender: &SyncSender<Incoming>) {
     let mut reader = BufReader::new(stdout);
+    let mut noise = 0usize;
     loop {
         let Ok(line) = file::line(&mut reader, OUTPUT_LIMIT + 1) else {
             return;
@@ -607,37 +734,103 @@ fn read(stdout: impl Read, sender: &SyncSender<Incoming>) {
             return;
         }
         let message = line.strip_suffix(b"\n").unwrap_or(&line);
-        let messages = if message.len() > OUTPUT_LIMIT {
+        if message.len() > OUTPUT_LIMIT {
             let most = OUTPUT_LIMIT / (1024 * 1024);
-            Err(format!("it sent a message past {most} MiB"))
-        } else if message.trim_ascii().is_empty() {
-            continue;
-        } else {
-            let object = |value| match value {
-                Value::Object(message) => Some(message),
-                _ => None,
+            let prefix = message[..OUTPUT_LIMIT].to_vec();
+            // The rest of the line is skipped, so the next one still reads.
+            let why = match drain(&mut reader) {
+                Some(true) => None,
+                Some(false) => Some(format!(
+                    "it sent a message past {most} MiB that never ended"
+                )),
+                None => Some(format!(
+                    "it sent a message past {most} MiB that did not end in {} MiB",
+                    DRAIN_LIMIT * DRAIN_PAGES / (1024 * 1024)
+                )),
             };
-            let messages = match serde_json::from_slice(message) {
-                Ok(Value::Array(batch)) if !batch.is_empty() => (batch.into_iter())
-                    .map(object)
-                    .collect::<Option<_>>()
-                    .map(|messages| (messages, true)),
-                Ok(value) => object(value).map(|message| (vec![message], false)),
-                Err(_) => None,
-            };
-            messages.ok_or_else(|| "it sent a line that is not a JSON-RPC message".into())
-        };
-        let incoming = match messages {
-            Ok((messages, batch)) => Incoming::Messages { messages, batch },
-            Err(why) => {
+            if let Some(why) = why {
                 let _ = sender.send(Incoming::Broken(why));
                 return;
             }
+            let id = oversized_id(&prefix);
+            if sender
+                .send(Incoming::Oversized { id, bytes: prefix })
+                .is_err()
+            {
+                return;
+            }
+            continue;
+        }
+        if message.trim_ascii().is_empty() {
+            continue;
+        }
+        let object = |value| match value {
+            Value::Object(message) => Some(message),
+            _ => None,
         };
-        if sender.send(incoming).is_err() {
-            return;
+        let parsed = match serde_json::from_slice(message) {
+            Ok(Value::Array(batch)) if !batch.is_empty() => (batch.into_iter())
+                .map(object)
+                .collect::<Option<_>>()
+                .map(|messages| (messages, true)),
+            Ok(value) => object(value).map(|message| (vec![message], false)),
+            Err(_) => None,
+        };
+        match parsed {
+            Some((messages, batch)) => {
+                noise = 0;
+                if sender.send(Incoming::Messages { messages, batch }).is_err() {
+                    return;
+                }
+            }
+            None => {
+                // A banner or a stray print is not a broken stream: skip it,
+                // up to a limit, then say the stream is broken.
+                noise += 1;
+                let why = "a line that is not a JSON-RPC message";
+                if noise > NOISE_LIMIT {
+                    let _ =
+                        sender.send(Incoming::Broken(format!("it sent {why}, {noise} in a row")));
+                    return;
+                }
+                if sender.send(Incoming::Noise(why.into())).is_err() {
+                    return;
+                }
+            }
         }
     }
+}
+/// The `id` an oversized message names, from the part kept: the first `"id"`
+/// key and the value it holds. `None` when the kept prefix does not hold it
+/// whole, as a batch's member or a line cut inside a string or an object; a
+/// number cut short still reads, as one smaller than it was. A server that
+/// writes a result field named `id` before the message's own makes lh read
+/// the wrong one: an answer naming another id is skipped, so the cost is a
+/// deadline. One that names none is taken for this request's, because a
+/// line cut short cannot be told apart from a batch's last member.
+fn oversized_id(prefix: &[u8]) -> Option<Value> {
+    let at = prefix.windows(4).position(|window| window == b"\"id\"")?;
+    let rest = (prefix[at + 4..]).trim_ascii_start();
+    let rest = rest.strip_prefix(b":")?;
+    let rest = rest.trim_ascii_start();
+    (serde_json::Deserializer::from_slice(rest).into_iter::<Value>())
+        .next()?
+        .ok()
+}
+/// Skips the rest of a line past the output limit: `Some(true)` when the
+/// line ended, `Some(false)` when the output did before it, and `None` when
+/// it did not end within `DRAIN_PAGES` pieces.
+fn drain(reader: &mut impl BufRead) -> Option<bool> {
+    for _ in 0..DRAIN_PAGES {
+        let rest = file::line(reader, DRAIN_LIMIT).ok()?;
+        if rest.is_empty() {
+            return Some(false);
+        }
+        if rest.last() == Some(&b'\n') {
+            return Some(true);
+        }
+    }
+    None
 }
 /// Writes each line to the server's stdin, until it stops reading or lh
 /// closes it.
@@ -795,21 +988,29 @@ fn named(part: &Value) -> String {
     }
 }
 /// A tool list as the model reads it: each name and its description's
-/// first line.
-pub fn listing<'a>(tools: impl IntoIterator<Item = &'a Tool>) -> String {
+/// first line, then how many its size limits left out.
+pub fn listing<'a>(tools: impl IntoIterator<Item = &'a Tool>, dropped: usize) -> String {
     let line = |tool: &Tool| match tool.description.lines().next().map(str::trim) {
         Some(first) if !first.is_empty() => {
             format!("{}: {}\n", tool.name, text::prefix(first, 512))
         }
         _ => format!("{}\n", tool.name),
     };
-    let text: String = tools.into_iter().map(line).collect();
+    let mut text: String = tools.into_iter().map(line).collect();
+    if dropped > 0 {
+        let (word, verb) = match dropped {
+            1 => ("tool", "was"),
+            _ => ("tools", "were"),
+        };
+        text += &format!("… {dropped} more {word} {verb} too large to keep\n");
+    }
     match text.is_empty() {
         true => "the server lists no tools\n".into(),
         false => text,
     }
 }
-/// One tool as the model reads it: its whole description, then its schemas.
+/// One tool as the model reads it: its description, its input as one line,
+/// and its output's type name when the schema names one.
 pub fn describe(tool: &Tool) -> String {
     let mut out = Render::default();
     out.text(&tool.name);
@@ -818,17 +1019,175 @@ pub fn describe(tool: &Tool) -> String {
         out.text(tool.description.trim_end());
         out.text("\n");
     }
-    out.text("\ninputSchema: ");
-    out.pretty(&tool.input_schema);
+    out.text("\ninput: ");
+    match (tool.schema_dropped, signature(&tool.input_schema)) {
+        (true, _) => out.text("too large to show: give the arguments as the server expects"),
+        (false, Some(line)) => out.text(&line),
+        // A schema one line cannot show is written out whole and minified,
+        // never prettified: the model reads the shortest true form.
+        (false, None) => {
+            let _ = serde_json::to_writer(&mut out, &tool.input_schema);
+        }
+    }
     out.text("\n");
     if !out.full()
-        && let Some(schema) = &tool.output_schema
+        && let Some(kind) = tool.output_schema.as_ref().and_then(|schema| match schema {
+            Value::Object(schema) if !uses(schema) => schema.get("type")?.as_str(),
+            _ => None,
+        })
     {
-        out.text("\noutputSchema: ");
-        out.pretty(schema);
-        out.text("\n");
+        out.text(&format!("\noutput: {kind}\n"));
     }
     out.finish()
+}
+/// A schema as one line: `{ query: string, limit?: number } closed`. `None`
+/// when it is not a plain object, or uses what one line cannot show.
+fn signature(schema: &Value) -> Option<String> {
+    let Value::Object(schema) = schema else {
+        return None;
+    };
+    if uses(schema) || !object(schema) {
+        return None;
+    }
+    let required: BTreeSet<&str> = (schema.get("required").and_then(Value::as_array))
+        .map(|names| names.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let mut fields = Vec::new();
+    for (name, field) in (schema.get("properties").and_then(Value::as_object))
+        .into_iter()
+        .flatten()
+    {
+        let mark = match required.contains(name.as_str()) {
+            true => "",
+            false => "?",
+        };
+        fields.push(format!("{name}{mark}: {}", kind(field)?));
+    }
+    let mut out = format!("{{{}}}", fields.join(", "));
+    if schema.get("additionalProperties") == Some(&Value::Bool(false)) {
+        out.push_str(" closed");
+    }
+    Some(out)
+}
+/// Whether `schema` could describe an object: its `type` is absent, `object`,
+/// or `object` with `null`. Another type beside `object` is not: its form
+/// would be a lie about the one a signature cannot show.
+fn object(schema: &Map<String, Value>) -> bool {
+    let names = match schema.get("type") {
+        None => return true,
+        Some(Value::String(kind)) => return kind == "object",
+        Some(Value::Array(kinds)) => (kinds.iter())
+            .map(Value::as_str)
+            .collect::<Option<Vec<_>>>(),
+        Some(_) => None,
+    };
+    (names).is_some_and(|names| {
+        names.contains(&"object") && (names.iter()).all(|name| matches!(*name, "object" | "null"))
+    })
+}
+/// The type of one field, as one line; `None` when one line cannot say it.
+fn kind(schema: &Value) -> Option<String> {
+    let Value::Object(schema) = schema else {
+        return None;
+    };
+    if uses(schema) {
+        return None;
+    }
+    if let Some(values) = schema.get("enum").and_then(Value::as_array) {
+        let shown = (values.iter())
+            .take(6)
+            .map(|value| serde_json::to_string(value).ok())
+            .collect::<Option<Vec<_>>>()?;
+        return Some(match values.len() > 6 {
+            true => format!("{} | …", shown.join(" | ")),
+            false => shown.join(" | "),
+        });
+    }
+    if let Some(value) = schema.get("const") {
+        return serde_json::to_string(value).ok();
+    }
+    let types = match schema.get("type")? {
+        Value::String(one) => vec![one.as_str()],
+        Value::Array(many) => (many.iter())
+            .map(Value::as_str)
+            .collect::<Option<Vec<_>>>()?,
+        _ => return None,
+    };
+    let shown = match types.as_slice() {
+        ["array"] => format!("{}[]", kind(schema.get("items")?)?),
+        ["object"] => "{ … }".into(),
+        types => (types.iter())
+            .map(|name| name.to_string())
+            .collect::<Vec<_>>()
+            .join(" | "),
+    };
+    // A format narrows a scalar further, as `string(date-time)`. An array or
+    // an object has its shape already: a format there is no one-line fact.
+    let format = schema.get("format").and_then(Value::as_str);
+    let plain = !types.iter().any(|name| matches!(*name, "array" | "object"));
+    Some(match (format, plain) {
+        (Some(format), true) => format!("{shown}({format})"),
+        _ => shown,
+    })
+}
+/// Whether `schema` uses a construct one line cannot show.
+fn uses(schema: &Map<String, Value>) -> bool {
+    const UNSPOKEN: [&str; 10] = [
+        "$ref",
+        "anyOf",
+        "oneOf",
+        "allOf",
+        "if",
+        "then",
+        "else",
+        "not",
+        "patternProperties",
+        "$defs",
+    ];
+    (schema.keys()).any(|key| UNSPOKEN.contains(&key.as_str()))
+}
+/// Adds `tool` to `catalog` when the catalog has room for it, and counts it
+/// as dropped otherwise: a server cannot make lh keep a catalog without end.
+fn retain(catalog: &mut Vec<Tool>, (kept, dropped): (&mut usize, &mut usize), tool: Tool) {
+    let bytes = tool.description.len()
+        + size(&tool.input_schema)
+        + tool.output_schema.as_ref().map_or(0, size);
+    if *kept + bytes > CATALOG_LIMIT {
+        *dropped += 1;
+        return;
+    }
+    *kept += bytes;
+    catalog.push(tool);
+}
+/// `text`, cut at a character boundary before `limit` bytes, with `…` saying
+/// so: at most `limit` bytes and the three the mark takes.
+fn cut(mut text: String, limit: usize) -> String {
+    if text.len() <= limit {
+        return text;
+    }
+    let mut end = limit;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    text.push('…');
+    text
+}
+/// How many bytes `schema` takes written out, without writing it out.
+fn size(schema: &Value) -> usize {
+    struct Count(usize);
+    impl Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    let _ = serde_json::to_writer(&mut count, schema);
+    count.0
 }
 
 #[cfg(test)]
@@ -920,17 +1279,17 @@ mod tests {
             launch: &Launch,
             fresh: bool,
             until: (Instant, &Flag),
-        ) -> Result<Arc<[Tool]>, Failure> {
+        ) -> Result<Arc<Catalog>, Failure> {
             (self.servers).tools("fake", launch, fresh, until)
         }
-        fn tools(&self) -> Result<Arc<[Tool]>, Failure> {
+        fn tools(&self) -> Result<Arc<Catalog>, Failure> {
             self.tools_in(&self.launch(), true, (self.until(), &Flag::new(false)))
         }
         /// How many tools the server lists as `PAGES,TOOLS` of them.
         fn listed(&self, list: &str) -> Result<usize, Failure> {
             let launch = self.with(&[("LH_TEST_MCP_LIST", list)]);
             let tools = self.tools_in(&launch, true, (self.until(), &Flag::new(false)));
-            tools.map(|tools| tools.len())
+            tools.map(|catalog| catalog.tools.len())
         }
         fn call_with(&self, tool: &str, flag: &Flag) -> Result<Value, Failure> {
             let arguments = json!({"a": [1]});
@@ -941,6 +1300,13 @@ mod tests {
         fn call(&self, tool: &str) -> Result<(String, bool), Failure> {
             self.call_with(tool, &Flag::new(false))
                 .map(|result| content(&result))
+        }
+        /// The text of `tool` called without arguments, on `launch`.
+        fn call_in(&self, launch: &Launch, tool: &str) -> Result<(String, bool), Failure> {
+            let (arguments, flag) = (Map::new(), Flag::new(false));
+            let until = (self.until(), &flag);
+            let call = (self.servers).call("fake", launch, (tool, &arguments), until);
+            call.map(|result| content(&result))
         }
         /// The text of `tool` called without arguments on server `name`.
         fn run(&self, name: &str, launch: &Launch, tool: &str) -> String {
@@ -1052,8 +1418,8 @@ mod tests {
             .unwrap();
         assert!(Arc::ptr_eq(&first, &cached));
         assert!(std::ptr::eq(
-            &first[2].input_schema,
-            &cached[2].input_schema
+            &first.tools[2].input_schema,
+            &cached.tools[2].input_schema
         ));
         assert_eq!(fake.methods(), methods, "cache reads must not list again");
         // A cached catalog does not bypass cancellation or deadlines.
@@ -1063,8 +1429,8 @@ mod tests {
         assert_eq!(late.err(), Some(Failure::Timeout));
         let fresh = fake.tools().unwrap();
         assert!(!Arc::ptr_eq(&first, &fresh));
-        assert_eq!(first[2].input_schema, fresh[2].input_schema);
-        assert_eq!(first[2].output_schema, fresh[2].output_schema);
+        assert_eq!(first.tools[2].input_schema, fresh.tools[2].input_schema);
+        assert_eq!(first.tools[2].output_schema, fresh.tools[2].output_schema);
         assert_eq!((fake.count("initialize"), fake.count("tools/list")), (1, 4));
     }
 
@@ -1089,6 +1455,7 @@ mod tests {
     fn a_server_lists_describes_and_calls_its_tools() {
         let fake = fixture("2025-06-18");
         let tools = fake.tools().unwrap();
+        let tools = &tools.tools;
         let names: Vec<_> = tools.iter().map(|tool| tool.name.as_str()).collect();
         // Both pages, without the name lh cannot pass on.
         let all = [
@@ -1102,13 +1469,16 @@ mod tests {
             "env",
         ];
         assert_eq!(names, all);
-        let listed = listing(tools.iter());
+        let listed = listing(tools.iter(), 0);
         assert!(listed.starts_with("echo: Gives its arguments back.\nfail: Fails.\nstructured\n"));
-        assert_eq!(listing(&[]), "the server lists no tools\n");
+        assert_eq!(listing(&[], 0), "the server lists no tools\n");
         let described = describe(&tools[2]);
-        assert!(described.starts_with("structured\n\ninputSchema: {"));
-        assert!(described.contains("\noutputSchema: {"));
-        assert!(!describe(&tools[0]).contains("outputSchema"));
+        assert!(
+            described.starts_with("structured\n\ninput: {}"),
+            "{described}"
+        );
+        assert!(described.contains("\noutput: object"), "{described}");
+        assert!(!describe(&tools[0]).contains("\noutput:"));
         // Calls: text, an error, structured content, and other parts named.
         assert_eq!(fake.call("echo").unwrap(), (ECHO.into(), false));
         assert_eq!(fake.call("fail").unwrap(), ("it failed".into(), true));
@@ -1270,6 +1640,15 @@ mod tests {
             failed("it lists more than 1024 tools")
         );
         assert_eq!(fake.listed("65,1"), failed("its tool list passed 64 pages"));
+        // The count is of the tools it listed, not of the ones lh kept: two
+        // pages of 513 tools of 16 KiB (8.05 MiB each) keep fewer than 1024
+        // in 4 MiB, and still count past the limit.
+        let launch = fake.with(&[("LH_TEST_MCP_LIST", "2,513"), ("LH_TEST_MCP_FAT", "1")]);
+        let listed = fake.tools_in(&launch, true, (fake.until(), &Flag::new(false)));
+        assert_eq!(
+            listed.err(),
+            Some(Failure::Failed("it lists more than 1024 tools".into()))
+        );
     }
 
     /// What the reader passes on from `bytes`: each message or batch, or
@@ -1286,13 +1665,15 @@ mod tests {
                         false => Ok(messages.next().unwrap()),
                     }
                 }
+                Incoming::Noise(why) => Err(why),
+                Incoming::Oversized { .. } => Err("oversized".into()),
                 Incoming::Broken(why) => Err(why),
             })
             .collect()
     }
 
     #[test]
-    fn bounded_rendering_preserves_small_content_and_schema_formatting() {
+    fn bounded_rendering_preserves_small_content_and_pretty_json() {
         let result = json!({
             "content": [
                 {"type": "image", "mimeType": "image/png", "data": "YWJj"},
@@ -1318,8 +1699,9 @@ mod tests {
             description: "One line.\nNext line. \n".into(),
             input_schema: json!({"type": "object"}),
             output_schema: Some(json!({"type": "string"})),
+            schema_dropped: false,
         };
-        let described = "example\nOne line.\nNext line.\n\ninputSchema: {\n  \"type\": \"object\"\n}\n\noutputSchema: {\n  \"type\": \"string\"\n}\n";
+        let described = "example\nOne line.\nNext line.\n\ninput: {}\n\noutput: string\n";
         assert_eq!(describe(&tool), described);
     }
 
@@ -1395,26 +1777,30 @@ mod tests {
         let (text, error) = content(&result);
         assert!(!error);
         assert!(text.starts_with("[\n  [\n    [\n"));
-        let input_schema = result["structuredContent"].take();
+        assert!(text.len() > 16 * 1024 * 1024);
+        assert!(text.len() <= 16 * 1024 * 1024 + 4);
+        assert!(text.capacity() <= 2 * (16 * 1024 * 1024 + 4));
+        let run = captured(&mut io::sink(), &text);
+        assert_eq!(
+            (run.status, run.error),
+            (Status::Limit, Some("OutputLimit"))
+        );
+        assert_eq!(run.total, 16 * 1024 * 1024);
+        // A schema one line cannot show is written out minified, never
+        // prettified: this one would pass 17 MiB if `describe` expanded it.
         let tool = Tool {
-            name: "large".into(),
+            name: "deep".into(),
             description: String::new(),
-            input_schema,
+            input_schema: result["structuredContent"].take(),
             output_schema: None,
+            schema_dropped: false,
         };
-        let description = describe(&tool);
-        assert!(description.starts_with("large\n\ninputSchema: [\n  [\n"));
-        for text in [text, description] {
-            assert!(text.len() > 16 * 1024 * 1024);
-            assert!(text.len() <= 16 * 1024 * 1024 + 4);
-            assert!(text.capacity() <= 2 * (16 * 1024 * 1024 + 4));
-            let run = captured(&mut io::sink(), &text);
-            assert_eq!(
-                (run.status, run.error),
-                (Status::Limit, Some("OutputLimit"))
-            );
-            assert_eq!(run.total, 16 * 1024 * 1024);
-        }
+        let described = describe(&tool);
+        assert!(
+            described.starts_with("deep\n\ninput: [[["),
+            "{described:.64}"
+        );
+        assert!(described.len() < 1024 * 1024, "{} bytes", described.len());
     }
 
     #[test]
@@ -1426,8 +1812,8 @@ mod tests {
             Ok(json!({"d": 4})),
         ];
         assert_eq!(incoming(lines.to_vec()), expected);
-        // Anything else breaks the protocol, and nothing follows.
-        let not = Err("it sent a line that is not a JSON-RPC message".to_owned());
+        // A line that is no message is skipped, and the next one still read.
+        let not = Err("a line that is not a JSON-RPC message".to_owned());
         for line in [
             "not json",
             "\"text\"",
@@ -1438,11 +1824,32 @@ mod tests {
             let lines = format!("{{\"a\":0}}\n{line}\n{{\"b\":1}}\n");
             assert_eq!(
                 incoming(lines.into_bytes()),
-                [Ok(json!({"a": 0})), not.clone()],
+                [Ok(json!({"a": 0})), not.clone(), Ok(json!({"b": 1}))],
                 "{line}"
             );
         }
-        // A message of 16 MiB passes; one byte more breaks.
+        // Nine in a row are not a banner: the stream is broken, as no answer
+        // can be told from a banner after that.
+        let mut flood = incoming("not json\n".repeat(9).into_bytes());
+        let broken = flood.pop().unwrap();
+        assert_eq!(
+            broken,
+            Err("it sent a line that is not a JSON-RPC message, 9 in a row".to_owned())
+        );
+        assert_eq!(flood.len(), NOISE_LIMIT, "{flood:?}");
+        // Noise between messages is not noise in a row: a banner before each
+        // message leaves every message readable.
+        let lines: String = (0..12)
+            .map(|n| format!("{{\"n\":{n}}}\nnot json\n"))
+            .collect();
+        let read = incoming(lines.into_bytes());
+        let messages = read.iter().filter(|line| line.is_ok()).count();
+        assert_eq!(messages, 12, "{read:?}");
+        assert!(
+            !(read.iter()).any(|line| matches!(line, Err(why) if why.contains("in a row"))),
+            "the streak was never broken: {read:?}"
+        );
+        // A message of 16 MiB passes; one byte more is kept short.
         let message = |size: usize| {
             let mut line = b"{\"p\":\"".to_vec();
             line.resize(size - 2, b'x');
@@ -1453,8 +1860,42 @@ mod tests {
             incoming(message(OUTPUT_LIMIT)).as_slice(),
             [Ok(_)]
         ));
-        let past = [Err("it sent a message past 16 MiB".to_owned())];
+        let past = [Err("oversized".to_owned())];
         assert_eq!(incoming(message(OUTPUT_LIMIT + 1)), past);
+        // A line that never ends cannot be skipped: the stream is broken.
+        let unterminated = vec![b'x'; OUTPUT_LIMIT + 1];
+        assert_eq!(
+            incoming(unterminated),
+            [Err(
+                "it sent a message past 16 MiB that never ended".to_owned()
+            )]
+        );
+    }
+
+    #[test]
+    fn a_line_past_the_limit_that_does_not_end_in_the_drain_budget_breaks_the_stream() {
+        // Exactly what a drain may read: one byte more would end, so a drain
+        // without its budget says "never ended" instead of hanging.
+        let budget = || (DRAIN_LIMIT * DRAIN_PAGES) as u64;
+        // 16 MiB without a newline, then the rest of that budget: skipping it
+        // gives up after 64 MiB, rather than reading a runaway stream.
+        let line = vec![b'x'; OUTPUT_LIMIT + 1];
+        let stream = Cursor::new(line).chain(std::io::repeat(b'y').take(budget()));
+        let (sender, receiver) = mpsc::sync_channel(QUEUE);
+        let reader = thread::spawn(move || read(stream, &sender));
+        let said = (receiver.iter())
+            .map(|incoming| match incoming {
+                Incoming::Broken(why) => why,
+                _ => "not broken".into(),
+            })
+            .next();
+        let expected = format!(
+            "it sent a message past {} MiB that did not end in {} MiB",
+            OUTPUT_LIMIT / (1024 * 1024),
+            DRAIN_LIMIT * DRAIN_PAGES / (1024 * 1024)
+        );
+        assert_eq!(said, Some(expected));
+        joined(reader);
     }
 
     #[test]
@@ -1543,9 +1984,10 @@ mod tests {
     }
 
     #[test]
-    fn a_call_that_times_out_or_is_cancelled_tells_the_server() {
+    fn a_call_that_times_out_stops_the_server_and_a_cancelled_one_tells_it() {
         let fake = fixture("2025-06-18");
-        // The server moves the clock an hour and never answers.
+        // The server moves the clock an hour and never answers: a timeout
+        // stops it, as a notice could only race the kill.
         assert_eq!(fake.call("slow"), Err(Failure::Timeout));
         // A call cancelled before it goes is not sent.
         // Read whole, as the server may be writing a line.
@@ -1582,17 +2024,13 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        // The server reads one line at a time: once it read the second
-        // notice, it moved the clock for the second `slow`, and the next
-        // call's deadline comes after that.
-        assert!(until(|| cancelled().len() >= 2), "no second notice");
-        // The server goes on.
+        // The cancelled call was the second request of a second server: the
+        // first one was stopped, so only the cancel is announced.
+        assert!(until(|| !cancelled().is_empty()), "no notice");
+        assert_eq!(cancelled(), [(json!(2), json!("cancelled by the user"))]);
+        // The server that was cancelled goes on; the one that timed out is
+        // started again.
         assert_eq!(fake.call("echo").unwrap().0, ECHO);
-        let expected = [
-            (json!(2), json!("timed out")),
-            (json!(3), json!("cancelled by the user")),
-        ];
-        assert_eq!(cancelled(), expected);
     }
 
     #[test]
@@ -1615,5 +2053,347 @@ mod tests {
             why.starts_with("/nonexistent/server did not start: "),
             "{why}"
         );
+    }
+
+    #[test]
+    fn a_banner_is_skipped_and_a_stream_of_them_ends() {
+        let noisy = fixture("2025-06-18");
+        let launch = noisy.with(&[("LH_TEST_MCP_NOISE", "2")]);
+        let tools = noisy.tools_in(&launch, true, (noisy.until(), &Flag::new(false)));
+        assert!(tools.is_ok(), "{:?}", tools.err());
+        // The same server serves a call after its banner too.
+        assert_eq!(noisy.call_in(&launch, "echo"), Ok(("{}".into(), false)));
+        let hopeless = fixture("2025-06-18");
+        let launch = hopeless.with(&[("LH_TEST_MCP_NOISE", "9")]);
+        let tools = hopeless.tools_in(&launch, true, (hopeless.until(), &Flag::new(false)));
+        let Err(Failure::Failed(why)) = tools else {
+            panic!("nine noise lines in a row must end the stream")
+        };
+        assert!(why.contains("not a JSON-RPC message"), "{why}");
+        // Without the noise it starts again, fresh, on the next use.
+        let clean = hopeless.launch();
+        let catalog = hopeless
+            .tools_in(&clean, true, (hopeless.until(), &Flag::new(false)))
+            .unwrap();
+        assert!(
+            (catalog.tools.iter()).any(|tool| tool.name == "echo"),
+            "a clean start must serve the list the noisy one never answered"
+        );
+    }
+
+    #[test]
+    fn a_notice_during_a_paginated_list_is_not_lost() {
+        let fake = fixture("2025-06-18");
+        let launch = fake.with(&[
+            ("LH_TEST_MCP_LIST", "2,4"),
+            ("LH_TEST_MCP_LIST_CHANGED", "1"),
+        ]);
+        let catalog = fake
+            .tools_in(&launch, true, (fake.until(), &Flag::new(false)))
+            .unwrap();
+        assert_eq!(catalog.tools.len(), 8);
+        // The notice came while page one was read, so the catalog is not
+        // kept: the next use lists again instead of serving what it missed.
+        let read = fake.count("tools/list");
+        fake.tools_in(&launch, false, (fake.until(), &Flag::new(false)))
+            .unwrap();
+        assert!(
+            fake.count("tools/list") > read,
+            "the stale catalog was kept"
+        );
+    }
+
+    #[test]
+    fn a_changed_tool_list_is_listed_again() {
+        let fake = fixture("2025-06-18");
+        let launch = fake.with(&[("LH_TEST_MCP_LIST_CHANGED", "1")]);
+        let first = fake
+            .tools_in(&launch, true, (fake.until(), &Flag::new(false)))
+            .unwrap();
+        assert!(!first.tools.iter().any(|tool| tool.name == "added"));
+        // The notice it sends before the answer makes the catalog stale as
+        // it is read, so the next use lists again and the new tool appears.
+        let catalog = fake
+            .tools_in(&launch, false, (fake.until(), &Flag::new(false)))
+            .unwrap();
+        assert!(catalog.tools.iter().any(|tool| tool.name == "added"));
+        // A tool it stopped naming is gone from the catalog too.
+        let catalog = fake
+            .tools_in(&launch, false, (fake.until(), &Flag::new(false)))
+            .unwrap();
+        assert!(!catalog.tools.iter().any(|tool| tool.name == "fail"));
+    }
+
+    #[test]
+    fn a_timeout_starts_the_server_again_for_the_next_call() {
+        let fake = fixture("2025-06-18");
+        let flag = Flag::new(false);
+        assert_eq!(fake.call_with("slow", &flag).err(), Some(Failure::Timeout));
+        assert_eq!(fake.count("initialize"), 1);
+        assert_eq!(fake.call_with("slow", &flag).err(), Some(Failure::Timeout));
+        assert_eq!(fake.count("initialize"), 2, "a timeout starts it again");
+    }
+
+    #[test]
+    fn a_call_that_times_out_kills_a_server_that_ignores_term_and_its_stdin_closing() {
+        let fake = fixture("2025-06-18");
+        assert_eq!(fake.call("echo").unwrap().0, ECHO);
+        // It ignores TERM and parks with its stdin closed: only a kill ends
+        // it, so the timeout itself, not the next use, must leave nothing
+        // running.
+        assert_eq!(fake.call("deaf"), Err(Failure::Timeout));
+        let mut running = fake.servers.running.lock().unwrap();
+        let server = running.remove("fake").unwrap();
+        drop(running);
+        assert!(server.child.is_none(), "the timed-out server still runs");
+        assert!(
+            server.exit.is_some_and(|exit| exit.code().is_none()),
+            "it was not killed: {:?}",
+            server.exit
+        );
+    }
+
+    #[test]
+    fn an_initialize_answer_past_the_limit_fails_the_start() {
+        let fake = fixture("2025-06-18");
+        // Past 16 MiB of padding in the initialize answer: the server is no use
+        // started, so it is stopped, and named as a failed start rather than
+        // as a kept output of one that still runs.
+        let launch = fake.with(&[("LH_TEST_MCP_INIT_PAD", "17000000")]);
+        let tools = fake.tools_in(&launch, true, (fake.until(), &Flag::new(false)));
+        let expected = Failure::Failed(format!(
+            "its answer to initialize was past the {} MiB lh keeps",
+            OUTPUT_LIMIT / (1024 * 1024)
+        ));
+        assert_eq!(tools.err(), Some(expected));
+        // A start that fails inserts nothing; the partial server it dropped
+        // was stopped and reaped by its own `Drop`, as `failed_helper_start_`
+        // `reaps_the_guarded_server` checks for the same path.
+        assert!(fake.servers.running.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_answer_past_the_limit_is_kept_short_and_the_server_survives() {
+        let fake = fixture("2025-06-18");
+        let launch = fake.with(&[("LH_TEST_MCP_OVERSIZED", "1")]);
+        let flag = Flag::new(false);
+        let empty = Map::new();
+        let call = |tool: &str| {
+            fake.servers
+                .call("fake", &launch, (tool, &empty), (fake.until(), &flag))
+        };
+        let Err(Failure::Oversized(bytes)) = call("huge") else {
+            panic!("17 MiB is past the limit")
+        };
+        assert_eq!(bytes.len(), lh_core::conversation::OUTPUT_LIMIT);
+        assert_eq!(call("echo").unwrap()["content"][0]["text"], "{}");
+        assert_eq!(fake.count("initialize"), 1, "it answered, and stayed");
+    }
+
+    #[test]
+    fn an_oversized_answer_to_another_request_is_not_this_ones() {
+        let fake = fixture("2025-06-18");
+        let launch = fake.with(&[("LH_TEST_MCP_OVERSIZED", "1")]);
+        // The server answers an older id with 17 MiB first: lh skips that
+        // answer and reads the one it waits for.
+        assert_eq!(fake.call_in(&launch, "stale"), Ok(("fresh".into(), false)));
+    }
+
+    #[test]
+    fn a_stale_oversized_answer_does_not_hold_a_call_past_its_deadline() {
+        let fake = fixture("2025-06-18");
+        let launch = fake.with(&[("LH_TEST_MCP_STALE_MS", "3600000")]);
+        // The only answer names an older request, and the clock has moved an
+        // hour: the call times out rather than take it.
+        assert_eq!(fake.call_in(&launch, "stale"), Err(Failure::Timeout));
+    }
+
+    #[test]
+    fn a_schema_past_the_limit_is_dropped_and_described_as_such() {
+        let fake = fixture("2025-06-18");
+        let launch = fake.with(&[("LH_TEST_MCP_BIG_SCHEMA", "1")]);
+        let catalog = fake
+            .tools_in(&launch, true, (fake.until(), &Flag::new(false)))
+            .unwrap();
+        let big = (catalog.tools.iter())
+            .find(|tool| tool.name == "big")
+            .expect("a tool is listed whatever its schema");
+        assert!(big.schema_dropped);
+        assert_eq!(big.input_schema, json!({}));
+        assert!(
+            big.output_schema.is_none(),
+            "300 KiB is past the schema limit"
+        );
+        let described = describe(big);
+        assert!(described.contains("too large to show"), "{described}");
+        assert!(!described.contains("output:"), "{described}");
+        assert!(
+            listing(catalog.tools.iter(), 0).contains("big: "),
+            "still listed"
+        );
+    }
+
+    #[test]
+    fn a_catalog_keeps_its_byte_limit_and_says_how_many_it_dropped() {
+        let (mut catalog, mut kept, mut dropped) = (Vec::new(), 0, 0);
+        let held = |tool: &Tool| {
+            let schema = tool.output_schema.as_ref().map_or(0, size);
+            tool.description.len() + size(&tool.input_schema) + schema
+        };
+        for n in 0..600 {
+            retain(
+                &mut catalog,
+                (&mut kept, &mut dropped),
+                Tool {
+                    name: format!("t{n}"),
+                    description: "d".repeat(DESCRIPTION_LIMIT),
+                    input_schema: json!({"type": "object"}),
+                    output_schema: None,
+                    schema_dropped: false,
+                },
+            );
+        }
+        // The catalog's own bytes, summed, say what it holds: not the
+        // counter `retain` keeps.
+        let bytes: usize = catalog.iter().map(held).sum();
+        assert!(bytes <= CATALOG_LIMIT, "{bytes} > {CATALOG_LIMIT}");
+        assert!(
+            bytes + held(&catalog[0]) > CATALOG_LIMIT,
+            "it stopped at {bytes}"
+        );
+        assert_eq!(catalog.len() + dropped, 600);
+        let said = format!("… {dropped} more tools were too large to keep\n");
+        let words = listing(catalog.iter(), dropped);
+        assert!(words.contains(&said), "{words}");
+        // One tool left out is one tool.
+        assert!(listing(std::iter::empty(), 1).contains("… 1 more tool was too large to keep"));
+    }
+
+    #[test]
+    fn a_catalog_past_its_limit_keeps_names_and_says_how_many_it_left_out() {
+        let fake = fixture("2025-06-18");
+        // 600 tools of 16 KiB each: 9.4 MiB of one line, under the 16 MiB
+        // limit, and twice what the catalog keeps.
+        let launch = fake.with(&[("LH_TEST_MCP_LIST", "1,600"), ("LH_TEST_MCP_FAT", "1")]);
+        let catalog = fake
+            .tools_in(&launch, true, (fake.until(), &Flag::new(false)))
+            .unwrap();
+        // 9.4 MiB of descriptions do not fit in four.
+        assert!(catalog.dropped > 0, "{catalog:?}");
+        assert_eq!(catalog.tools.len() + catalog.dropped, 600);
+        let held: usize = (catalog.tools.iter())
+            .map(|tool| tool.description.len() + size(&tool.input_schema))
+            .sum();
+        assert!(held <= CATALOG_LIMIT, "{held} > {CATALOG_LIMIT}");
+        // Each description was cut where lh keeps it, and says so.
+        let kept = &catalog.tools[0];
+        assert_eq!(kept.description.len(), DESCRIPTION_LIMIT + "…".len());
+        assert!(kept.description.ends_with('…'), "{}", kept.description);
+        // The names it kept are listed, and the rest are counted.
+        let words = listing(catalog.tools.iter(), catalog.dropped);
+        assert!(words.starts_with("t0_0: d\n"), "{}", &words[..64]);
+        let said = format!("… {} more tools were too large to keep", catalog.dropped);
+        assert!(words.contains(&said), "{said}");
+    }
+
+    #[test]
+    fn a_description_is_cut_at_a_character_boundary_and_a_schema_is_counted() {
+        assert_eq!(cut("abc".into(), 8), "abc");
+        // Five bytes end inside the third `é`: the cut backs up to four.
+        let cut_text = cut("ééé".into(), 5);
+        assert_eq!(cut_text, "éé…");
+        assert_eq!(size(&json!({"a": 1})), 7);
+        assert_eq!(size(&json!({})), 2);
+    }
+
+    #[test]
+    fn a_signature_says_what_a_schema_says_in_one_line() {
+        let one = |properties: Value, required: Value| {
+            signature(&json!({"type": "object", "properties": properties, "required": required}))
+        };
+        assert_eq!(
+            one(json!({"query": {"type": "string"}}), json!(["query"])).unwrap(),
+            "{query: string}"
+        );
+        assert_eq!(
+            one(json!({"limit": {"type": "number"}}), json!([])).unwrap(),
+            "{limit?: number}"
+        );
+        assert_eq!(
+            one(json!({"kind": {"enum": ["a", "b"]}}), json!([])).unwrap(),
+            r#"{kind?: "a" | "b"}"#
+        );
+        assert_eq!(
+            one(
+                json!({"tags": {"type": "array", "items": {"type": "string"}}}),
+                json!([])
+            )
+            .unwrap(),
+            "{tags?: string[]}"
+        );
+        assert_eq!(
+            one(json!({"filter": {"type": "object"}}), json!([])).unwrap(),
+            "{filter?: { … }}"
+        );
+        // A format narrows a scalar: what `date-time` allows, plain `string`
+        // does not say.
+        assert_eq!(
+            one(
+                json!({"after": {"type": "string", "format": "date-time"}}),
+                json!([])
+            )
+            .unwrap(),
+            "{after?: string(date-time)}"
+        );
+        assert_eq!(signature(&json!({"type": "object"})).unwrap(), "{}");
+        assert_eq!(
+            signature(&json!({"type": "object", "additionalProperties": false})).unwrap(),
+            "{} closed"
+        );
+        // A six-property schema reads in at most a third of the pretty JSON
+        // `describe` printed before this: one line, not one field per line.
+        let six = json!({"type": "object", "properties": {
+            "query": {"type": "string", "description": "What to look for."},
+            "limit": {"type": "number", "description": "How many to give."},
+            "kind": {"enum": ["a", "b"], "description": "Which kind."},
+            "tags": {"type": "array", "items": {"type": "string"},
+                "description": "Tags to narrow by."},
+            "filter": {"type": "object", "description": "A filter to apply."},
+            "after": {"type": "string", "format": "date-time",
+                "description": "Only those after this."},
+        }, "required": ["query"]});
+        let pretty = serde_json::to_string_pretty(&six).unwrap().len();
+        let line = signature(&six).unwrap();
+        assert!(line.len() * 3 <= pretty, "{} vs {pretty}", line.len());
+        assert!(line.contains("after?: string(date-time)"), "{line}");
+        // What one line cannot show falls back to JSON, never to a guess.
+        assert_eq!(signature(&json!({"$ref": "#/$defs/x"})), None);
+        // Arguments are one object: a schema that says otherwise is no
+        // signature, and must not read as "no arguments".
+        assert_eq!(signature(&json!({"type": "array"})), None);
+        assert_eq!(signature(&json!({"type": "string"})), None);
+        assert_eq!(signature(&json!({"type": ["null", "string"]})), None);
+        let nullable = json!({"type": ["object", "null"], "properties": {"a": {"type": "string"}}});
+        assert_eq!(signature(&nullable), Some("{a?: string}".into()));
+        // An object beside another type cannot be drawn as one: the other
+        // type would vanish from the line.
+        assert_eq!(
+            signature(
+                &json!({"type": ["string", "object"], "properties": {"a": {"type": "string"}}})
+            ),
+            None
+        );
+        assert_eq!(
+            signature(&json!({"type": "object", "properties": {"a": {}}})),
+            None
+        );
+        let dropped = Tool {
+            name: "big".into(),
+            description: String::new(),
+            input_schema: json!({}),
+            output_schema: None,
+            schema_dropped: true,
+        };
+        assert!(describe(&dropped).contains("too large to show"));
     }
 }
