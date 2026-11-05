@@ -242,7 +242,7 @@ impl Blocks {
         }
         if rule(text) {
             rows.extend(self.pending.take().map(|held| held.row()));
-            rows.push(row(RowKind::Rule, Line::raw(Style::Accent, String::new())));
+            rows.push(row(RowKind::Rule, Line::raw(Style::Secondary, String::new())));
             self.block = Block::Text;
             self.blank = false;
             return Ok(rows);
@@ -1108,7 +1108,7 @@ mod tests {
         for mark in ["---", "***", "___"] {
             for width in [WIDE, 20] {
                 let rule = "\u{2500}".repeat(width);
-                assert_eq!(all_at(mark, width), [Line::raw(Style::Accent, rule)]);
+                assert_eq!(all_at(mark, width), [Line::raw(Style::Secondary, rule)]);
             }
         }
         assert_eq!(
