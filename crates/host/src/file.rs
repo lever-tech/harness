@@ -126,6 +126,21 @@ pub fn sha256(bytes: &[u8]) -> [u8; 32] {
     digest.as_ref().try_into().expect("a 32-byte digest")
 }
 
+/// The SHA-256 of everything `reader` yields, read in bounded chunks: the
+/// digest of a file too large to hold, such as this executable.
+pub fn sha256_reader(mut reader: impl Read) -> Result<[u8; 32]> {
+    let mut context = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        match reader.read(&mut chunk)? {
+            0 => break,
+            read => context.update(&chunk[..read]),
+        }
+    }
+    let digest = context.finish();
+    Ok(digest.as_ref().try_into().expect("a 32-byte digest"))
+}
+
 pub fn missing<T>(result: Result<T>) -> Result<Option<T>> {
     match result {
         Err(error) if error.name() == Error::FILE_NOT_FOUND => Ok(None),
@@ -410,5 +425,20 @@ pub(crate) mod store_wait {
         if let Some(hook) = hook {
             hook();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    /// A digest that reads in chunks must equal the one that holds the input,
+    /// past the chunk it reads at a time.
+    #[test]
+    fn a_streamed_digest_matches_the_whole_one() {
+        let bytes: Vec<u8> = (0..200 * 1024).map(|at| at as u8).collect();
+        assert_eq!(sha256_reader(Cursor::new(&bytes)).unwrap(), sha256(&bytes));
+        assert_eq!(sha256_reader(Cursor::new(Vec::new())).unwrap(), sha256(b""));
     }
 }

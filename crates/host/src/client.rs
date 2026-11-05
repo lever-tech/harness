@@ -1352,16 +1352,10 @@ impl Identity {
             return Ok(identity.clone());
         }
         let path = std::env::current_exe()?;
-        let executable =
-            file::read_all(File::open(&path)?, 128 * 1024 * 1024).map_err(|error| {
-                match error.name() == "InputLimit" {
-                    true => Error::new("RuntimeExecutableLimit"),
-                    false => error,
-                }
-            })?;
+        // A debug build can be hundreds of MiB: its digest is streamed, never held.
         let identity = Self {
+            digest: file::sha256_reader(File::open(&path)?)?,
             path: path.as_os_str().as_bytes().into(),
-            digest: file::sha256(&executable),
         };
         let _ = CURRENT.set(identity.clone());
         Ok(identity)
