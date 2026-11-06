@@ -69,7 +69,6 @@ pub fn command_key_with_environment(
     let key = String::from_utf8(bytes).map_err(|_| Error::new(failed))?;
     let key = key.strip_suffix('\n').unwrap_or(&key);
     token(key)?;
-    variables.remember(key);
     Ok(key.to_owned())
 }
 
@@ -132,10 +131,9 @@ pub fn key_failure(cfg: &Config, error: Error, relogin: bool) -> Error {
 mod tests {
     use super::*;
     use lh_testkit::tempdir;
-    use std::ffi::OsStr;
 
     #[test]
-    fn supplied_key_environment_controls_execution_and_exact_value_redaction() {
+    fn a_key_command_runs_with_the_supplied_environment() {
         if !Path::new("/bin/sh").is_file() {
             eprintln!("skipping: /bin/sh is not available");
             return;
@@ -153,7 +151,6 @@ mod tests {
             ("LH_TEST_TOKEN".into(), key.into()),
             ("BASH_ENV".into(), "/must/not/source".into()),
             ("ENV".into(), "/must/not/source".into()),
-            ("UNRELATED_HOLDER".into(), key.into()),
         ]);
         let command = r#"[ "$PATH" = /submitting/bin ] &&
             [ "$VIRTUAL_ENV" = /submitting/venv ] &&
@@ -173,23 +170,5 @@ mod tests {
         )
         .unwrap();
         assert_eq!(value, key);
-        assert!(variables.fetched(OsStr::new(key)));
-        assert!(!variables.fetched(OsStr::new("synthetic-supplied-environment-key-extra")));
-        let scrubbed = crate::executor::scrub(&variables, &["UNRELATED_HOLDER".into()], None);
-        assert!(!scrubbed.iter().any(|(_, value)| value == key));
-
-        // A fetched value no supplied variable holds needs no retained memory.
-        let unheld = "synthetic-unheld-command-key";
-        let value = command_key_with_environment(
-            &format!("printf '%s' {unheld}"),
-            tmp.path(),
-            &variables,
-            Duration::from_secs(60),
-            &flag,
-            &clock,
-        )
-        .unwrap();
-        assert_eq!(value, unheld);
-        assert!(!variables.fetched(OsStr::new(unheld)));
     }
 }

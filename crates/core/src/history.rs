@@ -199,10 +199,10 @@ impl History {
         };
         dispatch.valid().then_some((name, profile, dispatch))
     }
-    /// The file in the session's directory that `input` `name` reads: the
+    /// The file in the session's directory that `load` `name` reads: the
     /// output `name` refers to, else the newest file the user attached under
     /// that name.
-    pub fn input(&self, name: &str) -> Option<String> {
+    pub fn load(&self, name: &str) -> Option<String> {
         let attached = || {
             let mut files = self.messages.iter().rev().flat_map(|m| &m.files);
             files
@@ -630,7 +630,7 @@ impl History {
             .and_then(artifact_index);
         let named = (message.tool_call_id.as_deref())
             .and_then(|id| self.pending(id))
-            .and_then(Call::output);
+            .and_then(Call::store);
         if message.role == Role::Assistant && !message.tool_calls.is_empty() {
             self.batch_source = self.sources.last().copied().unwrap_or_default();
             self.resolving = false;
@@ -689,13 +689,16 @@ impl History {
                     server,
                     tool,
                     arguments,
+                    load,
                     ..
                 } = args;
                 let mcp = McpRecord {
                     server,
                     tool,
                     arguments,
+                    load,
                 };
+
                 policy.command.is_none() && policy.agent.is_none() && policy.mcp == Some(mcp)
             }
         };

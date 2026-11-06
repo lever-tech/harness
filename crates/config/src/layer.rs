@@ -122,6 +122,10 @@ pub struct Layer {
     /// Where Tab finds a `$name`: the first match under these entries gives a
     /// file's text, or what it prints if the file is executable.
     pub snippets: Option<Vec<PathBuf>>,
+    /// Directories the model reads with `load` as `NAME/PATH`, wherever the
+    /// shell runs; each directory in one that holds a `SKILL.md` is a skill.
+    /// See Mounts below.
+    pub mounts: Option<BTreeMap<String, PathBuf>>,
     /// For each tool, regexes that match a call's whole text and what each
     /// does; see Policy below. A profile's replaces the file's whole, and the
     /// file's replaces the default's, which allows every `agent` call.
@@ -188,6 +192,7 @@ takes! {
     BTreeMap<String, Chain> => "KEY to actions",
     BTreeMap<String, String> => "ALIAS to COMMAND",
     BTreeMap<ServerName, McpServer> => "NAME to a server",
+    BTreeMap<String, PathBuf> => "NAME to a DIRECTORY",
     Colors => "a [color block](#colors)",
     Cost => "a [cost block](#cost)",
     PromptCache => "a map of `short` and `long`, each 1 to 86400 seconds",
@@ -329,9 +334,6 @@ impl std::borrow::Borrow<str> for ServerName {
 #[serde(deny_unknown_fields)]
 pub struct McpServer {
     pub command: Argv,
-    /// Variables the server gets even where commands would not: names only.
-    #[serde(default)]
-    pub env: Vec<EnvName>,
     /// How long a call that names no `timeout` may run: the file's
     /// `command_timeout_s` when it says nothing.
     #[serde(default)]
@@ -378,31 +380,6 @@ impl TryFrom<String> for McpEntry {
         })
     }
 }
-/// An environment variable's name: 1 to 128 of A-Z a-z 0-9 _, not starting
-/// with a digit.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(try_from = "String")]
-pub struct EnvName(String);
-impl TryFrom<String> for EnvName {
-    type Error = Error;
-    fn try_from(name: String) -> Result<Self> {
-        let plain = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-        let first = name.bytes().next();
-        match (1..=128).contains(&name.len())
-            && first.is_some_and(|b| !b.is_ascii_digit())
-            && name.bytes().all(plain)
-        {
-            true => Ok(Self(name)),
-            false => Err(Error::new("InvalidEnvName")),
-        }
-    }
-}
-impl std::ops::Deref for EnvName {
-    type Target = str;
-    fn deref(&self) -> &str {
-        &self.0
-    }
-}
 
 impl Layer {
     /// This layer's paths against `base`, the directory of the file that
@@ -425,6 +402,9 @@ impl Layer {
             ("snippets", self.snippets.as_mut()),
         ] {
             paths.into_iter().flatten().try_for_each(at(field))?;
+        }
+        for path in self.mounts.iter_mut().flat_map(BTreeMap::values_mut) {
+            at("mounts")(path)?;
         }
         if let Some(tools) = &mut self.tool_descriptions {
             let paths = [&mut tools.shell, &mut tools.mcp, &mut tools.agent];

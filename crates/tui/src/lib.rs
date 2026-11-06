@@ -3816,7 +3816,7 @@ mod tests {
     fn an_attached_file_is_input_by_its_name_and_previews_check_it_without_writes() {
         let tmp = tempdir();
         let command = format!("cmp - {}/shot.png && echo same", tmp.path().display());
-        let arguments = json!({"command": command, "input": "shot.png"});
+        let arguments = json!({"command": command, "load": "shot.png"});
         let call = json!({"index":0,"id":"read","type":"function",
             "function":{"name":"shell","arguments":arguments.to_string()}});
         let delta = json!({"content": "", "tool_calls": [call]});
@@ -4002,7 +4002,7 @@ mod physical_acceptance {
         let encode = |record| [serde_json::to_vec(&record).unwrap(), b"\n".to_vec()].concat();
         let mut append = |bytes: &[u8]| file.write_all(bytes).unwrap();
         let head = [
-            json!({"type":"session","version":15,"shell":["/bin/sh","-c"],"created_ms":1}),
+            json!({"type":"session","version":16,"shell":["/bin/sh","-c"],"created_ms":1}),
             json!({"type":"frame","endpoint":endpoint,"wire":"chat_completions",
                 "model":"fixture","instructions":"private","tools":[]}),
             json!({"type":"settings","profile":"fixture"}),

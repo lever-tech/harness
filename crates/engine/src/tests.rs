@@ -83,7 +83,7 @@ fn host_with_wire(wire: Wire, replies: Vec<Reply>) -> SyntheticHost {
 /// A fresh host whose frame offers the shell tool.
 fn shell_host(replies: Vec<Reply>) -> SyntheticHost {
     let mut frame = frame(Wire::ChatCompletions);
-    frame.tools = vec![lh_core::conversation::shell_schema("shell", 60, &[])];
+    frame.tools = vec![lh_core::conversation::shell_schema("shell", 60, &[], "")];
     SyntheticHost::new(frame, replies)
 }
 fn raw(raw: String) -> Reply {
@@ -843,8 +843,8 @@ fn auto() -> EngineSettings {
 #[test]
 fn one_batch_fence_precedes_effects_and_late_readiness_keeps_original_allows() {
     for late_invalid in [false, true] {
-        let first = json!({"index":0,"id":"one","type":"function","function":{"name":"shell","arguments":r#"{"command":"touch effect","output":"saved"}"#}});
-        let second = json!({"index":1,"id":"two","type":"function","function":{"name":"shell","arguments":r#"{"command":"printf x >> counter","input":"saved"}"#}});
+        let first = json!({"index":0,"id":"one","type":"function","function":{"name":"shell","arguments":r#"{"command":"touch effect","store":"saved"}"#}});
+        let second = json!({"index":1,"id":"two","type":"function","function":{"name":"shell","arguments":r#"{"command":"printf x >> counter","load":"saved"}"#}});
         let batch = raw(lh_testkit::chat(Some(json!([first, second]))));
         let mut host = shell_host(vec![batch, Reply::text("done")]);
         if late_invalid {
@@ -954,11 +954,11 @@ fn child_validation_is_portable_exact_case_profile_bound_and_checks_live_capacit
             name,
             profile,
             prompt,
-            input: None,
+            load: None,
         };
         let arguments = AgentArguments {
             action,
-            output: None,
+            store: None,
         };
         let none = BTreeSet::new();
         crate::resolve_agent(
@@ -1011,7 +1011,7 @@ fn agent(
     let call = AgentCall {
         tool_call_id: id.into(),
         action,
-        output: None,
+        store: None,
     };
     engine().await_children(host, run, &call)
 }
@@ -1189,14 +1189,14 @@ fn editing_a_possibly_issued_id_does_not_transfer_its_reserved_artifact_to_autho
     };
     append_message(
         &mut host,
-        shell(r#"{"command":"printf made","output":"old"}"#),
+        shell(r#"{"command":"printf made","store":"old"}"#),
     );
     host.append(allowed("rebound", Some("printf made"), None))
         .unwrap();
     assert_eq!(host.history().call_artifact("rebound"), Some(0));
     host.files
         .insert("tool-0.bin".into(), "old bytes are not permission".into());
-    let authored = shell(r#"{"command":"touch effect","output":"new"}"#);
+    let authored = shell(r#"{"command":"touch effect","store":"new"}"#);
     let messages = vec![
         Entry::Keep(0),
         Entry::Keep(1),

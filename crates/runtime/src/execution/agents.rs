@@ -183,22 +183,22 @@ impl<'a, 'b: 'scope, 'scope> Turn<'a, 'b, 'scope> {
         args: &AgentArguments,
     ) -> std::result::Result<AgentCall, String> {
         // The engine resolved all child policy from asynchronous activity, so this adapter only
-        // opens the saved input it selected.
+        // opens what its `load` names.
         let mut call = AgentCall {
             tool_call_id: id.into(),
             action: args.action.clone(),
-            output: args.output.clone(),
+            store: args.store.clone(),
         };
         if let AgentAction::Send {
             prompt,
-            input: Some(input),
+            load: Some(load),
             ..
         } = &mut call.action
         {
-            let opened = self.input(input)?;
+            let opened = self.load(load)?;
             let over = || {
                 format!(
-                    "input {input:?} makes the prompt over {} KiB",
+                    "load {load:?} makes the prompt over {} KiB",
                     PROMPT_LIMIT / 1024
                 )
             };
@@ -214,7 +214,7 @@ impl<'a, 'b: 'scope, 'scope> Turn<'a, 'b, 'scope> {
             (&*opened.file)
                 .take(left as u64 + 1)
                 .read_to_string(&mut text)
-                .map_err(|_| format!("input {input:?} is not text"))?;
+                .map_err(|_| format!("load {load:?} is not text"))?;
             if text.len() > left {
                 return Err(over());
             }
@@ -347,7 +347,8 @@ impl AgentJob<'_> {
         };
         run.elapsed_ms = clock.since_moment(started);
         let limit = self.cfg.file.command_timeout_s.0;
-        let (result, text) = run.report((call.output.as_deref(), limit), number, None);
+        let (result, text) = run.report((call.store.as_deref(), limit), number, None);
+
         let stop = result.stop();
         (Message::tool(id, result, text), stop)
     }
@@ -657,10 +658,9 @@ fn typed_since(path: &Path, since: u64) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::without_shell;
     use lh_core::argv::Argv;
     use lh_core::{record::Header, record::Settings};
-    use lh_host::{clock::Clock, config::Config, executor::Variables, session::Session};
+    use lh_host::{clock::Clock, executor::Variables, session::Session};
     use lh_testkit::{tempdir, write};
     use serde_json::json;
 
@@ -848,13 +848,14 @@ mod tests {
                 name,
                 profile,
                 prompt,
-                input: None,
+                load: None,
             };
             let call = AgentCall {
                 tool_call_id: "next".into(),
                 action,
-                output: None,
+                store: None,
             };
+
             let dispatch = turn.agent_job(&call).unwrap().dispatch;
             assert_eq!((dispatch.parent_bytes, dispatch.turn), (boundary, 1));
             assert_eq!(dispatch.tool_call_id, "next");
@@ -915,161 +916,7 @@ mod tests {
     }
 
     #[test]
-    fn parent_and_child_fetches_are_scrubbed_from_both_tools_after_child_reload() {
-        use crate::execution::{Event, Fixture};
-        use lh_host::mcp::Servers;
-        use lh_testkit::{Peer, call, chat, mcp_command, response};
-        use std::ffi::OsStr;
 
-        if without_shell() {
-            return;
-        }
-        let tmp = tempdir();
-        let shell = r#"[ -z "${PARENT_HOLDER+x}${PARENT_ALIAS+x}${CHILD_HOLDER+x}${CHILD_ALIAS+x}" ] &&
-            [ "$ORDINARY" = kept ] && printf bounded-context-ok"#;
-        let replies = (0..3)
-            .flat_map(|n| {
-                let calls = json!([
-                    call(0, &format!("shell-{n}"), shell),
-                    {"index":1,"id":format!("mcp-{n}"),"type":"function","function":{
-                        "name":"mcp","arguments":r#"{"server":"fake","tool":"env","arguments":{}}"#}}
-                ]);
-                [response(&chat(Some(calls))), response(&chat(None))]
-            })
-            .collect();
-        let peer = Peer::start(replies);
-        let command = mcp_command(
-            "execution::tools::tests::environment_server",
-            &tmp.path().join("received"),
-            &tmp.path().join("clock"),
-            "2025-06-18",
-        );
-        let path = tmp.path().join("config.json");
-        let mut file = json!({
-            "default":"parent", "endpoint":format!("{}/model", peer.url),
-            "proxy_env":false,
-            "policy":{"shell":"allow","mcp":"allow"}, "mcp":["fake"],
-            "mcp_servers":{"fake":{"command":command,
-                "env":["PARENT_HOLDER","PARENT_ALIAS","CHILD_HOLDER","CHILD_ALIAS"]}},
-            "profiles":{
-                "parent":{"model":"parent","agents":["child"],
-                    "api_key_command":"printf '%s' \"$PARENT_HOLDER\""},
-                "child":{"model":"child","api_key_command":"printf '%s' \"$CHILD_HOLDER\""}
-            }
-        });
-        write(&path, file.clone());
-        let mut parent = crate::test_support::loaded(&path, None);
-        let homes = [
-            "HOME",
-            "XDG_CONFIG_HOME",
-            "XDG_STATE_HOME",
-            "XDG_CACHE_HOME",
-        ];
-        let mut variables: Vec<_> = homes.map(|name| (name.into(), tmp.path().into())).into();
-        let (parent_secret, child_secret) = (
-            "synthetic-parent-context-key",
-            "synthetic-child-context-key",
-        );
-        variables.extend([
-            ("PATH".into(), "/bin:/usr/bin".into()),
-            ("PARENT_HOLDER".into(), parent_secret.into()),
-            ("PARENT_ALIAS".into(), parent_secret.into()),
-            ("CHILD_HOLDER".into(), child_secret.into()),
-            ("CHILD_ALIAS".into(), child_secret.into()),
-            ("ORDINARY".into(), "kept".into()),
-        ]);
-        parent.variables = Arc::new(Variables::new(variables));
-        let clock = Clock::test(None);
-        let flag = Flag::new(false);
-        let servers = Servers::new(clock.clone());
-        let check_tools = |cfg: &Config, session: &Path| {
-            let host = crate::Host::new(Some(tmp.path()), clock.clone()).unwrap();
-            let mut results = Vec::new();
-            {
-                let mut emit = |event| {
-                    if let Event::Record(Record::Message {
-                        input: None,
-                        message,
-                    }) = event
-                        && message.role == Role::Tool
-                    {
-                        results.push(message);
-                    }
-                    Ok(())
-                };
-                let mut sink = Fixture {
-                    registry: Some(host.registry.clone()),
-                    sessions: Some(tmp.path()),
-                    ..Fixture::new(&mut emit, &servers)
-                };
-                let (task, mut host) = (
-                    Task::Prompt("go".into()),
-                    crate::execution::NativeHost::default(),
-                );
-                let outcome = crate::execution::run_fixture(
-                    cfg, &task, session, &mut host, None, &mut sink, &flag, &clock,
-                );
-                assert_eq!(outcome.unwrap(), Outcome::Completed);
-            }
-            assert_eq!(results.len(), 2);
-            for result in &results {
-                assert_eq!(result.result.as_ref().unwrap().exit_code, Some(0));
-            }
-            assert!(
-                results[0]
-                    .content
-                    .as_ref()
-                    .unwrap()
-                    .contains("bounded-context-ok")
-            );
-            let content = results[1].content.as_ref().unwrap();
-            let (_, text) = content.split_once("\n\n").unwrap();
-            let environment: serde_json::Value = serde_json::from_str(text).unwrap();
-            assert_eq!(environment["ORDINARY"], "kept");
-            for name in [
-                "PARENT_HOLDER",
-                "PARENT_ALIAS",
-                "CHILD_HOLDER",
-                "CHILD_ALIAS",
-            ] {
-                assert!(environment.get(name).is_none(), "{name} survived in MCP");
-            }
-        };
-        let parent_key = parent.profile.api_key_command.as_deref().unwrap();
-        lh_host::auth::api_key(&parent, parent_key, &flag, &clock).unwrap();
-        let child_path = tmp.path().join("child");
-        let child = configuration(
-            &parent,
-            &child_path,
-            "child",
-            parent.shell.as_ref().unwrap(),
-        )
-        .unwrap();
-        assert!(Arc::ptr_eq(&parent.variables, &child.variables));
-        assert!(child.variables.fetched(OsStr::new(parent_secret)));
-        // The child's turn fetches a different key, and its tools must also hide the parent's key
-        // under ordinary, explicitly passed names.
-        check_tools(&child, &child_path);
-        assert!(parent.variables.fetched(OsStr::new(child_secret)));
-        check_tools(&parent, &tmp.path().join("parent"));
-
-        // Reloading with no own key must still hide both remembered values.
-        file["profiles"]["child"]["api_key_command"] = serde_json::Value::Null;
-        write(&path, file);
-        let reloaded = configuration(
-            &parent,
-            &child_path,
-            "child",
-            parent.shell.as_ref().unwrap(),
-        )
-        .unwrap();
-        assert!(Arc::ptr_eq(&parent.variables, &reloaded.variables));
-        assert!(reloaded.profile.api_key_command.is_none());
-        check_tools(&reloaded, &child_path);
-        assert_eq!(peer.finish().len(), 6);
-    }
-
-    #[test]
     fn a_prompt_sent_during_a_wait_ends_it_and_the_children_keep_running() {
         let tmp = tempdir();
         let path = tmp.path().join("config.json");

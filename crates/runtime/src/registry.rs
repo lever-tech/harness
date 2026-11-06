@@ -616,7 +616,7 @@ mod tests {
     use std::{fs, os::unix::fs::symlink};
 
     const HEAD: &str = concat!(
-        "{\"type\":\"session\",\"version\":15,\"shell\":[\"/bin/sh\",\"-c\"],\"created_ms\":0}\n",
+        "{\"type\":\"session\",\"version\":16,\"shell\":[\"/bin/sh\",\"-c\"],\"created_ms\":0}\n",
         "{\"type\":\"frame\",\"endpoint\":\"http://127.0.0.1:1/model\",\"wire\":\"chat_completions\",\"model\":\"literal\",\"instructions\":\"rules\",\"tools\":[],\"effort\":null,\"max_tokens\":null,\"extra_body\":null,\"cache_ttl\":null}\n",
     );
     fn logged(path: &Path, rest: &str) {

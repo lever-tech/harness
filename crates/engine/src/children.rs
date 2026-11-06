@@ -1,5 +1,5 @@
 //! Portable child-send validation. Native code supplies captured activity
-//! facts and bounded saved-input bytes; it cannot choose profiles or waits.
+//! facts and bounded loaded bytes; it cannot choose profiles or waits.
 use crate::tools::AgentCall;
 use lh_config::settings::Profile;
 use lh_core::{
@@ -19,7 +19,7 @@ pub fn resolve_agent(
     let call = |action| AgentCall {
         tool_call_id: id.into(),
         action,
-        output: args.output.clone(),
+        store: args.store.clone(),
     };
     let known = |name: &String| match children.contains_key(name) {
         true => Ok(()),
@@ -33,13 +33,13 @@ pub fn resolve_agent(
             },
         ),
     };
-    let (name, profile, prompt, input) = match &args.action {
+    let (name, profile, prompt, load) = match &args.action {
         AgentAction::Send {
             name,
             profile,
             prompt,
-            input,
-        } => (name, profile, prompt, input),
+            load,
+        } => (name, profile, prompt, load),
         AgentAction::Wait { names, timeout } => {
             names.iter().try_for_each(known)?;
             if children.is_empty() {
@@ -63,7 +63,7 @@ pub fn resolve_agent(
             name: name.clone(),
             profile: profile.cloned(),
             prompt: prompt.into(),
-            input: input.clone(),
+            load: load.clone(),
         })
     };
     let profile = profile.as_ref().or(child.map(|child| &child.profile));
@@ -221,7 +221,7 @@ impl crate::Engine {
             if let Some(number) = host.history().call_artifact(&id) {
                 result.artifact = host.saved_output(number);
                 if result.artifact.is_some() {
-                    text += &format!("\nthe output so far is input \"{number}\"");
+                    text += &format!("\nload \"{number}\" for the output so far");
                 }
             }
             crate::model::log(
@@ -252,7 +252,7 @@ impl crate::Engine {
             &call.tool_call_id,
             &AgentArguments {
                 action: call.action.clone(),
-                output: call.output.clone(),
+                store: call.store.clone(),
             },
         ))
     }

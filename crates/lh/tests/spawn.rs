@@ -168,8 +168,8 @@ fn shell_call(environment: &Argv, command: &str, timeout: u32) -> ShellCall {
         command: command.into(),
         shell: environment.clone(),
         timeout,
-        input: None,
-        output: None,
+        load: None,
+        store: None,
         view: false,
     }
 }
@@ -236,7 +236,7 @@ fn run_call(
     );
     let run = run.unwrap();
     assert_eq!(output.len(), run.total);
-    run.report((call.output.as_deref(), call.timeout), 7, None)
+    run.report((call.store.as_deref(), call.timeout), 7, None)
 }
 fn feed(steps: &[&str], timeout: u32, input: &[u8]) -> (ToolResult, String) {
     let (command, steps) = steps.split_last().expect("a command");
@@ -244,7 +244,7 @@ fn feed(steps: &[&str], timeout: u32, input: &[u8]) -> (ToolResult, String) {
     let path = dir.path().join("tool-3.bin");
     std::fs::write(&path, input).unwrap();
     let call = ShellCall {
-        input: Some("3".into()),
+        load: Some("3".into()),
         ..shell_call(&environment(steps), command, timeout)
     };
     let stdin = File::open(&path).unwrap();
@@ -480,8 +480,8 @@ fn the_model_reads_whole_characters_and_is_told_what_was_cut() {
     let flag = Flag::new(false);
     let run = |steps: &[&str], keep| run_in(steps, 5, (1 << 20, keep), &flag);
     let (_, text) = run(&[r"stdout=a\xffb"], 1024);
-    let full = "the whole output is input \"7\"";
-    let note = "not UTF-8: shown with U+FFFD; the exact bytes are input \"7\"";
+    let full = "load \"7\" for the whole output";
+    let note = "not UTF-8: shown with U+FFFD; load \"7\" for the exact bytes";
     assert_eq!(text, format!("exit 0\n{note}\n\na\u{fffd}b"));
     // 3000 three-byte characters in one line: both cuts fall inside one.
     let (result, text) = run(&["euros=3000"], 4096);
@@ -563,20 +563,17 @@ fn a_command_may_read_part_of_its_input_or_none() {
 fn saved_output_tells_its_size_not_its_content() {
     let call = shell_call(&environment(&[]), r"stdout=a\xff\nb\nc", 5);
     let call = ShellCall {
-        output: Some("listing".into()),
+        store: Some("listing".into()),
         ..call
     };
     let (result, text) = run_call((&call, None), (1 << 20, 1024), &Flag::new(false));
     assert_eq!(result.output_bytes, 6);
-    assert_eq!(
-        text,
-        "exit 0\noutput saved as \"listing\": 6 bytes, 2 lines"
-    );
+    assert_eq!(text, "exit 0\nstored as \"listing\": 6 bytes, 2 lines");
 }
 
 /// Reuse the binary fixture's HOME/config/state isolation for the bootstrap
 /// too. Every descendant inherits these private directories, including the
-/// worker that execute/supervise starts with its scrubbed environment.
+/// worker that execute/supervise starts with the environment it is given.
 fn fd_worker(dir: &Path) -> Command {
     let fixture = crate::lh(dir);
     let mut command = Command::new(worker());

@@ -555,7 +555,7 @@ mod tests {
     }
     fn shell(timeout: u32) -> Vec<Value> {
         let prompt = include_str!("../../../config/src/prompts/shell.md");
-        vec![conversation::shell_schema(prompt, timeout, &[])]
+        vec![conversation::shell_schema(prompt, timeout, &[], "")]
     }
     fn tool() -> Vec<Value> {
         shell(60)

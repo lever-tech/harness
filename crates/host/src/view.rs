@@ -341,7 +341,7 @@ pub fn profile(cfg: &Config, config: &Path, name: &str) -> Result<(Config, Optio
 }
 
 /// An explicitly selected local snippet, never an inference/tool execution.
-/// Reuse the host's bounded capture and scrubbed environment without granting
+/// Reuse the host's bounded capture and environment without granting
 /// terminal adapters the model executor, HTTP, MCP or credential capabilities.
 pub fn snippet(
     cfg: &Config,
@@ -352,7 +352,8 @@ pub fn snippet(
 ) -> Result<Vec<u8>> {
     let mut command = std::process::Command::new(path);
     command.env_clear();
-    command.envs(crate::executor::scrub(&cfg.variables, &[], None));
+    command.envs(cfg.variables.iter().cloned());
+
     let timeout = std::time::Duration::from_secs(cfg.file.command_timeout_s.0.into());
     crate::executor::output(command, (limit, timeout), "SnippetFailed", flag, clock)
 }

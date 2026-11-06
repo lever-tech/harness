@@ -351,10 +351,10 @@ impl SyntheticHost {
             return Err(why.clone());
         }
         if let Request::Shell(call) = request
-            && let Some(input) = &call.input
-            && self.history.input(input).is_none()
+            && let Some(load) = &call.load
+            && self.history.load(load).is_none()
         {
-            return Err(format!("no output is named {input:?}"));
+            return Err(format!("nothing to load is named {load:?}"));
         }
         Ok(())
     }

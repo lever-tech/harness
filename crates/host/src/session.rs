@@ -42,7 +42,7 @@ use std::{
 /// The log's file name inside its session directory.
 pub const LOG: &str = "conversation.jsonl";
 /// The only session format accepted by this build; older logs are never converted.
-pub const VERSION: u64 = 15;
+pub const VERSION: u64 = 16;
 const RECORD_LIMIT: usize = 16 * 1024 * 1024;
 /// The session record itself is far smaller than a general record; bound the
 /// header-only read independently so listing many sessions stays cheap.
@@ -1466,7 +1466,7 @@ mod tests {
         text(&mut session, Role::User, "one");
         let mut assistant = Message::text(Role::Assistant, String::new());
         for (id, output) in [("c1", "a"), ("c2", "b"), ("c3", "a"), ("c4", "b")] {
-            let arguments = json!({"command": "true", "output": output});
+            let arguments = json!({"command": "true", "store": output});
             (assistant.tool_calls).push(Call::shell(id.into(), arguments.to_string()));
         }
         message(&mut session, assistant);
@@ -2845,7 +2845,7 @@ mod typed_count_tests {
         let dir = lh_testkit::tempdir();
         let mut bytes = Vec::new();
         for line in [
-            json!({"type":"session", "version":15, "shell":["/bin/sh","-c"], "created_ms":0}),
+            json!({"type":"session", "version":16, "shell":["/bin/sh","-c"], "created_ms":0}),
             json!({"type":"accepted", "input":1, "client":"hidden-client", "id":1, "text":"not delivered", "at_ms":0}),
             json!({"type":"message", "message":{"role":"user","content":"first é"}}),
             json!({"type":"message", "message":{"role":"user","content":"harness", "prompt":"compact"}}),

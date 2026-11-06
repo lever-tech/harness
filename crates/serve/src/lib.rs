@@ -7860,7 +7860,7 @@ mod tests {
                 std::fs::write(
                     server.initial_path.join(session::LOG),
                     concat!(
-                        "{\"type\":\"session\",\"version\":15,\"shell\":[\"/bin/sh\",\"-c\"],\"created_ms\":1}\n",
+                        "{\"type\":\"session\",\"version\":16,\"shell\":[\"/bin/sh\",\"-c\"],\"created_ms\":1}\n",
                         "{\"type\":\"frame\",\"endpoint\":\"http://127.0.0.1:1\",\"wire\":\"chat_completions\",\"model\":\"fixture\",\"instructions\":\"private\",\"tools\":[]}\n",
                         "{\"type\":\"settings\",\"profile\":\"fixture\"}\n"
                     ),

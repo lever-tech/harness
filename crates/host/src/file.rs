@@ -173,7 +173,12 @@ pub fn read(path: &Path, limit: usize) -> Result<String> {
 }
 /// A regular file of at most `limit` bytes, such as an image the user adds.
 pub fn read_bytes(path: &Path, limit: usize) -> Result<Vec<u8>> {
-    let read = || -> Result<Vec<u8>> {
+    read_all(regular(path)?, limit).map_err(|error| error.path(path))
+}
+/// A regular file, opened to read: never a FIFO or a device, which could
+/// block the open or never end.
+pub fn regular(path: &Path) -> Result<File> {
+    let open = || -> Result<File> {
         let file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NONBLOCK)
@@ -181,10 +186,11 @@ pub fn read_bytes(path: &Path, limit: usize) -> Result<Vec<u8>> {
         if !file.metadata()?.is_file() {
             return Err(Error::new("NotRegularFile"));
         }
-        read_all(file, limit)
+        Ok(file)
     };
-    read().map_err(|error| error.path(path))
+    open().map_err(|error| error.path(path))
 }
+
 /// `Ok` for an existing directory; else `InvalidDirectory`, naming the path
 /// and the system's reason.
 #[track_caller]
