@@ -1400,32 +1400,14 @@ fn tools(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
         .collect();
     let _signals = Signals::install()?;
     let clock = Clock::from_env();
-    // A server never sees a turn's key under any name: each key command runs as a
-    // turn's does, so no profile's key reaches one.
-    let mut commands: Vec<(&Config, &str)> = Vec::new();
-    for cfg in cfgs.iter().filter(|cfg| {
-        let reaches = cfg.profile.servers();
-        servers.iter().any(|(name, _)| reaches.contains(&&***name))
-    }) {
-        if let Some(command) = cfg.profile.api_key_command.as_deref()
-            && !commands.iter().any(|(_, known)| *known == command)
-        {
-            commands.push((cfg, command));
-        }
-    }
-    let keys = (commands.iter())
-        .map(|(cfg, command)| lh_host::auth::api_key(cfg, command, &cancel::CANCELLED, &clock))
-        .collect::<Result<Vec<_>>>()?;
     let running = Servers::new(clock.clone());
     for (name, server) in servers {
         let cfg = offering(name).expect("offered");
-        let env: Vec<String> = server.env.iter().map(|name| name.to_string()).collect();
-        let mut environment = lh_host::executor::scrub(&cfg.variables, &env, None);
-        environment.retain(|(_, value)| !keys.iter().any(|key| *value == **key));
         let launch = Launch {
             program: &server.command.program,
             args: &server.command.args,
-            environment,
+            environment: cfg.variables.as_slice().to_vec(),
+
             directory: None,
             logs: None,
         };

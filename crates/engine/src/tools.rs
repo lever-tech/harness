@@ -29,12 +29,12 @@ impl Request {
     }
 }
 /// An `agent` call, checked: a message's `profile` is its child's, and its
-/// prompt holds its input.
+/// prompt holds what it loads.
 #[derive(Clone, Debug)]
 pub struct AgentCall {
     pub tool_call_id: String,
     pub action: AgentAction,
-    pub output: Option<String>,
+    pub store: Option<String>,
 }
 impl AgentCall {
     /// The profile of the child a message goes to: what its rules match.
@@ -46,19 +46,25 @@ impl AgentCall {
     }
 }
 /// An `mcp` call, checked: list the server's tools without `tool`, describe
-/// one without `arguments`, else call it.
+/// one without `arguments` or `load`, else call it.
 #[derive(Clone, Debug)]
 pub struct McpCall {
     pub tool_call_id: String,
     pub server: String,
     pub program: PathBuf,
     pub args: Vec<String>,
-    /// Variables the server gets even where commands do not, by name.
-    pub env: Vec<String>,
     pub tool: Option<String>,
     pub arguments: Option<Map<String, Value>>,
+    /// What `load` names that holds the arguments, read when the call runs.
+    pub load: Option<String>,
     pub timeout: u32,
-    pub output: Option<String>,
+    pub store: Option<String>,
+}
+impl McpCall {
+    /// Whether it calls its tool, rather than listing or describing.
+    pub fn calls(&self) -> bool {
+        self.tool.is_some() && (self.arguments.is_some() || self.load.is_some())
+    }
 }
 
 enum Checked {
@@ -162,8 +168,8 @@ impl Engine {
                     command: args.command,
                     shell: shell.clone(),
                     timeout: timeout(args.timeout),
-                    input: args.input,
-                    output: args.output,
+                    load: args.load,
+                    store: args.store,
                     view: args.view,
                 };
                 Ok(Checked::Shell(shell))
@@ -191,13 +197,13 @@ impl Engine {
                     server: args.server,
                     program: server.command.program.clone(),
                     args: server.command.args.clone(),
-                    env: server.env.iter().map(|name| name.to_string()).collect(),
                     tool: args.tool,
                     arguments: args.arguments,
+                    load: args.load,
                     timeout: (args.timeout)
                         .or(server.timeout_s.map(|timeout| timeout.0))
                         .unwrap_or(default),
-                    output: args.output,
+                    store: args.store,
                 }))
             }
             Tool::Agent(args) => Ok(Checked::Agent(call.id.clone(), args)),
@@ -227,7 +233,7 @@ impl Engine {
                 name,
                 profile,
                 prompt,
-                input,
+                load,
             } => {
                 let children = &host.history().children;
                 let profile = (profile.clone())
@@ -250,7 +256,7 @@ impl Engine {
                     name: name.clone(),
                     profile: Some(profile),
                     prompt: prompt.clone(),
-                    input: input.clone(),
+                    load: load.clone(),
                 }
             }
             action => action.clone(),
@@ -258,7 +264,7 @@ impl Engine {
         Ok(Request::Agent(AgentCall {
             tool_call_id: id.clone(),
             action,
-            output: args.output.clone(),
+            store: args.store.clone(),
         }))
     }
     fn policy_record(request: &Request, decided: &Decided) -> Record {
@@ -270,6 +276,7 @@ impl Engine {
                     server: call.server.clone(),
                     tool: call.tool.clone(),
                     arguments: call.arguments.clone(),
+                    load: call.load.clone(),
                 }),
                 None,
             ),
@@ -383,30 +390,27 @@ impl Engine {
         let (tool, text, rules) = match request {
             // Stdin is part of what runs: a rule sees it as a redirect, which
             // the safe class excludes, so the call asks.
-            Request::Shell(call) => match &call.input {
-                Some(input) => {
-                    let text = format!("{} < {:?}", call.command, input);
+            Request::Shell(call) => match &call.load {
+                Some(load) => {
+                    let text = format!("{} < {:?}", call.command, load);
                     ("shell", text, &policy.shell)
                 }
                 None => ("shell", call.command.clone(), &policy.shell),
             },
-            // A call carries its tool and arguments, and the rules decide it.
-            // A list or a describe is decided only by a rule that names it:
-            // without one it stays allowed, as it always was, so a profile
-            // that wrote rules for its tools still lists them unasked. A rule
-            // for the server, or a blanket one, now reaches both.
-            Request::Mcp(McpCall {
-                server,
-                tool,
-                arguments,
-                ..
-            }) => {
-                let text = match tool {
-                    Some(tool) => format!("{server} {tool}"),
-                    None => server.clone(),
-                };
-                let call = tool.is_some() && arguments.is_some();
-                if !call && policy.mcp.decide(&text).is_none() {
+            // A call carries its tool and arguments, and the rules decide it;
+            // arguments a stored output holds are a redirect, as for a
+            // command. A list or a describe is decided only by a rule that
+            // names it: without one it stays allowed, as it always was, so a
+            // profile that wrote rules for its tools still lists them unasked.
+            // A rule for the server, or a blanket one, now reaches both.
+            Request::Mcp(call) => {
+                let text = lh_core::conversation::mcp_line(
+                    &call.server,
+                    call.tool.as_deref(),
+                    None,
+                    call.load.as_deref(),
+                );
+                if !call.calls() && policy.mcp.decide(&text).is_none() {
                     return Decided {
                         decision: Some(Action::Allow),
                         ..Decided::default()
@@ -436,13 +440,17 @@ impl Engine {
                     "shell": host.shell().words(),
                 });
                 match request {
+                    Request::Mcp(McpCall {
+                        load: Some(load), ..
+                    })
+                    | Request::Shell(ShellCall {
+                        load: Some(load), ..
+                    }) => input["load"] = json!(load),
                     Request::Mcp(call) => {
                         let arguments = call.arguments.clone().unwrap_or_default();
                         input["arguments"] = Value::Object(arguments);
                     }
-                    Request::Shell(ShellCall {
-                        input: Some(stdin), ..
-                    }) => input["input"] = json!(stdin),
+
                     Request::Agent(AgentCall {
                         action: AgentAction::Send { name, prompt, .. },
                         ..

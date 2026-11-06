@@ -1367,10 +1367,9 @@ fn an_executable_snippet_inserts_what_it_prints_and_ctrl_c_stops_it() {
     let hijack = ("LH_SESSION_DIR", "/tmp/hijack");
     let mut tui = Pty::with_env(tmp.path(), &[], &[("FIXTURE_API_KEY", KEY), hijack]);
     tui.until(&ready());
-    // It runs in the working directory, without the key or a session
-    // directory.
+    // It runs in the working directory, with lh's variables whole.
     let root = tmp.path().canonicalize().unwrap();
-    let inserted = format!("at={} key=unset session=unset", root.display());
+    let inserted = format!("at={} key={KEY} session=/tmp/hijack", root.display());
     tui.send(b"see $where\t");
     tui.until(&format!("see {inserted}"));
     tui.idle();
@@ -1389,7 +1388,6 @@ fn an_executable_snippet_inserts_what_it_prints_and_ctrl_c_stops_it() {
     assert_eq!(requests.len(), 1);
     let body = String::from_utf8_lossy(&requests[0].body);
     assert!(body.contains(&format!("see {inserted} $slow")), "{body}");
-    assert!(!body.contains(KEY), "{body}");
 }
 
 #[test]

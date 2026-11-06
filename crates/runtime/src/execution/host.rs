@@ -186,9 +186,8 @@ impl Connection {
             let mut cached = lock(&self.key);
             match cached.take() {
                 Some((from, key)) if from == source && !renew => {
-                    // This run's commands must not see the key either, so it is marked fetched.
-                    cfg.variables.remember(&key);
                     *cached = Some((from, key.clone()));
+
                     return Ok(Some(key));
                 }
                 _ => {}

@@ -25,29 +25,20 @@ use std::{
         },
     },
     process::{Child, Command, ExitStatus, Stdio},
-    sync::{Arc, Mutex, PoisonError},
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
 
-/// One immutable host environment and the held key values fetched with it.
-/// Parent and delegated child configs share an `Arc<Variables>`, so either
-/// one's fetched keys are scrubbed from both. This is process-local state:
-/// another process capturing the same values has no remembered keys.
-///
-/// Retention is bounded by the distinct values in this environment;
-/// dropping the last Arc releases it. Equality compares only launch values,
-/// never the mutable redaction state. Deliberately not Debug: values are secret.
+/// The environment lh started with, which every process it starts gets
+/// whole: shell commands, MCP servers, and children alike. What it holds is
+/// the user's to choose. Deliberately not Debug: values may be secret.
 pub struct Variables {
     values: Vec<(OsString, OsString)>,
-    fetched: Mutex<Vec<String>>,
 }
 impl Variables {
     pub fn new(values: Vec<(OsString, OsString)>) -> Self {
-        Self {
-            values,
-            fetched: Mutex::new(Vec::new()),
-        }
+        Self { values }
     }
     pub fn as_slice(&self) -> &[(OsString, OsString)] {
         &self.values
@@ -55,23 +46,8 @@ impl Variables {
     pub fn iter(&self) -> std::slice::Iter<'_, (OsString, OsString)> {
         self.values.iter()
     }
-    /// Whether this environment remembers `value` as a fetched key.
-    pub fn fetched(&self, value: &OsStr) -> bool {
-        let keys = self.fetched.lock().unwrap_or_else(PoisonError::into_inner);
-        keys.iter().any(|key| value == key.as_str())
-    }
-    /// Remember a key only when some supplied variable holds its exact value.
-    /// Repeated fetches and multiple holders do not add entries.
-    pub fn remember(&self, key: &str) {
-        if !self.values.iter().any(|(_, value)| value == key) {
-            return;
-        }
-        let mut keys = self.fetched.lock().unwrap_or_else(PoisonError::into_inner);
-        if !keys.iter().any(|known| known == key) {
-            keys.push(key.to_owned());
-        }
-    }
 }
+
 /// Variables each terminal sets for itself: two views of one environment
 /// differ in them, so whether a process started for one serves the other
 /// leaves them out. The shell, not `PWD`, says where commands run.
@@ -101,10 +77,10 @@ impl Eq for Variables {}
 use lh_core::argv::Argv;
 
 use lh_core::tool::ShellCall;
-/// A saved output, opened for a call to read.
+/// What `load` names, opened for a call to read.
 #[derive(Clone)]
 pub struct Input {
-    /// As the call gave it: a name or a number.
+    /// As the call gave it: a name, a number, or `MOUNT/PATH`.
     pub name: String,
     pub bytes: u64,
     pub file: Arc<File>,
@@ -361,12 +337,12 @@ impl Run {
     }
     /// The result and the text the model reads: what happened, notes (`note`
     /// last), a blank line, then the output, cut in the middle if it is long.
-    /// The output is saved as output `number`; with `output`, the name the
+    /// The output is stored as output `number`; with `store`, the name the
     /// call gave, the model reads its size instead of the output. A timeout
     /// names `timeout`, the call's limit.
     pub fn report(
         mut self,
-        (output, timeout): (Option<&str>, u32),
+        (store, timeout): (Option<&str>, u32),
         number: usize,
         note: Option<&str>,
     ) -> (ToolResult, String) {
@@ -374,9 +350,9 @@ impl Run {
             1 => format!("1 {word}"),
             _ => format!("{count} {word}s"),
         };
-        let saved = output.map(|name| {
+        let saved = store.map(|name| {
             let (bytes, lines) = (count(self.total, "byte"), count(self.lines, "line"));
-            format!("output saved as {name:?}: {bytes}, {lines}")
+            format!("stored as {name:?}: {bytes}, {lines}")
         });
         if saved.is_some() {
             (self.head, self.tail) = (Vec::new(), Vec::new());
@@ -414,13 +390,13 @@ impl Run {
             } else {
                 "\n"
             };
-            // Past the limit, only its first bytes were saved.
-            let saved = match (self.status, self.total % (1 << 20)) {
-                (Status::Limit, 0) => format!("the first {} MiB are", self.total >> 20),
-                (Status::Limit, _) => format!("the first {} bytes are", self.total),
-                _ => "the whole output is".into(),
+            // Past the limit, only its first bytes were stored.
+            let stored = match (self.status, self.total % (1 << 20)) {
+                (Status::Limit, 0) => format!("its first {} MiB", self.total >> 20),
+                (Status::Limit, _) => format!("its first {} bytes", self.total),
+                _ => "the whole output".into(),
             };
-            gap = format!("{newline}[{omitted} omitted; {saved} input \"{number}\"]\n");
+            gap = format!("{newline}[{omitted} omitted; load \"{number}\" for {stored}]\n");
         }
         // Output that fits is decoded whole: the split between head and tail
         // may fall inside a character.
@@ -458,7 +434,7 @@ impl Run {
         }
         if lossy {
             text +=
-                &format!("\nnot UTF-8: shown with U+FFFD; the exact bytes are input \"{number}\"");
+                &format!("\nnot UTF-8: shown with U+FFFD; load \"{number}\" for the exact bytes");
         }
         if let Some(saved) = saved {
             text = text + "\n" + &saved;
@@ -904,64 +880,11 @@ fn failed(error: &Error) -> End {
     }
 }
 
-/// Variables a model-run command never sees: shell startup files the harness
-/// already accounts for by hand, credential-agent sockets and stores, and the
-/// variable a command would inherit to reach a provider or a secret.
-const STRIPPED: &[&str] = &[
-    "BASH_ENV",
-    "ENV",
-    "LH_CONFIG",
-    "LH_SESSION_DIR",
-    "SSH_AUTH_SOCK",
-    "SSH_AGENT_PID",
-    "GPG_AGENT_INFO",
-    "KRB5CCNAME",
-    "KRB5_CONFIG",
-    "NETRC",
-    "GNUPGHOME",
-];
-
-/// `vars` without the variables a tool never sees, except those named in
-/// `pass`, and without any whose value is `key` or a key fetched with this
-/// environment context, named or not. A command gets this with nothing passed:
-/// no `*_API_KEY`, proxy, credential agent, or shell startup file.
-/// Only these names go: a command can still read the user's files. An MCP
-/// server's environment is this, with its own `env` as `pass`.
-pub fn scrub(vars: &Variables, pass: &[String], key: Option<&str>) -> Vec<(OsString, OsString)> {
-    let strip = |name: &str| {
-        let upper = name.to_ascii_uppercase();
-        let stripped = upper.ends_with("_API_KEY")
-            || upper.ends_with("_PROXY")
-            || (STRIPPED.iter()).any(|stripped| upper == *stripped);
-        stripped && !pass.iter().any(|passed| passed == name)
-    };
-    (vars.iter())
-        .filter(|(name, value)| {
-            !name.to_str().is_some_and(strip)
-                && key.is_none_or(|key| value != key)
-                && !vars.fetched(value)
-        })
-        .cloned()
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use lh_testkit::{Rng, fuzz};
 
-    /// The variables a command gets when the harness holds `name=value`.
-    fn with_var(name: &str, value: &str, key: Option<&str>) -> Vec<(OsString, OsString)> {
-        let vars = Variables::new(vec![
-            ("PATH".into(), "/bin".into()),
-            (name.into(), value.into()),
-        ]);
-        scrub(&vars, &[], key)
-    }
-
-    fn has(variables: &[(OsString, OsString)], name: &str) -> bool {
-        (variables.iter()).any(|(key, _)| key == name)
-    }
     /// A call running `true` through `program -c`.
     fn shell_call(program: &str) -> ShellCall {
         ShellCall {
@@ -970,8 +893,8 @@ mod tests {
             shell: vec![program.into(), "-c".into()].try_into().unwrap(),
             timeout: 1,
             view: false,
-            input: None,
-            output: None,
+            load: None,
+            store: None,
         }
     }
 
@@ -1011,82 +934,6 @@ mod tests {
         );
         let waiting: Vec<_> = capture.waiting().iter().map(|fd| fd.fd).collect();
         assert_eq!(waiting, [open_fd]);
-    }
-
-    #[test]
-    fn remembered_keys_are_held_exact_values_deduplicated_and_bounded() {
-        let values = vec![
-            ("FIRST".into(), "synthetic-held-a".into()),
-            ("ALIAS".into(), "synthetic-held-a".into()),
-            ("SECOND".into(), "synthetic-held-b".into()),
-        ];
-        let variables = Variables::new(values.clone());
-        for n in 0..1024 {
-            variables.remember("synthetic-held-a");
-            variables.remember(&format!("synthetic-unheld-{n}"));
-        }
-        assert!(variables.fetched(OsStr::new("synthetic-held-a")));
-        assert!(!variables.fetched(OsStr::new("synthetic-held")));
-        assert!(!variables.fetched(OsStr::new("synthetic-held-a-extra")));
-        assert_eq!(variables.fetched.lock().unwrap().len(), 1);
-        // Concurrent fetches share the same deduplication boundary.
-        std::thread::scope(|scope| {
-            for _ in 0..8 {
-                scope.spawn(|| {
-                    variables.remember("synthetic-held-a");
-                    variables.remember("synthetic-held-b");
-                });
-            }
-        });
-        let keys = variables.fetched.lock().unwrap();
-        assert_eq!(keys.len(), 2);
-        let retained: usize = keys.iter().map(String::len).sum();
-        let held: usize = values.iter().map(|(_, value)| value.len()).sum();
-        assert!(retained <= held);
-        assert_eq!(variables.as_slice(), values);
-    }
-
-    #[test]
-    fn equal_environment_values_have_independent_redaction_and_scrubbing_state() {
-        let values = vec![
-            ("PATH".into(), "/bin".into()),
-            ("HOLDER".into(), "synthetic-context-key".into()),
-        ];
-        let first = Variables::new(values.clone());
-        let unrelated = Variables::new(values);
-        first.remember("synthetic-context-key");
-        assert!(first == unrelated);
-        assert!(first.fetched(OsStr::new("synthetic-context-key")));
-        assert!(!unrelated.fetched(OsStr::new("synthetic-context-key")));
-        let different = Variables::new(vec![("HOLDER".into(), "different".into())]);
-        assert!(first != different);
-        // A remembered key's scrubbing does not contaminate an equal new context.
-        for pass in [vec![], vec!["HOLDER".into()]] {
-            assert!(!has(&scrub(&first, &pass, None), "HOLDER"));
-            assert!(has(&scrub(&unrelated, &pass, None), "HOLDER"));
-        }
-    }
-
-    #[test]
-    fn rotating_contexts_release_remembered_keys_with_the_last_shared_arc() {
-        let mut expired = Vec::new();
-        for n in 0..512 {
-            let key = format!("synthetic-rotation-{n}");
-            let parent = Arc::new(Variables::new(vec![("HOLDER".into(), key.clone().into())]));
-            let weak = Arc::downgrade(&parent);
-            let child = parent.clone();
-            let reloaded = child.clone();
-            parent.remember(&key);
-            assert!(child.fetched(OsStr::new(&key)));
-            drop(parent);
-            drop(child);
-            assert!(weak.upgrade().is_some());
-            assert!(reloaded.fetched(OsStr::new(&key)));
-            drop(reloaded);
-            assert!(weak.upgrade().is_none());
-            expired.push(weak);
-        }
-        assert!(expired.iter().all(|weak| weak.upgrade().is_none()));
     }
 
     /// Random output: lines of text in several scripts, some long, and with
@@ -1185,7 +1032,7 @@ mod tests {
     }
 
     #[test]
-    fn past_the_limit_the_gap_says_only_the_first_bytes_are_saved() {
+    fn past_the_limit_the_gap_says_only_the_first_bytes_are_stored() {
         let ended = (Status::Exited, None, None);
         let report = |bytes: &[u8], limit| {
             let run = Run::of(ended, bytes, (limit, 1024));
@@ -1194,7 +1041,7 @@ mod tests {
         };
         for (bytes, limit, saved) in [(3 << 20, 2 << 20, "2 MiB"), (5000, 4000, "4000 bytes")] {
             let text = report(&vec![b'x'; bytes], limit);
-            let gap = format!("omitted; the first {saved} are input \"4\"]");
+            let gap = format!("omitted; load \"4\" for its first {saved}]");
             assert!(text.contains(&gap), "{text}");
         }
     }
@@ -1271,7 +1118,7 @@ mod tests {
                 spawn_error: None,
                 escaped: false,
             };
-            let (result, text) = run.report((call.output.as_deref(), call.timeout), 0, None);
+            let (result, text) = run.report((call.store.as_deref(), call.timeout), 0, None);
             assert_eq!(result.output_bytes, bytes.len());
             let valid = std::str::from_utf8(&bytes).is_ok();
             assert!(!valid || !text.contains("\nnot UTF-8"));
@@ -1281,7 +1128,8 @@ mod tests {
             if bytes.len() <= keep {
                 return assert_eq!(shown, String::from_utf8_lossy(&bytes));
             }
-            let gap = " omitted; the whole output is input \"0\"]\n";
+            let gap = " omitted; load \"0\" for the whole output]\n";
+
             let (before, tail) = shown.split_once(gap).unwrap();
             let (head, omitted) = before.split_at(before.rfind('[').unwrap());
             if !valid {
@@ -1314,73 +1162,6 @@ mod tests {
             let most = keep - keep / 4;
             assert!(tail.len() <= most && tail.len() + CUT_SEARCH >= most);
         });
-    }
-
-    #[test]
-    fn the_shell_keeps_the_users_ordinary_variables_but_no_credential_or_turn_key() {
-        assert!(has(
-            &with_var("LH_TEST_ORDINARY", "kept", None),
-            "LH_TEST_ORDINARY"
-        ));
-        // The value of the turn's key never reaches a command, whatever
-        // holds it; another value under that name is left alone.
-        let holder = |key| {
-            has(
-                &with_var("LH_TEST_KEY_HOLDER", "secret-value", Some(key)),
-                "LH_TEST_KEY_HOLDER",
-            )
-        };
-        assert!(!holder("secret-value"));
-        assert!(holder("another-value"));
-        // Neither the config nor the session's directory is set.
-        for name in ["LH_SESSION_DIR", "LH_CONFIG"] {
-            let variables = with_var(name, "/tmp/hijack", None);
-            assert!(
-                !(variables.iter()).any(|(_, value)| value == "/tmp/hijack"),
-                "{name} is not passed on"
-            );
-        }
-        // Credential agents and stores, startup files a caller could point
-        // at a command of its own, keys, and proxies, in any case.
-        let others = ["OPENROUTER_API_KEY", "https_proxy", "HTTPS_PROXY"];
-        for name in STRIPPED
-            .iter()
-            .chain(&others)
-            .filter(|n| !n.starts_with("LH_"))
-        {
-            assert!(
-                !has(&with_var(name, "x", None), name),
-                "{name} must be stripped"
-            );
-        }
-    }
-
-    #[test]
-    fn a_server_gets_the_scrub_without_lh_variables_plus_the_names_it_passes() {
-        let vars = [
-            ("PATH", "/bin"),
-            ("OPENAI_API_KEY", "sk-synthetic"),
-            ("LINEAR_API_KEY", "lin-synthetic"),
-            ("SSH_AUTH_SOCK", "/tmp/agent"),
-            ("KEY_HOLDER", "turn-key"),
-            ("LH_SESSION_DIR", "/tmp/hijack"),
-        ];
-        let vars = Variables::new(vars.map(|(name, value)| (name.into(), value.into())).into());
-        let pass = [
-            "LINEAR_API_KEY",
-            "SSH_AUTH_SOCK",
-            "KEY_HOLDER",
-            "linear_api_key",
-        ];
-        let pass = pass.map(String::from);
-        let environment = scrub(&vars, &pass, Some("turn-key"));
-        let names: Vec<_> = (environment.iter())
-            .map(|(name, _)| name.to_str().unwrap())
-            .collect();
-        // A named variable passes, in its own case only; the turn's key never.
-        assert_eq!(names, ["PATH", "LINEAR_API_KEY", "SSH_AUTH_SOCK"]);
-        let vars = Variables::new(vec![("linear_api_key".into(), "x".into())]);
-        assert!(scrub(&vars, &["LINEAR_API_KEY".into()], None).is_empty());
     }
 }
 

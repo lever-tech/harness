@@ -44,14 +44,14 @@ pub fn question(
 ) -> Question {
     let (call, details) = match request {
         Request::Shell(call) => {
-            let input = (call.input.as_ref())
-                .map(|name| format!(" · input {name}"))
+            let load = (call.load.as_ref())
+                .map(|name| format!(" · load {name}"))
                 .unwrap_or_default();
             // Where it runs is part of what is approved.
             (
                 call.command.clone(),
                 format!(
-                    "via {} · timeout {}s{input}{}",
+                    "via {} · timeout {}s{load}{}",
                     call.shell.line(),
                     call.timeout,
                     if call.view {
@@ -63,13 +63,16 @@ pub fn question(
             )
         }
         Request::Mcp(call) => {
-            let arguments = serde_json::Value::Object(call.arguments.clone().unwrap_or_default());
-            let text = format!(
-                "{} {}\n{}",
-                call.server,
-                call.tool.as_deref().unwrap_or_default(),
-                serde_json::to_string_pretty(&arguments).unwrap_or_default()
-            );
+            let tool = call.tool.as_deref().unwrap_or_default();
+            let text = match &call.load {
+                Some(load) => format!("{} {tool} < {load:?}", call.server),
+                None => {
+                    let arguments = call.arguments.clone().unwrap_or_default();
+                    let arguments = serde_json::Value::Object(arguments);
+                    let pretty = serde_json::to_string_pretty(&arguments).unwrap_or_default();
+                    format!("{} {tool}\n{pretty}", call.server)
+                }
+            };
             let words = std::iter::once(call.program.to_string_lossy().into_owned())
                 .chain(call.args.clone())
                 .collect::<Vec<_>>()
@@ -88,14 +91,13 @@ pub fn question(
                     name,
                     profile,
                     prompt,
-                    input,
+                    load,
                 } => {
                     format!(
                         "agent {name} ({}){}\n{prompt}",
                         profile.as_deref().unwrap_or_default(),
-                        input
-                            .as_ref()
-                            .map(|input| format!(" · input {input}"))
+                        load.as_ref()
+                            .map(|load| format!(" · load {load}"))
                             .unwrap_or_default()
                     )
                 }
@@ -421,7 +423,9 @@ mod tests {
             shell: "effective shell\nkept exactly".into(),
             mcp: "effective mcp\nkept exactly".into(),
             agent: "effective agent\nkept exactly".into(),
+            mounts: "effective mounts\nkept exactly".into(),
         };
+
         cfg.variables = Arc::new(Variables::new(vec![(
             OsString::from_vec(vec![b'K', 0xff]),
             OsString::from_vec(vec![b'V', 0xfe]),
@@ -490,8 +494,8 @@ mod tests {
             },
             timeout: 3,
             view: true,
-            input: Some("saved".into()),
-            output: None,
+            load: Some("saved".into()),
+            store: None,
         });
         let question = super::question(2, 7, &request, Some("child".into()), "why\nraw".into());
         let bytes = lh_core::json::encode(&question, 4096).unwrap();
@@ -499,7 +503,7 @@ mod tests {
         assert_eq!(decoded.call, "printf '\u{1b}'\nsecond line");
         assert_eq!(decoded.why, "why\nraw");
         assert!(
-            (decoded.details).starts_with("via /usr/bin/ssh -T 'box 1' · timeout 3s · input saved"),
+            (decoded.details).starts_with("via /usr/bin/ssh -T 'box 1' · timeout 3s · load saved"),
             "{}",
             decoded.details
         );
@@ -510,9 +514,9 @@ mod tests {
                 name: "child".into(),
                 profile: Some("fixture".into()),
                 prompt: prompt.clone(),
-                input: None,
+                load: None,
             },
-            output: None,
+            store: None,
         });
         assert!(
             super::question(3, 7, &agent, None, "why".into())

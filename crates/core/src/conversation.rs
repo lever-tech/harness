@@ -130,30 +130,21 @@ impl Call {
             }
         };
         let timeout = timeout(take("timeout"))?;
-        let input = match take("input") {
-            None => None,
-            Some(Value::String(name)) if named(&name) => Some(name),
-            Some(other) => {
-                return Err(format!(
-                    "input must be a saved output's name or number, not {}",
-                    text::prefix(&other.to_string(), 80)
-                ));
-            }
-        };
-        let output = output(take("output"))?;
+        let load = load(take("load"))?;
+        let store = store(take("store"))?;
         let view = match take("view") {
             None => false,
             Some(Value::Bool(view)) => view,
             Some(_) => return Err("view must be true or false".into()),
         };
-        if view && output.is_some() {
-            return Err("output and view do not go together: view's stdout is a file".into());
+        if view && store.is_some() {
+            return Err("store and view do not go together: view's stdout is a file".into());
         }
         Ok(Arguments {
             command,
             timeout,
-            input,
-            output,
+            load,
+            store,
             view,
         })
     }
@@ -194,12 +185,20 @@ impl Call {
         if arguments.is_some() && tool.is_none() {
             return Err("arguments need a tool to call: give tool too".into());
         }
+        let load = load(take("load"))?;
+        if load.is_some() && arguments.is_some() {
+            return Err("load and arguments do not go together: load holds the arguments".into());
+        }
+        if load.is_some() && tool.is_none() {
+            return Err("load needs a tool to call: give tool too".into());
+        }
         Ok(McpArguments {
             server,
             tool,
             arguments,
+            load,
             timeout: timeout(take("timeout"))?,
-            output: output(take("output"))?,
+            store: store(take("store"))?,
         })
     }
     /// The `agent` arguments, or why the call cannot run: `wait` waits,
@@ -208,9 +207,9 @@ impl Call {
         let mut fields = self.fields(&AGENT_ARGUMENTS)?;
         let mut take = |name| fields.remove(name).filter(|value| !value.is_null());
         let (wait, stop, timeout) = (take("wait"), take("stop"), take("timeout"));
-        let (name, profile, prompt, input) =
-            (take("name"), take("profile"), take("prompt"), take("input"));
-        let output = output(take("output"))?;
+        let (name, profile, prompt, load) =
+            (take("name"), take("profile"), take("prompt"), take("load"));
+        let store = store(take("store"))?;
         let child = |name: Option<Value>| match name {
             Some(Value::String(name)) if child_named(&name) => Ok(name),
             None => Err("name is missing: give the child's name".to_string()),
@@ -233,7 +232,7 @@ impl Call {
                     ("name", &name),
                     ("profile", &profile),
                     ("prompt", &prompt),
-                    ("input", &input),
+                    ("load", &load),
                     ("stop", &stop),
                 ],
             )?;
@@ -268,7 +267,7 @@ impl Call {
                 &[
                     ("profile", &profile),
                     ("prompt", &prompt),
-                    ("input", &input),
+                    ("load", &load),
                     ("timeout", &timeout),
                 ],
             )?;
@@ -306,24 +305,14 @@ impl Call {
                     return Err(format!("prompt must be a string, not {}", kind(&other)));
                 }
             };
-            let input = match input {
-                None => None,
-                Some(Value::String(name)) if named(&name) => Some(name),
-                Some(other) => {
-                    return Err(format!(
-                        "input must be a saved output's name or number, not {}",
-                        text::prefix(&other.to_string(), 80)
-                    ));
-                }
-            };
             AgentAction::Send {
                 name,
                 profile,
                 prompt,
-                input,
+                load: self::load(load)?,
             }
         };
-        Ok(AgentArguments { action, output })
+        Ok(AgentArguments { action, store })
     }
     fn fields(&self, known: &[&str]) -> std::result::Result<Map<String, Value>, String> {
         let value = json::strict(self.function.arguments.as_bytes())
@@ -342,21 +331,35 @@ impl Call {
         }
         Ok(fields)
     }
-    /// The name a call saves its output under, when its arguments hold a
+    /// The name a call stores its output under, when its arguments hold a
     /// valid one, whatever else is wrong with them: a call that cannot run
     /// still leaves the name referring to nothing.
-    pub fn output(&self) -> Option<String> {
+    pub fn store(&self) -> Option<String> {
         let value = json::strict(self.function.arguments.as_bytes()).ok()?;
-        let name = value.get("output")?.as_str()?;
+        let name = value.get("store")?.as_str()?;
         (named(name) && !number(name)).then(|| name.into())
     }
 }
-/// The longest name of a saved output.
+/// The longest name of a stored output.
 pub const NAME_LIMIT: usize = 64;
-/// A saved output's name or number: 1 to `NAME_LIMIT` of A-Z a-z 0-9 _ . -.
+/// The longest `MOUNT/PATH` that `load` takes.
+pub const PATH_LIMIT: usize = 1024;
+/// A stored output's name or number: 1 to `NAME_LIMIT` of A-Z a-z 0-9 _ . -.
 fn named(name: &str) -> bool {
     let plain = |b: u8| b.is_ascii_alphanumeric() || b"_.-".contains(&b);
     (1..=NAME_LIMIT).contains(&name.len()) && name.bytes().all(plain)
+}
+/// The mount and the path under it that `name` reads, when it is
+/// `MOUNT/PATH`: a mount's name, then plain names, none `.` or `..`, so the
+/// path never leaves the mount by its spelling.
+pub fn mounted(name: &str) -> Option<(&str, &str)> {
+    let (mount, path) = name.split_once('/')?;
+    let plain = |part: &str| !part.is_empty() && part != "." && part != "..";
+    (server_named(mount)
+        && text::valid(name, PATH_LIMIT)
+        && !name.chars().any(text::moves)
+        && path.split('/').all(plain))
+    .then_some((mount, path))
 }
 /// Only digits: the number of an output, never a name a call gives.
 pub fn number(name: &str) -> bool {
@@ -385,15 +388,26 @@ fn timeout(value: Option<Value>) -> std::result::Result<Option<u32>, String> {
         )),
     }
 }
-fn output(value: Option<Value>) -> std::result::Result<Option<String>, String> {
+fn store(value: Option<Value>) -> std::result::Result<Option<String>, String> {
     match value {
         None => Ok(None),
         Some(Value::String(name)) if named(&name) && !number(&name) => Ok(Some(name)),
         Some(Value::String(name)) if named(&name) => Err(format!(
-            "output must not be only digits: numbers already name outputs, not {name:?}"
+            "store must not be only digits: numbers already name outputs, not {name:?}"
         )),
         Some(other) => Err(format!(
-            "output must be 1 to {NAME_LIMIT} of A-Z a-z 0-9 _ . -, not {}",
+            "store must be 1 to {NAME_LIMIT} of A-Z a-z 0-9 _ . -, not {}",
+            text::prefix(&other.to_string(), 80)
+        )),
+    }
+}
+fn load(value: Option<Value>) -> std::result::Result<Option<String>, String> {
+    match value {
+        None => Ok(None),
+        Some(Value::String(name)) if named(&name) || mounted(&name).is_some() => Ok(Some(name)),
+        Some(other) => Err(format!(
+            "load must be a stored output's name or number, an attachment's name, \
+             or MOUNT/PATH, not {}",
             text::prefix(&other.to_string(), 80)
         )),
     }
@@ -685,52 +699,73 @@ impl ToolResult {
 pub struct Arguments {
     pub command: String,
     pub timeout: Option<u32>,
-    /// A saved output's name or number, read whole as stdin.
-    pub input: Option<String>,
-    /// The name the whole output is saved under, instead of being read.
-    pub output: Option<String>,
+    /// What stdin reads whole: a stored output, an attachment, or a mounted
+    /// file.
+    pub load: Option<String>,
+    /// The name the whole output is stored under, instead of being read.
+    pub store: Option<String>,
     /// Stdout is a file to look at.
     pub view: bool,
 }
 /// The `mcp` call's arguments: `server` alone lists its tools, with `tool`
-/// it describes one, and with `arguments` too it calls it.
+/// it describes one, and with `arguments`, or `load` holding them, it calls
+/// it.
 #[derive(Debug)]
 pub struct McpArguments {
     pub server: String,
     pub tool: Option<String>,
     pub arguments: Option<Map<String, Value>>,
+    pub load: Option<String>,
     pub timeout: Option<u32>,
-    pub output: Option<String>,
+    pub store: Option<String>,
 }
 /// An `mcp` call in one line, for people: its server, its tool, and its
-/// arguments as JSON.
+/// arguments as JSON, or what holds them.
 pub fn mcp_text(args: &McpArguments) -> String {
-    let mut text = args.server.clone();
-    if let Some(tool) = &args.tool {
+    mcp_line(
+        &args.server,
+        args.tool.as_deref(),
+        args.arguments.as_ref(),
+        args.load.as_deref(),
+    )
+}
+/// `SERVER TOOL ARGUMENTS`, or `SERVER TOOL < "NAME"` when `load` holds the
+/// arguments.
+pub fn mcp_line(
+    server: &str,
+    tool: Option<&str>,
+    arguments: Option<&Map<String, Value>>,
+    load: Option<&str>,
+) -> String {
+    let mut text = server.to_owned();
+    if let Some(tool) = tool {
         text = text + " " + tool;
     }
-    if let Some(arguments) = &args.arguments {
+    if let Some(arguments) = arguments {
         text = text + " " + &Value::Object(arguments.clone()).to_string();
+    }
+    if let Some(load) = load {
+        text += &format!(" < {load:?}");
     }
     text
 }
-const MCP_ARGUMENTS: [&str; 5] = ["server", "tool", "arguments", "timeout", "output"];
+const MCP_ARGUMENTS: [&str; 6] = ["server", "tool", "arguments", "load", "timeout", "store"];
 /// The `agent` call's arguments: what it does, and as other calls, the name
-/// its result is saved under.
+/// its result is stored under.
 #[derive(Clone, Debug)]
 pub struct AgentArguments {
     pub action: AgentAction,
-    pub output: Option<String>,
+    pub store: Option<String>,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum AgentAction {
     /// Start the child `name` with `profile`, or send it the next message.
-    /// `input` is a saved output added to the prompt.
+    /// `load` is added to the prompt.
     Send {
         name: String,
         profile: Option<String>,
         prompt: String,
-        input: Option<String>,
+        load: Option<String>,
     },
     /// Wait until these children are idle, all of them when none are named,
     /// for at most `timeout`; 0 reads how they stand.
@@ -761,7 +796,7 @@ pub fn agent_text(action: &AgentAction) -> String {
     }
 }
 const AGENT_ARGUMENTS: [&str; 8] = [
-    "name", "profile", "prompt", "input", "wait", "timeout", "stop", "output",
+    "name", "profile", "prompt", "load", "wait", "timeout", "stop", "store",
 ];
 /// A call's arguments, by its tool.
 #[derive(Debug)]
@@ -771,7 +806,7 @@ pub enum Tool {
     Agent(AgentArguments),
 }
 /// `view` last: it is offered only to models that take files.
-const ARGUMENTS: [&str; 5] = ["command", "timeout", "input", "output", "view"];
+const ARGUMENTS: [&str; 5] = ["command", "timeout", "load", "store", "view"];
 
 pub fn validate_calls(calls: &[Call]) -> Result<()> {
     if calls.len() > CALL_LIMIT {
@@ -914,41 +949,43 @@ impl Transcript {
         Ok(())
     }
 }
-/// The shell tool: `text`, then what the user sees of each call and how many
-/// calls run in one reply. `timeout` is the default time limit, in seconds,
-/// that a call's own `timeout` overrides. `view` is offered only with
-/// `media`, the types the model takes, and names only those.
-pub fn shell_schema(text: &str, timeout: u32, media: &[Kind]) -> Value {
-    let command = "Shell code for this one step, as one string.";
-    let description = format!(
-        "{} The user sees each command and how it ended, not its output. \
-         At most {CALL_LIMIT} calls run in one reply.",
-        text.trim_end()
+/// The shell tool: `text`, then `mounted`, what `load` reads under the
+/// mounts, then what the user sees of each call and how many calls run in
+/// one reply.
+/// `timeout` is the default time limit, in seconds, that a call's own
+/// `timeout` overrides. `view` is offered only with `media`, the types the
+/// model takes, and names only those.
+pub fn shell_schema(text: &str, timeout: u32, media: &[Kind], mounted: &str) -> Value {
+    let seen = format!(
+        "The user sees each command and how it ended, not its output. \
+         At most {CALL_LIMIT} calls per reply."
     );
-    let input = "A saved output, by its name or number, or a file the user \
-                 attached, by its name, read whole as stdin: such as `jq`, `grep`, \
-                 or `sed -n 100,200p` on it. Calls in one reply run in order, so a \
-                 call can read the output of one before it.";
+    let description = match mounted.trim_end() {
+        "" => format!("{} {seen}", text.trim_end()),
+        mounted => format!("{}\n\n{mounted}\n\n{seen}", text.trim_end()),
+    };
+
+    let load = "Stdin: a stored output's name or number, an attachment's name, or \
+                MOUNT/PATH. An earlier call in the reply may store it.";
     let mut properties = json!({
-        "command":{"type":"string","description":command},
-        "input":{"type":"string","description":input},
+        "command":{"type":"string","description":"Shell code for one step."},
+        "load":{"type":"string","description":load},
     });
-    shared(&mut properties, Some(&format!("Leave out for {timeout}.")));
+    shared(&mut properties, Some(&format!("; default {timeout}.")));
     if let Some(first) = media.first() {
         let image = media.iter().find(|kind| kind.pixels());
         let (names, ext) = (media::names(media), image.unwrap_or(first).extension());
         let mut view = format!(
-            "Set true to look at a file instead of reading text: the command writes \
-             one {names} file to stdout, such as `cat chart.{ext}`. Convert other \
-             formats in the same command, such as `magick photo.heic {ext}:-`."
+            "true: stdout is one {names} file for you to see, e.g. `cat chart.{ext}`; \
+             convert others in the command, e.g. `magick photo.heic {ext}:-`. Stderr \
+             stays text."
         );
         if image.is_some() {
-            view += " Tokens grow with pixels: scale down unless small detail matters.";
+            view += " Cost grows with pixels: downscale unless detail matters.";
         }
         if media.contains(&Kind::Pdf) {
-            view += " A PDF's tokens grow with its pages: send only the pages needed.";
+            view += " PDF cost grows with pages: send only those needed.";
         }
-        view += " Stderr is read as text. One file per call: send several calls to see several.";
         properties["view"] = json!({"type":"boolean","description":view});
     }
     json!({"name":"shell","description":description,"parameters":{
@@ -964,45 +1001,41 @@ pub fn placed(tools: &[Value], shell: &crate::argv::Argv) -> Vec<Value> {
         if tool["name"] == "shell"
             && let Some(Value::String(text)) = tool.get_mut("description")
         {
-            *text += &format!(" Commands run as the last argument of: `{}`.", shell.line());
+            *text += &format!(" Commands run as the last argument of `{}`.", shell.line());
         }
     }
     tools
 }
-/// The fields every tool shares: `timeout` and `output`. `default` says what
-/// leaving `timeout` out means, which differs by tool; `None` leaves the
-/// field to the tool that states its own.
+/// The fields every tool shares: `timeout` and `store`. `default` ends the
+/// timeout's description, saying what leaving it out means, which differs by
+/// tool; `None` leaves the field to the tool that states its own.
 fn shared(properties: &mut Value, default: Option<&str>) {
-    let output = format!(
-        "Save the whole output under this name, for later calls' `input`, and \
-         read only its size. For output you mean to process, not read. 1 to \
-         {NAME_LIMIT} of A-Z a-z 0-9 _ . -, not only digits; a new call with the \
-         same name replaces it."
-    );
+    let store = "Store the whole output under this name for `load`; you get only its size.";
     if let Some(default) = default {
-        let timeout = format!("How long the call may run, in seconds. {default}");
+        let timeout = format!("Seconds before the call is stopped{default}");
         properties["timeout"] =
             json!({"type":"integer","minimum":1,"maximum":TIMEOUT_LIMIT,"description":timeout});
     }
-    properties["output"] = json!({"type":"string","maxLength":NAME_LIMIT,"description":output});
+    properties["store"] = json!({"type":"string","maxLength":NAME_LIMIT,"description":store});
 }
 /// The `mcp` tool: `text`, then the MCP `servers` the profile names; with
 /// none, it says so, for a conversation that already called it.
 pub fn mcp_schema(text: &str, servers: &[&str], timeout: u32) -> Value {
     let servers = match servers {
-        [] => "No server is available now.".into(),
+        [] => "No servers available.".into(),
         servers => format!("Servers: {}.", servers.join(", ")),
     };
     let description = format!("{} {servers}", text.trim_end());
     let mut properties = json!({
-        "server":{"type":"string","description":"The server's name."},
-        "tool":{"type":"string","description":"A tool's name, from the list."},
-        "arguments":{"type":"object","description":"The tool's arguments, as the describe step shows; {} for none."},
+        "server":{"type":"string","description":"Server name."},
+        "tool":{"type":"string","description":"Tool name."},
+        "arguments":{"type":"object","description":"Tool arguments; {} for none."},
+        "load":{"type":"string","description":"`arguments` from a stored output or MOUNT/PATH."},
     });
     shared(
         &mut properties,
         Some(&format!(
-            "Leave out for the server's default, else {timeout}."
+            ", restarting the server; default: the server's, else {timeout}."
         )),
     );
     json!({"name":"mcp","description":description,"parameters":{
@@ -1013,23 +1046,24 @@ pub fn mcp_schema(text: &str, servers: &[&str], timeout: u32) -> Value {
 /// how many children of this session may run at once, `cap`.
 pub fn agent_schema(text: &str, profiles: &[String], cap: u32) -> Value {
     let profiles = match profiles {
-        [] => "No profile is available now.".into(),
+        [] => "No profiles available.".into(),
         profiles => format!(
-            "Profiles: {}. At most {cap} children run at once.",
+            "Profiles: {}. At most {cap} run at once.",
             profiles.join(", ")
         ),
     };
     let description = format!("{} {profiles}", text.trim_end());
     let mut properties = json!({
-        "name":{"type":"string","maxLength":64,"description":"The child's name, 1 to 64 of A-Z a-z 0-9 _ -: a new name starts a child, a known one sends it the next message."},
-        "profile":{"type":"string","description":"The profile a new child runs with, from the list. Leave out for a known child."},
-        "prompt":{"type":"string","description":"The message to the child, complete enough to need no questions."},
-        "input":{"type":"string","description":"A saved output, by its name or number, added after the prompt."},
-        "wait":{"type":"array","items":{"type":"string"},"description":"Children to wait for until each is idle, [] for all: the result has each one's answer."},
-        "stop":{"type":"boolean","description":"true stops the named child's current turn."},
+        "name":{"type":"string","maxLength":64,"description":"Child name: a new one starts a child, a known one gets the message."},
+        "profile":{"type":"string","description":"Profile for a new child."},
+        "prompt":{"type":"string","description":"Message to the child, complete enough to need no questions."},
+        "load":{"type":"string","description":"Appended to the prompt; as shell's `load`."},
+        "wait":{"type":"array","items":{"type":"string"},"description":"Children to wait for, [] for all."},
+        "stop":{"type":"boolean","description":"Stop the child's current turn."},
     });
     shared(&mut properties, None);
-    properties["timeout"] = json!({"type":"integer","minimum":0,"maximum":TIMEOUT_LIMIT,"description":"With wait, how many seconds to wait at most; 0 reads how each child stands without waiting. Leave out to wait until they are idle."});
+    properties["timeout"] = json!({"type":"integer","minimum":0,"maximum":TIMEOUT_LIMIT,"description":"With `wait`: max seconds; 0 only reports status. Default: until idle."});
+
     json!({"name":"agent","description":description,"parameters":{
         "type":"object","properties":properties,"required":[],"additionalProperties":false
     }})
@@ -1084,13 +1118,13 @@ mod tests {
         for (arguments, error) in cases(
             r#"
             {} => command is missing: give shell code as one string
-            {"cwd":"."} => unknown argument "cwd"; the arguments are ["command", "timeout", "input", "output"]
+            {"cwd":"."} => unknown argument "cwd"; the arguments are ["command", "timeout", "load", "store"]
             {"command":["ls","-la"]} => command must be one string of shell code, such as "ls -la", not an array
             {"command":""} => command must be 1 to 61440 bytes, without NUL
             {"command":"ls","timeout":"60s"} => timeout must be a whole number from 1 to 1800, not "60s"
             {"command":"ls","timeout":0} => timeout must be a whole number from 1 to 1800, not 0
             {"command":"ls","timeout":1801} => timeout must be a whole number from 1 to 1800, not 1801
-            {"command":"ls","dir":"."} => unknown argument "dir"; the arguments are ["command", "timeout", "input", "output"]
+            {"command":"ls","dir":"."} => unknown argument "dir"; the arguments are ["command", "timeout", "load", "store"]
             "#,
         ) {
             assert_eq!(args(arguments).unwrap_err(), error, "{arguments}");
@@ -1100,7 +1134,7 @@ mod tests {
         // A caption a recorded schema asks for is taken, and never offered.
         let caption = args(r#"{"command":"ls","description":"list"}"#).unwrap();
         assert_eq!(caption.0, "ls");
-        let schema = shell_schema(SHELL, 60, &[]);
+        let schema = shell_schema(SHELL, 60, &[], "");
         let parameters = &schema["parameters"];
         assert_eq!(parameters["required"], json!(["command"]));
         assert!(parameters["properties"].get("description").is_none());
@@ -1108,34 +1142,57 @@ mod tests {
         assert!(!text.contains("description"), "{text}");
     }
     #[test]
-    fn input_and_output_are_names_or_numbers() {
+    fn store_is_a_name_and_load_a_name_number_or_mounted_path() {
         let call = |arguments: &str| call("shell", arguments);
-        let args = |arguments: &str| args(arguments, true).map(|a| (a.input, a.output));
+        let args = |arguments: &str| args(arguments, true).map(|a| (a.load, a.store));
         let long = "n".repeat(NAME_LIMIT);
-        let named = format!(r#"{{"command":"wc","input":"3","output":"{long}"}}"#);
+        let named = format!(r#"{{"command":"wc","load":"3","store":"{long}"}}"#);
         assert_eq!(args(&named), Ok((Some("3".into()), Some(long.clone()))));
-        assert_eq!(call(&named).output(), Some(long));
-        let unnamed = args(r#"{"command":"wc","input":"a-1.b_C","output":null}"#);
+        assert_eq!(call(&named).store(), Some(long));
+        let unnamed = args(r#"{"command":"wc","load":"a-1.b_C","store":null}"#);
         assert_eq!(unnamed, Ok((Some("a-1.b_C".into()), None)));
+        let skill = args(r#"{"command":"cat","load":"skills/x/SKILL.md"}"#);
+        assert_eq!(skill, Ok((Some("skills/x/SKILL.md".into()), None)));
+
+        let bad = |name: &str| {
+            format!(
+                "load must be a stored output's name or number, an attachment's name, \
+                 or MOUNT/PATH, not {name}"
+            )
+        };
         for (arguments, error) in cases(
             r#"
-            {"command":"ls","output":"12"} => output must not be only digits: numbers already name outputs, not "12"
-            {"command":"ls","output":"a b"} => output must be 1 to 64 of A-Z a-z 0-9 _ . -, not "a b"
-            {"command":"ls","output":""} => output must be 1 to 64 of A-Z a-z 0-9 _ . -, not ""
-            {"command":"ls","input":"../x"} => input must be a saved output's name or number, not "../x"
-            {"command":"ls","input":3} => input must be a saved output's name or number, not 3
-            {"command":"cat a.png","view":true,"output":"a"} => output and view do not go together: view's stdout is a file
+            {"command":"ls","store":"12"} => store must not be only digits: numbers already name outputs, not "12"
+            {"command":"ls","store":"a b"} => store must be 1 to 64 of A-Z a-z 0-9 _ . -, not "a b"
+            {"command":"ls","store":""} => store must be 1 to 64 of A-Z a-z 0-9 _ . -, not ""
+            {"command":"cat a.png","view":true,"store":"a"} => store and view do not go together: view's stdout is a file
             "#,
         ) {
             assert_eq!(args(arguments).unwrap_err(), error, "{arguments}");
         }
+        // A path never leaves its mount by its spelling.
+        for name in [
+            "../x", "s/../x", "s/./x", "s//x", "s/x/", "/x", "a b/x", "s/x\n",
+        ] {
+            let arguments = json!({"command": "ls", "load": name}).to_string();
+            assert_eq!(
+                args(&arguments),
+                Err(bad(&json!(name).to_string())),
+                "{name}"
+            );
+        }
+        assert_eq!(args(r#"{"command":"ls","load":3}"#), Err(bad("3")));
+        let deep = format!("s/{}", "a".repeat(PATH_LIMIT - 1));
+        assert!(mounted(&deep).is_none() && mounted(&deep[..PATH_LIMIT]).is_some());
+
+        assert_eq!(mounted("s/a/b.md"), Some(("s", "a/b.md")));
         let long = "n".repeat(NAME_LIMIT + 1);
-        let long = format!(r#"{{"command":"ls","output":"{long}"}}"#);
-        assert!(args(&long).is_err() && call(&long).output().is_none());
+        let long = format!(r#"{{"command":"ls","store":"{long}"}}"#);
+        assert!(args(&long).is_err() && call(&long).store().is_none());
         // A name is a name even when the rest is wrong; a number never is.
-        assert_eq!(call(r#"{"output":"a"}"#).output(), Some("a".into()));
-        assert_eq!(call(r#"{"command":"ls","output":"7"}"#).output(), None);
-        assert!(args(r#"{"command":"cat a.png","view":true,"input":"a"}"#).is_ok());
+        assert_eq!(call(r#"{"store":"a"}"#).store(), Some("a".into()));
+        assert_eq!(call(r#"{"command":"ls","store":"7"}"#).store(), None);
+        assert!(args(r#"{"command":"cat a.png","view":true,"load":"a"}"#).is_ok());
     }
     #[test]
     fn view_is_an_argument_only_where_it_was_offered() {
@@ -1152,26 +1209,29 @@ mod tests {
             (
                 r#"{"command":"ls","cwd":"."}"#,
                 true,
-                r#"unknown argument "cwd"; the arguments are ["command", "timeout", "input", "output", "view"]"#,
+                r#"unknown argument "cwd"; the arguments are ["command", "timeout", "load", "store", "view"]"#,
             ),
             (
                 r#"{"command":"cat a.png","view":true}"#,
                 false,
-                r#"unknown argument "view"; the arguments are ["command", "timeout", "input", "output"]"#,
+                r#"unknown argument "view"; the arguments are ["command", "timeout", "load", "store"]"#,
             ),
         ] {
             assert_eq!(args(arguments, view).unwrap_err(), error, "{arguments}");
         }
-        let view =
-            |kinds| shell_schema(SHELL, 60, kinds)["parameters"]["properties"]["view"].to_string();
+        let view = |kinds| {
+            shell_schema(SHELL, 60, kinds, "")["parameters"]["properties"]["view"].to_string()
+        };
         let jpeg = view(&[Kind::Jpeg, Kind::Webp]);
-        assert!(jpeg.contains("one JPEG or WebP file to stdout, such as `cat chart.jpg`"));
+        assert!(
+            jpeg.contains("stdout is one JPEG or WebP file for you to see, e.g. `cat chart.jpg`")
+        );
         assert!(jpeg.contains("`magick photo.heic jpg:-`"));
         assert!(jpeg.contains("pixels") && !jpeg.contains("PDF"));
         let pdf = view(&[Kind::Pdf, Kind::Png]);
-        assert!(pdf.contains("one PDF or PNG file to stdout, such as `cat chart.png`"));
-        assert!(pdf.contains("its pages") && pdf.contains("pixels"));
-        let text = shell_schema(SHELL, 60, &[]).to_string();
+        assert!(pdf.contains("stdout is one PDF or PNG file for you to see, e.g. `cat chart.png`"));
+        assert!(pdf.contains("pages") && pdf.contains("pixels"));
+        let text = shell_schema(SHELL, 60, &[], "").to_string();
         assert!(!text.contains("view") && !text.contains("PNG"), "{text}");
     }
     #[test]
@@ -1181,15 +1241,15 @@ mod tests {
             Ok(_) => panic!("not agent"),
             Err(why) => Err(why),
         };
-        let send = agent(r#"{"name":"rev-1","profile":"cheap","prompt":"look","input":"3"}"#);
+        let send = agent(r#"{"name":"rev-1","profile":"cheap","prompt":"look","load":"3"}"#);
         let action = AgentAction::Send {
             name: "rev-1".into(),
             profile: Some("cheap".into()),
             prompt: "look".into(),
-            input: Some("3".into()),
+            load: Some("3".into()),
         };
         assert_eq!(send.unwrap(), (action, "rev-1 (cheap): look".into()));
-        let wait = agent(r#"{"wait":["a","b"],"timeout":0,"output":"w"}"#).unwrap();
+        let wait = agent(r#"{"wait":["a","b"],"timeout":0,"store":"w"}"#).unwrap();
         let names = vec!["a".into(), "b".into()];
         let action = AgentAction::Wait {
             names,
@@ -1219,7 +1279,7 @@ mod tests {
             );
         }
         let schema = agent_schema("Start.", &["cheap".into(), "strong".into()], 4);
-        let text = "Start. Profiles: cheap, strong. At most 4 children run at once.";
+        let text = "Start. Profiles: cheap, strong. At most 4 run at once.";
         assert_eq!(schema["description"], text);
         assert_eq!(schema["parameters"]["properties"]["timeout"]["minimum"], 0);
         assert_eq!(schema["parameters"]["required"], json!([]));
@@ -1236,7 +1296,9 @@ mod tests {
             r#"
             {"server":"git"} => git
             {"server":"git","tool":"log.v2"} => git log.v2
-            {"server":"git","tool":"log","arguments":{"n":1},"timeout":5,"output":"l"} => git log {"n":1}
+            {"server":"git","tool":"log","arguments":{"n":1},"timeout":5,"store":"l"} => git log {"n":1}
+            {"server":"git","tool":"log","load":"args"} => git log < "args"
+            {"server":"git","tool":"log","load":"skills/a/b.json"} => git log < "skills/a/b.json"
             {"server":"git","tool":null} => git
             "#,
         ) {
@@ -1249,7 +1311,9 @@ mod tests {
             {"server":"git","tool":7} => tool must be a tool's name, not 7
             {"server":"git","tool":"t","arguments":[]} => arguments must be an object, {} for none, not an array
             {"server":"git","arguments":{}} => arguments need a tool to call: give tool too
-            {"server":"git","command":"ls"} => unknown argument "command"; the arguments are ["server", "tool", "arguments", "timeout", "output"]
+            {"server":"git","load":"a"} => load needs a tool to call: give tool too
+            {"server":"git","tool":"t","arguments":{},"load":"a"} => load and arguments do not go together: load holds the arguments
+            {"server":"git","command":"ls"} => unknown argument "command"; the arguments are ["server", "tool", "arguments", "load", "timeout", "store"]
             {"server":"git","timeout":0} => timeout must be a whole number from 1 to 1800, not 0
             "#,
         ) {
@@ -1279,40 +1343,33 @@ mod tests {
 
     #[test]
     fn the_tool_texts_are_the_built_in_bytes() {
-        const RULES: &str = "Run one shell command and get its exit status, then \
-            stdout and stderr together. Each call is a new process: cd, variables, \
-            and background jobs end with it. Send as many calls in one reply as the \
-            work needs: they run in order, and the user sees each one on its own. \
-            So split the work into one call per thing to do: give each independent \
-            step its own call, and never merge several into one long command joined \
-            with && or ;. A step that truly needs the one before it belongs in the \
-            same call, chained with &&. Separate short calls are far easier for the \
-            user to follow and check than one big command. There is no terminal, \
-            and stdin is empty unless `input` is set: use flags that do not ask or \
-            page. Long output is cut in the middle, and the result names the input \
-            that holds all of it.";
-        let literal = shell_schema(SHELL, 60, &[]);
+        const RULES: &str = "Run a command: get its exit status, then stdout and \
+            stderr merged. Each call is a new process: cd, variables and background \
+            jobs end with it. Calls in a reply run in order; make each step its own \
+            call, chaining with && only a step that needs the one before. No \
+            terminal, and stdin is empty unless `load` is set: avoid prompts and \
+            pagers. Long output is cut in the middle; the result names what to \
+            `load` for all of it.";
+        let literal = shell_schema(SHELL, 60, &[], "");
         let seen = " The user sees each command and how it ended, not its output. \
-            At most 16 calls run in one reply.";
+            At most 16 calls per reply.";
         assert_eq!(literal["description"], format!("{RULES}{seen}"));
-        const TOOLS: &str = "Use the tools of an MCP server: `server` lists them, \
-            `tool` reads a tool's description and input, `arguments` calls it, \
-            with or without a describe. Calls in a reply run in order; \
-            `timeout` stops the call and restarts the server. Results read like a \
-            command's output.";
+        const TOOLS: &str = "Use an MCP server's tools: `server` alone lists them; \
+            with `tool`, describes one; with `arguments` or `load`, calls it. Calls \
+            in a reply run in order.";
         let listed = mcp_schema(MCP, &["git", "files"], 60);
         assert_eq!(
             listed["description"],
             format!("{TOOLS} Servers: git, files.")
         );
         let none = mcp_schema(MCP, &[], 60);
-        let empty = format!("{TOOLS} No server is available now.");
-        assert_eq!(none["description"], empty);
-        // The arguments field names the describe step, not a schema the
-        // model never sees whole.
+        assert_eq!(
+            none["description"],
+            format!("{TOOLS} No servers available.")
+        );
         assert_eq!(
             listed["parameters"]["properties"]["arguments"]["description"],
-            "The tool's arguments, as the describe step shows; {} for none."
+            "Tool arguments; {} for none."
         );
         // Leaving `timeout` out means the server's default for mcp, and the
         // file's for a command.
@@ -1320,26 +1377,21 @@ mod tests {
             |schema: &Value| schema["parameters"]["properties"]["timeout"]["description"].clone();
         assert_eq!(
             timeout(&listed),
-            "How long the call may run, in seconds. Leave out for the server's default, else 60."
+            "Seconds before the call is stopped, restarting the server; default: the server's, else 60."
         );
         assert_eq!(
             timeout(&literal),
-            "How long the call may run, in seconds. Leave out for 60."
+            "Seconds before the call is stopped; default 60."
         );
     }
 
     #[test]
-    fn the_mcp_declaration_stays_within_a_tenth_of_the_size_it_had() {
-        // The declaration as sent, before the prompt work: 1008 bytes, the
-        // plan's ~241 tokens. A tenth of it is the room the new sentences
-        // and fields have, so the tool stays cheap in every request.
-        const BEFORE: usize = 1008;
+    fn the_mcp_declaration_stays_small() {
+        // Every request of a profile with servers carries it: 866 bytes once
+        // its texts held only what the model needs. Growth needs a reason.
+        const BOUND: usize = 900;
         let now = mcp_schema(MCP, &[], 60).to_string().len();
-        let bound = BEFORE + BEFORE / 10;
-        assert!(
-            now <= bound,
-            "{now} bytes, past the {bound} of {BEFORE} plus a tenth"
-        );
+        assert!(now <= BOUND, "{now} bytes, past {BOUND}");
     }
 
     #[test]
@@ -1370,9 +1422,13 @@ mod tests {
             .try_into()
             .unwrap();
         let other = json!({"name": "mcp", "description": "servers"});
-        let tools = placed(&[shell_schema(SHELL, 60, &[]), other.clone()], &shell);
+        let tools = placed(&[shell_schema(SHELL, 60, &[], ""), other.clone()], &shell);
         let text = tools[0]["description"].as_str().unwrap();
-        assert!(text.ends_with(" Commands run as the last argument of: `env -C '/srv/a b'`."));
+        assert!(text.ends_with(" Commands run as the last argument of `env -C '/srv/a b'`."));
         assert_eq!(tools[1], other);
+        // Mounts stand in a paragraph of their own, before the facts.
+        let mounted = shell_schema("Run.", 60, &[], "Mounted: a.\n- a/x/SKILL.md: X.\n");
+        let text = mounted["description"].as_str().unwrap();
+        assert!(text.starts_with("Run.\n\nMounted: a.\n- a/x/SKILL.md: X.\n\nThe user sees"));
     }
 }

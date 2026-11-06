@@ -1,4 +1,4 @@
-//! Native execution of engine-approved tools: open saved input, discover allowed
+//! Native execution of engine-approved tools: open what `load` names, discover allowed
 //! MCP tools, run effects and capture their results.
 use super::{AgentCall, McpCall, Turn};
 use lh_core::conversation::{
@@ -10,7 +10,6 @@ use lh_core::{
 };
 #[cfg(test)]
 use lh_engine::tools::Request;
-use lh_host::executor::scrub;
 use lh_host::{
     cancel::{self, Flag},
     executor::{self, Input, Run},
@@ -18,6 +17,7 @@ use lh_host::{
     mcp::{self, Failure, Launch},
     media::{self, Store},
 };
+use serde_json::{Map, Value};
 use std::{
     ffi::OsString,
     os::unix::process::ExitStatusExt,
@@ -28,14 +28,26 @@ use std::{
 
 use lh_core::tool::ShellCall;
 impl<'a, 'b: 'scope, 'scope> Turn<'a, 'b, 'scope> {
-    pub(super) fn input(&self, name: &str) -> std::result::Result<Input, String> {
-        let history = &self.session.history;
-        let file = (history.input(name)).ok_or_else(|| format!("no output is named \"{name}\""))?;
-        let unreadable =
-            |error: Error| format!("input \"{name}\" cannot be read: {}", error.name());
-        let file = (self.session.journal.dir)
-            .file(&file, Open::Read)
-            .map_err(unreadable)?;
+    /// What `load` `name` reads, opened: a stored output or an attachment in the
+    /// session's directory, else `MOUNT/PATH`, a file under a mount, wherever the
+    /// shell runs.
+    pub(super) fn load(&self, name: &str) -> std::result::Result<Input, String> {
+        let unreadable = |error: Error| format!("load \"{name}\" cannot be read: {}", error.name());
+        let file = match lh_core::conversation::mounted(name) {
+            Some((mount, path)) => {
+                let root = (self.cfg.file.mounts.get(mount))
+                    .ok_or_else(|| format!("no mount is named \"{mount}\""))?;
+                lh_host::file::regular(&root.join(path)).map_err(unreadable)?
+            }
+            None => {
+                let history = &self.session.history;
+                let file = (history.load(name))
+                    .ok_or_else(|| format!("nothing to load is named \"{name}\""))?;
+                (self.session.journal.dir)
+                    .file(&file, Open::Read)
+                    .map_err(unreadable)?
+            }
+        };
         let bytes = (file.metadata())
             .map_err(|error| unreadable(Error::from(error)))?
             .len();
@@ -45,11 +57,23 @@ impl<'a, 'b: 'scope, 'scope> Turn<'a, 'b, 'scope> {
             file: Arc::new(file),
         })
     }
+    /// The arguments `load` `name` holds: one JSON object, at most what an
+    /// output may hold.
+    fn arguments(&self, name: &str) -> std::result::Result<Map<String, Value>, String> {
+        let input = self.load(name)?;
+        let bytes = lh_host::file::read_all(&*input.file, OUTPUT_LIMIT)
+            .map_err(|error| format!("load \"{name}\" cannot be read: {}", error.name()))?;
+        match lh_core::json::strict(&bytes) {
+            Ok(Value::Object(arguments)) => Ok(arguments),
+            _ => Err(format!(
+                "load \"{name}\" must hold the arguments as one JSON object"
+            )),
+        }
+    }
     /// Owned execution data only, with no History, journal, view controller or callbacks.
     fn executor(&self, id: &str) -> Result<Executor<'scope>> {
         Ok(Executor {
             cfg: self.cfg.clone(),
-            key: self.key.clone(),
             clock: self.clock.clone(),
             dir: lh_host::file::Directory::open(self.session.journal.dir.path())?,
             flag: self.flag.clone(),
@@ -78,12 +102,7 @@ impl<'a, 'b: 'scope, 'scope> Turn<'a, 'b, 'scope> {
         &mut self,
         call: &ShellCall,
     ) -> Result<std::result::Result<ToolEffect, String>> {
-        let input = match call
-            .input
-            .as_deref()
-            .map(|name| self.input(name))
-            .transpose()
-        {
+        let input = match call.load.as_deref().map(|name| self.load(name)).transpose() {
             Ok(input) => input,
             Err(why) => return Ok(Err(why)),
         };
@@ -92,10 +111,19 @@ impl<'a, 'b: 'scope, 'scope> Turn<'a, 'b, 'scope> {
         let run = move || ToolCompletion::native(executor.execute(&call, input.as_ref()));
         Ok(Ok(self.task(run)?))
     }
-    pub(super) fn start_mcp(&mut self, call: &McpCall) -> Result<ToolEffect> {
-        let call = call.clone();
+    pub(super) fn start_mcp(
+        &mut self,
+        call: &McpCall,
+    ) -> Result<std::result::Result<ToolEffect, String>> {
+        let mut call = call.clone();
+        if let Some(name) = &call.load {
+            match self.arguments(name) {
+                Ok(arguments) => call.arguments = Some(arguments),
+                Err(why) => return Ok(Err(why)),
+            }
+        }
         let mut executor = self.executor(&call.tool_call_id)?;
-        self.task(move || {
+        let effect = self.task(move || {
             let started = executor.clock.now();
             if let Some(why) = executor.unknown(&call) {
                 let result = ToolResult {
@@ -109,7 +137,8 @@ impl<'a, 'b: 'scope, 'scope> Turn<'a, 'b, 'scope> {
             }
             let checking = executor.clock.since(started);
             ToolCompletion::native(executor.serve(&call, checking))
-        })
+        })?;
+        Ok(Ok(effect))
     }
     pub(super) fn start_child(
         &mut self,
@@ -118,7 +147,7 @@ impl<'a, 'b: 'scope, 'scope> Turn<'a, 'b, 'scope> {
     ) -> Result<std::result::Result<ToolEffect, String>> {
         let args = AgentArguments {
             action: call.action.clone(),
-            output: call.output.clone(),
+            store: call.store.clone(),
         };
         let call = match self.agent_call(&call.tool_call_id, &args) {
             Ok(call) => call,
@@ -151,10 +180,9 @@ impl<'a, 'b: 'scope, 'scope> Turn<'a, 'b, 'scope> {
             .unwrap()
             .execute(call, input)
     }
-    /// What commands run with: the submitting environment, scrubbed here, so a key a child
-    /// fetched since is gone too.
+    /// What commands run with: the environment lh started with, whole.
     pub(super) fn variables(&self) -> Vec<(OsString, OsString)> {
-        scrub(&self.cfg.variables, &[], self.key.as_deref())
+        self.cfg.variables.as_slice().to_vec()
     }
 }
 
@@ -190,18 +218,17 @@ struct Executor<'a> {
     dir: lh_host::file::Directory,
     flag: super::ActiveFlag<'a>,
     clock: lh_host::clock::Clock,
-    key: Option<String>,
     servers: &'a lh_host::mcp::Servers,
     number: usize,
 }
 impl Executor<'_> {
     /// How the server of `call` starts: in the config's directory, with the commands'
-    /// variables, less lh's own, plus the ones it names.
+    /// variables.
     fn launch<'c>(&'c self, call: &'c McpCall) -> Launch<'c> {
         Launch {
             program: &call.program,
             args: &call.args,
-            environment: scrub(&self.cfg.variables, &call.env, self.key.as_deref()),
+            environment: self.cfg.variables.as_slice().to_vec(),
             directory: self.cfg.path.parent(),
             logs: Some(&self.dir),
         }
@@ -326,7 +353,7 @@ impl Executor<'_> {
         };
         run.elapsed_ms = (clock.since(started) + checking).as_millis() as u64;
         let (result, text) = run.report(
-            (call.output.as_deref(), call.timeout),
+            (call.store.as_deref(), call.timeout),
             number,
             note.as_deref(),
         );
@@ -365,7 +392,7 @@ impl Executor<'_> {
                 });
                 let number = self.number;
                 let (mut result, text) = run.report(
-                    (call.output.as_deref(), call.timeout),
+                    (call.store.as_deref(), call.timeout),
                     number,
                     note.as_deref(),
                 );
@@ -402,12 +429,12 @@ impl Executor<'_> {
         };
         Ok(Err(why))
     }
-    /// What commands run with: the submitting environment, scrubbed here, so a key a child
-    /// fetched since is gone too.
+    /// What commands run with: the environment lh started with, whole.
     pub(super) fn variables(&self) -> Vec<(OsString, OsString)> {
-        scrub(&self.cfg.variables, &[], self.key.as_deref())
+        self.cfg.variables.as_slice().to_vec()
     }
 }
+
 /// How much of a refused file's stdout the model reads.
 const STDOUT_SLICE: usize = 4096;
 /// How a refused file starts, so the model sees what went wrong: a command may print its
@@ -477,7 +504,7 @@ mod tests {
     }
 
     #[test]
-    fn shell_policy_and_reused_mcp_servers_use_each_submitting_environment() {
+    fn shell_policy_and_reused_mcp_servers_get_each_submitting_environment_whole() {
         use crate::execution::{Fixture, Task};
         use lh_host::{clock::Clock, mcp::Servers};
         use lh_testkit::{config, mcp_command, tempdir, write};
@@ -499,7 +526,8 @@ mod tests {
             let policy = format!(
                 r#"[ "$PATH" = /{view}/bin ] &&
                 [ "$VIRTUAL_ENV" = /{view}/venv ] &&
-                [ -z "${{SSH_AUTH_SOCK+x}}${{OPENAI_API_KEY+x}}${{LH_TEST_TOKEN+x}}${{http_proxy+x}}" ]"#
+                [ "$SSH_AUTH_SOCK" = /{view}/agent ] &&
+                [ "$LH_TEST_TOKEN" = synthetic-tools-key-{view} ]"#
             );
             let path = tmp.path().join("config.json");
             write(
@@ -510,8 +538,7 @@ mod tests {
                     "proxy_env": false,
                     "policy": {"shell": ["/bin/sh", "-c", policy]},
                     "mcp": ["fake"],
-                    "mcp_servers": {"fake": {"command": command,
-                        "env": ["SSH_AUTH_SOCK", "LINEAR_API_KEY", "LH_TEST_TOKEN"]}}
+                    "mcp_servers": {"fake": {"command": command}}
                 })),
             );
             let mut cfg = crate::test_support::loaded(&path, None);
@@ -597,11 +624,11 @@ mod tests {
                     server: "fake".into(),
                     program: server.command.program.clone(),
                     args: server.command.args.clone(),
-                    env: server.env.iter().map(|name| (**name).to_owned()).collect(),
                     tool: Some("env".into()),
                     arguments: Some(serde_json::Map::new()),
+                    load: None,
                     timeout: 60,
-                    output: None,
+                    store: None,
                 };
                 let executor = turn.executor("shell").unwrap();
                 let launch = executor.launch(&call);
@@ -618,14 +645,11 @@ mod tests {
                     ("VIRTUAL_ENV", format!("/{view}/venv")),
                     ("SSH_AUTH_SOCK", format!("/{view}/agent")),
                     ("LINEAR_API_KEY", format!("synthetic-server-{view}")),
+                    ("OPENAI_API_KEY", format!("synthetic-provider-{view}")),
+                    ("LH_TEST_TOKEN", format!("synthetic-tools-key-{view}")),
+                    ("http_proxy", "http://proxy.invalid:1".into()),
                 ] {
-                    assert_eq!(environment[name], value);
-                }
-                for stripped in ["OPENAI_API_KEY", "LH_TEST_TOKEN", "http_proxy"] {
-                    assert!(
-                        environment.get(stripped).is_none(),
-                        "{stripped}: {environment}"
-                    );
+                    assert_eq!(environment[name], value, "{name}");
                 }
             })
         }
@@ -805,8 +829,8 @@ mod tests {
             command: command.into(),
             shell: turn.shell.clone(),
             timeout: 60,
-            input: None,
-            output: None,
+            load: None,
+            store: None,
             view: false,
         })
     }
@@ -833,12 +857,12 @@ mod tests {
                         name,
                         profile,
                         prompt: prompt.into(),
-                        input: None,
+                        load: None,
                     };
                     let send = AgentCall {
                         tool_call_id: "agent".into(),
                         action,
-                        output: None,
+                        store: None,
                     };
                     let decided =
                         lh_engine::synthetic::decision(&engine, turn, &Request::Agent(send));

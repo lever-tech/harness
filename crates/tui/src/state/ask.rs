@@ -59,8 +59,8 @@ mod tests {
             command: "true".into(),
             shell: vec!["/bin/sh".into(), "-c".into()].try_into().unwrap(),
             timeout: 1,
-            input: None,
-            output: None,
+            load: None,
+            store: None,
             view: false,
         });
         let targets = |state: &State| {

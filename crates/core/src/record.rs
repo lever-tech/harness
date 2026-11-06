@@ -199,7 +199,8 @@ pub struct PolicyRecord {
     pub approval: Option<Approval>,
 }
 /// What an `mcp` call asks of which server: a list without a tool, a
-/// description without arguments, else a call.
+/// description without arguments, else a call, with `arguments` or the
+/// stored output that `load` names holding them.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct McpRecord {
@@ -208,7 +209,10 @@ pub struct McpRecord {
     pub tool: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arguments: Option<Map<String, Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load: Option<String>,
 }
+
 /// What a turn runs with and the request never carries: the session's name,
 /// the profile and explicit effort that answer, and the shell its commands
 /// run through once `/shell` changed it from the header's.

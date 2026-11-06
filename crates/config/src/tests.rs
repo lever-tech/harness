@@ -36,6 +36,7 @@ fn from_source(path: &Path, profile: Option<&str>, source: &str) -> Result<Confi
         shell: SHELL.to_owned(),
         mcp: MCP.to_owned(),
         agent: AGENT.to_owned(),
+        mounts: String::new(),
     };
     Config::parse(path, &[document], profile, |_| Ok(prompts))
 }
@@ -509,10 +510,6 @@ fn a_tool_pattern_is_a_name_or_a_start_and_a_star() {
     assert!(!start.matches("get") && !start.matches("forget_x"));
     let exact = pattern("get").unwrap();
     assert!(exact.matches("get") && !exact.matches("get_x"));
-    // Variable names: no digit first, no other characters.
-    let env = |text: &str| EnvName::try_from(text.to_owned()).is_ok();
-    assert!(env("A") && env("_1") && env("lower_Case9"));
-    assert!(!env("") && !env("1A") && !env("A=B") && !env("A B") && !env(&"A".repeat(129)));
 }
 
 #[test]

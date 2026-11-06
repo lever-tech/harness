@@ -86,6 +86,9 @@ pub struct File {
     pub resume: Option<Vec<PathBuf>>,
     pub tool_descriptions: ToolDescriptions,
     pub mcp_servers: BTreeMap<ServerName, McpServer>,
+    /// The directories `load` reads as `NAME/PATH`, each name 1 to 64 of
+    /// A-Z a-z 0-9 _ -.
+    pub mounts: BTreeMap<String, PathBuf>,
     pub policy: Policy,
     pub ca_file: Option<PathBuf>,
     pub allow_http: bool,
@@ -106,6 +109,17 @@ pub struct UiSettings {
     pub commands: Aliases,
     pub notify: bool,
     pub snippets: Vec<PathBuf>,
+}
+/// The mounts, each named as a server is: a name `load` can spell.
+fn mounts(mounts: Option<BTreeMap<String, PathBuf>>) -> Result<BTreeMap<String, PathBuf>> {
+    let mounts = mounts.unwrap_or_default();
+    match mounts
+        .keys()
+        .all(|name| lh_core::conversation::server_named(name))
+    {
+        true => Ok(mounts),
+        false => Err(Error::new("InvalidMountName").field("mounts")),
+    }
 }
 /// A field the merged layers must set: the default sets all but the
 /// endpoint and model.
@@ -129,6 +143,7 @@ impl File {
             resume: layer.resume.take(),
             tool_descriptions: layer.tool_descriptions.take().unwrap_or_default(),
             mcp_servers: layer.mcp_servers.take().unwrap_or_default(),
+            mounts: mounts(layer.mounts.take())?,
             policy: layer.policy.take().unwrap_or_default(),
             ca_file: layer.ca_file.take(),
             allow_http: layer.allow_http.unwrap_or_default(),
@@ -605,6 +620,7 @@ pub fn frame_with_tools(cfg: &Config, used_mcp: bool, used_agent: bool) -> Frame
         &cfg.prompts.shell,
         timeout,
         &profile.media,
+        &cfg.prompts.mounts,
     )];
     if !profile.mcp.is_empty() || used_mcp {
         let servers = profile.servers();
@@ -628,6 +644,7 @@ pub fn frame_with_tools(cfg: &Config, used_mcp: bool, used_agent: bool) -> Frame
         effort: cfg.reasoning_effort(),
         max_tokens: profile.max_tokens.map(|n| n.0),
         instructions: cfg.prompts.instructions.clone(),
+
         tools,
         extra_body: profile.extra_body.clone(),
         cache_ttl: profile.effective_cache_ttl(),

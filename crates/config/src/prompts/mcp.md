@@ -1,1 +1,1 @@
-Use the tools of an MCP server: `server` lists them, `tool` reads a tool's description and input, `arguments` calls it, with or without a describe. Calls in a reply run in order; `timeout` stops the call and restarts the server. Results read like a command's output.
+Use an MCP server's tools: `server` alone lists them; with `tool`, describes one; with `arguments` or `load`, calls it. Calls in a reply run in order.

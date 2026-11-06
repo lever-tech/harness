@@ -525,9 +525,9 @@ pub fn sticky_at(
 pub struct Call {
     pub id: String,
     pub command: String,
-    /// The saved output it reads as stdin, and the name its own gets.
-    pub input: Option<String>,
-    pub output: Option<String>,
+    /// What it loads as stdin, and the name its output is stored as.
+    pub load: Option<String>,
+    pub store: Option<String>,
     /// Stdout is a file for the model.
     pub view: bool,
     /// The tool: `shell`; `mcp`, whose `command` is its server, tool, and
@@ -544,8 +544,8 @@ impl Call {
         Self {
             id,
             command: "?".into(),
-            input: None,
-            output: None,
+            load: None,
+            store: None,
             view: false,
             tool: "shell",
             since,
@@ -1704,7 +1704,7 @@ impl Core {
                     RowKind::Call {
                         tool: CallTool::of(call.tool),
                         status: CallStatus::Running,
-                        artifact: call.output.clone(),
+                        artifact: call.store.clone(),
                     },
                     branch(line, index + 1 == count),
                 )
@@ -1847,7 +1847,7 @@ impl Core {
                 true => CallStatus::Attention,
                 false => CallStatus::Done,
             },
-            artifact: call.output.clone(),
+            artifact: call.store.clone(),
         };
         self.block_row(Spacing::Call, kind, branch(line, false));
         if let Some(group) = &mut self.group {
@@ -3020,16 +3020,16 @@ impl Core {
                     match call.tool(true, true, true) {
                         Ok(Tool::Shell(a)) => {
                             shown.command = a.command;
-                            (shown.input, shown.output, shown.view) = (a.input, a.output, a.view);
+                            (shown.load, shown.store, shown.view) = (a.load, a.store, a.view);
                         }
                         Ok(Tool::Mcp(a)) => {
                             shown.command = conversation::mcp_text(&a);
-                            shown.output = a.output;
+                            shown.store = a.store;
                             shown.tool = "mcp";
                         }
                         Ok(Tool::Agent(a)) => {
                             shown.command = conversation::agent_text(&a.action);
-                            shown.output = a.output;
+                            shown.store = a.store;
                             shown.tool = "agent";
                         }
                         Err(_) => {}
@@ -6191,7 +6191,7 @@ mod tests {
         let mut records = Vec::new();
         for (id, artifact, exit) in [("old-one", "tool-1.bin", 0), ("old-two", "tool-2.bin", 1)] {
             // A finished call row's target is the file its call saved.
-            let arguments = serde_json::json!({"command": "same", "output": artifact});
+            let arguments = serde_json::json!({"command": "same", "store": artifact});
             records.push(call(id, arguments.to_string()));
             let result = ToolResult {
                 artifact: Some(artifact.into()),

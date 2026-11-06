@@ -723,7 +723,7 @@ mod tests {
             bytes += line.len() as u64 + 1;
             (start, bytes)
         };
-        append(json!({"type":"session","version":15,"shell":["/bin/sh","-c"],"created_ms":7}));
+        append(json!({"type":"session","version":16,"shell":["/bin/sh","-c"],"created_ms":7}));
         append(
             json!({"type":"frame","endpoint":"http://127.0.0.1:1/model", "wire":"chat_completions",
             "model":"fixture","instructions":"private instructions", "tools":[],

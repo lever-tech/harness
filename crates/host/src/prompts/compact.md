@@ -25,6 +25,8 @@ paths, running processes, past attempts.
 
 ## Work
 What is done and how it was checked; what is unfinished and its next action.
+Name each stored output still needed: only its name can load it.
+
 A request you have answered is done.
 
 ## Lessons

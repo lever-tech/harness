@@ -376,7 +376,7 @@ impl Host for Turn<'_, '_, '_> {
     fn tool(&mut self, request: &Request, finished: Option<&str>) -> Result<Ran> {
         let started = match request {
             Request::Shell(call) => self.start_shell(call)?,
-            Request::Mcp(call) => Ok(self.start_mcp(call)?),
+            Request::Mcp(call) => self.start_mcp(call)?,
             Request::Agent(call) => self.start_child(call, finished)?,
         };
         let pending = match started {

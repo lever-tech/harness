@@ -732,8 +732,8 @@ pub(crate) mod tests {
         Call {
             id: id.into(),
             command: command.into(),
-            input: None,
-            output: out.map(Into::into),
+            load: None,
+            store: out.map(Into::into),
             view: false,
             tool,
             since: ui.clock.moment(),
@@ -2386,8 +2386,8 @@ pub(crate) mod tests {
             command: command.into(),
             shell: words(launcher),
             timeout: 1,
-            input: input.map(Into::into),
-            output: None,
+            load: input.map(Into::into),
+            store: None,
             view: false,
         })
     }

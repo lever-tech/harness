@@ -10,13 +10,15 @@ use crate::{
 use lh_config::{
     document::{Document, base, resolve},
     layer::DEFAULT,
-    prompts::{AGENT, INSTRUCTIONS, MCP, Prompts, SHELL},
+    prompts::{self, AGENT, INSTRUCTIONS, MCP, Prompts, SHELL},
     settings::{self, File, LIMIT},
 };
 use lh_core::conversation::PROMPT_LIMIT;
 use lh_core::error::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
+    io::Read,
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
     sync::Arc,
@@ -32,8 +34,8 @@ pub const RESUME: &str = include_str!("prompts/resume.md");
 #[derive(Clone)]
 pub struct Config {
     settings: settings::Config,
-    /// Host variables and fetched-key redaction shared with delegated children.
-    /// A shared runtime supplies the submitting view's variables.
+    /// The host's variables, which every child process gets whole. A shared
+    /// runtime supplies the submitting view's.
     pub variables: Arc<Variables>,
     /// The shell a new session from this configuration starts with, once a
     /// view chose it: the session's it came from, or what `view::start` ran
@@ -201,9 +203,55 @@ fn read_prompts(file: &File) -> Result<Prompts> {
         shell: tool(&tools.shell, SHELL)?,
         mcp: tool(&tools.mcp, MCP)?,
         agent: tool(&tools.agent, AGENT)?,
+        mounts: mounted(&file.mounts)?,
     };
     prompts.check()?;
     Ok(prompts)
+}
+/// Entries of a mount's directory scanned for skills: past it, the
+/// configuration is refused.
+const MOUNT_ENTRIES: usize = 4096;
+/// What the mounts add to the shell tool's description: every
+/// `MOUNT/DIR/SKILL.md` is a skill, which its front matter describes.
+fn mounted(mounts: &BTreeMap<String, PathBuf>) -> Result<String> {
+    let mut skills = Vec::new();
+    for (name, root) in mounts {
+        let mut found = Vec::new();
+        let mut scan = || -> Result<()> {
+            for (n, entry) in std::fs::read_dir(root)?.enumerate() {
+                if n == MOUNT_ENTRIES {
+                    return Err(Error::new("MountLimit"));
+                }
+                // A name `load` cannot spell holds no skill it could read.
+                let Ok(dir) = entry?.file_name().into_string() else {
+                    continue;
+                };
+                if root.join(&dir).join("SKILL.md").is_file() {
+                    found.push(dir);
+                }
+            }
+            Ok(())
+        };
+        scan().map_err(|error| error.field("mounts").path(root))?;
+        found.sort();
+        for dir in found {
+            let path = root.join(&dir).join("SKILL.md");
+            let read = || -> Result<(String, String)> {
+                let named = format!("{name}/{dir}/SKILL.md");
+                if lh_core::conversation::mounted(&named).is_none() {
+                    return Err(Error::new("InvalidSkill"));
+                }
+                let mut head = Vec::new();
+                (file::regular(&path)?)
+                    .take(prompts::SKILL_HEAD as u64)
+                    .read_to_end(&mut head)?;
+                Ok((named, prompts::description(&head)?))
+            };
+            skills.push(read().map_err(|error| error.field("mounts").path(&path))?);
+        }
+    }
+    let names: Vec<&str> = mounts.keys().map(String::as_str).collect();
+    prompts::mounted(&names, &skills).map_err(|error| error.field("mounts"))
 }
 /// The files at `paths`, joined byte for byte.
 fn prompt(paths: &[PathBuf], field: &'static str) -> Result<String> {
@@ -655,8 +703,8 @@ mod tests {
                 "ca_file": "roots.pem",
                 "mcp_servers": {"files": {
                     "command": ["./helpers/mcp", "--stdio"],
-                    "env": ["SYNTHETIC_HELPER"],
                     "timeout_s": 9
+
                 }},
                 "profiles": {
                     "parent": {
@@ -709,7 +757,6 @@ mod tests {
             let server = &a.mcp_servers["files"];
             assert_eq!(server.command.program, included.join("helpers/mcp"));
             assert_eq!(server.command.args, ["--stdio"]);
-            assert_eq!(&*server.env[0], "SYNTHETIC_HELPER");
             // An exported file keeps the deadline the server sets.
             assert_eq!(server.timeout_s.map(|own| own.0), Some(9), "{name}");
         }
@@ -1241,7 +1288,8 @@ profiles:
             report
         };
         // A program with a slash is the config's; one without, `PATH`'s.
-        let mut servers = json!({
+        let servers = json!({
+
             "files": {"command": ["./bin/files", "--root", "."]},
             "git_2": {"command": ["git-mcp"]},
         });
@@ -1274,8 +1322,8 @@ profiles:
                 "unknown field `deny`",
             ),
             (
-                json!({"a": {"command": ["x"], "env": ["A-B"]}}),
-                "InvalidEnvName",
+                json!({"a": {"command": ["x"], "env": ["A"]}}),
+                "unknown field `env`",
             ),
         ] {
             let report = head(load(&servers, json!([])), reason);
@@ -1307,8 +1355,7 @@ profiles:
         ] {
             head(load(&servers, json!([entry])), reason);
         }
-        // Entries for one server add up; `env` loads as written.
-        servers["files"]["env"] = json!(["LINEAR_API_KEY", "_X1"]);
+        // Entries for one server add up.
         let cfg = load(&servers, json!(["files get_*", "git_2", "files put"])).unwrap();
         let profile = &cfg.profile;
         assert_eq!(profile.servers(), ["files", "git_2"]);
@@ -1324,12 +1371,6 @@ profiles:
                 .iter()
                 .any(|(server, tool)| profile.shows(server, tool))
         );
-        let env: Vec<&str> = cfg.file.mcp_servers["files"]
-            .env
-            .iter()
-            .map(|name| &**name)
-            .collect();
-        assert_eq!(env, ["LINEAR_API_KEY", "_X1"]);
     }
 
     #[test]
@@ -1346,6 +1387,79 @@ profiles:
         assert_eq!(cloned.variables.as_slice()[0].1, bytes);
         cloned.variables = Arc::new(Variables::new(Vec::new()));
         assert_eq!(cfg.variables.as_slice().len(), 1);
+    }
+
+    #[test]
+    fn mounts_list_their_skills_and_refuse_what_they_cannot_bound() {
+        let (tmp, path) = dir(&Value::Null);
+        let root = tmp.path().join("skills");
+        let skill = |name: &str, text: &str| {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+            put(&root.join(name).join("SKILL.md"), text);
+        };
+        skill(
+            "b-review",
+            "---\nname: b-review\ndescription: >\n  Reviews a diff\n  for bugs.\n---\nBody.\n",
+        );
+        skill("a-plan", "---\r\ndescription: Plans.\r\n---\r\n");
+        // A directory without `SKILL.md`, or a file, is no skill.
+        std::fs::create_dir_all(root.join("notes")).unwrap();
+        put(&root.join("README.md"), "not a skill");
+        let mut file = profile(json!({}));
+        file["mounts"] = json!({"skills": "skills", "notes": "skills/notes"});
+        put(&path, &file);
+        let cfg = Config::load(&path, None).unwrap();
+        assert_eq!(cfg.file.mounts["skills"], root);
+        let mounted = "Mounts for `load` as MOUNT/PATH: notes, skills.\n\
+            Skills (load the file before a task it covers):\n\
+            - skills/a-plan/SKILL.md: Plans.\n\
+            - skills/b-review/SKILL.md: Reviews a diff for bugs.";
+        assert_eq!(cfg.prompts.mounts, mounted);
+        let shell = &frame(&cfg, &[]).tools[0];
+        let text = shell["description"].as_str().unwrap();
+        assert!(text.contains(&format!("\n\n{mounted}\n\n")), "{text}");
+        // Without mounts, the description is the built-in one.
+        let plain = Config::load(&path, None).map(|mut cfg| {
+            cfg.prompts.mounts.clear();
+            frame(&cfg, &[]).tools[0].clone()
+        });
+        assert!(!plain.unwrap()["description"].to_string().contains("Mounts"));
+        let mut refused = |mounts: Value, name: &str, text: &str| {
+            file["mounts"] = mounts;
+            put(&path, &file);
+            let error = fails(Config::load(&path, None), name, text);
+            assert!(error.report(false).contains("field `mounts`"), "{error}");
+        };
+        refused(json!({"a b": "skills"}), "InvalidMountName", "");
+        refused(json!({"gone": "gone"}), "FileNotFound", "gone");
+        // A `SKILL.md` that describes nothing, or too much, is refused.
+        skill("c-bare", "Just a body.\n");
+        refused(json!({"skills": "skills"}), "InvalidSkill", "c-bare");
+        let long = format!("---\ndescription: {}\n---\n", "d".repeat(1025));
+        skill("c-bare", &long);
+        refused(json!({"skills": "skills"}), "InvalidSkill", "c-bare");
+        // Only its first 8 KiB are read for the front matter.
+        let deep = format!("---\ndescription: D.\nx: {}\n---\n", "x".repeat(8 * 1024));
+        skill("c-bare", &deep);
+        refused(json!({"skills": "skills"}), "InvalidSkill", "c-bare");
+
+        std::fs::remove_dir_all(root.join("c-bare")).unwrap();
+        // Past 64 KiB of listing, or 4096 entries, nothing is left out: the
+        // configuration is refused.
+        let wide = tmp.path().join("wide");
+        for n in 0..64 {
+            let dir = wide.join(format!("s{n:02}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let text = format!("---\ndescription: {}\n---\n", "w".repeat(1024));
+            put(&dir.join("SKILL.md"), text);
+        }
+        refused(json!({"wide": "wide"}), "SkillLimit", "");
+        let many = tmp.path().join("many");
+        std::fs::create_dir_all(&many).unwrap();
+        for n in 0..=MOUNT_ENTRIES {
+            std::fs::File::create(many.join(n.to_string())).unwrap();
+        }
+        refused(json!({"many": "many"}), "MountLimit", "many");
     }
 
     #[test]

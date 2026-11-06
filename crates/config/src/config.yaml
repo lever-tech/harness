@@ -100,6 +100,10 @@ profiles:
 # A bare $ lists names; a partial name completes before another Tab expands it.
 # $./FILE, $~/FILE, and $/FILE insert a file's text and never run it.
 snippets: []
+# Directories the model reads with `load` as NAME/PATH, e.g.
+# {skills: skills}; each DIR/SKILL.md in one is a skill its description lists.
+# mounts: {}
+
 # A profile may list the profiles its model may start as children with
 # the agent tool, e.g. agents: [claude]; at most this many run at once.
 max_running_agents: 4

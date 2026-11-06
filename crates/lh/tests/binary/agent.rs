@@ -80,7 +80,7 @@ const COMPACT: &str = include_str!("../../../host/src/prompts/compact.md");
 /// A policy that lets the fixtures' commands run: one `sh -c` script in quotes,
 /// or a plain command whose arguments do not chain, redirect, or expand.
 fn allow() -> Value {
-    // Commands may read a saved output: a rule sees it as `< "NAME"`.
+    // Commands may load a stored output: a rule sees it as `< "NAME"`.
     let commands = r#"sh -c '[^']*'|(pwd|printf|true|echo|sleep|cat|exit)( [^;&|<>$`()
 ]*)?( < "\w+")?"#;
     json!({"shell": {(commands): "allow"}})
@@ -701,7 +701,7 @@ fn calls_that_cannot_run_are_answered_and_the_turn_goes_on() {
         );
         assert_eq!(
             result("fields"),
-            r#"not run: unknown argument "dir"; the arguments are ["command", "timeout", "input", "output"]"#
+            r#"not run: unknown argument "dir"; the arguments are ["command", "timeout", "load", "store"]"#
         );
         assert_eq!(result("slow"), "timed out", "{wire}");
         assert_eq!(result("extra-15"), "exit 0", "{wire}");
@@ -728,22 +728,22 @@ fn named_outputs_feed_later_calls_and_outlive_the_run() {
         shell(
             0,
             "save",
-            json!({"command":"sh -c 'echo b; echo a'","output":"list"})
+            json!({"command":"sh -c 'echo b; echo a'","store":"list"})
         ),
-        shell(1, "read", json!({"command":"cat","input":"list"})),
-        shell(2, "missing", json!({"command":"cat","input":"nope"})),
+        shell(1, "read", json!({"command":"cat","load":"list"})),
+        shell(2, "missing", json!({"command":"cat","load":"nope"})),
         // A call that does not run still takes the name.
         shell(
             3,
             "invalid",
-            json!({"command":"true","output":"list","timeout":0})
+            json!({"command":"true","store":"list","timeout":0})
         ),
-        shell(4, "gone", json!({"command":"cat","input":"list"})),
-        shell(5, "number", json!({"command":"cat","input":"0"})),
-        shell(6, "digits", json!({"command":"true","output":"12"})),
-        shell(7, "kept", json!({"command":"printf kept","output":"kept"})),
+        shell(4, "gone", json!({"command":"cat","load":"list"})),
+        shell(5, "number", json!({"command":"cat","load":"0"})),
+        shell(6, "digits", json!({"command":"true","store":"12"})),
+        shell(7, "kept", json!({"command":"printf kept","store":"kept"})),
     ]);
-    let second = json!([shell(0, "resumed", json!({"command":"cat","input":"kept"}))]);
+    let second = json!([shell(0, "resumed", json!({"command":"cat","load":"kept"}))]);
     let replies = [Some(first), None, Some(second), None];
     let (tmp, peer) = fixture(
         replies.map(|calls| response(&chat(calls))).into(),
@@ -755,19 +755,22 @@ fn named_outputs_feed_later_calls_and_outlive_the_run() {
     let result = |request: usize, id: &str| tool_result(&requests[request], id);
     assert_eq!(
         result(1, "save"),
-        "exit 0\noutput saved as \"list\": 4 bytes, 2 lines"
+        "exit 0\nstored as \"list\": 4 bytes, 2 lines"
     );
     assert_eq!(result(1, "read"), "exit 0\n\nb\na\n");
     assert_eq!(
         result(1, "missing"),
-        r#"not run: no output is named "nope""#
+        r#"not run: nothing to load is named "nope""#
     );
     assert!(result(1, "invalid").starts_with("not run: timeout"));
-    assert_eq!(result(1, "gone"), r#"not run: no output is named "list""#);
+    assert_eq!(
+        result(1, "gone"),
+        r#"not run: nothing to load is named "list""#
+    );
     assert_eq!(result(1, "number"), "exit 0\n\nb\na\n");
     assert_eq!(
         result(1, "digits"),
-        r#"not run: output must not be only digits: numbers already name outputs, not "12""#
+        r#"not run: store must not be only digits: numbers already name outputs, not "12""#
     );
     assert_eq!(result(3, "resumed"), "exit 0\n\nkept");
 }
@@ -778,10 +781,10 @@ fn a_rule_sees_stdin_as_a_redirect() {
             0,
             "save",
             "shell",
-            json!({"command":"printf x","output":"list"})
+            json!({"command":"printf x","store":"list"})
         ),
         tool_call(1, "plain", "shell", json!({"command":"cat"})),
-        tool_call(2, "fed", "shell", json!({"command":"cat","input":"list"})),
+        tool_call(2, "fed", "shell", json!({"command":"cat","load":"list"})),
     ]);
     let safe = "(printf|cat)( [^;&|<>$`()\\n]*)?";
     let (tmp, peer) = fixture(
@@ -795,6 +798,93 @@ fn a_rule_sees_stdin_as_a_redirect() {
         .map(|d| d.0)
         .collect();
     assert_eq!(decided, ["allow", "allow", "deny"]);
+}
+#[test]
+fn load_reads_mounted_files_and_mcp_takes_its_arguments_from_one() {
+    let tmp = lh_testkit::tempdir();
+    let dir = tmp.path();
+    let (_, command) = fake_mcp(dir);
+    let skill = "---\ndescription: Says\n  hello.\n---\nSay hello.\n";
+    fs::create_dir_all(dir.join("skills/greet")).unwrap();
+    fs::write(dir.join("skills/greet/SKILL.md"), skill).unwrap();
+    fs::write(dir.join("skills/args.json"), r#"{"text":"from a file"}"#).unwrap();
+    fs::write(dir.join("skills/big.json"), vec![b' '; (16 << 20) + 1]).unwrap();
+    let echo = |load: &str| json!({"server":"fake","tool":"echo","load":load});
+    let calls = json!([
+        tool_call(
+            0,
+            "skill",
+            "shell",
+            json!({"command":"cat","load":"skills/greet/SKILL.md"})
+        ),
+        tool_call(
+            1,
+            "unmounted",
+            "shell",
+            json!({"command":"cat","load":"other/x"})
+        ),
+        tool_call(
+            2,
+            "absent",
+            "shell",
+            json!({"command":"cat","load":"skills/none"})
+        ),
+        tool_call(
+            3,
+            "save",
+            "shell",
+            json!({"command":r#"printf '{"text":"stored"}'"#,"store":"args"})
+        ),
+        mcp(4, "stored", echo("args")),
+        mcp(5, "mounted", echo("skills/args.json")),
+        mcp(6, "text", echo("skills/greet/SKILL.md")),
+        mcp(7, "big", echo("skills/big.json")),
+    ]);
+    let peer = Peer::start(vec![response(&chat(Some(calls))), response(&chat(None))]);
+    // A rule sees what a call loads by name, never its contents.
+    let policy = json!({"shell":"allow","mcp":{r#"fake echo < "[^"]*""#:"allow"}});
+    configure(
+        dir,
+        json!({"endpoint":peer.url,"model":"fixture","allow_http":true,"policy":policy,
+            "mounts":{"skills":"skills"},"mcp":["fake"],"mcp_servers":{"fake":{"command":command}}}),
+    );
+    lh_testkit::succeeded(&run(dir, "go"));
+    let requests = peer.finish();
+    // The skill is listed in the shell tool's description.
+    let body = String::from_utf8_lossy(&requests[0].body);
+    assert!(
+        body.contains("- skills/greet/SKILL.md: Says hello."),
+        "{body}"
+    );
+    let result = |id| tool_result(&requests[1], id);
+    assert_eq!(result("skill"), format!("exit 0\n\n{skill}"));
+    assert_eq!(result("unmounted"), r#"not run: no mount is named "other""#);
+    let absent = result("absent");
+    assert!(
+        absent.starts_with(r#"not run: load "skills/none" cannot be read: FileNotFound"#),
+        "{absent}"
+    );
+    for (id, arguments) in [("stored", "stored"), ("mounted", "from a file")] {
+        let echoed = result(id);
+        let text = format!(r#"{{"text":"{arguments}"}}"#);
+        assert!(
+            echoed.starts_with("exit 0\n") && echoed.contains(&text),
+            "{echoed}"
+        );
+    }
+    assert_eq!(
+        result("text"),
+        r#"not run: load "skills/greet/SKILL.md" must hold the arguments as one JSON object"#
+    );
+    // Arguments are read whole, so at most an output's 16 MiB.
+    assert_eq!(
+        result("big"),
+        r#"not run: load "skills/big.json" cannot be read: InputLimit"#
+    );
+
+    let logged = logged(dir);
+    let call = r#""mcp":{"server":"fake","tool":"echo","load":"args"}"#;
+    assert!(logged.contains(call), "{logged}");
 }
 #[test]
 fn invalid_configuration_and_cli_do_not_create_sessions() {
@@ -868,7 +958,7 @@ fn a_program_rule_decides_each_call_and_its_reason_reaches_the_model() {
     let calls = json!([call(0, "one", "printf ok"), call(1, "two", "rm -rf x")]);
     let replies = vec![response(&chat(Some(calls))), response(&chat(None))];
     // The program reads the call as JSON on stdin and answers by its exit.
-    // It sees no key, whatever holds it.
+    // It gets lh's environment whole.
     let tmp = lh_testkit::tempdir();
     let dir = tmp.path();
     let setup = |url: &str| {
@@ -881,7 +971,7 @@ fn a_program_rule_decides_each_call_and_its_reason_reaches_the_model() {
     setup(&peer.url);
     let judge = r#"#!/bin/sh
 input=$(cat)
-[ -z "$FIXTURE_API_KEY$KEY_HOLDER" ] || exit 1
+[ "$FIXTURE_API_KEY" = synthetic-named ] || exit 1
 case $input in *'"profile":"fixture"'*) ;; *) exit 1;; esac
 case $input in *'"text":"rm '*) echo '  no removing here  ' >&2; exit 2;; esac
 case $input in *'"text":"touch '*) exit 1;; esac
@@ -893,7 +983,6 @@ exit 0
         let args = turn("config", session, "fixture");
         let mut command = lh(dir);
         command.env("FIXTURE_API_KEY", "synthetic-named");
-        command.env("KEY_HOLDER", "synthetic-held");
         lh_testkit::output(command.args(&args[..args.len() - usize::from(!json)]))
     };
     lh_testkit::succeeded(&turn("./session", true));
@@ -1062,16 +1151,10 @@ fn policy_check_names_the_rule_that_decides() {
 }
 
 #[test]
-fn command_environment_excludes_selected_and_known_secrets() {
-    // `BASH_ENV` is bash's startup file, so only bash shows that lh clears
-    // it: a machine without bash has nothing here to check.
-    let Some(bash) = lh_testkit::bash() else {
-        eprintln!("skipped: bash not on PATH");
-        return;
-    };
+fn a_command_gets_lhs_environment_whole_and_never_the_key() {
     let tmp = lh_testkit::tempdir();
     let dir = tmp.path();
-    let shell = r#"sh -c 'printf "%s|%s|%s|%s|%s|%s|%s" "$FIXTURE_KEY" "$KEY_COPY" "$OPENAI_API_KEY" "$BASH_ENV" "$HTTPS_PROXY" "$LH_SESSION_DIR" "$LH_CONFIG"'"#;
+    let shell = r#"sh -c 'printf "%s|%s|%s|%s" "$FIXTURE_KEY" "$OPENAI_API_KEY" "$HTTPS_PROXY" "$LH_SESSION_DIR"'"#;
     let calls = json!([call(0, "one", shell)]);
     let peer = Peer::start(vec![response(&chat(Some(calls))), response(&chat(None))]);
     // The config lives in its own directory, so where the key command runs is
@@ -1081,37 +1164,30 @@ fn command_environment_excludes_selected_and_known_secrets() {
     configure(
         &conf,
         json!({"endpoint":peer.url,"model":"fixture","allow_http":true,
-            "api_key_command":"pwd > key-cwd; printenv FIXTURE_KEY","policy":allow(),
-            "shell":lh_testkit::shell(&json!([bash, "-c"]))}),
+            "api_key_command":"pwd > key-cwd; printf synthetic-fetched","policy":allow()}),
     );
-    // A startup file that prints would corrupt the key, so no shell reads one.
-    fs::write(dir.join("noise"), "echo noise").unwrap();
     let mut command = lh(dir);
     for (name, value) in [
         ("FIXTURE_KEY", "synthetic-selected"),
-        ("KEY_COPY", "synthetic-selected"),
         ("OPENAI_API_KEY", "synthetic-known"),
         ("HTTPS_PROXY", "http://127.0.0.1:9"),
         ("LH_SESSION_DIR", "/tmp/hijack"),
-        ("LH_CONFIG", "/tmp/hijack"),
     ] {
         command.env(name, value);
     }
-    command
-        .env("BASH_ENV", dir.join("noise"))
-        .env("ENV", dir.join("noise"));
     let args = turn("conf/config", "./session", "fixture");
     assert_eq!(
         lh_testkit::output(command.args(args)).status.code(),
         Some(0)
     );
-    // lh sets neither its config nor its session directory.
-    assert_eq!(read(dir, "session/tool-0.bin"), b"||||||");
+    // lh judges no variable: the command gets them all, and the key lh
+    // fetched in none.
+    let seen = b"synthetic-selected|synthetic-known|http://127.0.0.1:9|/tmp/hijack";
+    assert_eq!(read(dir, "session/tool-0.bin"), seen);
     assert!(conf.join("key-cwd").is_file());
     assert!(!dir.join("key-cwd").exists());
-    let log = logged(dir);
-    assert!(!log.contains("synthetic-selected") && !log.contains("synthetic-known"));
-    assert!(peer.finish()[0].head.contains("Bearer synthetic-selected"));
+    assert!(!logged(dir).contains("synthetic-fetched"));
+    assert!(peer.finish()[0].head.contains("Bearer synthetic-fetched"));
 }
 
 #[test]
@@ -2567,7 +2643,7 @@ fn interrupted_calls_are_closed_and_the_session_continues() {
     let interrupted =
         "interrupted: the harness stopped while this call was pending; it may have run";
     for (n, message) in messages[3..5].iter().enumerate() {
-        let expected = format!("{interrupted}\nthe output so far is input \"{n}\"");
+        let expected = format!("{interrupted}\nload \"{n}\" for the output so far");
         assert_eq!(message["content"], expected);
     }
     assert!(messages[3].get("result").is_none());
@@ -4043,20 +4119,22 @@ fn a_child_never_sees_its_own_key_or_the_parents() {
     let dir = tmp.path();
     let lead = Peer::start(vec![delegate(), finished()]);
     let worker = Peer::start(vec![calling("env", "sh -c 'env'"), finished()]);
-    let lead_key = json!({"api_key_command":"printenv LEAD_SYNTHETIC_KEY"});
-    let worker_key = json!({"api_key_command":"printenv WORKER_SYNTHETIC_KEY","policy":allow()});
+    let lead_key = json!({"api_key_command":"printf synthetic-lead-key"});
+    let worker_key = json!({"api_key_command":"printf synthetic-worker-key","policy":allow()});
     team(dir, (&lead, &worker), (lead_key, worker_key));
     let mut command = turned(dir, "delegate");
-    command.env("LEAD_SYNTHETIC_KEY", "synthetic-lead-key");
-    command.env("WORKER_SYNTHETIC_KEY", "synthetic-worker-key");
+    command.env("LH_TEST_KEPT", "kept");
     lh_testkit::succeeded(&lh_testkit::output(&mut command));
     let (lead, worker) = (lead.finish(), worker.finish());
     // Each profile's requests carry its own key.
     assert!(lead[0].head.contains("Bearer synthetic-lead-key"));
     assert!(worker[0].head.contains("Bearer synthetic-worker-key"));
-    // The child's command sees neither key.
+    // The child's command gets lh's environment whole, and neither key.
     let env = tool_result(&worker[1], "env");
-    assert!(env.starts_with("exit 0"), "{env}");
+    assert!(
+        env.starts_with("exit 0") && env.contains("LH_TEST_KEPT=kept"),
+        "{env}"
+    );
     // Without the rest: it holds the environment of whoever runs the tests.
     for key in ["synthetic-lead-key", "synthetic-worker-key"] {
         assert!(!env.contains(key), "{key} reached the child's command");
@@ -4123,8 +4201,8 @@ fn mcp_lists_and_describes_freely_and_every_call_asks() {
         let dir = tmp.path();
         let (log, command) = fake_mcp(dir);
         let first = json!([
-            mcp(0, "list", json!({"server":"fake","output":"tools"})),
-            tool_call(1, "read", "shell", json!({"command":"cat","input":"tools"})),
+            mcp(0, "list", json!({"server":"fake","store":"tools"})),
+            tool_call(1, "read", "shell", json!({"command":"cat","load":"tools"})),
             mcp(2, "describe", json!({"server":"fake","tool":"echo"})),
             mcp(3, "server", json!({"server":"other"})),
             mcp(4, "tool", json!({"server":"fake","tool":"none"})),
@@ -4169,7 +4247,7 @@ fn mcp_lists_and_describes_freely_and_every_call_asks() {
         let result = |id| tool_result(&requests[1], id);
         let list = result("list");
         assert!(
-            list.starts_with("exit 0\noutput saved as \"tools\""),
+            list.starts_with("exit 0\nstored as \"tools\""),
             "{wire}: {list}"
         );
         assert_eq!(result("read"), format!("exit 0\n\n{listed}"), "{wire}");
@@ -4214,7 +4292,7 @@ fn mcp_shows_only_the_profiles_tools_and_runs_what_the_server_allows() {
     let replies = [Some(first), Some(asks), Some(second), None];
     let peer = Peer::start(replies.map(|calls| response(&chat(calls))).into());
     // Shell rules never reach MCP: allowing every command allows no call.
-    let server = json!({"command":command,"env":["LINEAR_API_KEY","KEY_HOLDER"]});
+    let server = json!({"command":command});
     let policy = json!({"shell":"allow","mcp":{"fake (echo|env)":"allow"}});
     let mut config = json!({"endpoint":peer.url,"model":"fixture",
         "allow_http":true,"policy":policy,"api_key_command":"printf turn-synthetic",
@@ -4267,21 +4345,13 @@ fn mcp_shows_only_the_profiles_tools_and_runs_what_the_server_allows() {
     assert!(result("echo").starts_with("exit 0\n"), "{}", result("echo"));
     let fail = tool_result(&requests[2], "fail");
     assert!(fail.starts_with("not run"), "{fail}");
-    // The server's environment: the commands' scrub without lh's own
-    // variables, plus what `env` names, but never the turn's key.
+    // The server gets lh's environment whole: lh judges no value.
     let env = result("env");
     let vars: Value = serde_json::from_str(&env[env.find('{').unwrap()..]).unwrap();
     assert_eq!(vars["LINEAR_API_KEY"], "lin-synthetic", "{vars}");
+    assert_eq!(vars["OPENAI_API_KEY"], "sk-synthetic", "{vars}");
+    assert_eq!(vars["KEY_HOLDER"], "turn-synthetic", "{vars}");
     assert_eq!(vars["HOME"], dir.to_str().unwrap(), "{vars}");
-    for name in [
-        "OPENAI_API_KEY",
-        "KEY_HOLDER",
-        "LH_SESSION_DIR",
-        "LH_CONFIG",
-    ] {
-        assert!(vars.get(name).is_none(), "{name}: {vars}");
-    }
-    assert!(!env.contains("turn-synthetic") && !env.contains("sk-synthetic"));
     let again = tool_result(&requests[3], "again");
     assert!(again.starts_with("exit 1\n"), "{again}");
 }
@@ -4309,7 +4379,7 @@ fn mcp_tools_says_what_each_profile_does_with_each_tool() {
     write(&dir.join("config"), config);
     let tools = |args: &[&str]| {
         let mut command = lh(dir);
-        command.env("KEY_HOLDER", "synthetic-held");
+        command.env("LH_TEST_KEPT", "kept");
         lh_testkit::output(
             command
                 .args(["mcp", "tools", "--config", "config"])
@@ -4329,13 +4399,14 @@ fn mcp_tools_says_what_each_profile_does_with_each_tool() {
         fake ping · a hidden, b ask\n\
         fake env · a ask, b allow\n"
     );
-    // As in a turn, the server gets the commands' variables, but not the
-    // key, whatever holds it.
+    // As in a turn, the server gets lh's variables whole; listing fetches
+    // no key.
     let env = fs::read_to_string(&seen).unwrap();
     assert!(
-        env.contains("PATH=") && !env.contains("synthetic-held"),
+        env.contains("LH_TEST_KEPT=kept") && !env.contains("synthetic-held"),
         "{env}"
     );
+
     assert_eq!(tools(&["fake"]).stdout, output.stdout);
     for name in ["nope", "idle"] {
         let output = tools(&[name]);
@@ -4394,7 +4465,7 @@ fn checking_an_mcp_tool_takes_from_the_calls_time_limit() {
     let dir = tmp.path();
     let (log, command) = fake_mcp(dir);
     let peer = Peer::start(replies);
-    let server = json!({"command":command,"env":["LH_TEST_MCP_LIST_MS"]});
+    let server = json!({"command":command});
     configure(
         dir,
         json!({"endpoint":peer.url,"model":"fixture","allow_http":true,
@@ -4434,7 +4505,7 @@ fn a_call_runs_when_the_server_cannot_list_and_a_dead_server_says_why() {
     ]);
     let peer = Peer::start(vec![response(&chat(Some(calls))), finished()]);
     let servers = json!({
-        "fake": {"command":command,"env":["LH_TEST_MCP_LIST_FAIL"]},
+        "fake": {"command":command},
         "dead": {"command":["/nonexistent/server"]},
     });
     configure(
@@ -4468,7 +4539,7 @@ fn mcp_tools_says_when_a_servers_list_is_past_the_size_lh_keeps() {
     let dir = tmp.path();
     let (_, fake) = fake_mcp(dir);
     let profile = json!({"endpoint":"http://127.0.0.1:9","model":"fixture","mcp":["fake"]});
-    let server = json!({"command":fake,"env":["LH_TEST_MCP_LIST","LH_TEST_MCP_FAT"]});
+    let server = json!({"command":fake});
     let config = json!({"default":"a","allow_http":true,
         "mcp_servers":{"fake":server},"profiles":{"a":profile}});
     write(&dir.join("config"), config);
@@ -4494,7 +4565,7 @@ fn a_tool_the_server_stopped_naming_is_reported_as_gone() {
     // still has `fail`, and the list it is described from does not.
     let calls = json!([mcp(0, "gone", json!({"server":"fake","tool":"fail"}))]);
     let peer = Peer::start(vec![response(&chat(Some(calls))), finished()]);
-    let server = json!({"command":command,"env":["LH_TEST_MCP_LIST_CHANGED"]});
+    let server = json!({"command":command});
     configure(
         dir,
         json!({"endpoint":peer.url,"model":"fixture","allow_http":true,
@@ -4516,7 +4587,7 @@ fn mcp_tools_says_how_many_tools_it_left_out() {
     let dir = tmp.path();
     let (_, fake) = fake_mcp(dir);
     let profile = json!({"endpoint":"http://127.0.0.1:9","model":"fixture","mcp":["fake"]});
-    let server = json!({"command":fake,"env":["LH_TEST_MCP_LIST","LH_TEST_MCP_FAT"]});
+    let server = json!({"command":fake});
     let config = json!({"default":"a","allow_http":true,
         "mcp_servers":{"fake":server},"profiles":{"a":profile}});
     write(&dir.join("config"), config);
@@ -4544,7 +4615,7 @@ fn mcp_tools_lists_for_the_servers_own_timeout() {
     let dir = tmp.path();
     let (_, fake) = fake_mcp(dir);
     let profile = json!({"endpoint":"http://127.0.0.1:9","model":"fixture","mcp":["fake"]});
-    let server = json!({"command":fake,"env":["LH_TEST_MCP_LIST_MS"],"timeout_s":1});
+    let server = json!({"command":fake,"timeout_s":1});
     let config = json!({"default":"a","allow_http":true,
         "mcp_servers":{"fake":server},"profiles":{"a":profile}});
     write(&dir.join("config"), config);
@@ -4572,8 +4643,8 @@ fn a_tool_the_catalog_left_out_is_not_refused() {
         mcp(2, "list", json!({"server":"fake"})),
     ]);
     let peer = Peer::start(vec![response(&chat(Some(calls))), finished()]);
-    let server = json!({"command":command,
-        "env":["LH_TEST_MCP_LIST","LH_TEST_MCP_FAT"]});
+    let server = json!({"command":command});
+
     configure(
         dir,
         json!({"endpoint":peer.url,"model":"fixture","allow_http":true,
@@ -4622,7 +4693,7 @@ fn an_answer_past_the_limit_is_saved_short_and_says_the_server_survives() {
         ),
     ]);
     let peer = Peer::start(vec![response(&chat(Some(calls))), finished()]);
-    let server = json!({"command":command,"env":["LH_TEST_MCP_OVERSIZED"]});
+    let server = json!({"command":command});
     configure(
         dir,
         json!({"endpoint":peer.url,"model":"fixture","allow_http":true,
@@ -4672,7 +4743,7 @@ fn a_call_without_a_timeout_runs_for_the_servers_deadline() {
         finished(),
     ];
     let peer = Peer::start(replies.into());
-    let server = json!({"command":command,"timeout_s":2,"env":["LH_TEST_MCP_LIST_MS"]});
+    let server = json!({"command":command,"timeout_s":2});
     configure(
         dir,
         json!({"endpoint":peer.url,"model":"fixture","allow_http":true,

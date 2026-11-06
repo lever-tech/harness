@@ -185,7 +185,6 @@ in the prompt to edit.
 mcp_servers:
   github:
     command: [npx, -y, "@modelcontextprotocol/server-github"]
-    env: [GITHUB_TOKEN]
 profiles:
   claude:
     mcp: [github, "files read_*"]
@@ -193,15 +192,41 @@ profiles:
 
 A server name is 1 to 64 of `A-Z a-z 0-9 _ -`. `command` is `[PROGRAM,
 ARG...]`, never empty, and starts in the config's directory, not the shell's:
-a server that works on a project names it in its arguments. `env` names
-variables the server gets even where commands would not: 1 to 128 of
-`A-Z a-z 0-9 _`, never starting with a digit. `timeout_s` is the deadline of
+a server that works on a project names it in its arguments. `timeout_s` is the deadline of
 an `mcp` request that names no `timeout`, or of `lh mcp tools`' listing, in seconds from
 1 to 1800; without it, the profile's `command_timeout_s` decides. A server whose
 call times out is stopped and started again on the next call, so a tool may be
 interrupted.
 A tool pattern is a tool name of 1 to 128 of `A-Z a-z 0-9 _ . -`, or a start
 ending in `*`.
+
+## Mounts
+
+```yaml
+mounts:
+  skills: skills   # the config's directory's skills
+policy:
+  shell:
+    'cat < "skills/[^"]*"': allow
+```
+
+A mount gives `load`, on `shell`, `mcp` and `agent`, a directory to read as
+`MOUNT/PATH`, such as `skills/review/SKILL.md`: a name of 1 to 64 of
+`A-Z a-z 0-9 _ -`, then names of files and directories under it, none `.` or
+`..`. A relative directory is the config's. Links are followed
+, so a link inside a mount reaches what it names.
+`load` on `mcp` takes what it names as the call's arguments: one JSON object
+of at most 16 MiB.
+
+Every `MOUNT/DIR/SKILL.md` is a skill: its YAML front matter's `description`,
+on one line of at most 1024 characters, follows its path in the shell tool's
+description, after the mounts' names. A mount scans at most 4096 entries, and
+what the mounts add holds at most 64 KiB; past either, or with a `SKILL.md`
+that describes nothing, the configuration is refused. A session keeps what
+its configuration listed.
+
+Every process lh starts (commands, servers, policy programs, snippets) gets
+the variables of the `lh` that starts it.
 
 ## Policy
 
@@ -217,7 +242,8 @@ policy:
 
 - Each key is a [regex-lite](https://docs.rs/regex-lite) regex that must match
   a call's whole text: the command, `SERVER TOOL`, or the child's profile. A
-  command that reads a saved output is checked as `COMMAND < "NAME"`. Listing
+  call that loads `NAME` is checked as `COMMAND < "NAME"`, or
+  `SERVER TOOL < "NAME"`, never by what `NAME` holds. Listing
   a server's tools is checked as `SERVER`, and describing or calling one as
   `SERVER TOOL`; a list or a describe that no `mcp` rule matches runs
   unasked, so a rule that matches them decides them.
@@ -227,7 +253,8 @@ policy:
 - A rule's value is `allow`, `ask`, `deny`, or a program as `[PROGRAM,
   ARG...]`. The program gets the call as JSON on its stdin (`tool`, `text`,
   `profile`, the session's `shell`, and per call `arguments`,
-  `input`, or a child's `name` and `prompt`), with only its own variables;
+  `load`, or a child's `name` and `prompt`);
+
   exit 0 allows, exit 2 denies and the start of its stderr is the reason,
   anything else asks. It has 10 seconds.
 - One action in place of the map is every call: `"shell": allow`. A tool the

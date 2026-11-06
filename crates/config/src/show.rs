@@ -157,6 +157,11 @@ fn resolved(name: &str, layer: &Layer) -> Option<String> {
         "compact" => layer.compact.as_ref().map(paths),
         "resume" => layer.resume.as_ref().map(paths),
         "snippets" => layer.snippets.as_ref().map(paths),
+        "mounts" => layer
+            .mounts
+            .as_ref()
+            .map(|mounts| json!(mounts).to_string()),
+
         "ca_file" => layer
             .ca_file
             .as_ref()
@@ -178,8 +183,8 @@ fn resolved(name: &str, layer: &Layer) -> Option<String> {
             let servers: BTreeMap<&str, Value> = servers
                 .iter()
                 .map(|(name, server)| {
-                    let env: Vec<&str> = server.env.iter().map(|name| &**name).collect();
-                    let mut shown = json!({"command": server.command.words(), "env": env});
+                    let mut shown = json!({"command": server.command.words()});
+
                     // A deadline the file sets is part of what applies.
                     if let Some(timeout) = server.timeout_s {
                         shown["timeout_s"] = json!(timeout.0);

@@ -995,8 +995,8 @@ fn linked_child_keeps_one_actual_mcp_process_across_turns_and_views_then_reaps_i
         team(tmp.path(), &lead, &worker, json!({"mcp":"allow"}));
         let (config, mut value) = config_file(tmp.path());
         value["profiles"]["worker"]["mcp"] = json!(["fake echo"]);
-        value["mcp_servers"] = json!({"fake":{"command":command,
-            "env":["LH_SHARED_MCP_LIFETIME"]}});
+        value["mcp_servers"] = json!({"fake":{"command":command}});
+
         write(&config, value);
         let env = [("LH_SHARED_MCP_LIFETIME", socket.to_str().unwrap())];
         let mut a = Pty::with_env(tmp.path(), &[], &env);
