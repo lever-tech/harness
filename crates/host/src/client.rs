@@ -843,7 +843,7 @@ impl Client {
             WATCH + WAIT,
         );
         if reply.is_err() {
-            *slot = None;
+            self.drop_watch(&mut slot);
         }
         let Reply::Changed { version, status } = reply? else {
             return Err(Error::new(Error::RUNTIME_PROTOCOL));
@@ -882,6 +882,12 @@ impl Client {
         };
         self.observe_status(&mut status);
         Ok((version, status))
+    }
+    /// Detach a watch connection whose exchange failed: the socket and the
+    /// dup another thread may shut down go together.
+    fn drop_watch(&self, watch: &mut Option<Connection>) {
+        *watch = None;
+        lock(&self.hangup).0 = None;
     }
     /// End this view's watch for good, without asking the runtime: one that
     /// waits returns an error at once, and none starts again.
@@ -2055,6 +2061,40 @@ mod tests {
             &json::encode(&Reply::Changed { version: 1, status }, FRAME).unwrap(),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn a_failed_watch_exchange_clears_both_slots() {
+        let (client, _commands, watch_peer) = client_pair();
+        let stream = watch_peer.try_clone().unwrap();
+        // The peer is gone, and this dup says so to the exchange: dropping
+        // only `watch_peer` would leave its clone keeping the socket open.
+        stream.shutdown(std::net::Shutdown::Both).unwrap();
+        *lock(&client.hangup) = (Some(stream), false);
+        drop(watch_peer);
+        assert!(client.watch_deferred(0, true).is_err());
+        assert!(client.watch.try_lock().unwrap().is_none());
+        assert!(lock(&client.hangup).0.is_none());
+    }
+
+    #[test]
+    fn close_watch_still_interrupts_a_blocked_exchange() {
+        let (client, _commands, mut watch) = client_pair();
+        let stream = watch.try_clone().unwrap();
+        *lock(&client.hangup) = (Some(stream), false);
+        let watcher = client.clone();
+        let (ready, waiting) = std::sync::mpsc::channel();
+        let owner = thread::spawn(move || {
+            let _: Command = read(&mut watch, lh_testkit::HANG).unwrap();
+            ready.send(()).unwrap();
+            let _ = read::<Reply>(&mut watch, lh_testkit::HANG);
+        });
+        let reader = thread::spawn(move || watcher.watch_deferred(0, true));
+        waiting.recv().unwrap();
+        client.close_watch();
+        assert!(reader.join().unwrap().is_err());
+        owner.join().unwrap();
+        assert!(client.watch.try_lock().unwrap().is_none());
     }
 
     #[test]

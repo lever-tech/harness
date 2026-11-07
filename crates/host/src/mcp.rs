@@ -211,7 +211,7 @@ impl Servers {
     ) -> Result<&'a mut Server, Failure> {
         if let Some(server) = running.get_mut(name) {
             server.read();
-            if server.dead || server.launch != launch.settings() {
+            if !server.alive() || server.launch != launch.settings() {
                 running.remove(name);
             }
         }
@@ -245,14 +245,31 @@ enum Incoming {
     /// The server broke the protocol; in words. Nothing follows.
     Broken(String),
 }
+enum Queue {
+    Sent,
+    Full(Vec<u8>),
+    Closed,
+}
+enum Lifecycle {
+    Running {
+        child: Child,
+        writer: Option<SyncSender<Vec<u8>>>,
+    },
+    /// Output closed or the leader exited; the child may still be unreaped.
+    Broken {
+        child: Child,
+    },
+    Exited {
+        status: Option<ExitStatus>,
+    },
+}
 struct Server {
     name: String,
     launch: Settings,
-    /// Until it is stopped: once reaped, its group is never signalled again.
-    child: Option<Child>,
-    exit: Option<ExitStatus>,
-    /// To the writer thread; dropped, it closes the server's stdin.
-    writer: Option<SyncSender<Vec<u8>>>,
+    state: Lifecycle,
+    /// Dropped when the writer thread exits, so a line it took never reached
+    /// the child.
+    written: Receiver<()>,
     incoming: Receiver<Incoming>,
     next: u64,
     tools: Option<Arc<Catalog>>,
@@ -260,8 +277,6 @@ struct Server {
     noise: Vec<String>,
     /// A notice said the list changed while its pages were being read.
     changed: bool,
-    /// It exited or broke the protocol: the next use starts it again.
-    dead: bool,
     /// Its stderr goes to its log in the session directory.
     logged: bool,
     clock: Clock,
@@ -293,30 +308,35 @@ impl Server {
         }
         let (sender, incoming) = mpsc::sync_channel(QUEUE);
         let (writer, lines) = mpsc::sync_channel(QUEUE);
+        let (written_tx, written) = mpsc::sync_channel(1);
         // Own the child before any helper can fail. Every partial start then
         // follows the same group cleanup and reap path as an initialized one.
+        let child = command.spawn().map_err(|error| {
+            Failure::Failed(format!(
+                "{} did not start: {error}",
+                launch.program.display()
+            ))
+        })?;
         let mut server = Self {
             name: name.into(),
             launch: launch.settings(),
-            child: Some(command.spawn().map_err(|error| {
-                Failure::Failed(format!(
-                    "{} did not start: {error}",
-                    launch.program.display()
-                ))
-            })?),
-            exit: None,
-            writer: Some(writer),
+            state: Lifecycle::Running {
+                child,
+                writer: Some(writer),
+            },
+            written,
             incoming,
             next: 0,
             tools: None,
             noise: Vec::new(),
             changed: false,
-            dead: false,
             logged: launch.logs.is_some(),
             clock: clock.clone(),
         };
         let (stdin, stdout, stderr) = {
-            let child = server.child.as_mut().expect("started");
+            let Lifecycle::Running { child, .. } = &mut server.state else {
+                unreachable!("started")
+            };
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
         };
         let (stdin, stdout) = (stdin.expect("piped stdin"), stdout.expect("piped stdout"));
@@ -325,7 +345,7 @@ impl Server {
             server.helper("stderr", move || keep(stderr, log))?;
         }
         server.helper("reader", move || read(stdout, &sender))?;
-        server.helper("writer", move || write(stdin, &lines))?;
+        server.helper("writer", move || write(stdin, &lines, written_tx))?;
         let params = json!({
             "protocolVersion": VERSIONS[0],
             "capabilities": {},
@@ -363,10 +383,7 @@ impl Server {
             Failure::Failed(format!("could not start its {role} helper: {error}"))
         };
         #[cfg(test)]
-        if tests::helper_failure(
-            role,
-            self.child.as_ref().expect("unreaped").id() as libc::pid_t,
-        ) {
+        if tests::helper_failure(role, self.child().expect("unreaped").id() as libc::pid_t) {
             return Err(failed(std::io::Error::other(
                 "synthetic thread-start failure",
             )));
@@ -465,10 +482,19 @@ impl Server {
         let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         let mut unsent = Some(line(&request));
         loop {
+            // A writer that exited after taking a line never delivered it;
+            // the request is over now, not at the deadline.
+            if self.written.try_recv() == Err(TryRecvError::Disconnected) {
+                return Err(self.died("it stopped reading its input"));
+            }
             // The queue may still hold answers to a server that only now
             // reads again: the request waits for room, not dropped.
             if let Some(line) = unsent.take() {
-                unsent = self.queue(line);
+                match self.queue(line) {
+                    Queue::Sent => {}
+                    Queue::Full(line) => unsent = Some(line),
+                    Queue::Closed => return Err(self.died("it stopped reading its input")),
+                }
             }
             let answer = match self.incoming.recv_timeout(Duration::from_millis(5)) {
                 Ok(Incoming::Messages { messages, batch }) => {
@@ -500,7 +526,7 @@ impl Server {
             };
             match (&stop, method) {
                 // A server half started is not used again.
-                (Failure::Cancelled, "initialize") => self.dead = true,
+                (Failure::Cancelled, "initialize") => self.broke(),
                 // A cancel keeps it, so it is told: the tool may still run.
                 (Failure::Cancelled, _) => {
                     let params = json!({"requestId": id, "reason": "cancelled by the user"});
@@ -511,7 +537,6 @@ impl Server {
                 // tool may still be running, and lh cannot tell, so stopping
                 // the server is the only way a retry cannot run it twice.
                 _ => {
-                    self.dead = true;
                     self.stop();
                 }
             }
@@ -577,14 +602,16 @@ impl Server {
                 Ok(Incoming::Noise(why)) => self.note_noise(why),
                 Ok(Incoming::Oversized { .. }) => {}
                 Ok(Incoming::Broken(_)) | Err(TryRecvError::Disconnected) => {
-                    self.dead = true;
+                    self.broke();
                     return;
                 }
                 Err(TryRecvError::Empty) => break,
             }
         }
-        let pid = (self.child.as_ref()).map(|child| child.id() as libc::pid_t);
-        self.dead |= pid.is_some_and(|pid| executor::exited(pid).unwrap_or(false));
+        let pid = self.child().map(|child| child.id() as libc::pid_t);
+        if pid.is_some_and(|pid| executor::exited(pid).unwrap_or(false)) {
+            self.broke();
+        }
     }
     /// Whether its output closed; what came meanwhile is dropped, at most
     /// what the queue holds.
@@ -601,14 +628,22 @@ impl Server {
     /// Sends an answer or notification, dropped if the queue is full: a
     /// server that stops reading gets nothing more.
     fn send(&self, message: Value) {
-        self.queue(line(&message));
+        let _ = self.queue(line(&message));
     }
     /// Queues `line` for the writer thread; gives it back if the queue is
-    /// full. A server whose stdin closed shows as one that exited.
-    fn queue(&self, line: Vec<u8>) -> Option<Vec<u8>> {
-        match self.writer.as_ref()?.try_send(line) {
-            Err(TrySendError::Full(line)) => Some(line),
-            _ => None,
+    /// full. A closed stdin is not a send: the line never left.
+    fn queue(&self, line: Vec<u8>) -> Queue {
+        let Lifecycle::Running {
+            writer: Some(writer),
+            ..
+        } = &self.state
+        else {
+            return Queue::Closed;
+        };
+        match writer.try_send(line) {
+            Ok(()) => Queue::Sent,
+            Err(TrySendError::Full(line)) => Queue::Full(line),
+            Err(TrySendError::Disconnected(_)) => Queue::Closed,
         }
     }
     /// Keeps the last `NOISE_LIMIT` lines that were not messages, for the
@@ -622,7 +657,6 @@ impl Server {
     /// Stops a server that broke or exited; why, with how it exited and
     /// where its stderr is.
     fn died(&mut self, why: &str) -> Failure {
-        self.dead = true;
         let exit = self.stop().map_or(String::new(), |exit| match exit.code() {
             Some(code) => format!(" (exit {code})"),
             None => " (killed)".into(),
@@ -646,7 +680,44 @@ impl Server {
     fn stop(&mut self) -> Option<ExitStatus> {
         let clock = self.clock.clone();
         stop([&mut *self], &clock);
-        self.exit
+        self.exit()
+    }
+    fn alive(&self) -> bool {
+        matches!(self.state, Lifecycle::Running { .. })
+    }
+    fn close_stdin(&mut self) {
+        if let Lifecycle::Running { writer, .. } = &mut self.state {
+            *writer = None;
+        }
+    }
+    fn child(&self) -> Option<&Child> {
+        match &self.state {
+            Lifecycle::Running { child, .. } => Some(child),
+            Lifecycle::Broken { child } => Some(child),
+            Lifecycle::Exited { .. } => None,
+        }
+    }
+    fn exit(&self) -> Option<ExitStatus> {
+        match &self.state {
+            Lifecycle::Running { .. } | Lifecycle::Broken { .. } => None,
+            Lifecycle::Exited { status } => *status,
+        }
+    }
+    fn take_child(&mut self) -> Option<Child> {
+        let old = std::mem::replace(&mut self.state, Lifecycle::Exited { status: None });
+        match old {
+            Lifecycle::Running { child, .. } => Some(child),
+            Lifecycle::Broken { child } => Some(child),
+            Lifecycle::Exited { .. } => None,
+        }
+    }
+    fn broke(&mut self) {
+        let old = std::mem::replace(&mut self.state, Lifecycle::Exited { status: None });
+        if let Lifecycle::Running { child, .. } = old {
+            self.state = Lifecycle::Broken { child };
+        } else {
+            self.state = old;
+        }
     }
 }
 /// Why lh stops: the flag is set, or the deadline passed.
@@ -667,11 +738,11 @@ fn stopped(clock: &Clock, (deadline, flag): (Instant, &Flag)) -> Option<Failure>
 /// it at once.
 fn stop<'a>(servers: impl IntoIterator<Item = &'a mut Server>, clock: &Clock) {
     let mut running: Vec<_> = (servers.into_iter())
-        .filter(|server| server.child.is_some())
+        .filter(|server| server.child().is_some())
         .collect();
-    let pid = |server: &Server| server.child.as_ref().expect("unreaped").id() as libc::pid_t;
+    let pid = |server: &Server| server.child().expect("unreaped").id() as libc::pid_t;
     for server in &mut running {
-        server.writer.take();
+        server.close_stdin();
         // SAFETY: the unreaped leader keeps this process group ours.
         unsafe {
             libc::kill(-pid(server), libc::SIGTERM);
@@ -684,15 +755,18 @@ fn stop<'a>(servers: impl IntoIterator<Item = &'a mut Server>, clock: &Clock) {
         let _ = clock.sleep(&Flag::new(false), Duration::from_millis(5));
     }
     for server in running {
+        let pid = pid(server);
         // SAFETY: as above; the leader is still unreaped.
         unsafe {
-            libc::kill(-pid(server), libc::SIGKILL);
+            libc::kill(-pid, libc::SIGKILL);
         }
-        let mut child = server.child.take().expect("unreaped");
+        let mut child = server.take_child().expect("unreaped");
         // The unreaped leader can leave its original group; kill that exact
         // child too, never whichever group it joined.
         let _ = child.kill();
-        server.exit = child.wait().ok();
+        server.state = Lifecycle::Exited {
+            status: child.wait().ok(),
+        };
     }
 }
 impl Drop for Server {
@@ -834,7 +908,7 @@ fn drain(reader: &mut impl BufRead) -> Option<bool> {
 }
 /// Writes each line to the server's stdin, until it stops reading or lh
 /// closes it.
-fn write(mut stdin: ChildStdin, lines: &Receiver<Vec<u8>>) {
+fn write(mut stdin: ChildStdin, lines: &Receiver<Vec<u8>>, _written: SyncSender<()>) {
     for line in lines {
         if stdin.write_all(&line).and_then(|()| stdin.flush()).is_err() {
             return;
@@ -1394,6 +1468,8 @@ mod tests {
                 let until = (clock.now() + Duration::from_secs(60), &*worker_flag);
                 Server::start("escaped", &launch, until, &clock).err()
             });
+            // `finish` asserts ECHILD: the production cleanup left no live
+            // child behind, whether it cancelled or timed out.
             let failure = fixture.finish(worker, || match cancelled {
                 true => flag.store(true, Ordering::Release),
                 false => fixture.clock.advance(Duration::from_secs(60)),
@@ -1532,7 +1608,7 @@ mod tests {
         // Reaped, it has no process left to signal, so dropping it, as
         // starting it again would, only says how it exited.
         let mut server = fake.servers.running.lock().unwrap().remove("fake").unwrap();
-        assert!(server.child.is_none());
+        assert!(server.child().is_none());
         assert_eq!(server.stop().and_then(|exit| exit.code()), Some(3));
         assert_eq!(server.stop().and_then(|exit| exit.code()), Some(3));
         assert_eq!(fake.call("echo").unwrap().0, ECHO);
@@ -1559,7 +1635,7 @@ mod tests {
         assert_eq!(fake.call("burst").unwrap().0, "burst");
         // It exits with more waiting than lh takes between uses.
         let running = fake.servers.running.lock().unwrap();
-        let pid = running["fake"].child.as_ref().unwrap().id() as libc::pid_t;
+        let pid = running["fake"].child().unwrap().id() as libc::pid_t;
         drop(running);
         assert!(until(|| executor::exited(pid).unwrap()), "it did not exit");
         assert_eq!(fake.call("echo").unwrap().0, ECHO);
@@ -1984,11 +2060,28 @@ mod tests {
     }
 
     #[test]
+    fn a_closed_stdin_fails_before_the_deadline() {
+        let fake = fixture("2025-06-18");
+        let launch = fake.with(&[("LH_TEST_MCP_CLOSE_STDIN", "1")]);
+        let Err(Failure::Failed(why)) = fake.call_in(&launch, "echo") else {
+            panic!("a closed stdin must fail before the deadline")
+        };
+        assert!(why.contains("stopped reading its input"), "{why}");
+    }
+
+    #[test]
     fn a_call_that_times_out_stops_the_server_and_a_cancelled_one_tells_it() {
         let fake = fixture("2025-06-18");
         // The server moves the clock an hour and never answers: a timeout
         // stops it, as a notice could only race the kill.
         assert_eq!(fake.call("slow"), Err(Failure::Timeout));
+        {
+            let running = fake.servers.running.lock().unwrap();
+            let server = &running["fake"];
+            assert!(!server.alive(), "the timed-out server still runs");
+            assert!(server.child().is_none(), "it was not reaped");
+            assert!(server.exit().is_some(), "its exit was not recorded");
+        }
         // A call cancelled before it goes is not sent.
         // Read whole, as the server may be writing a line.
         let received = fake.dir.path().join("received");
@@ -2130,6 +2223,11 @@ mod tests {
         let flag = Flag::new(false);
         assert_eq!(fake.call_with("slow", &flag).err(), Some(Failure::Timeout));
         assert_eq!(fake.count("initialize"), 1);
+        {
+            let running = fake.servers.running.lock().unwrap();
+            assert!(!running["fake"].alive(), "the timed-out server still runs");
+            assert!(running["fake"].child().is_none(), "it was not reaped");
+        }
         assert_eq!(fake.call_with("slow", &flag).err(), Some(Failure::Timeout));
         assert_eq!(fake.count("initialize"), 2, "a timeout starts it again");
     }
@@ -2145,11 +2243,11 @@ mod tests {
         let mut running = fake.servers.running.lock().unwrap();
         let server = running.remove("fake").unwrap();
         drop(running);
-        assert!(server.child.is_none(), "the timed-out server still runs");
+        assert!(server.child().is_none(), "the timed-out server still runs");
         assert!(
-            server.exit.is_some_and(|exit| exit.code().is_none()),
+            server.exit().is_some_and(|exit| exit.code().is_none()),
             "it was not killed: {:?}",
-            server.exit
+            server.exit()
         );
     }
 

@@ -118,12 +118,10 @@ pub struct Program {
 }
 
 /// An authority target with escaped display text, layout and input guard.
-/// `live` keeps it above the prompt; otherwise the transcript carries it.
 /// Closing the display neither answers nor cancels accepted work.
 #[derive(Clone, Debug)]
 pub struct Ask {
     pub question: Question,
-    pub live: bool,
     pub answering: bool,
 }
 
@@ -978,10 +976,7 @@ impl Core {
         let Some(ask) = self.asking.front() else {
             return Vec::new();
         };
-        let mut rows = Vec::new();
-        if ask.live {
-            rows.extend(self.request(ask, width));
-        }
+        let mut rows = self.request(ask, width);
         let keys = [Bound::ApprovalAllow, Bound::ApprovalDeny, Bound::TurnCancel];
         rows.push(
             Line::parts(keys.map(|bound| (Style::Accent, safe(&self.keys.hint(bound)))))
@@ -3559,7 +3554,6 @@ impl Core {
         question.why = lh_core::text::escape(&question.why, &[]);
         self.asking.push_back(Ask {
             question,
-            live: true,
             answering: false,
         });
         // Only the first question is a new call for the user's attention:
@@ -3574,13 +3568,6 @@ impl Core {
     /// Present the next question after any blocking answer call returns.
     pub fn show(&mut self, _local: &Local, _now: Moment) {
         self.flush();
-        let Some(ask) = self.asking.front_mut() else {
-            return;
-        };
-        // A question never enters the transcript. The strip keeps its first
-        // row and its keys, and gives up the details between them on a short
-        // screen.
-        ask.live = true;
     }
     /// An answer in another view resolves this exact call. Keep unrelated
     /// descendant questions and redraw the next one without treating any
@@ -6934,6 +6921,18 @@ mod tests {
         core.ask_display(&Local::default(), question, Moment::default());
         core
     }
+    #[test]
+    fn approval_rows_do_not_depend_on_a_live_flag() {
+        let core = asking(Bindings::default(), "literal command");
+        let rows = core.question_rows(160, None);
+        assert!(
+            rows.iter()
+                .any(|row| row.text().contains("literal command")),
+            "the waiting call stays above the prompt: {rows:?}"
+        );
+        assert!(rows.len() > 1, "the keys stay below the call");
+    }
+
     fn bindings(pairs: &[(&str, &[&str])]) -> Bindings {
         let map = pairs.iter().map(|(key, actions)| {
             (

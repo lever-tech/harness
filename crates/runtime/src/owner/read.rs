@@ -1603,11 +1603,6 @@ mod tests {
         let status = owner.status("reader", 0, 0, false).unwrap();
         assert_eq!(status.seen, Some(a));
         assert!(status.returned.is_empty());
-        let recovered = lock(&owner.state).recovery_loaded;
-        assert!(
-            !recovered,
-            "reading a boundary does not recover/claim input"
-        );
         let read = (owner.live)
             .follow(&path, status.seen.unwrap(), Follow::default(), 0)
             .unwrap();

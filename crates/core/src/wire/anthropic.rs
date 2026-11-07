@@ -23,8 +23,8 @@ pub struct Decoder {
     blocks: Vec<Value>,
     /// The block streaming, by index.
     open: Option<usize>,
-    /// Next block index while output is discarded for accounting.
-    accounting_blocks: usize,
+    /// The next block index in the sequence, whether or not its content is kept.
+    next_block: usize,
     /// The JSON a `tool_use` block's input streamed so far.
     input: String,
     /// The reasoning is the thinking text, empty where the model hides it.
@@ -38,6 +38,13 @@ pub struct Decoder {
     done: bool,
     replaced: Replaced,
 }
+/// Whether an event's content is kept for the reply or only its sequence is
+/// checked for accounting.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sink {
+    Reply,
+    Accounting,
+}
 impl Decode for Decoder {
     const LIMIT: usize = REPLAY_LIMIT;
     fn event(&mut self, event: sse::Event) -> Result<bool> {
@@ -46,8 +53,7 @@ impl Decode for Decoder {
         if !matches!(event.name.as_str(), "" | "message") && event.name != name {
             return Err(Error::new("InvalidStream"));
         }
-        self.data(&value, name)?;
-        Ok(self.done)
+        self.event_inner(&value, name, Sink::Reply)
     }
     fn accounting(&mut self, event: sse::Event) -> Result<bool> {
         let value = json::value(&event.data)?;
@@ -55,65 +61,7 @@ impl Decode for Decoder {
         if !matches!(event.name.as_str(), "" | "message") && event.name != name {
             return Err(Error::new("InvalidStream"));
         }
-        let known = matches!(
-            name,
-            "content_block_start"
-                | "content_block_delta"
-                | "content_block_stop"
-                | "message_delta"
-                | "message_stop"
-        );
-        match name {
-            "error" => return Err(Error::new("ProviderError")),
-            "message_start" if !self.started => {
-                self.started = true;
-                self.count(field(&value, "message")?.get("usage"))?;
-            }
-            "message_start" => return Err(Error::new("InvalidStream")),
-            _ if !known => {}
-            _ if !self.started || self.stop.is_some() && name != "message_stop" => {
-                return Err(Error::new("InvalidStream"));
-            }
-            "content_block_start" => {
-                let index = index(&value)?;
-                if self.open.is_some() || index != self.accounting_blocks {
-                    return Err(Error::new("InvalidStream"));
-                }
-                if !field(&value, "content_block")?.is_object() {
-                    return Err(Error::new("InvalidStream"));
-                }
-                self.open = Some(index);
-                self.accounting_blocks += 1;
-            }
-            "content_block_delta" | "content_block_stop" => {
-                if self.open != Some(index(&value)?) {
-                    return Err(Error::new("InvalidStream"));
-                }
-                if name == "content_block_stop" {
-                    self.open = None;
-                } else if !field(&value, "delta")?.is_object() {
-                    return Err(Error::new("InvalidStream"));
-                }
-            }
-            "message_delta" => {
-                if self.open.is_some() {
-                    return Err(Error::new("InvalidStream"));
-                }
-                self.count(value.get("usage"))?;
-                let reason = text(field(&value, "delta")?, "stop_reason")?;
-                if reason.is_empty() {
-                    return Err(Error::new("InvalidStream"));
-                }
-                self.stop = Some(reason.into());
-            }
-            _ => {
-                if self.stop.is_none() || self.open.is_some() {
-                    return Err(Error::new("InvalidStream"));
-                }
-                self.done = true;
-            }
-        }
-        Ok(self.done)
+        self.event_inner(&value, name, Sink::Accounting)
     }
     fn terminal(&self) -> bool {
         self.done
@@ -157,7 +105,9 @@ impl Decode for Decoder {
     }
 }
 impl Decoder {
-    fn data(&mut self, value: &Value, name: &str) -> Result<()> {
+    /// The one sequence table. Both sinks enforce the same event order;
+    /// accounting only skips the content the reply keeps.
+    fn event_inner(&mut self, value: &Value, name: &str, sink: Sink) -> Result<bool> {
         let known = matches!(
             name,
             "content_block_start"
@@ -169,34 +119,84 @@ impl Decoder {
         match name {
             "error" => {
                 self.out.failure = value["error"]["message"].as_str().map(Into::into);
-                Err(Error::new("ProviderError"))
+                return Err(Error::new("ProviderError"));
             }
             "message_start" if !self.started => {
                 self.started = true;
-                self.count(field(value, "message")?.get("usage"))
+                self.count(field(value, "message")?.get("usage"))?;
             }
-            "message_start" => Err(Error::new("InvalidStream")),
+            "message_start" => return Err(Error::new("InvalidStream")),
             // `ping`, and the event types the API may add.
-            _ if !known => Ok(()),
+            _ if !known => {}
             _ if !self.started || self.stop.is_some() && name != "message_stop" => {
-                Err(Error::new("InvalidStream"))
+                return Err(Error::new("InvalidStream"));
             }
-            "content_block_start" => self.start(value),
-            "content_block_delta" => self.delta(value),
-            "content_block_stop" => self.close(value),
-            "message_delta" => self.finish(value),
+            "content_block_start" => {
+                let index = index(value)?;
+                if self.open.is_some() || index != self.next_block {
+                    return Err(Error::new("InvalidStream"));
+                }
+                match sink {
+                    Sink::Reply => self.start(value, index)?,
+                    Sink::Accounting => {
+                        if !field(value, "content_block")?.is_object() {
+                            return Err(Error::new("InvalidStream"));
+                        }
+                    }
+                }
+                self.open = Some(index);
+                self.next_block += 1;
+            }
+            "content_block_delta" => {
+                let index = index(value)?;
+                if self.open != Some(index) {
+                    return Err(Error::new("InvalidStream"));
+                }
+                match sink {
+                    Sink::Reply => self.delta(value, index)?,
+                    Sink::Accounting => {
+                        if !field(value, "delta")?.is_object() {
+                            return Err(Error::new("InvalidStream"));
+                        }
+                    }
+                }
+            }
+            "content_block_stop" => {
+                let index = index(value)?;
+                if self.open != Some(index) {
+                    return Err(Error::new("InvalidStream"));
+                }
+                self.open = None;
+                if sink == Sink::Reply {
+                    self.close(index)?;
+                }
+            }
+            "message_delta" => {
+                if self.open.is_some() {
+                    return Err(Error::new("InvalidStream"));
+                }
+                self.count(value.get("usage"))?;
+                let reason = text(field(value, "delta")?, "stop_reason")?;
+                // lh sets no stop sequence; preserve this protocol failure.
+                if reason == "stop_sequence" {
+                    return Err(Error::new("InvalidStream"));
+                }
+                if reason.is_empty() {
+                    return Err(Error::new("IncompleteResponse"));
+                }
+                self.stop = Some(reason.into());
+            }
             _ => {
                 if self.stop.is_none() || self.open.is_some() {
                     return Err(Error::new("InvalidStream"));
                 }
                 self.done = true;
-                Ok(())
             }
         }
+        Ok(self.done)
     }
-    fn start(&mut self, value: &Value) -> Result<()> {
-        let index = index(value)?;
-        if self.open.is_some() || index != self.blocks.len() {
+    fn start(&mut self, value: &Value, index: usize) -> Result<()> {
+        if index != self.blocks.len() {
             return Err(Error::new("InvalidStream"));
         }
         let start = field(value, "content_block")?;
@@ -226,11 +226,7 @@ impl Decoder {
             None => Ok(()),
         }
     }
-    fn delta(&mut self, value: &Value) -> Result<()> {
-        let index = index(value)?;
-        if self.open != Some(index) {
-            return Err(Error::new("InvalidStream"));
-        }
+    fn delta(&mut self, value: &Value, index: usize) -> Result<()> {
         let delta = field(value, "delta")?;
         let (key, name) = match (text(delta, "type")?, self.blocks[index]["type"].as_str()) {
             ("text_delta", Some("text")) => ("text", "text"),
@@ -269,12 +265,7 @@ impl Decoder {
         }
         Ok(())
     }
-    fn close(&mut self, value: &Value) -> Result<()> {
-        let index = index(value)?;
-        if self.open != Some(index) {
-            return Err(Error::new("InvalidStream"));
-        }
-        self.open = None;
+    fn close(&mut self, index: usize) -> Result<()> {
         let block = &mut self.blocks[index];
         if block["type"] != "tool_use" {
             return Ok(());
@@ -289,22 +280,6 @@ impl Decoder {
         }
         block["input"] =
             json::strict(arguments.as_bytes()).map_err(|_| Error::new("InvalidToolCall"))?;
-        Ok(())
-    }
-    fn finish(&mut self, value: &Value) -> Result<()> {
-        if self.open.is_some() {
-            return Err(Error::new("InvalidStream"));
-        }
-        self.count(value.get("usage"))?;
-        let reason = text(field(value, "delta")?, "stop_reason")?;
-        // lh sets no stop sequence; preserve this protocol failure.
-        if reason == "stop_sequence" {
-            return Err(Error::new("InvalidStream"));
-        }
-        if reason.is_empty() {
-            return Err(Error::new("IncompleteResponse"));
-        }
-        self.stop = Some(reason.into());
         Ok(())
     }
     fn count(&mut self, usage: Option<&Value>) -> Result<()> {
@@ -605,8 +580,8 @@ pub fn summary(replay: &Replay) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wire::feed;
-    use lh_testkit::fuzz;
+    use crate::wire::{account, feed};
+    use lh_testkit::{Rng, fuzz};
     fn tool() -> Vec<Value> {
         let prompt = include_str!("../../../config/src/prompts/shell.md");
         vec![conversation::shell_schema(prompt, 60, &[], "")]
@@ -775,6 +750,179 @@ mod tests {
             assert!(!decoder.terminal());
             assert_eq!(decoder.rejection().is_some(), rejected);
             assert_eq!(decoder.result().unwrap_err().name(), expected);
+        }
+    }
+
+    fn details(
+        values: &[Value],
+        accounting: bool,
+    ) -> (std::result::Result<(), String>, bool, Option<String>) {
+        let bytes = stream(values);
+        let mut decoder = Decoder::default();
+        let result = if accounting {
+            account(&mut decoder, bytes.as_bytes()).map_err(|error| error.name().into())
+        } else {
+            match feed(&mut decoder, bytes.as_bytes(), 7) {
+                // `feed` stops at a terminator or an error; an unfinished stream is
+                // incomplete, as `account` already reports at EOF.
+                Ok(()) if !decoder.terminal() => Err("IncompleteStream".into()),
+                other => other.map_err(|error| error.name().into()),
+            }
+        };
+        (
+            result,
+            decoder.terminal(),
+            decoder.rejection().map(|e| e.name().into()),
+        )
+    }
+
+    fn accounted(values: &[Value]) -> std::result::Result<(), String> {
+        details(values, true).0
+    }
+
+    fn verdict(values: &[Value]) -> std::result::Result<(), String> {
+        details(values, false).0
+    }
+
+    #[test]
+    fn accounting_rejects_stop_sequence() {
+        let values = [vec![start(json!([]))], end("stop_sequence").to_vec()].concat();
+        assert_eq!(accounted(&values).unwrap_err(), "InvalidStream");
+        assert_eq!(verdict(&values).unwrap_err(), "InvalidStream");
+    }
+
+    #[test]
+    fn accounting_names_an_empty_reason_incomplete() {
+        let values = [vec![start(json!([]))], end("").to_vec()].concat();
+        assert_eq!(accounted(&values).unwrap_err(), "IncompleteResponse");
+        assert_eq!(verdict(&values).unwrap_err(), "IncompleteResponse");
+    }
+
+    #[test]
+    fn accounting_records_an_error_failure() {
+        let error =
+            json!({"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}});
+        let mut decoder = Decoder::default();
+        let result = account(&mut decoder, stream(&[start(json!([])), error]).as_bytes());
+        assert_eq!(result.unwrap_err().name(), "ProviderError");
+        assert_eq!(decoder.failure(), Some("Overloaded"));
+    }
+
+    #[test]
+    fn reply_and_accounting_agree_on_sequence_verdicts() {
+        let text = block(0, json!({"type":"text","text":"hi"}), &[]);
+        let error =
+            json!({"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}});
+        let cases: Vec<(&str, Vec<Value>)> = vec![
+            (
+                "valid",
+                [vec![start(json!([]))], text.clone(), end("end_turn").to_vec()].concat(),
+            ),
+            (
+                "double start",
+                [vec![start(json!([])), start(json!([]))], end("end_turn").to_vec()].concat(),
+            ),
+            (
+                "block before start",
+                [text.clone(), end("end_turn").to_vec()].concat(),
+            ),
+            (
+                "overlapping blocks",
+                [
+                    vec![
+                        start(json!([])),
+                        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+                        json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}),
+                    ],
+                    end("end_turn").to_vec(),
+                ]
+                .concat(),
+            ),
+            (
+                "bad index order",
+                [
+                    vec![
+                        start(json!([])),
+                        json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}),
+                    ],
+                    end("end_turn").to_vec(),
+                ]
+                .concat(),
+            ),
+            (
+                "block after stop",
+                [
+                    vec![start(json!([]))],
+                    end("end_turn")[..1].to_vec(),
+                    block(0, json!({"type":"text","text":"late"}), &[]),
+                ]
+                .concat(),
+            ),
+            ("missing stop", vec![start(json!([]))]),
+            (
+                "stop_sequence",
+                [vec![start(json!([]))], end("stop_sequence").to_vec()].concat(),
+            ),
+            (
+                "empty reason",
+                [vec![start(json!([]))], end("").to_vec()].concat(),
+            ),
+            (
+                "error",
+                [vec![start(json!([])), error.clone()]].concat(),
+            ),
+        ];
+        for (name, values) in cases {
+            assert_eq!(details(&values, false), details(&values, true), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_seeded_walk_agrees_on_sequence_verdicts() {
+        let mut rng = Rng::new(0x5eed);
+        let reasons = [
+            "end_turn",
+            "tool_use",
+            "max_tokens",
+            "refusal",
+            "stop_sequence",
+            "",
+        ];
+        for _ in 0..64 {
+            let mut values = vec![start(json!([]))];
+            let mut open: Option<usize> = None;
+            let mut next = 0;
+            for _ in 0..rng.below(256) {
+                let event = match rng.below(9) {
+                    0 => json!({"type":"message_start","message":{"usage":{"input_tokens":1}}}),
+                    1 | 2 if open.is_none() && next < 3 => {
+                        let index = next;
+                        next += 1;
+                        open = Some(index);
+                        json!({"type":"content_block_start","index":index,
+                            "content_block":{"type":"text","text":""}})
+                    }
+                    1 | 2 => json!({"type":"content_block_start","index":rng.below(4),
+                        "content_block":{"type":"text","text":""}}),
+                    3 | 4 => match open {
+                        Some(index) => json!({"type":"content_block_delta","index":index,
+                            "delta":{"type":"text_delta","text":"x"}}),
+                        None => json!({"type":"content_block_delta","index":rng.below(4),
+                            "delta":{"type":"text_delta","text":"x"}}),
+                    },
+                    5 => match open.take() {
+                        Some(index) => json!({"type":"content_block_stop","index":index}),
+                        None => json!({"type":"content_block_stop","index":rng.below(4)}),
+                    },
+                    6 => json!({"type":"message_delta","delta":{"stop_reason":rng.pick(&reasons)},
+                        "usage":{"output_tokens":1}}),
+                    7 => json!({"type":"message_stop"}),
+                    8 => json!({"type":"ping"}),
+                    _ => unreachable!(),
+                };
+                values.push(event);
+            }
+            assert_eq!(verdict(&values), accounted(&values), "{values:?}");
         }
     }
 

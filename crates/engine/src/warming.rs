@@ -118,8 +118,29 @@ struct Running {
 /// the host's monotonic milliseconds, but for the wall time a status shows,
 /// fixed when the real request is sent.
 #[derive(Debug)]
+enum Activity {
+    Idle(Status),
+    Real(Status),
+    Armed(Status),
+    Refreshing(Status),
+    Blocked(Status),
+}
+impl Activity {
+    fn status(&self) -> &Status {
+        match self {
+            Self::Idle(status)
+            | Self::Real(status)
+            | Self::Armed(status)
+            | Self::Refreshing(status)
+            | Self::Blocked(status) => status,
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct Lane {
     mode: Mode,
+    activity: Activity,
     snapshot: Option<Snapshot>,
     tokens: Option<u64>,
     generation: u64,
@@ -133,18 +154,17 @@ pub struct Lane {
     paused: bool,
     real_busy: bool,
     finishing: bool,
-    blocked: bool,
     /// What the refreshes launched since the real request are expected to
     /// cost, in USD: together they never cost more than the miss they avoid.
     spent: f64,
     running: Option<Running>,
     cancel: bool,
-    status: Status,
 }
 impl Lane {
     pub fn new(mode: Mode) -> Self {
         Self {
             mode,
+            activity: Activity::Idle(Status::default()),
             snapshot: None,
             tokens: None,
             generation: 0,
@@ -157,11 +177,9 @@ impl Lane {
             paused: false,
             real_busy: false,
             finishing: false,
-            blocked: false,
             spent: 0.0,
             running: None,
             cancel: false,
-            status: Status::default(),
         }
     }
     pub fn mode(&self) -> Mode {
@@ -172,8 +190,17 @@ impl Lane {
         self.invalidate("waiting for real request");
         self.mode = mode;
     }
-    pub fn status(&self) -> &Status {
-        &self.status
+    pub fn status(&self) -> Status {
+        self.activity.status().clone()
+    }
+    /// End the current phase: a refresh still running keeps its variant,
+    /// because its `Running` outlives the transition that published `status`.
+    fn settle(&mut self, status: Status) {
+        self.activity = if self.running.is_some() {
+            Activity::Refreshing(status)
+        } else {
+            Activity::Idle(status)
+        };
     }
     /// Whether a snapshot may still be replayed; the host drops its replay
     /// material when not.
@@ -209,6 +236,14 @@ impl Lane {
             if self.mode != Mode::Idle {
                 self.snapshot = None;
                 self.next_at = None;
+                if self.status().state == State::Scheduled {
+                    let status = Status::inactive(if self.mode == Mode::Off {
+                        "disabled"
+                    } else {
+                        "idle warming disabled"
+                    });
+                    self.settle(status);
+                }
             }
         }
     }
@@ -218,7 +253,7 @@ impl Lane {
         self.snapshot = None;
         self.next_at = None;
         self.real_busy = false;
-        self.status = Status::inactive(reason);
+        self.settle(Status::inactive(reason));
     }
     /// The real request just sent: it replaces the snapshot, cancels (but
     /// never forgets the billing of) an older refresh, and opens a new
@@ -227,7 +262,7 @@ impl Lane {
         self.cancel();
         if self.mode == Mode::Off {
             self.snapshot = None;
-            self.status = Status::inactive("disabled");
+            self.settle(Status::inactive("disabled"));
             return;
         }
         self.finishing = false;
@@ -240,9 +275,8 @@ impl Lane {
         self.refreshed_at = self.real_at;
         self.next_at = None;
         self.real_busy = true;
-        self.blocked = false;
         self.spent = 0.0;
-        self.status = Status::inactive("real request in progress");
+        self.activity = Activity::Real(Status::inactive("real request in progress"));
     }
     /// The prompt tokens the real request's terminal accounting reported.
     pub fn real_usage(&mut self, tokens: Option<u64>) {
@@ -252,6 +286,12 @@ impl Lane {
         };
         self.tokens = tokens.filter(|tokens| *tokens > 0);
         self.next_at = delay_ms(snapshot.ttl_s).map(|delay| self.real_at.saturating_add(delay));
+        let status = self.activity.status().clone();
+        self.activity = if self.running.is_some() {
+            Activity::Real(status)
+        } else {
+            Activity::Armed(status)
+        };
     }
     /// Known local appends advance provenance; external changes do not.
     pub fn boundary(&mut self, end: u64) {
@@ -271,7 +311,7 @@ impl Lane {
         seen.active &= !self.paused;
         self.active = seen.active;
         if self.finishing && seen.active {
-            self.status = Status::inactive("writer handoff");
+            self.settle(Status::inactive("writer handoff"));
             return None;
         }
         if !seen.active {
@@ -279,13 +319,13 @@ impl Lane {
         }
         if seen.stopping || seen.cancelled || (!seen.active && !seen.attached) {
             self.cancel();
-            self.status = Status::inactive(if seen.stopping {
+            self.settle(Status::inactive(if seen.stopping {
                 "stopped"
             } else if seen.cancelled {
                 "cancelled"
             } else {
                 "no attached views"
-            });
+            }));
             return None;
         }
         // The active writer publishes each append. Idle, the owner looks at
@@ -300,31 +340,33 @@ impl Lane {
             self.cancel();
             self.snapshot = None;
             self.next_at = None;
-            self.status = Status::inactive("session changed");
+            self.settle(Status::inactive("session changed"));
             return None;
         }
         if self.mode == Mode::Off || (!seen.active && self.mode != Mode::Idle) {
             self.cancel();
-            self.status = Status::inactive(if self.mode == Mode::Off {
+            self.settle(Status::inactive(if self.mode == Mode::Off {
                 "disabled"
             } else {
                 "idle warming disabled"
-            });
+            }));
             return None;
         }
         if self.real_busy {
-            self.status = Status::inactive("real request in progress");
+            self.activity = Activity::Real(Status::inactive("real request in progress"));
             return None;
         }
         if self.running.is_some() {
-            self.status.state = State::Refreshing;
+            let mut status = self.activity.status().clone();
+            status.state = State::Refreshing;
+            self.activity = Activity::Refreshing(status);
             return None;
         }
         if seen.pending {
-            self.status = Status::inactive("persisting refresh usage");
+            self.settle(Status::inactive("persisting refresh usage"));
             return None;
         }
-        if self.blocked {
+        if matches!(self.activity, Activity::Blocked(_)) {
             return None;
         }
         let snapshot = self.snapshot?;
@@ -342,7 +384,7 @@ impl Lane {
             return self.stop("cache lifetime elapsed");
         }
         let Some(tokens) = self.tokens else {
-            self.status = Status::inactive("prompt usage unknown");
+            self.activity = Activity::Armed(Status::inactive("prompt usage unknown"));
             return None;
         };
         let decision = evaluate(tokens, Some(snapshot.cost), phase, snapshot.explicit_writes);
@@ -355,7 +397,7 @@ impl Lane {
             true => "uneconomic",
             false => "cache prices unknown",
         };
-        self.status = Status {
+        let mut status = Status {
             state: if eligible {
                 State::Scheduled
             } else {
@@ -368,6 +410,7 @@ impl Lane {
             }),
             decision: Some(decision.clone()),
         };
+        self.activity = Activity::Armed(status.clone());
         if !eligible || now < next {
             return None;
         }
@@ -376,23 +419,25 @@ impl Lane {
             generation: self.generation,
             started: now,
         });
-        self.status.state = State::Refreshing;
-        self.status.next_at_ms = None;
+        status.state = State::Refreshing;
+        status.next_at_ms = None;
+        self.activity = Activity::Refreshing(status);
         Some(Launch {
             generation: self.generation,
             phase,
         })
     }
     fn stop(&mut self, reason: &str) -> Option<Launch> {
-        self.status = Status::inactive(reason);
         self.snapshot = None;
+        self.activity = Activity::Idle(Status::inactive(reason));
         None
     }
     /// The host could not start the refresh it was told to send.
     pub fn unavailable(&mut self) {
         self.running = None;
-        self.blocked = true;
-        self.status = Status::inactive("refresh worker unavailable");
+        self.snapshot = None;
+        self.next_at = None;
+        self.activity = Activity::Blocked(Status::inactive("refresh worker unavailable"));
     }
     /// The running refresh ended; `refreshed` when its terminal accounting
     /// confirmed the cache. A stale one changes nothing of its replacement.
@@ -401,17 +446,29 @@ impl Lane {
             return;
         };
         if running.generation != self.generation {
+            if matches!(self.activity, Activity::Refreshing(_)) {
+                let status = self.activity.status().clone();
+                self.activity = Activity::Idle(status);
+            }
             return;
         }
+        let status = self.activity.status().clone();
         if refreshed {
             self.refreshed_at = running.started;
             self.next_at = (self.snapshot)
                 .and_then(|snapshot| delay_ms(snapshot.ttl_s))
                 .map(|delay| running.started.saturating_add(delay));
+            self.activity = if matches!(self.activity, Activity::Real(_)) {
+                Activity::Real(status)
+            } else if self.snapshot.is_some() {
+                Activity::Armed(status)
+            } else {
+                Activity::Idle(status)
+            };
         } else {
-            self.blocked = true;
-            self.status = Status::inactive("refresh failed; waiting for real request");
             self.snapshot = None;
+            self.activity =
+                Activity::Blocked(Status::inactive("refresh failed; waiting for real request"));
         }
     }
     /// The running refresh's worker ended without a result.
@@ -420,10 +477,12 @@ impl Lane {
             return;
         };
         if running.generation == self.generation {
-            self.blocked = true;
             self.snapshot = None;
             self.next_at = None;
-            self.status = Status::inactive("refresh worker failed");
+            self.activity = Activity::Blocked(Status::inactive("refresh worker failed"));
+        } else if matches!(self.activity, Activity::Refreshing(_)) {
+            let status = self.activity.status().clone();
+            self.activity = Activity::Idle(status);
         }
     }
     /// Whether an idle refresh may launch at the next tick: only then does
@@ -432,6 +491,7 @@ impl Lane {
         !self.active
             && self.running.is_none()
             && self.snapshot.is_some()
+            && !matches!(self.activity, Activity::Blocked(_))
             && self.next_at.is_none_or(|at| now.millis() >= at)
     }
     /// Milliseconds until a tick can change something: a refresh falls
@@ -439,7 +499,9 @@ impl Lane {
     /// nothing is timed. Ask after a tick.
     pub fn next_tick(&self, now: Moment) -> Option<u64> {
         let now = now.millis();
-        let snapshot = self.snapshot.filter(|_| !self.blocked)?;
+        let snapshot = self
+            .snapshot
+            .filter(|_| !matches!(self.activity, Activity::Blocked(_)))?;
         let horizon = match self.active {
             true => ACTIVE_LIMIT_MS,
             false => IDLE_LIMIT_MS,
@@ -709,7 +771,7 @@ mod tests {
         let status = lane.status().clone();
         for now in [11, 500, 1_000, DELAY_MS - 1] {
             lane.tick(at(now), seen(true));
-            assert_eq!(lane.status(), &status, "{now}");
+            assert_eq!(lane.status(), status, "{now}");
         }
         // The wall clock is read only with the real request: a later or
         // stepped wall time cannot move the due time it shows.
@@ -756,7 +818,7 @@ mod tests {
         assert!(!lane.take_cancel(), "asked once");
         lane.real_usage(Some(TOKENS));
         lane.finished(false);
-        assert!(!lane.blocked);
+        assert!(!matches!(lane.activity, Activity::Blocked(_)));
         lane.tick(at(DELAY_MS), seen(true));
         scheduled(&lane);
         assert!(lane.tick(at(DELAY_MS), seen(true)).is_none());
@@ -966,6 +1028,364 @@ mod tests {
             next_at_ms,
             decision,
         }
+    }
+
+    #[test]
+    fn set_active_false_publishes_the_next_ticks_status_at_once() {
+        let mut lane = ready(Mode::Streaming);
+        lane.tick(at(DELAY_MS - 1), seen(true));
+        scheduled(&lane);
+        lane.set_active(false);
+        inactive(&lane, "idle warming disabled");
+        assert!(!lane.armed());
+
+        let mut off = Lane::new(Mode::Off);
+        off.activity = Activity::Idle(Status {
+            state: State::Scheduled,
+            ..Status::default()
+        });
+        off.set_active(false);
+        inactive(&off, "disabled");
+
+        let mut idle = ready(Mode::Idle);
+        idle.tick(at(0), seen(false));
+        scheduled(&idle);
+        idle.set_active(false);
+        scheduled(&idle);
+
+        let mut failed = ready(Mode::Streaming);
+        failed.activity =
+            Activity::Blocked(Status::inactive("refresh failed; waiting for real request"));
+        failed.set_active(false);
+        inactive(&failed, "refresh failed; waiting for real request");
+    }
+
+    #[test]
+    fn an_unavailable_worker_clears_the_snapshot_and_stops_due() {
+        let mut lane = ready(Mode::Idle);
+        lane.tick(at(0), seen(false));
+        scheduled(&lane);
+        assert!(lane.due(at(DELAY_MS)));
+        lane.unavailable();
+        inactive(&lane, "refresh worker unavailable");
+        assert!(!lane.armed());
+        assert!(!lane.due(at(DELAY_MS)));
+        assert_eq!(lane.next_tick(at(0)), None);
+    }
+
+    #[test]
+    fn a_running_refresh_is_refreshing_or_real() {
+        let mut lane = ready(Mode::Streaming);
+        assert!(lane.tick(at(DELAY_MS), seen(true)).is_some());
+        assert!(matches!(lane.activity, Activity::Refreshing(_)));
+        assert!(lane.running());
+        request(&mut lane, snapshot(), DELAY_MS);
+        assert!(matches!(lane.activity, Activity::Real(_)));
+        assert!(lane.running(), "a preempted refresh still bills");
+    }
+
+    #[test]
+    fn a_refreshing_activity_has_a_running_refresh() {
+        for active in [true, false] {
+            let mut lane = ready(if active { Mode::Streaming } else { Mode::Idle });
+            lane.next_at = Some(0);
+            assert!(lane.tick(at(0), seen(active)).is_some());
+            assert!(matches!(lane.activity, Activity::Refreshing(_)));
+            assert!(lane.running());
+        }
+    }
+
+    #[test]
+    fn no_scheduled_status_in_idle_or_blocked() {
+        let mut idle = ready(Mode::Streaming);
+        idle.tick(at(DELAY_MS - 1), seen(true));
+        scheduled(&idle);
+        idle.set_active(false);
+        assert!(matches!(idle.activity, Activity::Idle(_)));
+        assert_ne!(idle.status().state, State::Scheduled);
+
+        let mut blocked = ready(Mode::Streaming);
+        assert!(blocked.tick(at(DELAY_MS), seen(true)).is_some());
+        blocked.failed();
+        assert!(matches!(blocked.activity, Activity::Blocked(_)));
+        assert_ne!(blocked.status().state, State::Scheduled);
+    }
+
+    #[test]
+    fn a_stale_finish_moves_refreshing_to_idle() {
+        let mut lane = ready(Mode::Streaming);
+        assert!(lane.tick(at(DELAY_MS), seen(true)).is_some());
+        lane.generation = lane.generation.wrapping_add(1);
+        lane.finished(true);
+        assert!(matches!(lane.activity, Activity::Idle(_)));
+        assert!(!lane.running());
+    }
+
+    #[test]
+    fn an_off_real_request_keeps_a_preempted_refresh() {
+        let mut lane = ready(Mode::Streaming);
+        assert!(lane.tick(at(DELAY_MS), seen(true)).is_some());
+        lane.set_mode(Mode::Off);
+        assert!(matches!(lane.activity, Activity::Refreshing(_)));
+        request(&mut lane, snapshot(), DELAY_MS);
+        assert!(matches!(lane.activity, Activity::Refreshing(_)));
+        assert!(lane.running());
+        inactive(&lane, "disabled");
+    }
+
+    fn planned(phase: Phase, next: u64) -> Status {
+        let decision = evaluate(TOKENS, Some(snapshot().cost), phase, false);
+        status(State::Scheduled, None, Some(WALL + next), decision)
+    }
+    fn launched(phase: Phase) -> Status {
+        let mut status = planned(phase, DELAY_MS);
+        status.state = State::Refreshing;
+        status.next_at_ms = None;
+        status
+    }
+    fn step(lane: &mut Lane, ms: u64, tick: Tick) -> (Option<Launch>, Status) {
+        let launch = lane.tick(at(ms), tick);
+        (launch, lane.status())
+    }
+
+    /// The table the P2b refactor must preserve, written against the P2a code.
+    #[test]
+    fn lane_characterization() {
+        let mut off = Lane::new(Mode::Off);
+        assert_eq!(off.status(), Status::default());
+        assert_eq!(
+            step(&mut off, 0, seen(true)),
+            (None, Status::inactive("disabled"))
+        );
+        request(&mut off, snapshot(), 0);
+        assert_eq!(off.status(), Status::inactive("disabled"));
+        assert!(!off.armed());
+        assert_eq!(
+            step(&mut off, DELAY_MS, seen(true)),
+            (None, Status::inactive("disabled"))
+        );
+
+        let mut streaming = Lane::new(Mode::Streaming);
+        request(&mut streaming, snapshot(), 0);
+        assert_eq!(
+            step(&mut streaming, DELAY_MS, seen(true)),
+            (None, Status::inactive("real request in progress"))
+        );
+        streaming.real_usage(Some(TOKENS));
+        assert_eq!(
+            step(&mut streaming, DELAY_MS - 1, seen(true)),
+            (None, planned(Phase::Streaming, DELAY_MS))
+        );
+        let generation = streaming.generation;
+        let (launch, status) = step(&mut streaming, DELAY_MS, seen(true));
+        assert_eq!(
+            launch,
+            Some(Launch {
+                generation,
+                phase: Phase::Streaming
+            })
+        );
+        assert_eq!(status, launched(Phase::Streaming));
+        assert_eq!(
+            step(&mut streaming, DELAY_MS, seen(true)),
+            (None, launched(Phase::Streaming))
+        );
+        streaming.finished(true);
+        assert_eq!(streaming.status(), launched(Phase::Streaming));
+        assert_eq!(
+            step(&mut streaming, DELAY_MS, seen(true)),
+            (None, planned(Phase::Streaming, 2 * DELAY_MS))
+        );
+        assert_eq!(
+            step(&mut streaming, 2 * DELAY_MS, seen(true)),
+            (
+                None,
+                Status::inactive("real-request safety horizon reached")
+            )
+        );
+
+        let mut idle = Lane::new(Mode::Idle);
+        request(&mut idle, snapshot(), 0);
+        idle.real_usage(Some(TOKENS));
+        assert_eq!(
+            step(&mut idle, 0, seen(false)),
+            (None, planned(Phase::Idle, DELAY_MS))
+        );
+        let (launch, status) = step(&mut idle, DELAY_MS, seen(true));
+        assert_eq!(
+            launch,
+            Some(Launch {
+                generation: idle.generation,
+                phase: Phase::Streaming
+            })
+        );
+        assert_eq!(status, launched(Phase::Streaming));
+
+        let mut paused = ready(Mode::Streaming);
+        paused.set_active(true);
+        paused.pause(true);
+        assert_eq!(
+            step(&mut paused, DELAY_MS, seen(true)),
+            (None, Status::inactive("idle warming disabled"))
+        );
+        paused.pause(false);
+        assert!(!paused.armed(), "pausing discards the snapshot");
+        request(&mut paused, snapshot(), DELAY_MS);
+        paused.real_usage(Some(TOKENS));
+        assert_eq!(
+            step(&mut paused, 2 * DELAY_MS - 1, seen(true)),
+            (None, planned(Phase::Streaming, DELAY_MS))
+        );
+
+        let mut handoff = ready(Mode::Streaming);
+        assert!(step(&mut handoff, DELAY_MS, seen(true)).0.is_some());
+        handoff.finish();
+        handoff.finished(true);
+        assert_eq!(
+            step(&mut handoff, DELAY_MS, seen(true)),
+            (None, Status::inactive("writer handoff"))
+        );
+
+        for (tick, reason) in [
+            (
+                Tick {
+                    active: true,
+                    stopping: true,
+                    ..seen(true)
+                },
+                "stopped",
+            ),
+            (
+                Tick {
+                    active: true,
+                    cancelled: true,
+                    ..seen(true)
+                },
+                "cancelled",
+            ),
+            (
+                Tick {
+                    active: false,
+                    attached: false,
+                    ..seen(false)
+                },
+                "no attached views",
+            ),
+        ] {
+            let mut lane = ready(Mode::Streaming);
+            assert!(step(&mut lane, DELAY_MS, seen(true)).0.is_some());
+            assert_eq!(
+                step(&mut lane, DELAY_MS, tick),
+                (None, Status::inactive(reason))
+            );
+        }
+
+        let mut failed = ready(Mode::Streaming);
+        assert!(step(&mut failed, DELAY_MS, seen(true)).0.is_some());
+        failed.finished(false);
+        assert_eq!(
+            failed.status(),
+            Status::inactive("refresh failed; waiting for real request")
+        );
+        assert!(!failed.armed());
+        assert_eq!(
+            step(&mut failed, DELAY_MS, seen(true)),
+            (
+                None,
+                Status::inactive("refresh failed; waiting for real request")
+            )
+        );
+
+        let mut external = ready(Mode::Idle);
+        assert_eq!(
+            step(
+                &mut external,
+                DELAY_MS,
+                Tick {
+                    active: false,
+                    log_end: Some(SOURCE + 1),
+                    ..seen(false)
+                }
+            ),
+            (None, Status::inactive("session changed"))
+        );
+
+        let mut short = snapshot();
+        short.ttl_s = 900;
+        let mut lifetime = Lane::new(Mode::Idle);
+        request(&mut lifetime, short, 0);
+        lifetime.real_usage(Some(TOKENS));
+        assert_eq!(
+            step(&mut lifetime, 900_001, seen(false)),
+            (None, Status::inactive("cache lifetime elapsed"))
+        );
+
+        for (mode, active, horizon) in [
+            (Mode::Streaming, true, ACTIVE_LIMIT_MS),
+            (Mode::Idle, false, IDLE_LIMIT_MS),
+        ] {
+            let mut lane = ready(mode);
+            assert_eq!(
+                step(&mut lane, horizon, seen(active)),
+                (
+                    None,
+                    Status::inactive("real-request safety horizon reached")
+                )
+            );
+        }
+
+        let mut unknown = Lane::new(Mode::Streaming);
+        request(&mut unknown, snapshot(), 0);
+        unknown.real_usage(None);
+        assert_eq!(
+            step(&mut unknown, 0, seen(true)),
+            (None, Status::inactive("prompt usage unknown"))
+        );
+
+        let mut budget = ready(Mode::Streaming);
+        assert_eq!(
+            step(&mut budget, DELAY_MS - 1, seen(true)),
+            (None, planned(Phase::Streaming, DELAY_MS))
+        );
+        budget.spent = f64::MAX;
+        assert_eq!(
+            step(&mut budget, DELAY_MS, seen(true)),
+            (None, Status::inactive("refresh budget spent"))
+        );
+
+        let mut stale = ready(Mode::Streaming);
+        assert!(step(&mut stale, DELAY_MS, seen(true)).0.is_some());
+        request(&mut stale, snapshot(), DELAY_MS);
+        assert!(stale.take_cancel());
+        stale.finished(true);
+        assert_eq!(stale.status(), Status::inactive("real request in progress"));
+        stale.real_usage(Some(TOKENS));
+        assert_eq!(
+            step(&mut stale, 2 * DELAY_MS - 1, seen(true)),
+            (None, planned(Phase::Streaming, DELAY_MS))
+        );
+
+        let mut unavailable = ready(Mode::Idle);
+        assert_eq!(
+            step(&mut unavailable, 0, seen(false)),
+            (None, planned(Phase::Idle, DELAY_MS))
+        );
+        unavailable.unavailable();
+        assert_eq!(
+            unavailable.status(),
+            Status::inactive("refresh worker unavailable")
+        );
+        assert!(!unavailable.armed());
+        assert!(!unavailable.due(at(DELAY_MS)));
+
+        let mut inactive = ready(Mode::Streaming);
+        assert_eq!(
+            step(&mut inactive, DELAY_MS - 1, seen(true)),
+            (None, planned(Phase::Streaming, DELAY_MS))
+        );
+        inactive.set_active(false);
+        assert_eq!(inactive.status(), Status::inactive("idle warming disabled"));
+        assert!(!inactive.armed());
     }
 
     #[test]
