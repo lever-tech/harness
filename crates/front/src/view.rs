@@ -99,6 +99,9 @@ pub struct View {
     pub forward_end: Option<crate::line::Origin>,
     /// The correlation of the last owner read a page host was asked for.
     pub(crate) reads: u64,
+    /// Refusals reseeded since this window last stood still: a bound on a log
+    /// that keeps changing, so one action cannot reseed forever.
+    pub(crate) stale_attempts: u8,
 }
 
 pub(crate) enum Scroll {
@@ -191,6 +194,11 @@ impl View {
         self.local.width = usize::from(size.width.max(1));
         self.local.height = usize::from(size.height.max(1));
         self.core.banner(&mut self.local, &self.program);
+    }
+    /// The reader did something. A refusal after this is a new situation, not
+    /// one more of a run of them that keeps being refused.
+    pub fn intent(&mut self) {
+        self.stale_attempts = 0;
     }
     pub fn tick(&mut self, now_ms: u64) {
         self.now = Moment::from_millis(now_ms);
@@ -337,7 +345,7 @@ impl View {
                 child,
             } => {
                 self.adopt(&incarnation);
-                self.run = Some(run);
+                self.adopt_run(Some(run));
                 let mut question = Question::new(id, run, tool_call_id, why);
                 question.call = call;
                 question.child = child;
@@ -371,7 +379,7 @@ impl View {
                 if self.run != run {
                     self.invalidate_presentation();
                 }
-                self.run = run;
+                self.adopt_run(run);
                 self.seen = seen;
             }
             AuthorityEvent::Status {
@@ -405,7 +413,7 @@ impl View {
                 }
                 self.core.log_failed = log_failed;
                 self.core.warming = warming;
-                self.run = run;
+                self.adopt_run(run);
                 match busy {
                     true => self.running(),
                     false => self.stopped(),
@@ -785,6 +793,14 @@ impl View {
         *last = seq;
         true
     }
+    /// The run this view shows. A clock belongs to one run: a different run
+    /// is timed from when this view hears of it, not from the one before.
+    fn adopt_run(&mut self, run: Option<u64>) {
+        if self.run != run {
+            self.run = run;
+            self.core.since = None;
+        }
+    }
     /// The authority this view hears from now. A new one counts its returned
     /// prompts and warnings from the start again, so what an older one
     /// already said is forgotten rather than taken for this one's.
@@ -796,6 +812,9 @@ impl View {
             self.incarnation = incarnation.to_owned();
             // Questions and terminal geometry belong to the old incarnation,
             // even when the replacement reuses the same numeric run/id pair.
+            // So does the moment a running turn was timed from: a run id is
+            // not unique across authorities.
+            self.core.since = None;
             self.core.answered();
             self.local.question = None;
             self.local.confirm = None;
@@ -827,13 +846,19 @@ impl View {
         });
         self.delivery_ack = None;
         self.adopt(&snapshot.incarnation);
-        self.run = snapshot.run;
+        // The turn this view already times keeps its clock: a reset of the
+        // same run is the window moving, not the turn starting over.
+        let since = self
+            .core
+            .since
+            .filter(|_| snapshot.busy && snapshot.run == self.run);
+        self.adopt_run(snapshot.run);
         self.seen = snapshot.seen;
         self.busy = snapshot.busy;
         self.ended = None;
         // The head reloads as the terminal's does; the records after it fold
         // one by one.
-        if let Err(error) = self.reseed(snapshot.head.clone(), None) {
+        if let Err(error) = self.reseed(snapshot.head.clone(), None, since) {
             self.core.fail(&error);
         }
         if reset {
@@ -852,7 +877,10 @@ impl View {
             self.running();
         }
         if ends {
+            // The turn it timed is over: no later word on this run may take
+            // the moment it began for its own.
             self.busy = false;
+            self.core.since = None;
         }
     }
     /// The run this view shows ended: nothing times it, nothing pins the
@@ -870,6 +898,8 @@ impl View {
     pub(crate) fn running(&mut self) {
         self.busy = true;
         self.core.following = true;
+        // The first word of this run times it: a run that changed had its
+        // moment cleared with it.
         if self.core.since.is_none() {
             self.core.since = Some(self.now);
         }
@@ -1376,7 +1406,7 @@ mod view_tests {
             .canonical_page(&stale, current, false)
             .err()
             .unwrap();
-        assert_eq!(error.name(), "ProjectionChanged");
+        assert_eq!(error.name(), "ProjectionHead");
         assert!(page.core.text_replay_stats().is_none());
         assert_eq!(page.core.body, rows);
 
@@ -1887,6 +1917,243 @@ mod view_tests {
     }
 
     #[test]
+    fn a_stale_refill_reseeds_once_and_shows_no_error() {
+        let mut block = Message::text(Role::Assistant, String::new());
+        block.tool_calls.push(lh_core::conversation::Call::shell(
+            "one".into(),
+            serde_json::json!({"command":"printf hi"}).to_string(),
+        ));
+        let mut result =
+            lh_core::conversation::ToolResult::new(lh_core::conversation::Status::Exited);
+        result.exit_code = Some(0);
+        let tool = lh_core::conversation::Message::tool("one".into(), result, "ok".into());
+        let wire = |message: &Message| Recorded::Message {
+            message: RecordedMessage::from(message).into_owned(),
+        };
+        let (block, tool, done) = (wire(&block), wire(&tool), wired(Role::Assistant, "done"));
+        let records = [
+            (&wired(Role::User, "go"), src(0, 1, 0)),
+            (&block, src(1, 2, 1)),
+            (&tool, src(2, 3, 2)),
+            (&done, src(3, 4, 3)),
+        ];
+        let mut view = seeded(1 << 20, &head(4, 4, [0, 0]), &records);
+        view.resize(Size {
+            width: 60,
+            height: 30,
+        });
+        let frame = view.frame();
+        let row = (frame.rows.iter())
+            .position(|line| row_text(&line.spans).starts_with(" ▸ 1 call"))
+            .expect("a closed block header");
+        let id = view.local.row_id(row).expect("the header is a hit");
+        assert_eq!(view.core.row_click(id), crate::state::Action::Relay);
+        view.relay().unwrap();
+        assert!(view.detail.is_some(), "the click asks the owner");
+        // Another view's edit moved the order: the rows the click named are
+        // not the records their index holds any more.
+        view.stale(Box::new(head(9, 1, [0, 7])), None).unwrap();
+        assert_eq!(view.stale_attempts, 1, "one reseed, not a retry storm");
+        assert_eq!(view.core.message, "the log changed; shown again");
+        assert!(view.detail.is_none(), "a refused refill answers nothing");
+        assert!(view.seed.is_some(), "the window is replaced on the head");
+    }
+
+    #[test]
+    fn a_page_read_that_is_stale_reseeds_without_losing_seen() {
+        let mut view = view();
+        view.apply(AuthorityEvent::Snapshot(snapshot()));
+        for event in [user("one"), said(Role::Assistant, "two", 2)] {
+            view.apply(event);
+        }
+        assert_eq!(view.seen, 2);
+        let out = view.dispatch(crate::machine::Msg::Read {
+            serial: 7,
+            reply: lh_core::projection::Reply::Stale(Box::new(head(9, 1, [3, 4]))),
+        });
+        assert!(out.is_empty(), "a refusal asks the host for nothing");
+        assert!(view.seed.is_some(), "the window is replaced on the head");
+        assert!(
+            shows(&mut view, "one"),
+            "the shown window stands until it lands"
+        );
+        assert_eq!(view.seen, 2, "and it still ends where it did");
+        // The head lands: its one record folds, and the window is the new one.
+        let fragment = frag(&wired(Role::User, "kept"), [3, 4], 0, src(0, 1, 0), 0);
+        view.apply(AuthorityEvent::Projection { fragment });
+        assert_eq!(view.seen, 9, "a streamed reseed never moves seen backwards");
+        assert!(shows(&mut view, "kept"));
+        assert!(
+            !shows(&mut view, "one"),
+            "the replaced window is gone whole"
+        );
+        assert!(
+            !view.core.message.contains("Projection"),
+            "{}",
+            view.core.message
+        );
+    }
+
+    #[test]
+    fn a_reset_of_the_running_turn_keeps_its_clock_but_a_new_run_starts_it() {
+        // Another view's edit reaches a page as a reset of the window. The
+        // turn it shows is the same run, so its clock must not start over.
+        let mut view = view();
+        let mut busy = snapshot();
+        busy.busy = true;
+        busy.run = Some(4);
+        view.apply(AuthorityEvent::Snapshot(busy.clone()));
+        assert_eq!(
+            view.core.since,
+            Some(view.now),
+            "the turn is timed from now"
+        );
+        view.tick(9_000);
+        view.apply(AuthorityEvent::Reset {
+            snapshot: busy.clone(),
+        });
+        assert_eq!(
+            view.core.since.map(|at| at.millis()),
+            Some(0),
+            "the same run keeps the moment it was timed from"
+        );
+        // A turn that began elsewhere is timed from this view's opening, as
+        // the first view of it always was.
+        let mut other = busy.clone();
+        other.run = Some(5);
+        view.apply(AuthorityEvent::Reset { snapshot: other });
+        assert_eq!(view.core.since.map(|at| at.millis()), Some(9_000));
+        // Another authority may reuse the run id: its turn is not this one's.
+        let mut replaced = busy.clone();
+        replaced.incarnation = "inc-8".into();
+        view.apply(AuthorityEvent::Reset { snapshot: replaced });
+        assert_eq!(
+            view.core.since.map(|at| at.millis()),
+            Some(9_000),
+            "a run id is not unique across authorities"
+        );
+        // Nor is a run id this view was told about, then told another of.
+        assert_eq!(view.core.since.map(|at| at.millis()), Some(9_000));
+        view.apply(AuthorityEvent::Control {
+            incarnation: "inc-8".into(),
+            run: Some(6),
+            seen: 0,
+        });
+        assert_eq!(
+            view.core.since, None,
+            "another run is timed from its first word"
+        );
+    }
+
+    #[test]
+    fn a_finished_turn_leaves_no_clock_for_a_later_word_on_its_run() {
+        let mut view = view();
+        let mut busy = snapshot();
+        busy.busy = true;
+        busy.run = Some(4);
+        view.apply(AuthorityEvent::Snapshot(busy.clone()));
+        assert_eq!(view.core.since, Some(view.now));
+        view.tick(9_000);
+        view.apply(done());
+        assert_eq!(view.core.since, None, "the turn it timed is over");
+        view.apply(AuthorityEvent::Reset { snapshot: busy });
+        assert_eq!(
+            view.core.since.map(|at| at.millis()),
+            Some(9_000),
+            "a later word on that run is timed from when it is heard"
+        );
+    }
+
+    #[test]
+    fn a_reseed_during_a_run_is_repaired_by_the_next_follow_read_of_its_lines() {
+        // A turn is running: its prompt is a record, the reply so far is the
+        // run's own lines. Another view's edit replaces the window, and a head
+        // holds no line, so the rows come back from the next follow read of the
+        // run instead of the read whose captured order the reseed replaced.
+        let prompt = wired(Role::User, "go");
+        let opened = head(3, 1, [7, 0]);
+        let mut page = seeded(1 << 20, &opened, &[(&prompt, src(0, 3, 0))]);
+        page.apply(started());
+        let said = delta(3, "thinking aloud".into());
+        follow(&mut page, &said);
+        assert!(shows(&mut page, "thinking aloud"));
+        // The owner refuses the window: the head that supersedes it starts the
+        // seed again, and no row of the old order survives it.
+        page.stale(Box::new(head(9, 1, [7, 4])), Some(true))
+            .unwrap();
+        page.apply(AuthorityEvent::Projection {
+            fragment: frag(&prompt, [7, 4], 0, src(0, 4, 0), 0),
+        });
+        assert!(page.seed.is_none(), "the reseed landed");
+        assert_eq!(page.core.display.map(|at| at.0), Some([7, 4]));
+        assert!(
+            !shows(&mut page, "thinking aloud"),
+            "a head carries records, never a run's lines"
+        );
+        // One follow read of the run from its start: the whole row is back,
+        // once, and no prefix of the replaced window is left over.
+        follow(&mut page, &said);
+        let rows = rows(&mut page).join("\n");
+        assert_eq!(rows.matches("thinking aloud").count(), 1, "{rows}");
+        assert!(
+            !page.core.message.contains("Projection"),
+            "{}",
+            page.core.message
+        );
+    }
+
+    #[test]
+    fn a_fault_from_a_read_is_shown_while_a_refusal_is_not() {
+        let mut view = view();
+        view.apply(AuthorityEvent::Snapshot(snapshot()));
+        view.apply(user("one"));
+        let out = view.dispatch(crate::machine::Msg::Read {
+            serial: 3,
+            reply: lh_core::projection::Reply::Stale(Box::new(head(9, 1, [3, 4]))),
+        });
+        assert!(out.is_empty());
+        assert_eq!(view.core.message, "the log changed; shown again");
+        // The same funnel must not swallow a fault: a protocol error is not the
+        // owner saying this window moved, and the user has to see it.
+        let _ = view.dispatch(crate::machine::Msg::HostError {
+            error: "RuntimeProtocol".into(),
+        });
+        assert_eq!(view.core.message, "RuntimeProtocol", "a fault is shown");
+    }
+
+    #[test]
+    fn a_third_stale_in_one_action_notes_and_stops() {
+        let mut view = view();
+        view.apply(AuthorityEvent::Snapshot(snapshot()));
+        view.apply(user("kept prompt"));
+        let fresh = head(9, 2, [4, 5]);
+        for attempt in 0..3 {
+            view.stale(Box::new(fresh.clone()), None).unwrap();
+            assert_eq!(view.stale_attempts, attempt + 1);
+        }
+        assert!(view.seed.is_some(), "the last reseed is still in flight");
+        // A fourth in the same action stops: nothing more is asked of a log
+        // that keeps changing, and nothing failed.
+        view.stale(Box::new(fresh), None).unwrap();
+        assert!(view.seed.is_none() && view.page.is_none() && view.detail.is_none());
+        assert!(
+            rows(&mut view)
+                .iter()
+                .any(|row| row.contains("the log keeps changing")),
+            "one note says why"
+        );
+        assert!(
+            shows(&mut view, "kept prompt"),
+            "the window shown stays whole"
+        );
+        assert!(
+            !view.core.message.contains("Projection"),
+            "{}",
+            view.core.message
+        );
+    }
+
+    #[test]
     fn a_turn_shows_its_prompt_its_reply_and_its_end() {
         let mut view = view();
         view.apply(AuthorityEvent::Snapshot(snapshot()));
@@ -1991,7 +2258,7 @@ mod view_tests {
         bad.revision[0] ^= 1;
         project(&mut page, &bad);
         assert_eq!(
-            page.core.message, "ProjectionChanged",
+            page.core.message, "ProjectionFragment",
             "the failure is told"
         );
         assert!(
@@ -2006,7 +2273,7 @@ mod view_tests {
         let mut native = view();
         native.apply(user("old prompt"));
         let (next, parts) = reload();
-        native.reseed(next.head, Some(false)).unwrap();
+        native.reseed(next.head, Some(false), None).unwrap();
         assert!(matches!(native.need(), Some(Read::Record { index: 0, .. })));
         give(&mut native, parts[0].clone()).unwrap();
         native.read_failed(None);
@@ -2027,7 +2294,7 @@ mod view_tests {
             view.local.scroll = 3;
             let (next, parts) = reload();
             if native {
-                view.reseed(next.head, Some(false)).unwrap();
+                view.reseed(next.head, Some(false), None).unwrap();
                 while let Some(Read::Record { index, .. }) = view.need() {
                     give(&mut view, parts[index as usize].clone()).unwrap();
                 }

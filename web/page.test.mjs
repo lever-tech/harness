@@ -308,3 +308,37 @@ test("the page leaves reconnect receipt refresh to transport and keeps resume/la
   } finally {stop();}
   assert.equal(streams[2].signal.aborted,true);assert.equal(listeners.size,0);
 });
+
+test("a refused read of every fenced kind reaches the core as an answer, never as a page failure",async()=>{
+  // A refusal is the owner naming the window that supersedes this one: the
+  // page hands it to the core, which reseeds. Nothing of it is a failure.
+  const stale={kind:"stale",value:{incarnation:"owner",end:19,records:2,total_records:2,first:0,revision:[0,3]}};
+  const reads={
+    record:{kind:"record",revision:[0,1],index:0,offset:0},
+    before:{kind:"before",revision:[0,1],index:3},
+    after:{kind:"after",revision:[0,1],index:3},
+    frame:{kind:"frame",revision:[0,1]},
+    message:{kind:"message",revision:[0,1],index:2,offset:0},
+    prompts:{kind:"prompts",revision:[0,1],total:2,before:2},
+  };
+  for(const [kind,read] of Object.entries(reads)) {
+    const seen=[];const posts=[];let issued=false;
+    const core={step:message=>{
+      seen.push(message);const p=packet();
+      if(message.type==="tick"&&!issued){issued=true;p.commands=[{type:"read",serial:11,read}];}
+      return p;
+    },dispose(){}};
+    const h=harness(core);
+    h.wire.request=async(url,options)=>{
+      if(!url.endsWith("/read"))return {ok:true,text:async()=>"{}"};
+      assert.equal(url,"/s/literal/read");posts.push(JSON.parse(options.body));
+      return {ok:true,text:async()=>JSON.stringify(stale)};
+    };
+    const stop=await start(h.options);h.flush();
+    await new Promise(done=>setImmediate(done));
+    assert.deepEqual(posts,[read],`${kind} posts the read it was given`);
+    assert.deepEqual(seen.filter(message=>message.type==="read"),[{type:"read",serial:11,reply:stale}],`${kind} answers the core`);
+    assert.equal(seen.some(message=>message.type==="read_failed"||message.type==="failed"),false,`${kind} is not a failure`);
+    stop();
+  }
+});

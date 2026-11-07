@@ -305,6 +305,7 @@ impl View {
             Msg::Unpresented => self.invalidate_presentation(),
             Msg::HostError { error } => self.host_failed(&error),
             Msg::Key { at_ms, key, cursor } => {
+                self.intent();
                 if cursor <= self.core.prompt.text.len()
                     && self.core.prompt.text.is_char_boundary(cursor)
                 {
@@ -337,11 +338,15 @@ impl View {
                 }
             }
             Msg::Input { at_ms, input } => self.press(at_ms, &input, &mut out),
-            Msg::Edit(edit) => self.edit(edit),
+            Msg::Edit(edit) => {
+                self.intent();
+                self.edit(edit);
+            }
             Msg::Resize(size) => self.resize(size),
             Msg::Tick { now_ms } => self.tick(now_ms),
             Msg::Authority { event } => self.apply(event),
             Msg::Page { newer } => {
+                self.intent();
                 if self.page.is_none()
                     && let Err(error) = self.page(newer, true)
                 {
@@ -351,7 +356,13 @@ impl View {
             Msg::Read { serial, reply } => {
                 let newer = (self.page.as_ref())
                     .is_some_and(|page| page.asked == Some(serial) && page.newer());
-                if let Err(error) = self.give(Some(serial), reply) {
+                // A refusal is the owner's word that this window moved: reseed
+                // it whole, exactly as the terminal does, and never show it.
+                let given = match reply {
+                    lh_core::projection::Reply::Stale(head) => self.stale(head, None),
+                    reply => self.give(Some(serial), reply),
+                };
+                if let Err(error) = given {
                     self.core.fail(&error);
                 }
                 if newer && self.page.is_none() && self.core.detached && !self.doc_newer() {

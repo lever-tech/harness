@@ -299,7 +299,7 @@ impl Session {
             let mut writer = host.writer(&self.path, &lh_host::cancel::Flag::new(false))?;
             if writer.bytes() != edit.end
                 || writer.history.messages.len() as u64 != edit.messages
-                || [writer.history.epoch, writer.history.revision] != edit.revision
+                || [writer.history.epoch, writer.history.order] != edit.revision
             {
                 return Err(Error::new("SessionChanged"));
             }
@@ -352,7 +352,7 @@ impl Session {
         let result = (|| {
             let mut writer = host.writer(&self.path, &lh_host::cancel::Flag::new(false))?;
             if writer.bytes() != change.end
-                || [writer.history.epoch, writer.history.revision] != change.revision
+                || [writer.history.epoch, writer.history.order] != change.revision
             {
                 return Err(Error::new("SessionChanged"));
             }

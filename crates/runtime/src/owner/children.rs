@@ -58,7 +58,7 @@ impl Session {
                 .map(|(name, _, dispatch)| (name.to_owned(), dispatch.clone()))
                 .collect();
             Ok(Some((
-                [history.epoch, history.revision],
+                [history.epoch, history.order],
                 writer.bytes(),
                 queries,
             )))
@@ -90,8 +90,7 @@ impl Session {
         }
         let result = (|| {
             let mut writer = host.writer(&self.path, &flag)?;
-            if [writer.history.epoch, writer.history.revision] != revision || writer.bytes() != end
-            {
+            if [writer.history.epoch, writer.history.order] != revision || writer.bytes() != end {
                 return Err(Error::new("SessionChanged"));
             }
             let repairs = lh_engine::child_repairs(writer.history, &delegated);

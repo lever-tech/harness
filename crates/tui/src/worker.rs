@@ -12,6 +12,7 @@ use lh_core::error::{Error, Result};
 use lh_core::event::{Event, Task};
 use lh_core::lock;
 use lh_core::policy::Approval;
+use lh_core::projection::Answer;
 use lh_core::usage::UsageTotal;
 use lh_front::state::Child;
 use lh_host::client::{Admission, Admit, Client, Stop};
@@ -330,7 +331,7 @@ impl Worker {
                         // revalidate the launch epoch and exact replay request together before
                         // observing any run.
                         let facts = if replay.is_some() {
-                            match watcher.facts() {
+                            match watcher.facts().settled() {
                                 Ok(facts) => Some(facts),
                                 Err(error) => break 'round Message::Failed(error),
                             }
@@ -434,12 +435,11 @@ impl Worker {
     }
     pub(crate) fn frame(&self) -> Result<Option<lh_core::record::Frame>> {
         let client = lock(&self.client);
-        let facts = match client.facts() {
-            Ok(facts) => facts,
-            Err(error) if error.name() == Error::FILE_NOT_FOUND => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        client.frame(facts.revision)
+        match client.retry(|facts| client.frame(facts.revision)) {
+            Ok((_, frame)) => Ok(frame.closed("SessionChanged")?),
+            Err(error) if error.name() == Error::FILE_NOT_FOUND => Ok(None),
+            Err(error) => Err(error),
+        }
     }
     pub(crate) fn running(&self) -> bool {
         self.running.load(Ordering::Relaxed) != 0
@@ -817,10 +817,18 @@ impl Files {
                 return Ok(());
             }
             let followed = match client.follow(self.cursor, status.seen.unwrap_or(0)) {
-                Ok(followed) => followed,
+                Answer::Done(followed) => followed,
                 // The log no longer goes on from what was read: the view
                 // rereads it whole, and so does this reader.
-                Err(error) if error.name() == "SessionChanged" => {
+                Answer::Stale(_) => {
+                    self.cursor = lh_core::projection::Follow {
+                        log: status.seen.unwrap_or(0),
+                        ..Default::default()
+                    };
+                    outbox.post(Message::Resync);
+                    return Ok(());
+                }
+                Answer::Fatal(error) if error.name() == "SessionChanged" => {
                     self.cursor = lh_core::projection::Follow {
                         log: status.seen.unwrap_or(0),
                         ..Default::default()
@@ -830,7 +838,7 @@ impl Files {
                 }
                 // A line this reader cannot pass: the view rereads the log whole. One report for
                 // this place, so a log that stays damaged is not announced every tick.
-                Err(_) => {
+                Answer::Fatal(_) => {
                     if self.trouble != Some(self.cursor.log) {
                         self.trouble = Some(self.cursor.log);
                         outbox.post(Message::Resync);
@@ -878,9 +886,9 @@ impl Files {
     fn children(&mut self, outbox: &mut Outbox, stop: &Flag, client: &Client) {
         let snapshot = self.spending.update(stop, |parts| {
             if parts.is_empty() {
-                client.facts()
+                client.facts().settled()
             } else {
-                client.child_facts(parts)
+                client.child_facts(parts).settled()
             }
         });
         let mut agents: Vec<_> = snapshot
@@ -1470,7 +1478,7 @@ mod tests {
         assert_eq!(peer.stop().len(), 1, "no duplicate provider attempt");
         // Capture the final owner-applied prefix only after work completed.
         // The real receipt followed a synced Accepted; it must occur once.
-        let end = observer.facts().unwrap().end;
+        let end = observer.facts().settled().unwrap().end;
         let mut log = String::new();
         let file = std::fs::File::open(shared.3.join(session::LOG)).unwrap();
         file.take(end).read_to_string(&mut log).unwrap();

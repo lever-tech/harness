@@ -447,7 +447,7 @@ impl<'a> Ui<'a> {
         let worker = self.worker()?;
         match self.state.page_owner(&worker.owner(), false) {
             Ok(true) => Ok(()),
-            Err(error) if matches!(error.name(), "ProjectionChanged" | "SessionChanged") => {
+            Err(error) if error.name() == "SessionChanged" => {
                 self.reload();
                 Ok(())
             }
@@ -503,7 +503,7 @@ impl<'a> Ui<'a> {
                         self.state.local.wrap_width = 0;
                         dirty = true;
                     }
-                    Some(Err(error)) if error.name() != "ProjectionChanged" => return Err(error),
+                    Some(Err(error)) => return Err(error),
                     _ => {
                         dirty |= self.reload_view(false);
                     }
@@ -615,7 +615,15 @@ impl<'a> Ui<'a> {
                 .display
                 .ok_or(Error::new("ProjectionHead"))?;
             let owner = self.worker()?.owner();
-            let (source, record) = owner.display_record(revision, origin.index)?;
+            let (source, record) = match owner.display_record(revision, origin.index) {
+                lh_core::projection::Answer::Done(record) => record,
+                // Another view's edit replaced the rows this block came from:
+                // the copy names a row that moved, and the next one finds it.
+                lh_core::projection::Answer::Stale(_) => {
+                    return Err(Error::new("SessionChanged"));
+                }
+                lh_core::projection::Answer::Fatal(error) => return Err(error),
+            };
             let head = lh_core::Head {
                 first: origin.index,
                 records: origin.index + 1,
@@ -675,6 +683,8 @@ impl<'a> Ui<'a> {
     }
     /// Does what a key asked for; true means exit.
     fn act(&mut self, action: Action, term: &mut Terminal) -> Result<bool> {
+        // A key is a reader's own act: a refusal after it is a new situation.
+        self.state.view.intent();
         match action {
             Action::None => {}
             Action::Latest => {
@@ -741,6 +751,8 @@ impl<'a> Ui<'a> {
                         self.state.view.relay()?;
                         self.state.drive(&worker.owner())
                     });
+                // A click the owner refuses reseeds the window inside
+                // `drive`, and asks the block again by its key.
                 if let Err(error) = result {
                     self.state.fail(&error);
                 }
@@ -905,6 +917,10 @@ impl<'a> Ui<'a> {
         let seen = self.worker.as_ref().map_or(0, Worker::seen);
         let record = matches!(line.event, lh_core::event::Event::Record(_));
         if !line.after(seen) {
+            // A record this view wrote itself is not shown again. None of them
+            // moves the window's order: only an edit does, and an edit shows
+            // here when this view did not write it. One this view wrote leaves
+            // the order behind, and the next read of the rows shown resolves it.
             return false;
         }
         self.took();
@@ -1318,11 +1334,14 @@ impl<'a> Ui<'a> {
     /// A target frame is previewed by the resident owner, not a client History.
     fn projection(&self, cfg: &Config, reframe: &Reframe) -> Result<lh_core::projection::Preview> {
         let client = self.worker()?.owner();
-        let facts = client.facts()?;
-        let old = client.frame(facts.revision)?;
-        let frame = reframe.frame(cfg, facts.used_mcp, facts.used_agent, old);
-        let cost = cfg.profile.rates(&frame.model);
-        client.preview(&facts, frame, cost, &cfg.profile.media)
+        let (_, preview) = client.retry(|facts| {
+            client.frame(facts.revision).then(|old| {
+                let frame = reframe.frame(cfg, facts.used_mcp, facts.used_agent, old);
+                let cost = cfg.profile.rates(&frame.model);
+                client.preview(frame, cost, &cfg.profile.media)
+            })
+        })?;
+        preview.closed("SessionChanged")
     }
     fn cache(&self, cfg: &Config) -> Option<String> {
         if !self.path.join(session::LOG).exists() {
@@ -1440,8 +1459,16 @@ impl<'a> Ui<'a> {
     fn reload_view(&mut self, changed: bool) -> bool {
         let loaded = (|| {
             let client = self.worker()?.owner();
-            let lh_core::projection::Start { head, facts } = client.seed()?;
-            let frame = client.frame(facts.revision)?;
+            let lh_core::projection::Start { head, facts } = client.seed().settled()?;
+            let (_, frame) = client.retry(|facts| client.frame(facts.revision))?;
+            let frame = match frame {
+                lh_core::projection::Answer::Done(frame) => frame,
+                // The window moved again between the two asks: the rows are
+                // still read whole, and only the frame is left to the editor
+                // that opens later. A refusal is not a failed reload.
+                lh_core::projection::Answer::Stale(_) => None,
+                lh_core::projection::Answer::Fatal(error) => return Err(error),
+            };
             let end = self.state.replay_owner(&client, head, facts.started_ms)?;
             Ok((facts, frame, end))
         })();
@@ -1839,14 +1866,20 @@ impl<'a> Ui<'a> {
     fn transcript(&mut self, term: &mut Terminal) -> Result<()> {
         use std::io::Write as _;
         let owner = self.worker()?.owner();
-        let facts = owner.facts()?;
+        let facts = owner.facts().settled()?;
         let file = Temp::new("")?;
         let mut output = std::fs::OpenOptions::new()
             .write(true)
             .truncate(true)
             .open(&file.0)?;
         for index in 0..facts.messages {
-            let message = owner.message(facts.revision, index)?;
+            let message = match owner.message(facts.revision, index) {
+                lh_core::projection::Answer::Done(message) => message,
+                lh_core::projection::Answer::Stale(_) => {
+                    return Err(Error::new("SessionChanged"));
+                }
+                lh_core::projection::Answer::Fatal(error) => return Err(error),
+            };
             // Editor rendering is inert and preserves message roles, calls and attachments. One
             // bounded message is held at a time.
             for line in edit::render(&[message], "").lines() {
@@ -1890,12 +1923,20 @@ impl<'a> Ui<'a> {
         prior: Option<&Frame>,
         instructions: bool,
     ) -> Result<Option<String>> {
-        let current = client.facts()?;
-        let Some(frame) = client.frame(current.revision)? else {
+        let (_, preview) = client.retry(|facts| {
+            client.frame(facts.revision).then(|frame| {
+                let Some(frame) = frame else {
+                    return lh_core::projection::Answer::Done(None);
+                };
+                let cost = self.cfg.profile.rates(&frame.model);
+                client
+                    .preview(frame.clone(), cost, &self.cfg.profile.media)
+                    .then(move |preview| lh_core::projection::Answer::Done(Some((frame, preview))))
+            })
+        })?;
+        let Some((frame, preview)) = preview.closed("SessionChanged")? else {
             return Ok(None);
         };
-        let cost = self.cfg.profile.rates(&frame.model);
-        let preview = client.preview(&current, frame.clone(), cost, &self.cfg.profile.media)?;
         self.state.unsent(preview.unsent);
         Ok(if instructions && prior.is_some_and(|old| old != &frame) {
             // An edit invalidates the old context size: only the owner's preview gives
@@ -1916,9 +1957,14 @@ impl<'a> Ui<'a> {
         // A session with no log yet holds the system message and nothing else: the rules this turn
         // would send stand in for it, so a chat can be framed before its first prompt.
         let client = self.worker()?.owner();
-        let facts = client.facts()?;
-        let prior = client.frame(facts.revision)?;
-        let mut messages = client.conversation(&facts)?;
+        let (facts, opened) = client.retry(|facts| {
+            client.frame(facts.revision).then(|prior| {
+                client
+                    .conversation(facts)
+                    .then(move |messages| lh_core::projection::Answer::Done((prior, messages)))
+            })
+        })?;
+        let (prior, mut messages) = opened.closed("SessionChanged")?;
         let fresh = messages.is_empty();
         if fresh {
             messages.push(lh_core::conversation::Message::text(
@@ -2446,6 +2492,19 @@ mod tests {
         fn shown(&mut self) -> String {
             let lines = self.state.take().into_iter().map(|line| line.text() + "\n");
             lines.collect::<String>() + &std::mem::take(&mut self.state.message)
+        }
+        /// Clicks the transcript row that starts with `text` and answers the read it asks
+        /// for through this view's owner, as the screen does.
+        fn click(&mut self, text: &str) -> String {
+            let rows = self.state.frame(1000, 40).rows;
+            let row = (rows.iter().enumerate())
+                .find(|(_, line)| line.text().starts_with(text))
+                .map(|(row, _)| row)
+                .unwrap_or_else(|| panic!("no row starts with {text:?}"));
+            let action = self.state.row_click(row);
+            assert!(action == crate::Action::Relay, "{action:?} for {text:?}");
+            assert!(!self.act(action, &mut terminal::tests::undrawn()).unwrap());
+            self.shown()
         }
         /// What it shows, taken as it comes, until `done` says the rows shown so far hold what is
         /// waited for: a wait on the rows themselves, bounded by `HANG` as `pump` is.
@@ -2977,7 +3036,7 @@ mod tests {
         // Instructions another view edited stay under a change here, made
         // before this view read them; once read, they are no config change.
         let owner = a.worker.as_ref().unwrap().owner();
-        let captured = owner.facts().unwrap();
+        let captured = owner.facts().settled().unwrap();
         owner.edit(&captured, None, Some("mine\n".into())).unwrap();
         a.enter("/effort default");
         assert_eq!(newest(), ["default", "mine\n"]);
@@ -3637,6 +3696,51 @@ mod tests {
     }
 
     #[test]
+    fn unfolding_a_block_reads_the_rows_after_a_settings_change_in_any_view() {
+        let peer = Peer::start(vec![calls("pwd"), text("one")]);
+        let (_tmp, config, sessions) = setup(&peer.url, json!({}));
+        let mut a = Ui::test(&config, &sessions, None, None);
+        a.enter("one");
+        let open =
+            |ui: &Ui| (ui.state.core.body.iter()).any(|row| row.text().starts_with(" ▾ 1 call"));
+        // The frame this view writes itself moves no order, so the rows shown
+        // still address the same records and the click reads them.
+        a.enter("/effort low");
+        let shown = a.click(" ▸ 1 call");
+        assert!(!shown.contains("Changed"), "{shown}");
+        assert!(open(&a), "the block opens: {shown}");
+        // And another view's frame moves no order either.
+        let path = a.path.clone();
+        let mut b = Ui::test(&config, &sessions, Some(&path), None);
+        b.enter("/effort high");
+        assert!(a.follow());
+        let shown = a.click(" ▾ 1 call");
+        assert!(!shown.contains("Changed"), "{shown}");
+        assert!(!open(&a), "the block folds: {shown}");
+        assert_eq!(peer.finish().len(), 2, "one turn, asked once");
+    }
+
+    #[test]
+    fn a_click_on_a_block_an_edit_left_behind_reads_the_log_again() {
+        let replies = vec![calls("true"), text("summary"), text("continued")];
+        let (peer, arrived, go) = held(replies, 1);
+        let (_tmp, config, sessions) = setup(&peer.url, json!({"compact_threshold":2}));
+        let mut ui = Ui::test(&config, &sessions, None, None);
+        ui.key("first");
+        ui.pump(|_| arrived.try_recv().ok());
+        ui.key("queued work\nsecond line");
+        go.send(()).unwrap();
+        ui.idle();
+        ui.settled();
+        // The compaction replaced the rows the block was folded in: the block
+        // is not the owner's any more, so the click reads the log again.
+        let shown = ui.click(" ▸ 1 call");
+        assert!(!shown.contains("Changed"), "{shown}");
+        assert!(shown.contains("the log changed; shown again"), "{shown}");
+        assert_eq!(peer.finish().len(), 3);
+    }
+
+    #[test]
     fn switching_to_a_running_session_keeps_its_turns_start() {
         let (peer, arrived, go) = held(vec![text("one")], 0);
         let (_tmp, config, sessions) = setup(&peer.url, json!({}));
@@ -3807,7 +3911,7 @@ mod tests {
         let mut entries: Vec<_> = (0..history.messages.len()).map(Entry::Keep).collect();
         entries.push(Entry::New(Box::new(look)));
         let owner = ui.worker.as_ref().unwrap().owner();
-        let facts = owner.facts().unwrap();
+        let facts = owner.facts().settled().unwrap();
         owner.edit(&facts, Some(entries), None).unwrap();
         assert!(ui.follow());
         media
@@ -4148,7 +4252,7 @@ mod physical_acceptance {
             let client = client.unwrap();
             let mut state = State::new(Meta::default(), Host::default(), Clock::test(None));
             state.core.window = 256 * 1024;
-            let head = client.seed().unwrap().head;
+            let head = client.seed().settled().unwrap().head;
             state.replay_owner(&client, head, None).unwrap();
             let origin = |state: &State| state.core.origin().unwrap().position();
             let first = |state: &State| state.body.iter().any(|row| row.text() == "FIRST PROMPT");
@@ -4176,7 +4280,7 @@ mod physical_acceptance {
                 "owner readback never scans the journal again"
             );
             assert!(state.core.detached);
-            let head = client.seed().unwrap().head;
+            let head = client.seed().settled().unwrap().head;
             state.replay_owner(&client, head, None).unwrap();
             assert_eq!(origin(&state), latest);
             assert!(!state.core.detached);

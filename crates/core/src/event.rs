@@ -108,6 +108,9 @@ pub struct Head {
     pub records: u64,
     /// Full display rank at captured end, including omitted rowless suffixes.
     pub total_records: u64,
+    /// `[incarnation, end of the newest Edit]`: the only value that changes what
+    /// a display index means. A client adopts it from a head; it never counts
+    /// records to rebuild it.
     pub revision: [u64; 2],
 }
 

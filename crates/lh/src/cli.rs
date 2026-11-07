@@ -754,7 +754,7 @@ impl Run {
                 _ => Ok(()),
             }
         };
-        let seen = client.facts()?.end;
+        let seen = client.facts().settled()?.end;
         let admission = match client.admit_report(Admit {
             task: Task::Prompt(prompt),
             seen: Some(seen),
@@ -938,7 +938,13 @@ fn drain_scripted(
     emit: &mut dyn FnMut(Event) -> Result<()>,
 ) -> Result<()> {
     loop {
-        let followed = client.follow(*cursor, through)?;
+        let followed = match client.follow(*cursor, through) {
+            lh_core::projection::Answer::Done(followed) => followed,
+            // A log another writer moved under this follower: the script
+            // stops read here, as it does when the log no longer goes on.
+            lh_core::projection::Answer::Stale(_) => return Err(Error::new("SessionChanged")),
+            lh_core::projection::Answer::Fatal(error) => return Err(error),
+        };
         *cursor = followed.cursor;
         for item in followed.items {
             match item {

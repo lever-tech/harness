@@ -229,7 +229,7 @@ impl TextReplay {
     }
 }
 fn changed() -> Error {
-    Error::new("ProjectionChanged")
+    Error::new("ProjectionFragment")
 }
 
 #[derive(Default)]

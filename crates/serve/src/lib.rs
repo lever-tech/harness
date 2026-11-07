@@ -860,7 +860,7 @@ impl View {
         let Some(client) = &self.client else {
             return;
         };
-        match client.facts() {
+        match client.facts().settled() {
             Ok(facts) => {
                 self.lost = false;
                 let settings = facts.settings.clone();
@@ -1689,11 +1689,19 @@ fn route(
                 }
                 let view = server.view(id)?;
                 let client = lock(&view).client()?;
+                // A refusal is answered, not failed: 200 with the head that
+                // supersedes the read, which a page reseeds from.
                 let reply = match query {
                     lh_core::projection::Read::Head => {
-                        lh_core::projection::Reply::Head(Box::new(client.seed()?.head))
+                        lh_core::projection::Reply::Head(Box::new(client.seed().settled()?.head))
                     }
-                    query => client.read(query)?,
+                    query => match client.read(query) {
+                        lh_core::projection::Answer::Done(reply) => reply,
+                        lh_core::projection::Answer::Stale(head) => {
+                            lh_core::projection::Reply::Stale(head)
+                        }
+                        lh_core::projection::Answer::Fatal(error) => return Err(error),
+                    },
                 };
                 http::json(&mut stream, 200, &reply)
             }
@@ -1913,6 +1921,10 @@ struct Reading {
     seed: Option<(lh_core::Head, u64, u64)>,
     /// The last read left a chunk unread: the next one does not wait.
     more: bool,
+    /// Heads this connection has had replaced since it last read a part of
+    /// one: `RESEEDS` of them in a row is a log edited faster than one head
+    /// can be read, and the stream waits for it to stand still.
+    refusals: u8,
     questions: BTreeMap<(u64, u64), Question>,
     questions_incarnation: String,
     /// Last upstream warning published to this stream.
@@ -1938,6 +1950,7 @@ impl Reading {
             cursor,
             seed: None,
             more: false,
+            refusals: 0,
             questions: BTreeMap::new(),
             questions_incarnation: String::new(),
             warned: 0,
@@ -2239,17 +2252,47 @@ impl View {
             only: false,
         };
         let followed = match self.owner()?.follow(cursor, through) {
-            // The log was rewritten: the head is folded again first.
-            Err(error) if error.name() == "SessionChanged" => {
+            lh_core::projection::Answer::Done(followed) => followed,
+            // The log was rewritten, or the fold moved under the cursor: the
+            // head is folded again first.
+            lh_core::projection::Answer::Stale(_) => {
                 self.reread();
+                if !self.reseeded(reading) {
+                    return Ok(Vec::new());
+                }
+                reading.more = true;
                 return self.snapshot(reading, incarnation, true);
             }
-            read => read?,
+            lh_core::projection::Answer::Fatal(error) if error.name() == "SessionChanged" => {
+                self.reread();
+                if !self.reseeded(reading) {
+                    return Ok(Vec::new());
+                }
+                reading.more = true;
+                return self.snapshot(reading, incarnation, true);
+            }
+            lh_core::projection::Answer::Fatal(error) => return Err(error),
         };
         reading.more = followed.more;
         let mut out = Vec::new();
         for item in followed.items {
             let piece = match item {
+                // Another view replaced the rows this connection shows. A
+                // record event cannot carry that: an edit has no display
+                // rank, so the page's fold drops it and the window stays on
+                // rows whose next read names a head that is gone. The head
+                // that supersedes them goes out instead, whole.
+                lh_core::projection::Item::Record {
+                    record: Record::Edit { .. },
+                    ..
+                } => {
+                    self.reread();
+                    if !self.reseeded(reading) {
+                        return Ok(Vec::new());
+                    }
+                    reading.more = true;
+                    return self.snapshot(reading, incarnation, true);
+                }
                 lh_core::projection::Item::Record { end, record } => {
                     reading.cursor.log = end;
                     self.seen = Some(self.seen.unwrap_or(0).max(end));
@@ -2276,6 +2319,9 @@ impl View {
         let next = followed.cursor;
         (reading.cursor.log, reading.cursor.run, reading.cursor.live) =
             (next.log, next.run, next.live);
+        // A follow that reached the end without an edit to replace the window
+        // is progress: the next refusal starts its own run.
+        reading.refusals = 0;
         Ok(out)
     }
     /// Takes the settings another view recorded and tells the client reading now: the
@@ -2325,7 +2371,7 @@ impl View {
             reading.warned = self.warnings.last().map_or(0, |(sequence, _)| *sequence);
         }
         self.connected()?;
-        let start = self.owner()?.seed()?;
+        let start = self.owner()?.seed().settled()?;
         if !self.busy
             && let Some(settings) = start.facts.settings.clone()
         {
@@ -2390,6 +2436,23 @@ impl View {
                 .clone(),
         })
     }
+    /// Whether this connection may have its head replaced again. `RESEEDS`
+    /// heads in a row, with no part of any of them read, is a log edited
+    /// faster than one head can be read: the connection keeps the window it
+    /// shows and the seed it could not read, stops asking, and tries afresh
+    /// on the next change. The step that hits the cap sends nothing more, so
+    /// no step re-snapshots twice and no stream spins on a head already gone.
+    fn reseeded(&mut self, reading: &mut Reading) -> bool {
+        if reading.refusals >= RESEEDS {
+            // The budget is whole again for the next change: the cap bounds
+            // one run of refusals, not the connection's life.
+            reading.refusals = 0;
+            reading.more = false;
+            return false;
+        }
+        reading.refusals += 1;
+        true
+    }
     /// At most 2 MiB of payload per service step: giant records carry exact
     /// continuations, never an oversized event or a hidden full-tail read.
     fn materialize(
@@ -2416,12 +2479,20 @@ impl View {
             }
             let client = self.owner()?;
             let part = match client.display_fragment(head.revision, *index, *offset) {
-                Ok(part) => part,
-                Err(error) if error.name() == "ProjectionChanged" => {
+                lh_core::projection::Answer::Done(part) => {
+                    reading.refusals = 0;
+                    part
+                }
+                // Another view's edit replaced the rows this seed names: the
+                // head that supersedes it starts the seed again.
+                lh_core::projection::Answer::Stale(_) => {
+                    if !self.reseeded(reading) {
+                        return Ok(out);
+                    }
                     reading.more = true;
                     return self.snapshot(reading, incarnation, true);
                 }
-                Err(error) => return Err(error),
+                lh_core::projection::Answer::Fatal(error) => return Err(error),
             };
             bytes += part.bytes.len();
             match part.next {
@@ -2439,6 +2510,9 @@ impl View {
 }
 /// How long a stream waits with nothing to send before it says lh is there.
 const PING: std::time::Duration = std::time::Duration::from_secs(25);
+/// How many heads one connection may have replaced in a row before it waits
+/// for the log to stand still.
+const RESEEDS: u8 = 3;
 /// Reads the session for one connection until it goes away. A client that reconnects
 /// sends the id of the last event it read, and one that opens the stream afresh says
 /// where from, or nowhere.
@@ -2830,28 +2904,42 @@ struct SourceLink {
 fn source_link(serve: &SharedView, target: SourceLink, stream: &mut Stream) -> Result<()> {
     let client = lock(serve).client()?;
     if target.origin.index == u64::MAX {
-        let source = target.live.ok_or(Error::new("ProjectionChanged"))?;
+        // A live row's link is resolved from the source the owner issued
+        // with the view's own window; one it no longer holds names a row
+        // that moved, and the page keeps no link rather than a wrong one.
+        let source = target.live.ok_or(Error::new("SessionChanged"))?;
         if source.revision != target.revision
             || source.run != target.origin.source.slot
             || source.start != target.origin.source.start
             || source.at != target.origin.source.end
         {
-            return Err(Error::new("ProjectionChanged"));
+            return Err(Error::new("SessionChanged"));
         }
         let mut replay =
             lh_front::replay::Replay::link(source, target.origin.row, target.cell, target.ordinal)?;
         while let Some(read) = replay.need() {
-            replay.give(client.read(read)?, Default::default())?;
+            let fragment = match client.read(read) {
+                lh_core::projection::Answer::Done(fragment) => fragment,
+                lh_core::projection::Answer::Stale(_) => {
+                    return Err(Error::new("SessionChanged"));
+                }
+                lh_core::projection::Answer::Fatal(error) => return Err(error),
+            };
+            replay.give(fragment, Default::default())?;
         }
         return http::json(stream, 200, &json!({"href": replay.finish_link()?}));
     }
-    let (source, record) = client.display_record(target.revision, target.origin.index)?;
+    let (source, record) = match client.display_record(target.revision, target.origin.index) {
+        lh_core::projection::Answer::Done(record) => record,
+        lh_core::projection::Answer::Stale(_) => return Err(Error::new("SessionChanged")),
+        lh_core::projection::Answer::Fatal(error) => return Err(error),
+    };
     // A forwarded source has start0 (unknown), but its applied end is exact.
     if source.end != target.origin.source.end
         || source.slot != target.origin.source.slot
         || (target.origin.source.start != 0 && source.start != target.origin.source.start)
     {
-        return Err(Error::new("ProjectionChanged"));
+        return Err(Error::new("SessionChanged"));
     }
     let href = lh_front::Core::resolve_display_link(
         record,
@@ -2859,7 +2947,7 @@ fn source_link(serve: &SharedView, target: SourceLink, stream: &mut Stream) -> R
         target.cell,
         target.ordinal,
     )
-    .ok_or(Error::new("ProjectionChanged"))?;
+    .ok_or(Error::new("SessionChanged"))?;
     http::json(stream, 200, &json!({"href": href}))
 }
 
@@ -2997,9 +3085,182 @@ mod tests {
         })
         .flatten()
     }
+    #[test]
+    fn a_seed_fragment_refused_between_the_head_and_its_rows_starts_the_head_again() {
+        let tmp = tempdir();
+        let mut serve = offline_view(tmp.path());
+        let mut log = begun(&serve.path, &serve.cfg);
+        for (role, text) in [(Role::User, "ask"), (Role::Assistant, "answer")] {
+            log.append(Record::Message {
+                input: None,
+                message: Message::text(role, text.into()),
+            })
+            .unwrap();
+        }
+        drop(log);
+        let mut reading = Reading::new(Cursor::default());
+        let pieces = serve.snapshot(&mut reading, "offline", false).unwrap();
+        let Some(AuthorityEvent::Snapshot(snapshot)) = pieces.first().map(|piece| &piece.1) else {
+            panic!("a snapshot starts the reading");
+        };
+        let (revision, records) = (snapshot.head.revision, snapshot.head.records);
+        assert!(records > 0 && reading.seed.is_some(), "rows to materialize");
+        // Another view keeps one of the two messages: the rows this seed names
+        // are not the records their index holds, so the owner refuses the
+        // fragment instead of serving a row the client cannot name.
+        let other = terminal(&serve);
+        let facts = other.facts().settled().unwrap();
+        other
+            .edit(
+                &facts,
+                Some(vec![
+                    lh_core::record::Entry::Keep(0),
+                    lh_core::record::Entry::Keep(1),
+                ]),
+                None,
+            )
+            .unwrap();
+        let pieces = serve.materialize(&mut reading, "offline").unwrap();
+        let Some(AuthorityEvent::Reset { snapshot }) = pieces.first().map(|piece| &piece.1) else {
+            panic!("a refused seed starts the head again");
+        };
+        assert_ne!(snapshot.head.revision, revision, "the new head");
+        assert!(snapshot.head.records > 0, "the new head has rows to read");
+        assert!(reading.seed.is_some(), "and materializes that head");
+    }
+
+    #[test]
+    fn another_views_edit_replaces_the_streams_window_instead_of_showing_as_a_record() {
+        let tmp = tempdir();
+        let mut serve = offline_view(tmp.path());
+        // A receiving stream claims the session, so the status names the
+        // length it may follow, and the view is attached before it reads.
+        serve.streams = 1;
+        serve.connected().unwrap();
+        let mut log = begun(&serve.path, &serve.cfg);
+        for (role, text) in [(Role::User, "ask"), (Role::Assistant, "answer")] {
+            log.append(Record::Message {
+                input: None,
+                message: Message::text(role, text.into()),
+            })
+            .unwrap();
+        }
+        drop(log);
+        let mut reading = Reading::new(Cursor::default());
+        // The connection reads the session whole first.
+        for _ in 0..8 {
+            if serve.reading(&mut reading).unwrap().is_empty() {
+                break;
+            }
+        }
+        let other = terminal(&serve);
+        let facts = other.facts().settled().unwrap();
+        other
+            .edit(
+                &facts,
+                Some(vec![
+                    lh_core::record::Entry::Keep(0),
+                    lh_core::record::Entry::Keep(1),
+                ]),
+                None,
+            )
+            .unwrap();
+        // What a stream does at the top of every step: the status it acts on
+        // is read again, so the edit is inside the length it follows.
+        serve.applied();
+        let pieces = serve.reading(&mut reading).unwrap();
+        assert!(
+            matches!(
+                pieces.first().map(|piece| &piece.1),
+                Some(AuthorityEvent::Reset { .. })
+            ),
+            "the head goes out, not the record"
+        );
+        assert!(
+            !pieces.iter().any(|piece| matches!(
+                &piece.1,
+                AuthorityEvent::Recorded {
+                    record: Recorded::Edit { .. },
+                    ..
+                }
+            )),
+            "a page cannot fold an edit record"
+        );
+        assert!(reading.seed.is_some(), "and its rows follow");
+    }
+
+    #[test]
+    fn a_head_refused_again_and_again_waits_for_the_log_to_stand_still() {
+        let tmp = tempdir();
+        let mut serve = offline_view(tmp.path());
+        serve.streams = 1;
+        let mut log = begun(&serve.path, &serve.cfg);
+        for (role, text) in [(Role::User, "ask"), (Role::Assistant, "answer")] {
+            log.append(Record::Message {
+                input: None,
+                message: Message::text(role, text.into()),
+            })
+            .unwrap();
+        }
+        drop(log);
+        serve.connected().unwrap();
+        let mut reading = Reading::new(Cursor::default());
+        serve.snapshot(&mut reading, "offline", false).unwrap();
+        assert!(reading.seed.is_some(), "rows to materialize");
+        let other = terminal(&serve);
+        let edit = || {
+            let facts = other.facts().settled().unwrap();
+            other
+                .edit(
+                    &facts,
+                    Some(vec![
+                        lh_core::record::Entry::Keep(0),
+                        lh_core::record::Entry::Keep(1),
+                    ]),
+                    None,
+                )
+                .unwrap();
+        };
+        // Each head is refused by an edit that lands before its first part.
+        for _ in 0..RESEEDS {
+            edit();
+            serve.applied();
+            let pieces = serve.reading(&mut reading).unwrap();
+            assert!(
+                matches!(
+                    pieces.first().map(|piece| &piece.1),
+                    Some(AuthorityEvent::Reset { .. })
+                ),
+                "a refused head is replaced"
+            );
+            assert!(reading.more, "and its rows follow at once");
+        }
+        // One more, and the connection waits: it keeps the window it shows and
+        // the seed it could not read, and sends no record of the log again.
+        edit();
+        serve.applied();
+        let pieces = serve.reading(&mut reading).unwrap();
+        assert!(pieces.is_empty(), "no reset it cannot materialize");
+        assert!(!reading.more, "the stream waits");
+        assert!(reading.seed.is_some(), "the unread seed is kept");
+        // The next change is tried afresh.
+        edit();
+        serve.applied();
+        let pieces = serve.reading(&mut reading).unwrap();
+        assert!(
+            matches!(
+                pieces.first().map(|piece| &piece.1),
+                Some(AuthorityEvent::Reset { .. })
+            ),
+            "the cap bounds one run, not the connection"
+        );
+    }
+
     fn seeded(client: &Client, seed: &mut lh_core::projection::Seed, core: &mut lh_front::Core) {
         while let Some((index, offset)) = seed.pending() {
-            let fragment = (client.display_fragment(seed.head.revision, index, offset)).unwrap();
+            let fragment = (client.display_fragment(seed.head.revision, index, offset))
+                .settled()
+                .unwrap();
             let source = fragment.source;
             if let Some(record) = seed.push(fragment).unwrap() {
                 core.seed_display(record, &seed.head, index, source, Default::default());
@@ -3199,7 +3460,14 @@ mod tests {
         let physical = session::physical::measured::Observer::new(&serve.path);
         serve.connected().unwrap();
         assert_eq!(
-            serve.client.as_ref().unwrap().facts().unwrap().end,
+            serve
+                .client
+                .as_ref()
+                .unwrap()
+                .facts()
+                .settled()
+                .unwrap()
+                .end,
             captured
         );
         assert_eq!(physical.counts().validation, captured);
@@ -3254,10 +3522,7 @@ mod tests {
                                     "offset" => bad.offset += 1,
                                     _ => bad.next = Some(bad.offset),
                                 }
-                                let expected = match field {
-                                    "next" => "ProjectionFragment",
-                                    _ => "ProjectionChanged",
-                                };
+                                let expected = "ProjectionFragment";
                                 browser
                                     .apply(rewired(AuthorityEvent::Projection { fragment: bad }));
                                 assert_eq!(browser.core.message, expected, "{field} fence");
@@ -3315,6 +3580,7 @@ mod tests {
             }
             let descriptor = client
                 .before(browser.core.display.unwrap().0, seam.index + 1)
+                .settled()
                 .unwrap();
             let mut seed = lh_core::projection::Seed::new(descriptor).unwrap();
             let mut older = lh_front::Core::new(Default::default(), 2 * 1024 * 1024);
@@ -3334,7 +3600,7 @@ mod tests {
         }
         let begins = |cell: &lh_front::line::Cell| cell.line.text().starts_with("GIANT-BEGIN");
         assert!(cells(&browser).any(|cell| cell.offset == 0 && begins(cell)));
-        let start = client.seed().unwrap();
+        let start = client.seed().settled().unwrap();
         let mut seed = lh_core::projection::Seed::new(start.head).unwrap();
         browser.core.seed_begin(
             &mut browser.local,
@@ -3371,12 +3637,10 @@ mod tests {
             lh_core::projection::Read::Facts,
             lh_core::projection::Read::Prompts {
                 revision: [1, 2],
-                end: 0,
+                total: 0,
                 before: 1,
             },
             lh_core::projection::Read::Preview {
-                revision: [1, 2],
-                end: 0,
                 frame: Box::new(lh_config::settings::frame(
                     &Config::load(&server.dir.join("config.json"), None).unwrap(),
                     &[],
@@ -3394,9 +3658,7 @@ mod tests {
                 offset: 0,
             },
             lh_core::projection::Read::Child {
-                revision: [1, 2],
-                end: 0,
-                index: 0,
+                name: "worker".into(),
             },
         ] {
             let (status, answer) = server.request(
@@ -3406,6 +3668,34 @@ mod tests {
             );
             assert_eq!(status, 400);
             assert_eq!(answer["error"], "InvalidArgument");
+        }
+        peer.finish();
+    }
+
+    #[test]
+    fn a_page_read_that_is_refused_answers_the_head_not_an_error() {
+        let (_tmp, peer, server) = served(Vec::new(), json!({}));
+        let (status, head) = server.post("/read", &json!({ "kind": "head" }));
+        assert_eq!(status, 200, "{head}");
+        let captured = head["value"]["revision"].clone();
+        let other = json!([
+            captured[0].as_u64().unwrap_or_default(),
+            1 + captured[1].as_u64().unwrap_or_default()
+        ]);
+        for revision in [captured.clone(), other] {
+            let query = json!({
+                "kind": "record",
+                "revision": revision,
+                "index": 0,
+                "offset": 0,
+            });
+            let (status, answer) = server.post("/read", &query);
+            assert_eq!(status, 200, "a refusal is answered, not failed: {answer}");
+            assert_eq!(answer["kind"], "stale", "{answer}");
+            assert_eq!(
+                answer["value"]["revision"], captured,
+                "the head that supersedes the read names this window"
+            );
         }
         peer.finish();
     }
@@ -4478,7 +4768,7 @@ mod tests {
             let b = "B".repeat(43);
             view.client.as_mut().unwrap().incarnation = a.clone();
             let keeper = view.client.as_ref().unwrap().clone();
-            let end = Some(keeper.facts().unwrap().end);
+            let end = Some(keeper.facts().settled().unwrap().end);
             view.apply(Ok(warned(&keeper, end, vec![(900, OLD.into())])));
             let mut reading = Reading::new(Cursor::default());
             let mut browser = browser(80, 24);
@@ -4509,7 +4799,7 @@ mod tests {
             if mode == "same" {
                 warnings.insert(0, (900, OLD.into()));
             }
-            let end = Some(client.facts().unwrap().end);
+            let end = Some(client.facts().settled().unwrap().end);
             view.apply(Ok(warned(&client, end, warnings)));
             assert_eq!(view.warnings.last().unwrap().0, sequence);
 
@@ -5450,8 +5740,11 @@ mod tests {
             if edited {
                 terminal
                     .edit(
-                        &terminal.facts().unwrap(),
-                        Some(vec![lh_core::record::Entry::Keep(0)]),
+                        &terminal.facts().settled().unwrap(),
+                        Some(vec![
+                            lh_core::record::Entry::Keep(0),
+                            lh_core::record::Entry::Keep(1),
+                        ]),
                         None,
                     )
                     .unwrap();
@@ -6816,13 +7109,19 @@ mod tests {
         state.applied();
         let requester_events = drain(&mut state, &mut requester);
         let observer_events = drain(&mut state, &mut observer);
-        // The page resets on the edit record and reads the kept prompt again.
+        // The page cannot fold an edit record, so the head it supersedes goes
+        // out whole: the observer's window is replaced, and it reads the kept
+        // prompt again.
         assert!(
-            has(
+            (observer_events.iter()).any(|event| event["type"] == "reset"),
+            "the observer's window is replaced: {observer_events:?}"
+        );
+        assert!(
+            !has(
                 &observer_events,
                 json!({"type": "recorded", "record": {"type": "edit"}})
             ),
-            "the observer sees the edited document: {observer_events:?}"
+            "no edit record reaches a page: {observer_events:?}"
         );
         for events in [&requester_events, &observer_events] {
             let encoded = serde_json::to_string(events).unwrap();

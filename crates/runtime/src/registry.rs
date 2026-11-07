@@ -8,6 +8,7 @@ use crate::children::ChildStart;
 use lh_core::error::{Error, Result};
 use lh_core::lock;
 use lh_core::policy::Approval;
+use lh_core::projection::Answer;
 use lh_core::{
     conversation::Message,
     projection::{Read, Reply},
@@ -348,23 +349,41 @@ impl Registry {
         path: &Path,
         revision: [u64; 2],
         index: u64,
-    ) -> Result<Message> {
+    ) -> Answer<Message> {
         #[cfg(test)]
         if let Some(hook) = lock(&self.before_message).take() {
             hook();
         }
-        let read = |offset| {
+        let mut assembly = lh_core::projection::Assembly::default();
+        let mut offset = 0;
+        loop {
             let request = lh_core::projection::Read::Message {
                 revision,
                 index,
                 offset,
             };
-            match self.read(path, request)? {
-                lh_core::projection::Reply::Fragment(part) => Ok(part),
-                _ => Err(Error::new("ProjectionReply")),
+            let part = match self.read(path, request) {
+                Ok(lh_core::projection::Reply::Fragment(part)) => part,
+                Ok(lh_core::projection::Reply::Stale(head)) => return Answer::Stale(head),
+                Ok(_) => return Answer::Fatal(Error::new("ProjectionReply")),
+                Err(error) => return Answer::Fatal(error),
+            };
+            if (part.revision, part.index, part.offset) != (revision, index, offset) {
+                return Answer::Fatal(Error::new("ProjectionFragment"));
             }
-        };
-        Ok(lh_core::projection::assemble(revision, index, read)?.0)
+            let next = part.next;
+            let value = match assembly.push(part) {
+                Ok(value) => value,
+                Err(error) => return Answer::Fatal(error),
+            };
+            if let Some(message) = value {
+                return Answer::Done(message);
+            }
+            let Some(next) = next else {
+                return Answer::Fatal(Error::new("ProjectionFragment"));
+            };
+            offset = next;
+        }
     }
     /// An idle session's last answer. An owner that reloads (a fresh epoch) or edits
     /// between the facts and this read changes the revision, so read both again rather than
@@ -382,11 +401,16 @@ impl Registry {
                 return Ok(None);
             };
             match self.message(path, facts.revision, index) {
-                Err(error) if error.name() == "ProjectionChanged" => facts = self.facts(path)?,
-                reply => return reply.map(Some),
+                // The owner's window moved between the facts and this read:
+                // read both again, which this auxiliary may do three times.
+                Answer::Stale(_) => facts = self.facts(path)?,
+                Answer::Fatal(error) => return Err(error),
+                Answer::Done(message) => return Ok(Some(message)),
             }
         }
-        Err(Error::new("ProjectionChanged"))
+        // Three windows in a row moved under one read: the session is being
+        // edited without pause, and there is no last reply to name.
+        Err(Error::new("ProjectionUnavailable"))
     }
     pub(crate) fn start(
         self: &Arc<Self>,
@@ -662,8 +686,8 @@ mod tests {
         let mut stale = registry.facts(&path).unwrap();
         stale.revision[0] += 1;
         let index = stale.last_assistant.unwrap();
-        let stale_read = registry.message(&path, stale.revision, index).unwrap_err();
-        assert_eq!(stale_read.name(), "ProjectionChanged");
+        let stale_read = registry.message(&path, stale.revision, index);
+        assert!(matches!(stale_read, Answer::Stale(_)), "{stale_read:?}");
         let reply = registry.last_reply(&path, stale).unwrap().unwrap();
         assert_eq!(reply.content.as_deref(), Some("answer"));
     }

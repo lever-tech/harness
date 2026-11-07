@@ -323,7 +323,7 @@ impl State {
         self.view.now = self.clock.moment();
         let reloaded = self
             .view
-            .reseed(head, Some(open))
+            .reseed(head, Some(open), None)
             .and_then(|()| self.drive(client));
         if reloaded.is_err() {
             self.view.seed = None;
@@ -346,10 +346,20 @@ impl State {
             {
                 self.replay_payloads += 1;
             }
-            let reply = client
-                .read(read)
-                .inspect_err(|_| self.view.read_failed(None))?;
-            self.view.give(None, reply)?;
+            match client.read(read) {
+                lh_core::projection::Answer::Done(reply) => self.view.give(None, reply)?,
+                // The owner's window moved under this read: reseed the window
+                // from the head that supersedes it, as a page does. Its
+                // replays answer nothing now, so none is left waiting.
+                lh_core::projection::Answer::Stale(head) => {
+                    let open = head.open;
+                    self.view.stale(head, Some(open))?;
+                }
+                lh_core::projection::Answer::Fatal(error) => {
+                    self.view.read_failed(None);
+                    return Err(error);
+                }
+            }
         }
         Ok(())
     }
@@ -879,7 +889,10 @@ pub(crate) mod tests {
         for index in head.first..head.records {
             let mut offset = Some(0);
             while let Some(at) = offset {
-                let fragment = client.display_fragment(head.revision, index, at).unwrap();
+                let fragment = client
+                    .display_fragment(head.revision, index, at)
+                    .settled()
+                    .unwrap();
                 offset = fragment.next;
                 view.apply(lh_core::AuthorityEvent::Projection { fragment });
             }
@@ -905,7 +918,7 @@ pub(crate) mod tests {
             _ => None,
         }) {
             payloads += usize::from(matches!(read, lh_core::projection::Read::Record { .. }));
-            let reply = client.read(read).unwrap();
+            let reply = client.read(read).settled().unwrap();
             out = view.dispatch(lh_front::Msg::Read { serial, reply });
         }
         payloads
@@ -914,7 +927,7 @@ pub(crate) mod tests {
     fn canonical_native_and_portable_pages_keep_literal_markdown_without_repeat_record_reads() {
         let text = "首 **太**\n[文](u)\n标题\n===\n| 甲 | 乙 |\n|---|---|\n| 中 | 😀 |\n```rs\n原 **样**\n\n```\n尾\n".repeat(2000);
         with_owner(turn("question", &text), |client| {
-            let head = client.seed().unwrap().head;
+            let head = client.seed().settled().unwrap().head;
             let (mut native, mut portable) = seeded(client, head.clone(), Some(1536));
             for prompt in [&mut native.prompt, &mut portable.core.prompt] {
                 prompt.set("draft é中".into());
@@ -1005,10 +1018,11 @@ pub(crate) mod tests {
     fn cached_row_zero_and_preceding_user_import_keep_the_literal_single_blank() {
         let reply = format!("first\n{}", "continuation\n".repeat(512));
         with_owner(turn("U", &reply), |client| {
-            let head = client.seed().unwrap().head;
+            let head = client.seed().settled().unwrap().head;
             let source = |index| {
                 client
                     .display_fragment(head.revision, index, 0)
+                    .settled()
                     .unwrap()
                     .source
             };
@@ -1108,8 +1122,8 @@ pub(crate) mod tests {
         let first = recorded.count() as u64 + 1;
         records.extend((0..3).flat_map(turn));
         with_owner(records, |client| {
-            let captured = client.seed().unwrap().head;
-            let head = client.after(captured.revision, first).unwrap();
+            let captured = client.seed().settled().unwrap().head;
+            let head = client.after(captured.revision, first).settled().unwrap();
             assert_eq!(head.first, first);
             assert!(head.first > 0, "the seed omits a real prefix");
             assert_eq!(head.records, captured.records);
@@ -1134,6 +1148,67 @@ pub(crate) mod tests {
                 grid_frame(native.frame(30, 12)),
                 view.frame(),
                 "the seeded view and the replay must draw identical rows and status"
+            );
+        });
+    }
+
+    #[test]
+    fn a_click_after_another_view_rewinds_reseeds_and_opens_the_block() {
+        let reply = calls(&[("one", "printf hi")]);
+        let mut result = exited(Some(0), Some(10));
+        (result.artifact, result.output_bytes) = (Some(lh_core::conversation::artifact(0)), 2);
+        let tool = Message::tool("one".into(), result, "ok".into());
+        let records = vec![
+            begun(0),
+            rec(Role::User, "go"),
+            msg(reply),
+            Record::Policy(lh_core::record::PolicyRecord {
+                tool_call_id: "one".into(),
+                command: Some("printf hi".into()),
+                mcp: None,
+                agent: None,
+                decision: Some(lh_core::policy::Action::Allow),
+                rule: None,
+                why: None,
+                approval: None,
+            }),
+            msg(tool),
+            rec(Role::Assistant, "done"),
+            Record::done(&Ok(Outcome::Completed), 1500),
+        ];
+        with_owner(records, |client| {
+            let head = client.seed().settled().unwrap().head;
+            let (mut native, _page) = seeded(client, head, None);
+            assert_eq!(click_row(&mut native, 30, " ▸ 1 call", 0), Action::Relay);
+            native.view.relay().unwrap();
+            // Another view rewound the log: keeping every message still
+            // replaces the display a click names, because its order moves.
+            let kept = (0..5).map(lh_core::record::Entry::Keep).collect();
+            let edit = Record::Edit {
+                frame: None,
+                messages: kept,
+            };
+            client.fixture(vec![edit]).unwrap();
+            native.drive(client).unwrap();
+            assert_eq!(native.core.message, "the log changed; shown again");
+            // The rows the click named are the first click's, so the block
+            // still opens: the second click reads the window the head named.
+            assert_eq!(click_row(&mut native, 30, " ▸ 1 call", 0), Action::Relay);
+            native.view.relay().unwrap();
+            native.drive(client).unwrap();
+            assert!(
+                native
+                    .view
+                    .core
+                    .body
+                    .iter()
+                    .any(|row| row.text().starts_with(" ▾ 1 call")),
+                "the block opens"
+            );
+            assert!(
+                !native.core.message.contains("Projection"),
+                "{}",
+                native.core.message
             );
         });
     }
