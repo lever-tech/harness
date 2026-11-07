@@ -4,6 +4,7 @@ use crate::{clock::Clock, config::Config, error::PathLabel};
 use lh_core::{
     argv::Argv,
     error::{Error, Result},
+    projection::Answer,
     record::Settings,
     wire::Effort,
 };
@@ -13,11 +14,11 @@ use std::path::Path;
 /// where they differ from the newest: what `--profile` does to a session
 /// that exists. What it changes, in words, or `None`.
 pub fn apply(cfg: &Config, client: &crate::client::Client) -> Result<Option<String>> {
-    let facts = client.facts()?;
+    // Validate BEFORE writing settings or a frame, on that same owner fold.
+    let facts = client.facts().settled()?;
     let frame = lh_config::settings::frame_with_tools(cfg, facts.used_mcp, facts.used_agent);
     let cost = cfg.profile.rates(&frame.model);
-    // Validate BEFORE writing settings or a frame, on that same owner fold.
-    let preview = client.preview(&facts, frame.clone(), cost, &cfg.profile.media)?;
+    let preview = client.preview(frame, cost, &cfg.profile.media).settled()?;
     let logged = facts.settings.as_ref();
     let settings = Settings {
         name: logged.and_then(|s| s.name.clone()),
@@ -240,7 +241,7 @@ pub fn open(
         Err(error) => return Err(error.into()),
     };
     let client = crate::client::Client::open(cfg, path, sessions, name, clock, start)?;
-    let lh_core::projection::Start { head, facts } = client.seed()?;
+    let lh_core::projection::Start { head, facts } = client.seed().settled()?;
     if existing {
         facts.header.as_ref().ok_or(Error::new("InvalidSession"))?;
     }
@@ -273,7 +274,7 @@ pub fn synchronize(
         }
         return client.settle(base, now, draft.effort);
     }
-    let facts = client.facts()?;
+    let facts = client.facts().settled()?;
     if seen != Some(facts.end) {
         return Err(Error::new("SessionChanged"));
     }
@@ -301,25 +302,25 @@ pub fn effort(
             deferred: true,
         });
     }
-    let facts = client.facts()?;
-    if seen != Some(facts.end) {
+    let probe = client.facts().settled()?;
+    if seen != Some(probe.end) {
         return Err(Error::new("SessionChanged"));
     }
     let draft = crate::client::FrameDraft {
         effort: cfg.effort,
         ..Default::default()
     };
-    let frame = draft.frame(
-        cfg,
-        facts.used_mcp,
-        facts.used_agent,
-        client.frame(facts.revision)?,
-    );
-    let cost = cfg.profile.rates(&frame.model);
-    let change = match client.preview(&facts, frame, cost, &cfg.profile.media) {
-        Ok(preview) => preview.change,
-        Err(error) if error.name() == "ProjectionChanged" => return Err(error),
-        Err(error) => Some(format!("cannot send: {}", error.name())),
+    let (facts, preview) = client.retry(|facts| {
+        client.frame(facts.revision).then(|prior| {
+            let frame = draft.frame(cfg, facts.used_mcp, facts.used_agent, prior);
+            let cost = cfg.profile.rates(&frame.model);
+            client.preview(frame, cost, &cfg.profile.media)
+        })
+    })?;
+    let change = match preview {
+        Answer::Done(preview) => preview.change,
+        Answer::Stale(_) => return Err(Error::new("SessionChanged")),
+        Answer::Fatal(error) => Some(format!("cannot send: {}", error.name())),
     };
     let written = client.apply_configuration(&facts, base, now, cfg, draft)?;
     Ok(Applied {
@@ -390,7 +391,10 @@ fn profiles(
     if let Ok(names) = Config::shown(config, &cfg.name) {
         cfg.profiles = names;
     }
-    let facts = client.as_ref().map(|client| client.facts()).transpose();
+    let facts = client
+        .as_ref()
+        .map(|client| client.facts().settled())
+        .transpose();
     let profiles = cfg.profiles.clone();
     (profiles.into_iter())
         .map(|name| {
@@ -410,9 +414,9 @@ fn profiles(
                                 facts.used_agent,
                             );
                             let cost = next.profile.rates(&frame.model);
-                            client.preview(facts, frame, cost, &next.profile.media)
+                            client.preview(frame, cost, &next.profile.media).settled()
                         })
-                        .map(|preview| preview.note().unwrap_or("keeps cache".into()))
+                        .map(|preview| preview.note().unwrap_or_else(|| "keeps cache".into()))
                         .unwrap_or_else(|error| format!("cannot send: {}", error.name()));
                     format!("{} · {note}", next.profile.model)
                 }
@@ -443,9 +447,9 @@ fn efforts(cfg: &Config) -> Vec<lh_core::command::Choice> {
 
 fn prompts(client: Option<&crate::client::Client>) -> Result<Vec<lh_core::command::Choice>> {
     let client = client.ok_or(Error::new("RuntimeUnavailable"))?;
-    let facts = client.facts()?;
-    let mut items: Vec<lh_core::command::Choice> = client
-        .prompts(&facts)?
+    let (_, labels) = client.retry(|facts| client.prompts(facts))?;
+    let mut items: Vec<lh_core::command::Choice> = labels
+        .closed("SessionChanged")?
         .into_iter()
         .map(|label| lh_core::command::Choice {
             label,

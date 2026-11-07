@@ -93,7 +93,7 @@ fn open(path: &Path, invocation: &Invocation<'_>, targeted: bool) -> Result<Clie
     })?;
     if !invocation.has("no-config") {
         let config = config_path(invocation)?;
-        let facts = client.facts()?;
+        let facts = client.facts().settled()?;
         facts
             .header
             .as_ref()

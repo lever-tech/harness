@@ -117,7 +117,7 @@ export async function start(options={}) {
   const follow=()=>{transcript.follow=true;if(detached){cursor="0";startStream();}page.latest();};
   const read=async query=>{
     const response=await wire.request(`${base}/read`,{method:"POST",headers:{"content-type":"application/json"},body:stringify(query)});
-    if(!response.ok)throw new Error("ProjectionChanged");return parse(await response.text());
+    if(!response.ok)throw new Error("TransportFailed");return parse(await response.text());
   };
   // Page from the window's own seam; the core names each read it needs.
   const backfill=(forward=false)=>{
@@ -140,7 +140,7 @@ export async function start(options={}) {
       }catch(error){report(error);}
     },
     onLink:async link=>{
-      try {const response=await wire.request(`${base}/link`,{method:"POST",headers:{"content-type":"application/json"},body:stringify(link)});if(!response.ok)throw new Error("ProjectionChanged");const safe=href(parse(await response.text()).href);if(safe)win?.open?.(safe,"_blank","noopener,noreferrer");}catch(error){report(error);}
+      try {const response=await wire.request(`${base}/link`,{method:"POST",headers:{"content-type":"application/json"},body:stringify(link)});if(!response.ok)throw new Error("TransportFailed");const safe=href(parse(await response.text()).href);if(safe)win?.open?.(safe,"_blank","noopener,noreferrer");}catch(error){report(error);}
     },
     onCopy:async text=>{try {await (options.clipboard??globalThis.navigator?.clipboard)?.writeText(text);announce(ui.labels.copied);paint();}catch(error){announce(ui.labels.copy_failed);paint();}},
   });

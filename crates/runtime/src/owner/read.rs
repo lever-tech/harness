@@ -199,17 +199,16 @@ fn answer(
     request: Read,
     cache: &mut Cache,
 ) -> Result<Reply> {
-    let revision = [h.epoch, h.revision];
-    let changed = || Error::new("ProjectionChanged");
+    let revision = [h.epoch, h.order];
     match request {
         Read::Prompts {
             revision: expected,
-            end: captured,
+            total,
             before,
         } => {
-            let before = usize::try_from(before).map_err(|_| changed())?;
-            if expected != revision || captured != end || before > h.prompts.len() {
-                return Err(changed());
+            let before = usize::try_from(before).map_err(|_| Error::new("ProjectionOffset"))?;
+            if expected != revision || total != h.prompts.len() as u64 || before > h.prompts.len() {
+                return Ok(stale(h, end));
             }
             let start = before.saturating_sub(128);
             let labels = h.prompts[start..before]
@@ -236,16 +235,8 @@ fn answer(
                 labels,
             }))
         }
-        Read::Preview {
-            revision: expected,
-            end: captured,
-            frame,
-            cost,
-            media,
-        } => {
-            if expected != revision || captured != end {
-                return Err(changed());
-            }
+        // A preview addresses no position: it answers for the fold as it stands.
+        Read::Preview { frame, cost, media } => {
             if !frame.valid() {
                 return Err(Error::new("InvalidRecord"));
             }
@@ -261,12 +252,9 @@ fn answer(
             revision: expected,
             index,
         } => {
-            if expected != revision {
-                return Err(changed());
-            }
-            let index = usize::try_from(index).map_err(|_| changed())?;
-            if index > h.display.len() {
-                return Err(changed());
+            let index = usize::try_from(index).map_err(|_| Error::new("ProjectionOffset"))?;
+            if expected != revision || index > h.display_end {
+                return Ok(stale(h, end));
             }
             Ok(Reply::Head(Box::new(head(h, end, index, true))))
         }
@@ -274,12 +262,9 @@ fn answer(
             revision: expected,
             index,
         } => {
-            if expected != revision {
-                return Err(changed());
-            }
-            let index = usize::try_from(index).map_err(|_| changed())?;
-            if index >= h.display_end {
-                return Err(changed());
+            let index = usize::try_from(index).map_err(|_| Error::new("ProjectionOffset"))?;
+            if expected != revision || index >= h.display_end {
+                return Ok(stale(h, end));
             }
             let mut through = index + quantum(h.display[index..h.display_end].iter());
             // A byte cut inside a closed call block would import its raw calls and then discard
@@ -293,7 +278,12 @@ fn answer(
             next.first = h.display_contexts.get(index).copied().unwrap_or(index) as u64;
             Ok(Reply::Head(Box::new(next)))
         }
-        Read::Live { .. } | Read::Follow { .. } => Err(Error::new("ProjectionChanged")),
+        // Followed reads go straight to the run's lines and never reach this fold; Live is
+        // answered by `live_part`. Neither is a fenced display read.
+        Read::Live { .. } | Read::Follow { .. } => {
+            debug_assert!(false, "unreachable read class on the fold");
+            Err(Error::new(Error::RUNTIME_PROTOCOL))
+        }
         Read::Facts => Ok(Reply::Facts(Box::new(facts(h, end, durable, run)))),
         Read::Busy => Ok(Reply::Busy(run.is_some())),
         Read::Delegated { dispatch } => delegated(h, &dispatch),
@@ -302,24 +292,27 @@ fn answer(
             index,
             offset,
         } => {
-            if expected != revision {
-                return Err(changed());
+            let index = usize::try_from(index).map_err(|_| Error::new("ProjectionOffset"))?;
+            if expected != revision || index >= h.display_end {
+                return Ok(stale(h, end));
             }
-            let item = h
-                .display
-                .get(usize::try_from(index).map_err(|_| changed())?)
-                .ok_or_else(changed)?;
+            let Some(item) = h.display.get(index) else {
+                return Ok(stale(h, end));
+            };
             let part = match item {
                 Display::Message {
                     index: message,
                     source,
                 } => {
-                    let message = h.messages.get(*message).ok_or_else(changed)?;
+                    let message = h
+                        .messages
+                        .get(*message)
+                        .ok_or_else(|| Error::new("ProjectionReply"))?;
                     let record = lh_core::wire::message_record(message);
-                    cache.part(0, &record, revision, index, *source, offset)?
+                    cache.part(0, &record, revision, index as u64, *source, offset)?
                 }
                 Display::Metadata { record, source } => {
-                    cache.part(0, record, revision, index, *source, offset)?
+                    cache.part(0, record, revision, index as u64, *source, offset)?
                 }
             };
             Ok(Reply::Fragment(part))
@@ -329,7 +322,7 @@ fn answer(
             offset,
         } => {
             if expected != revision {
-                return Err(changed());
+                return Ok(stale(h, end));
             }
             Ok(Reply::Fragment(cache.part(
                 1,
@@ -345,11 +338,14 @@ fn answer(
             index,
             offset,
         } => {
+            let n = usize::try_from(index).map_err(|_| Error::new("ProjectionOffset"))?;
             if expected != revision {
-                return Err(changed());
+                return Ok(stale(h, end));
             }
-            let n = usize::try_from(index).map_err(|_| changed())?;
-            let message = h.messages.get(n).ok_or_else(changed)?;
+            let message = h
+                .messages
+                .get(n)
+                .ok_or_else(|| Error::new("ProjectionReply"))?;
             Ok(Reply::Fragment(cache.part(
                 2,
                 message,
@@ -359,24 +355,18 @@ fn answer(
                 offset,
             )?))
         }
-        Read::Child {
-            revision: expected,
-            end: captured,
-            index,
-        } => {
-            if expected != revision || captured != end {
-                return Err(changed());
-            }
-            let (name, child) = h
-                .children
-                .iter()
-                .nth(usize::try_from(index).map_err(|_| changed())?)
-                .ok_or_else(changed)?;
+        // A name is the child's identity, so no append can move it; a name this
+        // fold does not hold is a window the reader cannot have seen.
+        Read::Child { name } => {
+            let Some(child) = h.children.get(&name) else {
+                return Ok(stale(h, end));
+            };
+            let dispatch = h.dispatches.get(&name).cloned();
             Ok(Reply::Child(projection::Child {
-                name: name.clone(),
+                name,
                 profile: child.profile.clone(),
                 sent: child.sent,
-                dispatch: h.dispatches.get(name).cloned(),
+                dispatch,
             }))
         }
     }
@@ -393,8 +383,7 @@ fn live_part(
     offset: u64,
     cache: &mut Cache,
 ) -> Result<Reply> {
-    let changed = || Error::new("ProjectionChanged");
-    if source.revision != [h.epoch, h.revision]
+    if source.revision != [h.epoch, h.order]
         || source.at > end
         || h.sources
             .last()
@@ -403,7 +392,7 @@ fn live_part(
         || index >= source.through
         || source.records > h.display.len() as u64
     {
-        return Err(changed());
+        return Ok(stale(h, end));
     }
     if let Some(held) = &cache.held
         && held.kind == 3
@@ -422,11 +411,11 @@ fn live_part(
             offset,
         )?));
     }
-    let (next, line) = live
-        .line(source.run, index, source.through)
-        .ok_or_else(changed)?;
+    let Some((next, line)) = live.line(source.run, index, source.through) else {
+        return Ok(stale(h, end));
+    };
     if line.at > end {
-        return Err(changed());
+        return Ok(stale(h, end));
     }
     let value = projection::LiveLine {
         at: line.at,
@@ -447,8 +436,16 @@ fn live_part(
     )?))
 }
 
+/// The answer to a fenced read the owner's window no longer holds: the current
+/// head, whole, so the reader reseeds its window instead of showing an error.
+/// It is built exactly as `Read::Head` builds one, so a reseed of it can name
+/// every record the display has, and `open` is the turn's own state.
+fn stale(h: &History, end: u64) -> Reply {
+    Reply::Stale(Box::new(head(h, end, h.display_end, false)))
+}
+
 fn facts(h: &History, end: u64, durable: u64, run: Option<u64>) -> projection::Facts {
-    let revision = [h.epoch, h.revision];
+    let revision = [h.epoch, h.order];
     projection::Facts {
         end,
         durable,
@@ -595,7 +592,7 @@ fn head(h: &History, end: u64, through: usize, older: bool) -> lh_core::Head {
         first: first as u64,
         records: through as u64,
         total_records: h.display.len() as u64,
-        revision: [h.epoch, h.revision],
+        revision: [h.epoch, h.order],
         open: h.open || through < h.display_end,
         usage: h.usage.clone(),
         warming: h.warming.clone(),
@@ -691,6 +688,19 @@ mod tests {
             name: name.into(),
             profile: "fixture".into(),
             dispatch: None,
+        }
+    }
+    /// A refusal: the head that supersedes the window, never an error.
+    fn refused(reply: Result<Reply>) -> lh_core::Head {
+        match reply {
+            Ok(Reply::Stale(head)) => *head,
+            other => panic!("a refusal, not {other:?}"),
+        }
+    }
+    fn paged(reply: Result<Reply>) -> projection::Prompts {
+        match reply {
+            Ok(Reply::Prompts(page)) => page,
+            other => panic!("a prompt page, not {other:?}"),
         }
     }
     fn answered(path: &Path, log: &Log, request: Read, cache: &mut Cache) -> Result<Reply> {
@@ -791,7 +801,12 @@ mod tests {
             assert_eq!(value["message"]["content"], expected);
             assert!(value["message"].get("reasoning").is_none());
         }
-        assert_eq!(record([0, 0], 0).unwrap_err().name(), "ProjectionChanged");
+        let stale = refused(record([0, 0], 0));
+        assert_eq!(
+            stale.revision, first.revision,
+            "the head that supersedes it"
+        );
+        assert_eq!((stale.records, stale.open), (2, false));
         let after = owner.resident_facts();
         let loaded = after.loaded_bytes;
         assert_eq!(
@@ -1078,12 +1093,9 @@ mod tests {
         assert_eq!(facts.turns, 1, "read-only reopen starts no turn");
         assert!(facts.run.is_none());
         assert_eq!(facts.end, facts.durable, "repaired association is synced");
-        let (revision, end) = (facts.revision, facts.end);
         let Reply::Child(child) = owner
             .read(Read::Child {
-                revision,
-                end,
-                index: 0,
+                name: "worker".into(),
             })
             .unwrap()
         else {
@@ -1157,7 +1169,7 @@ mod tests {
             let mut frame = log.history.frame.clone().unwrap();
             frame.instructions = sentinel.repeat(8192);
             log.frame(frame).unwrap();
-            let revision = [log.history.epoch, log.history.revision];
+            let revision = [log.history.epoch, log.history.order];
             (log, revision)
         };
         let (old, revision) = framed("OLD-INSTRUCTIONS-SENTINEL ");
@@ -1176,8 +1188,16 @@ mod tests {
         let same = "only lifetime identity distinguishes this replacement";
         assert_eq!(revision[1], current[1], "{same}");
         assert_ne!(revision[0], current[0]);
-        let stale = answered(&path, &new, frame(revision, continuation), &mut cache);
-        assert_eq!(stale.unwrap_err().name(), "ProjectionChanged");
+        let stale = refused(answered(
+            &path,
+            &new,
+            frame(revision, continuation),
+            &mut cache,
+        ));
+        assert_ne!(
+            stale.revision, revision,
+            "the new incarnation supersedes it"
+        );
         let read = |offset| match answered(&path, &new, frame(current, offset), &mut cache)? {
             Reply::Fragment(part) => Ok(part),
             _ => panic!("fragment"),
@@ -1201,35 +1221,40 @@ mod tests {
             };
             log.append(message(Role::User, &text)).unwrap();
         }
-        let revision = [log.history.epoch, log.history.revision];
-        let end = log.bytes();
+        let revision = [log.history.epoch, log.history.order];
         let mut cache = Cache::default();
-        let mut page = |log: &Log, revision, end, before| {
+        let mut page = |log: &Log, revision, total, before| {
             let request = Read::Prompts {
                 revision,
-                end,
+                total,
                 before,
             };
-            answered(&path, log, request, &mut cache).map(|reply| match reply {
-                Reply::Prompts(page) => page,
-                _ => panic!("page"),
-            })
+            answered(&path, log, request, &mut cache)
         };
-        let first = page(&log, revision, end, 257).unwrap();
+        let first = paged(page(&log, revision, 257, 257));
         let shape = (first.first, first.total, first.next, first.labels.len());
         assert_eq!(shape, (0, 257, Some(129), 128));
         assert_eq!(first.labels[0], format!("{} …", "😀".repeat(64)));
         assert_eq!(first.labels[127], "prompt-129");
-        let second = page(&log, revision, end, 129).unwrap();
+        let second = paged(page(&log, revision, 257, 129));
         assert_eq!(
             (second.first, second.next, second.labels.len()),
             (128, Some(1), 128)
         );
         assert_eq!(second.labels[0], "prompt-128");
         assert_eq!(second.labels[127], "prompt-001");
+        // A record that adds no prompt leaves every rank where it was: only a
+        // new prompt, or an Edit, restarts the listing.
+        log.append(child("d")).unwrap();
+        let steady = paged(page(&log, revision, 257, 1));
+        assert_eq!((steady.first, steady.total), (256, 257));
         log.append(message(Role::User, "after capture")).unwrap();
-        let stale = page(&log, revision, end, 1).unwrap_err();
-        assert_eq!(stale.name(), "ProjectionChanged");
+        let stale = refused(page(&log, revision, 257, 1));
+        assert_eq!(
+            (stale.revision, stale.end),
+            (revision, log.bytes()),
+            "the appended prompt moved the count, not the order"
+        );
         let messages = vec![Entry::Keep(0), Entry::Keep(1)];
         log.append(Record::Edit {
             frame: None,
@@ -1237,8 +1262,8 @@ mod tests {
         })
         .unwrap();
         assert_eq!(log.history.prompts, [1]);
-        let current = [log.history.epoch, log.history.revision];
-        let last = page(&log, current, log.bytes(), 1).unwrap();
+        let current = [log.history.epoch, log.history.order];
+        let last = paged(page(&log, current, 1, 1));
         assert_eq!((last.first, last.next, last.total), (0, None, 1));
         assert_eq!(last.labels, ["prompt-000"]);
     }
@@ -1277,8 +1302,6 @@ mod tests {
         frame.instructions = replaced.into();
         let Reply::Preview(preview) = owner
             .read(Read::Preview {
-                revision: first.revision,
-                end: first.end,
                 frame: Box::new(frame.clone()),
                 cost: None,
                 media: Vec::new(),
@@ -1319,7 +1342,10 @@ mod tests {
         assert_eq!(written.0, initial_end);
         let after = facts(&owner);
         assert_eq!(after.settings.as_ref(), Some(&now));
-        assert_ne!(after.revision, first.revision);
+        assert_eq!(
+            after.revision[1], first.revision[1],
+            "a frame moves no order: the rows it shows still address the same records"
+        );
         let stale = owner.reframe(Box::new(reframe(None))).unwrap_err();
         assert_eq!(stale.name(), "SessionChanged");
         let added = Entry::New(Box::new(Message::text(Role::User, "editor added".into())));
@@ -1594,7 +1620,7 @@ mod tests {
         assert_eq!(reloaded, loaded, "one cold validation, no second History");
     }
     #[test]
-    fn sorted_child_continuations_restart_after_insertion_or_fact_update() {
+    fn a_named_child_read_names_current_facts_after_insertion_or_update() {
         let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("session");
         let mut log = journal(&path);
@@ -1614,37 +1640,133 @@ mod tests {
         assert_eq!(captured.children, 257);
         let names: Vec<_> = (0..256).map(|n| format!("c{n:03}")).collect();
         assert_eq!(captured.child_names, names);
-        let at = |facts: &projection::Facts, index| Read::Child {
-            revision: facts.revision,
-            end: facts.end,
-            index,
+        let named = |name: &str| Read::Child {
+            name: name.to_owned(),
         };
-        let Reply::Child(last) = read(&log, at(&captured, 256)).unwrap() else {
+        let Reply::Child(last) = read(&log, named("c256")).unwrap() else {
             panic!("child")
         };
         assert_eq!((last.name.as_str(), last.sent), ("c256", 1));
+        // A name that sorts before every existing one moves every index; the
+        // name still names the same child, which is why the read names one.
         log.append(child("a")).unwrap();
         assert_eq!(
-            [log.history.epoch, log.history.revision],
+            [log.history.epoch, log.history.order],
             captured.revision,
             "the edit revision intentionally does not change"
         );
-        let stale = read(&log, at(&captured, 256)).unwrap_err();
-        assert_eq!(stale.name(), "ProjectionChanged");
-        let next = facts(read(&log, Read::Facts));
-        let Reply::Child(first) = read(&log, at(&next, 255)).unwrap() else {
+        let Reply::Child(same) = read(&log, named("c256")).unwrap() else {
             panic!("child")
         };
-        assert_eq!(first.name, "c254");
-        log.append(child("b")).unwrap();
-        let inserted = read(&log, at(&next, 256)).unwrap_err();
-        let silent = "an insertion between individual indices cannot silently duplicate";
-        assert_eq!(inserted.name(), "ProjectionChanged", "{silent}");
-        let next = facts(read(&log, Read::Facts));
+        assert_eq!(
+            (same.name.as_str(), same.sent),
+            ("c256", 1),
+            "an insertion before the name moves no position"
+        );
         log.append(child("c256")).unwrap();
-        let updated = read(&log, at(&next, 258)).unwrap_err();
-        let fenced = "existing child sent/dispatch facts are fenced too";
-        assert_eq!(updated.name(), "ProjectionChanged", "{fenced}");
+        let Reply::Child(again) = read(&log, named("c256")).unwrap() else {
+            panic!("child")
+        };
+        assert_eq!(
+            again.sent, 2,
+            "a child's own facts are the fold's now, not a capture's"
+        );
+        let missing = refused(read(&log, named("c999")));
+        let unknown = "a name the fold never holds is a window the reader cannot have seen";
+        assert_eq!(missing.end, log.bytes(), "{unknown}");
+    }
+    #[test]
+    fn the_reads_that_name_no_position_are_never_refused() {
+        let tmp = lh_testkit::tempdir();
+        let path = tmp.path().join("session");
+        let mut log = journal(&path);
+        log.append(started()).unwrap();
+        log.append(message(Role::User, "go")).unwrap();
+        log.append(child("worker")).unwrap();
+        let mut cache = Cache::default();
+        let mut read = |log: &Log, request| {
+            let (end, durable) = (log.bytes(), log.journal.durable_end());
+            answer(&path, &log.history, end, durable, None, request, &mut cache)
+        };
+        let captured = match read(&log, Read::Facts).unwrap() {
+            Reply::Facts(facts) => *facts,
+            other => panic!("facts, not {other:?}"),
+        };
+        // Another view's rewind replaces the display this window was built on.
+        log.append(Record::Edit {
+            frame: None,
+            messages: vec![Entry::Keep(0), Entry::Keep(1)],
+        })
+        .unwrap();
+        let now = match read(&log, Read::Facts).unwrap() {
+            Reply::Facts(facts) => *facts,
+            other => panic!("facts, not {other:?}"),
+        };
+        assert_ne!(
+            (captured.revision, captured.end),
+            (now.revision, now.end),
+            "the window moved under the captured facts"
+        );
+        let frame = log.history.frame.clone().unwrap();
+        let dispatch = lh_core::record::Dispatch {
+            turn: 9,
+            tool_call_id: "same-id".into(),
+            parent_bytes: 12345,
+        };
+        for request in [
+            Read::Facts,
+            Read::Busy,
+            Read::Delegated { dispatch },
+            Read::Head,
+            Read::Child {
+                name: "worker".into(),
+            },
+            Read::Preview {
+                frame: Box::new(frame),
+                cost: None,
+                media: Vec::new(),
+            },
+        ] {
+            let described = format!("{request:?}");
+            let reply = read(&log, request).unwrap();
+            assert!(
+                !matches!(reply, Reply::Stale(_)),
+                "{described} names no position, so nothing can refuse it"
+            );
+        }
+    }
+    /// `Live` and `Follow` are answered from the run's own lines. One that reaches
+    /// the fold is a protocol bug in the host, not a read to refuse.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "unreachable read class on the fold")]
+    fn a_live_or_follow_read_never_reaches_the_fold() {
+        let tmp = lh_testkit::tempdir();
+        let path = tmp.path().join("session");
+        let log = journal(&path);
+        let mut cache = Cache::default();
+        let (end, durable) = (log.bytes(), log.journal.durable_end());
+        for request in [
+            Read::Live {
+                source: projection::LiveSource {
+                    revision: [0, 0],
+                    at: 0,
+                    run: 0,
+                    start: 0,
+                    through: 0,
+                    records: 0,
+                },
+                index: 0,
+                offset: 0,
+            },
+            Read::Follow {
+                cursor: lh_core::projection::Follow::default(),
+                offset: 0,
+                through: 0,
+            },
+        ] {
+            let _ = answer(&path, &log.history, end, durable, None, request, &mut cache);
+        }
     }
     #[test]
     fn fragment_cache_survives_interleaved_short_reads_without_reserializing() {
@@ -1775,7 +1897,7 @@ mod tests {
         let mut log = journal(&path);
         log.append(started()).unwrap();
         log.append(message(Role::User, "literal input")).unwrap();
-        let revision = [log.history.epoch, log.history.revision];
+        let revision = [log.history.epoch, log.history.order];
         let at = log.bytes();
         let live = crate::live::Live::default();
         live.begin(7, at);
@@ -1849,10 +1971,12 @@ mod tests {
         assert!(part(&log, source, 0, 0, &mut cache).is_ok());
         log.append(message(Role::Assistant, "canonical replacement"))
             .unwrap();
+        let stale = refused(part(&log, source, 0, 0, &mut cache));
         assert_eq!(
-            part(&log, source, 0, 0, &mut cache).unwrap_err().name(),
-            "ProjectionChanged"
+            stale.revision, source.revision,
+            "an append moves the end, never the order"
         );
+        assert_eq!(stale.end, log.bytes(), "the head is the current one");
     }
     #[test]
     fn forward_descriptor_finishes_the_source_context_before_importing_closed_calls() {
@@ -1892,7 +2016,7 @@ mod tests {
         }
         assert_eq!(h.display_contexts, [0, 0, 0, 0, 4, 5]);
         let after = Read::After {
-            revision: [h.epoch, h.revision],
+            revision: [h.epoch, h.order],
             index: 1,
         };
         let reply = answer(

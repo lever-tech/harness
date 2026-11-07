@@ -30,8 +30,9 @@ pub struct History {
     header: Option<Header>,
     /// Authoritative display order; messages refer to the sole message store.
     pub display: Vec<crate::projection::Display>,
-    /// One past the last potentially visible record. Trailing refresh bills
-    /// have no rows and must not force an initial scan through a dense suffix.
+    /// One past the last row a view opens on. A refresh bill does append a row,
+    /// but a trailing one never advances this: an initial read would then scan a
+    /// dense suffix of bills it does not show.
     pub display_end: usize,
     /// In-memory semantic replay start for each display item. Part of the sole
     /// fold, rebuilt on Edit, never another disk index or renderer.
@@ -40,7 +41,11 @@ pub struct History {
     // owner does not implement Markdown to guess whether a reply closes it.
     display_group: bool,
     pub sources: Vec<crate::projection::Source>,
-    pub revision: u64,
+    /// End of the newest `Record::Edit`, the only record that can change what
+    /// a display index means: it replaces `display` whole, so a window built
+    /// before it no longer addresses the same rows. A frame, a settings change
+    /// or an append moves no index and leaves this where it was.
+    pub order: u64,
     pub epoch: u64,
     pub completed: Option<u64>,
     pub dispatches: BTreeMap<String, crate::record::Dispatch>,
@@ -220,10 +225,12 @@ impl History {
         let recorded = self.settings.as_ref().and_then(|s| s.shell.as_ref());
         recorded.or(self.header.as_ref().map(|header| &header.shell))
     }
-    /// Applies one record, or fails and changes nothing.
+    /// Applies one record, or fails and changes nothing. A fixture fold: it
+    /// has no log offset, so its sources are empty and an edit in it moves no
+    /// order. A log's records are committed with their source.
     pub fn apply(&mut self, record: Record) -> Result<()> {
         self.check(&record)?;
-        self.commit(record);
+        self.commit_source(record, crate::projection::Source::default());
         Ok(())
     }
     /// Whether `apply` takes `record`. Changes nothing: a writer checks a
@@ -303,10 +310,6 @@ impl History {
             _ => Ok(()),
         }
     }
-    /// Applies a record `check` took; it cannot fail.
-    pub fn commit(&mut self, record: Record) {
-        self.commit_source(record, crate::projection::Source::default());
-    }
     pub fn commit_source(&mut self, record: Record, source: crate::projection::Source) {
         use crate::projection::Display;
         let previous_display = self.display.len();
@@ -336,15 +339,18 @@ impl History {
                 self.sources.push(source);
             }
             Record::Frame(_) => {
-                // A private frame can span several transport fragments too.
-                // Refuse an assembly across an instructions/tools rewrite.
-                self.revision = self.revision.wrapping_add(1);
+                // A private frame moves no display rank, so it moves no order.
+                // A multi-part frame read continues from the encoding the
+                // owner held when it began; a competing read that displaces
+                // that encoding makes the continuation name the frame held
+                // now, so such a read fails or shows a frame that is already
+                // superseded, never a log that is not.
                 if self.messages.is_empty() {
                     self.sources.push(source);
                 }
             }
             Record::Edit { messages, .. } => {
-                self.revision = self.revision.wrapping_add(1);
+                self.order = source.end;
                 self.sources = messages
                     .iter()
                     .enumerate()
@@ -892,6 +898,28 @@ pub(crate) mod tests {
     use crate::record::{Attempt, Warm};
     use crate::usage::{Rate, Speed, Usage};
     use serde_json::{Value, json};
+
+    #[test]
+    fn only_an_edit_moves_the_order() {
+        let mut history = framed("rules");
+        let frame = Record::Frame(history.frame.clone().unwrap());
+        let source = |start, end| crate::projection::Source {
+            start,
+            end,
+            slot: 0,
+        };
+        let before = history.order;
+        history.commit_source(frame, source(10, 20));
+        assert_eq!(history.order, before, "a frame moves no order");
+        history.commit_source(
+            Record::Edit {
+                frame: None,
+                messages: vec![Entry::Keep(0)],
+            },
+            source(20, 30),
+        );
+        assert_eq!(history.order, 30, "an edit's own end is the order");
+    }
 
     pub(crate) fn log<T: serde::de::DeserializeOwned>(value: Value) -> T {
         serde_json::from_value(value).unwrap()

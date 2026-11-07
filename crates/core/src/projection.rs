@@ -1,6 +1,26 @@
 //! Source identities and bounded redacted fragments of the owner's sole fold.
-//! A cursor is meaningful only within its revision. An edit keeps the original
-//! sources of Keep entries and assigns embedded New messages their edit slot.
+//!
+//! I1. One record replaces `History.display` whole, `Record::Edit`; every other
+//! record appends or changes nothing. An index changes meaning if and only if
+//! an Edit was folded since the reader's window was made.
+//! I2. A window's identity is `revision = [incarnation, newest Edit end]`, a
+//! value the owner issues in `Head` and `Facts` and a client only adopts from
+//! one, never computes.
+//! I3. An Edit makes a shown window stale. A view reseeds from the head it is
+//! given; it never patches `display` from the Edit itself.
+//! I4. A read that names a position either answers from the owner's current
+//! fold or is refused with `Reply::Stale(Box<Head>)`, the head that supersedes
+//! it. No refusal is an error, so no refusal can reach a display. A read that
+//! names no position — `Facts`, `Busy`, `Delegated`, `Head`, `Child`,
+//! `Preview` — cannot be refused at all. The `Projection*` names and
+//! `RuntimeProtocol` are faults, not refusals: a normal session cannot produce
+//! one, and every host shows it.
+//! I5. `Fragment` carries both a read's payload and an editor's upload staging,
+//! so it keeps `(revision, index, source, offset, bytes, next)`: an upload names
+//! the position it writes and is refused exactly like a read.
+//!
+//! An edit keeps the original sources of Keep entries and assigns embedded New
+//! messages their edit slot.
 use crate::{
     error::{Error, Result},
     json,
@@ -42,6 +62,8 @@ impl Display {
 pub struct Facts {
     pub end: u64,
     pub durable: u64,
+    /// `[incarnation, end of the newest Edit]`, as `Head::revision` names it:
+    /// the window these facts describe.
     pub revision: [u64; 2],
     pub records: u64,
     pub messages: u64,
@@ -59,7 +81,7 @@ pub struct Facts {
     pub started_ms: Option<u64>,
     pub ended: Option<std::result::Result<crate::record::Outcome, String>>,
     pub children: u64,
-    /// First bounded roster page; `Read::Child` addresses every remaining entry.
+    /// First bounded roster page; `Read::Child` names any entry.
     pub child_names: Vec<String>,
     pub completed: Option<u64>,
     pub run: Option<u64>,
@@ -86,16 +108,19 @@ pub enum Read {
         dispatch: Dispatch,
     },
     /// Private, newest-first prompt-label page. Full text stays with Message.
+    /// A page names the number of prompts it lists, not the log's length: a new
+    /// prompt or an Edit refuses it, and every other append leaves it answerable
+    /// with the same ranks.
     Prompts {
         revision: [u64; 2],
-        end: u64,
+        total: u64,
         before: u64,
     },
-    /// Private cache/media preview against one captured owner boundary. The
-    /// native owner validates files; no message store crosses to the caller.
+    /// Private cache/media preview of a proposed frame against the owner's
+    /// current fold. It addresses no position in that fold, so it names no
+    /// revision: the answer is what the frame would do now. The native owner
+    /// validates files; no message store crosses to the caller.
     Preview {
-        revision: [u64; 2],
-        end: u64,
         frame: Box<crate::record::Frame>,
         cost: Option<crate::usage::Cost>,
         media: Vec<crate::media::Kind>,
@@ -145,11 +170,11 @@ pub enum Read {
         index: u64,
         offset: u64,
     },
+    /// One named child, as the fold holds it now. The name is the identity: an
+    /// append that sorts before it moves no position, and its own facts are
+    /// current, so no captured boundary is named here.
     Child {
-        revision: [u64; 2],
-        /// Captured Facts.end: sorted indices and child facts change on append.
-        end: u64,
-        index: u64,
+        name: String,
     },
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -234,7 +259,7 @@ pub struct LiveSeed {
 impl LiveSeed {
     pub fn new(source: LiveSource) -> Result<Self> {
         if source.start >= source.through {
-            return Err(Error::new("ProjectionChanged"));
+            return Err(Error::new("ProjectionFragment"));
         }
         Ok(Self {
             index: source.start,
@@ -254,7 +279,7 @@ impl LiveSeed {
             || part.source.end <= self.index
             || part.source.end > self.source.through
         {
-            return Err(Error::new("ProjectionChanged"));
+            return Err(Error::new("ProjectionFragment"));
         }
         let position = LivePosition {
             run: self.source.run,
@@ -297,6 +322,61 @@ pub enum Reply {
     /// keeps the log's record decoder out of the Wasm module.
     #[cfg(not(target_arch = "wasm32"))]
     Followed(Box<Followed>),
+    /// The owner refuses a fenced read because its window moved: the head
+    /// that supersedes it, whole, so the reader reseeds instead of failing.
+    /// A refusal is never an error, and this is the only one on the wire.
+    Stale(Box<crate::event::Head>),
+}
+
+/// One fenced read's answer inside this process: the owner's value, the head
+/// that supersedes the caller's window, or a fault. It never crosses the
+/// wire: a host reads `Reply::Stale` from the owner and answers
+/// [`Answer::Stale`], and `serve` writes the `Reply` a page sees, so the
+/// browser keeps one envelope.
+#[derive(Clone, Debug)]
+pub enum Answer<T> {
+    Done(T),
+    Stale(Box<crate::event::Head>),
+    Fatal(Error),
+}
+impl<T> Answer<T> {
+    /// Feeds a done value on; a refusal is handed back unchanged.
+    pub fn then<U>(self, next: impl FnOnce(T) -> Answer<U>) -> Answer<U> {
+        match self {
+            Self::Done(value) => next(value),
+            Self::Stale(head) => Answer::Stale(head),
+            Self::Fatal(error) => Answer::Fatal(error),
+        }
+    }
+    /// A refusal carried over to another done type, for the early return of a
+    /// read assembled from several answers.
+    pub fn refused<U>(self) -> Answer<U> {
+        match self {
+            Self::Stale(head) => Answer::Stale(head),
+            Self::Fatal(error) => Answer::Fatal(error),
+            // The caller holds the done value: a refusal is not a value.
+            Self::Done(_) => unreachable!("a done answer carries a value"),
+        }
+    }
+    /// The value of a read no fence can refuse, or its fault. An owner only
+    /// refuses a fenced read, so a refusal here is a protocol fault.
+    pub fn settled(self) -> Result<T> {
+        match self {
+            Self::Done(value) => Ok(value),
+            Self::Fatal(error) => Err(error),
+            Self::Stale(_) => Err(Error::new(Error::RUNTIME_PROTOCOL)),
+        }
+    }
+    /// The value, or the fault it carries. A refusal is the moved window the
+    /// caller names: an auxiliary read has no head to fold, so it says what
+    /// moved instead of showing why.
+    pub fn closed(self, moved: &'static str) -> Result<T> {
+        match self {
+            Self::Done(value) => Ok(value),
+            Self::Stale(_) => Err(Error::new(moved)),
+            Self::Fatal(error) => Err(error),
+        }
+    }
 }
 
 /// Where a native view has followed a session: the log's length, and how
@@ -458,7 +538,7 @@ impl Assembly {
                 || part.source != held.source
                 || Some(part.offset) != held.next
             {
-                return Err(Error::new("ProjectionChanged"));
+                return Err(Error::new("ProjectionFragment"));
             }
             if held.bytes.len() + part.bytes.len() > ASSEMBLY_BYTES {
                 return Err(Error::new("ProjectionLimit"));
@@ -500,7 +580,7 @@ impl Assembly {
 
 /// One value whole, with its source and encoded size, from the fragments
 /// `read` answers at each offset of `index` in `revision`. A fragment from
-/// elsewhere is `ProjectionChanged`.
+/// elsewhere is `ProjectionFragment`.
 pub fn assemble<T: serde::de::DeserializeOwned>(
     revision: [u64; 2],
     index: u64,
@@ -511,7 +591,7 @@ pub fn assemble<T: serde::de::DeserializeOwned>(
     loop {
         let part = read(offset)?;
         if (part.revision, part.index, part.offset) != (revision, index, offset) {
-            return Err(Error::new("ProjectionChanged"));
+            return Err(Error::new("ProjectionFragment"));
         }
         let (source, next) = (part.source, part.next);
         let bytes = offset as usize + part.bytes.len();
@@ -548,7 +628,7 @@ impl Seed {
     pub fn push(&mut self, part: Fragment) -> Result<Option<Recorded>> {
         if self.pending() != Some((part.index, part.offset)) || part.revision != self.head.revision
         {
-            return Err(Error::new("ProjectionChanged"));
+            return Err(Error::new("ProjectionFragment"));
         }
         let next = part.next;
         let record = self.assembly.push(part)?;
@@ -749,7 +829,7 @@ mod tests {
             let part = fragment(&value, [4, 9], index, source, offset).unwrap();
             let mut stale = part.clone();
             stale.revision[1] -= 1;
-            assert_eq!(seed.push(stale).unwrap_err().name(), "ProjectionChanged");
+            assert_eq!(seed.push(stale).unwrap_err().name(), "ProjectionFragment");
             assert_eq!(seed.pending(), Some((index, offset)));
             if let Some(decoded) = seed.push(part).unwrap() {
                 assert_eq!(decoded, value);
@@ -772,7 +852,7 @@ mod tests {
         let mut part = fragment(&text, [1, 2], 3, source, next).unwrap();
         part.source.slot = 1;
         let changed = decoder.push::<String>(part).unwrap_err();
-        assert_eq!(changed.name(), "ProjectionChanged");
+        assert_eq!(changed.name(), "ProjectionFragment");
         for (offset, next) in [(0, Some(0)), (u64::MAX, Some(0))] {
             let (revision, index, bytes) = ([1, 2], 3, Vec::new());
             let part = Fragment {

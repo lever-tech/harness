@@ -3,6 +3,10 @@
 //! into. Hosts only answer the reads it names, one `Read` at a time, and no
 //! adapter folds a source or decides a seam. Native and page drive the same
 //! replays: older, newer, live, details, and links alike.
+//!
+//! A refusal is a reseed. `Reply::Stale(head)` names the window that supersedes
+//! this one, so the replay drops what it staged and starts again on that head;
+//! it never shows the refusal, and it re-asks only what a user's action asked.
 use crate::{
     line::Origin,
     state::{Core, Detail, Local},
@@ -25,14 +29,22 @@ pub(crate) enum Target {
     /// Nowhere: one provisional destination resolves from its source.
     Link,
     /// The whole window, replaced once every record of the latest head
-    /// folded: a reload. `open`: see `View::reseed`.
-    Latest { open: Option<bool> },
+    /// folded: a reload. `open` and `since`: see `View::reseed`.
+    Latest {
+        open: Option<bool>,
+        since: Option<Moment>,
+    },
 }
 impl Target {
     pub(crate) fn page(newer: bool) -> Self {
         if newer { Self::Newer } else { Self::Older }
     }
 }
+/// How many refusals one window is reseeded for before it is left standing:
+/// a log that another view edits without pause is not something a reader can
+/// follow, and no error of the reader's is shown for it.
+const STALE_ATTEMPTS: u8 = 3;
+
 enum Cursor {
     /// The owner's descriptor of the interval a page reads.
     Head(Read),
@@ -99,12 +111,10 @@ impl Replay {
     }
     pub fn finish_link(mut self) -> Result<String> {
         if self.need().is_some() {
-            return Err(Error::new("ProjectionChanged"));
+            return Err(Error::new("ProjectionHead"));
         }
         self.canvas.flush();
-        self.canvas
-            .link_reply
-            .ok_or(Error::new("ProjectionChanged"))
+        self.canvas.link_reply.ok_or(Error::new("ProjectionHead"))
     }
     /// The owner read this replay waits on, if any. A forward page stops
     /// inside a canonical text it already indexed.
@@ -132,14 +142,15 @@ impl Replay {
             }
         }
     }
-    /// Folds one owner fragment that answers `need`; anything else is a
-    /// changed projection. A descriptor is the window's to check (`View::give`).
+    /// Folds one owner fragment that answers `need`; anything else is no
+    /// answer to this read. A descriptor is the window's to check
+    /// (`View::give`), and a refusal never reaches here: a host reseeds first.
     pub fn give(&mut self, reply: Reply, now: Moment) -> Result<()> {
         let Reply::Fragment(fragment) = reply else {
-            return Err(Error::new("ProjectionChanged"));
+            return Err(Error::new("ProjectionReply"));
         };
         match &mut self.cursor {
-            Cursor::Head(_) => return Err(Error::new("ProjectionChanged")),
+            Cursor::Head(_) => return Err(Error::new("ProjectionReply")),
             Cursor::Records(seed) => {
                 // This source streams no more text, so the replay is released
                 // before another canvas is assembled.
@@ -238,9 +249,20 @@ impl View {
     /// `open` is a native host's word, read with the head, on whether a turn
     /// runs; its questions stay, as its host tells their changes. A streamed
     /// reload (`None`) runs as the view does when it swaps in, and shows no
-    /// question its authority does not announce again after it.
-    pub fn reseed(&mut self, head: lh_core::Head, open: Option<bool>) -> Result<()> {
+    /// question its authority does not announce again after it. `since` keeps
+    /// a running turn's clock across the reset: the caller passes the moment
+    /// the window it replaces was timed from, when the reset is that turn.
+    pub fn reseed(
+        &mut self,
+        head: lh_core::Head,
+        open: Option<bool>,
+        since: Option<Moment>,
+    ) -> Result<()> {
         self.seed = None;
+        // A page or a block read against the window that is replaced answers
+        // nothing: its seams and its revision are the old head's.
+        self.page = None;
+        self.detail = None;
         self.core.release_text_replay();
         let mut canvas = Core::new(self.core.meta.clone(), self.core.window);
         canvas.compacting = self.core.compacting;
@@ -250,25 +272,54 @@ impl View {
             ..Local::default()
         };
         canvas.seed_begin(&mut local, &head, &self.program);
-        let replay = Replay::records(Target::Latest { open }, None, head, canvas)?;
+        let replay = Replay::records(Target::Latest { open, since }, None, head, canvas)?;
         match replay.need() {
             Some(_) => self.seed = Some(replay),
             None => self.reseeded(replay),
         }
         Ok(())
     }
+    /// The owner refused a read of this window: the head it gave supersedes
+    /// it, so reseed from that head, whole, and let the reader go on. `open`
+    /// is the caller's word, as `reseed` takes it: a native host reads it with
+    /// the head, a streamed view runs as it does when it swaps one in. A log
+    /// that keeps changing is reseeded `STALE_ATTEMPTS` times and then left as
+    /// it stands, with one note: nothing the reader did failed.
+    pub fn stale(&mut self, head: Box<lh_core::Head>, open: Option<bool>) -> Result<()> {
+        if self.stale_attempts >= STALE_ATTEMPTS {
+            self.seed = None;
+            self.page = None;
+            self.detail = None;
+            self.core.note("the log keeps changing");
+            return Ok(());
+        }
+        // The status line says why the window comes back, as a reload does.
+        // A reseed keeps the message it found.
+        self.core.message = "the log changed; shown again".into();
+        self.stale_attempts += 1;
+        self.reseed(*head, open, None)
+    }
     /// A completed reload replaces the window. It keeps the draft and its
     /// history, the shortcuts, the status line's message and facts, the
     /// queue, a native host's questions, and the agents; the viewport returns
     /// to the newest row, and replays of the old window end.
     fn reseeded(&mut self, replay: Replay) {
-        let (Target::Latest { open }, Cursor::Records(seed)) = (replay.target, replay.cursor)
+        // The window stood still long enough to be replaced whole: a later
+        // refusal starts its own budget.
+        self.stale_attempts = 0;
+        let (Target::Latest { open, since }, Cursor::Records(seed)) =
+            (replay.target, replay.cursor)
         else {
             unreachable!("a reload stages records");
         };
         let old = &mut self.core;
         let mut core = replay.canvas;
-        core.seed_end(&seed.head, open.unwrap_or(self.busy).then_some(self.now));
+        // A reset of the turn this view already times keeps its clock: the
+        // moment is the one the window showed, not the reset's.
+        core.seed_end(
+            &seed.head,
+            since.or_else(|| open.unwrap_or(self.busy).then_some(self.now)),
+        );
         core.rebase(old);
         let mut prompt = std::mem::take(&mut old.prompt);
         prompt.learned(std::mem::take(&mut core.prompt));
@@ -303,6 +354,9 @@ impl View {
     /// Starts refilling the call block that a click asked for.
     pub fn relay(&mut self) -> Result<()> {
         let Some(query) = self.core.detail_query().cloned() else {
+            // A click that turned a block here asks nothing of the owner: a
+            // refill left from an earlier one has no query to answer now.
+            self.detail = None;
             return Ok(());
         };
         if self.detail.as_ref().and_then(Replay::detail) == Some(&query) {
@@ -426,7 +480,7 @@ impl View {
             _ => false,
         };
         if !asked || head.revision != replay.revision() {
-            return Err(Error::new("ProjectionChanged"));
+            return Err(Error::new("ProjectionHead"));
         }
         if let Some(at) = origin
             && let Some(chunk) = self.core.canonical_page(&head, at, newer)?
@@ -469,7 +523,7 @@ impl View {
             }
             Cursor::Live(seed) => {
                 if self.core.live_source() != Some(seed.source) {
-                    return Err(Error::new("ProjectionChanged"));
+                    return Err(Error::new("ProjectionHead"));
                 }
                 replay.canvas.flush();
                 None

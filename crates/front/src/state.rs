@@ -1229,7 +1229,7 @@ impl Core {
             || (!newer && head.records != self.before_index(origin))
         {
             self.release_text_replay();
-            return Err(Error::new("ProjectionChanged"));
+            return Err(Error::new("ProjectionHead"));
         }
         if head.first > origin.index || head.records <= origin.index {
             self.release_text_replay();
@@ -1554,7 +1554,7 @@ impl Core {
         } else {
             self.live_before_source(origin)
         }
-        .ok_or(Error::new("ProjectionChanged"))?;
+        .ok_or(Error::new("SessionChanged"))?;
         self.release_text_replay();
         let mut core = self.page_canvas();
         core.display = self.display;
@@ -2161,6 +2161,22 @@ impl Core {
         let Some(details) = self.groups.get(&key) else {
             return Action::None;
         };
+        // A block whose calls still run has only its answered calls in the
+        // log: the rest of its rows are this view's. Closing it, or opening one
+        // with no answered call to show, turns it here; opening one with rows
+        // to show reads them back like any block.
+        let live = self.group.as_ref().is_some_and(|group| group.first == key);
+        let unanswered = self.group.as_ref().is_some_and(|group| group.rows == 0);
+        if live && (self.opened.contains(&key) || unanswered) {
+            if !self.opened.remove(&key) {
+                self.opened.insert(key.clone());
+            }
+            if self.detail.as_ref().is_some_and(|query| query.key == key) {
+                self.detail = None;
+            }
+            self.refold();
+            return Action::Relay;
+        }
         let Some(origin) = details.origin else {
             // A diagnostic canvas has no source owner. Its caller may refold
             // its own explicit input; production views always carry origins.
@@ -2217,7 +2233,7 @@ impl Core {
         if self.detail.as_ref() != Some(&query)
             || self.display.map(|display| display.0) != Some(query.revision)
         {
-            return Err(Error::new("ProjectionChanged"));
+            return Err(Error::new("ProjectionDetail"));
         }
         self.release_text_replay();
         let head = lh_core::Head {
@@ -2247,31 +2263,45 @@ impl Core {
     pub fn detail_end(&mut self, mut replay: crate::replay::Replay) -> Result<()> {
         let query = replay
             .detail()
-            .ok_or(Error::new("ProjectionChanged"))?
+            .ok_or(Error::new("ProjectionDetail"))?
             .clone();
         let query = &query;
         if replay.need().is_some()
             || self.detail.as_ref() != Some(query)
             || self.display.map(|display| display.0) != Some(query.revision)
-            || self.folds.get(&query.id) != Some(&query.key)
+            || self.fold_key(query.id).as_deref() != Some(query.key.as_str())
         {
-            return Err(Error::new("ProjectionChanged"));
+            return Err(Error::new("ProjectionDetail"));
         }
-        replay.canvas.close_group();
+        // A block whose calls still run keeps no row of its own in the window:
+        // its header stands in the live tail, so what it refilled lands after
+        // everything shown. Closing the canvas there would seal it against
+        // rows the block has yet to answer with.
+        let live = query.id == LIVE_HEADER;
+        if !live {
+            replay.canvas.close_group();
+        }
         let chunk = replay.canvas;
-        let first = self
+        let first = match self
             .body
             .iter()
             .position(|row| self.folds.get(&row.id) == Some(&query.key))
-            .ok_or(Error::new("ProjectionChanged"))?;
-        let headers = self.body[first..]
-            .iter()
-            .take_while(|row| self.folds.get(&row.id) == Some(&query.key))
-            .count();
+        {
+            Some(first) => first,
+            None if live => self.body.len(),
+            None => return Err(Error::new("ProjectionDetail")),
+        };
+        let headers = match live {
+            true => 0,
+            false => self.body[first..]
+                .iter()
+                .take_while(|row| self.folds.get(&row.id) == Some(&query.key))
+                .count(),
+        };
         let details = self
             .groups
             .get(&query.key)
-            .ok_or(Error::new("ProjectionChanged"))?;
+            .ok_or(Error::new("ProjectionDetail"))?;
         let mut end = first + headers;
         // Derive the visible extent from sources, not a historical piece count:
         // prepend/eviction may have split this same expanded block's header.
@@ -2297,7 +2327,8 @@ impl Core {
         self.detail = None;
         // Expanding an older block keeps its beginning, evicting the newer
         // edge. The missing latest edge returns only through its owner seed.
-        self.adopt(first..end, chunk, true);
+        // A running block is the newest thing shown: it keeps its end instead.
+        self.adopt(first..end, chunk, !live);
         // The block still open counts what runs now, which its refill cannot.
         if self
             .group
@@ -3327,13 +3358,6 @@ impl Core {
     /// no display rank. Its end is known here; its physical start stays with
     /// the owner until queried, so zero means unknown start.
     pub fn followed_record(&mut self, record: Record, end: u64, now: Moment) {
-        // A frame moves no display rank, but the owner's fold counts it as a
-        // revision: count it too, so reads of the ranks shown stay current.
-        if matches!(record, Record::Frame(_))
-            && let Some((revision, ..)) = &mut self.display
-        {
-            revision[1] = revision[1].wrapping_add(1);
-        }
         if let Some(record) = lh_core::wire::Recorded::from_record(&record) {
             self.followed_display(record, end, now);
         }

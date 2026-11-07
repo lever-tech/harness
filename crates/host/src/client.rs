@@ -21,6 +21,8 @@ use lh_core::{
     error::{Error, Fact, Result},
     json,
     policy::Approval,
+    projection::Reply as Owner,
+    projection::{Answer, Follow, Read},
     record::Settings,
     wire::Effort,
 };
@@ -28,7 +30,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     ffi::OsString,
     fs::{self, File},
-    io::{self, Read, Write},
+    io::{self, Read as _, Write as _},
     ops::Range,
     os::fd::AsRawFd,
     os::unix::{
@@ -44,6 +46,17 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
+/// The value of one read, or the refusal this function answers instead: the
+/// `?` of an [`Answer`], which carries a head or a fault but never a value.
+macro_rules! ready {
+    ($answer:expr) => {
+        match $answer {
+            Answer::Done(value) => value,
+            refused => return refused.refused(),
+        }
+    };
+}
 
 /// Shared by every view in this client process, including replacement sockets.
 struct AdmissionIdentity {
@@ -248,7 +261,7 @@ impl Inspection {
 /// eventual configured view. No launch snapshot or recovery claim is needed.
 pub fn inspect(path: &Path, sessions: &Path, clock: Clock, start: Start) -> Result<Inspection> {
     let client = Client::connect(path, sessions, None, clock, Some(start), None)?;
-    let facts = client.facts()?;
+    let facts = client.facts().settled()?;
     Ok(Inspection { facts, client })
 }
 
@@ -334,93 +347,97 @@ impl Client {
         })
     }
     /// Read only the resident owner's validated projection. This never claims
-    /// returned input or creates an admission/acknowledgment.
-    pub fn read(&self, request: lh_core::projection::Read) -> Result<lh_core::projection::Reply> {
-        match lock(&self.commands).call(Action::Read { request })? {
-            Reply::Read(reply) => Ok(reply),
-            _ => Err(Error::new(Error::RUNTIME_PROTOCOL)),
+    /// returned input or creates an admission/acknowledgment. A fenced read the
+    /// owner's window no longer holds answers the head that supersedes it: a
+    /// refusal is a value here, never an error, and only a fault is `Fatal`.
+    pub fn read(&self, request: Read) -> Answer<Owner> {
+        match lock(&self.commands).call(Action::Read { request }) {
+            Ok(Reply::Read(Owner::Stale(head))) => Answer::Stale(head),
+            Ok(Reply::Read(reply)) => Answer::Done(reply),
+            Ok(_) => Answer::Fatal(Error::new(Error::RUNTIME_PROTOCOL)),
+            Err(error) => Answer::Fatal(error),
         }
     }
     /// Literal fixture records still go through the resident writer's validation.
     #[cfg(any(test, feature = "testing"))]
     pub fn fixture(&self, records: Vec<lh_core::record::Record>) -> Result<Range<u64>> {
-        match lock(&self.commands).call(Action::Fixture { records })? {
-            Reply::Settled(Some((start, end))) => Ok(start..end),
+        match lock(&self.commands).call(Action::Fixture { records }) {
+            Ok(Reply::Settled(Some((start, end)))) => Ok(start..end),
             _ => Err(Error::new(Error::RUNTIME_PROTOCOL)),
         }
     }
-    pub fn facts(&self) -> Result<lh_core::projection::Facts> {
-        match self.read(lh_core::projection::Read::Facts)? {
-            lh_core::projection::Reply::Facts(facts) => Ok(*facts),
-            _ => Err(Error::new(Error::RUNTIME_PROTOCOL)),
-        }
+    /// A session's lifetime facts. No fence stands in front of them, so no
+    /// window can refuse them: `settled` drops the branch that cannot happen.
+    pub fn facts(&self) -> Answer<lh_core::projection::Facts> {
+        self.read(Read::Facts).then(|reply| match reply {
+            Owner::Facts(facts) => Answer::Done(*facts),
+            _ => Answer::Fatal(Error::new(Error::RUNTIME_PROTOCOL)),
+        })
     }
-    pub fn seed(&self) -> Result<lh_core::projection::Start> {
-        match self.read(lh_core::projection::Read::Head)? {
-            lh_core::projection::Reply::Start(start) => Ok(*start),
-            _ => Err(Error::new(Error::RUNTIME_PROTOCOL)),
-        }
+    /// The owner's head and facts at one boundary: what a reload folds.
+    pub fn seed(&self) -> Answer<lh_core::projection::Start> {
+        self.read(Read::Head).then(|reply| match reply {
+            Owner::Start(start) => Answer::Done(*start),
+            _ => Answer::Fatal(Error::new(Error::RUNTIME_PROTOCOL)),
+        })
     }
-    pub fn before(&self, revision: [u64; 2], index: u64) -> Result<lh_core::Head> {
-        match self.read(lh_core::projection::Read::Before { revision, index })? {
-            lh_core::projection::Reply::Head(head)
-                if head.revision == revision && head.records == index =>
-            {
-                Ok(*head)
-            }
-            _ => Err(Error::new("ProjectionChanged")),
-        }
+    pub fn before(&self, revision: [u64; 2], index: u64) -> Answer<lh_core::Head> {
+        self.read(Read::Before { revision, index })
+            .then(|reply| match reply {
+                Owner::Head(head) if head.revision == revision && head.records == index => {
+                    Answer::Done(*head)
+                }
+                _ => Answer::Fatal(Error::new("ProjectionHead")),
+            })
     }
-    pub fn after(&self, revision: [u64; 2], index: u64) -> Result<lh_core::Head> {
-        match self.read(lh_core::projection::Read::After { revision, index })? {
-            lh_core::projection::Reply::Head(head)
-                if head.revision == revision && head.first <= index && head.records > index =>
-            {
-                Ok(*head)
-            }
-            _ => Err(Error::new("ProjectionChanged")),
-        }
+    pub fn after(&self, revision: [u64; 2], index: u64) -> Answer<lh_core::Head> {
+        self.read(Read::After { revision, index })
+            .then(|reply| match reply {
+                Owner::Head(head)
+                    if head.revision == revision && head.first <= index && head.records > index =>
+                {
+                    Answer::Done(*head)
+                }
+                _ => Answer::Fatal(Error::new("ProjectionHead")),
+            })
     }
     /// The next bounded step of the session after `cursor`: its records and
     /// the live lines of its run, in the one order the runtime keeps. A
     /// record too large for one reply is assembled from its parts here.
     /// `SessionChanged` when the log no longer goes on from the cursor.
-    pub fn follow(
-        &self,
-        cursor: lh_core::projection::Follow,
-        through: u64,
-    ) -> Result<lh_core::projection::Followed> {
-        use lh_core::projection::{Item, Read, Reply};
-        let mut assembly = lh_core::projection::Assembly::default();
+    pub fn follow(&self, cursor: Follow, through: u64) -> Answer<lh_core::projection::Followed> {
+        use lh_core::projection::{Assembly, Item};
+        let mut assembly = Assembly::default();
         let mut offset = 0;
         loop {
-            let Reply::Followed(mut followed) = self.read(Read::Follow {
+            let mut followed = match ready!(self.read(Read::Follow {
                 cursor,
                 offset,
                 through,
-            })?
-            else {
-                return Err(Error::new(Error::RUNTIME_PROTOCOL));
+            })) {
+                Owner::Followed(followed) => followed,
+                _ => return Answer::Fatal(Error::new(Error::RUNTIME_PROTOCOL)),
             };
             let Some(part) = followed.part.take() else {
-                return Ok(*followed);
+                return Answer::Done(*followed);
             };
             if part.offset != offset || followed.cursor != cursor {
-                return Err(Error::new("SessionChanged"));
+                return Answer::Fatal(Error::new("SessionChanged"));
             }
             let end = cursor.log + part.offset + part.bytes.len() as u64 + 1;
-            match part.next {
-                Some(next) => offset = next,
-                None => offset = 0,
-            }
-            if let Some(record) = assembly.push(part)? {
+            offset = part.next.unwrap_or_default();
+            let record = match assembly.push(part) {
+                Ok(record) => record,
+                Err(error) => return Answer::Fatal(error),
+            };
+            if let Some(record) = record {
                 followed.items.push(Item::Record { end, record });
                 followed.cursor.log = end;
                 followed.more = true;
-                return Ok(*followed);
+                return Answer::Done(*followed);
             }
             if offset == 0 {
-                return Err(Error::new(Error::RUNTIME_PROTOCOL));
+                return Answer::Fatal(Error::new(Error::RUNTIME_PROTOCOL));
             }
         }
     }
@@ -429,73 +446,88 @@ impl Client {
         source: lh_core::projection::LiveSource,
         index: u64,
         offset: u64,
-    ) -> Result<lh_core::projection::Fragment> {
-        let read = lh_core::projection::Read::Live {
+    ) -> Answer<lh_core::projection::Fragment> {
+        let read = Read::Live {
             source,
             index,
             offset,
         };
-        self.fragment(read, (source.revision, index, offset), "ProjectionChanged")
+        self.fragment(read, (source.revision, index, offset), "ProjectionReply")
     }
     pub fn display_fragment(
         &self,
         revision: [u64; 2],
         index: u64,
         offset: u64,
-    ) -> Result<lh_core::projection::Fragment> {
-        let read = lh_core::projection::Read::Record {
+    ) -> Answer<lh_core::projection::Fragment> {
+        let read = Read::Record {
             revision,
             index,
             offset,
         };
-        self.fragment(read, (revision, index, offset), "ProjectionChanged")
+        self.fragment(read, (revision, index, offset), "ProjectionReply")
     }
     pub fn display_record(
         &self,
         revision: [u64; 2],
         index: u64,
-    ) -> Result<(lh_core::projection::Source, lh_core::wire::Recorded)> {
-        let read = |offset| lh_core::projection::Read::Record {
+    ) -> Answer<(lh_core::projection::Source, lh_core::wire::Recorded)> {
+        let read = |offset| Read::Record {
             revision,
             index,
             offset,
         };
-        let (record, source, _) = self.assemble(revision, index, read)?;
-        Ok((source, record))
+        self.assemble(revision, index, read)
+            .then(|(record, source, _)| Answer::Done((source, record)))
     }
     /// The fragment `read` answers from `at` (revision, index, offset): one
-    /// from elsewhere is `ProjectionChanged`, any other reply `other`.
+    /// from elsewhere is a crossed stream, `ProjectionFragment`, and any other
+    /// reply `other`. Neither is a refusal: a refusal is the owner's, and it
+    /// comes back from `read` before this.
     fn fragment(
         &self,
-        read: lh_core::projection::Read,
+        read: Read,
         at: ([u64; 2], u64, u64),
         other: &'static str,
-    ) -> Result<lh_core::projection::Fragment> {
-        match self.read(read)? {
-            lh_core::projection::Reply::Fragment(part)
-                if (part.revision, part.index, part.offset) == at =>
-            {
-                Ok(part)
+    ) -> Answer<lh_core::projection::Fragment> {
+        self.read(read).then(|reply| match reply {
+            Owner::Fragment(part) if (part.revision, part.index, part.offset) == at => {
+                Answer::Done(part)
             }
-            lh_core::projection::Reply::Fragment(_) => Err(Error::new("ProjectionChanged")),
-            _ => Err(Error::new(other)),
-        }
+            Owner::Fragment(_) => Answer::Fatal(Error::new("ProjectionFragment")),
+            _ => Answer::Fatal(Error::new(other)),
+        })
     }
     /// One value whole, assembled from the fragments `read` asks for at each
     /// offset, with its source and encoded size.
-    fn assemble<T: serde::de::DeserializeOwned>(
+    fn assemble<T: DeserializeOwned>(
         &self,
         revision: [u64; 2],
         index: u64,
-        read: impl Fn(u64) -> lh_core::projection::Read,
-    ) -> Result<(T, lh_core::projection::Source, usize)> {
-        lh_core::projection::assemble(revision, index, |offset| {
-            self.fragment(
+        read: impl Fn(u64) -> Read,
+    ) -> Answer<(T, lh_core::projection::Source, usize)> {
+        let mut assembly = lh_core::projection::Assembly::default();
+        let mut offset = 0;
+        loop {
+            let part = ready!(self.fragment(
                 read(offset),
                 (revision, index, offset),
                 Error::RUNTIME_PROTOCOL,
-            )
-        })
+            ));
+            let (source, next) = (part.source, part.next);
+            let bytes = offset as usize + part.bytes.len();
+            let value = match assembly.push(part) {
+                Ok(value) => value,
+                Err(error) => return Answer::Fatal(error),
+            };
+            if let Some(value) = value {
+                return Answer::Done((value, source, bytes));
+            }
+            let Some(next) = next else {
+                return Answer::Fatal(Error::new("ProjectionFragment"));
+            };
+            offset = next;
+        }
     }
     /// One bounded private message for a read-only streaming transcript.
     /// This shares the editor's checked fragment assembly, not its whole-file
@@ -504,67 +536,74 @@ impl Client {
         &self,
         revision: [u64; 2],
         index: u64,
-    ) -> Result<lh_core::conversation::Message> {
+    ) -> Answer<lh_core::conversation::Message> {
         self.message_bytes(revision, index)
-            .map(|(message, _)| message)
+            .then(|(message, _)| Answer::Done(message))
     }
     fn message_bytes(
         &self,
         revision: [u64; 2],
         index: u64,
-    ) -> Result<(lh_core::conversation::Message, usize)> {
-        let read = |offset| lh_core::projection::Read::Message {
+    ) -> Answer<(lh_core::conversation::Message, usize)> {
+        let read = |offset| Read::Message {
             revision,
             index,
             offset,
         };
-        let (message, _, bytes) = self.assemble(revision, index, read)?;
-        Ok((message, bytes))
+        self.assemble(revision, index, read)
+            .then(|(message, _, bytes)| Answer::Done((message, bytes)))
     }
     /// The editor's independent scratch allowance: 64MiB encoded messages,
     /// <=8192 message structures. Released with the modal, never at-rest view
     /// state. Refuse overflow explicitly; no truncated conversation is editable.
+    /// A window that moves mid-read is `SessionChanged`, as it is for every
+    /// other write intent: the editor edits the list the user asked for.
     pub fn conversation(
         &self,
         facts: &lh_core::projection::Facts,
-    ) -> Result<Vec<lh_core::conversation::Message>> {
+    ) -> Answer<Vec<lh_core::conversation::Message>> {
         if facts.messages > 8192 {
-            return Err(Error::new("EditorLimit"));
+            return Answer::Fatal(Error::new("EditorLimit"));
         }
         let mut messages = Vec::with_capacity(facts.messages as usize);
         let mut bytes = 0usize;
         for n in 0..facts.messages {
-            let (message, size) = self.message_bytes(facts.revision, n)?;
-            bytes = bytes.checked_add(size).ok_or(Error::new("EditorLimit"))?;
+            let (message, size) = ready!(self.message_bytes(facts.revision, n));
+            bytes = match bytes.checked_add(size) {
+                Some(bytes) => bytes,
+                None => return Answer::Fatal(Error::new("EditorLimit")),
+            };
             if bytes > 64 * 1024 * 1024 {
-                return Err(Error::new("EditorLimit"));
+                return Answer::Fatal(Error::new("EditorLimit"));
             }
             messages.push(message);
         }
-        let now = self.facts()?;
+        let now = match self.facts().settled() {
+            Ok(now) => now,
+            Err(error) => return Answer::Fatal(error),
+        };
         if (now.revision, now.end) != (facts.revision, facts.end) {
-            return Err(Error::new("ProjectionChanged"));
+            return Answer::Fatal(Error::new("SessionChanged"));
         }
-        Ok(messages)
+        Answer::Done(messages)
     }
     /// Finite picker metadata, paged by the owner without reading message
     /// bodies. A larger picker is refused, not silently clipped; `/rewind N`
     /// remains available for every authoritative prompt rank.
-    pub fn prompts(&self, facts: &lh_core::projection::Facts) -> Result<Vec<String>> {
+    pub fn prompts(&self, facts: &lh_core::projection::Facts) -> Answer<Vec<String>> {
         if facts.prompts > 8192 {
-            return Err(Error::new("PickerLimit"));
+            return Answer::Fatal(Error::new("PickerLimit"));
         }
         let mut labels = Vec::with_capacity(facts.prompts as usize);
         let mut before = facts.prompts;
         while before > 0 {
-            let lh_core::projection::Reply::Prompts(page) =
-                self.read(lh_core::projection::Read::Prompts {
-                    revision: facts.revision,
-                    end: facts.end,
-                    before,
-                })?
-            else {
-                return Err(Error::new(Error::RUNTIME_PROTOCOL));
+            let page = match ready!(self.read(Read::Prompts {
+                revision: facts.revision,
+                total: facts.prompts,
+                before,
+            })) {
+                Owner::Prompts(page) => page,
+                _ => return Answer::Fatal(Error::new(Error::RUNTIME_PROTOCOL)),
             };
             if page.total != facts.prompts
                 || page.first != labels.len() as u64
@@ -576,51 +615,72 @@ impl Client {
                         .checked_sub(page.labels.len() as u64)
                         .filter(|n| *n > 0)
             {
-                return Err(Error::new("ProjectionChanged"));
+                return Answer::Fatal(Error::new("ProjectionReply"));
             }
             labels.extend(page.labels);
             before = page.next.unwrap_or(0);
         }
-        Ok(labels)
+        Answer::Done(labels)
     }
     /// Resident descendant facts from this same registry. Missing/nonresident
     /// children are explicitly unavailable; this never starts a second fold.
-    pub fn child_facts(&self, names: &[String]) -> Result<lh_core::projection::Facts> {
+    pub fn child_facts(&self, names: &[String]) -> Answer<lh_core::projection::Facts> {
         match lock(&self.commands).call(Action::ChildFacts {
             names: names.to_vec(),
-        })? {
-            Reply::Read(lh_core::projection::Reply::Facts(facts)) => Ok(*facts),
-            _ => Err(Error::new(Error::RUNTIME_PROTOCOL)),
+        }) {
+            Ok(Reply::Read(Owner::Stale(head))) => Answer::Stale(head),
+            Ok(Reply::Read(Owner::Facts(facts))) => Answer::Done(*facts),
+            Ok(_) => Answer::Fatal(Error::new(Error::RUNTIME_PROTOCOL)),
+            Err(error) => Answer::Fatal(error),
         }
     }
     /// Private editor/configuration context from the existing owner, never
-    /// an independent journal fold. Frame rewrites invalidate the revision.
-    pub fn frame(&self, revision: [u64; 2]) -> Result<Option<lh_core::record::Frame>> {
-        let read = |offset| lh_core::projection::Read::Frame { revision, offset };
-        Ok(self.assemble(revision, 0, read)?.0)
+    /// an independent journal fold. It is read at the window's order, which a
+    /// frame rewrite leaves alone: only an edit moves it.
+    pub fn frame(&self, revision: [u64; 2]) -> Answer<Option<lh_core::record::Frame>> {
+        let read = |offset| Read::Frame { revision, offset };
+        self.assemble(revision, 0, read)
+            .then(|(frame, _, _)| Answer::Done(frame))
     }
-    /// A private, captured-boundary preview. It never materializes a History
-    /// here, opens a second journal, or validates media against a stale fold.
+    /// A private preview of a frame against the owner's current fold. It names
+    /// no position, so a window that moved is not a refusal: the owner answers
+    /// what the frame would do now. It never materializes a History here, opens
+    /// a second journal, or validates media against another fold.
     pub fn preview(
         &self,
-        facts: &lh_core::projection::Facts,
         frame: lh_core::record::Frame,
         cost: Option<lh_core::usage::Cost>,
         media: &[lh_core::media::Kind],
-    ) -> Result<lh_core::projection::Preview> {
+    ) -> Answer<lh_core::projection::Preview> {
         match self.upload(
-            facts,
+            None,
             &Change::Preview {
                 frame: Box::new(frame),
                 cost,
                 media: media.to_vec(),
             },
-        )? {
-            Reply::Read(lh_core::projection::Reply::Preview(preview)) => Ok(preview),
-            _ => Err(Error::new(Error::RUNTIME_PROTOCOL)),
+        ) {
+            Ok(Reply::Read(Owner::Preview(preview))) => Answer::Done(preview),
+            Ok(_) => Answer::Fatal(Error::new(Error::RUNTIME_PROTOCOL)),
+            Err(error) => Answer::Fatal(error),
         }
     }
-
+    /// One auxiliary read against the owner's current window: a refusal
+    /// because another client moved it re-reads the facts and asks once more,
+    /// with the facts it asked on. Only an auxiliary asks this way; a replay's
+    /// own reads are the ones a host reseeds from the head it is given.
+    pub fn retry<T>(
+        &self,
+        mut ask: impl FnMut(&lh_core::projection::Facts) -> Answer<T>,
+    ) -> Result<(lh_core::projection::Facts, Answer<T>)> {
+        let mut facts = self.facts().settled()?;
+        let mut answer = ask(&facts);
+        if let Answer::Stale(_) = answer {
+            facts = self.facts().settled()?;
+            answer = ask(&facts);
+        }
+        Ok((facts, answer))
+    }
     /// Refresh this view's next idle launch only. Running/queued work keeps
     /// the environment in which it was admitted.
     pub fn configure(&mut self, cfg: &Config) -> Result<()> {
@@ -937,7 +997,7 @@ impl Client {
         draft: FrameDraft,
     ) -> Result<Option<Range<u64>>> {
         match self.upload(
-            facts,
+            Some(facts),
             &Change::Frame {
                 base: base.cloned(),
                 now: now.clone(),
@@ -958,7 +1018,7 @@ impl Client {
         instructions: Option<String>,
     ) -> Result<Range<u64>> {
         match self.upload(
-            facts,
+            Some(facts),
             &Change::Edit {
                 entries,
                 instructions,
@@ -968,7 +1028,23 @@ impl Client {
             _ => Err(Error::new(Error::RUNTIME_PROTOCOL)),
         }
     }
-    fn upload(&self, facts: &lh_core::projection::Facts, change: &Change) -> Result<Reply> {
+    /// Stages `change` through the one bounded decoder. `facts` label every part
+    /// with the display position the change addresses, and the owner refuses an
+    /// Edit or a Frame whose position moved; `None` labels a change that
+    /// addresses none, which is only a preview.
+    fn upload(&self, facts: Option<&lh_core::projection::Facts>, change: &Change) -> Result<Reply> {
+        let (revision, index, source) = match facts {
+            Some(facts) => (
+                facts.revision,
+                facts.messages,
+                lh_core::projection::Source {
+                    start: 0,
+                    end: facts.end,
+                    slot: 0,
+                },
+            ),
+            None => ([0, 0], 0, lh_core::projection::Source::default()),
+        };
         let bytes = json::encode(change, lh_core::projection::ASSEMBLY_BYTES)?;
         let mut connection = lock(&self.commands);
         for (n, chunk) in bytes
@@ -980,13 +1056,9 @@ impl Client {
             let next = (end < bytes.len()).then_some(end as u64);
             let reply = connection.call(Action::Write {
                 fragment: lh_core::projection::Fragment {
-                    revision: facts.revision,
-                    index: facts.messages,
-                    source: lh_core::projection::Source {
-                        start: 0,
-                        end: facts.end,
-                        slot: 0,
-                    },
+                    revision,
+                    index,
+                    source,
                     offset: offset as u64,
                     bytes: chunk.to_vec(),
                     next,

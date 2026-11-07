@@ -236,3 +236,95 @@ fn opening_a_block_keeps_its_header_where_the_reader_clicked_it() {
         .expect("the folded header is on screen");
     assert_eq!(folded, screen, "folding keeps the header in place too");
 }
+
+/// A window whose newest block still runs: `answered` of its calls have their
+/// records folded, and the rest only what the view heard. `records` begins with
+/// the prompt, then the message whose calls the block holds, then its results.
+fn running(records: &[Record], answered: usize) -> Core {
+    let mut core = Core {
+        display: Some(([7, 9], 0, 0)),
+        ..Core::default()
+    };
+    let shown = 2 + answered;
+    for record in &records[..shown] {
+        core.followed_record(record.clone(), 100, Moment::default());
+    }
+    core
+}
+fn go() -> Record {
+    Record::Message {
+        input: None,
+        message: Message::text(Role::User, "go".into()),
+    }
+}
+fn tail(core: &Core) -> Vec<String> {
+    (core.tail(Moment::default()).iter())
+        .map(Row::text)
+        .collect()
+}
+
+#[test]
+fn a_running_block_with_no_answer_turns_itself_and_reads_no_record() {
+    let mut records = vec![go()];
+    records.extend(calls(2));
+    let mut core = running(&records, 0);
+    assert_eq!(tail(&core), ["", " ▸ 2 calls"]);
+    assert_eq!(core.row_click(crate::state::LIVE_HEADER), Action::Relay);
+    assert!(
+        core.detail_query().is_none(),
+        "the owner holds no record of a call that has yet to answer"
+    );
+    let body = texts(&core);
+    assert!(
+        body.iter().any(|row| row.starts_with(" ▾ 2 calls")),
+        "{body:?}"
+    );
+    let calls = tail(&core);
+    assert_eq!(calls.len(), 2, "the calls run under it: {calls:?}");
+    assert!(calls[0].contains("echo 0") && calls[1].contains("echo 1"));
+    // The header the click put in the window folds the block again.
+    let header = *core.folds.keys().next().unwrap();
+    assert_eq!(core.row_click(header), Action::Relay);
+    assert_eq!(tail(&core), [" ▸ 2 calls"]);
+    assert!(texts(&core).iter().all(|row| !row.contains("call")));
+}
+
+#[test]
+fn a_running_block_with_answered_calls_reads_them_back_after_the_window() {
+    let mut records = vec![go()];
+    records.extend(calls(2));
+    let mut core = running(&records, 1);
+    assert_eq!(core.row_click(crate::state::LIVE_HEADER), Action::Relay);
+    let query = core
+        .detail_query()
+        .expect("a read of the block's records")
+        .clone();
+    refill(&mut core, &records);
+    let body = texts(&core);
+    let header = (body.iter().position(|row| row.starts_with(" ▾ 2 calls")))
+        .unwrap_or_else(|| panic!("the block opens: {body:?}"));
+    assert_eq!(
+        body.len(),
+        header + 2,
+        "nothing follows the block: {body:?}"
+    );
+    assert!(body[header + 1].contains("echo 0"), "{body:?}");
+    assert!(
+        !body.iter().any(|row| row.contains("echo 1")),
+        "a call that has yet to answer is no record: {body:?}"
+    );
+    assert!(core.opened.contains(&query.key));
+    // The last call answers: its row joins the open block under the same
+    // header, and the block folds back into that header.
+    core.followed_record(records[3].clone(), 200, Moment::default());
+    let body = texts(&core);
+    assert!(body.iter().any(|row| row.contains("echo 1")), "{body:?}");
+    assert!(
+        body.iter().any(|row| row.starts_with(" ▾ 2 calls")),
+        "{body:?}"
+    );
+    let header = *core.folds.keys().next().unwrap();
+    assert_eq!(core.row_click(header), Action::Relay);
+    refill(&mut core, &records);
+    assert!(texts(&core).iter().any(|row| row.starts_with(" ▸ 2 calls")));
+}

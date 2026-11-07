@@ -649,14 +649,9 @@ fn write_part(
                 draft,
             }))
             .map(Reply::Settled),
+        // The preview names no position: the fence below only labels its parts.
         Ok(Some(lh_host::client::Change::Preview { frame, cost, media })) => session
-            .read(lh_core::projection::Read::Preview {
-                revision,
-                end,
-                frame,
-                cost,
-                media,
-            })
+            .read(lh_core::projection::Read::Preview { frame, cost, media })
             .map(Reply::Read),
         Ok(None) => Ok(Reply::Accepted(true)),
         Err(error) => {
@@ -1005,14 +1000,14 @@ mod tests {
         // Every malformed continuation releases staging without a partial edit.
         type Corrupt = fn(&mut Fragment);
         let fences: [(&str, Corrupt, &str); 6] = [
-            ("revision", |bad| bad.revision[0] ^= 1, "ProjectionChanged"),
-            ("index", |bad| bad.index += 1, "ProjectionChanged"),
-            ("source", |bad| bad.source.end += 1, "ProjectionChanged"),
+            ("revision", |bad| bad.revision[0] ^= 1, "ProjectionFragment"),
+            ("index", |bad| bad.index += 1, "ProjectionFragment"),
+            ("source", |bad| bad.source.end += 1, "ProjectionFragment"),
             // A self-consistent fragment at the wrong seam.
             (
                 "offset",
                 |bad| (bad.offset, bad.next) = (bad.offset + 1, bad.next.map(|n| n + 1)),
-                "ProjectionChanged",
+                "ProjectionFragment",
             ),
             (
                 "next",
@@ -1856,6 +1851,7 @@ mod tests {
                 },
                 own_end.unwrap(),
             )
+            .settled()
             .unwrap();
         assert!(!read.more);
         assert_eq!(read.cursor.log, own_end.unwrap());
