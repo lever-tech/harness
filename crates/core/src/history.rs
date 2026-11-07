@@ -303,7 +303,9 @@ impl History {
             _ => Ok(()),
         }
     }
-    /// Applies a record `check` took; it cannot fail.
+    /// Applies a record `check` took; it cannot fail. `check_edit` and `check`
+    /// are the only validators that admit an edit; committing one unchecked is
+    /// an invariant violation.
     pub fn commit(&mut self, record: Record) {
         self.commit_source(record, crate::projection::Source::default());
     }
@@ -755,7 +757,10 @@ impl History {
         Transcript::authored(messages.get(1..).ok_or_else(invalid)?.iter().copied())
     }
     fn edit(&mut self, entries: Vec<Entry>) {
-        let transcript = self.check_edit(&entries).unwrap_or_default();
+        let transcript = match self.check_edit(&entries) {
+            Ok(transcript) => transcript,
+            Err(_) => unreachable!("commit follows check"),
+        };
         let mut old: Vec<_> = std::mem::take(&mut self.messages)
             .into_iter()
             .map(Some)
@@ -1125,6 +1130,36 @@ pub(crate) mod tests {
             let read = serde_json::from_value::<Record>(record.clone()).unwrap();
             assert!(matches!(read, Record::Done { ms: 50, at_ms: a, .. } if a == at_ms));
         }
+    }
+
+    #[test]
+    fn a_checked_edit_commits_the_same_transcript() {
+        let mut history = warming_history();
+        apply(
+            &mut history,
+            json!([
+                {"type":"message","message":{"role":"user","content":"first"}},
+                {"type":"message","message":{"role":"assistant","content":"second"}},
+            ]),
+        );
+        let entries = vec![
+            Entry::Keep(0),
+            Entry::New(log(json!({"role":"assistant","content":"edited"}))),
+        ];
+        let expected = history.check_edit(&entries).unwrap();
+        history.edit(entries);
+        assert_eq!(history.transcript.pending(), expected.pending());
+        assert_eq!(history.messages.len(), 2);
+        assert_eq!(history.messages[1].content.as_deref(), Some("edited"));
+    }
+
+    #[test]
+    #[should_panic(expected = "commit follows check")]
+    fn an_unchecked_edit_is_an_invariant_violation() {
+        let mut history = History::default();
+        history.edit(vec![Entry::New(log(
+            json!({"role":"user","content":"no system first"}),
+        ))]);
     }
 
     #[test]

@@ -865,6 +865,8 @@ impl View {
             self.pending.remove(&id);
             return;
         }
+        // From here the reply is this slot's last word, valid or not.
+        let pending = self.pending.remove(&id).expect("accepted completion");
         if matches!(
             &reply,
             Reply::Submitted {
@@ -878,8 +880,8 @@ impl View {
             return;
         }
         if let Reply::Rewound(text) = &reply {
-            // An attachment-only prompt may have an empty body. All other
-            // validity and retention checks precede spending the correlation.
+            // An attachment-only prompt may have an empty body. The slot is
+            // already spent; these checks decide only whether the body applies.
             if text.len() > INPUT_LIMIT || text.contains('\0') {
                 self.core.fail(&Error::new("InvalidRewindReply"));
                 return;
@@ -889,7 +891,6 @@ impl View {
                 return;
             }
         }
-        let pending = self.pending.remove(&id).expect("checked completion");
         match reply {
             Reply::Choices(items) => {
                 if let Pending::Pick {
@@ -1368,7 +1369,7 @@ mod tests {
         assert_eq!(recall(&mut v, 1), "removed first\nremoved second");
     }
     #[test]
-    fn rewind_reply_id_kind_and_body_are_checked_before_spending_the_id() {
+    fn rewind_id_and_kind_are_checked_before_spending_the_id() {
         let mut v = rewind_view();
         let id = rewind_id(&mut v);
         for (reply_id, reply) in [
@@ -1376,13 +1377,18 @@ mod tests {
             (id, Reply::Ok),
             (id, Reply::Answered(true)),
             (id, Reply::Choices(Vec::new())),
-            (id, rewound("bad\0body")),
-            (id, Reply::Rewound("é".repeat(INPUT_LIMIT / 2 + 1))),
         ] {
             done(&mut v, reply_id, reply);
             assert!(matches!(v.pending[&id], Pending::Rewind));
             assert!(v.core.prompt.text.is_empty());
         }
+        done(&mut v, id, rewound("bad\0body"));
+        assert!(!v.pending.contains_key(&id));
+        assert_eq!(v.core.message, "InvalidRewindReply");
+        let id = rewind_id(&mut v);
+        done(&mut v, id, Reply::Rewound("é".repeat(INPUT_LIMIT / 2 + 1)));
+        assert!(!v.pending.contains_key(&id));
+        assert_eq!(v.core.message, "InvalidRewindReply");
         for reply in [
             serde_json::json!({"type": "rewound"}),
             serde_json::json!({"type": "rewound", "reply": null}),
@@ -1392,6 +1398,7 @@ mod tests {
             let body = serde_json::json!({"type": "done", "id": id, "reply": reply});
             assert!(serde_json::from_value::<Msg>(body).is_err());
         }
+        let id = rewind_id(&mut v);
         let text = "é".repeat(INPUT_LIMIT / 2);
         done(&mut v, id, rewound(&text));
         assert_eq!(v.core.prompt.text, text, "exact byte limit is admitted");
@@ -1409,7 +1416,7 @@ mod tests {
         assert!(!v.pending.contains_key(id));
     }
     #[test]
-    fn rewind_retention_failure_does_not_consume_the_completion() {
+    fn a_rewind_recovery_failure_consumes_the_completion() {
         let mut v = rewind_view();
         let id = rewind_id(&mut v);
         let draft = "x".repeat(4 * INPUT_LIMIT);
@@ -1419,11 +1426,69 @@ mod tests {
         assert_eq!(v.core.prompt.text, draft);
         assert_eq!(v.core.prompt.cursor, 3);
         assert_eq!(v.core.message, "RecoveryLimit");
-        assert!(v.pending.contains_key(&id));
+        assert!(!v.pending.contains_key(&id));
+        // A fresh completion still admits an attachment-only empty body.
         v.core.prompt.set(String::new());
-        done(&mut v, id, rewound(""));
-        let kept = v.pending.contains_key(&id);
-        assert!(!kept, "an attachment-only body may be empty");
+        let empty = rewind_id(&mut v);
+        done(&mut v, empty, rewound(""));
+        assert!(!v.pending.contains_key(&empty));
+        assert_eq!(v.core.prompt.text, "");
+        assert_eq!(v.core.message, "", "an empty body is admitted");
+        // A reply to the spent id cannot replace the prompt or enter history.
+        v.core.message = "sentinel".into();
+        done(&mut v, id, rewound("must be ignored"));
+        assert_eq!(v.core.prompt.text, "");
+        assert_eq!(v.core.message, "sentinel");
+    }
+    #[test]
+    fn a_malformed_submit_reply_frees_its_slot() {
+        let mut v = rewind_view();
+        let id = v.next();
+        v.pending.insert(id, Pending::Submit("accepted".into()));
+        done(
+            &mut v,
+            id,
+            Reply::Submitted {
+                receipt: Receipt {
+                    input: 1,
+                    client: "literal".into(),
+                    id,
+                },
+                queued: true,
+                log_end: None,
+            },
+        );
+        assert!(v.pending.is_empty());
+        assert_eq!(v.core.message, "AdmissionFenceMissing");
+    }
+    #[test]
+    fn a_malformed_rewind_reply_frees_its_slot() {
+        let mut v = rewind_view();
+        let id = rewind_id(&mut v);
+        done(&mut v, id, rewound("bad\0body"));
+        assert!(v.pending.is_empty());
+        assert_eq!(v.core.message, "InvalidRewindReply");
+    }
+    #[test]
+    fn a_rewind_recover_failure_frees_its_slot() {
+        let mut v = rewind_view();
+        let id = rewind_id(&mut v);
+        v.core.prompt.set("x".repeat(4 * INPUT_LIMIT));
+        done(&mut v, id, rewound("whole\nreturn"));
+        assert!(v.pending.is_empty());
+        assert_eq!(v.core.message, "RecoveryLimit");
+    }
+    #[test]
+    fn reset_keeps_a_lost_link_lost() {
+        let mut v = View::sample();
+        v.dispatch(Msg::Transport {
+            connected: false,
+            retry_ms: None,
+            refused: None,
+        });
+        v.dispatch(Msg::Reset);
+        assert!(!v.connected);
+        assert!(!v.state().can_send);
     }
     #[test]
     fn explicit_reset_and_new_authorities_fence_late_rewind_completions() {

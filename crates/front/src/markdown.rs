@@ -242,7 +242,10 @@ impl Blocks {
         }
         if rule(text) {
             rows.extend(self.pending.take().map(|held| held.row()));
-            rows.push(row(RowKind::Rule, Line::raw(Style::Secondary, String::new())));
+            rows.push(row(
+                RowKind::Rule,
+                Line::raw(Style::Secondary, String::new()),
+            ));
             self.block = Block::Text;
             self.blank = false;
             return Ok(rows);
