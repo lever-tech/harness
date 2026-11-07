@@ -1076,6 +1076,14 @@ pub fn mcp_server() {
             send(json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}));
         }
         send(json!({"jsonrpc": "2.0", "id": id, "result": result}));
+        if method == "initialize" && std::env::var_os("LH_TEST_MCP_CLOSE_STDIN").is_some() {
+            // The answer is out; close our read end and keep the output open.
+            // SAFETY: this child owns fd 0 and never reads stdin again.
+            drop(unsafe { fs::File::from_raw_fd(0) });
+            loop {
+                thread::park();
+            }
+        }
     }
     // A stubborn one outlives its stdin, its output open, until killed.
     if stubborn {

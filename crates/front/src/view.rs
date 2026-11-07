@@ -210,6 +210,7 @@ impl View {
         let doc_epoch = self.doc_epoch + 1;
         let control_revision = self.control_revision + 1;
         let capabilities = self.capabilities;
+        let connected = self.connected;
         let generation = self.core.generation.wrapping_add(1);
         let env = Env {
             meta: self.core.meta.clone(),
@@ -233,6 +234,7 @@ impl View {
         self.doc_epoch = doc_epoch;
         self.control_revision = control_revision;
         self.capabilities = capabilities;
+        self.connected = connected;
         // The window's generation carries on: a page rebuilds on a reset, and
         // a counter that started again could not tell.
         self.core.generation = generation;

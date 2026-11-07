@@ -351,7 +351,7 @@ struct AdmissionRoute {
     reply: std::sync::mpsc::SyncSender<Result<AdmitReply>>,
 }
 impl Admissions {
-    fn push(&mut self, text: String, at_ms: u64, route: AdmissionRoute) -> Result<()> {
+    fn push(&mut self, text: String, at_ms: u64, route: AdmissionRoute) -> Result<u64> {
         if self.routes.len() == lh_core::input::PENDING_LIMIT
             || self.bytes + text.len() > lh_core::input::PENDING_BYTES
         {
@@ -371,7 +371,7 @@ impl Admissions {
         };
         self.queued.push_back((self.next, command));
         self.routes.insert(self.next, route);
-        Ok(())
+        Ok(self.next)
     }
     fn busy_queued(&self) -> Option<usize> {
         (self.queued.iter()).position(|(id, _)| self.routes.get(id).is_some_and(|r| !r.initial))
@@ -427,7 +427,6 @@ struct State {
     admissions: Admissions,
     acknowledgements: Acknowledgements,
     reads: VecDeque<read::Request>,
-    recovery_loaded: bool,
     recovery_epoch: u64,
     questions: BTreeMap<u64, Pending>,
     question_bytes: usize,
@@ -1055,7 +1054,6 @@ impl Session {
             })
             .collect();
         state.project_returned(prompts);
-        state.recovery_loaded = true;
         state.log_end = Some(end);
         let changed = changed || before != state.returned.len();
         drop(state);
@@ -1145,7 +1143,63 @@ impl Session {
     ) -> Option<String> {
         let machine = lock(&self.machine);
         let mut state = lock(&self.state);
-        assert_eq!(state.busy, Some(run.id));
+        if state.busy != Some(run.id) {
+            // A completion from a run this owner no longer holds. Publish its
+            // failure; a different live run keeps its own state and prompts.
+            let no_run = state.busy.is_none();
+            if no_run {
+                state.finishing = false;
+                state.handle = None;
+                state.link = None;
+                state.send_now = None;
+                state.inserting = None;
+                state.launch = None;
+                state.restarted = None;
+                state.questions.clear();
+                state.question_bytes = 0;
+                if end.recorded {
+                    end.done = None;
+                    state.log_end = end.log_end;
+                }
+            }
+            end.outcome = None;
+            end.error = Some("RuntimeEngineFailed".into());
+            end.done = None;
+            let failure = Failure {
+                run: end.run,
+                recorded: end.recorded,
+                done: end.done,
+                outcome: end.outcome,
+                error: end.error,
+                diagnostic: end.diagnostic,
+            };
+            for view in state.views.values_mut() {
+                if view.run == Some(failure.run) {
+                    view.ended = Some(failure.clone());
+                }
+            }
+            if no_run {
+                state.last = Some(failure);
+            }
+            let mut notify = None;
+            if no_run
+                && let Some(pin) = &machine.pin
+                && state
+                    .child
+                    .as_ref()
+                    .is_some_and(|child| child.interval == pin.interval && child.result.is_none())
+            {
+                state.finish_child(pin.interval, Err(Error::new("RuntimeEngineFailed")));
+                notify = Some(pin.on_end.clone());
+            }
+            drop(state);
+            self.signal.bump();
+            drop(machine);
+            if let Some(notify) = notify {
+                notify();
+            }
+            return None;
+        }
         let (next, stopped) = self.accept_continuation(&machine, &mut state, run, offered, forced);
         // The engine still borrows the resident journal, so final idle publication waits for run
         // and effect cleanup, even when a racing stop revoked next.
@@ -1208,7 +1262,6 @@ impl Session {
             state.handle = Some(run.handle.clone());
             Some(text)
         } else {
-            assert!(idle, "idle publication follows native run cleanup");
             prompts.retain(|p| !p.parent);
             state.project_returned(prompts);
             state.busy = None;
@@ -1652,7 +1705,6 @@ impl State {
         Ok(())
     }
     fn project_returned(&mut self, prompts: VecDeque<Prompt>) {
-        self.recovery_loaded = true;
         for prompt in prompts {
             // Admission reserves these limits; recovery never truncates text.
             assert!(self.returned.len() < RETURNED);
@@ -2205,6 +2257,35 @@ mod tests {
             id,
         }
     }
+    fn route(key: lh_core::input::Key, bytes: usize) -> AdmissionRoute {
+        let (reply, _) = std::sync::mpsc::sync_channel(1);
+        AdmissionRoute {
+            view: "view".into(),
+            key,
+            bytes,
+            expected: None,
+            initial: false,
+            scripted: false,
+            run: 1,
+            reply,
+        }
+    }
+    #[test]
+    fn a_key_collision_never_removes_the_other_route() {
+        let mut admissions = Admissions::default();
+        let held = key("client", 1);
+        let first = admissions
+            .push("first".into(), 0, route(held.clone(), 5))
+            .unwrap();
+        let second = admissions.push("second".into(), 0, route(held, 6)).unwrap();
+        assert_eq!((first, second), (1, 2));
+        assert_eq!(admissions.remove(second).unwrap().bytes, 6);
+        assert_eq!(admissions.routes.len(), 1);
+        assert_eq!(admissions.queued.len(), 1);
+        assert_eq!(admissions.queued[0].0, first);
+        assert_eq!(admissions.queued[0].1.text, "first");
+        assert_eq!(admissions.bytes, 5);
+    }
     fn order(task: Task, seen: Option<u64>, expected: Option<u64>, scripted: bool) -> Admit {
         let name = None;
         Admit {
@@ -2337,6 +2418,123 @@ mod tests {
         let session = owner_at(root);
         views(&session, &["view"]);
         session
+    }
+    fn foreign_end(run: u64, recorded: bool, log_end: Option<u64>) -> Finished {
+        Finished {
+            run,
+            recorded,
+            done: None,
+            diagnostic: None,
+            outcome: Some(Outcome::Completed),
+            error: None,
+            log_end,
+            sequence: 0,
+        }
+    }
+    #[test]
+    fn publishing_a_foreign_run_repairs_and_returns_to_idle() {
+        let tmp = tempdir();
+        let session = viewed(tmp.path());
+        let mut run = session.target(999, Some(0));
+        {
+            let mut state = lock(&session.state);
+            state.finishing = true;
+            state.send_now = Some(7);
+            state.inserting = Some(key("view", 1));
+            state.launch = Some(key("view", 2));
+            state.restarted = Some(8);
+            state.question_bytes = 9;
+            state.pending.push_back(prompt(1, "queued"));
+            state.log_end = Some(3);
+        }
+        let end = foreign_end(999, true, Some(42));
+        assert!(session.publish(&mut run, end, None, false, true).is_none());
+        let state = lock(&session.state);
+        assert!(state.busy.is_none());
+        assert!(!state.finishing);
+        assert!(state.send_now.is_none());
+        assert!(state.inserting.is_none());
+        assert!(state.launch.is_none());
+        assert!(state.restarted.is_none());
+        assert_eq!(state.question_bytes, 0);
+        assert_eq!(state.pending.len(), 1);
+        assert_eq!(state.pending[0].text.as_ref(), "queued");
+        assert_eq!(state.log_end, Some(42));
+        let failure = state.last.as_ref().unwrap();
+        assert_eq!(failure.run, 999);
+        assert!(failure.recorded);
+        assert_eq!(failure.error.as_deref(), Some("RuntimeEngineFailed"));
+        assert_eq!(failure.outcome, None);
+        assert!(failure.done.is_none());
+    }
+    #[test]
+    fn a_second_idle_publication_reports_the_foreign_run() {
+        let tmp = tempdir();
+        let session = viewed(tmp.path());
+        let mut run = session.target(999, Some(0));
+        assert!(
+            session
+                .publish(&mut run, foreign_end(999, false, None), None, false, true)
+                .is_none()
+        );
+        assert!(
+            session
+                .publish(&mut run, foreign_end(999, false, None), None, false, true)
+                .is_none()
+        );
+        let state = lock(&session.state);
+        assert!(state.busy.is_none());
+        assert_eq!(state.last.as_ref().unwrap().run, 999);
+    }
+    #[test]
+    fn a_pending_prompt_survives_a_publish_repair() {
+        let tmp = tempdir();
+        let session = viewed(tmp.path());
+        lock(&session.state)
+            .pending
+            .push_back(prompt(1, "queued after the lost run"));
+        let mut run = session.target(999, Some(0));
+        assert!(
+            session
+                .publish(&mut run, foreign_end(999, false, None), None, false, true)
+                .is_none()
+        );
+        let state = lock(&session.state);
+        assert_eq!(state.pending.len(), 1);
+        assert_eq!(state.pending[0].text.as_ref(), "queued after the lost run");
+    }
+    #[test]
+    fn a_foreign_completion_does_not_clobber_a_live_run() {
+        let tmp = tempdir();
+        let session = viewed(tmp.path());
+        let _idle = SyntheticIdleOnPanic(&session);
+        let live = session.target(7, Some(0));
+        {
+            let mut state = lock(&session.state);
+            state.busy = Some(7);
+            state.handle = Some(live.handle.clone());
+            state.pending.push_back(prompt(1, "live prompt"));
+        }
+        let mut foreign = session.target(999, Some(0));
+        assert!(
+            session
+                .publish(
+                    &mut foreign,
+                    foreign_end(999, false, None),
+                    None,
+                    false,
+                    true
+                )
+                .is_none()
+        );
+        let state = lock(&session.state);
+        assert_eq!(state.busy, Some(7));
+        assert!(state.handle.is_some());
+        assert_eq!(state.pending.len(), 1);
+        assert_eq!(state.pending[0].text.as_ref(), "live prompt");
+        assert!(state.last.is_none());
+        drop(state);
+        lock(&session.state).busy = None;
     }
     fn tick(owner: &Session) {
         owner.maintain();
@@ -2716,7 +2914,6 @@ mod tests {
         seed: bool,
     ) -> Option<String> {
         use lh_engine::input::Intent;
-        lock(&session.state).recovery_loaded = true;
         let force = lock(&session.state).send_now == Some(run.id);
         let intent = match (force, stopped) {
             (true, _) => Intent::Force,
@@ -2772,7 +2969,6 @@ mod tests {
         session.publish(run, finished, input.as_ref(), force, true)
     }
     fn finish_fixture(session: &Arc<Session>, end: Completion, interactive: bool) {
-        lock(&session.state).recovery_loaded = true;
         let id = lock(&session.state).busy.expect("fixture run");
         let mut run = session.target(id, end.seen);
         let stopped = lock(&session.state)
@@ -2884,7 +3080,6 @@ mod tests {
         Some(input.text.to_string())
     }
     fn queued_run(session: &Session, texts: &[&str]) -> Run {
-        lock(&session.state).recovery_loaded = true;
         let run = session.target(next_run().unwrap(), Some(0));
         let _machine = lock(&session.machine);
         let mut state = lock(&session.state);
@@ -4802,8 +4997,24 @@ mod tests {
             });
             let seen = Some(if writer.is_some() { cutoff } else { cutoff - 1 });
             let text = format!("refused-{index}\ncomplete input");
+            let held = format!("held-{index}\ncomplete input");
+            let held_id = lock(&session.state)
+                .admissions
+                .push(
+                    held.clone(),
+                    0,
+                    route(key(&client_of("view"), index as u64 + 2), held.len()),
+                )
+                .unwrap();
             let refusal =
                 refused_scripted(&session, "view", index as u64 + 2, &text, seen, &launch);
+            {
+                let state = lock(&session.state);
+                assert_eq!(state.admissions.routes.len(), 1);
+                assert!(state.admissions.routes.contains_key(&held_id));
+                assert_eq!(state.admissions.queued[0].1.text, held);
+            }
+            lock(&session.state).admissions.remove(held_id);
             assert_eq!(refusal.error.as_deref(), Some(error));
             let update = idle_after(&session, "view", finished_cursor);
             assert_eq!(update.finished.len(), 1);

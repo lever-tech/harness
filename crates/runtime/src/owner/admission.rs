@@ -67,8 +67,8 @@ impl Session {
         } else {
             None
         };
-        if let Task::Prompt(text) = &task {
-            lock(&self.state).admissions.push(
+        let queued = if let Task::Prompt(text) = &task {
+            Some(lock(&self.state).admissions.push(
                 text.clone(),
                 machine.clock.wall_ms(),
                 AdmissionRoute {
@@ -81,8 +81,10 @@ impl Session {
                     run,
                     reply: send,
                 },
-            )?;
-        }
+            )?)
+        } else {
+            None
+        };
         let prompt = matches!(task, Task::Prompt(_));
         let begun = self.begin(
             &mut machine,
@@ -99,15 +101,8 @@ impl Session {
         let log_end = match begun {
             Ok(end) => end,
             Err(error) => {
-                let mut state = lock(&self.state);
-                let refused = state
-                    .admissions
-                    .routes
-                    .iter()
-                    .find(|(_, route)| route.key == key)
-                    .map(|(id, _)| *id);
-                if let Some(id) = refused {
-                    state.admissions.remove(id);
+                if let Some(id) = queued {
+                    lock(&self.state).admissions.remove(id);
                 }
                 return Err(error);
             }
