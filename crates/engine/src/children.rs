@@ -344,6 +344,7 @@ impl crate::Engine {
         let cancelled = result
             .as_ref()
             .is_err_and(|error| error.name() == lh_core::error::Error::CANCELLED);
+        let mut waited: lh_core::error::Result<Option<String>> = Ok(None);
         if (cancelled || *result == Ok(lh_core::record::Outcome::ApprovalRequired))
             && !owned.is_empty()
         {
@@ -352,14 +353,20 @@ impl crate::Engine {
             // A stopped run waits for them too, through its own stop: the
             // user's next stop ends them, and so this wait.
             run.stopped = cancelled;
-            let _ = self.wait_for(host, run, &owned, None, false, true);
+            waited = self.wait_for(host, run, &owned, None, false, true);
         }
         for name in &owned {
             host.stop_child(name);
         }
         // Only reporting handles leave here. Child owners retain real cleanup
         // and their original ledgers until their native work is idle.
-        Ok(self.children(host, &names)?.approval_required || activity.approval_required)
+        let approval = self.children(host, &names)?.approval_required || activity.approval_required;
+        if let Err(error) = waited
+            && error.name() == lh_core::error::Error::CANCELLED
+        {
+            return Err(error);
+        }
+        Ok(approval)
     }
     pub(crate) fn waiting(
         &self,

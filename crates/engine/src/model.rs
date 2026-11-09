@@ -200,10 +200,10 @@ impl Engine {
             let empty = error.name() == Error::EMPTY_RESPONSE;
             let dropped = (empty && (!content.is_empty() || !reasoning.is_empty()))
                 || (frame.wire == Wire::AnthropicMessages && !cancelled && !content.is_empty());
-            if (retryable || cancelled)
+            let keep = (retryable || cancelled)
                 && !empty
-                && record_shown(host, frame.wire, content, reasoning, cancelled)?
-            {
+                && record_shown(host, frame.wire, content, reasoning, cancelled)?;
+            if keep && delay.is_some() {
                 body = self
                     .request(host, &frame)
                     .inspect_err(|_| run.request_failed = true)?;
@@ -329,11 +329,8 @@ pub fn body(
             Wire::AnthropicMessages => "UnrepresentableMessagesTranscript",
         })
     };
-    let transcript = lh_core::conversation::Transcript::new(context).map_err(|_| invalid())?;
     // A trailing call without a result is equally unrepresentable here.
-    if !transcript.pending().is_empty() {
-        return Err(invalid());
-    }
+    lh_core::conversation::Transcript::sendable(context).map_err(|_| invalid())?;
     let to = wire::Target {
         endpoint: &frame.endpoint,
         model: &frame.model,

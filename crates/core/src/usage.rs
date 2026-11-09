@@ -242,7 +242,9 @@ pub struct UsageTotal {
     /// Recorded reasoning output; totals only.
     pub reasoning: u64,
     pub last: Option<Usage>,
-    /// Every response so far reported usage, and the sums did not overflow.
+    /// Every exchange so far reported usage the total could count, and the
+    /// sums did not overflow. A failure makes it false unless it is a cancel
+    /// that reported its usage.
     pub complete: bool,
     /// Sum of the costs of the responses that had one: the provider's, else
     /// the estimate recorded with it.
@@ -250,6 +252,8 @@ pub struct UsageTotal {
     /// Some response had a cost, some had an estimate, some had none.
     pub priced: bool,
     pub estimated: bool,
+    /// Some cost is unknown: a response had none, or a failed exchange may
+    /// have spent more than it metered. `cost_usd` is then a lower bound.
     pub unpriced: bool,
     /// Summed rates of the responses that reported or measured one.
     pub encode: Rate,
@@ -344,9 +348,10 @@ impl UsageTotal {
         self.estimated |= other.estimated;
         self.unpriced |= other.unpriced;
     }
-    /// The cost so far: `$X` when the responses had a price, `≥ $X` when
-    /// some had none at all, so the sum is a lower bound. Nothing when no
-    /// response had a price.
+    /// The cost so far: `$X` when every price is known and no failure may
+    /// have left spend unmeasured; `≥ $X` when some response had no price or
+    /// a failed exchange may have, so the sum is a lower bound. Nothing when
+    /// no response had a price.
     pub fn cost(&self) -> Option<String> {
         let dollars = dollars(self.cost_usd);
         match (self.priced, self.unpriced) {

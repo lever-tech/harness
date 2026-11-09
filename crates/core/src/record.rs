@@ -363,14 +363,7 @@ impl Warm {
     /// Count the exchange even when its discarded answer was empty, capped,
     /// or failed. Missing metering remains unknown, never a free refresh.
     pub fn count(&self, total: &mut UsageTotal) {
-        total.add(self.exchange.usage, self.exchange.cost_usd_estimate);
-        total.timed(self.exchange.speed());
-        // Input accounting can precede unknown generated output on a broken
-        // stream. Keep that observed spend, but never call the bill complete.
-        if self.exchange.error.is_some() {
-            total.complete = false;
-            total.unpriced = true;
-        }
+        self.exchange.count(total);
     }
 }
 /// How a record or event names a failure: `error`, the name scripts match;
@@ -448,6 +441,8 @@ mod warming_tests {
         warm.exchange.count(&mut attempt);
         assert_eq!((attempt.prompt, attempt.completion), (100, 1));
         assert_eq!(attempt.cost_usd, 0.25);
+        assert!(!attempt.complete && attempt.priced && attempt.unpriced && !attempt.estimated);
+        assert_eq!(attempt.cost().as_deref(), Some("≥ $0.25"));
         let mut total = UsageTotal::default();
         warm.count(&mut total);
         assert_eq!((total.prompt, total.completion), (100, 1));
@@ -462,6 +457,22 @@ mod warming_tests {
         let mut unknown = UsageTotal::default();
         warm.count(&mut unknown);
         assert!(!unknown.complete && unknown.unpriced);
+
+        let usage = json!({"prompt_tokens": 100, "completion_tokens": 1, "cost": 0.25});
+        let mut cancelled = UsageTotal::default();
+        let metered = refresh("idle", "Cancelled", usage.clone(), 0.5);
+        metered.count(&mut cancelled);
+        assert!(cancelled.complete && cancelled.priced && !cancelled.unpriced);
+
+        let mut cancelled = UsageTotal::default();
+        let unmetered = refresh("idle", "Cancelled", json!(null), 0.5);
+        unmetered.exchange.count(&mut cancelled);
+        assert!(!cancelled.complete && cancelled.unpriced);
+
+        let mut refused = UsageTotal::default();
+        let connect = refresh("idle", "ConnectFailed", json!(null), 0.5);
+        connect.exchange.count(&mut refused);
+        assert!(!refused.complete && refused.unpriced);
     }
 
     #[test]

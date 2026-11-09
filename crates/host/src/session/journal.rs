@@ -135,6 +135,15 @@ impl Journal {
             file::unlock(&self.log);
         }
     }
+    /// Refuse a write or sync after `release`, when another process may hold
+    /// the log.
+    fn held_lock(&self) -> Result<()> {
+        if self.locked {
+            Ok(())
+        } else {
+            Err(Error::new("SessionBusy"))
+        }
+    }
     /// Identity of the file locked by this journal, not merely its current path.
     pub fn identity(&self) -> Result<(u64, u64)> {
         let metadata = self.log.metadata()?;
@@ -246,6 +255,7 @@ impl Journal {
     /// A failed sync faults the log as a failed write does: what it holds
     /// past the last sync may be lost, so the session takes no more.
     pub fn sync(&mut self, _kind: &'static str) -> Result<()> {
+        self.held_lock()?;
         #[cfg(any(test, feature = "testing"))]
         self.writing();
         if self.failed {
@@ -282,6 +292,7 @@ impl Journal {
     /// that found a cut last line saves the log as `damaged-N.jsonl`, then
     /// drops that line.
     pub(super) fn write(&mut self, line: Vec<u8>) -> Result<()> {
+        self.held_lock()?;
         #[cfg(any(test, feature = "testing"))]
         self.writing();
         self.failed = true;

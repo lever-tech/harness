@@ -919,16 +919,20 @@ impl Core {
     pub fn model_stopped(&mut self) {
         self.model_activity = None;
     }
-    /// No turn of another view runs here any more: the `Started` this view
-    /// saw left no `Done`, and `busy` says nothing holds the log.
-    pub fn unfollowed(&mut self) {
-        if !self.following {
-            return;
-        }
-        self.following = false;
+    /// No turn runs here any more: nothing times it, and neither a phase nor
+    /// the model's own word stays on screen.
+    pub fn end_turn(&mut self) {
         self.activity = None;
         self.model_stopped();
         self.since = None;
+        self.following = false;
+    }
+    /// No turn of another view runs here any more: the `Started` this view
+    /// saw left no `Done`, and `busy` says nothing holds the log.
+    pub fn unfollowed(&mut self) {
+        if self.following {
+            self.end_turn();
+        }
     }
     /// Whether a call waits for an answer.
     pub fn asking(&self) -> bool {
@@ -3332,7 +3336,7 @@ impl Core {
                     self.note(&detail);
                 }
                 if live {
-                    self.unfollowed();
+                    self.end_turn();
                 }
             }
             lh_core::wire::Recorded::Policy(policy)
@@ -3398,10 +3402,7 @@ impl Core {
         self.calls.clear();
         self.streamed = false;
         self.compacting = false;
-        self.activity = None;
-        self.model_stopped();
-        self.since = None;
-        self.following = false;
+        self.end_turn();
         self.asking.clear();
         // Undelivered text is returned by the authority's receipts, not
         // inferred from which live events this view happened to render.
@@ -3508,10 +3509,7 @@ impl Core {
         self.log_failed = false;
         local.selection = None;
         self.update(Event::Reset, now);
-        self.activity = None;
-        self.model_stopped();
-        self.since = None;
-        self.following = false;
+        self.end_turn();
         // What the old session showed here: its compaction, its error, its
         // list and its question. The draft stays, as it was typed.
         self.compacting = false;

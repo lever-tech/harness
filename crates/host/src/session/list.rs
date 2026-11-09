@@ -156,7 +156,8 @@ pub struct Listing {
     /// When it began, unix milliseconds.
     pub created_ms: u64,
     pub modified_ms: u64,
-    /// None is absent only when settings_known is true.
+    /// Whether the newest settings record is known: the scan found one, or
+    /// exhausted the log with no uncertain line and found none.
     pub settings_known: bool,
     pub label: Option<String>,
     pub label_known: bool,
@@ -165,6 +166,8 @@ pub struct Listing {
     pub read_bytes: u64,
     pub header_read_bytes: u64,
     pub seen_read_bytes: u64,
+    /// The newest valid settings record; `None` while unknown, and `None`
+    /// once a certain scan found none.
     pub settings: Option<Settings>,
     /// The runtime reports active work (or a foreign writer holds the log).
     pub busy: bool,

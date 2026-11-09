@@ -304,6 +304,15 @@ impl Lane {
         self.active = false;
         self.real_busy = false;
         self.finishing = true;
+        // A blocked lane keeps its reason; only a phase that still claims work
+        // needs settling.
+        if !matches!(self.activity, Activity::Blocked(_)) {
+            let mut status = Status::inactive("writer handoff");
+            if self.running.is_some() {
+                status.state = State::Refreshing;
+            }
+            self.settle(status);
+        }
     }
     /// The status at `now`, and the refresh to send if one is due.
     pub fn tick(&mut self, now: Moment, mut seen: Tick) -> Option<Launch> {
@@ -311,7 +320,11 @@ impl Lane {
         seen.active &= !self.paused;
         self.active = seen.active;
         if self.finishing && seen.active {
-            self.settle(Status::inactive("writer handoff"));
+            let mut status = Status::inactive("writer handoff");
+            if self.running.is_some() {
+                status.state = State::Refreshing;
+            }
+            self.settle(status);
             return None;
         }
         if !seen.active {
@@ -445,14 +458,16 @@ impl Lane {
         let Some(running) = self.running.take() else {
             return;
         };
+        let mut status = self.activity.status().clone();
+        if matches!(self.activity, Activity::Refreshing(_)) {
+            status.state = State::Inactive;
+        }
         if running.generation != self.generation {
             if matches!(self.activity, Activity::Refreshing(_)) {
-                let status = self.activity.status().clone();
                 self.activity = Activity::Idle(status);
             }
             return;
         }
-        let status = self.activity.status().clone();
         if refreshed {
             self.refreshed_at = running.started;
             self.next_at = (self.snapshot)
@@ -476,12 +491,15 @@ impl Lane {
         let Some(running) = self.running.take() else {
             return;
         };
+        let mut status = self.activity.status().clone();
+        if matches!(self.activity, Activity::Refreshing(_)) {
+            status.state = State::Inactive;
+        }
         if running.generation == self.generation {
             self.snapshot = None;
             self.next_at = None;
             self.activity = Activity::Blocked(Status::inactive("refresh worker failed"));
         } else if matches!(self.activity, Activity::Refreshing(_)) {
-            let status = self.activity.status().clone();
             self.activity = Activity::Idle(status);
         }
     }
@@ -1112,12 +1130,55 @@ mod tests {
     }
 
     #[test]
+    fn finish_publishes_its_own_handoff() {
+        let mut idle = ready(Mode::Streaming);
+        idle.finish();
+        assert_eq!(idle.status(), Status::inactive("writer handoff"));
+
+        let mut lane = ready(Mode::Streaming);
+        assert!(lane.tick(at(DELAY_MS), seen(true)).is_some());
+        lane.finish();
+        assert_eq!(lane.status().state, State::Refreshing);
+        assert!(lane.tick(at(DELAY_MS), seen(true)).is_none());
+        assert_eq!(lane.status().state, State::Refreshing);
+        lane.finished(true);
+        assert_eq!(lane.status().state, State::Inactive);
+    }
+
+    #[test]
+    fn finish_keeps_a_blocked_lanes_reason() {
+        let mut lane = ready(Mode::Streaming);
+        assert!(lane.tick(at(DELAY_MS), seen(true)).is_some());
+        lane.failed();
+        assert!(matches!(lane.activity, Activity::Blocked(_)));
+        lane.finish();
+        assert!(matches!(lane.activity, Activity::Blocked(_)));
+        assert_eq!(lane.status().state, State::Inactive);
+        assert_eq!(
+            lane.status().reason.as_deref(),
+            Some("refresh worker failed")
+        );
+    }
+
+    #[test]
     fn a_stale_finish_moves_refreshing_to_idle() {
         let mut lane = ready(Mode::Streaming);
         assert!(lane.tick(at(DELAY_MS), seen(true)).is_some());
         lane.generation = lane.generation.wrapping_add(1);
         lane.finished(true);
         assert!(matches!(lane.activity, Activity::Idle(_)));
+        assert_eq!(lane.status().state, State::Inactive);
+        assert!(!lane.running());
+    }
+
+    #[test]
+    fn a_stale_failure_moves_refreshing_to_idle() {
+        let mut lane = ready(Mode::Streaming);
+        assert!(lane.tick(at(DELAY_MS), seen(true)).is_some());
+        lane.generation = lane.generation.wrapping_add(1);
+        lane.failed();
+        assert!(matches!(lane.activity, Activity::Idle(_)));
+        assert_eq!(lane.status().state, State::Inactive);
         assert!(!lane.running());
     }
 
@@ -1191,7 +1252,9 @@ mod tests {
             (None, launched(Phase::Streaming))
         );
         streaming.finished(true);
-        assert_eq!(streaming.status(), launched(Phase::Streaming));
+        let mut done = launched(Phase::Streaming);
+        done.state = State::Inactive;
+        assert_eq!(streaming.status(), done);
         assert_eq!(
             step(&mut streaming, DELAY_MS, seen(true)),
             (None, planned(Phase::Streaming, 2 * DELAY_MS))
