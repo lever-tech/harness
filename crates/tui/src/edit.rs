@@ -692,8 +692,9 @@ impl Builder<'_> {
         message.tool_calls = calls;
         Ok(message)
     }
-    /// Existing IDs survive edits; explicit call_id permits authored reuse or rebinding. Only a
-    /// brand-new block without an ID receives a fresh name.
+    /// Existing IDs survive edits; explicit call_id permits authored reuse or rebinding. A
+    /// rebound call and its result must still balance and appear in order when the current
+    /// conversation is sendable. Only a brand-new block without an ID receives a fresh name.
     fn call(&mut self, block: &Block, original: Option<&str>) -> Result<Call, String> {
         let line = block.line;
         let mut args = block.args.clone();

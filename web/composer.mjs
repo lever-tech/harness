@@ -1,6 +1,7 @@
 // The composer: a textarea that is authoritative while the reader types, one
 // `TextEdit` per change, and one `setRangeText` for every change the core
-// makes. No prompt text is kept anywhere but the core and this field.
+// makes. The core, this composer's `held`/`base`, and the textarea hold the
+// prompt text; nothing else does.
 
 /** The UTF-8 bytes one code point takes: the core counts prompt offsets in
  * bytes, and the field counts them in UTF-16 code units. */
@@ -79,13 +80,13 @@ export function keyboard(event) {
 }
 export class Composer {
   constructor(field, { onChange, onKey, onReconcile, onApplied } = {}) {
-    this.field=field;this.held=field.value??"";this.composing=false;this.pending=null;
+    this.field=field;this.held=field.value??"";this.composing=false;
     this.onChange=onChange;this.onKey=onKey;this.onReconcile=onReconcile;this.onApplied=onApplied;
     field.addEventListener("input",()=>{if(!this.composing)this.changed();});
     field.addEventListener("compositionstart",()=>{this.composing=true;this.base=this.held;});
     field.addEventListener("compositionend",()=>{
       const text=String(field.value??"");const base=this.base;
-      this.composing=false;this.pending=null;
+      this.composing=false;
       this.onReconcile?.({base,text});this.onApplied?.();
     });
     field.addEventListener("keydown",event=>{
@@ -100,7 +101,7 @@ export class Composer {
   }
   sync(text,cursor) {
     if(text==null)return false;
-    if(this.composing){this.pending=[String(text),cursor];return false;}
+    if(this.composing)return false;
     const next=String(text);const change=diff(this.field.value,next);
     if(this.field.value!==next)this.field.setRangeText?.(change.text,change.start,change.end,"preserve");
     if(typeof cursor==="number") {const at=indexOfBytes(next,cursor);this.field.setSelectionRange?.(at,at);}

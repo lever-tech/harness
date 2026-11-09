@@ -76,6 +76,8 @@ pub struct SyntheticHost {
     replies: VecDeque<Reply>,
     body: Option<Vec<u8>>,
     operation: u64,
+    media_calls: usize,
+    watch_calls: usize,
     release_after: Option<usize>,
     receipts: usize,
     routes: BTreeMap<u64, (Accepted, Intent)>,
@@ -90,6 +92,10 @@ pub struct SyntheticHost {
     pub decision_fences: Vec<(usize, usize)>,
     pub unavailable: BTreeMap<String, String>,
     pub files: BTreeMap<String, String>,
+    /// Fail the request's media read at this call, counting from one.
+    pub fail_media_at: Option<usize>,
+    /// Fail the child watch registration at this call, counting from one.
+    pub fail_watch_at: Option<usize>,
     pub delivered: Vec<Id>,
     pub children: Vec<Vec<Record>>,
     /// Initial facts, then independent changes at child-event boundaries.
@@ -145,6 +151,8 @@ impl SyntheticHost {
             replies: replies.into(),
             body: None,
             operation: 0,
+            media_calls: 0,
+            watch_calls: 0,
             release_after: None,
             receipts: 0,
             routes: BTreeMap::new(),
@@ -157,6 +165,8 @@ impl SyntheticHost {
             decision_fences: Vec::new(),
             unavailable: BTreeMap::new(),
             files: BTreeMap::new(),
+            fail_media_at: None,
+            fail_watch_at: None,
             delivered: Vec::new(),
             children: Vec::new(),
             child_activity: VecDeque::new(),
@@ -556,6 +566,10 @@ impl Host for SyntheticHost {
         self.delivered.push(id.clone());
     }
     fn watch_children(&mut self, names: &[String]) -> Result<ChildWatch> {
+        self.watch_calls += 1;
+        if self.fail_watch_at == Some(self.watch_calls) {
+            return Err(Error::new("WatchFailed"));
+        }
         if !self.activity_loaded {
             if let Some(activity) = self.child_activity.pop_front() {
                 self.activity = activity;
@@ -616,7 +630,10 @@ impl Host for SyntheticHost {
         }
     }
     fn media(&mut self, _: &[Kind]) -> Result<Urls> {
-        if self.history.messages.iter().any(|m| !m.files.is_empty()) {
+        self.media_calls += 1;
+        if self.fail_media_at == Some(self.media_calls)
+            || self.history.messages.iter().any(|m| !m.files.is_empty())
+        {
             Err(Error::new("MissingMedia"))
         } else {
             Ok(Urls::default())

@@ -2252,6 +2252,14 @@ impl RecordedAttempt {
     /// that failed after its usage arrived; or, for one that failed after
     /// output began without it, tokens spent but never counted.
     pub fn count(&self, total: &mut UsageTotal) {
+        // A cancel that carries usage reports what it spent; one without usage
+        // is unknown, and a broken or refused response may have metered only
+        // part of its output. Both mark the total incomplete.
+        let cancelled = self.error.as_deref() == Some(Error::CANCELLED);
+        if self.error.is_some() && !(cancelled && self.usage.is_some()) {
+            total.complete = false;
+            total.unpriced = true;
+        }
         if self.error.is_none() || self.usage.is_some() {
             total.add(self.usage, self.cost_usd_estimate);
             total.timed(self.speed());

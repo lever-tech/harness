@@ -861,6 +861,16 @@ impl Transcript {
         }
         Ok(transcript)
     }
+    /// The transcript a request can send: every result answers the call at
+    /// the front, and no call is left unanswered.
+    pub fn sendable<'a>(messages: impl IntoIterator<Item = &'a Message>) -> Result<Self> {
+        let transcript = Self::new(messages)?;
+        if transcript.pending.is_empty() {
+            Ok(transcript)
+        } else {
+            Err(Error::new("InvalidTranscript"))
+        }
+    }
     /// Calls of the last assistant message that have no result yet.
     pub fn pending(&self) -> &VecDeque<String> {
         &self.pending

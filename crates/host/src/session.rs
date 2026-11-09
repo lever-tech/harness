@@ -1303,6 +1303,26 @@ mod tests {
     }
 
     #[test]
+    fn a_released_journal_refuses_writes_without_poisoning_itself() {
+        let (_tmp, _path, mut session) = fresh();
+        let end = session.bytes();
+        session.release();
+        assert_eq!(
+            session.append(keep_system()).unwrap_err().name(),
+            "SessionBusy"
+        );
+        assert_eq!(
+            session.journal.fence(Fence::Inputs).unwrap_err().name(),
+            "SessionBusy"
+        );
+        assert!(!session.journal.failed);
+        assert_eq!(session.bytes(), end);
+        assert!(session.acquire(&flag()).unwrap());
+        session.append(keep_system()).unwrap();
+        assert!(session.bytes() > end);
+    }
+
+    #[test]
     fn failed_append_poisons_the_session() {
         let (_tmp, _, mut session) = fresh();
         session.journal.log = session.journal.dir.file(LOG, Open::Read).unwrap();

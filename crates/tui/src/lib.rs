@@ -909,6 +909,36 @@ impl<'a> Ui<'a> {
             self.taken += 1;
         }
     }
+    /// Applies the authority's end for a run: its own memory-only `Done`, the
+    /// end of the turn on screen, and the listing's completion once recorded.
+    fn ended(&mut self, failure: lh_core::authority::Failure) {
+        self.took();
+        self.asked.retain(|question| question.run != failure.run);
+        // The authority finished this run: a poll that predates our own
+        // admission must not leave it as the target.
+        if let Some(worker) = &mut self.worker {
+            worker.finished(failure.run);
+        }
+        let live = self.worker.as_ref().and_then(Worker::live);
+        if live.is_none_or(|live| live == failure.run) {
+            // The log holds no `Done` for this run: its own record, memory
+            // only, ends the turn on screen.
+            if !failure.recorded
+                && let Some(done) = failure.done.clone()
+            {
+                self.state.update(lh_core::event::Event::Record(done));
+            }
+            self.state.finished(&failure.result());
+            self.state.end_turn();
+        }
+        self.settle();
+        // A turn that ends here is one the reader has seen.
+        if failure.recorded
+            && let Some(observed) = self.completed
+        {
+            session::list::checked(&self.path, observed);
+        }
+    }
     /// Folds one covered record or live event, and says whether an edit needs a new seed.
     fn recorded(&mut self, line: worker::Seen) -> bool {
         let mut reload = false;
@@ -1043,33 +1073,7 @@ impl<'a> Ui<'a> {
                         self.state.pending(worker.pending(&receipts, through));
                     }
                 }
-                Message::Finished(failure) => {
-                    self.took();
-                    self.asked.retain(|question| question.run != failure.run);
-                    // The authority finished this run: a poll that predates our
-                    // own admission must not leave it as the target.
-                    if let Some(worker) = &mut self.worker {
-                        worker.finished(failure.run);
-                    }
-                    let live = self.worker.as_ref().and_then(Worker::live);
-                    if live.is_none_or(|live| live == failure.run) {
-                        // The log holds no `Done` for this run: its own
-                        // record, memory only, ends the turn on screen.
-                        if !failure.recorded
-                            && let Some(done) = failure.done.clone()
-                        {
-                            self.state.update(lh_core::event::Event::Record(done));
-                        }
-                        self.state.finished(&failure.result());
-                    }
-                    self.settle();
-                    // A turn that ends here is one the reader has seen.
-                    if failure.recorded
-                        && let Some(observed) = self.completed
-                    {
-                        session::list::checked(&self.path, observed);
-                    }
-                }
+                Message::Finished(failure) => self.ended(failure),
                 Message::Spending(total, agents) => {
                     // The same counts and children are no news: a view told
                     // them again has nothing to redraw.
@@ -1376,8 +1380,7 @@ impl<'a> Ui<'a> {
         let seen = self.worker.take().map_or(0, |worker| worker.seen());
         self.state
             .note(&format!("the runtime went away ({})", error.name()));
-        self.state.activity = None;
-        self.state.since = None;
+        self.state.end_turn();
         self.state.message = "runtime lost \u{b7} reconnecting".into();
         self.detached = Some((seen, Clock::default().now()));
     }
@@ -1433,7 +1436,7 @@ impl<'a> Ui<'a> {
                 !worker.running() && worker.owner().activity().is_ok_and(|busy| !busy)
             })
         {
-            self.state.unfollowed();
+            self.state.end_turn();
             return true;
         }
         false
@@ -2544,6 +2547,58 @@ mod tests {
             );
             value.unwrap()
         }
+    }
+
+    #[test]
+    fn a_released_worker_a_lost_runtime_and_a_finished_turn_clear_it() {
+        let (_tmp, config, sessions) = setup("http://127.0.0.1:1", json!({}));
+        let started = || lh_core::AuthorityEvent::Recorded {
+            at: 1,
+            record: lh_core::wire::Recorded::Started { at_ms: 0 },
+        };
+        let mut released = Ui::test(&config, &sessions, None, None);
+        released.state.view.apply(started());
+        assert!(released.state.state().turn.busy, "a live turn is busy");
+        assert!(released.released(), "an idle owner releases the view");
+        let shown = released.state.state();
+        assert!(
+            !shown.turn.busy
+                && released.state.activity.is_none()
+                && released.state.since.is_none()
+                && !released.state.following
+        );
+
+        let mut lost = Ui::test(&config, &sessions, None, None);
+        lost.state.view.apply(started());
+        assert!(lost.state.state().turn.busy, "a live turn is busy");
+        lost.lost(&Error::new("RuntimeLost"));
+        let shown = lost.state.state();
+        assert!(
+            !shown.turn.busy
+                && lost.state.activity.is_none()
+                && lost.state.since.is_none()
+                && !lost.state.following
+        );
+
+        let mut finished = Ui::test(&config, &sessions, None, None);
+        finished.state.view.apply(started());
+        assert!(finished.state.state().turn.busy, "a live turn is busy");
+        let run = finished.worker.as_ref().and_then(Worker::live).unwrap_or(1);
+        finished.ended(lh_core::authority::Failure {
+            run,
+            recorded: false,
+            done: None,
+            outcome: None,
+            error: None,
+            diagnostic: None,
+        });
+        let shown = finished.state.state();
+        assert!(
+            !shown.turn.busy
+                && finished.state.activity.is_none()
+                && finished.state.since.is_none()
+                && !finished.state.following
+        );
     }
 
     #[test]

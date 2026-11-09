@@ -487,6 +487,40 @@ fn a_late_success_after_a_cancel_keeps_its_usage() {
 }
 
 #[test]
+fn a_cancel_with_shown_text_never_rebuilds_the_body() {
+    let mut host = host(vec![Reply {
+        stop: true,
+        ..Reply::text("late")
+    }]);
+    host.fail_media_at = Some(2);
+    let mut run = Run::default();
+    let error = engine().call(&mut host, &mut run).unwrap_err();
+    assert_eq!(error.name(), Error::CANCELLED);
+    assert_eq!(host.sent.len(), 1);
+    assert!(!run.request_failed);
+    assert!(
+        host.records.iter().any(|record| matches!(
+            record,
+            Record::Message { message, .. }
+                if message.content.as_deref() == Some("late")
+        )),
+        "a cancelled reply keeps its shown text"
+    );
+}
+
+#[test]
+fn a_last_retry_with_shown_text_keeps_its_own_error() {
+    let bytes = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"x\"}}]}\n\n";
+    let mut host = host(vec![raw(bytes.into())]);
+    host.fail_media_at = Some(2);
+    let mut run = Run::default();
+    let error = retrying(0).call(&mut host, &mut run).unwrap_err();
+    assert_eq!(error.name(), "IncompleteStream");
+    assert_eq!(host.sent.len(), 1);
+    assert!(run.request_failed);
+}
+
+#[test]
 fn affinity_holds_within_a_run_and_is_absent_at_a_new_runs_first_request() {
     let engine = engine();
     let token = |t: &str| Reply {
@@ -1351,6 +1385,77 @@ fn a_child_boundary_stop_releases_the_registration_without_changing_the_clock() 
     assert_eq!(host.now().millis(), 0);
 }
 #[test]
+fn a_stop_during_approval_cleanup_ends_the_turn_cancelled() {
+    let close = Idle {
+        intent: Intent::Stop,
+        close: true,
+        ..Default::default()
+    };
+    for inbox in [
+        Idle {
+            intent: Intent::Stop,
+            ..Default::default()
+        },
+        close,
+        Idle {
+            intent: Intent::Force,
+            ..Default::default()
+        },
+    ] {
+        let mut host = parent();
+        host.child_activity.push_back(running(&["A", "B"]));
+        host.child_inboxes.push_back(inbox);
+        let mut run = Run::default();
+        let result = engine().finish_children(&mut host, &mut run, &Ok(Outcome::ApprovalRequired));
+        assert_eq!(result.unwrap_err().name(), Error::CANCELLED);
+        assert!(!run.stopped);
+        assert_eq!(host.child_stops, ["A", "B"]);
+    }
+}
+
+#[test]
+fn a_wait_error_during_approval_cleanup_is_dropped() {
+    let mut host = parent();
+    host.child_activity.push_back(running(&["A", "B"]));
+    host.fail_watch_at = Some(1);
+    let mut run = Run::default();
+    let result = engine().finish_children(&mut host, &mut run, &Ok(Outcome::ApprovalRequired));
+    assert!(!result.unwrap(), "the wait error does not replace approval");
+    assert_eq!(host.child_stops, ["A", "B"]);
+}
+
+#[test]
+fn a_stop_during_approval_cleanup_is_published_as_cancelled() {
+    let mut host = shell_host(vec![calls(TWO)]);
+    for name in ["A", "B"] {
+        let child = Record::Child {
+            name: name.into(),
+            profile: "worker".into(),
+            dispatch: None,
+        };
+        host.append(child).unwrap();
+    }
+    host.approvals.push_back(Approval::AllowOnce);
+    host.child_activity.push_back(running(&["A", "B"]));
+    host.child_inboxes.push_back(Idle {
+        intent: Intent::Stop,
+        ..Default::default()
+    });
+    let mut engine = Engine::open(asking(), lh_testkit::sha256, b"approval-stop");
+    let error = serve(&mut engine, &mut host, "work", 1).unwrap_err();
+    assert_eq!(error.name(), Error::CANCELLED);
+    let done = (host.records.iter().rev()).find_map(|record| match record {
+        Record::Done { outcome, error, .. } => Some((*outcome, error.as_deref())),
+        _ => None,
+    });
+    assert_eq!(
+        done,
+        Some((None, Some(Error::CANCELLED))),
+        "the durable end is a cancel with no outcome"
+    );
+}
+
+#[test]
 fn a_stopped_run_waits_through_its_stop_for_its_children_until_close_or_force() {
     let stopped = |children: &[&str], inbox: Option<Idle>| {
         let mut host = parent();
@@ -1365,11 +1470,11 @@ fn a_stopped_run_waits_through_its_stop_for_its_children_until_close_or_force() 
         host.stop();
         let cancelled = Err(Error::new(Error::CANCELLED));
         let result = engine().finish_children(&mut host, &mut Run::default(), &cancelled);
-        assert!(!result.unwrap());
-        host
+        (host, result)
     };
     // The first stop ended the run's own work; its children end on their own.
-    let host = stopped(&["A", "B"], None);
+    let (host, result) = stopped(&["A", "B"], None);
+    assert!(!result.unwrap());
     assert_eq!(host.child_stopped, [true, true, true]);
     assert_eq!(host.child_waiting, [true, false]);
     assert_eq!(
@@ -1391,12 +1496,14 @@ fn a_stopped_run_waits_through_its_stop_for_its_children_until_close_or_force() 
             ..Default::default()
         },
     ] {
-        let host = stopped(&["A", "B"], Some(inbox));
+        let (host, result) = stopped(&["A", "B"], Some(inbox));
+        assert_eq!(result.unwrap_err().name(), Error::CANCELLED);
         assert_eq!(host.child_stopped, [true]);
         assert_eq!(host.child_stops, ["A", "B"]);
     }
     // No running child: nothing to wait for, as before.
-    let host = stopped(&[], None);
+    let (host, result) = stopped(&[], None);
+    assert!(!result.unwrap());
     assert!(host.child_boundaries.is_empty());
     assert!(host.child_stops.is_empty());
 }

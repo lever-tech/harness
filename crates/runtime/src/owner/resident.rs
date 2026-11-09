@@ -320,6 +320,7 @@ impl Session {
                     .map(lh_core::record::Entry::Keep)
                     .collect()
             });
+            writer.history.check_sendable(&messages)?;
             let record = lh_core::record::Record::Edit { frame, messages };
             writer.append_with(
                 record.clone(),

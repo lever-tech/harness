@@ -413,6 +413,7 @@ impl State {
     /// input, including its recovery disposition.
     pub(crate) fn select(&mut self) {
         self.view.invalidate_presentation();
+        self.view.end_turn();
         let now = self.clock.moment();
         self.view.core.select(&mut self.view.local, now)
     }
@@ -3147,7 +3148,18 @@ pub(crate) mod tests {
         ui.local.confirm("run it?".into(), help);
         ui.prompt.remember("a prompt of the old session");
         ui.prompt.set("a draft".into());
+        ui.view.apply(lh_core::AuthorityEvent::Recorded {
+            at: 1,
+            record: lh_core::wire::Recorded::Started { at_ms: 0 },
+        });
+        assert!(ui.view.state().turn.busy, "the old view's turn is busy");
         ui.select();
+        assert!(
+            !ui.view.state().turn.busy
+                && ui.activity.is_none()
+                && ui.since.is_none()
+                && !ui.following
+        );
         // Nothing of the old session's view: its error, its compaction, its
         // list, and its question.
         assert_eq!(ui.message, "");
@@ -3157,6 +3169,18 @@ pub(crate) mod tests {
         assert_eq!(ui.prompt.text, "a draft");
         ui.key(Key::new(Code::Up));
         assert_eq!(ui.prompt.text, "a draft");
+    }
+
+    #[test]
+    fn a_done_ends_a_turn_this_view_was_not_following() {
+        let mut ui = wide(60);
+        ui.activity = Some("working");
+        assert!(!ui.following);
+        ui.followed(
+            Event::Record(Record::done(&Ok(Outcome::Completed), 1000)),
+            0,
+        );
+        assert_eq!(ui.activity, None);
     }
 
     #[test]

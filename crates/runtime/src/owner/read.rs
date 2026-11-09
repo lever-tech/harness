@@ -624,7 +624,7 @@ fn current(h: &History) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lh_core::conversation::{Call, Function, Message, Role};
+    use lh_core::conversation::{Call, Function, Message, Role, Skip, ToolResult};
     use lh_core::record::{Dispatch, Entry, InputOrigin, Outcome, Record, Settings};
     use lh_host::clock::Clock;
     use lh_host::session::{LOG, Session as Log};
@@ -873,6 +873,113 @@ mod tests {
         let arguments = json!({"name":name,"profile":"fixture","prompt":"nested work"});
         delegating(log, "nested", arguments.to_string());
     }
+    #[test]
+    fn an_edit_that_would_wedge_the_request_path_is_refused() {
+        use lh_host::client::Edit;
+        let tmp = lh_testkit::tempdir();
+        let path = tmp.path().join("session");
+        let mut log = journal(&path);
+        log.append(message(Role::User, "first")).unwrap();
+        log.append(message(Role::Assistant, "second")).unwrap();
+        drop(log);
+        let owner = opened(&path, tmp.path());
+        let before = facts(&owner);
+        let mut call = Message::text(Role::Assistant, String::new());
+        call.tool_calls
+            .push(Call::shell("pending".into(), "{}".into()));
+        let mut entries: Vec<_> = (0..before.messages as usize).map(Entry::Keep).collect();
+        entries.push(Entry::New(Box::new(call)));
+        let error = owner
+            .edit(Edit {
+                revision: before.revision,
+                end: before.end,
+                messages: before.messages,
+                entries: Some(entries),
+                instructions: None,
+            })
+            .unwrap_err();
+        assert_eq!(error.name(), "InvalidTranscript");
+        assert_eq!(facts(&owner).end, before.end, "no record was appended");
+
+        let repair: Vec<_> = (0..2usize).map(Entry::Keep).collect();
+        owner
+            .edit(Edit {
+                revision: before.revision,
+                end: before.end,
+                messages: before.messages,
+                entries: Some(repair),
+                instructions: None,
+            })
+            .unwrap();
+        assert_eq!(facts(&owner).messages, 2);
+    }
+
+    #[test]
+    fn a_rebinding_edit_balances_and_a_pure_removal_is_refused() {
+        use lh_host::client::Edit;
+        let tmp = lh_testkit::tempdir();
+        let path = tmp.path().join("session");
+        let mut log = journal(&path);
+        log.append(message(Role::User, "first")).unwrap();
+        let mut call = Message::text(Role::Assistant, String::new());
+        call.tool_calls.push(Call::shell("old".into(), "{}".into()));
+        log.append(Record::Message {
+            input: None,
+            message: call,
+        })
+        .unwrap();
+        let mut result = Message::text(Role::Tool, "out".into());
+        result.tool_call_id = Some("old".into());
+        result.result = Some(ToolResult::skipped(Skip::NotRun));
+        log.append(Record::Message {
+            input: None,
+            message: result,
+        })
+        .unwrap();
+        drop(log);
+        let owner = opened(&path, tmp.path());
+        let before = facts(&owner);
+
+        let mut call = Message::text(Role::Assistant, String::new());
+        call.tool_calls.push(Call::shell("new".into(), "{}".into()));
+        let mut result = Message::text(Role::Tool, "out".into());
+        result.tool_call_id = Some("new".into());
+        result.result = Some(ToolResult::new(lh_core::conversation::Status::Edited));
+        let entries = vec![
+            Entry::Keep(0),
+            Entry::Keep(1),
+            Entry::New(Box::new(call)),
+            Entry::New(Box::new(result)),
+        ];
+        owner
+            .edit(Edit {
+                revision: before.revision,
+                end: before.end,
+                messages: before.messages,
+                entries: Some(entries),
+                instructions: None,
+            })
+            .unwrap();
+        let rebound = facts(&owner);
+        assert_eq!(rebound.messages, before.messages);
+
+        let entries: Vec<_> = (0..rebound.messages as usize)
+            .filter(|index| *index != 2)
+            .map(Entry::Keep)
+            .collect();
+        let error = owner
+            .edit(Edit {
+                revision: rebound.revision,
+                end: rebound.end,
+                messages: rebound.messages,
+                entries: Some(entries),
+                instructions: None,
+            })
+            .unwrap_err();
+        assert_eq!(error.name(), "UnexpectedToolResult");
+        assert_eq!(facts(&owner).end, rebound.end, "no record was appended");
+    }
+
     #[test]
     fn idle_saves_wait_for_one_fence_and_noop_retries_fence_again() {
         use lh_core::wire::Effort;

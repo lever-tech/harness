@@ -867,6 +867,12 @@ impl View {
             self.core.note("the view was reset");
         }
     }
+    /// End the turn here: the view's own `busy` and the core's phase and
+    /// timing go together, so neither outlives the other.
+    pub fn end_turn(&mut self) {
+        self.busy = false;
+        self.core.end_turn();
+    }
     pub(crate) fn fold(&mut self, record: Recorded) {
         if matches!(&record, Recorded::Message { message } if message.role == lh_core::conversation::Role::Assistant && message.content.as_deref().is_some_and(|text| !text.trim().is_empty()))
         {
@@ -881,18 +887,14 @@ impl View {
         if ends {
             // The turn it timed is over: no later word on this run may take
             // the moment it began for its own.
-            self.busy = false;
-            self.core.since = None;
+            self.end_turn();
         }
     }
     /// The run this view shows ended: nothing times it, nothing pins the
     /// transcript to it, and no phase or running call stays on screen, even
     /// when the run left no `Done` to say so.
     pub(crate) fn stopped(&mut self) {
-        self.busy = false;
-        self.core.unfollowed();
-        self.core.following = false;
-        self.core.since = None;
+        self.end_turn();
         self.core.unanswered();
     }
     /// A turn runs, in another view: this one knows it runs, not what its model
@@ -938,8 +940,7 @@ impl View {
         }
         let result = failure.result();
         self.core.finished(&result);
-        self.busy = false;
-        self.core.following = false;
+        self.end_turn();
     }
     /// The window was replaced: its replays end, and a document host draws
     /// it whole again.
@@ -1771,6 +1772,20 @@ mod view_tests {
         let doc = serde_json::to_value(page.doc()).unwrap();
         assert_eq!(doc["newer"], true);
         assert_eq!(page.core.newer_origin().unwrap().index, u64::MAX);
+    }
+
+    #[test]
+    fn a_done_ends_a_local_turn_that_was_not_following() {
+        let mut view = view();
+        view.busy = true;
+        view.core.activity = Some("generating");
+        view.core.since = Some(Moment::default());
+        view.core.following = false;
+        view.apply(done());
+        assert_eq!(view.core.activity, None);
+        assert_eq!(view.core.since, None);
+        assert!(!view.busy);
+        assert!(!view.title().contains("running"), "{}", view.title());
     }
 
     #[test]
@@ -2621,6 +2636,28 @@ mod view_tests {
         };
         let (_, state) = projected(turn, total, false);
         assert_usage(&state, None, Some(7), "unknown/7");
+    }
+
+    #[test]
+    fn a_failed_attempt_without_usage_renders_unknown() {
+        let attempt: lh_core::wire::RecordedAttempt = serde_json::from_value(serde_json::json!({
+            "attempt": 1,
+            "http_status": 0,
+            "error": "ConnectFailed",
+            "bytes": 0,
+            "ms": 1,
+            "retry_ms": null,
+            "output_ms": null,
+            "answer_ms": null,
+            "usage": null,
+            "timings": null,
+            "cost_usd_estimate": null
+        }))
+        .unwrap();
+        let mut view = view();
+        view.fold(Recorded::Attempt(attempt));
+        let state = view.state();
+        assert_usage(&state, None, None, "unknown/unknown");
     }
 
     #[test]

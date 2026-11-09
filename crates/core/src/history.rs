@@ -739,6 +739,13 @@ impl History {
     /// retains an exact occurrence; New never inherits execution permission.
     /// Artifact numbers, delivery state and actual spending stay independent.
     fn check_edit(&self, entries: &[Entry]) -> Result<Transcript> {
+        let messages = self.resolve_edit(entries)?;
+        Transcript::authored(messages[1..].iter().copied())
+    }
+    /// Resolve and check every entry, retaining the system message at index 0.
+    /// The per-entry checks are the load path's, which stays lenient about
+    /// call balance so older logs still open.
+    fn resolve_edit<'a>(&'a self, entries: &'a [Entry]) -> Result<Vec<&'a Message>> {
         let invalid = || Error::new("InvalidRecord");
         let mut messages = Vec::with_capacity(entries.len());
         let mut kept = BTreeSet::new();
@@ -761,7 +768,23 @@ impl History {
             }
             messages.push(message);
         }
-        Transcript::authored(messages.get(1..).ok_or_else(invalid)?.iter().copied())
+        if messages.is_empty() {
+            return Err(invalid());
+        }
+        Ok(messages)
+    }
+    /// Refuse an edit that would turn a sendable history into an unsendable
+    /// one. A history that is already unsendable may be repaired in part.
+    pub fn check_sendable(&self, entries: &[Entry]) -> Result<()> {
+        let messages = self.resolve_edit(entries)?;
+        let current = self
+            .messages
+            .get(1..)
+            .is_some_and(|current| Transcript::sendable(current.iter()).is_ok());
+        if current {
+            Transcript::sendable(messages[1..].iter().copied())?;
+        }
+        Ok(())
     }
     fn edit(&mut self, entries: Vec<Entry>) {
         let transcript = match self.check_edit(&entries) {
@@ -1159,6 +1182,82 @@ pub(crate) mod tests {
             let read = serde_json::from_value::<Record>(record.clone()).unwrap();
             assert!(matches!(read, Record::Done { ms: 50, at_ms: a, .. } if a == at_ms));
         }
+    }
+
+    #[test]
+    fn an_edit_may_not_make_a_sendable_history_unsendable() {
+        let mut history = warming_history();
+        apply(
+            &mut history,
+            json!([
+                {"type":"message","message":{"role":"user","content":"first"}},
+                {"type":"message","message":{"role":"assistant","content":"second"}},
+            ]),
+        );
+        let base = vec![Entry::Keep(0), Entry::Keep(1), Entry::Keep(2)];
+        assert!(history.check_sendable(&base).is_ok());
+
+        let mut call = Message::text(Role::Assistant, String::new());
+        call.tool_calls
+            .push(Call::shell("pending".into(), "{}".into()));
+        let trailing = vec![
+            Entry::Keep(0),
+            Entry::Keep(1),
+            Entry::Keep(2),
+            Entry::New(Box::new(call)),
+        ];
+        assert!(
+            history.check_edit(&trailing).is_ok(),
+            "the load path stays lenient"
+        );
+        assert_eq!(
+            history.check_sendable(&trailing).unwrap_err().name(),
+            "InvalidTranscript"
+        );
+
+        let ghost = log::<Message>(json!({"role":"tool","content":"out",
+            "tool_call_id":"ghost","result":{"status":"edited"}}));
+        let result = vec![
+            Entry::Keep(0),
+            Entry::Keep(1),
+            Entry::Keep(2),
+            Entry::New(Box::new(ghost)),
+        ];
+        assert!(history.check_edit(&result).is_ok());
+        assert_eq!(
+            history.check_sendable(&result).unwrap_err().name(),
+            "UnexpectedToolResult"
+        );
+
+        assert_eq!(
+            history.check_edit(&[]).err().unwrap().name(),
+            "InvalidRecord"
+        );
+        assert_eq!(
+            history.check_sendable(&[]).unwrap_err().name(),
+            "InvalidRecord"
+        );
+    }
+
+    #[test]
+    fn an_edit_may_repair_an_unsendable_history_in_part() {
+        let mut history = warming_history();
+        apply(
+            &mut history,
+            json!([
+                {"type":"message","message":{"role":"user","content":"first"}},
+                {"type":"message","message":{"role":"assistant","content":"","tool_calls":[
+                    {"id":"pending","type":"function","function":{"name":"shell","arguments":"{}"}}
+                ]}},
+            ]),
+        );
+        let still = vec![Entry::Keep(0), Entry::Keep(1), Entry::Keep(2)];
+        assert!(history.check_sendable(&still).is_ok(), "damage may stay");
+        let repaired = vec![Entry::Keep(0), Entry::Keep(1)];
+        assert!(
+            history.check_sendable(&repaired).is_ok(),
+            "a partial repair is not trapped"
+        );
     }
 
     #[test]
