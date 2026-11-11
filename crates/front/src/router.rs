@@ -504,7 +504,6 @@ impl View {
             start,
             word.into(),
             INPUT_LIMIT.saturating_sub(prompt.text.len()) + prompt.cursor - start,
-            false,
         )
     }
 }

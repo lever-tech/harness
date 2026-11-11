@@ -95,14 +95,13 @@ profiles:
 # resume: [resume.md]
 # Each tool's description; lh adds the facts it knows, such as limits:
 # tool_descriptions: {shell: shell.md, mcp: mcp.md, agent: agent.md}
-# Tab on a $word in the prompt inserts a snippet file from these paths,
-# in order, or what it prints if executable, e.g. [snippets, extra.md].
-# A bare $ lists names; a partial name completes before another Tab expands it.
-# $./FILE, $~/FILE, and $/FILE insert a file's text and never run it.
-snippets: []
-# Directories the model reads with `load` as NAME/PATH, e.g.
-# {skills: skills}; each DIR/SKILL.md in one is a skill its description lists.
-# mounts: {}
+# Mounts are host directories: `read` (the default) lets the model load them;
+# `none` keeps one yours only. Both offer their files and DIR/SKILL.md to $word
+# Tab completion. Bare $ lists; a partial name completes before Tab inserts text.
+# $./FILE, $~/FILE, and $/FILE insert a file's text too. Nothing is executed.
+# A read mount's DIR/SKILL.md and .md files with a front-matter description
+# are listed as skills in the shell tool's description.
+# mounts: {skills: skills, mine: {dir: prompts, model: none}}
 
 # A profile may list the profiles its model may start as children with
 # the agent tool, e.g. agents: [claude]; at most this many run at once.

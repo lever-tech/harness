@@ -448,13 +448,26 @@ fn a_file_key_replaces_only_its_own_actions_and_a_bad_one_names_the_field() {
 }
 
 #[test]
-fn snippet_entries_resolve_against_the_config_file() {
-    let ui = top(json!({"snippets": ["snips", "/abs/one.md"]}))
-        .unwrap()
-        .ui;
-    let expected = [Path::new("/tmp/snips"), Path::new("/abs/one.md")];
-    assert_eq!(ui.snippets, expected);
-    assert!(ok(json!({})).ui.snippets.is_empty());
+fn mounts_resolve_and_modes_are_strict() {
+    use crate::layer::ModelAccess;
+    let cfg = top(json!({"mounts": {"z": "skills", "a": {"dir": "mine", "model": "none"}, "b": {"dir": "/abs"}}})).unwrap();
+    assert_eq!(cfg.file.mounts["z"].dir, Path::new("/tmp/skills"));
+    assert_eq!(cfg.file.mounts["a"].dir, Path::new("/tmp/mine"));
+    assert_eq!(cfg.file.mounts["a"].model, ModelAccess::None);
+    assert_eq!(cfg.file.mounts["b"].model, ModelAccess::Read);
+    assert_eq!(cfg.file.mounts["z"].model, ModelAccess::Read);
+    assert!(ok(json!({})).file.mounts.is_empty());
+    for value in [
+        json!(42),
+        json!(["dir"]),
+        json!({}),
+        json!({"dir": "x", "model": "write"}),
+        json!({"dir": "x", "model": null}),
+        json!({"dir": "x", "other": true}),
+    ] {
+        assert!(top(json!({"mounts": {"x": value}})).is_err());
+    }
+    assert!(top(json!({"snippets": ["gone"]})).is_err());
 }
 
 #[test]

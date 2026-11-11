@@ -115,13 +115,13 @@ impl Call {
         // Null is the same as leaving an argument out.
         let mut take = |name| fields.remove(name).filter(|value| !value.is_null());
         let command = match take("command") {
-            Some(Value::String(command)) if text::valid(&command, COMMAND_LIMIT) => command,
+            Some(Value::String(command)) if text::valid(&command, COMMAND_LIMIT) => Some(command),
             Some(Value::String(_)) => {
                 return Err(format!(
                     "command must be 1 to {COMMAND_LIMIT} bytes, without NUL"
                 ));
             }
-            None => return Err("command is missing: give shell code as one string".into()),
+            None => None,
             Some(other) => {
                 return Err(format!(
                     "command must be one string of shell code, such as \"ls -la\", not {}",
@@ -131,6 +131,12 @@ impl Call {
         };
         let timeout = timeout(take("timeout"))?;
         let load = load(take("load"))?;
+        if command.is_none() && load.is_none() {
+            return Err("give command or load".into());
+        }
+        if command.is_none() && timeout.is_some() {
+            return Err("timeout needs command".into());
+        }
         let store = store(take("store"))?;
         let view = match take("view") {
             None => false,
@@ -697,7 +703,7 @@ impl ToolResult {
 /// The shell call's arguments; a missing `timeout` means the default.
 #[derive(Debug)]
 pub struct Arguments {
-    pub command: String,
+    pub command: Option<String>,
     pub timeout: Option<u32>,
     /// What stdin reads whole: a stored output, an attachment, or a mounted
     /// file.
@@ -975,8 +981,9 @@ pub fn shell_schema(text: &str, timeout: u32, media: &[Kind], mounted: &str) -> 
         mounted => format!("{}\n\n{mounted}\n\n{seen}", text.trim_end()),
     };
 
-    let load = "Stdin: a stored output's name or number, an attachment's name, or \
-                MOUNT/PATH. An earlier call in the reply may store it.";
+    let load = "A stored output's name or number, an attachment's name, or MOUNT/PATH. \
+                With command: stdin; without command: return its content. \
+                An earlier call in the reply may store it.";
     let mut properties = json!({
         "command":{"type":"string","description":"Shell code for one step."},
         "load":{"type":"string","description":load},
@@ -999,7 +1006,7 @@ pub fn shell_schema(text: &str, timeout: u32, media: &[Kind], mounted: &str) -> 
         properties["view"] = json!({"type":"boolean","description":view});
     }
     json!({"name":"shell","description":description,"parameters":{
-        "type":"object","properties":properties,"required":["command"],"additionalProperties":false
+        "type":"object","properties":properties,"required":[],"additionalProperties":false
     }})
 }
 /// The tools a request carries, with the shell tool's description naming
@@ -1120,14 +1127,14 @@ mod tests {
     #[test]
     fn the_arguments_are_the_command_and_an_optional_timeout() {
         let args = |arguments: &str| args(arguments, false).map(|a| (a.command, a.timeout));
-        let ls = |timeout| Ok(("ls".into(), timeout));
+        let ls = |timeout| Ok((Some("ls".into()), timeout));
         assert_eq!(args(r#"{"command":"ls","timeout":null}"#), ls(None));
         assert_eq!(args(r#"{"command":"ls","timeout":30.0}"#), ls(Some(30)));
         let long = format!(r#"{{"command":"{}"}}"#, "a".repeat(COMMAND_LIMIT));
         assert!(args(&long).is_ok());
         for (arguments, error) in cases(
             r#"
-            {} => command is missing: give shell code as one string
+            {} => give command or load
             {"cwd":"."} => unknown argument "cwd"; the arguments are ["command", "timeout", "load", "store"]
             {"command":["ls","-la"]} => command must be one string of shell code, such as "ls -la", not an array
             {"command":""} => command must be 1 to 61440 bytes, without NUL
@@ -1143,14 +1150,36 @@ mod tests {
         assert!(args(&long).is_err());
         // A caption a recorded schema asks for is taken, and never offered.
         let caption = args(r#"{"command":"ls","description":"list"}"#).unwrap();
-        assert_eq!(caption.0, "ls");
+        assert_eq!(caption.0.as_deref(), Some("ls"));
         let schema = shell_schema(SHELL, 60, &[], "");
         let parameters = &schema["parameters"];
-        assert_eq!(parameters["required"], json!(["command"]));
+        assert_eq!(parameters["required"], json!([]));
         assert!(parameters["properties"].get("description").is_none());
         let text = schema["description"].as_str().unwrap();
         assert!(!text.contains("description"), "{text}");
     }
+    #[test]
+    fn a_direct_read_needs_load_and_refuses_a_process_timeout() {
+        let direct = args(r#"{"load":"skills/read.md"}"#, false).unwrap();
+        assert!(direct.command.is_none());
+        assert_eq!(direct.load.as_deref(), Some("skills/read.md"));
+        assert!(args(r#"{"command":null,"load":"0","timeout":null}"#, false).is_ok());
+        assert_eq!(args(r#"{}"#, false).unwrap_err(), "give command or load");
+        assert_eq!(
+            args(r#"{"load":"0","timeout":1}"#, false).unwrap_err(),
+            "timeout needs command"
+        );
+        assert_eq!(
+            args(r#"{"load":"0","command":""}"#, false).unwrap_err(),
+            "command must be 1 to 61440 bytes, without NUL"
+        );
+        assert!(
+            args(r#"{"load":"photo.png","view":true}"#, true)
+                .unwrap()
+                .view
+        );
+    }
+
     #[test]
     fn store_is_a_name_and_load_a_name_number_or_mounted_path() {
         let call = |arguments: &str| call("shell", arguments);
@@ -1353,7 +1382,7 @@ mod tests {
 
     #[test]
     fn the_tool_texts_are_the_built_in_bytes() {
-        const RULES: &str = "Run a command: get its exit status, then stdout and \
+        const RULES: &str = "Read `load` directly without a command, or run a command: get its exit status, then stdout and \
             stderr merged. Each call is a new process: cd, variables and background \
             jobs end with it. Calls in a reply run in order; make each step its own \
             call, chaining with && only a step that needs the one before. No \

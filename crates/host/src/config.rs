@@ -208,49 +208,69 @@ fn read_prompts(file: &File) -> Result<Prompts> {
     prompts.check()?;
     Ok(prompts)
 }
-/// Entries of a mount's directory scanned for skills: past it, the
-/// configuration is refused.
-const MOUNT_ENTRIES: usize = 4096;
-/// What the mounts add to the shell tool's description: every
-/// `MOUNT/DIR/SKILL.md` is a skill, which its front matter describes.
-fn mounted(mounts: &BTreeMap<String, PathBuf>) -> Result<String> {
+/// The model-readable mounts and the entries that describe themselves.
+fn mounted(mounts: &BTreeMap<String, lh_config::layer::Mount>) -> Result<String> {
     let mut skills = Vec::new();
-    for (name, root) in mounts {
-        let mut found = Vec::new();
-        let mut scan = || -> Result<()> {
+    let mut names = Vec::new();
+    // Bound retained discovery data before rendering, across mounts too.
+    let mut bytes = 0;
+    let size = |bytes: usize| -> Result<()> {
+        if bytes > prompts::MOUNTED_LIMIT {
+            return Err(Error::new("SkillLimit").field("mounts").with(
+                lh_core::error::Fact::Detail("bytes", prompts::MOUNTED_LIMIT.to_string()),
+            ));
+        }
+        Ok(())
+    };
+    for (name, mount) in mounts {
+        if mount.model != lh_config::layer::ModelAccess::Read {
+            continue;
+        }
+        bytes += name.len() + 2;
+        size(bytes)?;
+        names.push(name.as_str());
+        let root = &mount.dir;
+        let scan = || -> Result<Vec<PathBuf>> {
+            let mut found = Vec::new();
             for (n, entry) in std::fs::read_dir(root)?.enumerate() {
-                if n == MOUNT_ENTRIES {
+                if n == crate::mounts::ENTRY_LIMIT {
                     return Err(Error::new("MountLimit"));
                 }
-                // A name `load` cannot spell holds no skill it could read.
-                let Ok(dir) = entry?.file_name().into_string() else {
-                    continue;
-                };
-                if root.join(&dir).join("SKILL.md").is_file() {
-                    found.push(dir);
+                let entry = entry?;
+                if let Some(path) = crate::mounts::entry(&entry.path())
+                    && (path.file_name().is_some_and(|n| n == "SKILL.md")
+                        || path.extension().is_some_and(|ext| ext == "md"))
+                {
+                    found.push(path);
                 }
             }
-            Ok(())
+            found.sort();
+            Ok(found)
         };
-        scan().map_err(|error| error.field("mounts").path(root))?;
-        found.sort();
-        for dir in found {
-            let path = root.join(&dir).join("SKILL.md");
-            let read = || -> Result<(String, String)> {
-                let named = format!("{name}/{dir}/SKILL.md");
-                if lh_core::conversation::mounted(&named).is_none() {
-                    return Err(Error::new("InvalidSkill"));
-                }
+        for path in scan().map_err(|error| error.field("mounts").path(root))? {
+            let read = || -> Result<Option<(String, String)>> {
+                let relative = path.strip_prefix(root).expect("mount entry");
+                let named = format!("{name}/{}", relative.display());
                 let mut head = Vec::new();
                 (file::regular(&path)?)
                     .take(prompts::SKILL_HEAD as u64)
                     .read_to_end(&mut head)?;
-                Ok((named, prompts::description(&head)?))
+                let description = prompts::description(&head)?;
+                if description.is_none() && relative.components().count() > 1 {
+                    return Err(Error::new("InvalidSkill"));
+                }
+                if description.is_some() && lh_core::conversation::mounted(&named).is_none() {
+                    return Err(Error::new("InvalidSkill"));
+                }
+                Ok(description.map(|description| (named, description)))
             };
-            skills.push(read().map_err(|error| error.field("mounts").path(&path))?);
+            if let Some(skill) = read().map_err(|error| error.field("mounts").path(&path))? {
+                bytes += skill.0.len() + skill.1.len() + 4;
+                size(bytes)?;
+                skills.push(skill);
+            }
         }
     }
-    let names: Vec<&str> = mounts.keys().map(String::as_str).collect();
     prompts::mounted(&names, &skills).map_err(|error| error.field("mounts"))
 }
 /// The files at `paths`, joined byte for byte.
@@ -1401,19 +1421,31 @@ profiles:
             "b-review",
             "---\nname: b-review\ndescription: >\n  Reviews a diff\n  for bugs.\n---\nBody.\n",
         );
-        skill("a-plan", "---\r\ndescription: Plans.\r\n---\r\n");
+        skill("a-plan", "\u{feff}---\r\ndescription: Plans.\r\n---\r\n");
         // A directory without `SKILL.md`, or a file, is no skill.
         std::fs::create_dir_all(root.join("notes")).unwrap();
         put(&root.join("README.md"), "not a skill");
+        put(
+            &root.join("c-flat.md"),
+            "---\nname: flat\nlicense: MIT\nallowed-tools: [shell]\ndisable-model-invocation: true\ndescription: Flat skill.\n---\nBody.",
+        );
+        put(
+            &root.join("plain.md"),
+            "---\nname: plain\n---\nNo description.",
+        );
         let mut file = profile(json!({}));
-        file["mounts"] = json!({"skills": "skills", "notes": "skills/notes"});
+        // A user-only mount is not even scanned: neither invalid skills nor a missing
+        // directory in one prevents loading this configuration.
+        file["mounts"] = json!({"skills": "skills", "notes": "skills/notes",
+            "private": {"dir": "does-not-exist", "model": "none"}});
         put(&path, &file);
         let cfg = Config::load(&path, None).unwrap();
-        assert_eq!(cfg.file.mounts["skills"], root);
+        assert_eq!(cfg.file.mounts["skills"].dir, root);
         let mounted = "Mounts for `load` as MOUNT/PATH: notes, skills.\n\
-            Skills (load the file before a task it covers):\n\
+            Skills (load the file before a task it covers; paths inside one are relative to its directory):\n\
             - skills/a-plan/SKILL.md: Plans.\n\
-            - skills/b-review/SKILL.md: Reviews a diff for bugs.";
+            - skills/b-review/SKILL.md: Reviews a diff for bugs.\n\
+            - skills/c-flat.md: Flat skill.";
         assert_eq!(cfg.prompts.mounts, mounted);
         let shell = &frame(&cfg, &[]).tools[0];
         let text = shell["description"].as_str().unwrap();
@@ -1432,12 +1464,42 @@ profiles:
         };
         refused(json!({"a b": "skills"}), "InvalidMountName", "");
         refused(json!({"gone": "gone"}), "FileNotFound", "gone");
+        for description in ["", "[]", "null", "' '"] {
+            // Empty / non-string descriptions are invalid in either layout.
+            put(
+                &root.join("bad.md"),
+                format!("---\ndescription: {description}\n---\n"),
+            );
+            refused(json!({"skills": "skills"}), "InvalidSkill", "bad.md");
+        }
+        put(
+            &root.join("bad.md"),
+            format!("---\ndescription: {}\n---\n", "d".repeat(1025)),
+        );
+        refused(json!({"skills": "skills"}), "InvalidSkill", "bad.md");
+        std::fs::remove_file(root.join("bad.md")).unwrap();
         // A `SKILL.md` that describes nothing, or too much, is refused.
         skill("c-bare", "Just a body.\n");
         refused(json!({"skills": "skills"}), "InvalidSkill", "c-bare");
         let long = format!("---\ndescription: {}\n---\n", "d".repeat(1025));
         skill("c-bare", &long);
         refused(json!({"skills": "skills"}), "InvalidSkill", "c-bare");
+        // A whole closing fence may end exactly at the 8 KiB read boundary.
+        let prefix = "---\ndescription: At the boundary.\npadding: ";
+        let tail = "\n---";
+        let head = format!(
+            "{prefix}{}{tail}",
+            "x".repeat(prompts::SKILL_HEAD - prefix.len() - tail.len())
+        );
+        assert_eq!(head.len(), prompts::SKILL_HEAD);
+        skill("c-bare", &head);
+        assert!(
+            Config::load(&path, None)
+                .unwrap()
+                .prompts
+                .mounts
+                .contains("At the boundary.")
+        );
         // Only its first 8 KiB are read for the front matter.
         let deep = format!("---\ndescription: D.\nx: {}\n---\n", "x".repeat(8 * 1024));
         skill("c-bare", &deep);
@@ -1456,10 +1518,68 @@ profiles:
         refused(json!({"wide": "wide"}), "SkillLimit", "");
         let many = tmp.path().join("many");
         std::fs::create_dir_all(&many).unwrap();
-        for n in 0..=MOUNT_ENTRIES {
+        for n in 0..crate::mounts::ENTRY_LIMIT {
             std::fs::File::create(many.join(n.to_string())).unwrap();
         }
+        let mut boundary = profile(json!({}));
+        boundary["mounts"] = json!({"many":"many"});
+        put(&path, &boundary);
+        assert_eq!(
+            Config::load(&path, None).unwrap().prompts.mounts,
+            "Mounts for `load` as MOUNT/PATH: many."
+        );
+        std::fs::File::create(many.join("overflow")).unwrap();
         refused(json!({"many": "many"}), "MountLimit", "many");
+    }
+
+    #[test]
+    fn flat_files_without_descriptions_are_not_skills_but_directories_stay_strict() {
+        let (tmp, path) = dir(&Value::Null);
+        let root = tmp.path().join("skills");
+        std::fs::create_dir(&root).unwrap();
+        let mut file = profile(json!({}));
+        file["mounts"] = json!({"skills":"skills"});
+        put(&path, &file);
+        for (n, text) in [
+            "---",
+            "---\nname: Unclosed",
+            "---\nname: No description\n---\n",
+            "---\ndescription: Missing fence.\n---oops\n",
+            "---oops\ndescription: Not front matter.\n---\n",
+        ]
+        .iter()
+        .enumerate()
+        {
+            put(&root.join(format!("plain{n}.md")), text);
+        }
+        assert_eq!(
+            Config::load(&path, None).unwrap().prompts.mounts,
+            "Mounts for `load` as MOUNT/PATH: skills."
+        );
+        std::fs::create_dir(root.join("strict")).unwrap();
+        for text in [
+            "---\nname: Missing",
+            "---\nname: No description\n---\n",
+            "---\ndescription: No fence.\n---oops\n",
+        ] {
+            put(&root.join("strict/SKILL.md"), text);
+            fails(Config::load(&path, None), "InvalidSkill", "strict/SKILL.md");
+        }
+        let prefix = "---\ndescription: Flat boundary.\npadding: ";
+        let tail = "\n---";
+        let head = format!(
+            "{prefix}{}{tail}",
+            "x".repeat(prompts::SKILL_HEAD - prefix.len() - tail.len())
+        );
+        std::fs::remove_dir_all(root.join("strict")).unwrap();
+        put(&root.join("boundary.md"), &head);
+        assert!(
+            Config::load(&path, None)
+                .unwrap()
+                .prompts
+                .mounts
+                .contains("skills/boundary.md: Flat boundary.")
+        );
     }
 
     #[test]

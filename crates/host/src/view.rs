@@ -341,24 +341,6 @@ pub fn profile(cfg: &Config, config: &Path, name: &str) -> Result<(Config, Optio
     Ok((next, dropped))
 }
 
-/// An explicitly selected local snippet, never an inference/tool execution.
-/// Reuse the host's bounded capture and environment without granting
-/// terminal adapters the model executor, HTTP, MCP or credential capabilities.
-pub fn snippet(
-    cfg: &Config,
-    path: &Path,
-    limit: usize,
-    flag: &crate::cancel::Flag,
-    clock: &Clock,
-) -> Result<Vec<u8>> {
-    let mut command = std::process::Command::new(path);
-    command.env_clear();
-    command.envs(cfg.variables.iter().cloned());
-
-    let timeout = std::time::Duration::from_secs(cfg.file.command_timeout_s.0.into());
-    crate::executor::output(command, (limit, timeout), "SnippetFailed", flag, clock)
-}
-
 /// Failure from an editor/pager the user explicitly lent the terminal to.
 pub fn program_error(failed: &'static str, status: std::process::ExitStatus) -> Error {
     crate::executor::exit_error(failed, Some(status))

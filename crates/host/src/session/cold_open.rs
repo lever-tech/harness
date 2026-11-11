@@ -44,7 +44,7 @@ fn generate(path: &Path) -> (usize, usize) {
     let mut log = BufWriter::new(directory.file(LOG, file::Open::New).unwrap());
     let mut prefix = Vec::new();
     for value in [
-        json!({"type":"session", "version":16,
+        json!({"type":"session", "version":crate::session::VERSION,
             "shell":["/bin/sh", "-c"], "created_ms":0}),
         json!({"type":"frame", "endpoint":"http://127.0.0.1:1/model",
             "wire":"chat_completions", "model":"fixture", "instructions":"fixture",

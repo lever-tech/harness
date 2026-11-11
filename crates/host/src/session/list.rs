@@ -346,8 +346,10 @@ mod tests {
                     log.write_all(bytes).unwrap();
                     written += bytes.len() as u64;
                 };
-                append(&line(json!({"type":"session", "version":16,
-                    "shell":["/bin/sh","-c"], "created_ms":index + 1})));
+                append(&line(
+                    json!({"type":"session", "version":crate::session::VERSION,
+                    "shell":["/bin/sh","-c"], "created_ms":index + 1}),
+                ));
                 append(&line(
                     json!({"type":"frame", "endpoint":"http://127.0.0.1:1/model",
                     "wire":"chat_completions", "model":"fixture", "instructions":"literal inventory",

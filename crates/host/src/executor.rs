@@ -103,7 +103,7 @@ pub fn execute(
     let mut command = Command::new(&call.shell.program);
     command
         .args(&call.shell.args)
-        .arg(&call.command)
+        .arg(call.command.as_deref().expect("process command"))
         .current_dir("/")
         .env_clear()
         .envs(variables.iter().cloned());
@@ -261,6 +261,80 @@ pub fn capture(
     sink.write_all(&bytes[..bytes.len().min(limit)])
         .map_err(|_| Error::new(CAPTURE_FAILED))?;
     Ok(Run::of(ended, bytes, (limit, keep)))
+}
+/// A direct read uses the command's capture and media limits without a process.
+/// Check the bound on each read, not metadata: the source may grow meanwhile.
+pub fn read(
+    input: &File,
+    sink: &mut dyn Write,
+    stdout: &mut Vec<u8>,
+    view: bool,
+    keep: usize,
+    flag: &Flag,
+) -> Result<Run> {
+    read_output(
+        input,
+        sink,
+        stdout,
+        view,
+        (
+            [conversation::OUTPUT_LIMIT, lh_core::media::FILE_LIMIT],
+            keep,
+        ),
+        flag,
+    )
+}
+fn read_output(
+    mut input: impl Read,
+    sink: &mut dyn Write,
+    stdout: &mut Vec<u8>,
+    view: bool,
+    (limits, keep): ([usize; 2], usize),
+    flag: &Flag,
+) -> Result<Run> {
+    let limit = limits[usize::from(view)];
+    let mut output = Output::new(limit, if view { 0 } else { keep });
+    let mut error = None;
+    let mut bytes = [0; 65536];
+    loop {
+        cancel::check(flag)?;
+        let count = input.read(&mut bytes)?;
+        if count == 0 {
+            break;
+        }
+        let fits = &bytes[..count.min(output.room())];
+        if view {
+            stdout.extend_from_slice(fits);
+        } else {
+            sink.write_all(fits)
+                .map_err(|_| Error::new(CAPTURE_FAILED))?;
+        }
+        output.add(fits);
+        if fits.len() != count {
+            error = Some(if view { "FileLimit" } else { "OutputLimit" });
+            break;
+        }
+    }
+    let status = if error.is_some() {
+        Status::Limit
+    } else {
+        Status::Exited
+    };
+    if view {
+        output = Output::new(conversation::OUTPUT_LIMIT, keep);
+    }
+    Ok(Run {
+        status,
+        error,
+        exit: Some(ExitStatus::from_raw(0)),
+        total: output.total,
+        lines: output.lines,
+        head: output.head,
+        tail: output.tail.into(),
+        elapsed_ms: 0,
+        spawn_error: None,
+        escaped: false,
+    })
 }
 /// Existence of a previously reserved output, not evidence of issuance.
 pub fn saved(dir: &crate::file::Directory, number: usize) -> Option<String> {
@@ -885,11 +959,97 @@ mod tests {
     use super::*;
     use lh_testkit::{Rng, fuzz};
 
+    #[test]
+    fn direct_reads_bound_actual_bytes_and_share_the_capture_report() {
+        let flag = Flag::new(false);
+        for view in [false, true] {
+            for size in [31, 32, 33] {
+                let bytes = vec![b'x'; size];
+                let (mut sink, mut stdout) = (Vec::new(), Vec::new());
+                let run = read_output(
+                    bytes.as_slice(),
+                    &mut sink,
+                    &mut stdout,
+                    view,
+                    ([32, 32], 16),
+                    &flag,
+                )
+                .unwrap();
+                assert_eq!(
+                    run.status,
+                    if size > 32 {
+                        Status::Limit
+                    } else {
+                        Status::Exited
+                    }
+                );
+                assert_eq!(
+                    run.error,
+                    (size > 32).then_some(if view { "FileLimit" } else { "OutputLimit" })
+                );
+                assert_eq!(if view { stdout.len() } else { sink.len() }, size.min(32));
+                assert!(if view {
+                    sink.is_empty()
+                } else {
+                    stdout.is_empty()
+                });
+                let (_, text) = run.report((None, 60), 0, None);
+                if !view {
+                    assert!(text.contains("omitted; load \"0\""));
+                }
+            }
+        }
+        let stopped = Flag::new(true);
+        assert_eq!(
+            read_output(
+                &b"x"[..],
+                &mut Vec::new(),
+                &mut Vec::new(),
+                false,
+                ([32, 32], 16),
+                &stopped
+            )
+            .err()
+            .unwrap()
+            .name(),
+            "Cancelled"
+        );
+    }
+
+    #[test]
+    fn direct_read_selects_text_or_media_bound_before_capture() {
+        let flag = Flag::new(false);
+        for view in [false, true] {
+            let (mut sink, mut stdout) = (Vec::new(), Vec::new());
+            // The public read path supplies the real limits; this same helper
+            // selects between smaller limits without a multi-MiB allocation.
+            let run = read_output(
+                &[b'x'; 24][..],
+                &mut sink,
+                &mut stdout,
+                view,
+                ([16, 32], 8),
+                &flag,
+            )
+            .unwrap();
+            if view {
+                assert_eq!(run.status, Status::Exited);
+                assert_eq!(stdout.len(), 24);
+                assert!(sink.is_empty());
+            } else {
+                assert_eq!(run.status, Status::Limit);
+                assert_eq!(run.error, Some("OutputLimit"));
+                assert_eq!(sink.len(), 16);
+                assert!(stdout.is_empty());
+            }
+        }
+    }
+
     /// A call running `true` through `program -c`.
     fn shell_call(program: &str) -> ShellCall {
         ShellCall {
             tool_call_id: "c".into(),
-            command: "true".into(),
+            command: Some("true".into()),
             shell: vec![program.into(), "-c".into()].try_into().unwrap(),
             timeout: 1,
             view: false,
@@ -1079,7 +1239,7 @@ mod tests {
         assert_eq!(there.error, None);
         let mut sink = Vec::new();
         let pwd = ShellCall {
-            command: "pwd".into(),
+            command: Some("pwd".into()),
             ..shell_call("/bin/sh")
         };
         let ran = execute(

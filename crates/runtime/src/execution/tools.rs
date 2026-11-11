@@ -35,9 +35,14 @@ impl<'a, 'b: 'scope, 'scope> Turn<'a, 'b, 'scope> {
         let unreadable = |error: Error| format!("load \"{name}\" cannot be read: {}", error.name());
         let file = match lh_core::conversation::mounted(name) {
             Some((mount, path)) => {
-                let root = (self.cfg.file.mounts.get(mount))
-                    .ok_or_else(|| format!("no mount is named \"{mount}\""))?;
-                lh_host::file::regular(&root.join(path)).map_err(unreadable)?
+                let root = (self
+                    .cfg
+                    .file
+                    .mounts
+                    .get(mount)
+                    .filter(|mount| mount.model == lh_config::layer::ModelAccess::Read))
+                .ok_or_else(|| format!("no mount is named \"{mount}\""))?;
+                lh_host::file::regular(&root.dir.join(path)).map_err(unreadable)?
             }
             None => {
                 let history = &self.session.history;
@@ -377,8 +382,13 @@ impl Executor<'_> {
             .and_then(|mut file| {
                 let keep = self.cfg.profile.command_output_bytes.0 as usize;
                 let bounds = (OUTPUT_LIMIT, keep);
-                let call = (call, input.map(|input| &*input.file));
-                executor::execute(call, variables, &mut file, &mut stdout, bounds, flag, clock)
+                if call.command.is_none() {
+                    let input = input.expect("a direct read has load");
+                    executor::read(&input.file, &mut file, &mut stdout, call.view, keep, flag)
+                } else {
+                    let call = (call, input.map(|input| &*input.file));
+                    executor::execute(call, variables, &mut file, &mut stdout, bounds, flag, clock)
+                }
             })
             .and_then(|run| match call.view {
                 true => self.attach(&run, &stdout).map(|file| (run, Some(file))),
@@ -598,7 +608,7 @@ mod tests {
                 turn.record(assistant).unwrap();
                 turn.write(Record::Policy(lh_core::record::PolicyRecord {
                     tool_call_id: shell.tool_call_id.clone(),
-                    command: Some(shell.command.clone()),
+                    command: shell.command.clone(),
                     mcp: None,
                     agent: None,
                     decision: Some(Action::Allow),
@@ -826,7 +836,7 @@ mod tests {
     fn shell(turn: &Turn, command: &str) -> Request {
         Request::Shell(ShellCall {
             tool_call_id: "shell".into(),
-            command: command.into(),
+            command: Some(command.into()),
             shell: turn.shell.clone(),
             timeout: 60,
             load: None,
@@ -868,6 +878,224 @@ mod tests {
                         lh_engine::synthetic::decision(&engine, turn, &Request::Agent(send));
                     assert_eq!(decided.0, Some(expected), "{prompt}");
                 }
+            });
+        }
+    }
+
+    #[test]
+    fn direct_reads_share_artifacts_aliases_media_truncation_and_output_cap() {
+        use lh_core::conversation::{Call, Role};
+        let tmp = lh_testkit::tempdir();
+        let root = tmp.path().join("data");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("plain"), "hello").unwrap();
+        std::fs::create_dir(root.join("directory")).unwrap();
+        let long = format!("HEAD\n{}\nTAIL\n", "middle".repeat(1500));
+        std::fs::write(root.join("long"), &long).unwrap();
+        let mut cap = std::fs::File::create(root.join("cap")).unwrap();
+        std::io::copy(
+            &mut std::io::Read::take(std::io::repeat(b'x'), OUTPUT_LIMIT as u64 + 1),
+            &mut cap,
+        )
+        .unwrap();
+        // A structural PNG, with the same deliberately synthetic chunks as media tests.
+        let chunk = |kind: &[u8], bytes: &[u8]| {
+            [
+                &(bytes.len() as u32).to_be_bytes()[..],
+                kind,
+                bytes,
+                &[0; 4],
+            ]
+            .concat()
+        };
+        let png = [
+            b"\x89PNG\r\n\x1a\n".to_vec(),
+            chunk(b"IHDR", &[0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0]),
+            chunk(b"IDAT", b"x"),
+            chunk(b"IEND", b""),
+        ]
+        .concat();
+        std::fs::write(root.join("photo.png"), &png).unwrap();
+        let file = json!({"endpoint":"http://127.0.0.1:1/model", "model":"fixture",
+            "mounts":{"data":"data"}, "media":["image/png"], "command_output_bytes":1024,
+            // If policy were consulted it would run this missing program and ask.
+            "policy":{"shell":["/nonexistent/policy"]}});
+        with_turn(tmp.path(), file, "/nonexistent/shell", |turn| {
+            let mut user = Message::text(Role::User, "fixture".into());
+            let mut image = media::detect(&png, &turn.cfg.profile.media, "fixture").unwrap();
+            image.name = Some("attached.png".into());
+            image.store(&turn.session.journal.dir, &png).unwrap();
+            user.files.push(image);
+            turn.record(user).unwrap();
+            let arguments = [
+                json!({"load":"data/plain"}),
+                json!({"load":"data/plain", "store":"saved"}),
+                json!({"load":"saved"}),
+                json!({"load":"1"}),
+                json!({"load":"data/photo.png", "view":true}),
+                json!({"load":"attached.png", "view":true}),
+                json!({"load":"data/long"}),
+                json!({"load":"data/cap"}),
+                json!({"load":"data/../plain"}),
+                json!({"load":"data/photo.png", "view":false}),
+                json!({"load":"data/absent"}),
+                json!({"load":"data/directory"}),
+            ];
+            let calls: Vec<_> = arguments
+                .into_iter()
+                .enumerate()
+                .map(|(n, arguments)| Call::shell(format!("c{n}"), arguments.to_string()))
+                .collect();
+            let mut assistant = Message::text(Role::Assistant, String::new());
+            assistant.tool_calls = calls.clone();
+            turn.record(assistant).unwrap();
+            let engine = engine(turn.cfg);
+            assert!(
+                !engine
+                    .batch(turn, &mut lh_engine::Run::default(), &calls, &[])
+                    .unwrap()
+            );
+            let history = &turn.session.history;
+            let result = |n| {
+                history
+                    .messages
+                    .iter()
+                    .find(|m| m.tool_call_id.as_deref() == Some(&format!("c{n}")))
+                    .unwrap()
+            };
+            for n in [0, 2, 3] {
+                assert_eq!(result(n).content.as_deref(), Some("exit 0\n\nhello"));
+            }
+            let stored = result(1).content.as_deref().unwrap();
+            assert!(
+                stored.contains("stored as \"saved\": 5 bytes, 0 lines"),
+                "{stored}"
+            );
+            assert!(!stored.contains("hello"));
+            for n in [4, 5] {
+                assert_eq!(result(n).files.len(), 1);
+                assert_eq!(result(n).files[0].bytes, png.len());
+            }
+            let truncated = result(6).content.as_deref().unwrap();
+            assert!(truncated.contains("omitted; load \"6\""), "{truncated}");
+            assert!(truncated.contains("HEAD") && truncated.contains("TAIL"));
+            let artifact = history.load("6").unwrap();
+            assert_eq!(
+                std::fs::read_to_string(turn.session.journal.dir.path().join(artifact)).unwrap(),
+                long
+            );
+            assert_eq!(result(7).result.as_ref().unwrap().status, Status::Limit);
+            assert_eq!(
+                result(7).result.as_ref().unwrap().output_bytes,
+                OUTPUT_LIMIT
+            );
+            assert_eq!(
+                std::fs::metadata(
+                    turn.session
+                        .journal
+                        .dir
+                        .path()
+                        .join(history.load("7").unwrap())
+                )
+                .unwrap()
+                .len(),
+                OUTPUT_LIMIT as u64
+            );
+            assert!(
+                result(8)
+                    .content
+                    .as_deref()
+                    .unwrap()
+                    .starts_with("not run:")
+            );
+            assert!(
+                result(10)
+                    .content
+                    .as_deref()
+                    .unwrap()
+                    .contains("FileNotFound")
+            );
+            assert!(
+                result(11)
+                    .content
+                    .as_deref()
+                    .unwrap()
+                    .contains("NotRegularFile")
+            );
+            assert!(
+                history
+                    .tail
+                    .iter()
+                    .filter_map(|r| match r {
+                        Record::Policy(p) => Some(p),
+                        _ => None,
+                    })
+                    .all(|p| p.rule.is_none() && p.why.is_none() && p.approval.is_none())
+            );
+        });
+    }
+
+    #[test]
+    fn user_only_mounts_are_indistinguishable_from_missing_mounts_on_every_tool() {
+        use lh_core::conversation::{AgentAction, AgentArguments};
+        let tmp = lh_testkit::tempdir();
+        std::fs::create_dir(tmp.path().join("private")).unwrap();
+        std::fs::write(
+            tmp.path().join("private/secret.md"),
+            "---\ndescription: Secret skill.\n---\nsecret",
+        )
+        .unwrap();
+        for mounts in [
+            json!({"private":{"dir":"private","model":"none"}}),
+            json!({}),
+        ] {
+            let file =
+                json!({"endpoint":"http://127.0.0.1:1/model", "model":"fixture", "mounts":mounts});
+            with_turn(tmp.path(), file, "/nonexistent/shell", |turn| {
+                assert!(turn.cfg.prompts.mounts.is_empty());
+                let frame = turn.session.history.frame.as_ref().unwrap();
+                assert!(
+                    !frame
+                        .tools
+                        .iter()
+                        .any(|t| t.to_string().contains("Secret skill")
+                            || t.to_string().contains("private"))
+                );
+                let Request::Shell(mut shell) = shell(turn, "cat") else {
+                    unreachable!()
+                };
+                shell.load = Some("private/secret.md".into());
+                let want = "no mount is named \"private\"";
+                for command in [Some("cat".into()), None] {
+                    shell.command = command;
+                    assert_eq!(turn.start_shell(&shell).unwrap().err().unwrap(), want);
+                }
+                let mcp = McpCall {
+                    tool_call_id: "mcp".into(),
+                    server: "fake".into(),
+                    program: "/nonexistent".into(),
+                    args: vec![],
+                    tool: Some("echo".into()),
+                    arguments: None,
+                    load: Some("private/secret.md".into()),
+                    timeout: 60,
+                    store: None,
+                };
+                assert_eq!(turn.start_mcp(&mcp).unwrap().err().unwrap(), want);
+                let args = AgentArguments {
+                    action: AgentAction::Send {
+                        name: "kid".into(),
+                        profile: Some("test".into()),
+                        prompt: "go".into(),
+                        load: Some("private/secret.md".into()),
+                    },
+                    store: None,
+                };
+                assert_eq!(turn.agent_call("agent", &args).err().unwrap(), want);
+                assert!(
+                    turn.load("private").is_err(),
+                    "a mount directory cannot be loaded"
+                );
             });
         }
     }

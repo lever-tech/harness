@@ -675,9 +675,7 @@ impl History {
         let tool = (call.tool(true, true, true)).map_err(|_| Error::new("InvalidToolArguments"))?;
         let same = match tool {
             Tool::Shell(args) => {
-                policy.mcp.is_none()
-                    && policy.agent.is_none()
-                    && policy.command == Some(args.command)
+                policy.mcp.is_none() && policy.agent.is_none() && policy.command == args.command
             }
             Tool::Agent(args) => {
                 let sends = matches!(args.action, AgentAction::Send { .. });

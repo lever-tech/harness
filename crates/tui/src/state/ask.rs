@@ -56,7 +56,7 @@ mod tests {
         let mut state = State::new(Meta::default(), Host::default(), clock);
         let request = lh_engine::tools::Request::Shell(lh_core::tool::ShellCall {
             tool_call_id: "call".into(),
-            command: "true".into(),
+            command: Some("true".into()),
             shell: vec!["/bin/sh".into(), "-c".into()].try_into().unwrap(),
             timeout: 1,
             load: None,

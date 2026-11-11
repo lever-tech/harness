@@ -204,28 +204,47 @@ ending in `*`.
 
 ```yaml
 mounts:
-  skills: skills   # the config's directory's skills
-policy:
-  shell:
-    'cat < "skills/[^"]*"': allow
+  skills: skills                      # model: read, the default
+  mine: {dir: prompts, model: none}    # yours only
 ```
 
-A mount gives `load`, on `shell`, `mcp` and `agent`, a directory to read as
-`MOUNT/PATH`, such as `skills/review/SKILL.md`: a name of 1 to 64 of
-`A-Z a-z 0-9 _ -`, then names of files and directories under it, none `.` or
-`..`. A relative directory is the config's. Links are followed
-, so a link inside a mount reaches what it names.
-`load` on `mcp` takes what it names as the call's arguments: one JSON object
-of at most 16 MiB.
+A mount names a host directory, wherever the session's shell runs. A relative
+`dir` is the config's. Its name is 1 to 64 of `A-Z a-z 0-9 _ -`.
+`model` is `read` or `none`, never `write`. Only `read` mounts are named in
+the shell tool's description or reachable by the model.
 
-Every `MOUNT/DIR/SKILL.md` is a skill: its YAML front matter's `description`,
-on one line of at most 1024 characters, follows its path in the shell tool's
-description, after the mounts' names. A mount scans at most 4096 entries, and
-what the mounts add holds at most 64 KiB; past either, or with a `SKILL.md`
-that describes nothing, the configuration is refused. A session keeps what
-its configuration listed.
+`load`, on `shell`, `mcp` and `agent`, reads `MOUNT/PATH`: plain names of
+files and directories, none `.` or `..`, at most 1024 bytes in all. Links
+are followed. Directories cannot be loaded. On `shell`, `load` without
+`command` returns the file's content without a process or a policy check;
+with `command`, it supplies stdin. On `mcp`, it supplies the whole arguments
+as one JSON object of at most 16 MiB. On `agent`, it appends text to the prompt.
+A direct read keeps at most 16 MiB, or 384 MiB with `view`, as a command does.
+`timeout` needs `command`.
 
-Every process lh starts (commands, servers, policy programs, snippets) gets
+Tab on a `$word` in the prompt inserts a mount entry's text: a file, or a
+directory's `SKILL.md`. Both mount modes are searched, in mount-name order;
+a duplicate name keeps the first mount's file. Hidden entries are skipped.
+Bare `$` lists distinct names from all mounts; an exact name inserts its
+file even when an earlier mount has a longer prefix match. A partial name
+completes before another Tab inserts it.
+`$./FILE`, `$~/FILE`, and `$/FILE` also insert text. Nothing is executed.
+Completion examines at most 4096 entries per mount and 256 matching candidates
+in all, and lists at most 64 distinct names; inserted text must fit the 256 KiB prompt.
+
+A read mount's `DIR/SKILL.md` is a skill; so is a top-level `.md` file whose
+YAML front matter has a `description`. A plain file without one is not a
+skill. A directory's `SKILL.md` must describe itself; a present description
+must be valid in either layout. Unknown front-matter keys are ignored.
+The description is shown on one line of at most 1024 characters, after the
+skill's path in the shell tool's description. Paths inside a skill are
+relative to its directory. Discovery reads only the first 8 KiB; fences are
+whole `---` lines, optionally after one UTF-8 BOM. A flat file without a
+closed header or a description is not a skill. Each mount scans at most
+4096 entries, and the catalog holds at most 64 KiB; past either limit,
+the configuration is refused. A session keeps what its configuration listed.
+
+Every process lh starts (commands, servers, policy programs) gets
 the variables of the `lh` that starts it.
 
 ## Policy
@@ -297,7 +316,7 @@ actions are:
 | `list.fill` | A list is open: put its choice in the prompt without sending it |
 | `list.fold`, `list.unfold` | The session list is open and unfiltered: hide the children of its choice, or of the parent its choice is under; show them |
 | `prompt.send` | Send the prompt, or queue it; an empty prompt interrupts and sends what is queued. Closes a list |
-| `prompt.complete` | Complete a `/` command or a `$` snippet, or list them |
+| `prompt.complete` | Complete a `/` command or a `$` mount entry, or list them |
 | `prompt.clear` | The prompt holds text: clear it, so Up brings it back |
 | `app.quit` | The prompt is empty: exit |
 | `turn.cancel` | A turn runs: cancel it. Its running children go on, and it ends with them; cancel again to stop them too |

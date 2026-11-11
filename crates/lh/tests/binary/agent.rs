@@ -230,7 +230,7 @@ fn each_wire_executes_and_continues_with_recorded_output() {
         assert_eq!(first["model"], "fixture");
         if wire == "chat_completions" {
             let tool = &first["tools"][0]["function"];
-            assert_eq!(tool["parameters"]["required"], json!(["command"]));
+            assert_eq!(tool["parameters"]["required"], json!([]));
             assert!(
                 tool["parameters"]["properties"]
                     .get("description")

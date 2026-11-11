@@ -27,6 +27,9 @@ pub mod clock;
 // Bounded reads, private files, locked stores, the one SHA-256.
 pub mod file;
 
+// Mount entries shared by catalog discovery and user completion.
+pub mod mounts;
+
 // Image types and sizes, read from their structure.
 pub mod media;
 

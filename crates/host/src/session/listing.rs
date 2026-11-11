@@ -491,7 +491,7 @@ mod tests {
         let mut log = directory.file(LOG, Open::New).unwrap();
         append(
             &mut log,
-            json!({"type":"session","version":16,"shell":["/bin/sh","-c"],"created_ms":1}),
+            json!({"type":"session","version":crate::session::VERSION,"shell":["/bin/sh","-c"],"created_ms":1}),
         );
         append(
             &mut log,
@@ -543,7 +543,7 @@ mod tests {
         let mut log = directory.file(LOG, Open::New).unwrap();
         append(
             &mut log,
-            json!({"type":"session","version":16,"shell":["/bin/sh","-c"],"created_ms":1}),
+            json!({"type":"session","version":crate::session::VERSION,"shell":["/bin/sh","-c"],"created_ms":1}),
         );
         append(
             &mut log,
@@ -595,7 +595,7 @@ mod tests {
         log.set_len(0).unwrap();
         append(
             &mut log,
-            json!({"type":"session","version":16,"shell":["/bin/sh","-c"],"created_ms":2}),
+            json!({"type":"session","version":crate::session::VERSION,"shell":["/bin/sh","-c"],"created_ms":2}),
         );
         let row = row_cached(&mut cache, "id".into(), path).unwrap();
         assert_eq!(row.created_ms, 2);
@@ -631,7 +631,7 @@ mod tests {
         let mut log = dir.file(LOG, Open::New).unwrap();
         append(
             &mut log,
-            json!({"type":"session","version":16,
+            json!({"type":"session","version":crate::session::VERSION,
             "shell":["/bin/sh","-c"],"created_ms":0}),
         );
         append(

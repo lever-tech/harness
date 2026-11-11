@@ -88,7 +88,7 @@ pub struct File {
     pub mcp_servers: BTreeMap<ServerName, McpServer>,
     /// The directories `load` reads as `NAME/PATH`, each name 1 to 64 of
     /// A-Z a-z 0-9 _ -.
-    pub mounts: BTreeMap<String, PathBuf>,
+    pub mounts: BTreeMap<String, crate::layer::Mount>,
     pub policy: Policy,
     pub ca_file: Option<PathBuf>,
     pub allow_http: bool,
@@ -100,7 +100,7 @@ pub struct File {
     pub retry_max: u32,
 }
 /// What the views take: the colours, the keys and the commands' other names,
-/// whether to notify, and where Tab finds a snippet. The runtime and the
+/// and whether to notify. The runtime and the
 /// engine read none of it.
 #[derive(Clone)]
 pub struct UiSettings {
@@ -108,10 +108,11 @@ pub struct UiSettings {
     pub keys: Bindings,
     pub commands: Aliases,
     pub notify: bool,
-    pub snippets: Vec<PathBuf>,
 }
 /// The mounts, each named as a server is: a name `load` can spell.
-fn mounts(mounts: Option<BTreeMap<String, PathBuf>>) -> Result<BTreeMap<String, PathBuf>> {
+fn mounts(
+    mounts: Option<BTreeMap<String, crate::layer::Mount>>,
+) -> Result<BTreeMap<String, crate::layer::Mount>> {
     let mounts = mounts.unwrap_or_default();
     match mounts
         .keys()
@@ -178,7 +179,6 @@ impl UiSettings {
             )?,
             commands: Aliases::new(&layer.commands.take().unwrap_or_default())?,
             notify: need(layer.notify, "notify")?,
-            snippets: layer.snippets.take().unwrap_or_default(),
         })
     }
 }

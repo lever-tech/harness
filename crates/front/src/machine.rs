@@ -710,7 +710,7 @@ impl View {
             }
             Action::Cancel => self.cancel(out),
             Action::Latest => out.push(Cmd::Latest),
-            Action::Snippet(start, word, limit, _) => self.snippet(start, word, limit, out),
+            Action::Snippet(start, word, limit) => self.snippet(start, word, limit, out),
             Action::SendNow => self.send_now(out),
             Action::None
             | Action::Quit

@@ -198,7 +198,7 @@ pub enum Bound {
     /// Send or queue the prompt; empty input interrupts and sends queued
     /// prompts immediately. Closes a list.
     PromptSend,
-    /// Complete a `/` command or `$` snippet, or list them.
+    /// Complete a `/` command or `$` mount entry, or list them.
     PromptComplete,
     /// Clear a prompt that has text, so Up brings it back.
     PromptClear,
@@ -266,7 +266,7 @@ impl Bound {
             Self::ListFold => "fold choice's children",
             Self::ListUnfold => "unfold choice's children",
             Self::PromptSend => "send message or send queued messages now",
-            Self::PromptComplete => "complete command or snippet",
+            Self::PromptComplete => "complete command or mount entry",
             Self::PromptClear => "clear draft (Up restores it)",
             Self::AppQuit => "quit with an empty draft",
             Self::TurnCancel => "cancel running turn",

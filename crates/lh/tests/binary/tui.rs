@@ -1348,46 +1348,28 @@ fn script(path: &Path, body: &str) {
 }
 
 #[test]
-fn an_executable_snippet_inserts_what_it_prints_and_ctrl_c_stops_it() {
-    const KEY: &str = "sk-fixture-synthetic-snippet";
+fn mount_completion_inserts_executable_file_text_without_running_it() {
     let tmp = lh_testkit::tempdir();
     let peer = Peer::start(vec![chat(None, "seen")]);
     configure(tmp.path(), &format!("{}/model", peer.url));
-    let snips = tmp.path().join("snips");
-    fs::create_dir_all(&snips).unwrap();
-    let vars = "\"$(pwd -P)\" \"${FIXTURE_API_KEY:-unset}\" \"${LH_SESSION_DIR:-unset}\"";
-    script(
-        &snips.join("where"),
-        &format!("printf 'at=%s key=%s session=%s\\n\\n' {vars}\n"),
-    );
-    script(&snips.join("slow"), "sleep 600\n");
+    let root = tmp.path().join("mine");
+    fs::create_dir_all(&root).unwrap();
+    script(&root.join("literal"), "printf never-run");
     let (path, mut config) = config_file(tmp.path());
-    config["snippets"] = json!([snips]);
+    config["mounts"] = json!({"mine": {"dir": root, "model": "none"}});
     write(&path, config);
-    let hijack = ("LH_SESSION_DIR", "/tmp/hijack");
-    let mut tui = Pty::with_env(tmp.path(), &[], &[("FIXTURE_API_KEY", KEY), hijack]);
+    let mut tui = Pty::start(tmp.path(), &[]);
     tui.until(&ready());
-    // It runs in the working directory, with lh's variables whole.
-    let root = tmp.path().canonicalize().unwrap();
-    let inserted = format!("at={} key={KEY} session=/tmp/hijack", root.display());
-    tui.send(b"see $where\t");
-    tui.until(&format!("see {inserted}"));
-    tui.idle();
-    let sessions = tmp.path().join("state/lh/sessions");
-    assert!(!sessions.exists() || fs::read_dir(&sessions).unwrap().next().is_none());
-    tui.send(b" $slow\t");
-    tui.until("running the snippet; Ctrl-C stops it");
-    tui.send(b"\x03");
-    tui.until("Cancelled");
-    tui.idle();
+    tui.send(b"see $literal\t");
+    tui.until("printf never-run");
     tui.send(b"\r");
     tui.until("seen");
-    tui.idle();
     tui.quit();
     let requests = peer.finish();
     assert_eq!(requests.len(), 1);
     let body = String::from_utf8_lossy(&requests[0].body);
-    assert!(body.contains(&format!("see {inserted} $slow")), "{body}");
+    assert!(body.contains("printf never-run"), "{body}");
+    assert!(body.contains("#!/bin/sh"), "{body}");
 }
 
 #[test]

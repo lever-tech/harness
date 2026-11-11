@@ -116,11 +116,14 @@ fn completed_generation_is_idempotent_and_parent_origins_never_become_human_draf
 #[test]
 fn an_old_generation_never_acknowledges_a_replacement_ledgers_same_numeric_input() {
     use std::io::Write;
-    let header = concat!(
-        "{\"type\":\"session\",\"version\":16,\"shell\":[\"/bin/sh\",\"-c\"],\"created_ms\":0}\n",
-        "{\"type\":\"frame\",\"endpoint\":\"http://127.0.0.1:1/model\",\"wire\":\"chat_completions\",",
-        "\"model\":\"fixture\",\"effort\":null,\"max_tokens\":null,\"instructions\":\"x\",",
-        "\"tools\":[],\"extra_body\":null,\"cache_ttl\":null}\n",
+    let header = format!(
+        "{}\n{}",
+        serde_json::json!({"type":"session","version":lh_host::session::VERSION,"shell":["/bin/sh","-c"],"created_ms":0}),
+        concat!(
+            "{\"type\":\"frame\",\"endpoint\":\"http://127.0.0.1:1/model\",\"wire\":\"chat_completions\",",
+            "\"model\":\"fixture\",\"effort\":null,\"max_tokens\":null,\"instructions\":\"x\",",
+            "\"tools\":[],\"extra_body\":null,\"cache_ttl\":null}\n",
+        ),
     );
     let a = format!(
         "{header}{{\"type\":\"accepted\",\"input\":1,\"client\":\"000000000000000a\",\"id\":11,\"text\":\"old\",\"at_ms\":0}}\n"

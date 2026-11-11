@@ -71,27 +71,41 @@ pub const MOUNTED_LIMIT: usize = 64 * 1024;
 
 /// The `description` of the YAML front matter that `head`, a `SKILL.md`'s
 /// start, opens with, on one line: what the model reads to choose the skill.
-pub fn description(head: &[u8]) -> Result<String> {
+pub fn description(head: &[u8]) -> Result<Option<String>> {
     let invalid = || Error::new("InvalidSkill");
     // The head may end inside a character the front matter never reaches.
     let head = match std::str::from_utf8(head) {
         Ok(head) => head,
         Err(error) => std::str::from_utf8(&head[..error.valid_up_to()]).map_err(|_| invalid())?,
     };
-    let rest = (head.strip_prefix("---\n"))
+    let head = head.strip_prefix('\u{feff}').unwrap_or(head);
+    let Some(rest) = head
+        .strip_prefix("---\n")
         .or_else(|| head.strip_prefix("---\r\n"))
-        .ok_or_else(invalid)?;
-    let end = rest.find("\n---").ok_or_else(invalid)?;
-    let front = yaml::value(&rest.as_bytes()[..end])?;
-    let description = (front.get("description"))
-        .and_then(yaml::Value::as_str)
-        .ok_or_else(invalid)?;
+    else {
+        return Ok(None);
+    };
+    let end: usize = rest
+        .split_inclusive('\n')
+        .take_while(|line| !matches!(*line, "---\n" | "---\r\n" | "---"))
+        .map(str::len)
+        .sum();
+    if end == rest.len() {
+        return Ok(None);
+    }
+    let Ok(front) = yaml::value(&rest.as_bytes()[..end]) else {
+        return Ok(None);
+    };
+    let Some(description) = front.get("description") else {
+        return Ok(None);
+    };
+    let description = description.as_str().ok_or_else(invalid)?;
     let line = description.split_whitespace().collect::<Vec<_>>().join(" ");
     if line.is_empty() || line.chars().count() > DESCRIPTION_LIMIT || line.chars().any(text::moves)
     {
         return Err(invalid());
     }
-    Ok(line)
+    Ok(Some(line))
 }
 
 /// What the mounts add to the shell tool's description: their names, then
@@ -103,7 +117,7 @@ pub fn mounted(names: &[&str], skills: &[(String, String)]) -> Result<String> {
     }
     let mut text = format!("Mounts for `load` as MOUNT/PATH: {}.", names.join(", "));
     if !skills.is_empty() {
-        text += "\nSkills (load the file before a task it covers):";
+        text += "\nSkills (load the file before a task it covers; paths inside one are relative to its directory):";
 
         for (path, description) in skills {
             text += &format!("\n- {path}: {description}");
@@ -114,4 +128,64 @@ pub fn mounted(names: &[&str], skills: &[(String, String)]) -> Result<String> {
         return Err(Error::new("SkillLimit").with(limit));
     }
     Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn front_matter_needs_whole_fences_and_may_start_with_one_bom() {
+        for head in [
+            "---",
+            "---\nname: plain",
+            "---\nname: plain\n---\n",
+            "---\ndescription: Not fenced.\n---oops\n",
+            "---oops\ndescription: Not front matter.\n---\n",
+            "---\nname: [unfinished\n---\n",
+            "\u{feff}\u{feff}---\ndescription: Not one BOM.\n---\n",
+        ] {
+            assert_eq!(description(head.as_bytes()).unwrap(), None, "{head:?}");
+        }
+        for head in [
+            "---\ndescription: >\n  Plans a\n  task.\n---\n",
+            "\u{feff}---\r\ndescription: >\r\n  Plans a\r\n  task.\r\n---\r\n",
+            "---\ndescription: Plans a task.\n---",
+        ] {
+            assert_eq!(
+                description(head.as_bytes()).unwrap().as_deref(),
+                Some("Plans a task.")
+            );
+        }
+        assert!(description(b"---\ndescription: []\n---\n").is_err());
+    }
+
+    #[test]
+    fn catalog_size_boundary_and_optional_descriptions() {
+        let base = mounted(&["skills"], &[("skills/a.md".into(), "x".into())]).unwrap();
+        let description = "x".repeat(MOUNTED_LIMIT - base.len() + 1);
+        assert_eq!(
+            mounted(&["skills"], &[("skills/a.md".into(), description.clone())])
+                .unwrap()
+                .len(),
+            MOUNTED_LIMIT
+        );
+        assert_eq!(
+            mounted(&["skills"], &[("skills/a.md".into(), description + "x")])
+                .unwrap_err()
+                .name(),
+            "SkillLimit"
+        );
+        assert_eq!(self::description(b"plain file").unwrap(), None);
+        assert_eq!(self::description(b"---\nname: plain\n---\n").unwrap(), None);
+        assert!(self::description(b"---\ndescription: []\n---\n").is_err());
+        let boundary = format!("---\ndescription: {}\n---\n", "x".repeat(1024));
+        assert_eq!(
+            self::description(boundary.as_bytes())
+                .unwrap()
+                .unwrap()
+                .len(),
+            1024
+        );
+    }
 }

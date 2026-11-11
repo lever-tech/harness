@@ -49,8 +49,8 @@ use lh_front::state::{COMPACTING, Call, ModelActivity, duration};
 /// Holds what only a host with a terminal knows; a browser keeps only [`Meta`].
 #[derive(Clone, Default)]
 pub(crate) struct Host {
-    /// The `$name` snippet dirs and files, in the order they are searched.
-    pub(crate) snippets: Vec<PathBuf>,
+    /// Mount directories, in mount-name order; both model modes are offered.
+    pub(crate) mounts: Vec<PathBuf>,
     /// The working directory: where `$./` paths start.
     pub(crate) cwd: PathBuf,
     /// `$HOME`, for `$~/` paths; `None` leaves them unset.
@@ -255,7 +255,7 @@ impl State {
     }
     fn host_action(&mut self, action: Action) -> Action {
         match action {
-            Action::Snippet(start, word, room, _) => self.snippet(start, &word, room),
+            Action::Snippet(start, word, room) => self.snippet(start, &word, room),
             other => other,
         }
     }
@@ -269,8 +269,8 @@ impl State {
                     self.fail(&error);
                 }
             }
-            Ok(Some(Found::One { runs, .. })) => {
-                return Action::Snippet(start, rest.to_owned(), room, runs);
+            Ok(Some(Found::One { .. })) => {
+                return Action::Snippet(start, rest.to_owned(), room);
             }
             Ok(Some(Found::Many)) => {
                 let head = self.prompt.text[..=start].to_owned();
@@ -1901,17 +1901,17 @@ pub(crate) mod tests {
         std::fs::write(tmp.path().join("review.md"), "review it\n").unwrap();
         std::fs::write(tmp.path().join("review.txt"), "text").unwrap();
         let mut ui = state();
-        ui.host.snippets = vec![tmp.path().to_path_buf()];
+        ui.host.mounts = vec![tmp.path().to_path_buf()];
         ui.host.cwd = tmp.path().to_path_buf();
         // One match expands, the words around it stay.
         let expand = |ui: &mut State, keys: &str| {
-            let Action::Snippet(start, word, room, runs) = press(ui, keys) else {
+            let Action::Snippet(start, word, room) = press(ui, keys) else {
                 panic!("expected one snippet");
             };
             let Some(Found::One { path, .. }) = snippet::complete(&word, &ui.host).unwrap() else {
                 panic!("the word names one file");
             };
-            let text = snippet::text(&path, room, runs, || panic!("not executable"));
+            let text = snippet::text(&path, room);
             ui.insert(start, text);
         };
         assert_eq!(press(&mut ui, "please $review.m\t"), Action::None);
@@ -1942,7 +1942,7 @@ pub(crate) mod tests {
         );
         let chosen = press(&mut ui, "\r");
         assert!(
-            matches!(chosen, Action::Snippet(0, word, _, _) if word == "review.md"),
+            matches!(chosen, Action::Snippet(0, word, _) if word == "review.md"),
             "Enter expands the choice"
         );
         // No match leaves the word and takes no tab with it, as a `/` line with no match
@@ -2459,7 +2459,7 @@ pub(crate) mod tests {
     fn shell_call(id: &str, command: &str, launcher: &[&str], input: Option<&str>) -> Request {
         Request::Shell(ShellCall {
             tool_call_id: id.into(),
-            command: command.into(),
+            command: Some(command.into()),
             shell: words(launcher),
             timeout: 1,
             load: input.map(Into::into),

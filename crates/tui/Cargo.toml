@@ -3,7 +3,7 @@ name = "lh-tui"
 version = "0.0.0"
 edition = "2024"
 publish = false
-description = "Native terminal view: raw mode, row-diff frames, input, editor/pager lending and snippets"
+description = "Native terminal view: raw mode, row-diff frames, input, editor/pager lending and mount completion"
 
 [lib]
 doctest = false
