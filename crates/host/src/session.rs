@@ -42,7 +42,7 @@ use std::{
 /// The log's file name inside its session directory.
 pub const LOG: &str = "conversation.jsonl";
 /// The only session format accepted by this build; older logs are never converted.
-pub const VERSION: u64 = 16;
+pub const VERSION: u64 = 17;
 const RECORD_LIMIT: usize = 16 * 1024 * 1024;
 /// The session record itself is far smaller than a general record; bound the
 /// header-only read independently so listing many sessions stays cheap.
@@ -1702,7 +1702,7 @@ mod tests {
             assert!(error.report(false).contains("previous lh build"));
         }
         fs::write(path.join(LOG), &parent).unwrap();
-        for version in [12, 13, VERSION + 1] {
+        for version in [12, 13, 16, VERSION + 1] {
             fs::write(
                 child.join(LOG),
                 format!("{}\n{{\"type\":\"mess", header_line(version)),
@@ -2554,7 +2554,7 @@ mod tests {
             .find_map(|c| c.arguments(true).ok());
         let command = match called {
             Some(arguments) if !rng.chance(10) => arguments.command,
-            _ => "true".into(),
+            _ => Some("true".into()),
         };
         let message = |message: Value| json!({"type": "message", "message": message});
         // A pending call is mostly answered; otherwise the turn goes on.
@@ -2865,7 +2865,7 @@ mod typed_count_tests {
         let dir = lh_testkit::tempdir();
         let mut bytes = Vec::new();
         for line in [
-            json!({"type":"session", "version":16, "shell":["/bin/sh","-c"], "created_ms":0}),
+            json!({"type":"session", "version":crate::session::VERSION, "shell":["/bin/sh","-c"], "created_ms":0}),
             json!({"type":"accepted", "input":1, "client":"hidden-client", "id":1, "text":"not delivered", "at_ms":0}),
             json!({"type":"message", "message":{"role":"user","content":"first é"}}),
             json!({"type":"message", "message":{"role":"user","content":"harness", "prompt":"compact"}}),

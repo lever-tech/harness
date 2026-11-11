@@ -105,7 +105,6 @@ impl Decoder {
 #[derive(Default)]
 pub(crate) struct Keys {
     decoder: Decoder,
-    retained: std::collections::VecDeque<Input>,
     /// How many refills a batch has left, shared by every refill in it; a standalone read or wait
     /// is unlimited.
     reads_left: Option<usize>,
@@ -115,7 +114,7 @@ pub(crate) struct Keys {
 }
 impl Keys {
     fn buffered(&self) -> bool {
-        !self.retained.is_empty() || !self.decoder.bytes.is_empty() || self.decoder.pasting
+        !self.decoder.bytes.is_empty() || self.decoder.pasting
     }
     /// Checks that bytes queued before or during paint cannot confirm a new approval. It is one
     /// zero-wait readiness probe, never an unbounded drain or a timer guard.
@@ -188,9 +187,6 @@ impl Keys {
         mut ready: impl FnMut(bool) -> Result<bool>,
         mut read: impl FnMut(&mut [u8]) -> Result<Option<usize>>,
     ) -> Result<Option<Input>> {
-        if let Some(input) = self.retained.pop_front() {
-            return Ok(Some(input));
-        }
         loop {
             if let Some(input) = self.decoder.next(false) {
                 if self.resume {
@@ -223,21 +219,8 @@ impl Keys {
             }
         }
     }
-    /// Input collected while a snippet ran is inserted after its replacement. Plain text becomes
-    /// paste, so it never consents to an unseen question.
-    pub(crate) fn retain(&mut self, inputs: Vec<Input>) {
-        self.retained
-            .extend(inputs.into_iter().map(|input| match input {
-                Input::Key(key) if !key.control && !key.alt => match key.code {
-                    Code::Char(ch) => Input::Paste(Some(ch.to_string())),
-                    other => Input::Key(Key { code: other, ..key }),
-                },
-                other => other,
-            }));
-    }
     /// Forgets a partial sequence, as after lending the terminal.
     pub(crate) fn clear(&mut self) {
-        self.retained.clear();
         self.decoder = Decoder::default();
     }
     pub(crate) fn resume(&mut self) {
@@ -1006,15 +989,5 @@ mod tests {
         keys.decoder.push(b"\x1b");
         assert!(keys.buffered(), "a partial key still predates the paint");
         keys.clear();
-        keys.retain(vec![ki("y")]);
-        assert!(keys.buffered(), "retained snippet input is also pending");
-    }
-
-    #[test]
-    fn typing_retained_during_a_snippet_returns_as_nonconsenting_text() {
-        let mut keys = Keys::default();
-        keys.retain(vec![ki("y"), paste("more")]);
-        assert_eq!(keys.read(Duration::ZERO).unwrap(), Some(paste("y")));
-        assert_eq!(keys.read(Duration::ZERO).unwrap(), Some(paste("more")));
     }
 }

@@ -119,13 +119,10 @@ pub struct Layer {
     /// Each tool's description, in place of the one built in; lh adds the
     /// facts it knows, such as limits.
     pub tool_descriptions: Option<ToolDescriptions>,
-    /// Where Tab finds a `$name`: the first match under these entries gives a
-    /// file's text, or what it prints if the file is executable.
-    pub snippets: Option<Vec<PathBuf>>,
     /// Directories the model reads with `load` as `NAME/PATH`, wherever the
     /// shell runs; each directory in one that holds a `SKILL.md` is a skill.
     /// See Mounts below.
-    pub mounts: Option<BTreeMap<String, PathBuf>>,
+    pub mounts: Option<BTreeMap<String, Mount>>,
     /// For each tool, regexes that match a call's whole text and what each
     /// does; see Policy below. A profile's replaces the file's whole, and the
     /// file's replaces the default's, which allows every `agent` call.
@@ -168,6 +165,41 @@ pub struct Layer {
 pub trait Accepts {
     fn accepts() -> String;
 }
+/// A host directory, available to the user and, with `read`, to the model.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(from = "MountValue")]
+pub struct Mount {
+    pub dir: PathBuf,
+    pub model: ModelAccess,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelAccess {
+    #[default]
+    Read,
+    None,
+}
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum MountValue {
+    Directory(PathBuf),
+    Options {
+        dir: PathBuf,
+        #[serde(default)]
+        model: ModelAccess,
+    },
+}
+impl From<MountValue> for Mount {
+    fn from(value: MountValue) -> Self {
+        match value {
+            MountValue::Directory(dir) => Self {
+                dir,
+                model: ModelAccess::Read,
+            },
+            MountValue::Options { dir, model } => Self { dir, model },
+        }
+    }
+}
 /// The types whose phrase is fixed: one literal each, in the order the manual
 /// prints them.
 macro_rules! takes {
@@ -192,7 +224,7 @@ takes! {
     BTreeMap<String, Chain> => "KEY to actions",
     BTreeMap<String, String> => "ALIAS to COMMAND",
     BTreeMap<ServerName, McpServer> => "NAME to a server",
-    BTreeMap<String, PathBuf> => "NAME to a DIRECTORY",
+    BTreeMap<String, Mount> => "NAME to DIRECTORY or {dir: DIRECTORY, model: read | none}",
     Colors => "a [color block](#colors)",
     Cost => "a [cost block](#cost)",
     PromptCache => "a map of `short` and `long`, each 1 to 86400 seconds",
@@ -399,12 +431,11 @@ impl Layer {
             ("rules", self.rules.as_mut()),
             ("compact", self.compact.as_mut()),
             ("resume", self.resume.as_mut()),
-            ("snippets", self.snippets.as_mut()),
         ] {
             paths.into_iter().flatten().try_for_each(at(field))?;
         }
         for path in self.mounts.iter_mut().flat_map(BTreeMap::values_mut) {
-            at("mounts")(path)?;
+            at("mounts")(&mut path.dir)?;
         }
         if let Some(tools) = &mut self.tool_descriptions {
             let paths = [&mut tools.shell, &mut tools.mcp, &mut tools.agent];

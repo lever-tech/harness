@@ -156,7 +156,6 @@ fn resolved(name: &str, layer: &Layer) -> Option<String> {
         "rules" => layer.rules.as_ref().map(paths),
         "compact" => layer.compact.as_ref().map(paths),
         "resume" => layer.resume.as_ref().map(paths),
-        "snippets" => layer.snippets.as_ref().map(paths),
         "mounts" => layer
             .mounts
             .as_ref()

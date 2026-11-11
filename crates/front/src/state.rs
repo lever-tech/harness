@@ -421,9 +421,8 @@ pub enum Action {
     /// Explicit latest, distinct from stepping into the next missing interval.
     Latest,
     /// Replace the `$` word from this start to the cursor with the snippet
-    /// that word names, in at most this many bytes; `runs` when an executable
-    /// one gives what it prints.
-    Snippet(usize, String, usize, bool),
+    /// that word names, in at most this many bytes.
+    Snippet(usize, String, usize),
     /// Answer only the displayed authority question; stale answers never retry.
     Answer {
         run: u64,
@@ -3049,7 +3048,9 @@ impl Core {
                     let mut shown = Call::unread(call.id.clone(), now);
                     match call.tool(true, true, true) {
                         Ok(Tool::Shell(a)) => {
-                            shown.command = a.command;
+                            shown.command = a.command.unwrap_or_else(|| {
+                                format!("load {:?}", a.load.as_deref().unwrap_or_default())
+                            });
                             (shown.load, shown.store, shown.view) = (a.load, a.store, a.view);
                         }
                         Ok(Tool::Mcp(a)) => {

@@ -1,14 +1,10 @@
-//! `$` snippets for the prompt: the word before the cursor, replaced on Tab by a
-//! file's text. A name is the first match under the config's `snippets` entries,
-//! and one that is executable gives what it prints. A path starts with `/`, `~/`,
-//! or `./`, and only ever gives its text: a file anyone could leave there never runs.
+//! `$` words insert file text from mounts, or an explicit `/`, `~/`, `./` path.
 use super::state::Host;
 use lh_core::error::{Error, Result};
 use lh_host::file;
 use std::path::{Path, PathBuf};
 
-/// Caps the matching children examined per directory entry and the names listed when several match;
-/// both bound one Tab.
+/// Caps matching entries examined across mounts and the distinct names listed.
 const SCAN_LIMIT: usize = 256;
 const LIST_LIMIT: usize = 64;
 
@@ -17,7 +13,6 @@ const LIST_LIMIT: usize = 64;
 pub(crate) enum Found {
     One {
         path: PathBuf,
-        runs: bool,
     },
     Many,
     /// This Tab only completes the spelling; it never reads or executes the file.
@@ -27,7 +22,7 @@ pub(crate) enum Found {
 pub(crate) fn complete(rest: &str, host: &Host) -> Result<Option<Found>> {
     if let Some(path) = path(rest, host)? {
         if path.is_file() {
-            return Ok(Some(Found::One { path, runs: false }));
+            return Ok(Some(Found::One { path }));
         }
         let mut found = matching(rest, host);
         return Ok(match found.len() {
@@ -36,12 +31,9 @@ pub(crate) fn complete(rest: &str, host: &Host) -> Result<Option<Found>> {
             _ => Some(Found::Many),
         });
     }
-    let mut found = candidates(rest, &host.snippets);
+    let mut found = candidates(rest, &host.mounts);
     if let Some((_, path)) = found.iter().find(|(name, _)| name == rest) {
-        return Ok(Some(Found::One {
-            path: path.clone(),
-            runs: true,
-        }));
+        return Ok(Some(Found::One { path: path.clone() }));
     }
     Ok(match found.len() {
         0 => None,
@@ -52,7 +44,7 @@ pub(crate) fn complete(rest: &str, host: &Host) -> Result<Option<Found>> {
 /// Lists the bounded choices a name or a literal path prefix matches.
 pub(crate) fn matching(rest: &str, host: &Host) -> Vec<(String, PathBuf)> {
     let Ok(Some(path)) = path(rest, host) else {
-        return candidates(rest, &host.snippets);
+        return candidates(rest, &host.mounts);
     };
     let Some(parent) = path.parent() else {
         return Vec::new();
@@ -63,6 +55,7 @@ pub(crate) fn matching(rest: &str, host: &Host) -> Vec<(String, PathBuf)> {
         return Vec::new();
     };
     let mut out: Vec<_> = entries
+        .take(lh_host::mounts::ENTRY_LIMIT)
         .flatten()
         .filter_map(|entry| {
             let name = entry.file_name().into_string().ok()?;
@@ -102,51 +95,46 @@ pub(crate) fn path(rest: &str, host: &Host) -> Result<Option<PathBuf>> {
 }
 
 fn candidates(prefix: &str, entries: &[PathBuf]) -> Vec<(String, PathBuf)> {
-    for entry in entries {
-        let mut found: Vec<(String, PathBuf)> = Vec::new();
-        if entry.is_dir() {
-            let Ok(children) = std::fs::read_dir(entry) else {
-                continue;
-            };
-            let matching = children.flatten().filter(|child| {
-                let name = child.file_name();
-                let name = name.to_string_lossy();
-                !name.starts_with('.') && name.starts_with(prefix)
-            });
-            for child in matching.take(SCAN_LIMIT) {
-                let name = child.file_name().to_string_lossy().into_owned();
-                let path = child.path();
-                if path.is_file() {
-                    found.push((name, path));
-                }
-            }
-        } else if entry.is_file()
-            && let Some(name) = entry.file_name().and_then(|name| name.to_str())
-            && name.starts_with(prefix)
-        {
-            found.push((name.to_owned(), entry.clone()));
-        }
-        if found.is_empty() {
-            continue;
-        }
-        found.sort();
-        found.truncate(LIST_LIMIT);
-        return found;
-    }
-    Vec::new()
+    choices(
+        prefix,
+        entries
+            .iter()
+            .filter_map(|root| std::fs::read_dir(root).ok())
+            .map(|children| {
+                children
+                    .take(lh_host::mounts::ENTRY_LIMIT)
+                    .flatten()
+                    .map(|child| {
+                        (
+                            child.file_name().to_string_lossy().into_owned(),
+                            child.path(),
+                        )
+                    })
+            }),
+    )
+}
+
+/// Bound each mount's traversal, then matching and collection across all mounts.
+fn choices<I: Iterator<Item = (String, PathBuf)>>(
+    prefix: &str,
+    mounts: impl Iterator<Item = I>,
+) -> Vec<(String, PathBuf)> {
+    let mut found: Vec<_> = mounts
+        .flat_map(|entries| entries.take(lh_host::mounts::ENTRY_LIMIT))
+        .filter(|(name, _)| !name.starts_with('.') && name.starts_with(prefix))
+        .take(SCAN_LIMIT)
+        .filter_map(|(name, path)| Some((name, lh_host::mounts::entry(&path)?)))
+        .collect();
+    // Stable by name: duplicate names keep the first mount's file.
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    found.dedup_by(|a, b| a.0 == b.0);
+    found.truncate(LIST_LIMIT);
+    found
 }
 
 /// Fails on empty text, which would take the word it replaces with it.
-pub(crate) fn text(
-    path: &Path,
-    room: usize,
-    runs: bool,
-    run: impl FnOnce() -> Result<Vec<u8>>,
-) -> Result<String> {
-    let bytes = match runs && file::executable(path) {
-        true => run()?,
-        false => file::read(path, room)?.into_bytes(),
-    };
+pub(crate) fn text(path: &Path, room: usize) -> Result<String> {
+    let bytes = file::read(path, room)?.into_bytes();
     let text = String::from_utf8(bytes).map_err(|_| Error::new("InvalidUtf8"))?;
     let text = text.trim_end_matches(['\n', '\r']);
     if text.is_empty() {
@@ -163,7 +151,7 @@ mod tests {
 
     fn meta(dir: &Path) -> Host {
         Host {
-            snippets: vec![dir.to_path_buf()],
+            mounts: vec![dir.to_path_buf()],
             cwd: dir.to_path_buf(),
             home: Some(dir.to_path_buf()),
             ..Host::default()
@@ -171,13 +159,13 @@ mod tests {
     }
     fn inserted(rest: &str, room: usize, host: &Host) -> Result<String> {
         match complete(rest, host)? {
-            Some(Found::One { path, runs }) => text(&path, room, runs, || Ok(b"ran\n".to_vec())),
+            Some(Found::One { path }) => text(&path, room),
             _ => panic!("expected one file"),
         }
     }
     fn listed(rest: &str, host: &Host) -> Vec<String> {
         assert!(matches!(complete(rest, host), Ok(Some(Found::Many))));
-        let found = candidates(rest, &host.snippets);
+        let found = candidates(rest, &host.mounts);
         found.into_iter().map(|(name, _)| name).collect()
     }
 
@@ -200,7 +188,7 @@ mod tests {
         assert!(
             matches!(complete("to", &meta).unwrap(), Some(Found::Prefix(word)) if word == "tool")
         );
-        assert_eq!(inserted("tool", 100, &meta).unwrap(), "ran");
+        assert_eq!(inserted("tool", 100, &meta).unwrap(), "#!/bin/sh");
         assert_eq!(listed("review", &meta), ["review.md", "review.txt"]);
         assert_eq!(
             listed("", &meta),
@@ -255,25 +243,83 @@ mod tests {
     }
 
     #[test]
-    fn an_entry_may_be_one_file_and_an_earlier_entry_wins() {
+    fn mounts_are_searched_in_order_and_skill_directories_resolve() {
         let tmp = tempdir();
-        std::fs::write(tmp.path().join("stand.md"), "stand").unwrap();
         let other = tempdir();
-        std::fs::write(other.path().join("stand.md"), "second").unwrap();
-        let meta = Host {
-            snippets: vec![other.path().to_path_buf(), tmp.path().join("stand.md")],
+        std::fs::create_dir(tmp.path().join("review")).unwrap();
+        std::fs::write(tmp.path().join("review/SKILL.md"), "review it").unwrap();
+        std::fs::create_dir(tmp.path().join("empty-dir")).unwrap();
+        std::fs::write(other.path().join("review"), "other").unwrap();
+        let host = Host {
+            mounts: vec![tmp.path().into(), other.path().into()],
             ..meta(tmp.path())
         };
-        // The earlier entry wins the name, so the plain file entry beside it
-        // only answers when nothing before it matches.
-        assert!(
-            matches!(complete("sta", &meta).unwrap(), Some(Found::Prefix(word)) if word == "stand.md")
-        );
-        assert_eq!(inserted("stand.md", 100, &meta).unwrap(), "second");
-        let only_file = Host {
-            snippets: vec![tmp.path().join("stand.md")],
-            ..meta
+        assert_eq!(inserted("review", 100, &host).unwrap(), "review it");
+        assert!(complete("empty-dir", &host).unwrap().is_none());
+        let reversed = Host {
+            mounts: host.mounts.iter().rev().cloned().collect(),
+            ..host
         };
-        assert_eq!(inserted("stand.md", 100, &only_file).unwrap(), "stand");
+        assert_eq!(inserted("review", 100, &reversed).unwrap(), "other");
+    }
+
+    #[test]
+    fn exact_matches_and_bare_completion_span_mounts() {
+        let tmp = tempdir();
+        for name in ["a", "b"] {
+            std::fs::create_dir(tmp.path().join(name)).unwrap();
+        }
+        for (name, text) in [
+            ("a/review-old", "old"),
+            ("a/duplicate", "first"),
+            ("b/review", "exact"),
+            ("b/duplicate", "second"),
+        ] {
+            std::fs::write(tmp.path().join(name), text).unwrap();
+        }
+        let host = Host {
+            mounts: vec![tmp.path().join("a"), tmp.path().join("b")],
+            ..meta(tmp.path())
+        };
+        assert_eq!(inserted("review", 100, &host).unwrap(), "exact");
+        assert_eq!(inserted("duplicate", 100, &host).unwrap(), "first");
+        assert_eq!(listed("", &host), ["duplicate", "review", "review-old"]);
+        assert_eq!(listed("rev", &host), ["review", "review-old"]);
+    }
+
+    #[test]
+    fn mount_traversal_and_candidate_scans_are_bounded() {
+        let tmp = tempdir();
+        let plain = tmp.path().join("plain");
+        std::fs::write(&plain, "x").unwrap();
+        let absent = tmp.path().join("absent");
+        // Metadata resolution is bounded even when each matching entry is unusable.
+        let entries = (0..SCAN_LIMIT)
+            .map(|n| (format!("c{n}"), absent.clone()))
+            .chain(std::iter::once(("chosen".into(), plain.clone())));
+        assert!(choices("c", std::iter::once(entries)).is_empty());
+        // Traversal is bounded even when none of the examined names matches.
+        let entries = (0..lh_host::mounts::ENTRY_LIMIT)
+            .map(|n| (format!("x{n}"), absent.clone()))
+            .chain(std::iter::once(("chosen".into(), plain.clone())));
+        assert!(choices("c", std::iter::once(entries)).is_empty());
+        let entries = (0..SCAN_LIMIT).map(|n| (format!("c{n:03}"), plain.clone()));
+        assert_eq!(choices("c", std::iter::once(entries)).len(), LIST_LIMIT);
+        let entries = (0..SCAN_LIMIT - 1)
+            .map(|n| (format!("c{n}"), absent.clone()))
+            .chain(std::iter::once(("chosen".into(), plain)));
+        assert_eq!(choices("c", std::iter::once(entries)).len(), 1);
+        // Both budgets apply to the combined list, not once per mount.
+        let first: Vec<_> = (0..SCAN_LIMIT)
+            .map(|n| (format!("c{n:03}"), absent.clone()))
+            .collect();
+        let second = vec![("chosen".into(), tmp.path().join("plain"))];
+        assert!(choices("c", [first, second].into_iter().map(Vec::into_iter)).is_empty());
+        let roots = (0..2).map(|root| {
+            (0..LIST_LIMIT)
+                .map(|n| (format!("c{root}-{n:03}"), tmp.path().join("plain")))
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(choices("c", roots.map(Vec::into_iter)).len(), LIST_LIMIT);
     }
 }

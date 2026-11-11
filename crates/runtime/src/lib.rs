@@ -49,7 +49,9 @@ pub fn question(
                 .unwrap_or_default();
             // Where it runs is part of what is approved.
             (
-                call.command.clone(),
+                call.command.clone().unwrap_or_else(|| {
+                    format!("load {:?}", call.load.as_deref().unwrap_or_default())
+                }),
                 format!(
                     "via {} · timeout {}s{load}{}",
                     call.shell.line(),
@@ -487,7 +489,7 @@ mod tests {
     fn question_is_complete_raw_presentation_and_shows_the_launcher() {
         let request = Request::Shell(ShellCall {
             tool_call_id: "call-1".into(),
-            command: "printf '\u{1b}'\nsecond line".into(),
+            command: Some("printf '\u{1b}'\nsecond line".into()),
             shell: Argv {
                 program: "/usr/bin/ssh".into(),
                 args: vec!["-T".into(), "box 1".into()],

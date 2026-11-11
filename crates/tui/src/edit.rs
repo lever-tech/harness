@@ -180,7 +180,7 @@ fn text_blocks(n: usize, message: &Message) -> Vec<Block> {
                     |_| String::new(),
                     |shell| {
                         args.remove("command");
-                        shell.command
+                        shell.command.unwrap_or_default()
                     },
                 );
                 blocks.push(Block {
@@ -732,7 +732,9 @@ impl Builder<'_> {
                 args.insert("prompt".into(), block.text.clone().into());
             }
         } else {
-            args.insert("command".into(), block.text.clone().into());
+            if !block.text.is_empty() {
+                args.insert("command".into(), block.text.clone().into());
+            }
         }
         call.function.arguments = Value::Object(args).to_string();
         let name = block.kind.name();

@@ -276,9 +276,12 @@ impl SyntheticHost {
     fn effect(&mut self, request: &Request) -> Result<String> {
         match request {
             Request::Shell(call) => {
-                self.effects.push(format!("shell:{}", call.command));
+                self.effects.push(format!(
+                    "shell:{}",
+                    call.command.as_deref().unwrap_or("load")
+                ));
                 // These are explicit fixture effects, never a shell interpreter.
-                match call.command.as_str() {
+                match call.command.as_deref().unwrap_or("load") {
                     "touch effect && printf made" => {
                         self.files.insert("effect".into(), String::new());
                         Ok("made".into())

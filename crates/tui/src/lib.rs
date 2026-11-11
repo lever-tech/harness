@@ -44,7 +44,9 @@ use lh_host::{
     session,
 };
 
-use input::{Code, Input, Key};
+#[cfg(test)]
+use input::Key;
+use input::{Code, Input};
 #[cfg(test)]
 use lh_core::record::Entry;
 use lh_core::{command::Command, error::Class};
@@ -115,12 +117,6 @@ fn backfilled(
     }
     Ok(Some((at, rows)))
 }
-/// Stops a running snippet.
-const CTRL_C: Key = Key {
-    control: true,
-    ..Key::new(Code::Char('c'))
-};
-
 use lh_host::client::FrameDraft as Reframe;
 
 struct Opened {
@@ -403,7 +399,13 @@ impl<'a> Ui<'a> {
             None,
         );
         let host = Host {
-            snippets: self.cfg.ui.snippets.clone(),
+            mounts: self
+                .cfg
+                .file
+                .mounts
+                .values()
+                .map(|mount| mount.dir.clone())
+                .collect(),
             // Local files a prompt names resolve against lh's own directory, the one a
             // spawned command inherits.
             cwd: std::env::current_dir().unwrap_or_default(),
@@ -757,12 +759,10 @@ impl<'a> Ui<'a> {
                     self.state.fail(&error);
                 }
             }
-            Action::Snippet(start, word, room, runs) => {
+            Action::Snippet(start, word, room) => {
                 // The word is the core's; the file it names is this host's.
                 let text = match snippet::complete(&word, &self.state.host) {
-                    Ok(Some(snippet::Found::One { path, .. })) => {
-                        snippet::text(&path, room, runs, || self.output(&path, room, term))
-                    }
+                    Ok(Some(snippet::Found::One { path, .. })) => snippet::text(&path, room),
                     Ok(_) => Err(Error::new(Error::FILE_NOT_FOUND)),
                     Err(error) => Err(error),
                 };
@@ -786,55 +786,6 @@ impl<'a> Ui<'a> {
             Action::Quit => return Ok(true),
         }
         Ok(false)
-    }
-    /// Returns what the executable snippet at `path` prints: it runs locally, never
-    /// through the session's shell, in lh's own directory with the commands' variables
-    /// and time limit. A turn goes on meanwhile, and Ctrl-C stops it.
-    fn output(&mut self, path: &Path, limit: usize, term: &mut Terminal) -> Result<Vec<u8>> {
-        let cfg = self.cfg.clone();
-        let (flag, clock) = (&cancel::Flag::new(false), self.clock.clone());
-        self.state.message = "running the snippet; Ctrl-C stops it".into();
-        term.draw(&mut self.state)?;
-        std::thread::scope(|scope| {
-            let run = scope.spawn(move || view::snippet(&cfg, path, limit, flag, &clock));
-            let mut fault = None;
-            let mut retained = Vec::new();
-            let mut retained_bytes = 0;
-            while !run.is_finished() {
-                if fault.is_none()
-                    && let Err(error) = self.follow_lent()
-                {
-                    fault = Some(error);
-                }
-                let stop = match term.keys.read(Duration::ZERO) {
-                    Ok(Some(Input::Key(key))) if key == CTRL_C => true,
-                    Ok(Some(input)) => {
-                        retained_bytes += match &input {
-                            Input::Paste(Some(text)) => text.len(),
-                            _ => 8,
-                        };
-                        if retained_bytes <= lh_front::prompt::INPUT_LIMIT {
-                            retained.push(input);
-                            false
-                        } else {
-                            fault = Some(Error::new("InputLimit"));
-                            true
-                        }
-                    }
-                    Ok(None) => false,
-                    Err(error) => {
-                        fault = Some(error);
-                        true
-                    }
-                };
-                if stop || fault.is_some() || cancel::check(&cancel::CANCELLED).is_err() {
-                    flag.store(true, std::sync::atomic::Ordering::Relaxed);
-                }
-            }
-            let output = run.join().unwrap_or(Err(Error::new("SnippetFailed")));
-            term.keys.retain(retained);
-            fault.map_or(output, Err)
-        })
     }
     /// Waits a little for the reader and folds what it posted, with nothing painted. It is
     /// false when there is no reader to wait for.
@@ -4161,7 +4112,7 @@ mod physical_acceptance {
         let encode = |record| [serde_json::to_vec(&record).unwrap(), b"\n".to_vec()].concat();
         let mut append = |bytes: &[u8]| file.write_all(bytes).unwrap();
         let head = [
-            json!({"type":"session","version":16,"shell":["/bin/sh","-c"],"created_ms":1}),
+            json!({"type":"session","version":lh_host::session::VERSION,"shell":["/bin/sh","-c"],"created_ms":1}),
             json!({"type":"frame","endpoint":endpoint,"wire":"chat_completions",
                 "model":"fixture","instructions":"private","tools":[]}),
             json!({"type":"settings","profile":"fixture"}),

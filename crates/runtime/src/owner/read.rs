@@ -613,7 +613,9 @@ fn current(h: &History) -> Option<String> {
     let call = pending_call(h)?;
     use lh_core::conversation::Tool;
     let text = match call.tool(true, true, true) {
-        Ok(Tool::Shell(a)) => a.command,
+        Ok(Tool::Shell(a)) => a
+            .command
+            .unwrap_or_else(|| format!("load {:?}", a.load.unwrap_or_default())),
         Ok(Tool::Mcp(a)) => lh_core::conversation::mcp_text(&a),
         Ok(Tool::Agent(a)) => lh_core::conversation::agent_text(&a.action),
         Err(_) => call.function.name.clone(),
@@ -733,7 +735,9 @@ mod tests {
             bytes += line.len() as u64 + 1;
             (start, bytes)
         };
-        append(json!({"type":"session","version":16,"shell":["/bin/sh","-c"],"created_ms":7}));
+        append(
+            json!({"type":"session","version":lh_host::session::VERSION,"shell":["/bin/sh","-c"],"created_ms":7}),
+        );
         append(
             json!({"type":"frame","endpoint":"http://127.0.0.1:1/model", "wire":"chat_completions",
             "model":"fixture","instructions":"private instructions", "tools":[],

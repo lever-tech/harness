@@ -47,7 +47,7 @@ left, right, home, end, backspace, delete  move and edit
 ctrl-w, ctrl-u  delete a word, or to the line's start
 ctrl-a, ctrl-e  jump to the line's start or end
 typing /  list the commands, filtered as you type
-tab  complete a / command or $ snippet, or list them
+tab  complete a / command or $ mount entry, or list them
 in a list  typing filters, up and down move, enter picks, tab fills in, esc closes
 left, right  in the session list, fold or unfold a session's children
 commands

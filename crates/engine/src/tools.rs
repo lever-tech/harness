@@ -158,7 +158,12 @@ impl Engine {
                 let shell = host.shell();
                 // A leading dash would be an option of the shell's own,
                 // unless its argv ends in `--`.
-                if args.command.starts_with('-') && !shell.takes_dash() {
+                if args
+                    .command
+                    .as_deref()
+                    .is_some_and(|command| command.starts_with('-'))
+                    && !shell.takes_dash()
+                {
                     return Err("a command must not start with \"-\": the program \
                                 that runs it would read it as an option"
                         .into());
@@ -269,7 +274,7 @@ impl Engine {
     }
     fn policy_record(request: &Request, decided: &Decided) -> Record {
         let (command, mcp, agent) = match request {
-            Request::Shell(call) => (Some(call.command.clone()), None, None),
+            Request::Shell(call) => (call.command.clone(), None, None),
             Request::Mcp(call) => (
                 None,
                 Some(McpRecord {
@@ -386,16 +391,32 @@ impl Engine {
                 ..Decided::default()
             };
         }
+        // A direct read reaches only declared readable mounts or this session's data.
+        // Opening and visibility checks stay in the host; regexes and programs see no read.
+        if matches!(request, Request::Shell(call) if call.command.is_none()) {
+            return Decided {
+                decision: Some(Action::Allow),
+                ..Decided::default()
+            };
+        }
         let policy = &self.settings.file.policy;
         let (tool, text, rules) = match request {
             // Stdin is part of what runs: a rule sees it as a redirect, which
             // the safe class excludes, so the call asks.
             Request::Shell(call) => match &call.load {
                 Some(load) => {
-                    let text = format!("{} < {:?}", call.command, load);
+                    let text = format!(
+                        "{} < {:?}",
+                        call.command.as_deref().expect("command policy"),
+                        load
+                    );
                     ("shell", text, &policy.shell)
                 }
-                None => ("shell", call.command.clone(), &policy.shell),
+                None => (
+                    "shell",
+                    call.command.clone().expect("command policy"),
+                    &policy.shell,
+                ),
             },
             // A call carries its tool and arguments, and the rules decide it;
             // arguments a stored output holds are a redirect, as for a
