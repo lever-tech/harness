@@ -1117,7 +1117,7 @@ mod recorded_tests {
             {"type":"started","at_ms":7},
             merged(json!({"type":"attempt"}), attempt()),
             {"type":"trace","build":{"version":"0.0.0","revision":null,"dirty":null},"cost":null,
-                "retry_max":4,"idle_timeout_s":120,"command_timeout_s":120,"command_output_bytes":65536,
+                "retry_budget_s":4,"idle_timeout_s":120,"command_timeout_s":120,"command_output_bytes":65536,
                 "max_running_agents":4,"compact_threshold":null,
                 "origin":{"turn":0,"tool_call_id":SECRET,"parent_bytes":1}},
             {"type":"child","name":"kid","profile":SECRET},

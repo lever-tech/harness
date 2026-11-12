@@ -425,7 +425,7 @@ fn documents(path: &Path) -> Result<Vec<Document>> {
 mod tests {
     use super::*;
     use lh_config::settings::frame;
-    use lh_config::{layer::PromptCache, settings::RETRY_MAX};
+    use lh_config::{layer::PromptCache, settings::RETRY_BUDGET_S};
     use lh_core::{
         json::Int,
         warming,
@@ -843,7 +843,7 @@ mod tests {
         snapshot.source = format!("{body}retry_max: 0\nidle_timeout_s: 1\n");
         let variables = Arc::new(Variables::new(Vec::new()));
         let restored = Config::restore(&path, "a", snapshot, variables).unwrap();
-        assert_eq!(restored.file.retry_max, RETRY_MAX);
+        assert_eq!(restored.file.retry_budget_s, RETRY_BUDGET_S);
     }
 
     #[test]

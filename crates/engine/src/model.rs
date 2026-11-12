@@ -20,10 +20,11 @@ use lh_core::{
 };
 use std::{sync::Arc, time::Duration};
 
-/// The first retry's delay, which each further one doubles up to the
-/// ceiling. A provider's longer wait than the ceiling fails at once.
+/// Backoff doubles from this base; jitter stays below the ceiling.
+/// Retry-After may exceed the ceiling when the elapsed budget permits.
 pub const RETRY_BASE: Duration = Duration::from_millis(500);
-pub const RETRY_CEILING: Duration = Duration::from_secs(8);
+pub const RETRY_CEILING: Duration = Duration::from_secs(60);
+pub const MAX_ATTEMPTS: u32 = 64;
 
 /// A request body, built once for all attempts that send it.
 pub struct Body {
@@ -75,8 +76,8 @@ pub struct Exchange {
 }
 
 impl Engine {
-    /// One model call: up to `retry_max + 1` attempts, plus one after a 401
-    /// with the credential renewed. After a broken stream the text so far is
+    /// One model call within an elapsed retry budget and a finite attempt bound.
+    /// A single credential renewal after a 401 shares those bounds. After a broken stream the text so far is
     /// recorded as an assistant message, so the next attempt continues from
     /// what the user saw; otherwise every attempt sends the same body. Claude
     /// takes no reply to continue, so there a retry drops that text. A failure
@@ -103,7 +104,10 @@ impl Engine {
         let mut body = self
             .request(host, &frame, context)
             .inspect_err(|_| run.request_failed = true)?;
-        let (mut attempt, mut retries, mut renewed) = (0, 0, false);
+        let (mut attempt, mut renewed) = (0, false);
+        let began = host.now();
+        let budget_ms = u64::from(self.settings.file.retry_budget_s) * 1000;
+        let limit = attempt_limit(self.settings.file.retry_budget_s);
         loop {
             run.boundary(host, Boundary::Step)?;
             host.observe(Event::Requested)?;
@@ -150,16 +154,23 @@ impl Engine {
             // A short-lived key may have expired since the run began.
             let renew =
                 status == 401 && !renewed && self.settings.profile.api_key_command.is_some();
-            // The provider's wait counts, unless it is longer than the
-            // longest retry delay: then the request fails now, with the wait
-            // in its error.
+            let renew = renew && budget_ms > 0;
             let wait = retry_after.unwrap_or_default();
-            let retryable =
-                (result.as_ref()).is_err_and(|e| retryable(e, status)) && wait <= RETRY_CEILING;
-            let delay = match renew {
-                true => Some(Duration::ZERO),
-                false => (retryable && retries < self.settings.file.retry_max)
-                    .then(|| backoff(retries).max(wait)),
+            let retryable = result.as_ref().is_err_and(|error| retryable(error, status));
+            let remaining = budget_ms.saturating_sub(host.now().since(began));
+            let delay = if (renew || retryable) && attempt + 1 < limit && remaining > 0 {
+                let seed = (self.digest)(
+                    format!("{}:{attempt}:{}", self.cache_key, body.sha256).as_bytes(),
+                );
+                let seed = u64::from_le_bytes(seed[..8].try_into().expect("eight digest bytes"));
+                let delay = if renew {
+                    Duration::ZERO
+                } else {
+                    jittered(attempt, seed).max(wait)
+                };
+                (delay.as_millis() < u128::from(remaining)).then_some(delay)
+            } else {
+                None
             };
             let result = result.map_err(|error| host.diagnose(error));
             let Failure { error, detail, at } = Failure::of(&result);
@@ -238,8 +249,10 @@ impl Engine {
             if renew {
                 renew_credential(host, run).inspect_err(|_| run.request_failed = true)?;
                 renewed = true;
-            } else {
-                retries += 1;
+            }
+            if host.now().since(began) >= budget_ms {
+                run.request_failed = true;
+                return Err(error);
             }
             attempt += 1;
         }
@@ -434,21 +447,16 @@ pub fn backend_host(endpoint: &str) -> Option<String> {
 /// provider ended itself — a cap, a filter, a refusal — are final: the same
 /// request gets the same bytes.
 pub fn retryable(error: &Error, status: u16) -> bool {
-    match error.name() {
-        "LookupFailed"
-        | "ConnectFailed"
-        | "TransportFailed"
-        | "RequestTimeout"
-        | "IncompleteStream"
-        | Error::EMPTY_RESPONSE
-        | "ProviderError"
-        | "InvalidToolCall"
-        | "DuplicateToolCall"
-        | "ToolLimit" => true,
-        // Request timeout, too-early, rate limit, or any server error.
-        "HttpStatus" => matches!(status, 408 | 425 | 429 | 500..=599),
-        _ => false,
-    }
+    lh_core::diagnostic::recovery(error, status) == lh_core::diagnostic::Recovery::Transient
+}
+
+pub fn attempt_limit(budget_s: u32) -> u32 {
+    (u64::from(budget_s) * 1000 / 500 + 1).min(u64::from(MAX_ATTEMPTS)) as u32
+}
+
+pub fn jittered(attempt: u32, seed: u64) -> Duration {
+    let floor = backoff(attempt).as_millis().min(30_000) as u64;
+    Duration::from_millis(floor + seed % floor)
 }
 
 /// `base * 2^attempt` for the zero-based attempt, saturating at the ceiling.

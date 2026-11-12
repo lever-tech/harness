@@ -102,7 +102,16 @@ impl Diagnostic {
             Fact::Provider(provider) => Some(provider.clone()),
             _ => None,
         });
-        let status = provider.as_ref().map_or(0, |p| p.status);
+        let status = provider
+            .as_ref()
+            .map(|p| p.status)
+            .or_else(|| {
+                error.facts().iter().find_map(|fact| match fact {
+                    Fact::Status(status) => Some(*status),
+                    _ => None,
+                })
+            })
+            .unwrap_or(0);
         Self {
             at_unix_ms,
             recovery: recovery(error, status),

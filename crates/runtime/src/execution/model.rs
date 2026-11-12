@@ -431,12 +431,12 @@ impl Host for Turn<'_, '_, '_> {
     }
     fn drain(&mut self) -> Result<()> {
         let lane = self.lane.clone();
-        let (records, warning) = self.perform(move || {
-            lane.map_or_else(|| (Vec::new(), None), |lane| lane.finish_active())
+        let (records, failures) = self.perform(move || {
+            lane.map_or_else(|| (Vec::new(), Vec::new()), |lane| lane.finish_active())
         })?;
         self.warm_records(records);
-        if let Some(content) = warning {
-            let _ = self.report(Event::Warning { content });
+        for error in failures {
+            self.diagnose(error);
         }
         if let Some(mailbox) = self.channels.mailbox.as_mut() {
             mailbox.before_idle();
@@ -759,7 +759,7 @@ mod tests {
             })),
         );
         let mut cfg = crate::test_support::loaded(&path, None);
-        cfg.file.retry_max = 1;
+        cfg.file.retry_budget_s = 1;
         cfg.variables = Arc::new(Variables::new(vec![
             ("HOME".into(), root.into()),
             ("XDG_CONFIG_HOME".into(), root.into()),
@@ -1121,7 +1121,7 @@ mod tests {
         let peer = CodexPeer::start(vec![response.into_bytes()]);
         let mut cfg = codex_config(tmp.path(), &peer);
         cfg.profile.api_key_command = Some("printf synthetic-key".into());
-        cfg.file.retry_max = 0;
+        cfg.file.retry_budget_s = 0;
         let path = tmp.path().join("session");
         in_turn(&cfg, &path, |engine, run, turn| {
             let error = engine.call(turn, run).unwrap_err();

@@ -187,6 +187,16 @@ impl<'a, 'b: 'scope, 'scope> Turn<'a, 'b, 'scope> {
                 .map(|name| Error::new(lh_core::error::intern(name).unwrap_or("ToolFailed")))
         });
         let error = failure.map(|error| {
+            // Generated failure explanations, never captured tool output.
+            let error = if matches!(error.name(), "UnknownTool" | "ServerFailed") {
+                let cause = message.content.as_deref().unwrap_or_default();
+                error.with(lh_core::error::Fact::Detail(
+                    "cause",
+                    lh_core::diagnostic::line(cause, 1024),
+                ))
+            } else {
+                error
+            };
             let summary =
                 lh_core::diagnostic::Diagnostic::of(&error, self.clock.wall_ms()).summary();
             message.content = Some(format!(

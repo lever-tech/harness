@@ -215,14 +215,10 @@ struct Expected<'a> {
     key: usize,
 }
 
-/// What each request should log and send, and the exit code, by the retry
-/// rules: a retryable fault repeats the request up to `retry_max` times after
-/// 500 ms doubling to at most 8 s, or the provider's longer wait if that is
-/// within 8 s; the first 401 repeats it at once with a new key, and a
-/// call starts a new request with its own retries.
-fn predict(faults: &[Fault], retry_max: u64) -> (Vec<Expected<'static>>, i32) {
-    let (base, ceiling) = (500, 8_000);
-    let (mut retries, mut renewed, mut key) = (0, false, 0);
+/// A one-second budget permits one 500..999 ms retry, or an immediate
+/// credential renewal. A stalled request spends that budget itself.
+fn predict(faults: &[Fault], _: u64) -> (Vec<Expected<'static>>, i32) {
+    let (mut attempt, mut renewed, mut key) = (0, false, 0);
     let mut attempts = Vec::new();
     for fault in faults {
         let wait = match *fault {
@@ -231,27 +227,30 @@ fn predict(faults: &[Fault], retry_max: u64) -> (Vec<Expected<'static>>, i32) {
         };
         let (status, error, retryable) = match *fault {
             Answer | Call => (Some(200), Some(None), false),
-            Status(status, _, _) => {
-                let retryable = matches!(status, 408 | 425 | 429 | 500..=599) && wait <= ceiling;
-                let error = match status {
-                    200 => "NotEventStream",
-                    _ => "HttpStatus",
-                };
-                (Some(status), Some(Some(error)), retryable)
-            }
-            Drop | Cut | Stall => (None, None, true),
+            Status(status, _, _) => (
+                Some(status),
+                Some(Some(if status == 200 {
+                    "NotEventStream"
+                } else {
+                    "HttpStatus"
+                })),
+                matches!(status, 408 | 425 | 429 | 500..=599),
+            ),
+            Drop | Cut => (None, None, true),
+            Stall => (None, None, false),
             Empty => (Some(200), Some(Some("EmptyResponse")), true),
-            BadCalls => (Some(200), None, true),
-            Streamed => (Some(200), Some(Some("ProviderError")), true),
-            Garbage => (Some(200), None, false),
+            BadCalls | Garbage => (Some(200), None, false),
+            Streamed => (Some(200), Some(Some("ProviderError")), false),
             Capped => (Some(200), Some(Some("IncompleteResponse")), false),
             Refused => (Some(200), Some(Some("ProviderRefusal")), false),
         };
         let renew = matches!(fault, Status(401, ..)) && !renewed;
-        let retry_ms = match fault {
-            _ if renew => Some(0),
-            _ if retryable && retries < retry_max => Some((base << retries).min(ceiling).max(wait)),
-            _ => None,
+        let retry_ms = if renew {
+            Some(0)
+        } else if retryable && attempt == 0 && wait == 0 {
+            Some(500)
+        } else {
+            None
         };
         attempts.push(Expected {
             status,
@@ -261,9 +260,16 @@ fn predict(faults: &[Fault], retry_max: u64) -> (Vec<Expected<'static>>, i32) {
         });
         match fault {
             Answer => return (attempts, 0),
-            Call => (retries, renewed) = (0, false),
-            _ if renew => (renewed, key) = (true, key + 1),
-            _ if retry_ms.is_some() => retries += 1,
+            Call => {
+                attempt = 0;
+                renewed = false;
+            }
+            _ if renew => {
+                renewed = true;
+                key += 1;
+                attempt += 1;
+            }
+            _ if retry_ms.is_some() => attempt += 1,
             _ => return (attempts, 1),
         }
     }
@@ -301,7 +307,7 @@ fn random_provider_faults_end_as_the_retry_rules_say() {
     let seen = Mutex::new(BTreeSet::new());
     fuzz_parallel!(28, |rng| {
         let wire = *rng.pick(&["chat_completions", "openai_responses", "anthropic_messages"]);
-        let retry_max = ::lh_config::settings::RETRY_MAX.into();
+        let retry_budget_s = 1;
         let mut calls = 0;
         let mut faults: Vec<Fault> = (0..64)
             .map(|_| match Fault::random(rng) {
@@ -312,7 +318,7 @@ fn random_provider_faults_end_as_the_retry_rules_say() {
                 }
             })
             .collect();
-        let (expected, code) = predict(&faults, retry_max);
+        let (expected, code) = predict(&faults, retry_budget_s);
         let count = expected.len();
         // One more request: the next run, which continues the session.
         faults[count] = Answer;
@@ -332,7 +338,7 @@ fn random_provider_faults_end_as_the_retry_rules_say() {
             })
             .collect();
         let table = json!({"wire": wire, "replies": replies,
-            "config": {"policy":{"shell":{"printf( .*)?":"allow"}}},
+            "config": {"retry_budget_s":1, "policy":{"shell":{"printf( .*)?":"allow"}}},
             "steps": [{"run": "fault"}, {"run": "again", "exit": 0}]});
         let played = scenario::play(wire, &table);
         let (first, again) = (&played.outputs[0], &played.outputs[1]);
@@ -340,7 +346,7 @@ fn random_provider_faults_end_as_the_retry_rules_say() {
         let requests = &played.requests;
         let stdout = String::from_utf8_lossy(&first.stdout);
         let context = format!(
-            "{wire} retry {retry_max} {:?}: {}{stdout}",
+            "{wire} retry {retry_budget_s} {:?}: {}{stdout}",
             &faults[..count],
             String::from_utf8_lossy(&first.stderr),
         );
@@ -391,7 +397,14 @@ fn random_provider_faults_end_as_the_retry_rules_say() {
             let logged = Expected {
                 status: expected.status.and(status),
                 error: expected.error.and(Some(error)),
-                retry_ms: attempt["retry_ms"].as_u64(),
+                retry_ms: attempt["retry_ms"].as_u64().map(|ms| {
+                    if ms != 0 {
+                        assert!((500..1000).contains(&ms), "{context}");
+                        500
+                    } else {
+                        0
+                    }
+                }),
                 key: key(&requests[n]),
             };
             assert_eq!(logged, *expected, "attempt {n}: {context}");
@@ -405,8 +418,12 @@ fn random_provider_faults_end_as_the_retry_rules_say() {
             // stream cut. The detail's parts are whole, so req-1 is not req-10.
             if let Status(..) | Cut = faults[n] {
                 let detail = attempt["detail"].as_str().unwrap();
-                let id = format!("request id req-{n}");
-                assert!(detail.split(" · ").any(|part| part == id), "{detail}");
+                let diagnostic = kind("diagnostic")
+                    .into_iter()
+                    .find(|record| record["provider"]["request_id"] == format!("req-{n}"))
+                    .expect("durable request identity");
+                assert_eq!(diagnostic["provider"]["status"], attempt["http_status"]);
+                assert!(detail.contains(&format!("request req-{n}")), "{detail}");
             }
             if let Status(status, _, wait) = faults[n] {
                 let detail = attempt["detail"].as_str().unwrap();
@@ -424,19 +441,21 @@ fn random_provider_faults_end_as_the_retry_rules_say() {
                 assert_eq!(x.body == y.body, a["body_sha256"] == b["body_sha256"]);
             }
         }
-        let said = |fault: &Fault| match *fault {
-            Status(status, true, _) => Some(format!("provider {status}: fault said this")),
-            Streamed => Some("provider: fault said this".into()),
-            _ => None,
-        };
-        let warnings: Vec<_> = kind("warning")
-            .into_iter()
-            .filter_map(|w| w["content"].as_str().filter(|w| w.starts_with("provider")))
-            .collect();
-        let said: Vec<_> = faults[..count].iter().filter_map(said).collect();
-        assert_eq!(warnings, said, "{context}");
-        // The session log holds the same attempts, and never a key, the
-        // provider's words, or text from a reply that failed for good.
+        let explained = faults[..count]
+            .iter()
+            .filter(|fault| matches!(fault, Status(_, true, _) | Streamed))
+            .count();
+        let diagnostics = kind("diagnostic");
+        assert_eq!(
+            diagnostics
+                .iter()
+                .filter(|record| { record["provider"]["message"] == "fault said this" })
+                .count(),
+            explained,
+            "{context}"
+        );
+        // Attempts and bounded explanations are durable, but keys and discarded
+        // response payloads never are.
         let log = &played.log;
         let logged: Vec<_> = log
             .iter()
@@ -449,7 +468,7 @@ fn random_provider_faults_end_as_the_retry_rules_say() {
             |bytes: &[u8], text: &str| bytes.windows(text.len()).any(|w| w == text.as_bytes());
         assert!(!outputs.iter().any(|bytes| has(bytes, KEY)), "{context}");
         for file in files(&tmp.path().join("session")) {
-            for secret in [KEY, "fault said", LOST] {
+            for secret in [KEY, LOST] {
                 assert!(!has(&file, secret), "{secret}: {context}");
             }
         }

@@ -840,3 +840,24 @@ fn compaction_policy_is_one_bounded_value_with_opt_in_variants() {
         );
     }
 }
+
+#[test]
+fn retry_budget_defaults_to_five_minutes_and_has_explicit_bounds() {
+    assert_eq!(ok(json!({})).file.retry_budget_s, 300);
+    for seconds in [0, 1, 300, 1800] {
+        assert_eq!(
+            top(json!({"retry_budget_s": seconds}))
+                .unwrap()
+                .file
+                .retry_budget_s,
+            seconds
+        );
+    }
+    for seconds in [-1, 1801] {
+        refused(
+            merged(profile(json!({})), json!({"retry_budget_s": seconds})),
+            "InvalidYaml",
+            "retry_budget_s",
+        );
+    }
+}

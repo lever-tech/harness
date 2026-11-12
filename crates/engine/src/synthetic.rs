@@ -28,6 +28,7 @@ use std::collections::{BTreeMap, VecDeque};
 #[derive(Clone, Debug, Default)]
 pub struct Reply {
     pub status: u16,
+    pub elapsed_ms: u64,
     pub text: String,
     pub raw: Option<String>,
     pub usage: Option<Usage>,
@@ -121,6 +122,7 @@ pub struct SyntheticHost {
     /// Deliveries precisely after a completed journal transaction.
     pub idle: VecDeque<Idle>,
     pub fail_done: bool,
+    pub cancel_retry: bool,
     faulted: bool,
     now: Moment,
     key: usize,
@@ -188,6 +190,7 @@ impl SyntheticHost {
             intent: Intent::Run,
             idle: VecDeque::new(),
             fail_done: false,
+            cancel_retry: false,
             faulted: false,
             now: Moment::default(),
             key: 0,
@@ -499,7 +502,11 @@ impl Host for SyntheticHost {
             };
         }
         if let Boundary::Until(until) = at {
-            self.now = self.now.max(until);
+            if self.cancel_retry {
+                self.stop();
+            } else {
+                self.now = self.now.max(until);
+            }
         }
         if let Boundary::Child {
             watch,
@@ -668,7 +675,7 @@ impl Host for SyntheticHost {
             body: request.body.bytes.clone(),
         });
         let reply = self.replies.pop_front().unwrap_or_default();
-        self.now = self.now.after(1);
+        self.now = self.now.after(1 + reply.elapsed_ms);
         if reply.stop {
             self.stop();
         }

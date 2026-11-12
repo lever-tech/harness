@@ -12,7 +12,7 @@ pub fn turn(cfg: &Config, build: Build, cost: Option<Cost>, origin: Option<Origi
     Trace {
         build,
         cost,
-        retry_max: lh_core::json::Int(cfg.file.retry_max),
+        retry_budget_s: lh_core::json::Int(cfg.file.retry_budget_s),
         idle_timeout_s: lh_core::json::Int(lh_config::settings::IDLE_TIMEOUT_S),
         command_timeout_s: cfg.file.command_timeout_s,
         command_output_bytes: cfg.profile.command_output_bytes,

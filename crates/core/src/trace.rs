@@ -35,7 +35,7 @@ pub struct Trace {
     pub build: Build,
     /// None when this run cannot price the model retained by the frame.
     pub cost: Option<Cost>,
-    pub retry_max: Int<0, 16>,
+    pub retry_budget_s: Int<0, 1800>,
     pub idle_timeout_s: Int<1, 600>,
     pub command_timeout_s: Int<1, { conversation::TIMEOUT_LIMIT }>,
     pub command_output_bytes: Int<1024, 1_048_576>,
@@ -50,7 +50,7 @@ impl Trace {
         // parse time, but its tuple constructor is available inside lh.
         self.build.valid()
             && self.cost.is_none_or(|cost| cost.valid())
-            && self.retry_max.valid()
+            && self.retry_budget_s.valid()
             && self.idle_timeout_s.valid()
             && self.command_timeout_s.valid()
             && self.command_output_bytes.valid()
@@ -78,7 +78,7 @@ mod tests {
                 "above":{"tokens":1000000000,"input_usd_per_million":rate,
                     "output_usd_per_million":rate,"cache_read_usd_per_million":rate,
                     "cache_write_usd_per_million":rate}},
-            "retry_max":16,"idle_timeout_s":600,"command_timeout_s":conversation::TIMEOUT_LIMIT,
+            "retry_budget_s":1800,"idle_timeout_s":600,"command_timeout_s":conversation::TIMEOUT_LIMIT,
             "command_output_bytes":1048576,"max_running_agents":64,"compact_threshold":1000000000,
             "origin":{"turn":u64::MAX,"tool_call_id":"\u{0001}".repeat(256),"parent_bytes":u64::MAX}
         }))
@@ -130,7 +130,7 @@ mod tests {
         );
         let mut trace: Trace = serde_json::from_value(serde_json::json!({
             "build":{"version":"fixture","revision":null,"dirty":null},
-            "cost":null,"retry_max":0,"idle_timeout_s":1,"command_timeout_s":1,
+            "cost":null,"retry_budget_s":0,"idle_timeout_s":1,"command_timeout_s":1,
             "command_output_bytes":1024,"max_running_agents":1,"compact_threshold":null,
             "origin":{"turn":1,"tool_call_id":"call","parent_bytes":100}
         }))

@@ -442,7 +442,6 @@ struct State {
     /// A run faulted the session's log, and the next run reopens it.
     log_failed: bool,
     /// Why the last idle refresh billing was dropped, said once.
-    warming_error: Option<&'static str>,
     shutting_down: bool,
     handle: Option<RunControl>,
     link: Option<Link>,
@@ -755,12 +754,6 @@ impl Session {
         let before = self.warming.status();
         self.warming
             .tick(active, attached, stopping, cancelled, log_end);
-        // A refresh worker that failed while idle is said here, once, because no turn
-        // is running to say it (M18F4).
-        if let Some(content) = self.warming.unsaid() {
-            let _ = lock(&self.state).warn(content);
-            self.signal.bump();
-        }
         if self.warming.status() != before {
             self.signal.bump();
         }
@@ -777,6 +770,9 @@ impl Session {
         }
         let mut appended = Vec::new();
         let records = self.warming.take_records();
+        for error in self.warming.unsaid() {
+            self.diagnose_on(host, error);
+        }
         if records.is_empty() {
             return;
         }
@@ -798,15 +794,10 @@ impl Session {
         for (record, end) in appended {
             let _ = state.event(Event::Record(record), end);
         }
-        match result {
-            Ok(()) => state.warming_error = None,
-            Err(error) => {
-                if state.warming_error.replace(error.name()) != Some(error.name()) {
-                    let _ = state.warn(format!("cache warming not saved: {}", error.name()));
-                }
-            }
-        }
         drop(state);
+        if let Err(error) = result {
+            self.diagnose_on(host, error.during("saving cache warming"));
+        }
         self.signal.bump();
     }
     pub(crate) fn acknowledge(&self, client: &str, returned: u64) -> Result<()> {
@@ -1132,8 +1123,8 @@ impl Session {
             .or_else(|| self.path.parent())
             .unwrap_or(&self.path);
         let mut writer = host.writer(&self.path, &lh_host::cancel::Flag::new(false));
-        let mut emit = |event| {
-            let end = lock(&self.state).log_end.unwrap_or(0);
+        let mut emit = |event, end: Option<u64>| {
+            let end = end.or(lock(&self.state).log_end).unwrap_or(0);
             let result = lock(&self.state).event(event, end);
             self.signal.bump();
             result
@@ -3299,10 +3290,10 @@ mod tests {
             std::thread::yield_now();
         }
         tick(&owner);
-        assert_eq!(
-            warnings(&owner),
-            ["cache warming failed: WarmingWorkerFailed"]
-        );
+        assert!(warnings(&owner).is_empty());
+        let log = fs::read_to_string(owner.path.join(LOG)).unwrap();
+        assert!(log.contains("\"type\":\"diagnostic\""), "{log}");
+        assert_eq!(log.matches("WarmingWorkerFailed").count(), 2, "{log}");
     }
     #[test]
     fn idle_warming_waits_for_work_and_drops_billing_a_held_log_refuses_once() {
@@ -3325,7 +3316,10 @@ mod tests {
             tick(&owner);
             assert!(owner.warming.take_records().is_empty());
         }
-        assert_eq!(warnings(&owner), ["cache warming not saved: SessionBusy"]);
+        assert!(warnings(&owner).is_empty());
+        let evidence = fs::read_to_string(tmp.path().join("diagnostics.jsonl")).unwrap();
+        assert_eq!(evidence.lines().count(), 2, "{evidence}");
+        assert!(evidence.contains("SessionBusy"));
         assert!(!owner.retained());
         assert_eq!(fs::read(owner.path.join(LOG)).unwrap(), before);
         drop(writer);
@@ -3348,7 +3342,12 @@ mod tests {
         owner.warming.pend(vec![warm(&clock, 1)]);
         tick(&owner);
         assert!(owner.warming.take_records().is_empty());
-        assert_eq!(warnings(&owner).len(), 1);
+        assert!(warnings(&owner).is_empty());
+        assert!(
+            fs::read_to_string(tmp.path().join("diagnostics.jsonl"))
+                .unwrap()
+                .contains("persistence_error")
+        );
         assert!(!owner.retained());
         assert_eq!(fs::read(owner.path.join(LOG)).unwrap(), damaged);
         let started = Instant::now();
@@ -3368,10 +3367,13 @@ mod tests {
             .pend(vec![first.clone(), invalid, warm(&clock, 3)]);
         tick(&owner);
         assert!(owner.warming.take_records().is_empty());
-        assert_eq!(warnings(&owner), ["cache warming not saved: InvalidRecord"]);
+        assert!(warnings(&owner).is_empty());
         let end = log_len(&owner.path);
         let records = session::range(&owner.path, before, end).unwrap();
-        assert_eq!(records.len(), 1);
+        assert_eq!(records.len(), 2);
+        assert!(
+            matches!(&records[1].1, Record::Diagnostic(diagnostic) if diagnostic.error == "InvalidRecord")
+        );
         assert!(matches!(&records[0].1, Record::Warm(saved) if saved == &first));
         assert_eq!(lock(&owner.state).log_end, Some(end));
     }

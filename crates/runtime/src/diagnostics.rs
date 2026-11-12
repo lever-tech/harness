@@ -15,15 +15,17 @@ pub(crate) fn report(
     live: Option<&Live>,
     error: Error,
     clock: &Clock,
-    emit: &mut dyn FnMut(Event) -> Result<()>,
+    emit: &mut dyn FnMut(Event, Option<u64>) -> Result<()>,
 ) -> Error {
     if error.diagnosed() {
         return error;
     }
     let mut diagnostic = Diagnostic::of(&error, clock.wall_ms());
+    let mut end = None;
     let persisted = match writer {
         Ok(writer) => {
             let result = writer.append(Record::Diagnostic(diagnostic.clone()));
+            end = Some(writer.bytes());
             if let Some(live) = live {
                 live.mark(writer.bytes());
             }
@@ -44,7 +46,7 @@ pub(crate) fn report(
             live.append(lh_core::Live::Diagnostic(diagnostic.clone()));
         }
     }
-    let _ = emit(Event::Record(Record::Diagnostic(diagnostic)));
+    let _ = emit(Event::Record(Record::Diagnostic(diagnostic)), end);
     error.mark_diagnosed()
 }
 
@@ -57,7 +59,7 @@ mod tests {
         let clock = Clock::test(None);
         let live = Live::new(None);
         let mut events = Vec::new();
-        let mut emit = |event| {
+        let mut emit = |event, _| {
             events.push(event);
             Ok(())
         };
