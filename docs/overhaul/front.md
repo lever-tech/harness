@@ -448,3 +448,12 @@ Source-established findings are separate from hypotheses below. No runtime repro
   revisions hash child stamps instead of summing arbitrary u64 hashes (which could overflow).
 - `Outline::invalidate_lines()` drops only content caches. Call `lay` afterwards; existing rows,
   folds, cursor and scroll remain intact until refreshed. A timezone regression covers this use.
+- V3c `paint::Frame` caches painted history and owns the observed live snapshot. `tick(now_ms)`
+  updates only the separate status surface. Owner facts, width or layout changes build a new Frame;
+  a timer tick never constructs Lines, walks the history index, calls Content, or repaints history.
+- The repaint regression counts real Lines header/body calls, checks history allocation identity,
+  and preserves the outline cursor/scroll; another test keeps faults/consent with zero history height.
+- V3 final checks: fmt check, lh-view all-target clippy `-D warnings`, all 47 lh-view tests,
+  and the wasm32-unknown-unknown check passed. No full gate or extra target directories.
+- Production source: 2,045 lines total (183 net added); largest file is outline.rs at 546 lines.
+  New live/calendar modules are 89/30 lines; paint.rs including the cached Frame is 82 lines.
