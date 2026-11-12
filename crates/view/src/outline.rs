@@ -170,6 +170,11 @@ pub enum Step {
 }
 
 impl<K: Copy + Ord, L> Outline<K, L> {
+    /// Discard content caches; the next lay refreshes lines, retaining folds, cursor and scroll.
+    pub fn invalidate_lines(&mut self) {
+        self.lines.clear();
+    }
+
     /// Lays the tree out for a screen of `width` by `height`. Everything
     /// else reads this layout, so it comes first after any change.
     pub fn lay(
