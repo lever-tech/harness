@@ -2,12 +2,13 @@ use crate::{
     ChildActivity, Engine, Run,
     host::{Host, Renewal},
     input::{Accepted, Id, Intent},
-    model::{self, cache_key, reasoning, retryable},
+    model::{self, retryable},
     settings::EngineSettings,
     synthetic::{self, Idle, Reply, SyntheticHost},
     tools::AgentCall,
 };
 use lh_config::{document::Document, prompts::Prompts, settings::Config};
+use lh_core::wire::request::{cache_key, reasoning};
 use lh_core::{
     Moment,
     conversation::{AgentAction, Call, Function, Message, Role, Skip, ToolResult},
@@ -385,7 +386,7 @@ fn framing_failures_without_semantic_rejection_never_trust_usage() {
 fn cancelled_prefixes_followed_by_a_user_have_exact_continuations_without_opaque_state() {
     for wire in Wire::ALL {
         let mut host = host_with_wire(wire, vec![Reply::text("answer")]);
-        let initial = model::body(
+        let initial = lh_core::wire::request::body(
             &frame(wire),
             &host.history().messages,
             &mut Default::default(),
@@ -770,7 +771,7 @@ fn the_backend_decides_the_reasoning_field() {
         ),
         ("https://opencode.ai.example.com/v1", Reasoning::Text),
     ] {
-        let host = model::backend_host(endpoint);
+        let host = lh_core::wire::request::backend_host(endpoint);
         assert_eq!(reasoning(host.as_deref()), expected, "{endpoint}");
     }
 }

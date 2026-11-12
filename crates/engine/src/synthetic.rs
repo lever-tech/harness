@@ -3,7 +3,7 @@
 //! execution controller is substituted; only transport and effects are scripted.
 use crate::{
     Engine,
-    host::{Boundary, ChildWatch, Head, Host, Inbox, Ran, Renewal, Ruling},
+    host::{Boundary, ChildWatch, Host, Inbox, Ran, Renewal, Ruling},
     input::{Accepted, Completion, Id, Intent},
     model::{ModelRequest, log},
     settings::EngineSettings,
@@ -20,7 +20,7 @@ use lh_core::{
     record::{Frame, Header, Outcome, Record, Settings},
     time::Moment,
     usage::Usage,
-    wire::Wire,
+    wire::{Wire, stream::Head},
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};

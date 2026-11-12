@@ -168,8 +168,7 @@ pub trait Host {
     fn credential_failure(&self, error: Error) -> Error;
 }
 
-#[allow(clippy::pub_use)]
-pub use lh_core::wire::stream::{Head, Reply};
+use lh_core::wire::stream::Head;
 /// A call's message and the reason the batch stops, or the host's reason for
 /// not starting it.
 pub type Ran = std::result::Result<(lh_core::conversation::Message, Option<Error>), String>;
