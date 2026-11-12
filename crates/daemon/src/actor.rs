@@ -135,9 +135,13 @@ pub struct Report {
 impl Report {
     /// The report of a session nobody owns, read from its log.
     pub fn read(dir: &Directory) -> Result<Self> {
-        let records = log::read(dir)?;
-        let state = State::replay(&records)?;
-        let standing = Standing::of(&records, &state);
+        let mut state = State::default();
+        let mut standing = Standing::default();
+        log::scan(dir, |seq, record| {
+            state.apply(&record)?;
+            standing.record(seq, &record, &state);
+            Ok(())
+        })?;
 
         Ok(Self {
             glance: state.glance().clone(),
@@ -165,16 +169,15 @@ struct Standing {
 }
 
 impl Standing {
-    /// Of a whole log, and the state it folds to.
-    fn of(records: &[Record], state: &State) -> Self {
-        let started = |record: &Record| matches!(record, Record::Started { .. });
-        let from = records.iter().rposition(started).unwrap_or(0);
-
+    /// Replays records in order, retaining the answer as it was at each Done.
+    fn replay(records: &[Record]) -> Result<(State, Self)> {
+        let mut state = State::default();
         let mut standing = Self::default();
-        for (seq, record) in records.iter().enumerate().skip(from) {
-            standing.record(seq as Seq, record, state);
+        for (seq, record) in records.iter().enumerate() {
+            state.apply(record)?;
+            standing.record(seq as Seq, record, &state);
         }
-        standing
+        Ok((state, standing))
     }
 
     /// Takes a record that `state` already holds.
@@ -261,7 +264,7 @@ impl<W: Workers> Actor<W> {
         config: Config,
         workers: W,
     ) -> Result<(Self, Receiver<Mail>)> {
-        let state = State::replay(opening)?;
+        let (state, standing) = Standing::replay(opening)?;
         let mut log = Log::create(dir)?;
 
         for record in opening {
@@ -269,7 +272,6 @@ impl<W: Workers> Actor<W> {
         }
         log.sync()?;
 
-        let standing = Standing::of(opening, &state);
         let machine = Machine::new(config, state);
 
         Ok(Self::around(machine, log, workers, standing))
@@ -294,8 +296,7 @@ impl<W: Workers> Actor<W> {
         workers: W,
         now: Now,
     ) -> Result<(Self, Receiver<Mail>)> {
-        let state = State::replay(&records)?;
-        let standing = Standing::of(&records, &state);
+        let (state, standing) = Standing::replay(&records)?;
 
         let machine = Machine::new(config, state);
         let (mut actor, mailbox) = Self::around(machine, log, workers, standing);

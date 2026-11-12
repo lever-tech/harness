@@ -74,8 +74,8 @@
   agent sends append loaded text within PROMPT_LIMIT, with no worker log paging.
 - Agent waits hold only a registry callback, not an effect-slot thread or an artifact descriptor;
   the short preparation thread performs bounded input loading before handing off its callback.
-- Proposed foundation change: Report::read should fold a bounded record stream rather than retain
-  the entire log; cold scan uses that API unchanged. Registry mailbox/wait/held-mail budgets remain open.
+- R7 resolves the cold-report stream gap: Report::read applies records as they arrive.
+  Registry mailbox/wait/held-mail budgets remain open.
 - Idle retirement is not a hard limit on busy sessions; descriptor raising is capacity, not admission.
   MCP/media/renewal/warming, transactional settings changes and total history-scan bounds remain deferred.
 
@@ -84,3 +84,6 @@
 - R6: Effect::Run and Workers::run carry AddressedCall; batch resolves it from its own fold.
   Deleted worker log paging. Shell/agent load uses only resolved files or readable mounts.
   Same-batch store→agent load and both worker/registry prompt-size refusals are tested offline.
+- R7: log::scan shares one bounded line parser with owners/snapshots; Report folds per record.
+  Resume uses the same per-record standing semantics. Tests cover torn tails, unknown versions,
+  answers preserved across later context edits, visitor failure and oversized lines; registry tests pass.
