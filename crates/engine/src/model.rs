@@ -13,7 +13,6 @@ use lh_core::{
     json,
     media::Urls,
     record::{Attempt, Failure, Frame, Record},
-    text,
     url::Url,
     usage::{Speed, Usage},
     warming::Mode,
@@ -134,7 +133,6 @@ impl Engine {
                 bytes,
                 output_ms,
                 answer_ms,
-                request_id,
                 ..
             } = exchange;
             // Framing-valid accounting is independent of semantic reply
@@ -149,11 +147,6 @@ impl Engine {
                 }
             });
             let result = run.boundary(host, Boundary::Step).and(result);
-            // Every failure after the reply began names the request.
-            let result = match &request_id {
-                Some(id) => result.map_err(|e| e.with(Fact::Detail("request id", id.clone()))),
-                None => result,
-            };
             // A short-lived key may have expired since the run began.
             let renew =
                 status == 401 && !renewed && self.settings.profile.api_key_command.is_some();
@@ -168,6 +161,7 @@ impl Engine {
                 false => (retryable && retries < self.settings.file.retry_max)
                     .then(|| backoff(retries).max(wait)),
             };
+            let result = result.map_err(|error| host.diagnose(error));
             let Failure { error, detail, at } = Failure::of(&result);
             let timings = (result.as_ref().ok())
                 .map(|r| r.speed)
@@ -455,23 +449,6 @@ pub fn retryable(error: &Error, status: u16) -> bool {
         "HttpStatus" => matches!(status, 408 | 425 | 429 | 500..=599),
         _ => false,
     }
-}
-
-/// A provider's own words on one line, with a mark when they were cut.
-/// Control and bidi characters become spaces, and empty is `None`.
-pub fn provider_line(message: &str) -> Option<String> {
-    const SHOWN: usize = 200;
-    let clipped: String = message.chars().take(SHOWN).map(text::blank).collect();
-    let text = clipped.split_whitespace().collect::<Vec<_>>().join(" ");
-    if text.is_empty() {
-        return None;
-    }
-    let cut = if message.chars().count() > SHOWN {
-        " …"
-    } else {
-        ""
-    };
-    Some(format!("{text}{cut}"))
 }
 
 /// `base * 2^attempt` for the zero-based attempt, saturating at the ceiling.

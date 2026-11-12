@@ -35,6 +35,7 @@ pub enum Level {
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Kind {
+    Diagnostic(crate::diagnostic::Diagnostic),
     Status {
         status: Option<crate::status::Status>,
     },
@@ -68,6 +69,9 @@ impl Kind {
     pub fn event(self) -> crate::event::Event {
         use crate::event::Event;
         match self {
+            Self::Diagnostic(diagnostic) => {
+                Event::Record(crate::record::Record::Diagnostic(diagnostic))
+            }
             Self::Status { status } => Event::Status { status },
             Self::State { name } => match name {
                 Phase::Requested => Event::Requested,

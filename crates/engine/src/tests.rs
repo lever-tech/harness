@@ -2,7 +2,7 @@ use crate::{
     ChildActivity, Engine, Run,
     host::{Host, Renewal},
     input::{Accepted, Id, Intent},
-    model::{self, cache_key, provider_line, reasoning, retryable},
+    model::{self, cache_key, reasoning, retryable},
     settings::EngineSettings,
     synthetic::{self, Idle, Reply, SyntheticHost},
     tools::AgentCall,
@@ -571,20 +571,6 @@ fn a_retry_waits_its_backoff_on_the_hosts_clock() {
     engine().call(&mut host, &mut Run::default()).unwrap();
     assert_eq!(attempts(&host)[0].retry_ms, Some(500));
     assert!(host.now().millis() >= 500);
-}
-
-#[test]
-fn a_provider_message_is_one_bounded_safe_line() {
-    let line = provider_line("Upstream failed:\n  this model\ttrains on data. ");
-    assert_eq!(
-        line.as_deref(),
-        Some("Upstream failed: this model trains on data.")
-    );
-    assert_eq!(provider_line(" \n\t "), None);
-    let line = provider_line(&"x".repeat(400)).unwrap();
-    assert_eq!(line, format!("{} …", "x".repeat(200)));
-    let escaped = provider_line("a\u{1b}[31mred\u{7}").unwrap();
-    assert_eq!(escaped, "a [31mred");
 }
 
 #[test]

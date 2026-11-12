@@ -207,6 +207,7 @@ impl Effort {
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Recorded {
+    Diagnostic(crate::diagnostic::Diagnostic),
     Message {
         message: RecordedMessage<'static>,
     },
@@ -240,6 +241,7 @@ impl Recorded {
     /// authority: a `Frame` and a `Trace` carry what no view may see.
     pub fn from_record(record: &Record) -> Option<Self> {
         Some(match record {
+            Record::Diagnostic(diagnostic) => Self::Diagnostic(diagnostic.clone()),
             Record::Message { message, .. } => Self::Message {
                 message: RecordedMessage::from(message).into_owned(),
             },
@@ -814,8 +816,14 @@ pub trait Decode {
     /// The caller still validates transport framing before accepting a reply.
     fn result(&self) -> Result<ModelResult>;
     /// The `message` of an error the provider streamed, if it gave one.
+    fn provider(&self) -> Option<&crate::diagnostic::Provider> {
+        self.out().failure.as_ref()
+    }
     fn failure(&self) -> Option<&str> {
-        self.out().failure.as_deref()
+        self.out()
+            .failure
+            .as_ref()
+            .and_then(|failure| failure.message.as_deref())
     }
 }
 #[derive(Default)]
@@ -823,7 +831,7 @@ pub struct Streamed {
     content: String,
     reasoning: String,
     arguments: usize,
-    failure: Option<String>,
+    failure: Option<crate::diagnostic::Provider>,
 }
 /// Feeds `input`'s events to `decoder` up to its end marker, calling `each`
 /// after every event.

@@ -118,7 +118,7 @@ impl Decoder {
         );
         match name {
             "error" => {
-                self.out.failure = value["error"]["message"].as_str().map(Into::into);
+                self.out.failure = Some(crate::diagnostic::Provider::parse(value));
                 return Err(Error::new("ProviderError"));
             }
             "message_start" if !self.started => {

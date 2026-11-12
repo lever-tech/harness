@@ -379,6 +379,20 @@ impl SyntheticHost {
 }
 
 impl Host for SyntheticHost {
+    fn diagnose(&mut self, error: Error) -> Error {
+        if !error.diagnosed() {
+            let record = Record::Diagnostic(lh_core::diagnostic::Diagnostic::of(
+                &error,
+                self.now.millis(),
+            ));
+            let _ = crate::model::log(self, record);
+        }
+        error.mark_diagnosed()
+    }
+    fn provider_error(&self, error: Error, provider: lh_core::diagnostic::Provider) -> Error {
+        error.with(lh_core::error::Fact::Provider(provider.sanitized(&[])))
+    }
+
     fn service_reads(&mut self) {}
     fn acknowledgements(&mut self) -> Vec<crate::admission::Acknowledgement> {
         Vec::new()

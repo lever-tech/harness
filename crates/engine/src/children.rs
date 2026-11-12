@@ -361,11 +361,7 @@ impl crate::Engine {
         // Only reporting handles leave here. Child owners retain real cleanup
         // and their original ledgers until their native work is idle.
         let approval = self.children(host, &names)?.approval_required || activity.approval_required;
-        if let Err(error) = waited
-            && error.name() == lh_core::error::Error::CANCELLED
-        {
-            return Err(error);
-        }
+        waited.map_err(|error| host.diagnose(error))?;
         Ok(approval)
     }
     pub(crate) fn waiting(

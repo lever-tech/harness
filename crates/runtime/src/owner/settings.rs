@@ -127,6 +127,7 @@ impl Session {
             }
             Ok((applied, range))
         });
+        let result = result.map_err(|error| self.diagnose_on(host, error));
         self.settings_finished(revision, &result);
         result
     }
@@ -146,9 +147,6 @@ impl Session {
         if finished && machine.revision == revision {
             machine.pending = SettingsChange::default();
             state.settings_pending = false;
-        }
-        if let Err(error) = result {
-            let _ = state.warn(format!("settings not saved: {}", error.name()));
         }
         drop(state);
         drop(machine);

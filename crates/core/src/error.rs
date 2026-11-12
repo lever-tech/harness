@@ -28,17 +28,22 @@ pub struct Error {
     /// pointer: every `Result` carries this field.
     #[allow(clippy::box_collection)]
     facts: Option<Box<Vec<Fact>>>,
+    diagnosed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub enum Fact {
+    Provider(crate::diagnostic::Provider),
     /// The place involved, as the host named it: a path with its home
     /// directory shown as `~`. A later one is where it was named.
     Path(String),
     /// The configuration field that names the next path.
     Field(&'static str),
     /// A position in the file, both from 1.
-    Line { line: usize, column: usize },
+    Line {
+        line: usize,
+        column: usize,
+    },
     /// That line as written, from a file the user writes.
     Quote(String),
     /// The parser's reason, from a file the user writes.
@@ -67,7 +72,17 @@ impl Error {
             name,
             at: Location::caller(),
             facts: None,
+            diagnosed: false,
         }
+    }
+
+    pub fn diagnosed(&self) -> bool {
+        self.diagnosed
+    }
+
+    pub fn mark_diagnosed(mut self) -> Self {
+        self.diagnosed = true;
+        self
     }
 
     pub fn name(&self) -> &'static str {
@@ -179,6 +194,18 @@ impl Error {
                     None => continue,
                 },
                 Fact::Status(status) => ("status", status.to_string()),
+                Fact::Provider(provider) => {
+                    let mut cause = Vec::new();
+                    if provider.status != 0 {
+                        cause.push(provider.status.to_string());
+                    }
+                    cause.extend(provider.error_type.iter().chain(&provider.code).cloned());
+                    cause.extend(provider.message.iter().cloned());
+                    if let Some(id) = &provider.request_id {
+                        cause.push(format!("request {id}"));
+                    }
+                    ("provider", cause.join(": "))
+                }
                 Fact::Detail(label, value) => (*label, plain(value)),
                 Fact::Line { .. }
                 | Fact::Quote(_)
@@ -357,6 +384,7 @@ impl<'de> Deserialize<'de> for Error {
     fn deserialize<D: serde::Deserializer<'de>>(from: D) -> std::result::Result<Self, D::Error> {
         #[derive(Deserialize)]
         enum Wire {
+            Provider(crate::diagnostic::Provider),
             Path(String),
             Field(String),
             Line { line: usize, column: usize },
@@ -371,6 +399,8 @@ impl<'de> Deserialize<'de> for Error {
         let mut error = Error::new(label(&name)?);
         for fact in facts {
             error = error.with(match fact {
+                Wire::Provider(provider) if provider.valid() => Fact::Provider(provider),
+                Wire::Provider(_) => return Err(serde::de::Error::custom("provider")),
                 Wire::Path(place) => Fact::Path(place),
                 Wire::Field(name) => Fact::Field(label(&name)?),
                 Wire::Line { line, column } => Fact::Line { line, column },

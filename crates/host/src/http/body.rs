@@ -97,7 +97,10 @@ impl Head {
     /// `request-id`, the provider's name for the request, if it is a plain
     /// token of at most 128 bytes.
     pub(super) fn request_id(&self) -> Option<String> {
-        let value = self.values("request-id").next()?;
+        let value = self
+            .values("request-id")
+            .chain(self.values("x-request-id"))
+            .next()?;
         let plain = |b: &u8| b.is_ascii_alphanumeric() || b"-_.:".contains(b);
         let valid = !value.is_empty() && value.len() <= 128 && value.iter().all(plain);
         valid.then(|| String::from_utf8_lossy(value).into_owned())
@@ -377,12 +380,7 @@ mod tests {
         let id = head("Request-Id: req_011CX-a.b:c").request_id();
         assert_eq!(id.as_deref(), Some("req_011CX-a.b:c"));
         let long = format!("request-id: {}", "a".repeat(129));
-        for line in [
-            "request-id: a b",
-            "request-id: a/b",
-            "x-request-id: a",
-            &long,
-        ] {
+        for line in ["request-id: a b", "request-id: a/b", &long] {
             assert_eq!(head(line).request_id(), None, "{line}");
         }
         assert_eq!(head("x: y").request_id(), None);

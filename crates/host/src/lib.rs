@@ -68,3 +68,5 @@ pub mod view;
 
 // Bounded native program-rule consultation.
 pub mod policy;
+
+pub mod diagnostic;

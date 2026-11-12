@@ -584,7 +584,13 @@ impl AgentJob<'_> {
             |registry| registry.read(&self.child(name), lh_core::projection::Read::Busy),
         );
         match busy {
-            Err(error) => (format!("{}\n", error.name()), true),
+            Err(error) => (
+                format!(
+                    "{}\n",
+                    lh_core::diagnostic::Diagnostic::of(&error, 0).summary()
+                ),
+                true,
+            ),
             Ok(lh_core::projection::Reply::Busy(busy)) => match busy {
                 true => (
                     format!("{name} runs in another window; only the user can stop it there\n"),

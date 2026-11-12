@@ -3258,6 +3258,7 @@ impl Core {
             self.context = at.index;
         }
         match record {
+            lh_core::wire::Recorded::Diagnostic(diagnostic) => self.alert(&diagnostic.summary()),
             lh_core::wire::Recorded::Started { .. } => {
                 self.model_stopped();
                 self.turn = UsageTotal::default();

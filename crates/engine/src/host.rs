@@ -62,6 +62,8 @@ pub struct Inbox {
     pub close: bool,
 }
 pub trait Host {
+    fn diagnose(&mut self, error: Error) -> Error;
+    fn provider_error(&self, error: Error, provider: lh_core::diagnostic::Provider) -> Error;
     /// One bounded read-only owner projection, serviced on this same stack.
     fn service_reads(&mut self);
     fn acknowledgements(&mut self) -> Vec<crate::admission::Acknowledgement>;
@@ -180,6 +182,7 @@ pub struct Head {
 pub type Ran = std::result::Result<(lh_core::conversation::Message, Option<Error>), String>;
 /// The engine-owned reader beneath the unchanged framing and decoder stack.
 pub trait Reply: std::io::Read {
+    fn provider_error(&self, error: Error, provider: lh_core::diagnostic::Provider) -> Error;
     fn head(&self) -> Head;
     fn bytes(&self) -> usize;
     fn now(&self) -> Moment;

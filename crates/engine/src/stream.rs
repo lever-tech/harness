@@ -1,7 +1,7 @@
 //! Provider stream framing, decoding, visible deltas and accounting.
 use crate::{
     host::{Head, Host, Reply},
-    model::{Exchange, ModelRequest, provider_line},
+    model::{Exchange, ModelRequest},
 };
 use lh_core::{
     error::{Error, Fact, Result},
@@ -81,6 +81,10 @@ impl Read for Pump<'_> {
     }
 }
 impl Reply for Pump<'_> {
+    fn provider_error(&self, error: Error, provider: lh_core::diagnostic::Provider) -> Error {
+        self.host.provider_error(error, provider)
+    }
+
     fn head(&self) -> Head {
         self.head.clone()
     }
@@ -125,14 +129,7 @@ fn decode<D: Decode + Default>(reply: &mut dyn Reply, started: Moment) -> Exchan
             // establishes billing. Rejection finality below is independent;
             // neither it nor the model layer owns a second usage fold.
             accounted = result.is_ok() && decoder.terminal();
-            match decoder.failure().and_then(provider_line) {
-                Some(line) => reply
-                    .observe(Event::Warning {
-                        content: format!("provider: {line}"),
-                    })
-                    .and(result),
-                None => result,
-            }
+            result
         }
         (status, _) => {
             let mut bytes = Vec::new();
@@ -148,30 +145,22 @@ fn decode<D: Decode + Default>(reply: &mut dyn Reply, started: Moment) -> Exchan
                     None => error,
                 }
             };
-            if read.is_ok()
-                && let Some(line) = provider_said(&bytes)
-            {
-                // Classify overflow without persisting provider text, which
-                // can echo credentials or user input.
-                let lower = line.to_ascii_lowercase();
-                let overflow = matches!(status, 400 | 413 | 422)
-                    && lower.contains("context")
-                    && ["length", "window", "exceed", "too long"]
-                        .iter()
-                        .any(|word| lower.contains(word));
-                let error = if overflow {
-                    Error::new("ContextTooLarge").with(Fact::Status(status))
-                } else {
-                    error
-                };
-                reply
-                    .observe(Event::Warning {
-                        content: format!("provider {status}: {line}"),
-                    })
-                    .and(Err(error))
-            } else {
-                Err(error)
-            }
+            let mut provider = read
+                .ok()
+                .and_then(|_| json::value(&bytes).ok())
+                .as_ref()
+                .map(lh_core::diagnostic::Provider::parse)
+                .unwrap_or_default();
+            let lower = provider.message.as_deref().unwrap_or_default().to_ascii_lowercase();
+            let overflow = matches!(status, 400 | 413 | 422)
+                && lower.contains("context")
+                && ["length", "window", "exceed", "too long"].iter().any(|word| lower.contains(word));
+            let error = if overflow {
+                Error::new("ContextTooLarge").with(Fact::Status(status))
+            } else { error };
+            provider.status = status;
+            provider.request_id = head.request_id.clone().or(provider.request_id);
+            Err(reply.provider_error(error, provider))
         }
     };
     // A provider's observed semantic end stays final even if its terminator,
@@ -181,6 +170,19 @@ fn decode<D: Decode + Default>(reply: &mut dyn Reply, started: Moment) -> Exchan
         Some(error) => Err(error),
         None => result.and_then(|()| decoder.result()),
     };
+    let result = result.map_err(|error| {
+        if error
+            .facts()
+            .iter()
+            .any(|fact| matches!(fact, Fact::Provider(_)))
+        {
+            return error;
+        }
+        let mut provider = decoder.provider().cloned().unwrap_or_default();
+        provider.status = head.status;
+        provider.request_id = head.request_id.clone().or(provider.request_id);
+        reply.provider_error(error, provider)
+    });
     let usage = accounted.then(|| decoder.usage().ok().flatten()).flatten();
     let (text, thought) = decoder.shown();
     let ms = |span: Option<(Moment, Moment)>| {
@@ -240,25 +242,6 @@ fn show(
     }
     Ok(())
 }
-pub fn provider_said(bytes: &[u8]) -> Option<String> {
-    const TEXT: usize = 1024;
-    let said = match json::value(bytes) {
-        Ok(value) => {
-            let error = value.get("error");
-            let fields = [error.and_then(|error| error.get("message")), error];
-            (fields
-                .into_iter()
-                .chain([value.get("message"), value.get("detail")]))
-            .flatten()
-            .find_map(serde_json::Value::as_str)?
-            .to_owned()
-        }
-        Err(_) if bytes.len() <= TEXT => std::str::from_utf8(bytes).ok()?.to_owned(),
-        Err(_) => return None,
-    };
-    provider_line(&said)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -276,6 +259,10 @@ mod tests {
         }
     }
     impl Reply for FailingReply {
+        fn provider_error(&self, error: Error, provider: lh_core::diagnostic::Provider) -> Error {
+            error.with(Fact::Provider(provider.sanitized(&[])))
+        }
+
         fn head(&self) -> Head {
             Head {
                 status: 200,

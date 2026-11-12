@@ -270,6 +270,7 @@ impl History {
             Record::Settings(settings) => settings.valid(),
             Record::Attempt(attempt) => self.open && attempt.valid(),
             Record::Warm(warm) => warm.valid(),
+            Record::Diagnostic(diagnostic) => diagnostic.valid(),
             Record::Trace(trace) => self.open && !self.traced && trace.valid(),
             Record::Done {
                 outcome,
@@ -559,6 +560,7 @@ impl History {
                 self.started_ms = Some(at_ms);
             }
             Record::Trace(_) => self.traced = true,
+            Record::Diagnostic(_) => {}
             Record::Attempt(attempt) => {
                 if !attempt.summary
                     && let Some(usage) = attempt.usage

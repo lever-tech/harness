@@ -52,11 +52,24 @@ impl Engine {
             let result = match (result, children) {
                 (Ok(Outcome::Completed), Ok(true)) => Ok(Outcome::ApprovalRequired),
                 (Ok(_), Err(error)) => Err(error),
+                (Err(primary), Err(secondary)) => {
+                    let _ = host.diagnose(secondary);
+                    Err(primary)
+                }
                 (result, _) => result,
             };
             host.release_children();
             let result = result.map_err(|error| host.failure(error));
-            let result = host.drain().and(result);
+            let drained = host.drain();
+            let result = match (result, drained) {
+                (Err(primary), Err(secondary)) => {
+                    let _ = host.diagnose(secondary);
+                    Err(primary)
+                }
+                (result, Ok(())) => result,
+                (Ok(_), Err(error)) => Err(error),
+            };
+            let result = result.map_err(|error| host.diagnose(error));
             crate::admission::service(host);
             let mut done = Record::done(&result, host.now().since(started));
             host.stamp_done(&mut done);

@@ -534,3 +534,5 @@ mod tests {
 #[allow(dead_code)]
 #[path = "../examples/perf.rs"]
 mod perf_regressions;
+
+mod diagnostics;

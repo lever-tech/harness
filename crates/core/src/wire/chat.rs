@@ -151,8 +151,8 @@ impl Decoder {
         let chunk = json::value(bytes)?;
         if let Some(error) = present(&chunk, "error") {
             // OpenAI nests the words; some servers send them alone (TRN05).
-            let said = error.as_str().or_else(|| error["message"].as_str());
-            self.out.failure = said.map(Into::into);
+            let _ = error;
+            self.out.failure = Some(crate::diagnostic::Provider::parse(&chunk));
             return Err(Error::new("ProviderError"));
         }
         self.count(&chunk)?;
