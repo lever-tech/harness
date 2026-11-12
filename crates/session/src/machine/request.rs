@@ -1,6 +1,6 @@
 //! One model call: a request, the reply that streams back, and the retries
 //! of a transient failure inside the budget.
-use super::{Delta, Effect, Exchange, Live, Machine, Now, Request, Sent, Stage};
+use super::{Delta, Effect, Exchange, Live, Machine, Now, Purpose, Request, Sent, Stage};
 use crate::{
     record::{Outcome, Record},
     retry::{self, Retries},
@@ -18,6 +18,7 @@ use lh_core::{
 #[derive(Clone, Copy)]
 pub(super) struct Requesting {
     pub(super) id: u64,
+    purpose: Purpose,
     attempt: u32,
     retries: Retries,
     started: Moment,
@@ -33,9 +34,47 @@ pub(super) struct Backoff {
 impl Machine {
     /// Sends the context as it is now.
     pub(super) fn request(&mut self, attempt: u32, retries: Retries, now: Now) -> Result<()> {
-        let frame = self.state.frame().expect("a turn has a frame").clone();
-        let messages = (self.state.context().iter())
-            .map(|slot| slot.message.clone())
+        let purpose = if self.compacting.is_some() {
+            Purpose::Summary
+        } else {
+            Purpose::Reply
+        };
+        if purpose == Purpose::Reply && !self.fits() {
+            return self.finish(Outcome::Failed, Some(super::compact::paused()), now);
+        }
+        let (frame, messages) = match &self.compacting {
+            Some(compacting) => (
+                compacting.frame.clone(),
+                compacting
+                    .messages
+                    .iter()
+                    .cloned()
+                    .map(std::sync::Arc::new)
+                    .collect::<Vec<_>>(),
+            ),
+            None => (
+                self.state.frame().expect("a turn has a frame").clone(),
+                self.state
+                    .context()
+                    .iter()
+                    .map(|slot| slot.message.clone())
+                    .collect(),
+            ),
+        };
+        let messages = messages
+            .into_iter()
+            .map(|message: std::sync::Arc<Message>| {
+                if message.prompt != Some(lh_core::conversation::Prompt::Checkpoint) {
+                    return message;
+                }
+                let mut framed = (*message).clone();
+                framed.content = Some(format!(
+                    "{}\n\n{}",
+                    lh_core::compaction::CHECKPOINT,
+                    framed.content.as_deref().unwrap_or_default()
+                ));
+                std::sync::Arc::new(framed)
+            })
             .collect();
 
         self.requests += 1;
@@ -44,8 +83,17 @@ impl Machine {
         if let Some(ledger) = &mut self.ledger {
             ledger.requested(now.at);
         }
+        self.phase(
+            now,
+            match purpose {
+                Purpose::Summary => Phase::Compacting,
+                Purpose::Reply => Phase::Requested,
+            },
+            None,
+        );
         self.stage = Stage::Request(Requesting {
             id,
+            purpose,
             attempt,
             retries,
             started: now.at,
@@ -53,6 +101,7 @@ impl Machine {
         self.effects.push(Effect::Request {
             id,
             request: Box::new(Request {
+                purpose,
                 frame,
                 messages,
                 attempt,
@@ -64,6 +113,10 @@ impl Machine {
 
     pub(super) fn delta(&mut self, request: u64, delta: Delta, now: Now) -> Result<()> {
         if !self.awaits(request) {
+            return Ok(());
+        }
+
+        if self.compacting.is_some() {
             return Ok(());
         }
 
@@ -115,7 +168,9 @@ impl Machine {
         // A reply the context cannot take is a failed one, and a stop that
         // came while it streamed wins over whatever it brought.
         let result = result.and_then(|reply| {
-            self.state.check_reply(&reply.message)?;
+            if requesting.purpose == Purpose::Reply {
+                self.state.check_reply(&reply.message)?;
+            }
             Ok(reply)
         });
         let result = match self.stopping {
@@ -141,7 +196,7 @@ impl Machine {
             .filter(|speed| *speed != Speed::default());
 
         self.append(Record::Attempt(Attempt {
-            summary: false,
+            summary: requesting.purpose == Purpose::Summary,
             attempt: requesting.attempt,
             http_status: status,
             error,
@@ -160,6 +215,9 @@ impl Machine {
         }))?;
 
         let error = match result {
+            Ok(reply) if requesting.purpose == Purpose::Summary => {
+                return self.summarized(reply.message, now);
+            }
             Ok(reply) => return self.reply(reply, sent, now),
             Err(error) => error,
         };
@@ -169,9 +227,12 @@ impl Machine {
         let continues = wait.is_some() || cancelled;
         let empty = error.name() == Error::EMPTY_RESPONSE;
         let shown = !content.trim().is_empty();
-        let kept = continues && !empty && self.keep_shown(content, reasoning, cancelled)?;
+        let kept = requesting.purpose == Purpose::Reply
+            && continues
+            && !empty
+            && self.keep_shown(content, reasoning, cancelled)?;
 
-        if wait.is_some() && shown && !kept {
+        if requesting.purpose == Purpose::Reply && wait.is_some() && shown && !kept {
             self.effects.push(Effect::Live(Live::Dropped));
         }
 
@@ -195,6 +256,7 @@ impl Machine {
                 Ok(())
             }
             None if cancelled => self.finish(Outcome::Cancelled, None, now),
+            None if requesting.purpose == Purpose::Summary => self.compact_failed(error, now),
             None => self.finish(Outcome::Failed, Some(error), now),
         }
     }
@@ -228,8 +290,8 @@ impl Machine {
         }
 
         // An answer ends the turn, unless the user said more meanwhile.
-        if self.deliver()? {
-            return self.request(1, Retries::default(), now);
+        if !self.state.queue().is_empty() {
+            return self.step(now);
         }
         self.finish(Outcome::Completed, None, now)
     }

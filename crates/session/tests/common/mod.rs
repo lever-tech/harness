@@ -1,0 +1,296 @@
+#![allow(dead_code)]
+use lh_core::{
+    conversation::{Call, Message, Role, Status, ToolResult},
+    error::{Error, Fact},
+    record::InputOrigin,
+    status::Phase,
+    time::{Moment, Wall},
+    usage::Speed,
+    wire::ModelResult,
+};
+use lh_session::{
+    fold::State,
+    machine::{Config, Effect, Exchange, Input, Machine, Now, Sent},
+    record::{Outcome, Record, VERSION},
+    retry::Budget,
+};
+use serde_json::{Value, json};
+
+pub const CLIENT: &str = "00000000000000aa";
+
+pub fn opening() -> Vec<Record> {
+    let records = json!([
+        {"type": "session", "version": VERSION, "shell": ["sh", "-c"], "created_ms": 1},
+        {"type": "frame", "endpoint": "https://example.test/v1", "wire": "chat_completions",
+         "model": "m", "effort": null, "max_tokens": null, "instructions": "be brief",
+         "tools": [{"name": "shell", "parameters": {"properties": {}}}],
+         "extra_body": null, "cache_ttl": null},
+    ]);
+
+    serde_json::from_value(records).unwrap()
+}
+
+pub fn config(policy: Value) -> Config {
+    Config {
+        profile: "default".into(),
+        auto: false,
+        approver: true,
+        policy: serde_json::from_value(policy).unwrap(),
+        command_timeout_s: 60,
+        retry: Budget::default(),
+        ..Config::default()
+    }
+}
+
+pub fn auto() -> Config {
+    Config {
+        auto: true,
+        ..config(json!({}))
+    }
+}
+
+/// A session and its owner: the log it wrote, the effects not yet looked at.
+pub struct Session {
+    pub machine: Machine,
+    pub log: Vec<Record>,
+    pub effects: Vec<Effect>,
+    pub ms: u64,
+    pub keys: u64,
+}
+
+impl Session {
+    pub fn new(config: Config) -> Self {
+        Self {
+            keys: 0,
+            ..Self::resumed(config, opening())
+        }
+    }
+
+    pub fn resumed(config: Config, log: Vec<Record>) -> Self {
+        let state = State::replay(&log).unwrap();
+
+        Self {
+            machine: Machine::new(config, state),
+            log,
+            effects: Vec::new(),
+            ms: 1_000,
+            // Past every key a resumed log may hold.
+            keys: 100,
+        }
+    }
+
+    pub fn now(&self) -> Now {
+        Now {
+            at: Moment::from_millis(self.ms),
+            wall: Wall::from_millis(1_700_000_000_000 + self.ms),
+        }
+    }
+
+    pub fn pass(&mut self, ms: u64) {
+        self.ms += ms;
+    }
+
+    pub fn take(&mut self, effects: Vec<Effect>) {
+        for effect in effects {
+            if let Effect::Append(record) = &effect {
+                self.log.push((**record).clone());
+            }
+            if let Effect::Fault(error) = &effect {
+                panic!("the machine faulted: {error:?}");
+            }
+            self.effects.push(effect);
+        }
+    }
+
+    pub fn feed(&mut self, input: Input) {
+        let effects = self.machine.handle(input, self.now());
+        self.take(effects);
+    }
+
+    pub fn prompt(&mut self, text: &str) {
+        self.keys += 1;
+        self.feed(Input::Prompt {
+            client: CLIENT.into(),
+            key: self.keys,
+            text: text.into(),
+            origin: InputOrigin::View,
+        });
+    }
+
+    /// The request that is out, which must be the only one asked for since
+    /// the last look.
+    pub fn request(&mut self) -> u64 {
+        let mut ids = Vec::new();
+
+        self.effects.retain(|effect| match effect {
+            Effect::Request { id, .. } => {
+                ids.push(*id);
+                false
+            }
+            _ => true,
+        });
+
+        assert_eq!(ids.len(), 1, "one request is out");
+        ids[0]
+    }
+
+    pub fn request_body(&mut self) -> (u64, Box<lh_session::machine::Request>) {
+        let index = self
+            .effects
+            .iter()
+            .position(|effect| matches!(effect, Effect::Request { .. }))
+            .expect("a request is out");
+        let Effect::Request { id, request } = self.effects.remove(index) else {
+            unreachable!()
+        };
+        assert!(!self.has(|effect| matches!(effect, Effect::Request { .. })));
+        (id, request)
+    }
+
+    pub fn reply(&mut self, exchange: Exchange) {
+        let request = self.request();
+        self.feed(Input::Replied {
+            request,
+            exchange: Box::new(exchange),
+        });
+    }
+
+    pub fn ran(&mut self, call: &str, status: Status) {
+        let result = ToolResult::new(status);
+        let text = result.headline();
+        let message = Message::tool(call.into(), result, text);
+
+        self.feed(Input::Ran {
+            call: call.into(),
+            ran: Ok(Box::new(message)),
+        });
+    }
+
+    pub fn phase(&self) -> Option<Phase> {
+        let status = self.machine.status(self.now().at);
+        status.map(|status| status.phase)
+    }
+
+    pub fn has(&self, wanted: impl Fn(&Effect) -> bool) -> bool {
+        self.effects.iter().any(wanted)
+    }
+
+    pub fn runs(&self, call: &str) -> bool {
+        self.has(|effect| matches!(effect, Effect::Run(request) if request.call() == call))
+    }
+
+    /// The log after its opening, one word per record.
+    pub fn kinds(&self) -> Vec<String> {
+        self.log[2..].iter().map(kind).collect()
+    }
+}
+
+pub fn kind(record: &Record) -> String {
+    let value = serde_json::to_value(record).unwrap();
+    let name = value["type"].as_str().unwrap();
+
+    let detail = match record {
+        Record::Message { message, .. } => {
+            let role = value["message"]["role"].as_str().unwrap().to_owned();
+            match &message.result {
+                Some(result) => {
+                    let status = serde_json::to_value(result.status).unwrap();
+                    let reason = serde_json::to_value(result.reason).unwrap();
+                    let word = reason.as_str().or(status.as_str()).unwrap();
+                    format!("{role}:{word}")
+                }
+                None => role,
+            }
+        }
+        Record::Attempt(attempt) => match &attempt.error {
+            Some(error) => error.clone(),
+            None => attempt.http_status.to_string(),
+        },
+        Record::Policy(policy) => {
+            let decision = serde_json::to_value(policy.decision).unwrap();
+            decision.as_str().unwrap_or("none").to_owned()
+        }
+        Record::Done(done) => {
+            value["outcome"].as_str().unwrap_or_default().to_owned() + {
+                assert!(done.timing.valid(), "the phases sum to the turn");
+                ""
+            }
+        }
+        _ => return name.to_owned(),
+    };
+
+    format!("{name}:{detail}")
+}
+
+pub fn exchange(result: Result<ModelResult, Error>, status: u16) -> Exchange {
+    Exchange {
+        result,
+        usage: None,
+        content: String::new(),
+        reasoning: String::new(),
+        status,
+        retry_after_ms: None,
+        bytes: 0,
+        output_ms: None,
+        answer_ms: None,
+        request_id: None,
+        cost_usd_estimate: None,
+        sent: Sent {
+            body_sha256: "0123456789abcdef".into(),
+            prefix: None,
+            unsent_thinking: 0,
+        },
+    }
+}
+
+pub fn answer(text: &str) -> Exchange {
+    let message = Message::text(Role::Assistant, text.into());
+    said(message)
+}
+
+pub fn calls(commands: &[(&str, &str)]) -> Exchange {
+    let tool_calls = (commands.iter())
+        .map(|(id, command)| {
+            let arguments = json!({ "command": command }).to_string();
+            Call::shell((*id).into(), arguments)
+        })
+        .collect();
+
+    said(Message {
+        content: None,
+        tool_calls,
+        ..Message::text(Role::Assistant, String::new())
+    })
+}
+
+pub fn said(message: Message) -> Exchange {
+    let reply = ModelResult {
+        message,
+        usage: None,
+        speed: Speed::default(),
+        replaced: Vec::new(),
+    };
+
+    exchange(Ok(reply), 200)
+}
+
+pub fn failed(name: &'static str, status: u16) -> Exchange {
+    let error = Error::new(name).with(Fact::Status(status));
+    exchange(Err(error), status)
+}
+
+pub fn cancelled(shown: &str) -> Exchange {
+    Exchange {
+        content: shown.into(),
+        ..exchange(Err(Error::new(Error::CANCELLED)), 200)
+    }
+}
+
+pub fn outcome(session: &Session) -> Outcome {
+    let done = session.log.iter().rev().find_map(|record| match record {
+        Record::Done(done) => Some(done),
+        _ => None,
+    });
+
+    done.expect("a turn ended").outcome
+}

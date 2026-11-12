@@ -73,6 +73,7 @@ pub struct State {
     /// What the provider counted for the current context, until an edit or a
     /// rewind makes it another.
     measured: Option<Usage>,
+    measured_len: usize,
 }
 
 impl Default for State {
@@ -97,6 +98,7 @@ impl Default for State {
             children: BTreeMap::new(),
             usage: UsageTotal::default(),
             measured: None,
+            measured_len: 0,
         }
     }
 }
@@ -194,6 +196,11 @@ impl State {
         &self.usage
     }
 
+    /// Context slots already covered by the current provider measurement.
+    pub fn measured_len(&self) -> usize {
+        self.measured_len
+    }
+
     pub fn measured(&self) -> Option<&Usage> {
         self.measured.as_ref()
     }
@@ -240,6 +247,8 @@ impl State {
             Record::Frame(frame) => {
                 require(frame.valid())?;
                 self.frame = Some(frame.clone());
+                self.measured = None;
+                self.measured_len = 0;
             }
 
             Record::Settings(settings) => {
@@ -306,6 +315,7 @@ impl State {
                 let measures = attempt.error.is_none() && !attempt.summary;
                 if measures && attempt.usage.is_some() {
                     self.measured = attempt.usage;
+                    self.measured_len = self.context().len();
                 }
             }
 
@@ -380,6 +390,7 @@ impl State {
         self.contexts.push(Context { from: seq, slots });
         self.decided.clear();
         self.measured = None;
+        self.measured_len = 0;
     }
 
     fn edit(&mut self, seq: Seq, edit: &Edit) -> Result<()> {
@@ -417,6 +428,8 @@ impl State {
         }
         if let Some(frame) = &edit.frame {
             self.frame = Some(frame.clone());
+            self.measured = None;
+            self.measured_len = 0;
         }
         self.begin(seq, slots);
 
