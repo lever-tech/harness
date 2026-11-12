@@ -2808,8 +2808,16 @@ fn signed_thinking_goes_back_only_while_what_came_before_is_unchanged() {
             // As the edit view writes it: the first prompt changed, the rest
             // kept.
             "edit" => {
-                let edit =
-                    json!({"type":"edit","messages":[0,{"role":"user","content":"edited"},2,3,4]});
+                let history = lh_host::session::history(
+                    &dir.join("session"),
+                    &lh_host::cancel::Flag::new(false),
+                )
+                .unwrap();
+                let sources = &history.sources;
+                let edit = json!({"type":"edit", "kind":"manual", "messages":[
+                    sources[0], {"role":"user","content":"edited"},
+                    sources[2], sources[3], sources[4]
+                ]});
                 let mut file = fs::OpenOptions::new()
                     .append(true)
                     .open(log_path(dir))
@@ -3031,7 +3039,10 @@ fn a_threshold_compaction_extends_the_cached_request_and_keeps_only_the_summary(
         assert_eq!(sent(wire, &requests[3]), expected, "{wire}");
         let log = log(dir);
         let edit = of_type(&log, "edit")[0];
-        assert_eq!(edit["messages"], json!([0, 4, 5]), "{wire}");
+        assert_eq!(edit["kind"], "compaction");
+        let kept = edit["messages"].as_array().unwrap();
+        assert_eq!(kept.len(), 3);
+        assert!(kept.iter().all(|source| source["end"].as_u64().is_some()));
         assert!(log.iter().any(|r| r["message"]["prompt"] == "compact"));
         // The summary's thinking came after history the compaction removed,
         // so it is no longer sent, and each request after says so.

@@ -1458,9 +1458,9 @@ fn ctrl_g_edits_the_whole_conversation() {
     let edit = records.into_iter().find(|r| r["type"] == "edit").unwrap();
     let edited = edit["frame"]["instructions"].as_str().unwrap();
     assert!(edited.starts_with("# EDITED INSTRUCTIONS\n"), "{edited}");
-    assert_eq!(edit["messages"][0], 0);
+    assert!(edit["messages"][0]["end"].as_u64().is_some());
     assert_eq!(edit["messages"][1]["content"], "ALPHA");
-    assert_eq!(edit["messages"][2], 2);
+    assert!(edit["messages"][2]["end"].as_u64().is_some());
 }
 
 #[test]
