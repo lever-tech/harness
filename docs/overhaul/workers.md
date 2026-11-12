@@ -97,3 +97,27 @@
 - Host leaf tests cover failed helper starts, log-open/write failures, rollover, missing/stuck capture;
   initial crate run caught direct Instant reads; replaced with a Clock-backed cleanup guard, failed test passes.
 - Session 79 tests and spine binary test pass; fmt and workspace/all-target clippy -D warnings pass.
+## R9 proposal only: admission and exact descendant cancellation
+- Today forward() acknowledges mailbox delivery, not admission: Effect::Refused reaches views only;
+  a later Mark clears busy without proving acceptance, so send claims success and wait says "not started".
+- Options: subscribe a private view (no new message type, but view/retirement overhead and fragile event filtering);
+  add an admission reply to Mail (direct, but a parallel reply route); or enrich the existing actor Report.
+- Recommend a typed, forced per-prompt admission receipt on Report: client/key plus accepted, already-taken,
+  or refused(reason); None on ordinary/cold reports. Derive it from existing Refused/taken state after sync.
+- Registry holds a bounded pending send callback keyed by child life and dispatch/client/key; answer only on
+  its matching receipt, once. Marks still fence mail, never stand for admission; refuse/actor-gone/drop release callbacks.
+- Return refusal through existing Ran so the parent's tool result records it; do not append to a child log
+  that refused admission or turn a sender error into the child's fault. Test full queue, duplicate, stale life,
+  retirement/held mail, callback loss and refusal followed by another send; bound pending receipts before forwarding.
+- Second Stop: recommend a typed machine Effect::CancelChildren { interval }, executed by the registry, not
+  inferred there from raw Stop mail. First Stop cancels local work; second escalates the same linked work scope.
+- Machine cost: an explicit escalation/scope state and effect, plus a guarded interval-cancel input at children;
+  compaction/retry/follow-up stages must retain scope while linked work remains, including after local Done.
+- Registry cost in either option: bounded parent-interval→child-interval links, recursive traversal/acknowledgments,
+  and comparison at child delivery, so replaced intervals, direct/unlinked work and later turns are never targeted.
+- Registry-only escalation avoids an Effect variant but duplicates first/second Stop lifecycle and races queued
+  stops, local completion and compaction; exactness still requires actor-issued interval tokens and guarded delivery.
+- Reuse Dispatch for send correlation, not as a work-interval token: linked intervals can span accepted follow-ups.
+  Tests must cover delayed second Stop, replacement/unlink, grandchildren, completed parent and duplicate cancellation.
+- No R9 code or format change here. If links must survive restart, design durable scope records and bump VERSION;
+  otherwise explicitly bound this to live intervals and report interrupted linkage rather than guessing from paths.
