@@ -215,7 +215,10 @@ pub enum Recorded {
     /// messages themselves never cross; a view that must show the rewritten
     /// tail resets and reads it again.
     Edit {
-        rewound: usize,
+        kind: crate::record::EditKind,
+    },
+    Rewind {
+        to: u64,
     },
     Settings(RecordedSettings),
     /// A turn begins, at a wall-clock time.
@@ -239,9 +242,8 @@ impl Recorded {
                 message: RecordedMessage::from(message).into_owned(),
             },
             Record::Policy(policy) => Self::Policy(policy.into()),
-            Record::Edit { messages, .. } => Self::Edit {
-                rewound: messages.len(),
-            },
+            Record::Edit { kind, .. } => Self::Edit { kind: *kind },
+            Record::Rewind { to } => Self::Rewind { to: *to },
             Record::Settings(settings) => Self::Settings(settings.into()),
             Record::Started { at_ms, .. } => Self::Started { at_ms: *at_ms },
             Record::Attempt(attempt) => Self::Attempt(attempt.into()),
@@ -1091,7 +1093,7 @@ mod recorded_tests {
             sealed(),
             {"type":"policy","tool_call_id":"call-1","command":"ls","agent":"kid","decision":"ask",
                 "rule":7,"approval":"allow_once"},
-            {"type":"edit","messages":[{"role":"user","content":SECRET},0]},
+            {"type":"edit","kind":"manual","messages":[{"role":"user","content":SECRET},{"start":1,"end":2,"slot":0}]},
             {"type":"frame","endpoint":"https://provider.invalid/v1","wire":"chat_completions",
                 "model":"m","effort":null,"max_tokens":1024,"instructions":format!("you are {SECRET}"),
                 "tools":[{"description":SECRET,"name":SECRET}],"extra_body":null,"cache_ttl":null},
@@ -1211,7 +1213,7 @@ mod recorded_tests {
             [1, {"type":"policy","tool_call_id":"call-1","command":"ls","decision":"ask",
                 "approval":"allow_once"}],
             [4, {"type": "settings", "name": "own", "profile": "work", "effort": "low"}],
-            [2, {"type": "edit", "rewound": 2}],
+            [2, {"type": "edit", "kind": "manual"}],
             [5, {"type": "started", "at_ms": 7}],
             [8, {"type": "child", "name": "kid"}],
             [9, {"type":"done","outcome":"completed","error":null,"detail":"boom","total_ms":99,"ended_unix_ms":1000,"by_phase":{"queued":99}}],

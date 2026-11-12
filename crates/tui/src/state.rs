@@ -1187,12 +1187,9 @@ pub(crate) mod tests {
             native.view.relay().unwrap();
             // Another view rewound the log: keeping every message still
             // replaces the display a click names, because its order moves.
-            let kept = (0..5).map(lh_core::record::Entry::Keep).collect();
-            let edit = Record::Edit {
-                frame: None,
-                messages: kept,
-            };
-            client.fixture(vec![edit]).unwrap();
+            let facts = client.facts().settled().unwrap();
+            let kept = (0..5).map(lh_host::client::EditEntry::Keep).collect();
+            client.edit(&facts, Some(kept), None).unwrap();
             native.drive(client).unwrap();
             assert_eq!(native.core.message, "the log changed; shown again");
             // The rows the click named are the first click's, so the block

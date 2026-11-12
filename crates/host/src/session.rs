@@ -769,6 +769,7 @@ pub fn edit(
     }
     let start = session.bytes();
     session.append(Record::Edit {
+        kind: lh_core::record::EditKind::Manual,
         frame: None,
         messages: entries,
     })?;
@@ -919,7 +920,24 @@ mod tests {
         }
         taken
     }
-    fn takes(session: &mut Session, record: Value) -> bool {
+    fn takes(session: &mut Session, mut record: Value) -> bool {
+        if record["type"] == "edit" {
+            record["kind"] = json!("manual");
+            if let Some(entries) = record["messages"].as_array_mut() {
+                for entry in entries {
+                    if let Some(index) = entry.as_u64() {
+                        *entry = json!(
+                            session
+                                .history
+                                .sources
+                                .get(index as usize)
+                                .copied()
+                                .unwrap_or_default()
+                        );
+                    }
+                }
+            }
+        }
         serde_json::from_value(record).is_ok_and(|r| session.append(r).is_ok())
     }
     fn prompts(history: &History) -> usize {
@@ -929,10 +947,11 @@ mod tests {
             .filter(|m| m.role == Role::User)
             .count()
     }
-    fn keep_system() -> Record {
+    fn keep_system(history: &History) -> Record {
         Record::Edit {
+            kind: lh_core::record::EditKind::Manual,
             frame: None,
-            messages: vec![Entry::Keep(0)],
+            messages: vec![Entry::Keep(history.sources[0])],
         }
     }
     fn text(session: &mut Session, role: Role, text: &str) {
@@ -1308,7 +1327,10 @@ mod tests {
         let end = session.bytes();
         session.release();
         assert_eq!(
-            session.append(keep_system()).unwrap_err().name(),
+            session
+                .append(keep_system(&session.history))
+                .unwrap_err()
+                .name(),
             "SessionBusy"
         );
         assert_eq!(
@@ -1318,7 +1340,7 @@ mod tests {
         assert!(!session.journal.failed);
         assert_eq!(session.bytes(), end);
         assert!(session.acquire(&flag()).unwrap());
-        session.append(keep_system()).unwrap();
+        session.append(keep_system(&session.history)).unwrap();
         assert!(session.bytes() > end);
     }
 
@@ -1326,9 +1348,12 @@ mod tests {
     fn failed_append_poisons_the_session() {
         let (_tmp, _, mut session) = fresh();
         session.journal.log = session.journal.dir.file(LOG, Open::Read).unwrap();
-        assert!(session.append(keep_system()).is_err());
+        assert!(session.append(keep_system(&session.history)).is_err());
         assert_eq!(
-            session.append(keep_system()).unwrap_err().name(),
+            session
+                .append(keep_system(&session.history))
+                .unwrap_err()
+                .name(),
             "LogFailed"
         );
     }
@@ -1517,10 +1542,20 @@ mod tests {
     fn an_edit_that_drops_later_prompts_keeps_artifact_numbers() {
         let (_tmp, path, mut session) = fresh();
         let keep = |path: &Path, count: usize| {
-            let seen = read(path).unwrap().messages;
-            edit(path, &seen, (0..count).map(Entry::Keep).collect(), &flag())
-                .unwrap()
-                .0
+            let history = read(path).unwrap();
+            let seen = history.messages;
+            edit(
+                path,
+                &seen,
+                history.sources[..count]
+                    .iter()
+                    .copied()
+                    .map(Entry::Keep)
+                    .collect(),
+                &flag(),
+            )
+            .unwrap()
+            .0
         };
         turn(&mut session, "one");
         text(&mut session, Role::User, "two");
@@ -1559,7 +1594,8 @@ mod tests {
         };
         let edit_error =
             |seen: &[Message], entries| edit(&path, seen, entries, &flag()).err().unwrap().name();
-        let keep = Entry::Keep;
+        let sources = read(&path).unwrap().sources;
+        let keep = |index: usize| Entry::Keep(sources.get(index).copied().unwrap_or_default());
         // Authored context may reorder or leave calls open, but it starts with
         // the system message and keeps each existing message at most once.
         for entries in [
@@ -1860,12 +1896,13 @@ mod tests {
         let new = |role, text: &str| Entry::New(Box::new(Message::text(role, text.into())));
         session
             .append(Record::Edit {
+                kind: lh_core::record::EditKind::Manual,
                 frame: Some(Frame {
                     instructions: "new instructions\n".into(),
                     ..frame()
                 }),
                 messages: vec![
-                    Entry::Keep(0),
+                    Entry::Keep(session.history.sources[0]),
                     new(Role::User, "new question é"),
                     new(Role::Assistant, "new answer"),
                 ],
@@ -2718,12 +2755,17 @@ mod tests {
                 } else {
                     rng.range(1..=all)
                 };
-                let mut messages: Vec<_> = (0..kept).map(Entry::Keep).collect();
+                let mut messages: Vec<_> = history.sources[..kept]
+                    .iter()
+                    .copied()
+                    .map(Entry::Keep)
+                    .collect();
                 if rng.chance(50) {
                     let prompt = Message::text(Role::User, "new".into());
                     messages.push(Entry::New(Box::new(prompt)));
                 }
                 serde_json::to_value(Record::Edit {
+                    kind: lh_core::record::EditKind::Manual,
                     frame: None,
                     messages,
                 })

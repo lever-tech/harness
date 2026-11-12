@@ -315,13 +315,30 @@ impl Session {
                 }
                 None => None,
             };
-            let messages = edit.entries.unwrap_or_else(|| {
-                (0..writer.history.messages.len())
-                    .map(lh_core::record::Entry::Keep)
-                    .collect()
-            });
+            let messages = match edit.entries {
+                Some(entries) => entries
+                    .into_iter()
+                    .map(|entry| match entry {
+                        lh_host::client::EditEntry::Keep(index) => writer
+                            .history
+                            .sources
+                            .get(index)
+                            .copied()
+                            .map(lh_core::record::Entry::Keep)
+                            .ok_or(Error::new("InvalidRecord")),
+                        lh_host::client::EditEntry::New(message) => {
+                            Ok(lh_core::record::Entry::New(message))
+                        }
+                    })
+                    .collect::<Result<Vec<_>>>()?,
+                None => writer.history.kept(),
+            };
             writer.history.check_sendable(&messages)?;
-            let record = lh_core::record::Record::Edit { frame, messages };
+            let record = lh_core::record::Record::Edit {
+                kind: lh_core::record::EditKind::Manual,
+                frame,
+                messages,
+            };
             writer.append_with(
                 record.clone(),
                 lh_host::session::journal::Sync::Fence(lh_host::session::journal::Fence::Saved),
@@ -403,18 +420,22 @@ impl Session {
             let nothing = || Error::new("NothingToRewind");
             let rank = writer
                 .history
-                .prompts
+                .rewind_points
                 .len()
                 .checked_sub(count)
                 .filter(|_| count > 0)
                 .ok_or_else(nothing)?;
-            let index = *writer.history.prompts.get(rank).ok_or_else(nothing)?;
-            let message = &writer.history.messages[index];
-            let prompt = message.content.clone().unwrap_or_default();
-            let record = lh_core::record::Record::Edit {
-                frame: None,
-                messages: (0..index).map(lh_core::record::Entry::Keep).collect(),
+            let point = writer.history.rewind_points.get(rank).ok_or_else(nothing)?;
+            let message = writer
+                .history
+                .message_at(point.source)
+                .ok_or_else(nothing)?;
+            let prompt = if message.typed() {
+                message.content.clone().unwrap_or_default()
+            } else {
+                String::new()
             };
+            let record = lh_core::record::Record::Rewind { to: point.to };
             writer.append_with(
                 record.clone(),
                 lh_host::session::journal::Sync::Fence(lh_host::session::journal::Fence::Saved),

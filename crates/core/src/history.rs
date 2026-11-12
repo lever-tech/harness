@@ -42,6 +42,9 @@ pub struct History {
     pub sources: Vec<crate::projection::Source>,
     archived: BTreeMap<crate::projection::Source, Message>,
     source_end: u64,
+    boundaries: BTreeSet<u64>,
+    context: Vec<(u64, ContextChange)>,
+    pub rewind_points: Vec<RewindPoint>,
     /// End of the newest context edit; fences private context reads.
     /// Display ranks remain chronological across this revision.
     pub order: u64,
@@ -111,6 +114,17 @@ pub struct History {
     resolving: bool,
     batch_profiles: BTreeMap<String, String>,
 }
+enum ContextChange {
+    Append(crate::projection::Source),
+    System(crate::projection::Source),
+    Replace(Vec<crate::projection::Source>),
+}
+
+pub struct RewindPoint {
+    pub to: u64,
+    pub source: crate::projection::Source,
+}
+
 struct OriginalChild {
     name: String,
     profile: String,
@@ -309,7 +323,10 @@ impl History {
                 self.check_message(message)
             }
             Record::Policy(policy) => self.check_policy(policy).map(drop),
-            Record::Edit { messages, frame } => {
+            Record::Rewind { to } => self.context_at(*to).map(drop),
+            Record::Edit {
+                messages, frame, ..
+            } => {
                 if frame.as_ref().is_some_and(|frame| !frame.valid()) {
                     return Err(Error::new("InvalidRecord"));
                 }
@@ -324,8 +341,9 @@ impl History {
     pub fn commit_source(&mut self, record: Record, source: crate::projection::Source) {
         use crate::projection::Display;
         self.source_end = self.source_end.max(source.end);
+        self.boundaries.insert(source.end);
         let previous_display = self.display.len();
-        let context_change = matches!(&record, Record::Edit { .. });
+        let context_change = matches!(&record, Record::Edit { .. } | Record::Rewind { .. });
         let checkpoint = matches!(&record, Record::Message { message, .. }
             if message.role == Role::User || (!self.display_group && message.role == Role::Assistant
                 && message.content.as_deref().is_some_and(|text| !text.trim().is_empty())));
@@ -350,6 +368,8 @@ impl History {
                     source,
                 });
                 self.sources.push(source);
+                self.context
+                    .push((source.end, ContextChange::Append(source)));
             }
             Record::Frame(_) => {
                 // A private frame moves no display rank, so it moves no order.
@@ -382,6 +402,10 @@ impl History {
                         });
                     }
                 }
+            }
+            Record::Rewind { .. } => {
+                self.order = source.end;
+                self.display_group = false;
             }
             Record::Policy(_) => {
                 self.policy_end = source.end;
@@ -439,7 +463,15 @@ impl History {
                 if let Some(input) = input {
                     self.inputs.retire(input);
                 }
-                self.message(message)
+                let typed = message.typed();
+                let assistant = message.role == Role::Assistant;
+                self.message(message);
+                if typed || (assistant && Transcript::sendable(self.messages[1..].iter()).is_ok()) {
+                    self.rewind_points.push(RewindPoint {
+                        to: if typed { source.start } else { source.end },
+                        source,
+                    });
+                }
             }
             Record::Policy(policy) => {
                 let skip = policy::skip_reason(policy.decision, policy.approval);
@@ -480,7 +512,9 @@ impl History {
                     );
                 }
             }
-            Record::Edit { messages, frame } => {
+            Record::Edit {
+                messages, frame, ..
+            } => {
                 self.edit(messages, source);
                 if let Some(frame) = frame {
                     self.archived
@@ -489,6 +523,15 @@ impl History {
                     self.messages[0] = frame.system();
                     self.frame = Some(frame);
                 }
+                self.context
+                    .push((source.end, ContextChange::Replace(self.sources.clone())));
+            }
+            Record::Rewind { to } => {
+                let sources = self.context_at(to).expect("checked rewind");
+                let entries = sources.into_iter().map(Entry::Keep).collect();
+                self.edit(entries, source);
+                self.context
+                    .push((source.end, ContextChange::Replace(self.sources.clone())));
             }
             Record::Frame(frame) => {
                 match self.messages.first_mut() {
@@ -500,6 +543,8 @@ impl History {
                     None => self.messages.push(frame.system()),
                 }
                 self.frame = Some(frame);
+                self.context
+                    .push((source.end, ContextChange::System(source)));
             }
             Record::Settings(settings) => self.settings = Some(settings),
             // After a crash a turn may begin while the last one never ended.
@@ -548,6 +593,53 @@ impl History {
             .and_then(|index| self.messages.get(index))
             .or_else(|| self.archived.get(&source))
     }
+    /// Entries addressing the current model context by immutable source.
+    pub fn kept(&self) -> Vec<Entry> {
+        self.sources.iter().copied().map(Entry::Keep).collect()
+    }
+
+    /// Restore a past context without replaying effects. An incomplete batch
+    /// snaps to its last sendable prefix, before its assistant decision.
+    pub fn context_at(&self, to: u64) -> Result<Vec<crate::projection::Source>> {
+        if !self.boundaries.contains(&to) {
+            return Err(Error::new("InvalidRewind"));
+        }
+        let mut sources = Vec::new();
+        for (at, change) in &self.context {
+            if *at > to {
+                break;
+            }
+            match change {
+                ContextChange::Append(source) => sources.push(*source),
+                ContextChange::System(source) => {
+                    if sources.is_empty() {
+                        sources.push(*source);
+                    } else {
+                        sources[0] = *source;
+                    }
+                }
+                ContextChange::Replace(replacement) => sources.clone_from(replacement),
+            }
+        }
+        if sources.is_empty() {
+            return Err(Error::new("InvalidRewind"));
+        }
+        let mut transcript = Transcript::default();
+        let mut safe = 1;
+        for (index, source) in sources.iter().enumerate().skip(1) {
+            let message = self
+                .message_at(*source)
+                .ok_or(Error::new("InvalidRewind"))?;
+            transcript.check(message)?;
+            transcript.commit(message);
+            if transcript.pending().is_empty() {
+                safe = index + 1;
+            }
+        }
+        sources.truncate(safe);
+        Ok(sources)
+    }
+
     fn trim_tail(&mut self) {
         let message = |record: &Record| matches!(record, Record::Message { .. });
         while self.shown > self.tail_limit.unwrap_or(REPLAY_LIMIT) {
@@ -715,7 +807,9 @@ impl History {
         let mut kept = BTreeSet::new();
         for entry in entries {
             let message = match entry {
-                Entry::Keep(n) if kept.insert(*n) => self.messages.get(*n).ok_or_else(invalid)?,
+                Entry::Keep(source) if kept.insert(*source) => {
+                    self.message_at(*source).ok_or_else(invalid)?
+                }
                 Entry::Keep(_) => return Err(invalid()),
                 Entry::New(message) => {
                     check(message)?;
@@ -755,14 +849,15 @@ impl History {
             Ok(transcript) => transcript,
             Err(_) => unreachable!("commit follows check"),
         };
-        let mut old: Vec<_> = std::mem::take(&mut self.messages)
-            .into_iter()
-            .map(Some)
-            .collect();
-        let sources = std::mem::take(&mut self.sources);
+        let mut available = std::mem::take(&mut self.archived);
+        available.extend(
+            std::mem::take(&mut self.sources)
+                .into_iter()
+                .zip(std::mem::take(&mut self.messages)),
+        );
         for (slot, entry) in entries.into_iter().enumerate() {
             let (message, origin) = match entry {
-                Entry::Keep(n) => (old[n].take().unwrap(), sources[n]),
+                Entry::Keep(origin) => (available.remove(&origin).expect("checked source"), origin),
                 Entry::New(message) => (
                     *message,
                     crate::projection::Source {
@@ -774,11 +869,7 @@ impl History {
             self.messages.push(message);
             self.sources.push(origin);
         }
-        for (origin, message) in sources.into_iter().zip(old) {
-            if let Some(message) = message {
-                self.archived.insert(origin, message);
-            }
-        }
+        self.archived = available;
         self.prompts = self
             .messages
             .iter()
@@ -907,6 +998,94 @@ pub(crate) mod tests {
     use serde_json::{Value, json};
 
     #[test]
+    fn rewind_restores_context_before_at_and_after_two_compactions() {
+        let mut history = framed("rules");
+        let mut points = Vec::new();
+        for turn in 0..2 {
+            let before = history.sources.clone();
+            history.apply(say("user", &format!("goal-{turn}"))).unwrap();
+            let prompt = *history.sources.last().unwrap();
+            points.push((prompt.start, before));
+            history.apply(say("assistant", "work")).unwrap();
+            points.push((history.source_end, history.sources.clone()));
+            let system = history.sources[0];
+            history
+                .apply(Record::Edit {
+                    kind: crate::record::EditKind::Compaction,
+                    frame: None,
+                    messages: vec![
+                        Entry::Keep(system),
+                        Entry::New(Box::new(Message::text(
+                            Role::Assistant,
+                            "checkpoint".into(),
+                        ))),
+                    ],
+                })
+                .unwrap();
+            points.push((history.source_end, history.sources.clone()));
+        }
+        assert_eq!(history.rewind_points.len(), 4);
+        let rows = history.display.len();
+        for (to, expected) in points {
+            history.apply(Record::Rewind { to }).unwrap();
+            assert_eq!(history.sources, expected);
+            assert!(history.expected.is_empty());
+        }
+        assert_eq!(history.display.len(), rows + 6);
+        let first_user = history.rewind_points[0].source;
+        let system = history.sources[0];
+        history
+            .apply(Record::Edit {
+                kind: crate::record::EditKind::Manual,
+                frame: None,
+                messages: vec![Entry::Keep(system), Entry::Keep(first_user)],
+            })
+            .unwrap();
+        assert_eq!(history.messages[1].content.as_deref(), Some("goal-0"));
+    }
+
+    #[test]
+    fn rewind_inside_a_tool_batch_snaps_before_its_decision() {
+        let mut history = framed("rules");
+        history.apply(say("user", "work")).unwrap();
+        let before = history.sources.clone();
+        let mut assistant = Message::text(Role::Assistant, String::new());
+        assistant
+            .tool_calls
+            .push(Call::shell("one".into(), "{}".into()));
+        assistant
+            .tool_calls
+            .push(Call::shell("two".into(), "{}".into()));
+        history
+            .apply(Record::Message {
+                input: None,
+                message: assistant,
+            })
+            .unwrap();
+        let inside = history.source_end;
+        let result = Message::tool(
+            "one".into(),
+            ToolResult::skipped(Skip::NotRun),
+            "not run".into(),
+        );
+        history
+            .apply(Record::Message {
+                input: None,
+                message: result,
+            })
+            .unwrap();
+        let partial = history.source_end;
+        for to in [inside, partial] {
+            history.apply(Record::Rewind { to }).unwrap();
+            assert_eq!(history.sources, before);
+            assert!(history.transcript.pending().is_empty());
+            assert!(history.expected.is_empty());
+        }
+        assert_eq!(history.rewind_points.len(), 1);
+        assert_eq!(history.display.len(), 5);
+    }
+
+    #[test]
     fn only_an_edit_moves_the_order() {
         let mut history = framed("rules");
         let frame = Record::Frame(history.frame.clone().unwrap());
@@ -920,8 +1099,9 @@ pub(crate) mod tests {
         assert_eq!(history.order, before, "a frame moves no order");
         history.commit_source(
             Record::Edit {
+                kind: crate::record::EditKind::Manual,
                 frame: None,
-                messages: vec![Entry::Keep(0)],
+                messages: vec![Entry::Keep(history.sources[0])],
             },
             source(20, 30),
         );
@@ -935,9 +1115,21 @@ pub(crate) mod tests {
         log(json!({"type":"message","message":{"role":role,"content":text}}))
     }
     fn apply(history: &mut History, records: Value) {
-        for record in log::<Vec<Record>>(records) {
+        for value in records.as_array().unwrap() {
+            let record = fixture_record(history, value.clone());
             history.apply(record).unwrap();
         }
+    }
+    pub(crate) fn fixture_record(history: &History, mut value: Value) -> Record {
+        if value["type"] == "edit" {
+            value["kind"] = json!("manual");
+            for entry in value["messages"].as_array_mut().unwrap() {
+                if let Some(index) = entry.as_u64() {
+                    *entry = json!(history.sources[index as usize]);
+                }
+            }
+        }
+        log(value)
     }
     pub(crate) fn framed(instructions: &str) -> History {
         let shell = vec!["/bin/sh".into(), "-c".into()].try_into().unwrap();
@@ -1183,16 +1375,20 @@ pub(crate) mod tests {
                 {"type":"message","message":{"role":"assistant","content":"second"}},
             ]),
         );
-        let base = vec![Entry::Keep(0), Entry::Keep(1), Entry::Keep(2)];
+        let base = vec![
+            Entry::Keep(history.sources[0]),
+            Entry::Keep(history.sources[1]),
+            Entry::Keep(history.sources[2]),
+        ];
         assert!(history.check_sendable(&base).is_ok());
 
         let mut call = Message::text(Role::Assistant, String::new());
         call.tool_calls
             .push(Call::shell("pending".into(), "{}".into()));
         let trailing = vec![
-            Entry::Keep(0),
-            Entry::Keep(1),
-            Entry::Keep(2),
+            Entry::Keep(history.sources[0]),
+            Entry::Keep(history.sources[1]),
+            Entry::Keep(history.sources[2]),
             Entry::New(Box::new(call)),
         ];
         assert!(
@@ -1207,9 +1403,9 @@ pub(crate) mod tests {
         let ghost = log::<Message>(json!({"role":"tool","content":"out",
             "tool_call_id":"ghost","result":{"status":"edited"}}));
         let result = vec![
-            Entry::Keep(0),
-            Entry::Keep(1),
-            Entry::Keep(2),
+            Entry::Keep(history.sources[0]),
+            Entry::Keep(history.sources[1]),
+            Entry::Keep(history.sources[2]),
             Entry::New(Box::new(ghost)),
         ];
         assert!(history.check_edit(&result).is_ok());
@@ -1240,9 +1436,16 @@ pub(crate) mod tests {
                 ]}},
             ]),
         );
-        let still = vec![Entry::Keep(0), Entry::Keep(1), Entry::Keep(2)];
+        let still = vec![
+            Entry::Keep(history.sources[0]),
+            Entry::Keep(history.sources[1]),
+            Entry::Keep(history.sources[2]),
+        ];
         assert!(history.check_sendable(&still).is_ok(), "damage may stay");
-        let repaired = vec![Entry::Keep(0), Entry::Keep(1)];
+        let repaired = vec![
+            Entry::Keep(history.sources[0]),
+            Entry::Keep(history.sources[1]),
+        ];
         assert!(
             history.check_sendable(&repaired).is_ok(),
             "a partial repair is not trapped"
@@ -1260,7 +1463,7 @@ pub(crate) mod tests {
             ]),
         );
         let entries = vec![
-            Entry::Keep(0),
+            Entry::Keep(history.sources[0]),
             Entry::New(log(json!({"role":"assistant","content":"edited"}))),
         ];
         let expected = history.check_edit(&entries).unwrap();

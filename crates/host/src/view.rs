@@ -440,11 +440,7 @@ fn prompts(client: Option<&crate::client::Client>) -> Result<Vec<lh_core::comman
         .collect();
     for (index, item) in items.iter_mut().enumerate() {
         item.value = (index + 1).to_string();
-        item.detail = format!(
-            "drops {} prompt{}",
-            index + 1,
-            if index == 0 { "" } else { "s" }
-        );
+        item.detail = format!("restores point {}{}", index + 1, "");
     }
     if items.is_empty() {
         return Err(Error::new("NothingToRewind"));

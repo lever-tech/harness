@@ -206,7 +206,9 @@ mod tests {
         framed("rules")
     }
     fn apply(history: &mut History, value: Value) {
-        history.apply(record(value)).unwrap();
+        history
+            .apply(crate::history::tests::fixture_record(history, value))
+            .unwrap();
     }
     fn accepted(input: u64, client: u64, id: u64, text: &str) -> Value {
         json!({"type":"accepted", "input":input, "client":format!("{client:016x}"), "id":id, "text":text, "at_ms":0})
@@ -239,7 +241,15 @@ mod tests {
     }
     fn refuse(history: &mut History, value: Value) {
         let before = state(history);
-        assert!(history.apply(record(value.clone())).is_err(), "{value}");
+        assert!(
+            history
+                .apply(crate::history::tests::fixture_record(
+                    history,
+                    value.clone()
+                ))
+                .is_err(),
+            "{value}"
+        );
         let transactional = state(history) == before;
         assert!(transactional, "refusal must be transactional: {value}");
     }

@@ -1191,8 +1191,9 @@ fn authored_unanswered_rebound_calls_are_context_not_recovery_or_execution() {
     let call = Call::shell("reused".into(), r#"{"command":"touch effect"}"#.into());
     message.tool_calls.push(call);
     let new = || Entry::New(Box::new(message.clone()));
-    let messages = vec![Entry::Keep(0), new(), new()];
+    let messages = vec![Entry::Keep(host.history().sources[0]), new(), new()];
     host.append(Record::Edit {
+        kind: lh_core::record::EditKind::Manual,
         messages,
         frame: None,
     })
@@ -1232,11 +1233,12 @@ fn editing_a_possibly_issued_id_does_not_transfer_its_reserved_artifact_to_autho
         .insert("tool-0.bin".into(), "old bytes are not permission".into());
     let authored = shell(r#"{"command":"touch effect","store":"new"}"#);
     let messages = vec![
-        Entry::Keep(0),
-        Entry::Keep(1),
+        Entry::Keep(host.history().sources[0]),
+        Entry::Keep(host.history().sources[1]),
         Entry::New(Box::new(authored)),
     ];
     host.append(Record::Edit {
+        kind: lh_core::record::EditKind::Manual,
         messages,
         frame: None,
     })
@@ -1261,8 +1263,9 @@ fn original_child_occurrence_reconciles_after_edit_without_repairing_a_rebound_a
     let dispatch = dispatched(&host, "same-id");
     let authored = r#"{"name":"authored-child","profile":"different","prompt":"new"}"#;
     let authored = Entry::New(Box::new(delegation("same-id", authored)));
-    let messages = vec![Entry::Keep(0), authored];
+    let messages = vec![Entry::Keep(host.history().sources[0]), authored];
     host.append(Record::Edit {
+        kind: lh_core::record::EditKind::Manual,
         messages,
         frame: None,
     })

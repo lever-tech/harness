@@ -3122,8 +3122,8 @@ mod tests {
             .edit(
                 &facts,
                 Some(vec![
-                    lh_core::record::Entry::Keep(0),
-                    lh_core::record::Entry::Keep(1),
+                    lh_host::client::EditEntry::Keep(0),
+                    lh_host::client::EditEntry::Keep(1),
                 ]),
                 None,
             )
@@ -3167,8 +3167,8 @@ mod tests {
             .edit(
                 &facts,
                 Some(vec![
-                    lh_core::record::Entry::Keep(0),
-                    lh_core::record::Entry::Keep(1),
+                    lh_host::client::EditEntry::Keep(0),
+                    lh_host::client::EditEntry::Keep(1),
                 ]),
                 None,
             )
@@ -3222,8 +3222,8 @@ mod tests {
                 .edit(
                     &facts,
                     Some(vec![
-                        lh_core::record::Entry::Keep(0),
-                        lh_core::record::Entry::Keep(1),
+                        lh_host::client::EditEntry::Keep(0),
+                        lh_host::client::EditEntry::Keep(1),
                     ]),
                     None,
                 )
@@ -5757,8 +5757,8 @@ mod tests {
                     .edit(
                         &terminal.facts().settled().unwrap(),
                         Some(vec![
-                            lh_core::record::Entry::Keep(0),
-                            lh_core::record::Entry::Keep(1),
+                            lh_host::client::EditEntry::Keep(0),
+                            lh_host::client::EditEntry::Keep(1),
                         ]),
                         None,
                     )

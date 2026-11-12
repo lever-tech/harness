@@ -1021,7 +1021,7 @@ impl Client {
     pub fn edit(
         &self,
         facts: &lh_core::projection::Facts,
-        entries: Option<Vec<lh_core::record::Entry>>,
+        entries: Option<Vec<EditEntry>>,
         instructions: Option<String>,
     ) -> Result<Range<u64>> {
         match self.upload(
@@ -1237,7 +1237,7 @@ pub enum Change {
         draft: FrameDraft,
     },
     Edit {
-        entries: Option<Vec<lh_core::record::Entry>>,
+        entries: Option<Vec<EditEntry>>,
         instructions: Option<String>,
     },
     Preview {
@@ -1246,12 +1246,21 @@ pub enum Change {
         media: Vec<lh_core::media::Kind>,
     },
 }
+/// Private editor positions in the captured context, resolved to durable
+/// sources by the owner before a log edit is written.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum EditEntry {
+    Keep(usize),
+    New(Box<lh_core::conversation::Message>),
+}
+
 /// A completed private editor value, never a second History.
 pub struct Edit {
     pub revision: [u64; 2],
     pub end: u64,
     pub messages: u64,
-    pub entries: Option<Vec<lh_core::record::Entry>>,
+    pub entries: Option<Vec<EditEntry>>,
     pub instructions: Option<String>,
 }
 /// An explicit frame intent, applied by the owner over its resident frame.

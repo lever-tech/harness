@@ -888,7 +888,7 @@ mod tests {
         use lh_core::{
             conversation::{Message, Role},
             projection::{self, ASSEMBLY_BYTES, Assembly, FRAGMENT_BYTES, Fragment, Source},
-            record::{Entry, Frame, Header, Record},
+            record::{Frame, Header, Record},
         };
         let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("session");
@@ -937,6 +937,7 @@ mod tests {
         // A valid edit larger than one 8MiB transport frame, not a new limit: nine answers, each
         // within the 1MiB text limit.
         let added = 9;
+        use lh_host::client::EditEntry as Entry;
         let answer = || {
             Entry::New(Box::new(Message::text(
                 Role::Assistant,
