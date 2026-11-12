@@ -2,13 +2,19 @@
 use super::{Effect, Machine, Now, Stage};
 use crate::record::{Edit, EditKind, Entry, Outcome, Record};
 use lh_core::{
-    compaction::{Policy, estimate, overhead},
+    compaction::{CHECKPOINT, Policy, estimate, overhead},
     conversation::{Message, PROMPT_LIMIT, Prompt, Role, TEXT_LIMIT},
     error::{Error, Fact, Result},
     record::Frame,
+    text,
 };
+use std::{slice, sync::Arc};
 
-const INSTRUCTION: &str = "Summarize the conversation for continuation. Preserve the user's goal, instructions, decisions, important facts, work completed, failures and next steps. Be concise and concrete; do not continue the task.";
+const INSTRUCTION: &str = concat!(
+    "Summarize the conversation for continuation. Preserve the user's goal, ",
+    "instructions, decisions, important facts, work completed, failures and next steps. ",
+    "Be concise and concrete; do not continue the task.",
+);
 
 pub(super) struct Compacting {
     policy: Policy,
@@ -22,61 +28,78 @@ pub(super) struct Compacting {
 }
 
 impl Machine {
+    /// Counts the measured input plus local additions, or estimates the whole
+    /// projection when no provider has measured it yet.
     fn context_tokens(&self) -> u64 {
         let measured = self.state.measured();
         let start = measured.map_or(0, |_| self.state.measured_len());
-        let additions = self.state.context()[start..]
-            .iter()
-            .fold(0_u64, |tokens, slot| {
-                tokens.saturating_add(estimate(std::slice::from_ref(slot.message.as_ref())))
-            });
-        let base = measured.map_or_else(
-            || {
+        let unmeasured = &self.state.context()[start..];
+
+        let additions = unmeasured.iter().fold(0_u64, |tokens, slot| {
+            let message = slice::from_ref(slot.message.as_ref());
+            let estimate = estimate(message);
+
+            tokens.saturating_add(estimate)
+        });
+
+        let base = match measured {
+            Some(usage) => usage.prompt_tokens,
+            None => {
                 let frame = self.state.frame().expect("a turn has a frame");
-                estimate(&[frame.system()]).saturating_add(overhead(frame))
-            },
-            |usage| usage.prompt_tokens,
-        );
+                let system = estimate(&[frame.system()]);
+
+                system.saturating_add(overhead(frame))
+            }
+        };
+
         base.saturating_add(additions)
     }
 
+    /// Leaves room in the model window for the output reserved by the frame.
     fn window(&self) -> Option<u64> {
         self.config.context_tokens.map(|tokens| {
-            tokens.saturating_sub(
-                self.state
-                    .frame()
-                    .and_then(|frame| frame.max_tokens)
-                    .map_or(0, u64::from),
-            )
+            let reservation = self.state.frame().and_then(|frame| frame.max_tokens);
+            let output = reservation.map_or(0, u64::from);
+
+            tokens.saturating_sub(output)
         })
     }
 
+    /// Prevents a reply request from sending a projection known to be too large.
     pub(super) fn fits(&self) -> bool {
-        self.window()
-            .is_none_or(|window| self.context_tokens() < window)
+        let window = self.window();
+
+        window.is_none_or(|window| self.context_tokens() < window)
     }
 
-    fn fresh(&self) -> bool {
+    /// New work has a source after the latest checkpoint. A retained tail
+    /// predates that checkpoint and must not trigger summaries of itself.
+    fn has_new_work(&self) -> bool {
         let context = self.state.context();
-        let checkpoint = context
+        let checkpoints = context
             .iter()
-            .filter(|slot| slot.message.prompt == Some(Prompt::Checkpoint))
-            .map(|slot| slot.source.seq)
-            .max();
+            .filter(|slot| slot.message.prompt == Some(Prompt::Checkpoint));
+        let sources = checkpoints.map(|slot| slot.source.seq);
+        let checkpoint = sources.max();
+
         context
             .iter()
             .any(|slot| checkpoint.is_none_or(|seq| slot.source.seq > seq))
     }
 
+    /// Triggers at a step boundary, at most until a summary fails this turn.
     pub(super) fn should_compact(&self) -> bool {
-        !self.summary_failed
-            && self.fresh()
-            && self
-                .config
-                .compact_threshold
-                .is_some_and(|threshold| self.context_tokens() >= threshold)
+        if self.summary_failed || !self.has_new_work() {
+            return false;
+        }
+
+        let threshold = self.config.compact_threshold;
+
+        threshold.is_some_and(|threshold| self.context_tokens() >= threshold)
     }
 
+    /// Starts an idle, compaction-only turn. A busy or empty session echoes
+    /// the sender's identity without taking a prompt or writing a record.
     pub(super) fn manual_compact(
         &mut self,
         client: String,
@@ -86,19 +109,23 @@ impl Machine {
     ) -> Result<()> {
         let error = if !matches!(self.stage, Stage::Idle) {
             Some(Error::new("SessionBusy"))
-        } else if self.state.frame().is_none() || !self.fresh() {
+        } else if self.state.frame().is_none() || !self.has_new_work() {
             Some(Error::new("NothingToCompact"))
         } else {
             None
         };
+
         if let Some(error) = error {
             self.effects.push(Effect::Refused { client, key, error });
             return Ok(());
         }
+
         self.start_turn(now)?;
         self.start_compact(focus, true, now)
     }
 
+    /// Freezes the policy and source selection, then asks for a summary.
+    /// A preparation failure can fall back only to a fitting automatic reply.
     pub(super) fn start_compact(
         &mut self,
         focus: Option<String>,
@@ -106,59 +133,73 @@ impl Machine {
         now: Now,
     ) -> Result<()> {
         let prepared = self.prepare_compact(focus, manual);
+
         match prepared {
             Ok(compacting) => self.compacting = Some(compacting),
             Err(error) if manual => return self.finish(Outcome::Failed, Some(error), now),
             Err(_) => {
                 self.summary_failed = true;
+
                 if !self.fits() {
                     return self.finish(Outcome::Failed, Some(paused()), now);
                 }
+
                 return self.step(now);
             }
         }
+
         if let Err(error) = self.summary_input(false) {
             return self.compact_failed(error, now);
         }
+
         self.request(1, Default::default(), now)
     }
 
+    /// Adds focus to the instruction and selects stable sources to retain.
+    /// The synthetic system entry serves the policy, not the stored context.
     fn prepare_compact(&self, focus: Option<String>, manual: bool) -> Result<Compacting> {
         let policy = self.config.compaction.clone();
         policy.check()?;
-        let mut instruction = self
-            .config
-            .compact_prompt
-            .clone()
-            .unwrap_or_else(|| INSTRUCTION.into());
-        if let Some(focus) = focus.filter(|focus| !focus.trim().is_empty()) {
+
+        let configured = self.config.compact_prompt.clone();
+        let mut instruction = configured.unwrap_or_else(|| INSTRUCTION.into());
+        let focus = focus.filter(|focus| !focus.trim().is_empty());
+
+        if let Some(focus) = focus {
             instruction.push_str("\n\nAdditional focus from the user:\n");
             instruction.push_str(&focus);
         }
+
         if instruction.len() > PROMPT_LIMIT || instruction.trim().is_empty() {
             return Err(Error::new("SummaryPromptLimit"));
         }
-        let mut frame = self.state.frame().expect("a turn has a frame").clone();
+
+        let current = self.state.frame().expect("a turn has a frame");
+        let mut frame = current.clone();
         let mut original = vec![frame.system()];
-        original.extend(
-            self.state
-                .context()
-                .iter()
-                .map(|slot| (*slot.message).clone()),
-        );
-        let kept = policy
-            .kept(&original)?
-            .into_iter()
-            .map(|index| Entry::Keep(self.state.context()[index - 1].source))
-            .collect();
+        let context = self.state.context();
+        let messages = context.iter().map(|slot| (*slot.message).clone());
+        original.extend(messages);
+
+        let selected = policy.kept(&original)?;
+        let entries = selected.into_iter().map(|index| {
+            let source = context[index - 1].source;
+
+            Entry::Keep(source)
+        });
+        let kept = entries.collect();
+
         if let Some(model) = &policy.summary_model {
             frame.model.clone_from(model);
         }
+
+        let prompt = Message::text(Role::User, instruction);
+
         Ok(Compacting {
             policy,
             original,
             kept,
-            prompt: Message::text(Role::User, instruction),
+            prompt,
             frame,
             messages: Vec::new(),
             manual,
@@ -166,69 +207,96 @@ impl Machine {
         })
     }
 
+    /// Builds summary input without changing context. An oversized input gets
+    /// one deterministic reduction, and an unchanged reduction is never sent.
     fn summary_input(&mut self, reduced: bool) -> Result<()> {
         let window = self.window();
         let compacting = self.compacting.as_mut().expect("summary stage");
         compacting.reduced = reduced;
+
         let mut input = compacting.policy.input(&compacting.original, reduced)?;
-        if reduced && input == compacting.policy.input(&compacting.original, false)? {
-            return Err(paused());
+
+        if reduced {
+            let original = compacting.policy.input(&compacting.original, false)?;
+
+            if input == original {
+                return Err(paused());
+            }
         }
+
         input.push(compacting.prompt.clone());
-        let tokens = estimate(&input).saturating_add(overhead(&compacting.frame));
+        let estimate = estimate(&input);
+        let tokens = estimate.saturating_add(overhead(&compacting.frame));
+
         if window.is_some_and(|window| tokens >= window) {
             if reduced {
                 return Err(paused());
             }
+
             return self.summary_input(true);
         }
-        compacting.messages = input.into_iter().skip(1).collect();
+
+        let messages = input.into_iter().skip(1);
+        compacting.messages = messages.collect();
+
         Ok(())
     }
 
+    /// Tries the single overflow recovery or ends the summary unchanged.
+    /// Only an unreduced automatic failure may continue with fitting context.
     pub(super) fn compact_failed(&mut self, error: Error, now: Now) -> Result<()> {
-        let manual = self
-            .compacting
-            .as_ref()
-            .is_none_or(|compact| compact.manual);
-        let reduced = self
-            .compacting
-            .as_ref()
-            .is_some_and(|compact| compact.reduced);
+        let compacting = self.compacting.as_ref();
+        let manual = compacting.is_none_or(|compact| compact.manual);
+        let reduced = compacting.is_some_and(|compact| compact.reduced);
+
         if overflow(&error) && self.compacting.is_some() && !reduced {
             if self.summary_input(true).is_ok() {
                 return self.request(1, Default::default(), now);
             }
+
             return self.finish(Outcome::Failed, Some(paused()), now);
         }
+
         self.compacting = None;
         self.summary_failed = true;
+
         if manual || reduced || !self.fits() {
             let error = if !self.fits() { paused() } else { error };
+
             return self.finish(Outcome::Failed, Some(error), now);
         }
+
         self.step(now)
     }
 
+    /// Writes one checkpoint edit after a valid summary, discarding its
+    /// reasoning and provider state, then completes or continues the turn.
     pub(super) fn summarized(&mut self, summary: Message, now: Now) -> Result<()> {
-        let valid = summary.role == Role::Assistant
-            && summary.tool_calls.is_empty()
-            && summary.content.as_ref().is_some_and(|content| {
-                !content.trim().is_empty() && lh_core::text::valid(content, TEXT_LIMIT)
-            });
+        let content_valid = summary
+            .content
+            .as_ref()
+            .is_some_and(|content| !content.trim().is_empty() && text::valid(content, TEXT_LIMIT));
+        let valid =
+            summary.role == Role::Assistant && summary.tool_calls.is_empty() && content_valid;
+
         if !valid {
             return self.compact_failed(Error::new("InvalidSummary"), now);
         }
+
         let compacting = self.compacting.take().expect("summary stage");
         let mut checkpoint = Message::text(Role::Assistant, summary.content.unwrap());
         checkpoint.prompt = Some(Prompt::Checkpoint);
+
         let mut entries = vec![Entry::New(Box::new(checkpoint))];
         entries.extend(compacting.kept);
-        self.append(Record::Edit(Edit {
+
+        let edit = Edit {
             kind: EditKind::Compaction,
             entries,
             frame: None,
-        }))?;
+        };
+        self.append(Record::Edit(edit))?;
+
         if compacting.manual {
             self.finish(Outcome::Completed, None, now)
         } else {
@@ -237,22 +305,41 @@ impl Machine {
     }
 }
 
-pub(super) fn paused() -> Error {
-    Error::new("ContextTooLarge").with(Fact::Reason(
-        "context does not fit; reduce the input, edit the context, or select a larger-window profile before continuing".into(),
-    ))
+/// Adds continuation intent only to outgoing checkpoints, leaving stored text
+/// and all ordinary messages untouched.
+pub(super) fn frame_checkpoint(message: Arc<Message>) -> Arc<Message> {
+    if message.prompt != Some(Prompt::Checkpoint) {
+        return message;
+    }
+
+    let mut framed = (*message).clone();
+    let summary = framed.content.as_deref().unwrap_or_default();
+    framed.content = Some(format!("{CHECKPOINT}\n\n{summary}"));
+
+    Arc::new(framed)
 }
 
+/// Tells the caller how to make progress without sending oversized context.
+pub(super) fn paused() -> Error {
+    let reason = "context does not fit; reduce the input, edit the context, or select a larger-window profile before continuing";
+    let error = Error::new("ContextTooLarge");
+
+    error.with(Fact::Reason(reason.into()))
+}
+
+/// Recognizes explicit context errors and provider explanations of overflow.
 fn overflow(error: &Error) -> bool {
-    matches!(error.name(), "ContextTooLarge" | "ContextLengthExceeded")
-        || error.facts().iter().any(|fact| {
-            let reason = match fact {
-                Fact::Reason(reason) | Fact::Detail(_, reason) => reason.to_ascii_lowercase(),
-                _ => return false,
-            };
-            reason.contains("context")
-                && ["length", "window", "exceed", "too long"]
-                    .iter()
-                    .any(|word| reason.contains(word))
-        })
+    if matches!(error.name(), "ContextTooLarge" | "ContextLengthExceeded") {
+        return true;
+    }
+
+    error.facts().iter().any(|fact| {
+        let reason = match fact {
+            Fact::Reason(reason) | Fact::Detail(_, reason) => reason.to_ascii_lowercase(),
+            _ => return false,
+        };
+        let words = ["length", "window", "exceed", "too long"];
+
+        reason.contains("context") && words.iter().any(|word| reason.contains(word))
+    })
 }

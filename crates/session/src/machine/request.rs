@@ -1,6 +1,9 @@
 //! One model call: a request, the reply that streams back, and the retries
 //! of a transient failure inside the budget.
-use super::{Delta, Effect, Exchange, Live, Machine, Now, Purpose, Request, Sent, Stage};
+use super::{
+    Delta, Effect, Exchange, Live, Machine, Now, Purpose, Request, Sent, Stage,
+    compact::{frame_checkpoint, paused},
+};
 use crate::{
     record::{Outcome, Record},
     retry::{self, Retries},
@@ -14,6 +17,7 @@ use lh_core::{
     usage::Speed,
     wire::{ModelResult, Wire},
 };
+use std::sync::Arc;
 
 #[derive(Clone, Copy)]
 pub(super) struct Requesting {
@@ -39,43 +43,36 @@ impl Machine {
         } else {
             Purpose::Reply
         };
-        if purpose == Purpose::Reply && !self.fits() {
-            return self.finish(Outcome::Failed, Some(super::compact::paused()), now);
+
+        match purpose {
+            Purpose::Reply if !self.fits() => {
+                return self.finish(Outcome::Failed, Some(paused()), now);
+            }
+            Purpose::Reply | Purpose::Summary => {}
         }
+
         let (frame, messages) = match &self.compacting {
-            Some(compacting) => (
-                compacting.frame.clone(),
-                compacting
-                    .messages
-                    .iter()
-                    .cloned()
-                    .map(std::sync::Arc::new)
-                    .collect::<Vec<_>>(),
-            ),
-            None => (
-                self.state.frame().expect("a turn has a frame").clone(),
-                self.state
-                    .context()
-                    .iter()
-                    .map(|slot| slot.message.clone())
-                    .collect(),
-            ),
+            Some(compacting) => {
+                let frame = compacting.frame.clone();
+                let originals = compacting.messages.iter().cloned();
+                let shared = originals.map(Arc::new);
+                let messages: Vec<_> = shared.collect();
+
+                (frame, messages)
+            }
+            None => {
+                let current = self.state.frame().expect("a turn has a frame");
+                let frame = current.clone();
+                let slots = self.state.context().iter();
+                let shared = slots.map(|slot| slot.message.clone());
+                let messages = shared.collect();
+
+                (frame, messages)
+            }
         };
-        let messages = messages
-            .into_iter()
-            .map(|message: std::sync::Arc<Message>| {
-                if message.prompt != Some(lh_core::conversation::Prompt::Checkpoint) {
-                    return message;
-                }
-                let mut framed = (*message).clone();
-                framed.content = Some(format!(
-                    "{}\n\n{}",
-                    lh_core::compaction::CHECKPOINT,
-                    framed.content.as_deref().unwrap_or_default()
-                ));
-                std::sync::Arc::new(framed)
-            })
-            .collect();
+
+        let framed = messages.into_iter().map(frame_checkpoint);
+        let messages = framed.collect();
 
         self.requests += 1;
         let id = self.requests;
@@ -83,14 +80,13 @@ impl Machine {
         if let Some(ledger) = &mut self.ledger {
             ledger.requested(now.at);
         }
-        self.phase(
-            now,
-            match purpose {
-                Purpose::Summary => Phase::Compacting,
-                Purpose::Reply => Phase::Requested,
-            },
-            None,
-        );
+
+        let phase = match purpose {
+            Purpose::Summary => Phase::Compacting,
+            Purpose::Reply => Phase::Requested,
+        };
+        self.phase(now, phase, None);
+
         self.stage = Stage::Request(Requesting {
             id,
             purpose,
@@ -98,19 +94,22 @@ impl Machine {
             retries,
             started: now.at,
         });
+
+        let request = Request {
+            purpose,
+            frame,
+            messages,
+            attempt,
+        };
         self.effects.push(Effect::Request {
             id,
-            request: Box::new(Request {
-                purpose,
-                frame,
-                messages,
-                attempt,
-            }),
+            request: Box::new(request),
         });
 
         Ok(())
     }
 
+    /// Shows ordinary reply deltas; a summary stays hidden in its compacting phase.
     pub(super) fn delta(&mut self, request: u64, delta: Delta, now: Now) -> Result<()> {
         if !self.awaits(request) {
             return Ok(());
@@ -130,10 +129,12 @@ impl Machine {
         Ok(())
     }
 
+    /// Sends a retry only when the shared backoff deadline has arrived.
     pub(super) fn tick(&mut self, now: Now) -> Result<()> {
         let Stage::Backoff(backoff) = self.stage else {
             return Ok(());
         };
+
         if now.at < backoff.until {
             return Ok(());
         }
@@ -141,13 +142,17 @@ impl Machine {
         self.request(backoff.attempt, backoff.retries, now)
     }
 
+    /// Records the exchange once, then routes it to its purpose or the shared
+    /// retry path. A stop wins over any content that arrived meanwhile.
     pub(super) fn replied(&mut self, request: u64, exchange: Exchange, now: Now) -> Result<()> {
         if !self.awaits(request) {
             return Ok(());
         }
+
         let Stage::Request(requesting) = self.stage else {
             return Ok(());
         };
+
         let mut retries = requesting.retries;
 
         let Exchange {
@@ -167,12 +172,14 @@ impl Machine {
 
         // A reply the context cannot take is a failed one, and a stop that
         // came while it streamed wins over whatever it brought.
-        let result = result.and_then(|reply| {
-            if requesting.purpose == Purpose::Reply {
+        let result = match requesting.purpose {
+            Purpose::Reply => result.and_then(|reply| {
                 self.state.check_reply(&reply.message)?;
-            }
-            Ok(reply)
-        });
+
+                Ok(reply)
+            }),
+            Purpose::Summary => result,
+        };
         let result = match self.stopping {
             true => Err(Error::new(Error::CANCELLED)),
             false => result,
@@ -191,12 +198,16 @@ impl Machine {
         };
 
         let Failure { error, detail, at } = Failure::of(&result);
-        let timings = (result.as_ref().ok())
-            .map(|reply| reply.speed)
-            .filter(|speed| *speed != Speed::default());
+        let reply = result.as_ref().ok();
+        let speed = reply.map(|reply| reply.speed);
+        let timings = speed.filter(|speed| *speed != Speed::default());
+        let summary = match requesting.purpose {
+            Purpose::Reply => false,
+            Purpose::Summary => true,
+        };
 
         self.append(Record::Attempt(Attempt {
-            summary: requesting.purpose == Purpose::Summary,
+            summary,
             attempt: requesting.attempt,
             http_status: status,
             error,
@@ -215,25 +226,29 @@ impl Machine {
         }))?;
 
         let error = match result {
-            Ok(reply) if requesting.purpose == Purpose::Summary => {
-                return self.summarized(reply.message, now);
+            Ok(reply) => {
+                return match requesting.purpose {
+                    Purpose::Reply => self.reply(reply, sent, now),
+                    Purpose::Summary => self.summarized(reply.message, now),
+                };
             }
-            Ok(reply) => return self.reply(reply, sent, now),
             Err(error) => error,
         };
 
         // What a broken stream showed stays, so the next attempt continues
         // from what the user saw. An empty reply showed nothing worth it.
-        let continues = wait.is_some() || cancelled;
-        let empty = error.name() == Error::EMPTY_RESPONSE;
-        let shown = !content.trim().is_empty();
-        let kept = requesting.purpose == Purpose::Reply
-            && continues
-            && !empty
-            && self.keep_shown(content, reasoning, cancelled)?;
+        match requesting.purpose {
+            Purpose::Reply => {
+                let continues = wait.is_some() || cancelled;
+                let empty = error.name() == Error::EMPTY_RESPONSE;
+                let shown = !content.trim().is_empty();
+                let kept = continues && !empty && self.keep_shown(content, reasoning, cancelled)?;
 
-        if requesting.purpose == Purpose::Reply && wait.is_some() && shown && !kept {
-            self.effects.push(Effect::Live(Live::Dropped));
+                if wait.is_some() && shown && !kept {
+                    self.effects.push(Effect::Live(Live::Dropped));
+                }
+            }
+            Purpose::Summary => {}
         }
 
         match wait {
@@ -248,23 +263,29 @@ impl Machine {
                     };
                     ledger.retrying(now.at, retry);
                 }
+
                 self.stage = Stage::Backoff(Backoff {
                     attempt,
                     retries,
                     until: now.at.after(wait),
                 });
+
                 Ok(())
             }
             None if cancelled => self.finish(Outcome::Cancelled, None, now),
-            None if requesting.purpose == Purpose::Summary => self.compact_failed(error, now),
-            None => self.finish(Outcome::Failed, Some(error), now),
+            None => match requesting.purpose {
+                Purpose::Reply => self.finish(Outcome::Failed, Some(error), now),
+                Purpose::Summary => self.compact_failed(error, now),
+            },
         }
     }
 
+    /// Ignores late or unrelated events without disturbing the current request.
     fn awaits(&self, request: u64) -> bool {
         matches!(&self.stage, Stage::Request(requesting) if requesting.id == request)
     }
 
+    /// Records a normal answer and runs its calls, or continues with queued input.
     fn reply(&mut self, reply: ModelResult, sent: Sent, now: Now) -> Result<()> {
         let ModelResult {
             mut message,
@@ -293,12 +314,12 @@ impl Machine {
         if !self.state.queue().is_empty() {
             return self.step(now);
         }
+
         self.finish(Outcome::Completed, None, now)
     }
 
-    /// Records the text a broken reply showed. Its calls are never kept.
-    /// Claude refuses a request that ends in its own reply, so there the
-    /// text stays only when the user stopped: the next prompt follows it.
+    /// Records a broken reply's text without calls. Anthropic keeps that text
+    /// only on cancellation, when a new prompt will follow it.
     fn keep_shown(&mut self, content: String, reasoning: String, cancelled: bool) -> Result<bool> {
         let wire = self.state.frame().expect("a turn has a frame").wire;
 
