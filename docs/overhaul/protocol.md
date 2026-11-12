@@ -27,3 +27,7 @@
   a true blocker (missing tool, broken setup, contradiction in the design).
 - **Report** in at most 40 lines: slices done with commit hashes; the gate's verdict; behaviour
   changes; deviations and decisions; files of other owners touched; open questions; the next slice.
+- **Shared machine.** Several children build at once, so the gate's wall windows can overrun
+  without any test failing. Run the gate as `LH_BUDGET_SCALE=4 nix develop -c mk check`. An
+  overrun even then, or any failed assertion, is a real finding. The coordinator runs the unscaled
+  gate on the integration branch when the machine is quiet.
