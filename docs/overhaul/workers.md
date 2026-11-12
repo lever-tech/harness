@@ -77,26 +77,25 @@
 - R7 resolves the cold-report stream gap: Report::read applies records as they arrive.
   Registry mailbox/wait/held-mail budgets remain open.
 - Idle retirement is not a hard limit on busy sessions; descriptor raising is capacity, not admission.
-  MCP/media/renewal/warming, transactional settings changes and total history-scan bounds remain deferred.
+  Media/renewal/warming, transactional settings changes and total history-scan bounds remain deferred.
 
 
 # K3r: addressed calls, streaming reports and MCP
-- R6: Effect::Run and Workers::run carry AddressedCall; batch resolves it from its own fold.
-  Deleted worker log paging. Shell/agent load uses only resolved files or readable mounts.
-  Same-batch store→agent load and both worker/registry prompt-size refusals are tested offline.
-- R7: log::scan shares one bounded line parser with owners/snapshots; Report folds per record.
-  Resume uses the same per-record standing semantics. Tests cover torn tails, unknown versions,
-  answers preserved across later context edits, visitor failure and oversized lines; registry tests pass.
-- R8: MCP uses the ordered effect slot and the existing host pool/catalog/renderers; one Ran,
-  strict addressed JSON load, synced capture/store, cancellation, timeout, visibility and refusal texts.
-- Offline daemon MCP tests: nine cases including process reuse, catalog failure, crash stderr,
-  load/store/truncation, wire overflow, cancellation and timeout/restart; daemon total 52 passed.
-- Stderr finding: detached capture could publish failure before draining; log-open/write errors were
-  silently discarded. Open before spawn, retain completion, drain after reap within one shared 200ms
-  scheduling guard, sync and report capture failures. No claim that every historical empty log was this race.
-- Host leaf tests cover failed helper starts, log-open/write failures, rollover, missing/stuck capture;
-  initial crate run caught direct Instant reads; replaced with a Clock-backed cleanup guard, failed test passes.
-- Session 79 tests and spine binary test pass; fmt and workspace/all-target clippy -D warnings pass.
+- Branch wt/spine-calls; worktree /Users/max/.local/share/worktrees/harness-d7f59c90/overhaul-runtime.
+- R6 024085d: frozen AddressedCall handoff; deleted worker log paging; shell/agent resolved loads.
+  Tests cover same-batch store→agent load and worker/registry prompt-size refusals.
+- R7 ecf2b8a: shared bounded scan parser, streaming cold reports and per-record resume standing;
+  torn tails, version refusal, Done answer across later Edit, visitor failure and record limit tested.
+- R8 4659605: MCP in ordered effect slot, existing pool/catalog/renderers, one Ran; strict JSON
+  load, synced capture/store, cancellation, timeout, visibility, truncation and refusal texts.
+- PASS: daemon 52 tests (nine MCP tests), session 79, spine binary; host 236 passed, two ignored.
+- PASS: fmt; workspace/all-target clippy -D warnings; LH_BUDGET_SCALE=4 nix develop -c mk check.
+- Stderr: detached capture raced publication; log-open/write failures were silently dropped. Now open
+  before spawn, drain after reap with one shared 200ms Clock-backed cleanup guard, sync/report failure.
+- Initial host run caught direct Instant reads; corrected, failed test passed, final gate green.
+  Leaf tests cover helper start, log-open/write, rollover and missing/stuck capture; not every empty log is this race.
+- Production lines: daemon/src 3226 (workers 1273, new MCP 214), sessions 165, scan 128, CLI spine 199;
+  existing host MCP 1335; largest new file 367 incl tests. Other-owner edits: actor/log, session handoff, host MCP.
 ## R9 proposal only: admission and exact descendant cancellation
 - Today forward() acknowledges mailbox delivery, not admission: Effect::Refused reaches views only;
   a later Mark clears busy without proving acceptance, so send claims success and wait says "not started".
