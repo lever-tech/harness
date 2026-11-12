@@ -252,6 +252,11 @@ dependencies = [
 [[package]]
 name = "lh-view"
 version = "0.0.0"
+dependencies = [
+ "lh-core",
+ "lh-session",
+ "serde_json",
+]
 
 [[package]]
 name = "lh-wasm"
