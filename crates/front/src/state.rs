@@ -3329,11 +3329,11 @@ impl Core {
                     self.display_message(&message, indexed_text, now);
                 }
             }
-            lh_core::wire::Recorded::Edit { .. } if !live => {
+            lh_core::wire::Recorded::Edit { .. } => {
                 self.flush();
                 self.calls.clear();
                 self.usage.last = None;
-                self.note("edited");
+                self.note("context changed");
             }
             lh_core::wire::Recorded::Done(lh_core::wire::Done {
                 outcome,
@@ -3377,8 +3377,7 @@ impl Core {
                     call.why = policy.why;
                 }
             }
-            lh_core::wire::Recorded::Edit { .. }
-            | lh_core::wire::Recorded::Policy(_)
+            lh_core::wire::Recorded::Policy(_)
             | lh_core::wire::Recorded::Settings(_)
             | lh_core::wire::Recorded::Child { .. } => {}
         }
@@ -3394,7 +3393,7 @@ impl Core {
     pub fn followed_display(&mut self, record: lh_core::wire::Recorded, end: u64, now: Moment) {
         self.release_text_replay();
         self.text_target = None;
-        if !matches!(&record, lh_core::wire::Recorded::Edit { .. }) && self.display.is_some() {
+        if self.display.is_some() {
             self.source = Some(Origin {
                 index: self.next_display,
                 row: 0,
