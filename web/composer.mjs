@@ -82,14 +82,19 @@ export class Composer {
   constructor(field, { onChange, onKey, onReconcile, onApplied } = {}) {
     this.field=field;this.held=field.value??"";this.composing=false;
     this.onChange=onChange;this.onKey=onKey;this.onReconcile=onReconcile;this.onApplied=onApplied;
-    field.addEventListener("input",()=>{if(!this.composing)this.changed();});
-    field.addEventListener("compositionstart",()=>{this.composing=true;this.base=this.held;});
-    field.addEventListener("compositionend",()=>{
+    this.listeners=[];
+    const listen=(name,handler)=>{
+      field.addEventListener(name,handler);
+      this.listeners.push([name,handler]);
+    };
+    listen("input",()=>{if(!this.composing)this.changed();});
+    listen("compositionstart",()=>{this.composing=true;this.base=this.held;});
+    listen("compositionend",()=>{
       const text=String(field.value??"");const base=this.base;
       this.composing=false;
       this.onReconcile?.({base,text});this.onApplied?.();
     });
-    field.addEventListener("keydown",event=>{
+    listen("keydown",event=>{
       const key=keyboard(event);if(!key||this.composing)return;
       if(key.control&&key.code?.char==="c"&&field.selectionStart!==field.selectionEnd)return;
       const at=field.selectionStart??0;const text=String(field.value??"");
@@ -98,6 +103,10 @@ export class Composer {
       if(captured)event.preventDefault?.();
     });
     // Native paste/undo and composition remain textarea edits, never a second reducer.
+  }
+  dispose() {
+    for(const [name,handler] of this.listeners)this.field.removeEventListener?.(name,handler);
+    this.listeners=[];
   }
   sync(text,cursor) {
     if(text==null)return false;
