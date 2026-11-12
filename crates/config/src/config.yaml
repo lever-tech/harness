@@ -115,6 +115,9 @@ max_running_agents: 4
 policy: {agent: allow}
 # A command's time limit, in seconds.
 command_timeout_s: 60
+
+# Five minutes rides out short provider outages without retrying forever.
+retry_budget_s: 300
 # Bytes of each command's output the model reads.
 command_output_bytes: 32768
 # With context_tokens set, compact once fewer than this many tokens are left.

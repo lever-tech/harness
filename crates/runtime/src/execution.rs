@@ -216,8 +216,23 @@ pub(crate) fn run(
                     result
                 }
                 Err(error) => {
-                    if let Some(content) = host.lane(cfg).and_then(|lane| lane.join_active()) {
-                        let _ = (channels.emit)(Event::Warning { content });
+                    if let Some(lane) = host.lane(cfg) {
+                        for failure in lane.join_active() {
+                            let mut writer = host.writer(path, flag);
+                            let root = channels
+                                .sessions
+                                .and_then(Path::parent)
+                                .or_else(|| path.parent())
+                                .unwrap_or(path);
+                            crate::diagnostics::report(
+                                writer.as_mut().map_err(|error| error.clone()),
+                                root,
+                                start.live.as_ref(),
+                                failure,
+                                clock,
+                                &mut |event, _| (channels.emit)(event),
+                            );
+                        }
                     }
                     faulted = host.release();
                     let result = Err(error);
@@ -253,7 +268,7 @@ pub(crate) fn run(
             start.live.as_ref(),
             error,
             clock,
-            channels.emit,
+            &mut |event, _| (channels.emit)(event),
         )
     });
     let _ = done_at;
@@ -500,10 +515,7 @@ impl Turn<'_, '_, '_> {
         self.progress.observe(
             self.start.run,
             &event,
-            self.cfg
-                .file
-                .retry_max
-                .saturating_add(1 + u32::from(self.cfg.profile.api_key_command.is_some())),
+            lh_engine::model::attempt_limit(self.cfg.file.retry_budget_s),
         );
         channels::report(self.live.as_ref(), self.channels.emit, event)
     }
@@ -650,7 +662,7 @@ impl Turn<'_, '_, '_> {
             self.live.as_ref(),
             error,
             &self.clock,
-            self.channels.emit,
+            &mut |event, _| (self.channels.emit)(event),
         );
         if self.session.journal.failed {
             self.faulted = true;
@@ -861,7 +873,7 @@ mod tests {
         ]) + "data: [DONE]\n\n";
         let peer = Peer::start(vec![response(&body), response(&body)]);
         let mut cfg = served(tmp.path(), &peer);
-        cfg.file.retry_max = 3;
+        cfg.file.retry_budget_s = 3;
         let clock = Clock::test(None);
         let servers = Servers::new(clock.clone());
         let mut emit = |_: Event| Ok(());
@@ -1022,7 +1034,11 @@ mod tests {
         let (result, faulted, warnings, _) = planted(tmp.path(), "panic");
         assert_eq!(result.unwrap(), Outcome::Completed);
         assert!(!faulted);
-        assert_eq!(warnings, ["cache warming failed: WarmingWorkerFailed"]);
+        assert!(warnings.is_empty());
+        let log = std::fs::read_to_string(tmp.path().join("session").join(lh_host::session::LOG))
+            .unwrap();
+        assert!(log.contains("\"type\":\"diagnostic\""), "{log}");
+        assert_eq!(log.matches("WarmingWorkerFailed").count(), 2, "{log}");
     }
 
     #[test]

@@ -5,9 +5,9 @@ pub(crate) mod request;
 
 use crate::execution::Connection;
 use crate::record::Warm;
-use lh_core::lock;
 use lh_core::record::Record;
 use lh_core::warming::{Mode, Status};
+use lh_core::{error::Error, lock};
 use lh_engine::warming::{self as policy, Launch};
 use lh_host::{cancel::Flag, clock::Clock};
 use request::Prepared;
@@ -27,7 +27,7 @@ pub(crate) struct Lane {
 struct Job {
     flag: Arc<Flag>,
     handle: JoinHandle<()>,
-    result: Receiver<Option<(Warm, bool)>>,
+    result: Receiver<(Option<(Warm, bool)>, Option<Error>)>,
 }
 struct Inner {
     lane: policy::Lane,
@@ -39,8 +39,8 @@ struct Inner {
     job: Option<Job>,
     // A completed job must be persisted before another can be started.
     pending: Vec<Warm>,
-    /// A worker failed and the user has not been told yet; the lane tells once.
-    unsaid: bool,
+    /// Bounded by one outstanding worker; pending evidence prevents a new launch.
+    failures: Vec<Error>,
     warned: bool,
 }
 impl Inner {
@@ -57,14 +57,19 @@ impl Inner {
             self.connection = None;
         }
     }
-    fn collect(&mut self, result: &Receiver<Option<(Warm, bool)>>) {
+    fn collect(&mut self, result: &Receiver<(Option<(Warm, bool)>, Option<Error>)>) {
         match result.try_recv() {
-            Ok(Some((record, refreshed))) => {
-                self.pending.push(record);
-                self.lane.finished(refreshed);
+            Ok((billing, error)) => {
+                if let Some(error) = error {
+                    self.failures.push(error);
+                }
+                if let Some((record, refreshed)) = billing {
+                    self.pending.push(record);
+                    self.lane.finished(refreshed);
+                } else {
+                    self.lane.finished(false);
+                }
             }
-            // The refresh never reached the provider, so there is nothing to bill.
-            Ok(None) => self.lane.finished(false),
             Err(_) => {
                 self.lane.failed();
                 self.worker_failed();
@@ -72,7 +77,9 @@ impl Inner {
         }
     }
     fn worker_failed(&mut self) {
-        self.unsaid |= !self.warned;
+        if !self.warned {
+            self.failures.push(Error::new("WarmingWorkerFailed"));
+        }
         self.warned = true;
     }
 }
@@ -87,7 +94,7 @@ impl Lane {
                 connection: None,
                 job: None,
                 pending: Vec::new(),
-                unsaid: false,
+                failures: Vec::new(),
                 warned: false,
             }),
         })
@@ -147,7 +154,7 @@ impl Lane {
             stopping,
             cancelled,
             log_end,
-            pending: !inner.pending.is_empty(),
+            pending: !inner.pending.is_empty() || !inner.failures.is_empty(),
         };
         let launch = inner.lane.tick(now, seen);
         inner.settle();
@@ -186,7 +193,10 @@ impl Lane {
                     result,
                 })
             }
-            Err(_) => inner.lane.unavailable(),
+            Err(error) => {
+                inner.failures.push(Error::from(error));
+                inner.lane.unavailable();
+            }
         }
     }
     pub(crate) fn status(&self) -> Status {
@@ -255,6 +265,7 @@ impl Lane {
     pub(crate) fn pending_records(&self) -> bool {
         let inner = lock(&self.inner);
         !inner.pending.is_empty()
+            || !inner.failures.is_empty()
             || inner
                 .job
                 .as_ref()
@@ -268,15 +279,15 @@ impl Lane {
         std::mem::take(&mut inner.pending)
     }
     /// The active writer calls this outside owner locks and before its Done, so the
-    /// billing it then takes includes the joined refresh's. A worker that failed is said
-    /// once, as a warning, and never fails the turn.
-    pub(crate) fn finish_active(&self) -> (Vec<Warm>, Option<String>) {
+    /// billing it then takes includes the joined refresh's. Failures go through the
+    /// active writer's diagnostic path and never fail the turn.
+    pub(crate) fn finish_active(&self) -> (Vec<Warm>, Vec<Error>) {
         let warning = self.join_active();
         (self.take_records(), warning)
     }
     /// Cancels and joins the running refresh, leaving its billing pending: waiting here cannot lose
     /// a capped or cancelled request's billing at the writer handoff.
-    pub(crate) fn join_active(&self) -> Option<String> {
+    pub(crate) fn join_active(&self) -> Vec<Error> {
         let job = {
             let mut inner = lock(&self.inner);
             inner.lane.finish();
@@ -294,9 +305,8 @@ impl Lane {
         }
         self.unsaid()
     }
-    pub(crate) fn unsaid(&self) -> Option<String> {
-        std::mem::take(&mut lock(&self.inner).unsaid)
-            .then(|| "cache warming failed: WarmingWorkerFailed".into())
+    pub(crate) fn unsaid(&self) -> Vec<Error> {
+        std::mem::take(&mut lock(&self.inner).failures)
     }
 }
 

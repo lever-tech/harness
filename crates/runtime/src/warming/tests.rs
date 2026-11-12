@@ -97,7 +97,7 @@ fn fake_job(
     let (send, receiver) = mpsc::sync_channel(1);
     let handle = std::thread::spawn(move || {
         if wait.recv().is_ok() {
-            let _ = send.send(result);
+            let _ = send.send((result, None));
         }
     });
     let mut inner = lock(&lane.inner);
@@ -130,7 +130,7 @@ fn a_due_refresh_sends_the_snapshot_with_the_current_key_and_bills_once() {
     // for the worker to exit.
     finished.recv().unwrap();
     let (records, warning) = lane.finish_active();
-    assert_eq!(warning, None);
+    assert!(warning.is_empty(), "{warning:?}");
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].exchange.http_status, 200);
     assert_eq!(records[0].source, SOURCE);
@@ -151,7 +151,7 @@ fn a_refresh_that_never_connected_leaves_no_billing_and_blocks_replay() {
     lane.tick(true, true, false, false, Some(SOURCE));
     let (records, warning) = lane.finish_active();
     assert!(records.is_empty(), "{records:?}");
-    assert_eq!(warning, None);
+    assert!(warning.is_empty(), "intentional cancellation: {warning:?}");
     lane.set_active(false);
     lane.tick(true, true, false, false, Some(SOURCE));
     assert_eq!(
@@ -194,7 +194,7 @@ fn a_running_refresh_is_bounded_only_by_its_own_deadline() {
     );
     assert_eq!(lane.status().state, State::Refreshing);
     release.send(()).unwrap();
-    assert_eq!(lane.finish_active(), (vec![record], None));
+    assert_eq!(lane.finish_active(), (vec![record], vec![]));
 }
 
 #[test]
@@ -209,7 +209,7 @@ fn real_request_preemption_keeps_stale_billing_without_changing_new_state() {
         assert!(flag.load(Ordering::Acquire));
         lane.real_usage(Some(TOKENS));
         release.send(()).unwrap();
-        assert_eq!(lane.finish_active(), (vec![record], None));
+        assert_eq!(lane.finish_active(), (vec![record], vec![]));
         lane.set_active(false);
         lane.tick(true, true, false, false, Some(SOURCE + 64));
         assert_eq!(
@@ -250,8 +250,8 @@ fn lifecycle_preemption_cancels_without_forgetting_in_flight_usage() {
         assert!(lane.retained(), "{cause}");
         assert!(lane.take_records().is_empty(), "not released yet");
         release.send(()).unwrap();
-        assert_eq!(lane.finish_active(), (vec![record], None), "{cause}");
-        assert_eq!(lane.finish_active(), (vec![], None), "{cause}");
+        assert_eq!(lane.finish_active(), (vec![record], vec![]), "{cause}");
+        assert_eq!(lane.finish_active(), (vec![], vec![]), "{cause}");
         assert!(!lane.retained(), "{cause}");
     }
 }
@@ -287,7 +287,7 @@ fn writer_handoff_stays_closed_after_billing_until_the_turn_is_inactive() {
     let record = metered(&clock, None);
     let (_flag, release) = fake_job(&lane, &clock, Some((record.clone(), true)));
     release.send(()).unwrap();
-    assert_eq!(lane.finish_active(), (vec![record], None));
+    assert_eq!(lane.finish_active(), (vec![record], vec![]));
     lane.tick(true, true, false, false, Some(SOURCE));
     assert_eq!(lane.status().reason.as_deref(), Some("writer handoff"));
     lane.set_active(false);
@@ -304,8 +304,8 @@ fn a_failed_or_panicking_worker_warns_once_and_is_never_retried() {
     let (records, warning) = lane.finish_active();
     assert!(records.is_empty());
     assert_eq!(
-        warning.as_deref(),
-        Some("cache warming failed: WarmingWorkerFailed")
+        warning.iter().map(Error::name).collect::<Vec<_>>(),
+        ["WarmingWorkerFailed"]
     );
     lane.set_active(false);
     lane.tick(true, true, false, false, Some(SOURCE));
@@ -320,5 +320,5 @@ fn a_failed_or_panicking_worker_warns_once_and_is_never_retried() {
     lane.real_usage(Some(TOKENS));
     let (_flag, release) = fake_job(&lane, &clock, None);
     drop(release);
-    assert_eq!(lane.finish_active(), (vec![], None));
+    assert_eq!(lane.finish_active(), (vec![], vec![]));
 }

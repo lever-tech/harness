@@ -42,7 +42,7 @@ use std::{
 /// The log's file name inside its session directory.
 pub const LOG: &str = "conversation.jsonl";
 /// The only session format accepted by this build; older logs are never converted.
-pub const VERSION: u64 = 19;
+pub const VERSION: u64 = 20;
 const RECORD_LIMIT: usize = 16 * 1024 * 1024;
 /// The session record itself is far smaller than a general record; bound the
 /// header-only read independently so listing many sessions stays cheap.
@@ -2264,14 +2264,14 @@ mod tests {
             "build":{"version":"fixture","revision":null,"dirty":null},
             "cost":{"input_usd_per_million":1.0,"output_usd_per_million":2.0,
                 "above":{"tokens":1,"input_usd_per_million":3.0,"output_usd_per_million":4.0}},
-            "retry_max":2,"idle_timeout_s":60,"command_timeout_s":30,
+            "retry_budget_s":2,"idle_timeout_s":60,"command_timeout_s":30,
             "command_output_bytes":1024,"max_running_agents":16,
             "compact_threshold":100000,"origin":null
         }))
         .unwrap();
         let record = || Record::Trace(trace.clone());
         let mut retries = trace.clone();
-        retries.retry_max.0 = 17;
+        retries.retry_budget_s.0 = 1801;
         let mut tier = trace.clone();
         tier.cost.as_mut().unwrap().above.as_mut().unwrap().tokens = lh_core::json::Int(0);
         assert!(
@@ -2334,7 +2334,7 @@ mod tests {
         unchanged(&history);
         let original = serde_json::to_value(trace).unwrap();
         for (field, value) in [
-            ("retry_max", json!(17)),
+            ("retry_budget_s", json!(1801)),
             ("max_running_agents", json!(0)),
             ("idle_timeout_s", json!(601)),
             ("compact_threshold", json!(0)),
@@ -2642,7 +2642,7 @@ mod tests {
                 let mut record = json!({
                     "type":"trace",
                     "build":{"version":"fixture","revision":null,"dirty":null},
-                    "cost":null,"retry_max":2,"idle_timeout_s":60,"command_timeout_s":30,
+                    "cost":null,"retry_budget_s":2,"idle_timeout_s":60,"command_timeout_s":30,
                     "command_output_bytes":1024,"max_running_agents":16,
                     "compact_threshold":100000,"origin":null
                 });
@@ -2654,7 +2654,7 @@ mod tests {
                 }
                 if rng.chance(30) {
                     let invalid = [
-                        ("retry_max", json!(17)),
+                        ("retry_budget_s", json!(1801)),
                         ("build", json!({"version":"","revision":null,"dirty":null})),
                         (
                             "cost",

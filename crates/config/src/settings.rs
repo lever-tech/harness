@@ -33,9 +33,8 @@ use std::{
 
 /// Bytes of a configuration file.
 pub const LIMIT: usize = 1024 * 1024;
-/// Further attempts per model call; retries and continuations after a broken
-/// stream share them, and the waits double from 0.5s to 8s.
-pub const RETRY_MAX: u32 = 4;
+/// Five minutes covers provider outages of minutes, with a finite cost and wait.
+pub const RETRY_BUDGET_S: u32 = 300;
 /// The longest silence allowed while waiting for a response or its next
 /// chunk, in seconds.
 pub const IDLE_TIMEOUT_S: u32 = 120;
@@ -95,9 +94,7 @@ pub struct File {
     pub proxy_env: bool,
     pub command_timeout_s: Int<1, { lh_core::conversation::TIMEOUT_LIMIT }>,
     pub tracing: bool,
-    /// Further attempts per model call: [`RETRY_MAX`], which no file sets. An
-    /// offline evaluation sets 0 to bound what a failing provider costs.
-    pub retry_max: u32,
+    pub retry_budget_s: u32,
 }
 /// What the views take: the colours, the keys and the commands' other names,
 /// and whether to notify. The runtime and the
@@ -150,7 +147,7 @@ impl File {
             proxy_env: layer.proxy_env.unwrap_or_default(),
             command_timeout_s: need(layer.command_timeout_s, "command_timeout_s")?,
             tracing: need(layer.tracing, "tracing")?,
-            retry_max: RETRY_MAX,
+            retry_budget_s: need(layer.retry_budget_s, "retry_budget_s")?.0,
         })
     }
     /// The shared settings of the documents without a profile, for a command

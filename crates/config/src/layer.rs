@@ -145,6 +145,9 @@ pub struct Layer {
     pub proxy_env: Option<bool>,
     /// The default time limit for a shell call, in seconds; default 60.
     pub command_timeout_s: Option<Int<1, { lh_core::conversation::TIMEOUT_LIMIT }>>,
+    /// Elapsed seconds available for starting model retries; default 300, at most 1800.
+    /// Zero disables retries. Backoff and Retry-After count against it.
+    pub retry_budget_s: Option<Int<0, 1800>>,
     /// Ring the bell and post a desktop notification: for an approval that
     /// waits, and for a turn that ends.
     pub notify: Option<bool>,

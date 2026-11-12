@@ -42,9 +42,9 @@ fn settings(fields: Value) -> EngineSettings {
 fn engine() -> Engine {
     Engine::open(settings(json!({})), lh_testkit::sha256, b"session")
 }
-fn retrying(retry_max: u32) -> Engine {
+fn retrying(retry_budget_s: u32) -> Engine {
     let mut engine = engine();
-    engine.settings.file.retry_max = retry_max;
+    engine.settings.file.retry_budget_s = retry_budget_s;
     engine
 }
 fn frame(wire: Wire) -> Frame {
@@ -331,7 +331,7 @@ fn semantic_caps_keep_terminal_usage_without_retrying_or_admitting_tools() {
         let replies = vec![raw(prefix + &terminal + " \r\n")];
         let settings = settings(json!({"wire":wire,"max_tokens":1024}));
         let mut engine = Engine::open(settings, lh_testkit::sha256, b"session");
-        engine.settings.file.retry_max = 3;
+        engine.settings.file.retry_budget_s = 3;
         let usage = refused(engine, wire, replies, expected);
         let usage = usage.expect("fully framed billed rejection");
         assert_eq!((usage.prompt_tokens, usage.completion_tokens), (7, 2));
@@ -662,10 +662,83 @@ fn a_renewal_clears_affinity_and_the_refused_key_again_fails_at_once() {
 }
 
 #[test]
+fn retry_budget_rides_out_minutes_honors_retry_after_and_accounts_for_request_time() {
+    let mut host = host(vec![
+        Reply {
+            retry_after: Some(120),
+            ..Reply::status(503)
+        },
+        Reply::text("ok"),
+    ]);
+    engine().call(&mut host, &mut Run::default()).unwrap();
+    assert_eq!(attempts(&host)[0].retry_ms, Some(120_000));
+    assert!(host.now().millis() >= 120_000);
+    let mut host = self::host(vec![Reply {
+        retry_after: Some(301),
+        ..Reply::status(503)
+    }]);
+    assert!(engine().call(&mut host, &mut Run::default()).is_err());
+    assert_eq!(host.sent.len(), 1);
+    assert!(attempts(&host)[0].retry_ms.is_none());
+    let mut host = self::host(vec![Reply {
+        elapsed_ms: 300_000,
+        ..Reply::status(503)
+    }]);
+    assert!(engine().call(&mut host, &mut Run::default()).is_err());
+    assert_eq!(host.sent.len(), 1);
+}
+
+#[test]
+fn retry_budget_is_finite_and_wait_cancellation_does_not_advance_the_clock() {
+    let mut host = host(vec![Reply::status(503); 64]);
+    assert!(engine().call(&mut host, &mut Run::default()).is_err());
+    assert!(host.now().millis() < 300_000);
+    assert!((5..64).contains(&host.sent.len()));
+    assert!(attempts(&host).last().unwrap().retry_ms.is_none());
+    let mut host = self::host(vec![Reply::status(503)]);
+    host.cancel_retry = true;
+    let error = engine().call(&mut host, &mut Run::default()).unwrap_err();
+    assert_eq!(error.name(), Error::CANCELLED);
+    assert_eq!(host.sent.len(), 1);
+    assert_eq!(host.now().millis(), 1);
+    for attempt in [0, 1, 4, 8, u32::MAX] {
+        for seed in [0, 1, 128, u64::MAX] {
+            let wait = model::jittered(attempt, seed);
+            assert!(wait >= std::time::Duration::from_millis(500));
+            assert!(wait < std::time::Duration::from_secs(60));
+        }
+    }
+}
+
+#[test]
+fn permanent_provider_errors_fail_once_with_their_type_code_and_message() {
+    let raw = lh_testkit::events(&[json!({"error":{"type":"invalid_request_error",
+        "code":"bad_model", "message":"this model is unavailable to the account"}})]);
+    let mut host = host(vec![self::raw(raw)]);
+    let error = engine().call(&mut host, &mut Run::default()).unwrap_err();
+    assert_eq!(host.sent.len(), 1);
+    let diagnostics: Vec<_> = host
+        .records
+        .iter()
+        .filter_map(|record| match record {
+            Record::Diagnostic(diagnostic) => Some(diagnostic),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(
+        diagnostics[0].recovery,
+        lh_core::diagnostic::Recovery::Permanent
+    );
+    assert!(error.to_string().contains("bad_model"));
+    assert!(error.to_string().contains("this model is unavailable"));
+}
+
+#[test]
 fn a_retry_waits_its_backoff_on_the_hosts_clock() {
     let mut host = host(vec![Reply::status(503), Reply::text("ok")]);
     engine().call(&mut host, &mut Run::default()).unwrap();
-    assert_eq!(attempts(&host)[0].retry_ms, Some(500));
+    assert!((500..1000).contains(&attempts(&host)[0].retry_ms.unwrap()));
     assert!(host.now().millis() >= 500);
 }
 
@@ -710,7 +783,7 @@ fn faults_a_loopback_peer_cannot_cause_are_classified() {
         ("LookupFailed", true),
         ("ConnectFailed", true),
         ("UntrustedCertificate", false),
-        ("DuplicateToolCall", true),
+        ("DuplicateToolCall", false),
         ("UnsupportedResponse", false),
         ("Cancelled", false),
     ] {

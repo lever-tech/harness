@@ -13,7 +13,7 @@ use lh_core::{
     wire::{self, CacheTtl, Decode, Wire, anthropic, chat, responses},
 };
 use std::{
-    io::BufReader,
+    io::{BufReader, Read},
     time::{Duration, Instant},
 };
 
@@ -41,7 +41,12 @@ pub struct Refresh<'a> {
 /// Sends `refresh` once. The bool confirms a fully framed terminal
 /// accounting drain, not the validity of its answer. `None` when it never
 /// reached the provider and reported no usage: there is nothing to bill.
-pub fn send(refresh: &Refresh, phase: Phase, client: &Client, flag: &Flag) -> Option<(Warm, bool)> {
+pub fn send(
+    refresh: &Refresh,
+    phase: Phase,
+    client: &Client,
+    flag: &Flag,
+) -> (Option<(Warm, bool)>, Option<Error>) {
     let clock = client.clock();
     let started = clock.now();
     let deadline = started + TOTAL_TIMEOUT;
@@ -67,9 +72,6 @@ pub fn send(refresh: &Refresh, phase: Phase, client: &Client, flag: &Flag) -> Op
             exchange_with::<anthropic::Decoder>(refresh, client, flag, deadline, exchange)
         }
     };
-    if exchange.http_status == 0 && exchange.usage.is_none() {
-        return None;
-    }
     let result = cancel::check(flag).and(result);
     let result = if clock.now() >= deadline {
         Err(Error::new("RequestTimeout"))
@@ -88,7 +90,12 @@ pub fn send(refresh: &Refresh, phase: Phase, client: &Client, flag: &Flag) -> Op
         .filter(|usage| !usage.reports_cost())
         .zip(refresh.cost)
         .and_then(|(usage, cost)| usage.estimate(&cost, refresh.cache_ttl));
-    Some((warm, confirmed))
+    let failure = result
+        .err()
+        .filter(|error| error.name() != Error::CANCELLED);
+    let billing =
+        (exchange.http_status != 0 || exchange.usage.is_some()).then_some((warm, confirmed));
+    (billing, failure)
 }
 
 fn exchange_with<D: Decode + Default>(
@@ -116,10 +123,58 @@ fn exchange_with<D: Decode + Default>(
                     wire::account(&mut decoder, BufReader::new(&mut response))
                 }
                 200 => Err(Error::new("NotEventStream")),
-                status => Err(Error::new("HttpStatus").with(Fact::Status(status))),
+                status => {
+                    let mut bytes = Vec::new();
+                    let read = (&mut response).take(8192).read_to_end(&mut bytes);
+                    let value = read.ok().and_then(|_| lh_core::json::value(&bytes).ok());
+                    let provider = value
+                        .as_ref()
+                        .map(lh_core::diagnostic::Provider::parse)
+                        .unwrap_or_default();
+                    Err(Error::new("HttpStatus")
+                        .with(Fact::Status(status))
+                        .with(Fact::Provider(provider)))
+                }
             };
             exchange.bytes = response.bytes;
-            result
+            result.map_err(|error| {
+                let mut provider = decoder
+                    .provider()
+                    .cloned()
+                    .or_else(|| {
+                        error.facts().iter().find_map(|fact| match fact {
+                            Fact::Provider(provider) => Some(provider.clone()),
+                            _ => None,
+                        })
+                    })
+                    .unwrap_or_default();
+                provider.status = response.status;
+                provider.request_id = response.request_id.clone().or(provider.request_id);
+                // Headers were built by the host; only their credential values are secrets.
+                let secrets: Vec<_> = refresh
+                    .headers
+                    .iter()
+                    .filter_map(|(name, value)| {
+                        if name.eq_ignore_ascii_case("authorization") {
+                            Some(value.strip_prefix("Bearer ").unwrap_or(value))
+                        } else if name.eq_ignore_ascii_case("x-api-key") {
+                            Some(value.as_str())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                // Do not retain the unredacted temporary provider fact.
+                let mut sanitized = Error::new(error.name());
+                for fact in error
+                    .facts()
+                    .iter()
+                    .filter(|fact| !matches!(fact, Fact::Provider(_)))
+                {
+                    sanitized = sanitized.with(fact.clone());
+                }
+                sanitized.with(Fact::Provider(provider.sanitized(&secrets)))
+            })
         });
     // A partial stream may have trustworthy input accounting. Record it even
     // on failure, but never turn it into a confirmed refresh or a retry.

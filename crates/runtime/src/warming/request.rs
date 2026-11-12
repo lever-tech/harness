@@ -90,7 +90,7 @@ impl Prepared {
         phase: Phase,
         client: &Client,
         flag: &Flag,
-    ) -> Option<(Warm, bool)> {
+    ) -> (Option<(Warm, bool)>, Option<Error>) {
         let backend = self.backend.as_deref();
         let headers = crate::execution::headers(self.wire, backend, key, &self.session, None);
         let refresh = warm::Refresh {
@@ -182,12 +182,14 @@ mod tests {
 
     fn send(snapshot: &Prepared, phase: Phase, cancelled: bool) -> Option<(Warm, bool)> {
         let client = Client::new(None, false, Clock::test(None)).unwrap();
-        snapshot.send(
-            Some("synthetic-secret"),
-            phase,
-            &client,
-            &Flag::new(cancelled),
-        )
+        snapshot
+            .send(
+                Some("synthetic-secret"),
+                phase,
+                &client,
+                &Flag::new(cancelled),
+            )
+            .0
     }
     fn served(wire: Wire, reply: Vec<u8>) -> (Peer, TempDir, Prepared) {
         let peer = Peer::start(vec![reply]);
@@ -438,6 +440,36 @@ mod tests {
                     assert!(!diagnostic.contains(secret));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn failed_refreshes_keep_sanitized_provider_evidence_without_payloads() {
+        for wire in Wire::ALL {
+            let body = json!({"error":{"type":"overloaded_error","code":"busy",
+                "message":"synthetic-secret try later", "payload":"private-input"}})
+            .to_string();
+            let reply = format!("HTTP/1.1 503 Failed\r\nContent-Type: application/json\r\nX-Request-Id: req-warm\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).into_bytes();
+            let (peer, _dir, snapshot) = served(wire, reply);
+            let client = Client::new(None, false, Clock::test(None)).unwrap();
+            let (billing, error) = snapshot.send(
+                Some("synthetic-secret"),
+                Phase::Streaming,
+                &client,
+                &Flag::new(false),
+            );
+            assert!(billing.is_some());
+            let diagnostic = lh_core::diagnostic::Diagnostic::of(&error.unwrap(), TEST_START_MS);
+            let provider = diagnostic.provider.as_ref().unwrap();
+            assert_eq!(provider.status, 503);
+            assert_eq!(provider.error_type.as_deref(), Some("overloaded_error"));
+            assert_eq!(provider.code.as_deref(), Some("busy"));
+            assert_eq!(provider.request_id.as_deref(), Some("req-warm"));
+            assert_eq!(provider.message.as_deref(), Some("[redacted] try later"));
+            let encoded = serde_json::to_string(&diagnostic).unwrap();
+            assert!(!encoded.contains("synthetic-secret"));
+            assert!(!encoded.contains("private-input"));
+            assert_eq!(peer.finish().len(), 1);
         }
     }
 

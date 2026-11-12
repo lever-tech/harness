@@ -13,7 +13,7 @@ use std::{
 };
 
 /// Further attempts per model call, which no config changes.
-const RETRIES: usize = ::lh_config::settings::RETRY_MAX as usize;
+const RETRIES: usize = 1;
 const WIRES: [&str; 3] = ["chat_completions", "openai_responses", "anthropic_messages"];
 
 fn checkpoint(summary: &str) -> (String, String) {
@@ -75,6 +75,9 @@ fn config_of(dir: &Path) -> Value {
 /// through the POSIX shell, so these tests run on a machine without bash: the
 /// shipped default, bash, is one test's subject, not every fixture's.
 fn configure(dir: &Path, mut config: Value) {
+    if config.get("retry_budget_s").is_none() {
+        config["retry_budget_s"] = 1.into();
+    }
     if config["wire"] == "anthropic_messages" && config.get("max_tokens").is_none() {
         config["max_tokens"] = 1024.into();
     }
@@ -1800,7 +1803,11 @@ fn a_session_keeps_its_frame_until_the_config_is_applied() {
         "{}",
         stderr(&result)
     );
-    assert_eq!(read(dir, "session/conversation.jsonl"), original);
+    let after = read(dir, "session/conversation.jsonl");
+    assert!(after.starts_with(&original));
+    let added: Value = serde_json::from_slice(&after[original.len()..]).unwrap();
+    assert_eq!(added["type"], "diagnostic");
+    assert_eq!(added["error"], "EndpointChanged");
     // A changed wire, model or instructions reach the session only when
     // applied; until then each turn says what applying would cost.
     let mut changed = config.clone();
@@ -2140,7 +2147,7 @@ fn duplicate_call_ids_and_artifact_collisions_never_repeat_or_overwrite() {
             response(&chat(Some(json!([call(0, "old", counter)])))),
             response(&chat(None)),
         ];
-        replies.extend(vec![refused; if collision { 1 } else { 1 + RETRIES }]);
+        replies.push(refused);
         let (tmp, peer) = fixture(replies, json!({}));
         let dir = tmp.path();
         assert_eq!(run_in(dir).status.code(), Some(0));
@@ -2392,7 +2399,7 @@ fn blank_final_replies_retry_without_changing_history_on_each_wire() {
             _ => answer(wire, " \t\n "),
         };
         let replies = vec![answer(wire, ""), blank, answer(wire, "usable answer")];
-        let (tmp, peer) = fixture(replies, json!({"wire":wire}));
+        let (tmp, peer) = fixture(replies, json!({"wire":wire,"retry_budget_s":5}));
         lh_testkit::succeeded(&run(tmp.path(), "answer"));
         let requests = peer.stop();
         assert_eq!(requests.len(), 3, "{wire}");
@@ -2401,9 +2408,9 @@ fn blank_final_replies_retry_without_changing_history_on_each_wire() {
         let log = log(tmp.path());
         let attempts = of_type(&log, "attempt");
         assert_eq!(attempts.len(), 3);
-        for (attempt, delay) in attempts[..2].iter().zip([500, 1000]) {
+        for (attempt, floor) in attempts[..2].iter().zip([500, 1000]) {
             assert_eq!(attempt["error"], "EmptyResponse", "{wire}: {attempt}");
-            assert_eq!(attempt["retry_ms"], delay);
+            assert!((floor..floor * 2).contains(&attempt["retry_ms"].as_u64().unwrap()));
         }
         assert!(attempts[2]["error"].is_null());
         let replies = answers(&log);
@@ -2875,7 +2882,7 @@ fn a_compacted_summary_does_not_send_its_thinking_back() {
 }
 
 /// A provider's wait after 429 or 5xx: a retry waits at least that long; a wait
-/// longer than the longest retry delay, 8s, fails at once naming it, as does a
+/// longer than the configured retry budget fails at once naming it, as does a
 /// wait too long for a u64, naming the longest wait.
 #[test]
 fn a_provider_wait_is_kept_or_ends_the_call() {
@@ -2893,18 +2900,18 @@ fn a_provider_wait_is_kept_or_ends_the_call() {
         busy("503 Unavailable", "9"),
         busy("429 Too Many Requests", huge),
     ];
-    let (tmp, peer) = fixture(replies, json!({}));
+    let (tmp, peer) = fixture(replies, json!({"retry_budget_s":5}));
     let dir = tmp.path();
     lh_testkit::succeeded(&run_in(dir));
     let attempt = of_type(&log(dir), "attempt")[0].clone();
     assert_eq!(attempt["retry_ms"], 3000);
-    let detail = "HttpStatus · status 429 · retry after 3s · request id req-3";
+    let detail = "HttpStatus · status 429 · retry after 3s · provider 429: request req-3";
     assert_eq!(attempt["detail"], detail);
     let output = run_in(dir);
     assert_eq!(output.status.code(), Some(1));
     let stderr = stderr(&output);
     assert!(
-        stderr.contains("  retry after: 9s\n  request id: req-9"),
+        stderr.contains("retry after: 9s") && stderr.contains("req-9"),
         "{stderr}"
     );
     assert_eq!(run_in(dir).status.code(), Some(1));
@@ -2912,7 +2919,7 @@ fn a_provider_wait_is_kept_or_ends_the_call() {
     let attempt = of_type(&log(dir), "attempt").pop().unwrap().clone();
     assert!(attempt["retry_ms"].is_null(), "{attempt}");
     let detail = format!(
-        "HttpStatus · status 429 · retry after 18446744073709551615s · request id req-{huge}"
+        "HttpStatus · status 429 · retry after 18446744073709551615s · provider 429: request req-{huge}"
     );
     assert_eq!(attempt["detail"], detail);
 }
@@ -3280,7 +3287,7 @@ fn a_summary_retry_preserves_the_request_frame_and_attempt_accounting() {
             .collect();
         assert_eq!(numbers, [1, 1, 2, 1]);
         assert_eq!(attempts[1]["error"], "HttpStatus");
-        assert_eq!(attempts[1]["retry_ms"], 500);
+        assert!((500..1000).contains(&attempts[1]["retry_ms"].as_u64().unwrap()));
         assert_eq!(attempts.iter().filter(|r| !r["usage"].is_null()).count(), 3);
     }
 }
@@ -4297,7 +4304,11 @@ fn mcp_lists_and_describes_freely_and_every_call_asks() {
         );
         let server = r#"not run: unknown server "other"; the servers are fake"#;
         assert_eq!(result("server"), server, "{wire}");
-        assert_eq!(result("tool"), no_tool("none"), "{wire}");
+        assert!(
+            result("tool").starts_with("permanent: UnknownTool"),
+            "{wire}"
+        );
+        assert!(result("tool").contains(&no_tool("none")), "{wire}");
         // The tools are the session's frame until applied; the servers a
         // call reaches are the config's now.
         assert_eq!(
@@ -4568,7 +4579,10 @@ fn a_call_runs_when_the_server_cannot_list_and_a_dead_server_says_why() {
     // A server that never starts fails the call with its own reason, not
     // with a listing error, and not by hanging.
     let dead = tool_result(&requests[1], "dead");
-    assert!(dead.starts_with("the MCP server failed"), "{dead}");
+    assert!(
+        dead.starts_with("permanent: ServerFailed") && dead.contains("the MCP server failed"),
+        "{dead}"
+    );
     assert!(dead.contains("/nonexistent/server did not start"), "{dead}");
 }
 
@@ -4746,7 +4760,11 @@ fn an_answer_past_the_limit_is_saved_short_and_says_the_server_survives() {
     // The headline says output passed the limit, which would read as a
     // stopped tool: the note says what was kept and that it is still there.
     let head = "stopped: output passed 16 MiB";
-    assert!(huge.starts_with(head), "{:.120}", huge);
+    assert!(
+        huge.starts_with("permanent: OutputLimit") && huge.contains(head),
+        "{:.120}",
+        huge
+    );
     assert!(
         huge.contains("the server is still running"),
         "{:.200}",
@@ -4994,8 +5012,10 @@ fn child_tracing_is_independent_and_correlates_the_dispatch() {
         let tracing = (json!({"tracing":parent_on}), json!({"tracing":child_on}));
         team(dir, (&lead, &worker), tracing);
         lh_testkit::succeeded(&run(dir, "delegate"));
-        lead.finish();
-        worker.finish();
+        let parent_requests = lead.stop();
+        let child_requests = worker.stop();
+        assert_eq!(parent_requests.len(), 2, "{}", logged(dir));
+        assert_eq!(child_requests.len(), 1, "{}", logged(dir));
         for (path, enabled) in [("session", parent_on), ("session/agents/w", child_on)] {
             let log = records(&dir.join(path).join("conversation.jsonl"));
             let traces = of_type(&log, "trace");
