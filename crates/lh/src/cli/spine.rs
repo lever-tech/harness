@@ -67,6 +67,9 @@ pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8
     let profile = invocation.get("profile").or(last);
     let mut config = Config::load(&config_path(invocation)?, profile)?;
     if let Some(settings) = saved.as_ref().and_then(State::settings) {
+        if settings.profile != config.name {
+            return Err(Error::new("SettingsChanged"));
+        }
         config.effort = settings.effort;
         if invocation
             .get("name")

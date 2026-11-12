@@ -15,6 +15,8 @@ pub fn configured(config: &Config, clock: &Clock) -> Result<(Vec<Record>, machin
     let shell = config.shell.clone().ok_or(Error::new("MissingShell"))?;
     let mut frame = lh_config::settings::frame(config, &[]);
     frame.tools = lh_core::conversation::placed(&frame.tools, &shell);
+    let mcp = frame.tool("mcp").is_some();
+    let agents = frame.tool("agent").is_some();
     let opening = vec![
         Record::Session(Header {
             version: VERSION,
@@ -35,6 +37,9 @@ pub fn configured(config: &Config, clock: &Clock) -> Result<(Vec<Record>, machin
         approver: false,
         policy: config.file.policy.clone(),
         command_timeout_s: config.file.command_timeout_s.0,
+        mcp,
+        agents,
+        view: !config.profile.media.is_empty(),
         retry: Budget {
             elapsed_ms: u64::from(config.file.retry_budget_s) * 1000,
             ..Budget::default()

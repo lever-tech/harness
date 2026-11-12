@@ -97,7 +97,6 @@ impl Workers for Host {
     }
 
     /// Starts one shell effect; tools not implemented here answer once as Unsupported.
-    #[allow(unreachable_patterns)]
     fn run(&mut self, request: ToolRequest, back: Handle) {
         let call = request.call().to_owned();
         if !available(&mut self.effect) {
