@@ -41,6 +41,7 @@ use std::{
 };
 
 pub mod agents;
+pub mod scan;
 
 /// The file beside a log that holds the last `done` record somebody saw.
 pub const SEEN: &str = ".seen";

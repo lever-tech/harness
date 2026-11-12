@@ -1,0 +1,128 @@
+//! Cold inventory, suitable for a helper thread. Discovery never starts an actor.
+use super::Post;
+use crate::{actor::Report, log};
+use lh_core::text;
+use lh_host::{file::Directory, session::id};
+use std::{fs, io::ErrorKind, path::Path, sync::mpsc::Sender};
+
+/// Retained diagnostics, not a limit on the number of logs inspected.
+pub const UNREADABLE_LIMIT: usize = 64;
+const ERROR_LIMIT: usize = 512;
+
+#[derive(Default, Debug)]
+pub struct Scan {
+    /// Readable logs successfully posted to the registry.
+    pub found: usize,
+    /// The first failures; names and messages are bounded.
+    pub unreadable: Vec<(String, String)>,
+    /// All failures, including those beyond the retained diagnostic limit.
+    pub unreadable_count: usize,
+    /// The receiver closed before discovery could finish.
+    pub disconnected: bool,
+}
+
+impl Scan {
+    /// Counts every failure while retaining only bounded diagnostics.
+    fn failed(&mut self, id: &str, error: impl std::fmt::Display) {
+        self.unreadable_count += 1;
+        if self.unreadable.len() < UNREADABLE_LIMIT {
+            let error = error.to_string();
+            self.unreadable.push((
+                text::prefix(id, 128).into(),
+                text::prefix(&error, ERROR_LIMIT).into(),
+            ));
+        }
+    }
+}
+
+/// Walks real session directories and posts cold reports; it starts no helper itself.
+pub fn scan(root: &Path, inbox: &Sender<Post>) -> Scan {
+    let mut scan = Scan::default();
+    walk(root, "", inbox, &mut scan);
+    scan
+}
+
+/// Streams each level; valid_id's 128-byte bound also bounds recursion depth.
+fn walk(directory: &Path, parent: &str, inbox: &Sender<Post>, scan: &mut Scan) {
+    match fs::symlink_metadata(directory) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return,
+        Err(error) if error.kind() == ErrorKind::NotFound && !parent.is_empty() => return,
+        Err(error) => {
+            scan.failed(parent, error);
+            return;
+        }
+    }
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) => {
+            scan.failed(parent, error);
+            return;
+        }
+    };
+    for entry in entries {
+        if scan.disconnected {
+            return;
+        }
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                scan.failed(parent, error);
+                continue;
+            }
+        };
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let id = if parent.is_empty() {
+            name
+        } else {
+            format!("{parent}/{name}")
+        };
+        if !id::valid_id(&id) {
+            continue;
+        }
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => {}
+            Ok(_) => continue,
+            Err(error) => {
+                scan.failed(&id, error);
+                continue;
+            }
+        }
+        let path = entry.path();
+        read(&path, &id, inbox, scan);
+        if !scan.disconnected {
+            walk(&path.join("agents"), &id, inbox, scan);
+        }
+    }
+}
+
+/// Reads only a regular log through the host's no-follow, private-file checks.
+fn read(path: &Path, id: &str, inbox: &Sender<Post>, scan: &mut Scan) {
+    match fs::symlink_metadata(path.join(log::NAME)) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return,
+        Err(error) if error.kind() == ErrorKind::NotFound => return,
+        Err(error) => {
+            scan.failed(id, error);
+            return;
+        }
+    }
+    let report = Directory::open(path).and_then(|dir| Report::read(&dir));
+    match report {
+        Ok(report) => {
+            let post = Post::Report {
+                id: id.into(),
+                life: 0,
+                report: Box::new(report),
+            };
+            if inbox.send(post).is_ok() {
+                scan.found += 1;
+            } else {
+                scan.disconnected = true;
+            }
+        }
+        Err(error) => scan.failed(id, error.report(false)),
+    }
+}
