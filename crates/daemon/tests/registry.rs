@@ -2,37 +2,30 @@
 //! comes when the test says; then with real actors on their threads.
 use lh_core::{
     argv::Argv,
-    conversation::Role,
     error::{Error, Result},
-    record::{Dispatch, InputOrigin, Settings},
+    record::{Dispatch, InputOrigin},
     status::Phase,
     time::Moment,
 };
 use lh_daemon::{
-    actor::{self, Actor, Handle, Mail, Report, Watcher, Workers},
-    log,
+    actor::{Handle, Mail, Report},
     registry::{
         Host, PARENT, Post, Registry, SEEN, Start,
         agents::{Ask, Reply},
     },
 };
-use lh_host::file::Open;
 use lh_session::{
-    machine::{Input, Request, ToolRequest},
+    machine::Input,
     protocol::{Event, Glance},
-    record::{Outcome, Record},
+    record::Outcome,
     roster::{Attention, Brief, Ended},
 };
-use serde_json::Value;
 use std::{
-    collections::BTreeMap,
     fs,
     sync::{
         Arc,
-        mpsc::{Receiver, Sender, channel, sync_channel},
+        mpsc::{Receiver, channel, sync_channel},
     },
-    thread,
-    time::Duration,
 };
 
 mod common;
@@ -83,34 +76,6 @@ fn wait(parent: &str, call: &str, names: &[&str], timeout_s: Option<u32>, reply:
             timeout_s,
         },
         reply,
-    }
-}
-
-/// A host whose sessions are mailboxes the test reads, and whose reports
-/// the test writes.
-#[derive(Default)]
-struct Played {
-    started: Vec<(String, Option<String>)>,
-    mail: BTreeMap<String, Receiver<Mail>>,
-    watchers: BTreeMap<String, Watcher>,
-}
-
-impl Host for Played {
-    fn start(&mut self, start: Start<'_>) -> Result<Handle> {
-        match start.birth {
-            Some(_) => drop(start.dir.file(log::NAME, Open::New)?),
-            None => drop(start.dir.file(log::NAME, Open::Read)?),
-        }
-
-        let (handle, mailbox) = actor::mailbox();
-        let profile = start.birth.map(|birth| birth.profile.clone());
-        let id = start.id.to_owned();
-
-        self.started.push((id.clone(), profile));
-        self.mail.insert(id.clone(), mailbox);
-        self.watchers.insert(id, start.watcher);
-
-        Ok(handle)
     }
 }
 
@@ -175,7 +140,7 @@ impl Stage {
         stage.post(Post::Create {
             id: None,
             profile,
-            reply: sender,
+            reply: sender.into(),
         });
 
         stage.root = made.recv().unwrap().unwrap();
@@ -266,7 +231,7 @@ fn mail_starts_its_session_and_a_view_of_none_is_told() {
         stage.post(Post::Create {
             id: Some("named".into()),
             profile: "default".into(),
-            reply: sender,
+            reply: sender.into(),
         });
         assert_eq!(made.recv().unwrap().unwrap(), "named");
     }
@@ -276,7 +241,7 @@ fn mail_starts_its_session_and_a_view_of_none_is_told() {
     stage.post(Post::Create {
         id: Some("a/child".into()),
         profile: "default".into(),
-        reply: sender,
+        reply: sender.into(),
     });
     assert!(made.recv().unwrap().is_err());
 }
@@ -594,70 +559,6 @@ fn a_brief_goes_to_the_lists_when_it_changes_and_seen_is_kept_on_disk() {
     assert_eq!(briefs.try_recv().unwrap()[0].seen, Some(6));
 }
 
-/// Workers whose model says what it was told.
-struct Echo;
-
-impl Workers for Echo {
-    fn request(&mut self, id: u64, request: Request, back: Handle) {
-        let user = |message: &&Arc<lh_core::conversation::Message>| message.role == Role::User;
-        let last = request.messages.iter().rev().find(user);
-        let text = last.and_then(|message| message.content.clone());
-
-        back.send(Input::Replied {
-            request: id,
-            exchange: Box::new(answer(&format!("heard: {}", text.unwrap_or_default()))),
-        });
-    }
-
-    fn abort(&mut self, _id: u64) {}
-    fn consult(&mut self, _call: String, _program: Argv, _input: Value, _back: Handle) {}
-    fn run(&mut self, _request: ToolRequest, _back: Handle) {}
-    fn kill(&mut self, _call: &str) {}
-}
-
-/// A host of real actors, each on its thread.
-struct Threads;
-
-impl Host for Threads {
-    fn start(&mut self, start: Start<'_>) -> Result<Handle> {
-        let dir = start.dir;
-
-        let (mut actor, mailbox) = match start.birth {
-            Some(birth) => {
-                let mut records = opening();
-                records.push(Record::Settings(Settings {
-                    name: None,
-                    profile: birth.profile.clone(),
-                    effort: None,
-                    shell: None,
-                }));
-
-                Actor::create(dir, &records, config(), Echo)?
-            }
-            None => Actor::open(dir, config(), Echo, now(0))?,
-        };
-
-        actor.watch(start.watcher, now(0));
-        let handle = actor.handle();
-
-        thread::spawn(move || actor.run(mailbox, || now(1)));
-        Ok(handle)
-    }
-}
-
-fn daemon(dir: &Dir, budget: usize) -> Sender<Post> {
-    let (registry, posts) = Registry::new(dir.0.path().to_owned(), Threads, budget);
-    let inbox = registry.inbox();
-
-    thread::spawn(move || registry.run(posts, || at(0)));
-    inbox
-}
-
-fn heard<T>(receiver: &Receiver<T>) -> T {
-    let heard = receiver.recv_timeout(Duration::from_secs(20));
-    heard.unwrap_or_else(|_| panic!("an answer in time"))
-}
-
 #[test]
 fn a_parent_sends_and_waits_while_every_idle_session_retires() {
     let dir = Dir::new();
@@ -672,7 +573,7 @@ fn a_parent_sends_and_waits_while_every_idle_session_retires() {
         .send(Post::Create {
             id: None,
             profile,
-            reply: sender,
+            reply: sender.into(),
         })
         .ok()
         .unwrap();

@@ -86,7 +86,7 @@ pub enum Post {
     Create {
         id: Option<String>,
         profile: String,
-        reply: Sender<Result<String>>,
+        reply: Sink<Result<String>>,
     },
     /// A session's actor says how it stands. `life` is which start of the
     /// session speaks; 0 is a session nobody owns, read from its log.
@@ -237,7 +237,11 @@ impl<H: Host> Registry<H> {
                 let _ = self.forward(&id, mail, None);
             }
 
-            Post::Create { id, profile, reply } => {
+            Post::Create {
+                id,
+                profile,
+                mut reply,
+            } => {
                 let _ = reply.send(self.create(id, profile));
             }
 
