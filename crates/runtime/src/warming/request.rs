@@ -3,7 +3,7 @@
 //! credential, because the driver attaches the current key when it sends.
 use lh_core::error::{Error, Result};
 use lh_core::{
-    record::{Frame, Warm},
+    record::Frame,
     usage::Cost,
     warming::Phase,
     wire::{CacheTtl, Wire},
@@ -90,7 +90,7 @@ impl Prepared {
         phase: Phase,
         client: &Client,
         flag: &Flag,
-    ) -> (Option<(Warm, bool)>, Option<Error>) {
+    ) -> warm::Outcome {
         let backend = self.backend.as_deref();
         let headers = crate::execution::headers(self.wire, backend, key, &self.session, None);
         let refresh = warm::Refresh {
@@ -180,7 +180,11 @@ mod tests {
         prepare(cfg, frame, &Arc::from(warm), "synthetic-session-cache", 77).unwrap()
     }
 
-    fn send(snapshot: &Prepared, phase: Phase, cancelled: bool) -> Option<(Warm, bool)> {
+    fn send(
+        snapshot: &Prepared,
+        phase: Phase,
+        cancelled: bool,
+    ) -> Option<(lh_core::record::Warm, bool)> {
         let client = Client::new(None, false, Clock::test(None)).unwrap();
         snapshot
             .send(
@@ -189,7 +193,7 @@ mod tests {
                 &client,
                 &Flag::new(cancelled),
             )
-            .0
+            .billing
     }
     fn served(wire: Wire, reply: Vec<u8>) -> (Peer, TempDir, Prepared) {
         let peer = Peer::start(vec![reply]);
@@ -452,7 +456,7 @@ mod tests {
             let reply = format!("HTTP/1.1 503 Failed\r\nContent-Type: application/json\r\nX-Request-Id: req-warm\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).into_bytes();
             let (peer, _dir, snapshot) = served(wire, reply);
             let client = Client::new(None, false, Clock::test(None)).unwrap();
-            let (billing, error) = snapshot.send(
+            let warm::Outcome { billing, error } = snapshot.send(
                 Some("synthetic-secret"),
                 Phase::Streaming,
                 &client,

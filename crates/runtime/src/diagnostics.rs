@@ -22,6 +22,19 @@ pub(crate) fn report(
     }
     let mut diagnostic = Diagnostic::of(&error, clock.wall_ms());
     let mut end = None;
+    // Refusal carries no authority to change a log the view did not accept.
+    let writer = if matches!(
+        error.name(),
+        "SessionChanged"
+            | "StaleInput"
+            | "RuntimeChanged"
+            | "RuntimeIncarnation"
+            | "RuntimeCommandLimit"
+    ) {
+        Err(Error::new("SessionChanged"))
+    } else {
+        writer
+    };
     let persisted = match writer {
         Ok(writer) => {
             let result = writer.append(Record::Diagnostic(diagnostic.clone()));

@@ -38,15 +38,16 @@ pub struct Refresh<'a> {
     pub source: u64,
 }
 
+/// Billing and failure evidence are independent: a failed connect has no usage.
+pub struct Outcome {
+    pub billing: Option<(Warm, bool)>,
+    pub error: Option<Error>,
+}
+
 /// Sends `refresh` once. The bool confirms a fully framed terminal
 /// accounting drain, not the validity of its answer. `None` when it never
 /// reached the provider and reported no usage: there is nothing to bill.
-pub fn send(
-    refresh: &Refresh,
-    phase: Phase,
-    client: &Client,
-    flag: &Flag,
-) -> (Option<(Warm, bool)>, Option<Error>) {
+pub fn send(refresh: &Refresh, phase: Phase, client: &Client, flag: &Flag) -> Outcome {
     let clock = client.clock();
     let started = clock.now();
     let deadline = started + TOTAL_TIMEOUT;
@@ -95,7 +96,10 @@ pub fn send(
         .filter(|error| error.name() != Error::CANCELLED);
     let billing =
         (exchange.http_status != 0 || exchange.usage.is_some()).then_some((warm, confirmed));
-    (billing, failure)
+    Outcome {
+        billing,
+        error: failure,
+    }
 }
 
 fn exchange_with<D: Decode + Default>(

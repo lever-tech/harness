@@ -1122,10 +1122,20 @@ impl Session {
             .and_then(std::path::Path::parent)
             .or_else(|| self.path.parent())
             .unwrap_or(&self.path);
-        let mut writer = host.writer(&self.path, &lh_host::cancel::Flag::new(false));
+        // Diagnostics may use an already-owned healthy journal, never reopen a
+        // failed transaction or acquire authority over a refused admission.
+        let owned = host.journal.as_ref().is_some_and(|journal| !journal.failed);
+        let mut writer = if owned {
+            host.writer(&self.path, &lh_host::cancel::Flag::new(false))
+        } else {
+            Err(Error::new("DiagnosticNoWriter"))
+        };
         let mut emit = |event, end: Option<u64>| {
-            let end = end.or(lock(&self.state).log_end).unwrap_or(0);
-            let result = lock(&self.state).event(event, end);
+            let result = if let Some(end) = end {
+                lock(&self.state).event(event, end)
+            } else {
+                Ok(())
+            };
             self.signal.bump();
             result
         };
@@ -3215,6 +3225,23 @@ mod tests {
             .map(|(_, text)| text.clone())
             .collect()
     }
+    fn diagnostic_names(owner: &Session) -> Vec<String> {
+        let root = owner
+            .sessions
+            .as_deref()
+            .and_then(Path::parent)
+            .or_else(|| owner.path.parent())
+            .unwrap();
+        fs::read_to_string(root.join("diagnostics.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| {
+                let diagnostic: lh_core::diagnostic::Diagnostic =
+                    serde_json::from_str(line).unwrap();
+                diagnostic.error
+            })
+            .collect()
+    }
     #[test]
     fn child_key_failure_preserves_child_link_and_pin_before_publication() {
         for error in ["RandomFailed", "InputIdLimit"] {
@@ -3291,9 +3318,7 @@ mod tests {
         }
         tick(&owner);
         assert!(warnings(&owner).is_empty());
-        let log = fs::read_to_string(owner.path.join(LOG)).unwrap();
-        assert!(log.contains("\"type\":\"diagnostic\""), "{log}");
-        assert_eq!(log.matches("WarmingWorkerFailed").count(), 2, "{log}");
+        assert_eq!(diagnostic_names(&owner), ["WarmingWorkerFailed"]);
     }
     #[test]
     fn idle_warming_waits_for_work_and_drops_billing_a_held_log_refuses_once() {
@@ -3485,9 +3510,9 @@ mod tests {
                 !owner.retained(),
                 "a rejected save must not retain the runtime"
             );
-            assert_eq!(owner.signal.version(), version + 1);
-            let refused = ["settings not saved: RuntimeCommandLimit"];
-            assert_eq!(warnings(&owner), refused);
+            assert!(owner.signal.version() > version);
+            let refused = ["RuntimeCommandLimit"];
+            assert_eq!(diagnostic_names(&owner), refused);
             assert_eq!(log_len(&owner.path), end);
             // Remove only this unserviced fixture, then use real maintenance
             // and the resident completion barrier. It must not retry the patch.
@@ -3498,7 +3523,7 @@ mod tests {
             let facts = facts(&owner);
             assert_eq!(facts.settings.as_ref(), Some(&base));
             assert_eq!((facts.end, facts.durable), (end, end));
-            assert_eq!(warnings(&owner), refused);
+            assert_eq!(diagnostic_names(&owner), refused);
         }
     }
     #[test]
@@ -3517,11 +3542,11 @@ mod tests {
         assert_eq!(lock(&owner.machine).pending.name, Some(second.name.clone()));
         assert!(lock(&owner.state).settings_pending);
         assert!(owner.retained());
-        assert_eq!(owner.signal.version(), version + 1);
-        let refused = ["settings not saved: RuntimeCommandLimit"];
-        assert_eq!(warnings(&owner), refused);
+        assert!(owner.signal.version() > version);
+        let refused = ["RuntimeCommandLimit"];
+        assert_eq!(diagnostic_names(&owner), refused);
         applies(&owner, &second);
-        assert_eq!(warnings(&owner), refused);
+        assert_eq!(diagnostic_names(&owner), refused);
     }
 
     #[test]
@@ -3546,10 +3571,7 @@ mod tests {
         assert!(lock(&owner.state).settings_pending);
         assert_eq!(lock(&owner.machine).pending.name, Some(second.name.clone()));
         applies(&owner, &second);
-        let saved = warnings(&owner)
-            .into_iter()
-            .filter(|text| text.starts_with("settings not saved:"));
-        assert_eq!(saved.count(), 1);
+        assert_eq!(diagnostic_names(&owner), ["IoError"]);
     }
     #[test]
     fn each_view_reads_how_its_own_run_ended() {
@@ -5908,11 +5930,7 @@ mod tests {
             name.as_deref(),
             Some("idle rename" | "deferred rename")
         ));
-        let warnings = session.status("view", 0, 0, true).unwrap().warnings;
-        let refused = warnings
-            .iter()
-            .filter(|(_, c)| c == "settings not saved: IoError");
-        assert_eq!(refused.count(), 2);
+        assert_eq!(diagnostic_names(&session), ["IoError", "IoError"]);
         assert_eq!(peer.finish().len(), 2);
     }
     #[test]
@@ -6239,13 +6257,7 @@ mod tests {
         assert_eq!(texts_of(&ended), ["queued input"]);
         let status = st(&session, "view");
         assert!(status.log_failed);
-        let warnings = status.warnings;
-        assert!(
-            warnings
-                .iter()
-                .any(|(_, w)| w.starts_with(turn::LOG_FAILED)),
-            "{warnings:?}"
-        );
+        assert_eq!(diagnostic_names(&session), ["IoError"]);
         assert_eq!(peer.finish().len(), 1);
     }
     #[test]

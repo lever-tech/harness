@@ -150,7 +150,26 @@ impl Session {
         }
         drop(state);
         drop(machine);
-        if result.is_err() || result.as_ref().is_ok_and(|(_, range)| range.is_some()) {
+        if let Err(error) = result {
+            if !error.diagnosed() {
+                let clock = lock(&self.machine).clock.clone();
+                let root = self
+                    .sessions
+                    .as_deref()
+                    .and_then(std::path::Path::parent)
+                    .or_else(|| self.path.parent())
+                    .unwrap_or(&self.path);
+                crate::diagnostics::report(
+                    Err(Error::new("DiagnosticNoWriter")),
+                    root,
+                    Some(&self.live),
+                    error.clone(),
+                    &clock,
+                    &mut |_, _| Ok(()),
+                );
+            }
+            self.signal.bump();
+        } else if result.as_ref().is_ok_and(|(_, range)| range.is_some()) {
             self.signal.bump();
         }
     }

@@ -97,7 +97,10 @@ fn fake_job(
     let (send, receiver) = mpsc::sync_channel(1);
     let handle = std::thread::spawn(move || {
         if wait.recv().is_ok() {
-            let _ = send.send((result, None));
+            let _ = send.send(lh_host::warm::Outcome {
+                billing: result,
+                error: None,
+            });
         }
     });
     let mut inner = lock(&lane.inner);
