@@ -1,328 +1,495 @@
 import { parse, stringify } from "./json.mjs";
-// The page's authorized transport: one session base, the capability this tab
-// was handed, the event stream the core folds, and the three POSTs its
-// commands name. A capability never enters a URL, an error message, or a log
-// line; every failure is a plain one-line `Error`.
 
 const CAPABILITY = /^[A-Za-z0-9_-]{43}$/;
-// The stream's cursor: the authority that wrote the session, the log length,
-// and the run and count of its live lines read. Opaque, so it is checked, never read.
 const CURSOR = /^[A-Za-z0-9_-]{43}(:[0-9]{1,20}){3}$/;
-/** Where a tab keeps the capability it was handed, per origin. */
 const KEY = "lh:capability";
+const NAME = /^[A-Z][A-Za-z0-9]{0,127}$/;
 
-/** One record is at most 16 MiB (`session.rs::RECORD_LIMIT`); its envelope and cursor add 4 KiB. */
 export const FRAME_LIMIT = 16 * 1024 * 1024 + 4 * 1024;
-/** The first wait before a lost stream is reopened, and the longest one. */
+export const FRAME_LINES = 1024;
+export const REQUEST_LIMIT = 8;
+export const BODY_LIMIT = 1_576_960;
+export const REQUEST_MS = 30_000;
+export const IDLE_MS = 60_000;
+export const RETRY_MS = 300_000;
 export const BACKOFF_MIN = 500;
 export const BACKOFF_MAX = 10_000;
 
-/** The session `session()` armed: what `request` and `stream` speak for. */
-let armed = { base: "", capability: null, local: true, fetch: null, recipient:null };
+export const clock = {
+  now: () => performance.now(),
+  wall: () => Date.now(),
+  random: () => Math.random(),
+  setTimeout: (fn, ms) => setTimeout(fn, ms),
+  clearTimeout: id => clearTimeout(id),
+};
 
-/** The session one page is: its base, its capability, and how it is authorized. */
-export function session(location = globalThis.location, realm = {}) {
-  const pathname = location && typeof location.pathname === "string" ? location.pathname : "";
-  const base = baseOf(pathname);
-  if (!base) throw new Error("this page is not a session page");
-  const document = realm.document ?? globalThis.document;
-  const history = realm.history ?? globalThis.history;
-  const storage = realm.storage ?? browserStorage();
-  const meta = document?.querySelector?.('meta[name="lh-access"]') ?? null;
-  const local = (meta?.getAttribute?.("content") ?? "capability") !== "proxy";
-  // The fragment is the startup secret. It is stored and stripped before any
-  // request or message can name it, in that order and no other.
-  const fragment = typeof location.hash === "string" ? location.hash : "";
-  if (fragment) {
-    if (local && fragment.startsWith("#cap=") && CAPABILITY.test(fragment.slice(5))) {
-      try {
-        storage?.setItem?.(KEY, fragment.slice(5));
-      } catch (error) {
-        // Storage may be off. Reading it below says so; the URL keeps nothing.
-      }
-    }
-    history?.replaceState?.(null, "", pathname + (location.search ?? ""));
-  }
-  let capability = null;
-  if (local) {
-    try {
-      capability = storage?.getItem?.(KEY) ?? null;
-    } catch (error) {
-      throw new Error("browser session storage is unavailable: enable it and reopen the private startup link");
-    }
-    if (!CAPABILITY.test(capability ?? "")) {
-      throw new Error("open the private startup link printed by lh to authorize this tab");
-    }
-  }
-  armed = { base, capability, local, fetch: realm.fetch ?? null, recipient:null };
-  return { base, capability, local };
+class TransportError extends Error {}
+
+function failure(name, status = 0) {
+  const error = new TransportError(NAME.test(name) ? name : "TransportFailed");
+  error.status = status;
+  error.uncertain = status === 0 || status >= 500;
+  if (name === "RuntimeDisconnected") error.uncertain = false;
+  return error;
 }
 
-/**
- * One authorized request. A local page names its capability as a bearer
- * header, never as a cookie another listener shares; the response is never
- * cached, followed, or attributed to a referrer.
- */
-export function request(path, options = {}) {
-  if (armed.local && !armed.capability) {
-    throw new Error("open the private startup link to authorize this tab");
-  }
-  const headers = { ...(options.headers ?? {}) };
-  if(armed.recipient)headers["x-lh-view"]=armed.recipient;
-  if (armed.local) headers.authorization = `Bearer ${armed.capability}`;
-  const send = armed.fetch ?? ((...args) => globalThis.fetch(...args));
-  return send(path, {
-    ...options,
-    headers,
-    credentials: armed.local ? "omit" : "same-origin",
-    cache: "no-store",
-    redirect: "error",
-    referrerPolicy: "no-referrer",
-  });
-}
-
-/**
- * The frame parser of `text/event-stream`, as bytes arrive in any split. A
- * frame is bounded: one record plus its envelope, and a client that reads a
- * larger one stops rather than buffering forever. `data:` lines join with a
- * newline, an `id:` is one cursor, and a comment (`:` ping) says nothing.
- */
-export function sse({ onEvent, onCursor } = {}) {
-  const decoder = new TextDecoder("utf-8", { fatal: true });
-  let line = [];
-  let size = 0;
-  let data = [];
-  let id = "";
-  const frame = () => {
-    size = 0;
-    const json = data.join("\n");
-    const cursor = id;
-    data = [];
-    id = "";
-    if (!json) return;
-    let event;
-    try {
-      event = parse(json);
-    } catch (error) {
-      throw new Error("the stream frame is not JSON");
-    }
-    // Validated only now: a frame that parses is what reaches the core.
-    if (!event || typeof event !== "object" || typeof event.type !== "string") {
-      throw new Error("the stream frame is not an event");
-    }
-    onEvent?.(event);
-    if (cursor) onCursor?.(cursor);
+export function startupError(error) {
+  const messages = {
+    AuthorizationRequired: "Reopen the private startup file printed by lh to authorize this tab.",
+    StorageUnavailable: "Enable browser session storage, then reopen the private startup file.",
+    InvalidSession: "Open a session using the private startup file printed by lh.",
+    Unauthorized: "Authorization expired. Reopen the private startup file printed by lh.",
+    RequestTimeout: "lh did not respond in time. Check the connection, then reload this page.",
+    RequestAborted: "Connection closed. Reload this page to reconnect.",
+    ClientMissing: "This build has no browser core. Rebuild lh with the WebAssembly artifact.",
+    UiSettings: "Could not load UI settings. Check the running lh server, then reload.",
   };
-  const text = (value) => {
-    if (value === "") {
-      frame();
-    } else if (value.startsWith(":")) {
-      // A comment keeps the connection warm and carries nothing else.
-    } else if (value.startsWith("data:")) {
-      data.push(value.slice(5).replace(/^ /, ""));
-    } else if (value.startsWith("id:")) {
-      const cursor = value.slice(3).replace(/^ /, "");
-      if (!CURSOR.test(cursor)) throw new Error("the stream sent an invalid cursor");
-      id = cursor;
-    }
-  };
-  return (bytes) => {
-    let start = 0;
-    while (start < bytes.length) {
-      const end = bytes.indexOf(10, start);
-      const through = end < 0 ? bytes.length : end + 1;
-      size += through - start;
-      if (size > FRAME_LIMIT) throw new Error("the stream frame exceeds the limit");
-      // A newline never falls inside a UTF-8 sequence, so a line decodes here.
-      line.push(decoder.decode(bytes.subarray(start, end < 0 ? through : end), { stream: true }));
-      if (end >= 0) {
-        const whole = line.join("");
-        line = [];
-        text(whole.endsWith("\r") ? whole.slice(0, -1) : whole);
-      }
-      start = through;
-    }
-  };
+  return messages[error?.message] ?? "Could not start the browser client. Check the lh build and connection, then reload.";
 }
 
-/**
- * Refresh the private recipient before each `GET {base}/view`, then fold
- * every event into `onEvent`. A lost stream is reopened with a backoff capped at
- * 10 s, and the place it read to travels as both `?from=` and `Last-Event-ID`,
- * so a reconnect resumes instead of replaying.
- *
- * `onOpen` and `onLost(ms)` say what the stream itself is doing; `onCursor`
- * receives each frame's cursor after its event was folded. Permanent refusal
- * stops; a recipient lost to eviction/replacement refreshes on the next retry.
- */
-export async function stream({
-  from = "0",
-  signal,
-  onEvent,
-  onOpen,
-  onLost,
-  onRefused,
-  onCursor,
-  min = BACKOFF_MIN,
-  max = BACKOFF_MAX,
-} = {}) {
-  let cursor = typeof from === "string" && (from === "0" || CURSOR.test(from)) ? from : "0";
-  let wait = 0;
-  const owner = armed;
-  for (;;) {
-    if (signal?.aborted || owner !== armed) return;
-    const control = new AbortController();
-    const abort = () => control.abort();
-    signal?.addEventListener?.("abort", abort);
-    try {
-      await receive(owner.base, owner.recipient, { signal: control.signal });
-      if (control.signal.aborted || owner !== armed) return;
-      const response = await request(
-        `${owner.base}/view?from=${encodeURIComponent(cursor)}`,
-        {
-          signal: control.signal,
-          headers: cursor === "0" ? {} : { "last-event-id": cursor },
-        },
-      );
-      if (control.signal.aborted || owner !== armed) return;
-      if (!response.ok) {
-        let reason="StreamRefused";
-        try {const body=parse(await response.text());if(/^[A-Z][A-Za-z0-9]{0,127}$/.test(body?.error??""))reason=body.error;} catch {}
-        if (control.signal.aborted || owner !== armed) return;
-        throw Object.assign(new Error(reason), { status: response.status });
-      }
-      const type = String(response.headers?.get?.("content-type") ?? "").split(";")[0].trim().toLowerCase();
-      if (type !== "text/event-stream") {onRefused?.("InvalidStream");return;}
-      const wire = response.headers?.get?.("x-lh-wire");
-      if (wire && wire !== "lh-wire-1") {onRefused?.("IncompatibleStream");return;}
-      const reader = response.body.getReader();
-      wait = 0;
-      onOpen?.();
-      const consume = sse({
-        onEvent: event => { if (!control.signal.aborted && owner === armed) onEvent?.(event); },
-        onCursor: id => {
-          if (control.signal.aborted || owner !== armed) return;
-          cursor=id;onCursor?.(id);
-        },
-      });
-      try {
-        for (;;) {
-          if (control.signal.aborted || owner !== armed) return;
-          const { value, done } = await reader.read();
-          if (control.signal.aborted || owner !== armed) return;
-          if (done) break;
-          try { consume(value); } catch {
-            if (!control.signal.aborted && owner === armed) onRefused?.("InvalidStream");
-            return;
-          }
-        }
-      } finally {
-        await reader.cancel?.().catch?.(() => {});
-      }
-    } catch (error) {
-      if (signal?.aborted || owner !== armed) return;
-      if (error?.status >= 400 && error.status < 500 && error.message !== "RuntimeCursor") {
-        const reason = /^[A-Z][A-Za-z0-9]{0,127}$/.test(error.message) ? error.message : "StreamRefused";
-        onRefused?.(reason);return;
-      }
-      // Only the stream loop retries discovery/receipt refresh, never admissions.
-      // Network detail and the request itself never reach a message.
-    } finally {
-      signal?.removeEventListener?.("abort", abort);
-    }
-    if (signal?.aborted || owner !== armed) return;
-    wait = wait ? Math.min(wait * 2, max) : min;
-    onLost?.(wait);
-    await sleep(wait, signal);
-  }
-}
-
-/** A prompt, or a `/` command, with the identity this view observed. */
-export function prompt(base, text, target) {
-  const body = { text: String(text ?? "") };
-  if (target) {
-    body.target = {
-      incarnation: target.incarnation,
-      run: target.run ?? null,
-      seen: target.seen,
-    };
-  }
-  return post(`${base}/prompt`, body);
-}
-
-/** The answer to one waiting call: the authority's word, not the core's. */
-export function answer(base, { incarnation, run, id, choice } = {}) {
-  const word = { allow_once: "allow", deny: "deny", cancelled: "cancel" }[choice];
-  if (!word) throw new Error("the core asked for an answer this page cannot send");
-  return post(`${base}/answer`, { incarnation, run, id, choice: word });
-}
-
-/** Stop one observed run; never a newer process's. */
-export function cancel(base, { incarnation, run } = {}) {
-  return post(`${base}/cancel`, { incarnation, run });
-}
-
-export function sendNow(base,target){return post(`${base}/send-now`,target);}
-export async function post(path, body, { signal } = {}) {
-  const response = await request(path, {
-    method: "POST",
-    signal,
-    headers: { "content-type": "application/json" },
-    body: stringify(body),
-  });
-  const text = typeof response.text === "function" ? await response.text() : "";
-  let parsed = null;
-  try {
-    parsed = text ? parse(text) : null;
-  } catch (error) {
-    parsed = null;
-  }
-  if (!response.ok) {
-    const name = parsed && typeof parsed.error === "string" ? parsed.error : `the request failed (${response.status})`;
-    const error=new Error(name);error.status=response.status;error.uncertain=response.status>=500 && name!=="RuntimeDisconnected";throw error;
-  }
-  return parsed ?? {};
-}
-
-/**
- * The base of a session page: `/s/ID/`, `/s/ID` and `/s/ID/app.html` are the
- * same session, and nothing else is one. A landing link opens the first.
- */
 export function baseOf(pathname) {
-  // A session's id may hold a parent: `/s/parent/child/` is one page. The
-  // page file is the last segment's, and a segment never starts with a dot.
-  const path = String(pathname ?? "").replace(/\/app\.html$/, "");
+  if (typeof pathname !== "string" || pathname.length > 2048) return null;
+  const path = pathname.replace(/\/app\.html$/, "");
   const match = /^\/s\/((?:[A-Za-z0-9_-][A-Za-z0-9_.-]*\/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*)\/?$/.exec(path);
   return match ? `/s/${match[1]}` : null;
 }
 
-function browserStorage() {
+/** One page owns its credentials, requests, recipient and cancellation. */
+export function session(location = globalThis.location, realm = {}) {
+  const pathname = typeof location?.pathname === "string" ? location.pathname : "";
+  const base = baseOf(pathname);
+  if (!base || pathname.length > 2048) throw failure("InvalidSession");
+
+  const document = realm.document ?? globalThis.document;
+  const history = realm.history ?? globalThis.history;
+  const local = document?.querySelector?.('meta[name="lh-access"]')?.getAttribute?.("content") !== "proxy";
+  let storage;
   try {
-    return globalThis.sessionStorage ?? null;
-  } catch (error) {
-    return null;
+    storage = realm.storage ?? globalThis.sessionStorage;
+  } catch {
+    storage = null;
+  }
+
+  const fragment = typeof location.hash === "string" ? location.hash : "";
+  let capability = null;
+  let unavailable = false;
+  try {
+    if (local && fragment.length === 48 && fragment.startsWith("#cap=") && CAPABILITY.test(fragment.slice(5))) {
+      if (!storage?.setItem) throw failure("StorageUnavailable");
+      storage.setItem(KEY, fragment.slice(5));
+    }
+    if (local) {
+      if (!storage?.getItem) throw failure("StorageUnavailable");
+      capability = storage.getItem(KEY);
+    }
+  } catch {
+    unavailable = true;
+  } finally {
+    // Strip even when storage fails. Never send the fragment to a request.
+    if (fragment) history?.replaceState?.(null, "", pathname + (location.search ?? ""));
+  }
+  if (unavailable) throw failure("StorageUnavailable");
+  if (local && !CAPABILITY.test(capability ?? "")) throw failure("AuthorizationRequired");
+
+  return new Transport(base, capability, local, realm);
+}
+
+class Transport {
+  constructor(base, capability, local, realm) {
+    this.base = base;
+    this.capability = capability;
+    this.local = local;
+    this.fetch = realm.fetch ?? globalThis.fetch;
+    this.clock = realm.clock ?? clock;
+    this.recipient = null;
+    this.pending = new Set();
+    this.streamControl = null;
+    this.closed = false;
+  }
+
+  cancel() {
+    this.streamControl?.abort();
+    for (const scope of this.pending) scope.abort(failure("RequestAborted"));
+  }
+
+  dispose() {
+    this.closed = true;
+    this.cancel();
+    this.capability = null;
+    this.recipient = null;
+  }
+
+  scope(signal, ms) {
+    if (this.closed || signal?.aborted) throw failure("RequestAborted");
+    if (this.pending.size >= REQUEST_LIMIT) throw failure("ClientCapacity");
+    const control = new AbortController();
+    let reject;
+    let timer = null;
+    const cancelled = new Promise((_, fail) => { reject = fail; });
+    const abort = error => {
+      if (control.signal.aborted) return;
+      control.abort(error);
+      reject(error);
+    };
+    const external = () => abort(failure("RequestAborted"));
+    const scope = {
+      signal: control.signal,
+      abort,
+      arm: delay => {
+        this.clock.clearTimeout(timer);
+        timer = this.clock.setTimeout(() => abort(failure("RequestTimeout")), delay);
+      },
+      run: async work => {
+        try {
+          if (control.signal.aborted) throw control.signal.reason;
+          return await Promise.race([cancelled, Promise.resolve().then(() => {
+            if (control.signal.aborted) throw control.signal.reason;
+            return work(control.signal);
+          })]);
+        } finally {
+          this.clock.clearTimeout(timer);
+          signal?.removeEventListener("abort", external);
+          this.pending.delete(scope);
+        }
+      },
+    };
+    signal?.addEventListener("abort", external, { once: true });
+    this.pending.add(scope);
+    scope.arm(ms);
+    return scope;
+  }
+
+  headers(options) {
+    const headers = { ...options.headers };
+    if (this.recipient) headers["x-lh-view"] = this.recipient;
+    if (this.local) headers.authorization = `Bearer ${this.capability}`;
+    return headers;
+  }
+
+  async send(path, options, signal, asset = false) {
+    if (!asset) {
+      const url = new URL(path, "http://lh.invalid");
+      if (!path.startsWith(`${this.base}/`) || url.pathname !== path.split("?")[0]) {
+        throw failure("InvalidRequest");
+      }
+    }
+    try {
+      return await this.fetch(path, {
+        ...options,
+        signal,
+        headers: asset ? {} : this.headers(options),
+        mode: "same-origin",
+        credentials: this.local ? "omit" : "same-origin",
+        cache: "no-store",
+        redirect: "error",
+        referrerPolicy: "no-referrer",
+      });
+    } catch {
+      throw failure("TransportFailed");
+    }
+  }
+
+  /** Finite responses are read under the same deadline as their headers. */
+  async request(path, options = {}, timeout = REQUEST_MS) {
+    if (options.body != null && (typeof options.body !== "string" || options.body.length > BODY_LIMIT || new TextEncoder().encode(options.body).length > BODY_LIMIT)) {
+      throw failure("RequestTooLong", 400);
+    }
+    const scope = this.scope(options.signal, timeout);
+    return scope.run(async signal => {
+      const response = await this.send(path, options, signal);
+      return this.buffer(response, signal);
+    });
+  }
+
+  async asset(path, { signal } = {}) {
+    const scope = this.scope(signal, REQUEST_MS);
+    return scope.run(async signal => {
+      const response = await this.send(path, {}, signal, true);
+      if (!response.ok) throw failure("ClientMissing");
+      const bytes = await readBody(response, signal);
+      return bytes;
+    });
+  }
+
+  async buffer(response, signal) {
+    const bytes = await readBody(response, signal);
+    return {
+      ok: response.ok,
+      status: response.status,
+      headers: response.headers,
+      text: async () => new TextDecoder("utf-8", { fatal: true }).decode(bytes),
+      blob: async () => new Blob([bytes]),
+    };
+  }
+
+  async post(path, body, { signal, timeout = REQUEST_MS } = {}) {
+    const response = await this.request(path, {
+      method: "POST",
+      signal,
+      headers: { "content-type": "application/json" },
+      body: stringify(body),
+    }, timeout);
+    return result(response, this.clock);
+  }
+
+  prompt(text, target) {
+    return this.post(`${this.base}/prompt`, { text: String(text ?? ""), target });
+  }
+
+  answer({ incarnation, run, id, choice }) {
+    const word = { allow_once: "allow", deny: "deny", cancelled: "cancel" }[choice];
+    if (!word) throw failure("InvalidAnswer");
+    return this.post(`${this.base}/answer`, { incarnation, run, id, choice: word });
+  }
+
+  cancelRun(target) {
+    return this.post(`${this.base}/cancel`, target);
+  }
+
+  sendNow(target) {
+    return this.post(`${this.base}/send-now`, target);
+  }
+
+  acknowledge(ack) {
+    return this.post(`${this.base}/ack`, ack);
+  }
+
+  async receive(signal, timeout) {
+    const answer = await this.post(`${this.base}/receive`, this.recipient, { signal, timeout });
+    if (!CAPABILITY.test(answer.recipient ?? "")) throw failure("InvalidStream", 400);
+    if (!signal.aborted && !this.closed) this.recipient = answer.recipient;
+  }
+
+  /** Discovery and reads retry; admissions, answers and cancellation never do. */
+  async stream({ from = "0", signal, onEvent, onOpen, onLost, onRefused, onCursor } = {}) {
+    this.streamControl?.abort();
+    const lifetime = new AbortController();
+    this.streamControl = lifetime;
+    const abort = () => lifetime.abort();
+    signal?.addEventListener("abort", abort, { once: true });
+    if (signal?.aborted) abort();
+    let cursor = from === "0" || CURSOR.test(from) ? from : "0";
+    let wait = 0;
+    let outage = null;
+    const alive = () => !this.closed && !lifetime.signal.aborted;
+    try {
+      while (alive()) {
+        const began = this.clock.now();
+        let opened = false;
+        let retryAfter = 0;
+        const remaining = () => outage === null ? RETRY_MS : RETRY_MS - (this.clock.now() - outage);
+        if (remaining() <= 0) {
+          onRefused?.("ReconnectExpired");
+          return;
+        }
+        try {
+          await this.receive(lifetime.signal, Math.min(REQUEST_MS, remaining()));
+          if (!alive()) return;
+          const scope = this.scope(lifetime.signal, Math.min(REQUEST_MS, remaining()));
+          await scope.run(async signal => {
+            const response = await this.send(`${this.base}/view?from=${encodeURIComponent(cursor)}`, {
+              headers: cursor === "0" ? {} : { "last-event-id": cursor },
+            }, signal);
+            if (!alive() || signal.aborted) {
+              void response.body?.cancel?.().catch(() => {});
+              return;
+            }
+            if (!response.ok) {
+              const reply = await this.buffer(response, signal);
+              await result(reply, this.clock);
+            }
+            const type = response.headers?.get("content-type")?.split(";")[0].trim().toLowerCase();
+            if (type !== "text/event-stream") {
+              void response.body?.cancel?.().catch(() => {});
+              throw failure("InvalidStream", 400);
+            }
+            const wire = response.headers?.get("x-lh-wire");
+            if (wire && wire !== "lh-wire-1") {
+              void response.body?.cancel?.().catch(() => {});
+              throw failure("IncompatibleStream", 400);
+            }
+            scope.arm(IDLE_MS);
+            opened = true;
+            onOpen?.();
+            const consume = sse({
+              onFrame: () => scope.arm(IDLE_MS),
+              onEvent: event => { if (alive() && !signal.aborted) onEvent?.(event); },
+              onCursor: id => {
+                if (!alive() || signal.aborted) return;
+                if (id !== cursor) {
+                  wait = 0;
+                  outage = null;
+                }
+                cursor = id;
+                onCursor?.(id);
+              },
+            });
+            await withReader(response, signal, async reader => {
+              while (alive() && !signal.aborted) {
+                const { value, done } = await reader.read();
+                if (!alive() || signal.aborted || done) return;
+                try {
+                  consume(value);
+                } catch {
+                  throw failure("InvalidStream", 400);
+                }
+              }
+            });
+          });
+        } catch (error) {
+          if (!alive() || error.message === "RequestAborted") return;
+          const status = error.status;
+          const transient = !status || status >= 500 || [408, 425, 429].includes(status) || error.message === "RuntimeCursor";
+          if (!transient) {
+            onRefused?.(NAME.test(error.message) ? error.message : "StreamRefused");
+            return;
+          }
+          retryAfter = error.retryAfter ?? 0;
+        }
+        if (!alive()) return;
+        outage ??= opened ? this.clock.now() : began;
+        wait = wait ? Math.min(wait * 2, BACKOFF_MAX) : BACKOFF_MIN;
+        const delay = Math.max(Math.floor(wait * (0.5 + this.clock.random() * 0.5)), retryAfter);
+        if (delay >= remaining()) {
+          onRefused?.("ReconnectExpired");
+          return;
+        }
+        onLost?.(delay);
+        if (!alive()) return;
+        // The wait itself is owned, so dispose also cancels a sleeping stream.
+        const scope = this.scope(lifetime.signal, delay);
+        try {
+          await scope.run(() => new Promise(() => {}));
+        } catch (error) {
+          if (error.message !== "RequestTimeout") return;
+        }
+      }
+    } finally {
+      signal?.removeEventListener("abort", abort);
+      lifetime.abort();
+      if (this.streamControl === lifetime) this.streamControl = null;
+    }
   }
 }
 
-function sleep(ms, signal) {
-  if (signal?.aborted) return Promise.resolve();
-  return new Promise((resolve) => {
-    const done = () => {
-      clearTimeout(at);
-      signal?.removeEventListener?.("abort", done);
-      resolve();
-    };
-    const at = setTimeout(done, ms);
-    signal?.addEventListener?.("abort", done);
+async function result(response, clock) {
+  let value;
+  try {
+    value = parse(await response.text());
+  } catch {
+    throw failure("InvalidResponse", response.ok ? 400 : response.status);
+  }
+  if (!response.ok) {
+    const error = failure(NAME.test(value?.error ?? "") ? value.error : "RequestRefused", response.status);
+    const after = response.headers?.get("retry-after");
+    if (after) {
+      const ms = /^\d+$/.test(after) ? Number(after) * 1000 : Date.parse(after) - clock.wall();
+      if (Number.isFinite(ms)) error.retryAfter = Math.max(0, ms);
+    }
+    throw error;
+  }
+  return value;
+}
+
+async function withReader(response, signal, work) {
+  const reader = response.body.getReader();
+  const cancel = () => { void reader.cancel().catch(() => {}); };
+  signal.addEventListener("abort", cancel, { once: true });
+  try {
+    if (signal.aborted) throw failure("RequestAborted");
+    return await work(reader);
+  } catch (error) {
+    if (signal.aborted) throw signal.reason;
+    if (error instanceof TransportError) throw error;
+    throw failure("TransportFailed");
+  } finally {
+    signal.removeEventListener("abort", cancel);
+    cancel();
+  }
+}
+
+/** Fixed slabs charge bytes rather than the network's arbitrary chunk count. */
+async function readBody(response, signal) {
+  return withReader(response, signal, async reader => {
+    const parts = [];
+    let length = 0;
+    let used = 0;
+    let part;
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (signal.aborted) throw failure("RequestAborted");
+      if (done) break;
+      if (value.length > FRAME_LIMIT - length) throw failure("ResponseTooLong", 400);
+      length += value.length;
+      for (let at = 0; at < value.length;) {
+        if (!part || used === part.length) {
+          part = new Uint8Array(Math.min(64 * 1024, FRAME_LIMIT - (length - value.length + at)));
+          parts.push(part);
+          used = 0;
+        }
+        const count = Math.min(part.length - used, value.length - at);
+        part.set(value.subarray(at, at + count), used);
+        used += count;
+        at += count;
+      }
+    }
+    const bytes = new Uint8Array(length);
+    let at = 0;
+    for (const part of parts) {
+      const count = Math.min(part.length, length - at);
+      bytes.set(part.subarray(0, count), at);
+      at += count;
+    }
+    return bytes;
   });
 }
 
-export async function receive(base, recipient = null, { signal } = {}) {
-  const owner = armed;
-  const answer = await post(`${base}/receive`, recipient, { signal });
-  if (!CAPABILITY.test(answer.recipient ?? "")) throw Object.assign(new Error("InvalidStream"), { status: 400 });
-  // An aborted/old page cannot publish a late refresh over its successor.
-  if (!signal?.aborted && owner === armed) owner.recipient = answer.recipient;
-  return answer.recipient;
+/** A frame and its line count are bounded even when input arrives one byte at a time. */
+export function sse({ onEvent, onCursor, onFrame } = {}) {
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  let bytes = new Uint8Array(4096);
+  let length = 0;
+  let start = 0;
+  let lines = 0;
+  return input => {
+    for (let at = 0; at < input.length;) {
+      const newline = input.indexOf(10, at);
+      const end = newline < 0 ? input.length : newline + 1;
+      const count = end - at;
+      if (count > FRAME_LIMIT - length) throw failure("FrameTooLong", 400);
+      if (length + count > bytes.length) {
+        const grown = new Uint8Array(Math.min(FRAME_LIMIT, Math.max(length + count, bytes.length * 2)));
+        grown.set(bytes.subarray(0, length));
+        bytes = grown;
+      }
+      bytes.set(input.subarray(at, end), length);
+      length += count;
+      at = end;
+      if (newline < 0) continue;
+      if (++lines > FRAME_LINES) throw failure("FrameTooLong", 400);
+      const blank = length - start === 1 || (length - start === 2 && bytes[start] === 13);
+      start = length;
+      if (!blank) continue;
+      const text = decoder.decode(bytes.subarray(0, length));
+      const data = [];
+      let id = "";
+      for (const line of text.split(/\r?\n/)) {
+        if (line.startsWith("data:")) data.push(line.slice(5).replace(/^ /, ""));
+        if (line.startsWith("id:")) {
+          id = line.slice(3).replace(/^ /, "");
+          if (!CURSOR.test(id)) throw failure("InvalidStream", 400);
+        }
+      }
+      if (data.length) {
+        const event = parse(data.join("\n"));
+        if (!event || typeof event !== "object" || typeof event.type !== "string") throw failure("InvalidStream", 400);
+        onEvent?.(event);
+        if (id) onCursor?.(id);
+      }
+      length = 0;
+      start = 0;
+      lines = 0;
+      onFrame?.();
+    }
+  };
 }
-export function acknowledge(base,ack){return post(`${base}/ack`,ack);}

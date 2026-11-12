@@ -703,10 +703,34 @@ mod tests {
     }
 
     #[test]
+    fn ingress_deadline_accepts_the_last_tick_and_refuses_the_boundary() {
+        let clock = lh_host::clock::Clock::test(None);
+        let deadline = clock.now() + TIMEOUT;
+
+        clock.advance(TIMEOUT - Duration::from_millis(1));
+        assert_eq!(
+            remaining(deadline, clock.now()).unwrap(),
+            Duration::from_millis(1)
+        );
+
+        clock.advance(Duration::from_millis(1));
+        assert_eq!(
+            remaining(deadline, clock.now()).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+
+        clock.advance(Duration::from_millis(1));
+        assert_eq!(
+            remaining(deadline, clock.now()).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+    }
+
+    #[test]
     fn productive_drip_reads_do_not_renew_the_absolute_ingress_deadline() {
         let (mut peer, accepted) = pair();
         peer.write_all(b"abcdef").unwrap();
-        let start = Instant::now();
+        let start = lh_host::clock::Clock::test(None).now();
         let ticks = Cell::new(0);
         let now = || {
             let tick = ticks.get();

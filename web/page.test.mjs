@@ -3,6 +3,7 @@
 // test asserts — the ABI's own tests live in `web/lh.test.mjs`.
 import assert from "node:assert/strict";
 import test from "node:test";
+import { Clock } from "./clock.test.mjs";
 import { pathId, start } from "./app.mjs";
 import { baseOf } from "./transport.mjs";
 import { hop, target } from "./boot.mjs";
@@ -13,8 +14,8 @@ const row=(id,text)=>({id,kind:"paragraph",space:"text",runs:[{s:"plain",t:text}
 function packet(rows=[],extra={}) {return {commands:[],doc:{schema:2,gen:1,window_first:0,first_changed:rows[0]?.id??null,rows,live:null,earlier:null},ui:{schema:2,gen:1,title:"literal title",banner:[],identity:{incarnation:"",run:null,seen:0},turn:{busy:false},status:[],session:{},prompt:{changed:false,text:null,cursor:0,conflict:false},can_send:true,send:{type:"send"},queued:{count:0},pick:null,approval:null,bound:[{code:"esc"}],labels,...extra}};}
 function harness(core) {
   const p=page();let listener;const frames=[];let paints=0;
-  const wire={session:()=>({base:"/s/literal"}),request:async()=>({ok:true,text:async()=>"{}"}),stream:async options=>{listener=options;},prompt:async()=>({ok:true}),answer:async()=>({ok:true}),cancel:async()=>({ok:true}),receive:async()=>"recipient",acknowledge:async()=>{}};
-  return { ...p,wire,frames,get listener(){return listener;},get paints(){return paints;},flush(){const scheduled=frames.splice(0);for(const fn of scheduled){paints++;fn();}},options:{...p,wire,core,location:{pathname:"/s/literal/"},requestAnimationFrame:fn=>{frames.push(fn);return frames.length;},cancelAnimationFrame:()=>{}} };
+  const wire={base:"/s/literal",request:async()=>({ok:true,text:async()=>"{}"}),stream:async options=>{listener=options;},prompt:async()=>({ok:true}),answer:async()=>({ok:true}),cancelRun:async()=>({ok:true}),receive:async()=>"recipient",acknowledge:async()=>{}};
+  return { ...p,wire,frames,get listener(){return listener;},get paints(){return paints;},flush(){const scheduled=frames.splice(0);for(const fn of scheduled){paints++;fn();}},options:{...p,wire,core,clock:new Clock(),location:{pathname:"/s/literal/"},requestAnimationFrame:fn=>{frames.push(fn);return frames.length;},cancelAnimationFrame:()=>{}} };
 }
 test("H6 folds 1000 ordered events exactly once and paints once per RAF",async()=>{
   const seen=[];let disposed=0;const core={step:message=>{seen.push(message);return packet(message.type==="authority"?[row(message.event.rank,`literal${message.event.rank}`)]:[]);},dispose:()=>{disposed++;}};
@@ -71,7 +72,7 @@ test("a cancel that leaves children running hands their count to the core",async
       const commands=sent?[]:[{type:"cancel",id:5,incarnation:"owner",run:7}];sent=true;
       return {...packet(),commands};
     },dispose(){}};
-    const h=harness(core);h.wire.cancel=async()=>answer;h.options.wire=h.wire;
+    const h=harness(core);h.wire.cancelRun=async()=>answer;h.options.wire=h.wire;
     const stop=await start(h.options);
     await new Promise(resolve=>setImmediate(resolve));
     assert.deepEqual(done,[{type:"done",id:5,reply}]);stop();
@@ -102,7 +103,7 @@ test("IME reconciliation precedes ACK; a lost ACK retries proof without re-sendi
   let applied=false;let attempts=0;let sends=0;const seen=[];
   const ack={incarnation:"i",recipient:"r",generation:9};
   const core={step:message=>{seen.push(message);if(message.type==="authority")applied=true;return packet([],{delivery_ack:applied?ack:null});},dispose(){}};
-  const h=harness(core);h.wire.prompt=async()=>{sends++;return {};};h.wire.acknowledge=async(_base,proof)=>{assert.deepEqual(proof,ack);attempts++;if(attempts===1)throw new Error("LostAck");};
+  const h=harness(core);h.wire.prompt=async()=>{sends++;return {};};h.wire.acknowledge=async(proof)=>{assert.deepEqual(proof,ack);attempts++;if(attempts===1)throw new Error("LostAck");};
   const stop=await start(h.options);h.flush();const field=find(h.root,node=>node.tagName==="textarea");
   field.fire("compositionstart");field.value="composed é中";h.listener.onEvent({type:"delivery"});assert.equal(attempts,0);
   field.fire("compositionend");await new Promise(resolve=>setImmediate(resolve));assert.equal(attempts,1);
@@ -114,7 +115,7 @@ test("page completes the originating command before navigation and reports uncer
     const order=[];let sent=0;let emitted=false;
     const core={step:message=>{if(message.type==="done"||message.type==="failed")order.push(message);const p=packet();if(message.type==="act"&&!emitted){emitted=true;p.commands=[{type:"submit",id:7,text:"literal original",incarnation:"i",run:3,seen:19}];}return p;},dispose(){}};
     const h=harness(core);h.options.window={location:{assign:path=>order.push(path)}};
-    h.wire.prompt=async(_base,text,target)=>{sent++;assert.equal(text,"literal original");assert.deepEqual(target,{incarnation:"i",run:3,seen:19});if(outcome==="navigate")return {navigate:"/s/next/"};const error=new Error("Network");error.uncertain=outcome==="uncertain";throw error;};
+    h.wire.prompt=async(text,target)=>{sent++;assert.equal(text,"literal original");assert.deepEqual(target,{incarnation:"i",run:3,seen:19});if(outcome==="navigate")return {navigate:"/s/next/"};const error=new Error("Network");error.uncertain=outcome==="uncertain";throw error;};
     const stop=await start(h.options);h.flush();find(h.root,node=>node.className==="lh-send").fire("click");await new Promise(resolve=>setImmediate(resolve));
     assert.equal(sent,1);assert.equal(order[0].id,7);
     if(outcome==="navigate"){assert.equal(order[0].type,"done");assert.equal(order[1],"/s/next/");}
@@ -139,8 +140,8 @@ test("rewind returns a multiline prompt only to the requester before or after re
     const observed=[];const observer={step:message=>{observed.push(message);return packet();},dispose(){}};
     const h=harness(requester);const other=harness(observer);
     h.options.window={location:{reload:()=>{reloads++;},assign:()=>{navigations++;}}};
-    h.wire.prompt=(base,body,target)=>{
-      sends++;assert.equal(base,"/s/literal");assert.equal(body,"/rewind 2");
+    h.wire.prompt=(body,target)=>{
+      sends++;assert.equal(body,"/rewind 2");
       assert.deepEqual(target,{incarnation:"owner",run:null,seen:19});
       return new Promise(done=>{resolve=done;});
     };
@@ -341,4 +342,145 @@ test("a refused read of every fenced kind reaches the core as an answer, never a
     assert.equal(seen.some(message=>message.type==="read_failed"||message.type==="failed"),false,`${kind} is not a failure`);
     stop();
   }
+});
+
+test("startup abort and pagehide cancel initialization before a guest is owned",async()=>{
+  for(const trigger of ["abort","pagehide"]){
+    const h=page();
+    const clock=new Clock();
+    const control=new AbortController();
+    const listeners=new Map();
+    let requested;
+    const starting=start({
+      ...h,
+      clock,
+      signal:control.signal,
+      location:{pathname:"/s/literal/"},
+      document:{...h.document,querySelector:selector=>selector==='meta[name="lh-access"]'?{getAttribute:()=>"proxy"}:h.document.querySelector(selector)},
+      window:{addEventListener:(name,handler)=>listeners.set(name,handler),removeEventListener:name=>listeners.delete(name)},
+      fetch:async(_path,options)=>{requested=options.signal;return new Promise(()=>{});},
+    });
+    await new Promise(resolve=>setImmediate(resolve));
+    if(trigger==="abort")control.abort();
+    else listeners.get("pagehide")();
+    const stop=await starting;
+    stop();
+    assert.equal(requested.aborted,true);
+    assert.equal(clock.timers.size,0);
+    assert.equal(listeners.size,0);
+    assert.equal(h.document.listeners.size,0);
+  }
+});
+
+test("startup deadline renders a credential-free recovery action",async()=>{
+  const h=page();
+  const clock=new Clock();
+  const starting=start({
+    ...h,clock,
+    location:{pathname:"/s/literal/"},
+    document:{...h.document,querySelector:selector=>selector==='meta[name="lh-access"]'?{getAttribute:()=>"proxy"}:h.document.querySelector(selector)},
+    fetch:async()=>new Promise(()=>{}),
+  });
+  await new Promise(resolve=>setImmediate(resolve));
+  clock.tick(30_000);
+  const stop=await starting;
+  assert.match(h.root.textContent,/did not respond in time/);
+  assert.match(h.root.textContent,/reload/);
+  assert.equal(clock.timers.size,0);
+  stop();
+});
+
+test("pause and disposal cancel ticks, frame callbacks, inputs and stale stream publication",async()=>{
+  const seen=[];
+  let disposed=0;
+  let cancelled=0;
+  let closed=0;
+  const listeners=new Map();
+  const core={step:message=>{seen.push(message);return packet([],{turn:{busy:true}});},dispose(){disposed++;}};
+  const h=harness(core);
+  h.wire.cancel=()=>{cancelled++;};
+  h.wire.dispose=()=>{closed++;};
+  h.options.window={addEventListener:(name,handler)=>listeners.set(name,handler),removeEventListener:name=>listeners.delete(name)};
+  const stop=await start(h.options);
+  const clock=h.options.clock;
+  const old=h.listener;
+  assert.equal(clock.timers.size,1);
+  clock.tick(99);
+  assert.equal(seen.filter(message=>message.type==="tick").length,1);
+  clock.tick(1);
+  assert.equal(seen.filter(message=>message.type==="tick").length,2);
+  listeners.get("pagehide")();
+  assert.equal(cancelled,1);
+  assert.equal(clock.timers.size,0);
+  listeners.get("pageshow")({persisted:true});
+  const before=seen.length;
+  old.onEvent({type:"obsolete"});old.onCursor("obsolete");old.onLost(500);old.onRefused("Unauthorized");
+  assert.equal(seen.length,before);
+  const field=find(h.root,node=>node.tagName==="textarea");
+  stop();stop();
+  h.flush();
+  field.fire("input");field.fire("keydown",{key:"Enter"});
+  clock.tick(10_000);
+  assert.equal(seen.length,before);
+  assert.equal(disposed,1);assert.equal(closed,1);
+  assert.equal(clock.timers.size,0);assert.equal(listeners.size,0);
+  assert.equal(h.document.listeners.size,0);assert.equal(field.listeners.size,0);
+});
+
+test("boot targets bound navigation length and preserve only an exact capability",()=>{
+  const document=id=>({querySelector:()=>({getAttribute:()=>id})});
+  const capability="a".repeat(43);
+  assert.equal(target({hash:`#cap=${capability}`},document("a".repeat(2036))).length,2096);
+  assert.equal(target({},document("a".repeat(2037))),null);
+  assert.equal(target({hash:`#cap=${capability}extra`},document("id")),"/s/id/app.html");
+  let navigated;
+  assert.equal(hop({replace:path=>{navigated=path;}},document("id")),true);
+  assert.equal(navigated,"/s/id/app.html");
+});
+
+test("download URLs are bounded, expire on virtual time and are revoked on disposal",async t=>{
+  const made=[];
+  const revoked=[];
+  t.mock.method(URL,"createObjectURL",()=>{const url=`blob:fixture-${made.length}`;made.push(url);return url;});
+  t.mock.method(URL,"revokeObjectURL",url=>revoked.push(url));
+  const core={step:()=>packet([{id:1,kind:"call",status:"done",artifact:"0",runs:[],links:[]}]),dispose(){}};
+  const h=harness(core);
+  h.wire.request=async path=>path.endsWith("/ui")?{ok:true,text:async()=>"{}"}:{ok:true,blob:async()=>new Blob(["output"])};
+  const stop=await start(h.options);h.flush();
+  const save=find(h.root,node=>node.tagName==="button"&&node.textContent==="save");
+  for(let i=0;i<9;i++)await save.fire("click");
+  const clock=h.options.clock;
+  assert.equal(made.length,9);assert.deepEqual(revoked,[made[0]]);assert.equal(clock.timers.size,8);
+  clock.tick(29_999);assert.equal(revoked.length,1);
+  clock.tick(1);assert.equal(revoked.length,9);assert.equal(clock.timers.size,0);
+  await save.fire("click");assert.equal(clock.timers.size,1);
+  stop();assert.equal(revoked.length,10);assert.equal(clock.timers.size,0);
+});
+
+test("late download and clipboard completions cannot affect a disposed page",async()=>{
+  for(const kind of ["download","clipboard"]){
+    let release;
+    let created=0;
+    const core={step:()=>packet([{id:1,kind:"call",status:"done",artifact:"0",runs:[{s:"plain",t:"output"}],links:[]}]),dispose(){}};
+    const h=harness(core);
+    h.options.clipboard={writeText:()=>new Promise(resolve=>{release=resolve;})};
+    h.wire.request=async path=>path.endsWith("/ui")?{ok:true,text:async()=>"{}"}:new Promise(resolve=>{
+      release=()=>resolve({ok:true,blob:async()=>{created++;return new Blob(["output"]);}});
+    });
+    const stop=await start(h.options);h.flush();
+    const button=find(h.root,node=>node.tagName==="button"&&node.textContent===(kind==="download"?"save":"copy"));
+    const clicking=button.fire("click");
+    stop();release();await clicking;
+    assert.equal(h.options.clock.timers.size,0);
+    assert.equal(created,kind==="download"?1:0);
+    assert.doesNotMatch(h.root.textContent,/copied/);
+  }
+});
+
+test("missing clipboard reports failure instead of announcing a copy",async()=>{
+  const core={step:()=>packet([{id:1,kind:"call",status:"done",runs:[{s:"plain",t:"output"}],links:[]}]),dispose(){}};
+  const h=harness(core);h.options.clipboard={};
+  const stop=await start(h.options);h.flush();
+  await find(h.root,node=>node.tagName==="button"&&node.textContent==="copy").fire("click");
+  h.flush();assert.match(h.root.textContent,/copy failed/);assert.doesNotMatch(h.root.textContent,/copied/);stop();
 });

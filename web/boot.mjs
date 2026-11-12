@@ -9,9 +9,9 @@ const SESSION = /^(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*\/)*[A-Za-z0-9_-][A-Za-z0-9_.-]
 export function target(location = globalThis.location, document = globalThis.document) {
   const meta = document?.querySelector?.('meta[name="lh-session"]') ?? null;
   const session = meta?.getAttribute?.("content") ?? "";
-  if (!SESSION.test(session)) return null;
+  if (session.length > 2036 || !SESSION.test(session)) return null;
   const hash = typeof location?.hash === "string" ? location.hash : "";
-  const capability = hash.startsWith("#cap=") ? hash.slice(5) : "";
+  const capability = hash.length === 48 && hash.startsWith("#cap=") ? hash.slice(5) : "";
   const keep = CAPABILITY.test(capability) ? `#cap=${capability}` : "";
   return `/s/${session}/app.html${keep}`;
 }

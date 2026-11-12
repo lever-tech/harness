@@ -372,3 +372,17 @@ After web contract fixture, **macOS-only Tauri v2 attach spike**: same web asset
 - Research/source review/official documentation retrieval, no builds/providers. Attempted JS verdict inconclusive as explained above; no suite pass asserted. Browser/device/Tauri builds remain proposed, not completed validation.
 
 Report integrity check: all eight requested sections present; every repository reference path and line range validated against this checkout (zero invalid ranges). This checks citation structure, not semantic correctness or application behavior.
+
+## Implementation journal — W1
+
+Implementation sources: instance/auth/request scopes (`web/transport.mjs:57-261`), reconnect (`web/transport.mjs:263-375`), bounded bodies/frames (`web/transport.mjs:412-495`), page lifecycle and downloads (`web/app.mjs:146-256`), virtual clock (`web/clock.test.mjs:1-28`). The earlier audit sections describe the baseline revision, not the post-W1 implementation.
+
+Decision: preserve the existing loopback capability / exact Origin policy and private authenticated-proxy mode. No new listener, login scheme, CORS exemption, or change to authority ownership. The mobile pairing design remains a later slice.
+
+Transport is now an instance returned by `session`, not an armed module singleton. A page owns cancellation, one replaceable stream, credentials and recipient. Finite requests (including assets and response bodies) have a 30s injected deadline; streams require a complete valid frame/heartbeat within 60s (server ping: 25s). Requests, readers, sleeps, startup, ticks, yielded reads and downloads are cancelled/released on their owning lifecycle boundary. Cancellation is not runtime cancellation.
+
+Reconnect uses injected monotonic time and jitter: 500ms exponential ceiling to 10s, equal jitter (half to full ceiling), reset only on an advancing successfully folded cursor, not headers/EOF/heartbeat. An outage has a five-minute elapsed budget, including requests. 408/425/429/5xx and stale recipient cursors retry; permanent refusals stop. Retry-After is honoured only inside the remaining elapsed budget; a longer wait stops rather than retrying too early. Mutations never replay, and a lost/timed-out reply remains uncertain.
+
+Bounds: eight concurrent requests per instance; outgoing bodies match HTTP's 1,576,960-byte limit; finite responses/SSE frames cap at 16 MiB + 4 KiB. Response slabs and frame byte storage no longer accumulate one string/object per arbitrary network chunk; SSE also caps lines at 1,024 (the server emits single-data-line frames). Eight live download object URLs, each released after 30s or on disposal. Tests cover exact boundaries and one beyond using virtual time/byte streams. The existing HTTP deadline boundary test now uses the test clock; binding/auth/Origin behavior stays covered by existing serve tests.
+
+Startup shows safe, actionable authorization/storage/build/timeout recovery text. JavaScript owns these pre-core adapter failures; it does not invent runtime phases or semantic rendering. Semantic DOM/menu work remains deferred to the front contract.

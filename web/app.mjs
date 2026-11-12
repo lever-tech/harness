@@ -17,13 +17,21 @@ const fragmentBytes=part=>Math.floor(part.bytes.length*3/4);
 export async function start(options={}) {
   const document=options.document??globalThis.document;
   const win=options.window??globalThis.window;
-  const wire=options.wire??transport;
+  let wire=options.wire;
+  const clock=options.clock??transport.clock;
+  const cleanups=[];
+  const delays=new Map();
+  const downloads=new Map();
+  const listen=(node,name,handler)=>{
+    node?.addEventListener?.(name,handler);
+    cleanups.push(()=>node?.removeEventListener?.(name,handler));
+  };
   const fetch=options.fetch??globalThis.fetch;
   const meta=name=>document.querySelector?.(`meta[name="${name}"]`)?.getAttribute?.("content")??"";
   const root=options.root??document.querySelector?.("#lh")??document.body;
   const page=shell(document,root);
-  const raf=options.requestAnimationFrame??win?.requestAnimationFrame?.bind(win)??(fn=>setTimeout(fn,16));
-  const cancelRaf=options.cancelAnimationFrame??win?.cancelAnimationFrame?.bind(win)??clearTimeout;
+  const raf=options.requestAnimationFrame??win?.requestAnimationFrame?.bind(win)??(fn=>clock.setTimeout(fn,16));
+  const cancelRaf=options.cancelAnimationFrame??win?.cancelAnimationFrame?.bind(win)??clock.clearTimeout;
   let base,guest,transcript,composer,ui=null,displayed=null;
   let stopped=false,paused=false,frame=null,timer=null,controller=null,cursor="0";
   let older=null,newer=null,detached=false,quantum=0;
@@ -32,10 +40,10 @@ export async function start(options={}) {
   const announce=text=>{if(text)pendingAnnouncement=text;};
   const paint=()=>{
     if(stopped||paused||document.visibilityState==="hidden"||frame!==null)return;
-    frame=raf(()=>{frame=null;transcript.flush();const shown=ui;page.chrome(shown,act);displayed=shown;if(pendingAnnouncement){page.announce.textContent=pendingAnnouncement;pendingAnnouncement=null;}tell({type:"presented",presentation:page.pagerOpen?null:shown.presentation??null});});
+    frame=raf(()=>{frame=null;if(stopped||paused)return;transcript.flush();const shown=ui;page.chrome(shown,act);displayed=shown;if(pendingAnnouncement){page.announce.textContent=pendingAnnouncement;pendingAnnouncement=null;}tell({type:"presented",presentation:page.pagerOpen?null:shown.presentation??null});});
   };
-  const report=_error=>{if(guest&&!stopped)tell({type:"host_error",error:"AdapterFailed"});};
-  const act=action=>tell({type:"act",action});
+  const report=_error=>{if(guest&&!stopped&&!paused)tell({type:"host_error",error:"AdapterFailed"});};
+  const act=action=>{if(!stopped&&!paused)tell({type:"act",action});};
   const tell=message=>{
     if(stopped||!guest)throw new Error("ViewClosed");
     const packet=guest.step(message); // Decode/fold failure propagates: the SSE cursor does not advance.
@@ -45,8 +53,8 @@ export async function start(options={}) {
     colors(document,ui.session.colors);document.title=ui.title;
     announce(ui.announce);if(message.type!=="presented")paint();
     maybeAck();
-    if(ui.turn.busy&&timer===null&&!paused&&document.visibilityState!=="hidden")timer=setTimeout(()=>{timer=null;tell({type:"tick",now_ms:Date.now()});},100);
-    if(!ui.turn.busy&&timer!==null){clearTimeout(timer);timer=null;}
+    if(ui.turn.busy&&timer===null&&!paused&&document.visibilityState!=="hidden")timer=clock.setTimeout(()=>{timer=null;tell({type:"tick",now_ms:clock.wall()});},100);
+    if(!ui.turn.busy&&timer!==null){clock.clearTimeout(timer);timer=null;}
     for(const command of packet.commands)void run(command,guest).catch(report);
     return packet;
   };
@@ -55,10 +63,16 @@ export async function start(options={}) {
     if(!ack||!composer||composer.composing||ui.prompt.conflict||stopped)return;
     const key=stringify(ack);if(acked===key||ackInFlight===key)return;
     ackInFlight=key;
-    void wire.acknowledge(base,ack).then(()=>{acked=key;}).catch(()=>{}).finally(()=>{if(ackInFlight===key)ackInFlight=null;});
+    void wire.acknowledge(ack).then(()=>{acked=key;}).catch(()=>{}).finally(()=>{if(ackInFlight===key)ackInFlight=null;});
   }
   const complete=(origin,id,reply)=>{if(!stopped&&origin===guest)tell({type:"done",id,reply});};
   const run=async(cmd,origin)=>{
+    if(stopped)return;
+    if(paused){
+      if(cmd.type==="read")tell({type:"read_failed",serial:cmd.serial});
+      else if(cmd.id!=null)tell({type:"failed",id:cmd.id,error:"RequestAborted",uncertain:false});
+      return;
+    }
     let answer=null;
     try {
       const observed={incarnation:cmd.incarnation,run:cmd.run??null,seen:cmd.seen};
@@ -70,18 +84,18 @@ export async function start(options={}) {
           if(!response.ok)throw Object.assign(new Error("ChoicesRefused"),{uncertain:false});
           complete(origin,cmd.id,{type:"choices",reply:parse(await response.text())});return;
         }
-        case "submit": answer=await wire.prompt(base,cmd.text,observed);complete(origin,cmd.id,answer.receipt?{type:"submitted",reply:{receipt:answer.receipt,queued:answer.queued,log_end:answer.log_end}}:{type:"ok"});break;
+        case "submit": answer=await wire.prompt(cmd.text,observed);complete(origin,cmd.id,answer.receipt?{type:"submitted",reply:{receipt:answer.receipt,queued:answer.queued,log_end:answer.log_end}}:{type:"ok"});break;
         case "command":
-          answer=await wire.prompt(base,`/${cmd.command.name}${cmd.command.arg?` ${cmd.command.arg}`:""}`,observed);
+          answer=await wire.prompt(`/${cmd.command.name}${cmd.command.arg?` ${cmd.command.arg}`:""}`,observed);
           // `/rewind`, and `/shell` alone, return text to the prompt.
           if(cmd.command.name==="rewind"||(cmd.command.name==="shell"&&!cmd.command.arg)) {
             if(answer?.ok!==true||typeof answer.rewound!=="string")throw new Error("InvalidRewindReply");
             complete(origin,cmd.id,{type:"rewound",reply:answer.rewound});return;
           }
           complete(origin,cmd.id,{type:"ok"});break;
-        case "answer": answer=await wire.answer(base,{incarnation:cmd.incarnation,run:cmd.run,id:cmd.question,choice:cmd.choice});complete(origin,cmd.id,{type:"answered",reply:answer.ok===true});break;
-        case "cancel": answer=await wire.cancel(base,{incarnation:cmd.incarnation,run:cmd.run});complete(origin,cmd.id,answer?.children?{type:"stopping",reply:answer.children}:{type:"ok"});break;
-        case "send_now": await wire.sendNow(base,{incarnation:cmd.incarnation,run:cmd.run});complete(origin,cmd.id,{type:"ok"});break;
+        case "answer": answer=await wire.answer({incarnation:cmd.incarnation,run:cmd.run,id:cmd.question,choice:cmd.choice});complete(origin,cmd.id,{type:"answered",reply:answer.ok===true});break;
+        case "cancel": answer=await wire.cancelRun({incarnation:cmd.incarnation,run:cmd.run});complete(origin,cmd.id,answer?.children?{type:"stopping",reply:answer.children}:{type:"ok"});break;
+        case "send_now": await wire.sendNow({incarnation:cmd.incarnation,run:cmd.run});complete(origin,cmd.id,{type:"ok"});break;
         case "latest": follow();return;
         case "scroll":
           transcript.follow=false;
@@ -100,7 +114,10 @@ export async function start(options={}) {
           const current=()=>!stopped&&!paused&&origin===guest&&transcript.epoch===generation&&ui.identity?.incarnation===incarnation;
           const failed=()=>{if(!stopped&&origin===guest)tell({type:"read_failed",serial:cmd.serial});};
           // Yield to the page after each 2MiB of decoded fragments.
-          if(quantum>=2*1024*1024){quantum=0;await new Promise(resolve=>setTimeout(resolve,0));}
+          if(quantum>=2*1024*1024){quantum=0;await new Promise(resolve=>{
+            const id=clock.setTimeout(()=>{delays.delete(id);resolve();},0);
+            delays.set(id,resolve);
+          });}
           let reply;
           try{if(!current())throw new Error("ReadInterrupted");reply=await read(cmd.read);}catch(error){const reported=current();failed();if(reported)throw error;return;}
           if(!current()){failed();return;}
@@ -126,57 +143,117 @@ export async function start(options={}) {
     tell({type:"page",newer:forward});
   };
 
+  const stop=()=>{
+    if(stopped)return;
+    stopped=true;
+    suspend();
+    wire?.dispose?.();
+    for(const [id,resolve] of delays){clock.clearTimeout(id);resolve();}
+    delays.clear();
+    for(const [url,id] of downloads){clock.clearTimeout(id);URL.revokeObjectURL(url);}
+    downloads.clear();
+    composer?.dispose();
+    page.dispose();
+    try {guest?.dispose();}
+    finally {for(const cleanup of cleanups.splice(0))cleanup();}
+  };
+  listen(win,"pagehide",()=>guest?pause():stop());
+  listen(options.signal,"abort",stop);
+  if(options.signal?.aborted){stop();return stop;}
+
   try {
-    base=wire.session(options.location??globalThis.location,{document,history:options.history??globalThis.history,storage:options.storage??safeStorage(win),fetch}).base;
+    wire??=transport.session(options.location??globalThis.location,{document,history:options.history??globalThis.history,storage:options.storage??safeStorage(win),fetch,clock});
+    base=wire.base;
     const settingsResponse=await wire.request(`${base}/ui`);
-    if(!settingsResponse.ok)throw new Error("UiSettings");
+    if(!settingsResponse.ok){
+      const error=parse(await settingsResponse.text());
+      throw new Error(error?.error==="Unauthorized"?"Unauthorized":"UiSettings");
+    }
     const settings=parse(await settingsResponse.text());
-    guest=options.core??await load(options.wasm??await wasmSource(fetch),{width:80,height:24,window:1024*1024,settings,meta:{id:pathId(options.location??globalThis.location)},program:{name:meta("lh-program"),title:meta("lh-title"),version:meta("lh-version")}});
-  }catch(error){page.fail(meta("lh-unavailable"));return ()=>{};}
+    if(stopped)return stop;
+    guest=options.core??await load(options.wasm??await wire.asset(new URL("./lh.wasm",import.meta.url)),{width:80,height:24,window:1024*1024,settings,meta:{id:pathId(options.location??globalThis.location)},program:{name:meta("lh-program"),title:meta("lh-title"),version:meta("lh-version")}});
+    if(stopped){guest.dispose();guest=null;return stop;}
+  }catch(error){
+    if(!stopped)page.fail(transport.startupError(error));
+    stop();
+    return stop;
+  }
   transcript=new Transcript(document,{root:page.transcript,onRow:action=>act(action),
     onArtifact:async name=>{
       try {const response=await wire.request(`${base}/artifact/${encodeURIComponent(name)}`);if(!response.ok)throw new Error("ArtifactRefused");
-        const url=URL.createObjectURL(await response.blob());const link=document.createElement("a");link.href=url;link.download=String(name);link.click?.();setTimeout(()=>URL.revokeObjectURL(url),30_000);
+        const blob=await response.blob();
+        if(stopped||paused)return;
+        if(downloads.size===8){
+          const [old,id]=downloads.entries().next().value;
+          clock.clearTimeout(id);URL.revokeObjectURL(old);downloads.delete(old);
+        }
+        const url=URL.createObjectURL(blob);
+        const id=clock.setTimeout(()=>{downloads.delete(url);URL.revokeObjectURL(url);},30_000);
+        downloads.set(url,id);
+        const link=document.createElement("a");link.href=url;link.download=String(name);link.click?.();
       }catch(error){report(error);}
     },
     onLink:async link=>{
-      try {const response=await wire.request(`${base}/link`,{method:"POST",headers:{"content-type":"application/json"},body:stringify(link)});if(!response.ok)throw new Error("TransportFailed");const safe=href(parse(await response.text()).href);if(safe)win?.open?.(safe,"_blank","noopener,noreferrer");}catch(error){report(error);}
+      try {const response=await wire.request(`${base}/link`,{method:"POST",headers:{"content-type":"application/json"},body:stringify(link)});if(!response.ok)throw new Error("TransportFailed");const safe=href(parse(await response.text()).href);if(safe&&!stopped&&!paused)win?.open?.(safe,"_blank","noopener,noreferrer");}catch(error){report(error);}
     },
-    onCopy:async text=>{try {await (options.clipboard??globalThis.navigator?.clipboard)?.writeText(text);announce(ui.labels.copied);paint();}catch(error){announce(ui.labels.copy_failed);paint();}},
+    onCopy:async text=>{
+      if(stopped||paused)return;
+      try {
+        const clipboard=options.clipboard??globalThis.navigator?.clipboard;
+        if(!clipboard?.writeText)throw new Error("ClipboardUnavailable");
+        await clipboard.writeText(text);
+        if(!stopped&&!paused){announce(ui.labels.copied);paint();}
+      }catch(error){if(!stopped&&!paused){announce(ui.labels.copy_failed);paint();}}
+    },
   });
   const keyed=({key,cursor:at,edge=true})=>{
     if(key.code==="up"||key.code==="down") {if(!ui.pick&&!edge)return false;}
     if(!ui.bound.some(bound=>keyName(bound)===keyName(key)))return false;
-    tell({type:"key",key,cursor:at,at_ms:Date.now()});return true;
+    tell({type:"key",key,cursor:at,at_ms:clock.wall()});return true;
   };
   composer=new Composer(page.field,{onChange:edit=>ui.prompt.conflict?tell({type:"reconcile",base:"",text:String(page.field.value)}):tell({type:"edit",...edit}),onKey:keyed,onReconcile:change=>tell({type:"reconcile",...change}),onApplied:()=>maybeAck()});
   function startStream() {
     if(stopped||paused)return;
-    controller?.abort?.();controller=new AbortController();
-    void wire.stream({from:cursor,signal:controller.signal,onEvent:event=>tell({type:"authority",event}),onOpen:()=>tell({type:"transport",connected:true}),onLost:()=>tell({type:"transport",connected:false}),onRefused:reason=>tell({type:"transport",connected:false,refused:reason}),onCursor:id=>{cursor=id;}}).catch(report);
+    controller?.abort();
+    const active=new AbortController();
+    controller=active;
+    const current=()=>!stopped&&!paused&&controller===active&&!active.signal.aborted;
+    void wire.stream({
+      from:cursor,
+      signal:active.signal,
+      onEvent:event=>{if(current())tell({type:"authority",event});},
+      onOpen:()=>{if(current())tell({type:"transport",connected:true});},
+      onLost:retry_ms=>{if(current())tell({type:"transport",connected:false,retry_ms});},
+      onRefused:reason=>{if(current())tell({type:"transport",connected:false,refused:reason});},
+      onCursor:id=>{if(current())cursor=id;},
+    }).catch(error=>{if(current())report(error);});
   }
-  page.onScroll(()=>{transcript.follow=transcript.stuck();page.chipButton.hidden=transcript.follow;if(transcript.follow&&detached&&newer)backfill(true);else if(!transcript.follow&&page.transcript.scrollTop<48)backfill();});
-  page.send.addEventListener?.("click",()=>{if(displayed)act(displayed.send);});
-  page.chipButton.addEventListener?.("click",()=>act({type:"latest"}));
-  page.skip.addEventListener?.("click",event=>{event.preventDefault?.();page.field.focus?.();});
+  listen(page.transcript,"scroll",()=>{transcript.follow=transcript.stuck();page.chipButton.hidden=transcript.follow;if(transcript.follow&&detached&&newer)backfill(true);else if(!transcript.follow&&page.transcript.scrollTop<48)backfill();});
+  listen(page.send,"click",()=>{if(displayed)act(displayed.send);});
+  listen(page.chipButton,"click",()=>act({type:"latest"}));
+  listen(page.skip,"click",event=>{event.preventDefault?.();page.field.focus?.();});
   const onKeydown=event=>{
     if(document.activeElement===page.field||event.key!=="Escape")return;
     const key=keyboard(event);if(!key)return;event.preventDefault?.();keyed({key,cursor:bytesOf(page.field.value,page.field.selectionStart??0)});
   };
-  function suspend(){paused=true;controller?.abort?.();controller=null;if(frame!==null)cancelRaf(frame);frame=null;if(timer!==null)clearTimeout(timer);timer=null;}
-  function pause(){if(stopped)return;suspend();tell({type:"unpresented"});}
-  function resume(){if(stopped)return;paused=false;startStream();paint();if(ui.turn.busy&&timer===null)tell({type:"tick",now_ms:Date.now()});}
-  const onHide=()=>pause();const onShow=event=>{if(event.persisted)resume();};const onVisibility=()=>{if(document.visibilityState==="hidden"){tell({type:"unpresented"});if(frame!==null)cancelRaf(frame);frame=null;if(timer!==null)clearTimeout(timer);timer=null;}else if(!paused)tell({type:"tick",now_ms:Date.now()});};
-  document.addEventListener?.("keydown",onKeydown);document.addEventListener?.("visibilitychange",onVisibility);win?.addEventListener?.("pagehide",onHide);win?.addEventListener?.("pageshow",onShow);
-  tell({type:"tick",now_ms:Date.now()});startStream();
-  return ()=>{
-    if(stopped)return;
-    stopped=true;suspend();
-    // Disposal revokes the whole view, even when it can no longer fold. Never
-    // require another Unpresented/HostError step to release a broken instance.
-    try {guest.dispose();}
-    finally {document.removeEventListener?.("keydown",onKeydown);document.removeEventListener?.("visibilitychange",onVisibility);win?.removeEventListener?.("pagehide",onHide);win?.removeEventListener?.("pageshow",onShow);}
+  function suspend(){paused=true;controller?.abort?.();controller=null;if(frame!==null)cancelRaf(frame);frame=null;if(timer!==null)clock.clearTimeout(timer);timer=null;}
+  function pause(){if(stopped)return;suspend();wire?.cancel?.();tell({type:"unpresented"});}
+  function resume(){if(stopped)return;paused=false;startStream();paint();if(ui.turn.busy&&timer===null)tell({type:"tick",now_ms:clock.wall()});}
+  const onShow=event=>{if(event.persisted)resume();};
+  const onVisibility=()=>{
+    if(document.visibilityState==="hidden"){
+      tell({type:"unpresented"});
+      if(frame!==null)cancelRaf(frame);
+      frame=null;
+      if(timer!==null)clock.clearTimeout(timer);
+      timer=null;
+    }else if(!paused)tell({type:"tick",now_ms:clock.wall()});
   };
+  listen(document,"keydown",onKeydown);
+  listen(document,"visibilitychange",onVisibility);
+  listen(win,"pageshow",onShow);
+  tell({type:"tick",now_ms:clock.wall()});startStream();
+  return stop;
 }
 export function pathId(location) {
   const parts = String(location?.pathname ?? "").split("/").filter(Boolean);
@@ -184,13 +261,6 @@ export function pathId(location) {
   const end = parts.at(-1) === "app.html" ? -1 : parts.length;
   const id = parts.slice(1, end);
   return id.length ? id.join("/") : "";
-}
-
-/** The module bytes, from the origin, once. */
-async function wasmSource(fetch) {
-  const response = await fetch(new URL("./lh.wasm", import.meta.url), { credentials: "same-origin" });
-  if (!response.ok) throw new Error("the core is missing from this build");
-  return response;
 }
 
 function safeStorage(win) {
@@ -288,19 +358,28 @@ function shell(document,root) {
   foot.append(chipButton,approval,picker,prompt,status);root.replaceChildren(skip,main,foot,announce);
   const textLine=runs=>{const line=el("p");for(const run of runs??[])line.append(el("span",classOf(run.s),run.t));return line;};
   let held={};
+  let closePager=null;
   const surface={skip,transcript,field,send,chipButton,announce,pagerOpen:false,
     pager(text,label) {
+      if(surface.pagerOpen)return Promise.reject(Object.assign(new Error("ClientCapacity"),{uncertain:false}));
       const dialog=el("dialog","lh-pager");const body=el("pre","lh-pager-text",text);
       body.tabIndex=0;dialog.setAttribute?.("aria-label",label);dialog.append(body);root.append(dialog);
       if(typeof dialog.showModal!=="function"){dialog.remove?.();return Promise.reject(Object.assign(new Error("UnsupportedEffect"),{uncertain:false}));}
       return new Promise(resolve=>{
         dialog.addEventListener?.("keydown",event=>{if(event.key==="Escape")event.stopPropagation?.();});
-        dialog.addEventListener?.("close",()=>{surface.pagerOpen=false;dialog.remove?.();resolve();},{once:true});
+        const finish=()=>{
+          surface.pagerOpen=false;
+          dialog.remove?.();
+          closePager=null;
+          resolve();
+        };
+        closePager=finish;
+        dialog.addEventListener?.("close",finish,{once:true});
         surface.pagerOpen=true;dialog.showModal();body.focus?.();
       });
     },
+    dispose:()=>closePager?.(),
     latest:()=>{transcript.scrollTop=transcript.scrollHeight;chipButton.hidden=true;},
-    onScroll:handler=>transcript.addEventListener?.("scroll",handler,{passive:true}),
     fail:text=>{status.replaceChildren(el("span","lh-accent",text));field.disabled=true;send.disabled=true;},
     chrome(ui,act) {
       if(!ui)return;

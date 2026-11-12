@@ -52,6 +52,7 @@ export class Node {
   setAttribute(name, value) { this.attributes.set(name, String(value)); }
   getAttribute(name) { return this.attributes.has(name) ? this.attributes.get(name) : null; }
   addEventListener(name, handler) { this.listeners.set(name, handler); }
+  removeEventListener(name) { this.listeners.delete(name); }
   fire(name, event = {}) { return this.listeners.get(name)?.({ preventDefault() {}, ...event }); }
   focus() { this.focused = true; globalThis.__active = this; }
   contains(node) { return node === this || this.childNodes.some((child) => child.contains(node)); }

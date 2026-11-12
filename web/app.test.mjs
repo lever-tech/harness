@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { colors, start, target } from "./app.mjs";
 import * as transport from "./transport.mjs";
+import { Clock } from "./clock.test.mjs";
 import { parse, stringify } from "./json.mjs";
 import { byteLength, bytesOf, Composer, diff, indexOfBytes, keyboard } from "./composer.mjs";
 import { bytes, covering, family, groups, href, Transcript } from "./document.mjs";
@@ -518,200 +519,305 @@ test("a document reset discards pending old live rows and restores unchanged ear
 
 const transportTurn=()=>new Promise(resolve=>setImmediate(resolve));
 const transportJson=(value,status=200)=>({ok:status>=200&&status<300,status,text:async()=>JSON.stringify(value)});
-function transportEvents(text="") {
-  let sent=false;
-  return {ok:true,status:200,headers:{get:name=>name==="content-type"?"text/event-stream":null},body:{getReader:()=>({
-    read:async()=>{if(sent||!text)return {done:true};sent=true;return {done:false,value:new TextEncoder().encode(text)};},
-    cancel:async()=>{},
-  })}};
+// Transport fixtures use a real byte-stream interface, never ambient time.
+const token="a".repeat(43);
+const cursor=`${token}:1:0:0`;
+function bytesResponse(chunks=[], {status=200, headers={}, held=false}={}) {
+  let index=0;
+  let cancelled=0;
+  let release;
+  const waiting=new Promise(resolve=>{release=resolve;});
+  return {
+    ok:status>=200&&status<300,
+    status,
+    headers:new Headers(headers),
+    body:{getReader:()=>({
+      read:async()=>index<chunks.length?{done:false,value:chunks[index++]}:held?waiting:{done:true},
+      cancel:async()=>{cancelled++;release({done:true});},
+    })},
+    get cancelled(){return cancelled;},
+  };
 }
-function armTransport(fetch) {
-  transport.session({pathname:"/s/literal/"},{storage:{},document:{querySelector:()=>({getAttribute:()=>"proxy"})},fetch});
+const encoded=text=>new TextEncoder().encode(text);
+const jsonResponse=(value,status=200,headers={})=>bytesResponse([encoded(stringify(value))],{status,headers});
+const eventResponse=(text="",held=false)=>bytesResponse([encoded(text)],{held,headers:{"content-type":"text/event-stream","x-lh-wire":"lh-wire-1"}});
+function connection(fetch, clock=new Clock(), id="literal") {
+  const wire=transport.session({pathname:`/s/${id}/`},{
+    document:{querySelector:()=>({getAttribute:()=>"proxy"})},fetch,clock,
+  });
+  return {wire,clock};
 }
 
-test("one transport loop refreshes recipients only after its reconnect backoff", async t => {
-  t.mock.timers.enable({apis:["setTimeout"]});
-  const requests=[];const lost=[];let receipts=0;const a="a".repeat(43);const b="b".repeat(43);
-  armTransport(async(path,options)=>{
-    requests.push({path,options});
-    if(path.endsWith("/receive"))return transportJson({recipient:++receipts===1?a:b});
-    assert.match(path,/\/view\?from=0$/);return transportEvents();
-  });
-  const control=new AbortController();const running=transport.stream({signal:control.signal,onLost:ms=>lost.push(ms)});
-  try {
-    await transportTurn();assert.equal(requests.length,2);assert.deepEqual(lost,[500]);
-    assert.equal(requests[0].options.body,"null");assert.equal(requests[1].options.headers["x-lh-view"],a);
-    t.mock.timers.tick(499);await transportTurn();assert.equal(requests.length,2);
-    t.mock.timers.tick(1);await transportTurn();assert.equal(requests.length,4);
-    assert.equal(requests[2].options.body,JSON.stringify(a));assert.equal(requests[3].options.headers["x-lh-view"],b);
-    assert.deepEqual(lost,[500,500]);assert.ok(requests.every(request=>!request.path.endsWith("/prompt")));
-  } finally {control.abort();await running;}
+test("two transport instances keep recipients and authority paths separate",async()=>{
+  const calls=[];
+  const hosts=["first","second"].map((id,index)=>connection(async(path,options)=>{
+    calls.push({path,options});
+    if(path.endsWith("/receive"))return jsonResponse({recipient:String(index).repeat(43)});
+    return eventResponse("",true);
+  },new Clock(),id));
+  const streams=hosts.map(({wire})=>wire.stream());
+  await transportTurn();
+  assert.equal(calls.length,4);
+  for(let i=0;i<hosts.length;i++){
+    const call=calls.find(call=>call.path.includes(`/s/${["first","second"][i]}/view`));
+    assert.equal(call.options.headers["x-lh-view"],String(i).repeat(43));
+    hosts[i].wire.dispose();
+  }
+  await Promise.all(streams);
+  for(const {wire,clock} of hosts){assert.equal(wire.pending.size,0);assert.equal(clock.timers.size,0);}
 });
 
-test("refresh failures use capped backoff and permanent denial stops without a view request", async t => {
-  t.mock.timers.enable({apis:["setTimeout"]});
-  let calls=0;const lost=[];const refused=[];
-  armTransport(async path=>{
-    assert.equal(path,"/s/literal/receive");calls++;
-    return calls<=3?transportJson({error:"RuntimeCapacity"},503):transportJson({error:"Unauthorized"},401);
-  });
-  const control=new AbortController();const running=transport.stream({signal:control.signal,max:1000,onLost:ms=>lost.push(ms),onRefused:reason=>refused.push(reason)});
-  try {
-    await transportTurn();assert.equal(calls,1);assert.deepEqual(lost,[500]);
-    t.mock.timers.tick(500);await transportTurn();assert.equal(calls,2);assert.deepEqual(lost,[500,1000]);
-    t.mock.timers.tick(1000);await transportTurn();assert.equal(calls,3);assert.deepEqual(lost,[500,1000,1000]);
-    t.mock.timers.tick(1000);await running;assert.equal(calls,4);assert.deepEqual(refused,["Unauthorized"]);
-  } finally {control.abort();await running;}
-});
-
-test("stream server failures share capped backoff and retain the exact resume cursor", async t => {
-  t.mock.timers.enable({apis:["setTimeout"]});
-  const failures=[503,500,502,504];const requests=[];const lost=[];const refused=[];const events=[];const cursors=[];
-  const tokens=["a","b","c","d","e"].map(letter=>letter.repeat(43));
-  const cursor=`${tokens[0]}:9007199254740993:7:11`;const next=`${tokens[0]}:9007199254740993:7:13`;
-  const viewPath=`/s/literal/view?from=${encodeURIComponent(cursor)}`;let receipts=0;let views=0;let opens=0;
-  armTransport(async(path,options)=>{
-    requests.push({path,options});
-    if(path.endsWith("/receive"))return transportJson({recipient:tokens[receipts++]});
-    assert.equal(path,viewPath);
-    const status=failures[views++];
-    if(status)return transportJson({error:status===503?"TooManyConnections":"RuntimeDisconnected"},status);
-    return transportEvents(`id: ${next}\ndata: {"type":"literal","value":7}\n\n`);
-  });
-  const control=new AbortController();const running=transport.stream({from:cursor,signal:control.signal,max:1000,
-    onLost:ms=>lost.push(ms),onRefused:reason=>refused.push(reason),onOpen:()=>{opens++;},
-    onEvent:event=>events.push(event),onCursor:id=>{cursors.push(id);control.abort();},
-  });
-  try {
-    await transportTurn();assert.equal(requests.length,2);assert.deepEqual(lost,[500]);
-    for(let i=0;i<failures.length;i++) {
-      const delay=i===0?500:1000;
-      t.mock.timers.tick(delay-1);await transportTurn();assert.equal(requests.length,2*(i+1),"no refresh or GET before backoff");
-      t.mock.timers.tick(1);await transportTurn();assert.equal(requests.length,2*(i+2));
+test("local capability is stripped on success and storage failure; credentials stay same-origin",async()=>{
+  for(const broken of [false,true]){
+    const calls=[];
+    let saved;
+    let stripped;
+    const realm={clock:new Clock(),history:{replaceState:(_a,_b,url)=>{stripped=url;}},
+      storage:{setItem:(_key,value)=>{if(broken)throw new Error(token);saved=value;},getItem:()=>saved},
+      document:{querySelector:()=>null},fetch:async(path,options)=>{calls.push({path,options});return jsonResponse({});},
+    };
+    const create=()=>transport.session({pathname:"/s/literal/",hash:`#cap=${token}`},realm);
+    if(broken){assert.throws(create,/^Error: StorageUnavailable$/);}
+    else{
+      const wire=create();
+      await wire.request("/s/literal/ui");
+      const options=calls[0].options;
+      assert.equal(options.headers.authorization,`Bearer ${token}`);
+      assert.equal(options.mode,"same-origin");
+      assert.equal(options.credentials,"omit");
+      assert.equal(options.redirect,"error");
+      assert.equal(options.referrerPolicy,"no-referrer");
+      for(const path of ["https://elsewhere.test/s/literal/ui","//elsewhere.test/s/literal/ui","/s/other/ui","/s/literal/../ui","/s/literal/%2e%2e/ui"]){
+        await assert.rejects(wire.request(path),/^Error: InvalidRequest$/);
+      }
+      assert.equal(calls.length,1);
+      wire.dispose();
     }
-    assert.deepEqual(lost,[500,1000,1000,1000]);assert.deepEqual(refused,[]);assert.equal(opens,1);
-    for(let i=0;i<=failures.length;i++) {
-      const receive=requests[2*i];const view=requests[2*i+1];
-      assert.equal(receive.path,"/s/literal/receive");assert.equal(receive.options.body,JSON.stringify(i===0?null:tokens[i-1]));
-      assert.equal(view.path,viewPath);assert.equal(view.options.headers["last-event-id"],cursor);assert.equal(view.options.headers["x-lh-view"],tokens[i]);
-    }
-    assert.deepEqual(events,[{type:"literal",value:7}]);assert.deepEqual(cursors,[next]);
-    assert.ok(requests.every(request=>!request.path.endsWith("/prompt")));
-    await running;
-  } finally {control.abort();await running;}
+    assert.equal(stripped,"/s/literal/");
+  }
+  assert.match(transport.startupError(new Error("AuthorizationRequired")),/private startup/);
+  assert.match(transport.startupError(new Error("StorageUnavailable")),/storage/);
+  assert.equal(transport.startupError(new Error(token)).includes(token),false);
 });
 
-test("permanent stream refusals stop after one receipt refresh without retries", async t => {
-  t.mock.timers.enable({apis:["setTimeout"]});
-  for(const [status,reason] of [[400,"InvalidArgument"],[401,"Unauthorized"],[403,"InvalidOrigin"],[404,"NotFound"],[409,"RuntimeIncarnation"],[429,"TooManyRequests"]]) {
-    const token="a".repeat(43);const requests=[];const refused=[];
-    armTransport(async path=>{requests.push(path);return path.endsWith("/receive")?transportJson({recipient:token}):transportJson({error:reason},status);});
-    await transport.stream({onRefused:reason=>refused.push(reason),onLost:()=>assert.fail("permanent refusal scheduled a retry")});
-    assert.deepEqual(refused,[reason]);assert.deepEqual(requests,["/s/literal/receive","/s/literal/view?from=0"]);
-    t.mock.timers.tick(10_000);await transportTurn();assert.equal(requests.length,2);
+test("headers and body share one deadline; timeout cancels the reader",async()=>{
+  for(const kind of ["headers","body","asset"]){
+    const response=bytesResponse([],{held:true});
+    let signal;
+    const {wire,clock}=connection(async(_path,options)=>{
+      signal=options.signal;
+      return kind==="headers"?new Promise(()=>{}):response;
+    });
+    const work=kind==="asset"?wire.asset("/assets/hash/lh.wasm"):wire.request("/s/literal/ui");
+    let finished=false;
+    const checked=assert.rejects(work,error=>error.message==="RequestTimeout"&&error.uncertain).then(()=>{finished=true;});
+    await transportTurn();
+    clock.tick(transport.REQUEST_MS-1);
+    await transportTurn();
+    assert.equal(finished,false);
+    clock.tick(1);
+    await checked;
+    assert.equal(signal.aborted,true);
+    if(kind!=="headers")assert.ok(response.cancelled>0);
+    assert.equal(clock.timers.size,0);
+    assert.equal(wire.pending.size,0);
+    wire.dispose();
   }
 });
 
-test("aborted in-flight receipt refresh cannot overwrite a resumed stream recipient", async t => {
-  t.mock.timers.enable({apis:["setTimeout"]});
-  const requests=[];let receipts=0;let release;const old="a".repeat(43);const fresh="b".repeat(43);const next="c".repeat(43);
-  armTransport(async(path,options)=>{
-    requests.push({path,options});
-    if(path.endsWith("/receive")) {
-      receipts++;
-      if(receipts===1)return new Promise(resolve=>{release=resolve;});
-      return transportJson({recipient:receipts===2?fresh:next});
-    }
-    return transportEvents();
-  });
-  const before=new AbortController();const first=transport.stream({signal:before.signal});
-  const after=new AbortController();let second;
-  try {
-    await transportTurn();assert.equal(requests.length,1);before.abort();
-    second=transport.stream({signal:after.signal});await transportTurn();
-    assert.equal(requests.length,3);assert.equal(requests[1].options.body,"null");assert.equal(requests[2].options.headers["x-lh-view"],fresh);
-    release(transportJson({recipient:old}));await first;
-    t.mock.timers.tick(500);await transportTurn();
-    assert.equal(requests[3].options.body,JSON.stringify(fresh));assert.equal(requests[4].options.headers["x-lh-view"],next);
-    assert.equal(requests.filter(request=>request.path.includes("/view?")).length,2,"abandoned refresh opened no stream");
-  } finally {before.abort();after.abort();release?.(transportJson({recipient:old}));await first;if(second)await second;}
+test("each finite operation is aborted on dispose and never replayed",async()=>{
+  const operations=[
+    wire=>wire.prompt("private text",{incarnation:token,run:1,seen:2}),
+    wire=>wire.answer({incarnation:token,run:1,id:2,choice:"allow_once"}),
+    wire=>wire.cancelRun({incarnation:token,run:1}),
+    wire=>wire.sendNow({incarnation:token,run:1}),
+    wire=>wire.acknowledge({incarnation:token,recipient:token,generation:1}),
+    wire=>wire.request("/s/literal/read",{method:"POST",body:"{}"}),
+    wire=>wire.asset("/assets/hash/lh.wasm"),
+  ];
+  for(const operation of operations){
+    let calls=0;
+    let signal;
+    const {wire,clock}=connection(async(_path,options)=>{calls++;signal=options.signal;return new Promise(()=>{});});
+    const checked=assert.rejects(operation(wire),/^Error: RequestAborted$/);
+    await transportTurn();
+    wire.dispose();wire.dispose();
+    await checked;
+    assert.equal(signal.aborted,true);
+    clock.tick(transport.RETRY_MS);
+    await transportTurn();
+    assert.equal(calls,1);
+    assert.equal(clock.timers.size,0);
+    await assert.rejects(wire.request("/s/literal/ui"),/^Error: RequestAborted$/);
+  }
 });
 
-test("recipient eviction or incarnation replacement refreshes without losing the resume cursor", async t => {
-  t.mock.timers.enable({apis:["setTimeout"]});
-  const a="a".repeat(43);const b="b".repeat(43);const cursor=`${a}:19:7:11`;const next=`${b}:23:0:0`;
-  const requests=[];const events=[];const cursors=[];const refused=[];let receipts=0;let views=0;
-  armTransport(async(path,options)=>{
-    requests.push({path,options});
-    if(path.endsWith("/receive"))return transportJson({recipient:++receipts===1?a:b});
-    views++;if(views===1)return transportJson({error:"RuntimeCursor"},409);
-    return transportEvents(`id: ${next}\ndata: {"type":"literal","value":7}\n\n`);
-  });
-  const control=new AbortController();const running=transport.stream({from:cursor,signal:control.signal,onEvent:event=>events.push(event),onCursor:id=>cursors.push(id),onRefused:reason=>refused.push(reason)});
-  try {
-    await transportTurn();assert.equal(views,1);assert.deepEqual(refused,[]);
-    t.mock.timers.tick(500);await transportTurn();assert.equal(views,2);
-    for(const request of requests.filter(request=>request.path.includes("/view?"))) {
-      assert.ok(request.path.endsWith(`from=${encodeURIComponent(cursor)}`));assert.equal(request.options.headers["last-event-id"],cursor);
-    }
-    assert.equal(requests[2].options.body,JSON.stringify(a));assert.equal(requests[3].options.headers["x-lh-view"],b);
-    assert.deepEqual(events,[{type:"literal",value:7}]);assert.deepEqual(cursors,[next]);assert.deepEqual(refused,[]);
-  } finally {control.abort();await running;}
-});
-
-test("aborting during one event fences later buffered events and cursor publication", async () => {
-  const token="a".repeat(43);const control=new AbortController();const events=[];const cursors=[];
-  armTransport(async path=>path.endsWith("/receive")?transportJson({recipient:token}):transportEvents(
-    `id: ${token}:1:0:0\ndata: {"type":"literal","value":1}\n\nid: ${token}:2:0:0\ndata: {"type":"literal","value":2}\n\n`
-  ));
-  await transport.stream({signal:control.signal,onEvent:event=>{events.push(event);control.abort();},onCursor:id=>cursors.push(id),onLost:()=>assert.fail("aborted stream retried")});
-  assert.deepEqual(events,[{type:"literal",value:1}]);assert.deepEqual(cursors,[]);
-});
-
-
-test("cancellation from onLost does not leave a backoff timer waiting", async t => {
-  t.mock.timers.enable({apis:["setTimeout"]});
-  armTransport(async()=>{throw new Error("Network");});
-  const control=new AbortController();let done=false;
-  const running=transport.stream({signal:control.signal,onLost:()=>control.abort()}).then(()=>{done=true;});
-  try {await transportTurn();assert.equal(done,true);} finally {control.abort();t.mock.timers.tick(1000);await running;}
-});
-
-
-test("a late refused response cannot overwrite a resumed page's transport state", async t => {
-  t.mock.timers.enable({apis:["setTimeout"]});
-  const token="a".repeat(43);let views=0;let release;const refused=[];const lost=[];
-  armTransport(async path=>{
-    if(path.endsWith("/receive"))return transportJson({recipient:token});
-    if(++views===1)return {ok:false,status:401,text:()=>new Promise(resolve=>{release=resolve;})};
-    return transportEvents();
-  });
-  const before=new AbortController();const first=transport.stream({signal:before.signal,onRefused:reason=>refused.push(reason),onLost:ms=>lost.push(ms)});
-  const after=new AbortController();let second;
-  try {
-    await transportTurn();assert.equal(views,1);before.abort();
-    second=transport.stream({signal:after.signal});await transportTurn();assert.equal(views,2);
-    release(JSON.stringify({error:"Unauthorized"}));await first;
-    assert.deepEqual(refused,[]);assert.deepEqual(lost,[]);
-  } finally {before.abort();after.abort();release?.("{}");await first;if(second)await second;}
-});
-
-test("rearming during stream cleanup suppresses stale reconnect notifications", async () => {
-  const token="a".repeat(43);let release;let lost=0;
-  armTransport(async path=>path.endsWith("/receive")?transportJson({recipient:token}):{
-    ok:true,status:200,headers:{get:name=>name==="content-type"?"text/event-stream":null},body:{getReader:()=>({
-      read:async()=>({done:true}),cancel:()=>new Promise(resolve=>{release=resolve;}),
-    })},
-  });
+test("external cancellation and cancel-all release requests without closing the instance",async()=>{
+  const {wire,clock}=connection(async()=>new Promise(()=>{}));
   const control=new AbortController();
-  const running=transport.stream({signal:control.signal,onLost:()=>{lost++;control.abort();}});
-  try {
-    await transportTurn();assert.equal(typeof release,"function");
-    armTransport(async()=>assert.fail("an obsolete stream requested the successor's session"));
-    release();await running;assert.equal(lost,0);
-  } finally {control.abort();release?.();await running;}
+  const first=assert.rejects(wire.request("/s/literal/ui",{signal:control.signal}),/^Error: RequestAborted$/);
+  await transportTurn();control.abort();await first;
+  const second=assert.rejects(wire.request("/s/literal/ui"),/^Error: RequestAborted$/);
+  await transportTurn();wire.cancel();await second;
+  assert.equal(clock.timers.size,0);
+  wire.fetch=async()=>jsonResponse({ok:true});
+  assert.deepEqual(parse(await (await wire.request("/s/literal/ui")).text()),{ok:true});
+  wire.dispose();
 });
 
+test("request concurrency and finite response bytes accept the limit and reject one more",async()=>{
+  const {wire,clock}=connection(async()=>new Promise(()=>{}));
+  const waiting=Array.from({length:transport.REQUEST_LIMIT},()=>assert.rejects(wire.request("/s/literal/ui"),/^Error: RequestAborted$/));
+  await assert.rejects(wire.request("/s/literal/ui"),/^Error: ClientCapacity$/);
+  assert.equal(wire.pending.size,transport.REQUEST_LIMIT);
+  wire.dispose();await Promise.all(waiting);
+  assert.equal(clock.timers.size,0);
+  for(const extra of [0,1]){
+    const response=bytesResponse([new Uint8Array(transport.FRAME_LIMIT),new Uint8Array(extra)]);
+    const {wire,clock}=connection(async()=>response);
+    const work=wire.asset("/assets/hash/lh.wasm");
+    if(extra)await assert.rejects(work,/ResponseTooLong/);
+    else assert.equal((await work).byteLength,transport.FRAME_LIMIT);
+    assert.equal(clock.timers.size,0);assert.ok(response.cancelled>0);wire.dispose();
+  }
+});
+
+test("encoded request bytes accept the server limit and reject one more before fetch",async()=>{
+  for(const extra of [0,1]){
+    let calls=0;
+    const {wire,clock}=connection(async()=>{calls++;return jsonResponse({});});
+    const work=wire.request("/s/literal/prompt",{method:"POST",body:"x".repeat(transport.BODY_LIMIT+extra)});
+    if(extra)await assert.rejects(work,error=>error.message==="RequestTooLong"&&!error.uncertain);
+    else await work;
+    assert.equal(calls,extra?0:1);assert.equal(clock.timers.size,0);wire.dispose();
+  }
+});
+
+test("timed-out mutations remain uncertain and never retry",async()=>{
+  for(const status of [0,408,425,429,500]){
+    let calls=0;
+    const {wire,clock}=connection(async()=>{
+      calls++;
+      return status?jsonResponse({error:"RequestRefused"},status):new Promise(()=>{});
+    });
+    const checked=assert.rejects(wire.prompt("typed",{incarnation:token,run:1,seen:2}),error=>{
+      assert.equal(error.uncertain,status===0||status>=500);
+      return true;
+    });
+    await transportTurn();
+    if(!status)clock.tick(transport.REQUEST_MS);
+    await checked;
+    clock.tick(transport.RETRY_MS);await transportTurn();
+    assert.equal(calls,1);assert.equal(clock.timers.size,0);wire.dispose();
+  }
+});
+
+test("SSE byte and line budgets accept exact limits; fragmented UTF-8 and cursor follow successful fold",()=>{
+  for(const extra of [0,1]){
+    const input=encoded(`:${"x".repeat(transport.FRAME_LIMIT-3+extra)}\n\n`);
+    const consume=transport.sse();
+    if(extra)assert.throws(()=>consume(input),/FrameTooLong/);
+    else consume(input);
+    const lines=encoded(`${":\n".repeat(transport.FRAME_LINES-1+extra)}\n`);
+    if(extra)assert.throws(()=>transport.sse()(lines),/FrameTooLong/);
+    else transport.sse()(lines);
+  }
+  const events=[];
+  const cursors=[];
+  const consume=transport.sse({onEvent:event=>events.push(event),onCursor:id=>cursors.push(id)});
+  for(const byte of encoded(`id: ${cursor}\ndata: {"type":"literal","text":"é中"}\n\n`))consume(Uint8Array.of(byte));
+  assert.deepEqual(events,[{type:"literal",text:"é中"}]);assert.deepEqual(cursors,[cursor]);
+  const failed=transport.sse({onEvent:()=>{throw new Error("FoldFailed");},onCursor:()=>assert.fail("cursor advanced past failed fold")});
+  assert.throws(()=>failed(encoded(`id: ${cursor}\ndata: {"type":"literal"}\n\n`)),/FoldFailed/);
+});
+
+test("empty reconnects back off to the cap, progress alone resets it",async()=>{
+  const lost=[];
+  let calls=0;
+  const {wire,clock}=connection(async path=>{
+    if(path.endsWith("/receive"))return jsonResponse({recipient:token});
+    calls++;
+    return eventResponse(calls===7?`id: ${cursor}\ndata: {"type":"literal"}\n\n`:"",calls===8);
+  });
+  const running=wire.stream({onLost:ms=>lost.push(ms)});
+  await transportTurn();
+  for(const delay of [500,1000,2000,4000,8000,10000,500]){
+    assert.equal(lost.at(-1),delay);
+    const before=calls;
+    clock.tick(delay-1);await transportTurn();assert.equal(calls,before);
+    clock.tick(1);await transportTurn();assert.equal(calls,before+1);
+  }
+  wire.dispose();await running;assert.equal(clock.timers.size,0);
+});
+
+test("complete heartbeat renews liveness; bytes without a complete frame time out",async()=>{
+  for(const heartbeat of [false,true]){
+    let publish;
+    let reads=0;
+    const response=eventResponse("",true);
+    response.body.getReader=()=>({
+      read:()=>{reads++;return new Promise(resolve=>{publish=resolve;});},
+      cancel:async()=>publish?.({done:true}),
+    });
+    const lost=[];
+    const {wire,clock}=connection(async path=>path.endsWith("/receive")?jsonResponse({recipient:token}):response);
+    const running=wire.stream({onLost:ms=>lost.push(ms)});
+    await transportTurn();
+    clock.tick(transport.IDLE_MS-1);
+    publish({done:false,value:encoded(heartbeat?": ping\n\n":": partial")});
+    await transportTurn();assert.equal(reads,2);
+    clock.tick(1);await transportTurn();
+    assert.equal(lost.length,heartbeat?0:1);
+    if(heartbeat){clock.tick(transport.IDLE_MS-1);await transportTurn();assert.equal(lost.length,1);}
+    wire.dispose();await running;assert.equal(clock.timers.size,0);
+  }
+});
+
+test("transient statuses retry within elapsed budget and honor Retry-After; permanent stops once",async()=>{
+  for(const status of [408,425,429,500,503,401,403,404]){
+    let calls=0;
+    const lost=[];
+    const refused=[];
+    const {wire,clock}=connection(async()=>{calls++;return jsonResponse({error:"RequestRefused"},status,{"retry-after":"2"});});
+    const running=wire.stream({onLost:ms=>lost.push(ms),onRefused:reason=>refused.push(reason)});
+    await transportTurn();
+    if([401,403,404].includes(status)){
+      await running;assert.deepEqual(refused,["RequestRefused"]);assert.equal(calls,1);
+    }else{
+      assert.equal(lost[0],2000);
+      clock.tick(1999);await transportTurn();assert.equal(calls,1);
+      clock.tick(1);await transportTurn();assert.equal(calls,2);
+      // The outage budget is monotonic and includes time in requests.
+      clock.tick(transport.RETRY_MS);await transportTurn();await running;
+      assert.deepEqual(refused,["ReconnectExpired"]);
+    }
+    wire.dispose();assert.equal(clock.timers.size,0);
+  }
+});
+
+test("dispose cancels receipt, stream headers, active reader and backoff; late replies cannot publish",async()=>{
+  for(const phase of ["receipt","headers","reader","backoff"]){
+    let release;
+    const held=new Promise(resolve=>{release=resolve;});
+    const signals=[];
+    const published=[];
+    const {wire,clock}=connection(async(path,options)=>{
+      signals.push(options.signal);
+      if(path.endsWith("/receive"))return phase==="receipt"?held:jsonResponse({recipient:token});
+      if(phase==="headers")return held;
+      return eventResponse("",phase==="reader");
+    });
+    const running=wire.stream({onEvent:value=>published.push(value),onOpen:()=>published.push("open"),onLost:()=>published.push("lost"),onRefused:value=>published.push(value)});
+    await transportTurn();
+    const before=published.length;
+    wire.dispose();await running;
+    release(phase==="receipt"?jsonResponse({recipient:token}):eventResponse(`id: ${cursor}\ndata: {"type":"literal"}\n\n`));
+    clock.tick(transport.RETRY_MS);await transportTurn();
+    assert.equal(published.length,before);
+    if(phase!=="backoff")assert.equal(signals.at(-1).aborted,true);
+    assert.equal(clock.timers.size,0);assert.equal(wire.recipient,null);
+  }
+});
 
 // Real start()/scroll/read/tell plumbing against a core that names each read,
 // as the portable View does; the core, not the adapter, fences its seams.
@@ -745,7 +851,7 @@ async function backfillHost({forward=false,onRead,onStep}={}) {
         identity:{incarnation:state.incarnation,run:state.run,seen:state.seen}},
     };
   },dispose(){disposed++;}};
-  const wire={session:()=>({base:"/s/literal"}),stream:async callbacks=>{streams.push(callbacks);},
+  const wire={base:"/s/literal",stream:async callbacks=>{streams.push(callbacks);},
     request:async(path,options)=>{
       if(path.endsWith("/ui"))return reply({});
       assert.equal(path,"/s/literal/read");
@@ -754,7 +860,7 @@ async function backfillHost({forward=false,onRead,onStep}={}) {
     },
   };
   const root=new Node("div");
-  const stop=await start({document:{...document,visibilityState:"visible"},window:{},root,core,wire,
+  const stop=await start({document:{...document,visibilityState:"visible"},window:{},root,core,wire,clock:new Clock(),
     location:{pathname:"/s/literal/"},requestAnimationFrame:()=>1,cancelAnimationFrame:()=>{},
   });
   const transcript=root.all("div").find(node=>node.className==="lh-transcript");
@@ -824,8 +930,8 @@ test("fold failures of a read reply reach the host error path", async()=>{
   }
 });
 
-test("detail and canonical/live reads forward compact fragments and yield at decoded 2MiB", async t => {
-  t.mock.timers.enable({apis:["setTimeout"]});
+test("detail and canonical/live reads forward compact fragments and yield at decoded 2MiB", async () => {
+  const clock=new Clock();
   // 31 full fragments, then 65535 + 1 bytes reach exactly 2MiB. Counting
   // encoded characters or fractional decoded bytes would yield too early.
   const chunks=[
@@ -856,7 +962,7 @@ test("detail and canonical/live reads forward compact fragments and yield at dec
         ui:{labels:{},title:"literal fragment fixture",session:{},prompt:{changed:false},turn:{busy:false}},
       };
     },dispose(){disposed++;}};
-    const wire={session:()=>({base:"/s/literal"}),stream:async()=>{},request:async(path,options)=>{
+    const wire={base:"/s/literal",stream:async()=>{},request:async(path,options)=>{
       if(path.endsWith("/ui"))return transportJson({});
       assert.equal(path,"/s/literal/read");const request=JSON.parse(options.body);
       if(request.kind==="before")return transportJson({kind:"head",value:{first:0,records:1,revision:[5,8]}});
@@ -869,7 +975,7 @@ test("detail and canonical/live reads forward compact fragments and yield at dec
       offset+=chunk.length;if(sent.length+1<chunks.length)part.next=offset;
       sent.push(part);return transportJson({kind:"fragment",value:part});
     }};
-    const stop=await start({document:{...document,visibilityState:"visible"},window:{},root,core,wire,
+    const stop=await start({document:{...document,visibilityState:"visible"},window:{},root,core,wire,clock,
       location:{pathname:"/s/literal/"},requestAnimationFrame:()=>1,cancelAnimationFrame:()=>{},
     });
     try {
@@ -881,12 +987,53 @@ test("detail and canonical/live reads forward compact fragments and yield at dec
       assert.equal(sent.length,33,`${mode}: exactly 2MiB read before yielding`);
       assert.equal(offset,2097152);assert.deepEqual(forwarded,sent);
       assert.equal(seen.filter(message=>message.type==="host_error").length,0);
-      t.mock.timers.tick(0);await transportTurn();
+      clock.tick(0);await transportTurn();
       assert.equal(sent.length,34,`${mode}: remaining bytes resume after the yield`);
       assert.equal(offset,2097154);assert.deepEqual(forwarded,sent);
       assert.equal(forwarded.at(-1).bytes,"qSI");
       assert.equal(seen.filter(message=>message.type==="host_error").length,0);
     } finally {stop();}
     assert.equal(disposed,1);
+  }
+});
+
+test("stream reconnect preserves exact cursor/recipient and fences old buffered events",async()=>{
+  const requests=[];
+  const lost=[];
+  const cursors=[];
+  const events=[];
+  const next=`${token}:9007199254740993:7:13`;
+  let views=0;
+  const {wire,clock}=connection(async(path,options)=>{
+    requests.push({path,options});
+    if(path.endsWith("/receive"))return jsonResponse({recipient:token});
+    if(++views===1)return jsonResponse({error:"RuntimeCursor"},409);
+    return eventResponse(`id: ${next}\ndata: {"type":"literal","value":1}\n\nid: ${cursor}\ndata: {"type":"literal","value":2}\n\n`);
+  });
+  const running=wire.stream({from:cursor,onLost:ms=>lost.push(ms),onEvent:event=>events.push(event),onCursor:id=>{cursors.push(id);wire.cancel();}});
+  await transportTurn();assert.deepEqual(lost,[500]);
+  clock.tick(500);await running;
+  assert.deepEqual(cursors,[next]);assert.deepEqual(events,[{type:"literal",value:1}]);
+  assert.equal(requests[2].options.body,stringify(token));
+  for(const {path,options} of requests.filter(request=>request.path.includes("/view?"))){
+    assert.ok(path.endsWith(encodeURIComponent(cursor)));
+    assert.equal(options.headers["last-event-id"],cursor);
+    assert.equal(options.headers["x-lh-view"],token);
+  }
+  wire.dispose();assert.equal(clock.timers.size,0);
+});
+
+test("jitter is injected and Retry-After outside the outage budget refuses without early retry",async()=>{
+  for(const after of [null,"301"]){
+    let calls=0;
+    const clock=new Clock();clock.random=()=>0;
+    const {wire}=connection(async()=>{calls++;return jsonResponse({error:"Overloaded"},503,after?{"retry-after":after}:{});},clock);
+    const lost=[];
+    const refused=[];
+    const running=wire.stream({onLost:ms=>lost.push(ms),onRefused:name=>refused.push(name)});
+    await transportTurn();
+    if(after){await running;assert.deepEqual(refused,["ReconnectExpired"]);assert.deepEqual(lost,[]);}
+    else{assert.deepEqual(lost,[250]);wire.dispose();await running;}
+    assert.equal(calls,1);wire.dispose();assert.equal(clock.timers.size,0);
   }
 });
