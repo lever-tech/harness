@@ -2,27 +2,25 @@
 //! Artifact addresses are resolved from bounded pages of the actor's log, never
 //! cached as a second session state. The machine does not yet supply them.
 use super::{Job, Settings};
-use crate::actor::{Handle, Mail};
+use crate::actor::Handle;
 use lh_core::{
-    conversation::{self, Message, Role},
+    conversation::{self, Message},
     error::{Error, Result},
     tool::ShellCall,
 };
 use lh_host::{
-    cancel::{self, Flag},
+    cancel::Flag,
     executor,
     file::{self, Directory, Open},
 };
-use lh_session::{machine::Input, record::Record};
+use lh_session::machine::Input;
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
-        mpsc,
     },
     thread,
-    time::Duration,
 };
 
 /// Starts a supervised shell and sends one result after closing its artifacts.
@@ -61,68 +59,6 @@ pub(super) fn start(settings: Arc<Settings>, call: ShellCall, back: Handle) -> O
     }
 }
 
-/// Resolves the call ordinal and a prior saved output from authoritative records.
-fn addresses(back: &Handle, call: &ShellCall, flag: &Flag) -> Result<(usize, Option<String>)> {
-    let mut from = 0;
-    let mut number = 0;
-    let mut target = None;
-    let mut candidate = None;
-    let mut load = None;
-    loop {
-        cancel::check(flag)?;
-        let (reply, records) = mpsc::channel();
-        let read = Mail::Read {
-            from,
-            limit: 4,
-            reply: reply.into(),
-        };
-        if back.mail(read).is_err() {
-            return Err(Error::new("SessionClosed"));
-        }
-        let records = records
-            .recv_timeout(Duration::from_secs(5))
-            .map_err(|_| Error::new("ActorTimeout"))??;
-        if records.is_empty() {
-            return target
-                .map(|number| (number, load))
-                .ok_or(Error::new("UnknownCall"));
-        }
-        from += records.len() as u64;
-        for record in records {
-            let Record::Message { message, .. } = record else {
-                continue;
-            };
-            if message.role == Role::Assistant {
-                for declared in &message.tool_calls {
-                    if declared.id == call.tool_call_id {
-                        target = Some(number);
-                    }
-                    if let Some(name) = call.load.as_ref().filter(|_| target.is_none()) {
-                        let store = declared.store();
-                        if name == &number.to_string() || store.as_ref() == Some(name) {
-                            candidate = Some(declared.id.clone());
-                            load = None;
-                        }
-                    }
-                    number += 1;
-                }
-            }
-            if message.role == Role::Tool && message.tool_call_id.as_ref() == candidate.as_ref() {
-                load = message.result.and_then(|result| result.artifact);
-            }
-        }
-        if let Some(number) = target {
-            let mounted = call
-                .load
-                .as_deref()
-                .is_some_and(|name| conversation::mounted(name).is_some());
-            if call.load.is_none() || mounted || candidate.is_none() || load.is_some() {
-                return Ok((number, load));
-            }
-        }
-    }
-}
-
 /// Opens only a recorded artifact or a readable mount, never an arbitrary path.
 fn input(
     settings: &Settings,
@@ -149,7 +85,8 @@ fn input(
 
 /// Uses exactly the old executor's capture, reporting, timeout and cancellation semantics.
 fn perform(settings: &Settings, call: &ShellCall, flag: &Flag, back: &Handle) -> Result<Message> {
-    let (number, load) = addresses(back, call, flag)?;
+    let (number, load) =
+        super::output::addresses(back, &call.tool_call_id, call.load.as_deref(), flag)?;
     let dir = Directory::open(&settings.directory)?;
     let input = input(settings, &dir, call, load)?;
     if call.view {
