@@ -58,6 +58,12 @@ impl<T> Sink<T> {
     }
 }
 
+impl<T: Send + 'static> From<Sender<T>> for Sink<T> {
+    fn from(sender: Sender<T>) -> Self {
+        Self::new(move |value| sender.send(value).is_ok())
+    }
+}
+
 impl<T: Send + 'static> From<SyncSender<T>> for Sink<T> {
     /// A full channel is a receiver too far behind.
     fn from(sender: SyncSender<T>) -> Self {
@@ -75,7 +81,7 @@ pub enum Mail {
     Read {
         from: Seq,
         limit: usize,
-        reply: Sender<Result<Vec<Record>>>,
+        reply: Sink<Result<Vec<Record>>>,
     },
     /// A point in the mail: the next report names it, and so says that it
     /// holds everything mailed before.
@@ -400,8 +406,12 @@ impl<W: Workers> Actor<W> {
                 }
             }
 
-            Mail::Read { from, limit, reply } => {
-                let _ = reply.send(self.log.read(from, limit));
+            Mail::Read {
+                from,
+                limit,
+                mut reply,
+            } => {
+                reply.send(self.log.read(from, limit));
             }
 
             Mail::Mark(mark) => self.mark = mark,

@@ -164,8 +164,8 @@ fn refuse(mail: Mail, error: &Error) {
         Mail::Subscribe(mut view) => {
             view.send(Event::Fault(error.report(false)));
         }
-        Mail::Read { reply, .. } => {
-            let _ = reply.send(Err(error.clone()));
+        Mail::Read { mut reply, .. } => {
+            reply.send(Err(error.clone()));
         }
         // The view an input came from is subscribed, and was told.
         _ => {}

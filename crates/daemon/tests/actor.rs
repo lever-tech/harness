@@ -193,7 +193,14 @@ fn phase(status: &Option<lh_core::status::Status>) -> String {
 
 fn read(actor: &mut Actor<Notes>, from: u64, limit: usize) -> Vec<String> {
     let (reply, records) = channel();
-    actor.deliver(Mail::Read { from, limit, reply }, now(0));
+    actor.deliver(
+        Mail::Read {
+            from,
+            limit,
+            reply: reply.into(),
+        },
+        now(0),
+    );
 
     let records = records.recv().unwrap().unwrap();
     records.iter().map(kind).collect()
@@ -442,7 +449,14 @@ fn catch_up(actor: &mut Actor<Notes>, events: &Receiver<Event>, mirror: &mut Mir
 
     while let Some(Want::Read { from, limit }) = mirror.want(more) {
         let (reply, records) = channel();
-        actor.deliver(Mail::Read { from, limit, reply }, now(0));
+        actor.deliver(
+            Mail::Read {
+                from,
+                limit,
+                reply: reply.into(),
+            },
+            now(0),
+        );
 
         let records = records.recv().unwrap().unwrap();
         mirror.page(from, records.into_iter().map(Arc::new).collect());
