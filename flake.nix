@@ -100,6 +100,8 @@
             LH_BROWSER = "${pkgs.playwright-driver.components.chromium-headless-shell}"
               + (if pkgs.stdenv.hostPlatform.isDarwin
                 then "/chrome-headless-shell-mac-arm64/chrome-headless-shell"
+                else if system == "aarch64-linux"
+                then "/chrome-headless-shell-linux-arm64/chrome-headless-shell"
                 else "/chrome-headless-shell-linux64/chrome-headless-shell");
           };
         });
