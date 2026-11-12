@@ -168,23 +168,8 @@ pub trait Host {
     fn credential_failure(&self, error: Error) -> Error;
 }
 
-/// HTTP metadata, with no credential or native connection.
-#[derive(Clone, Default)]
-pub struct Head {
-    pub status: u16,
-    pub event_stream: bool,
-    pub retry_after: Option<u64>,
-    pub request_id: Option<String>,
-    pub affinity: Option<String>,
-}
+#[allow(clippy::pub_use)]
+pub use lh_core::wire::stream::{Head, Reply};
 /// A call's message and the reason the batch stops, or the host's reason for
 /// not starting it.
 pub type Ran = std::result::Result<(lh_core::conversation::Message, Option<Error>), String>;
-/// The engine-owned reader beneath the unchanged framing and decoder stack.
-pub trait Reply: std::io::Read {
-    fn provider_error(&self, error: Error, provider: lh_core::diagnostic::Provider) -> Error;
-    fn head(&self) -> Head;
-    fn bytes(&self) -> usize;
-    fn now(&self) -> Moment;
-    fn observe(&mut self, event: Event) -> Result<()>;
-}

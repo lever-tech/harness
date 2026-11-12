@@ -70,3 +70,5 @@ pub mod view;
 pub mod policy;
 
 pub mod diagnostic;
+
+pub mod inference;
