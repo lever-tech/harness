@@ -427,3 +427,47 @@ fn shell_timeout_and_effect_slot_bound() {
         if message.role == Role::Tool && message.result.as_ref().is_some_and(|result| result.status == lh_core::conversation::Status::Timeout))));
     peer.finish();
 }
+
+/// Sibling tool variants receive one explicit refusal instead of disappearing.
+#[test]
+fn unimplemented_tools_answer_unsupported() {
+    use lh_core::conversation::{AgentAction, AgentArguments, McpArguments};
+    use lh_session::machine::{AgentCall, McpCall, ToolRequest};
+    use std::sync::Arc;
+
+    let mut session = Session::new("http://127.0.0.1:1");
+    let requests = [
+        ToolRequest::Mcp(McpCall {
+            tool_call_id: "m".into(),
+            arguments: Arc::new(McpArguments {
+                server: "server".into(),
+                tool: None,
+                arguments: None,
+                load: None,
+                timeout: None,
+                store: None,
+            }),
+        }),
+        ToolRequest::Agent(AgentCall {
+            tool_call_id: "a".into(),
+            arguments: AgentArguments {
+                action: AgentAction::Stop {
+                    name: "child".into(),
+                },
+                store: None,
+            },
+            dispatch: None,
+        }),
+    ];
+    for request in requests {
+        let id = request.call().to_owned();
+        let back = session.actor.handle();
+        session.actor.workers().run(request, back);
+        let Mail::Input(Input::Ran { call, ran }) = session.receive() else {
+            panic!()
+        };
+        assert_eq!(call, id);
+        assert_eq!(ran.unwrap_err(), "Unsupported");
+        assert!(session.mailbox.try_recv().is_err());
+    }
+}
