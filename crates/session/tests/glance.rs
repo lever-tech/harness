@@ -1,0 +1,122 @@
+//! Checked state and view state share one fold, including rejection boundaries.
+mod common;
+use common::*;
+use lh_core::conversation::Status;
+use lh_session::{fold::State, protocol::Glance, record::Record};
+use serde_json::json;
+
+#[test]
+fn refused_records_cannot_change_the_queue_or_usage() {
+    let mut session = Session::new(auto());
+    session.prompt("task");
+    session.prompt("queued");
+
+    let mut reply = calls(&[("one", "echo hello")]);
+    reply.usage = Some(
+        serde_json::from_value(json!({
+            "prompt_tokens": 123, "completion_tokens": 10
+        }))
+        .unwrap(),
+    );
+    session.reply(reply);
+
+    let mut state = State::replay(&session.log).unwrap();
+    let before = state.glance().clone();
+    let next = state.next();
+    let measured_len = state.measured_len();
+    assert_eq!(before.queue.len(), 1);
+    assert_eq!(before.measured.unwrap().prompt_tokens, 123);
+
+    let mut attempt = session
+        .log
+        .iter()
+        .find_map(|record| match record {
+            Record::Attempt(attempt) => Some(attempt.clone()),
+            _ => None,
+        })
+        .unwrap();
+    attempt.attempt = 0;
+
+    let refused = [
+        Record::Withdrawn {
+            inputs: vec![before.queue[0].id, 999],
+        },
+        Record::Input(before.queue[0].clone()),
+        Record::Attempt(attempt),
+    ];
+    for record in refused {
+        assert!(state.apply(&record).is_err());
+        assert_eq!(state.glance(), &before);
+        assert_eq!(state.next(), next);
+        assert_eq!(state.measured_len(), measured_len);
+    }
+}
+
+#[test]
+fn every_checked_prefix_has_the_same_glance_as_a_view() {
+    let mut session = Session::new(auto());
+    session.prompt("task");
+    session.prompt("followup");
+
+    let mut reply = calls(&[("one", "echo hello")]);
+    reply.usage = Some(
+        serde_json::from_value(json!({
+            "prompt_tokens": 123, "completion_tokens": 10
+        }))
+        .unwrap(),
+    );
+    session.reply(reply);
+    session.ran("one", Status::Exited);
+    session.reply(answer("done"));
+
+    let mut state = State::default();
+    let mut view = Glance::default();
+    for record in &session.log {
+        state.apply(record).unwrap();
+        view.apply(record);
+        assert_eq!(state.glance(), &view);
+        assert_eq!(state.queue(), view.queue);
+        assert_eq!(state.usage(), &view.usage);
+        assert_eq!(state.measured(), view.measured.as_ref());
+        assert_eq!(state.turns(), view.turns);
+    }
+}
+
+#[test]
+fn replacing_the_projection_resets_the_measurement_for_owner_and_view() {
+    use lh_session::record::{Edit, EditKind, Entry};
+
+    let mut session = Session::new(auto());
+    session.prompt("task");
+    let mut reply = answer("done");
+    reply.usage = Some(
+        serde_json::from_value(json!({
+            "prompt_tokens": 123, "completion_tokens": 10
+        }))
+        .unwrap(),
+    );
+    session.reply(reply);
+
+    let source = session.machine.state().context()[0].source;
+    let replacements = [
+        Record::Frame(session.machine.state().frame().unwrap().clone()),
+        Record::Edit(Edit {
+            kind: EditKind::Manual,
+            entries: vec![Entry::Keep(source)],
+            frame: None,
+        }),
+        Record::Rewind { to: source.seq },
+    ];
+
+    for record in replacements {
+        let mut state = State::replay(&session.log).unwrap();
+        let mut view = Glance::of(&session.log);
+        assert!(state.measured().is_some());
+
+        state.apply(&record).unwrap();
+        view.apply(&record);
+        assert_eq!(state.glance(), &view);
+        assert!(view.measured.is_none());
+        assert_eq!(state.measured_len(), 0);
+    }
+}

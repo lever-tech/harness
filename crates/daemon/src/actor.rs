@@ -13,7 +13,7 @@ use lh_host::file::Directory;
 use lh_session::{
     fold::State,
     machine::{Config, Effect, Input, Live, Machine, Now, Request, ToolRequest},
-    protocol::{Event, Glance, Stream},
+    protocol::{Event, Stream},
     record::{Record, Seq},
 };
 use serde_json::Value;
@@ -93,7 +93,6 @@ pub struct Actor<W> {
     workers: W,
     inbox: Handle,
     subscribers: Vec<SyncSender<Event>>,
-    glance: Glance,
     stream: Stream,
     /// Records written but not synced yet, so not shown yet.
     written: Vec<Event>,
@@ -118,13 +117,7 @@ impl<W: Workers> Actor<W> {
         }
         log.sync()?;
 
-        let glance = Glance::of(opening);
-        Ok(Self::around(
-            Machine::new(config, state),
-            log,
-            glance,
-            workers,
-        ))
+        Ok(Self::around(Machine::new(config, state), log, workers))
     }
 
     /// A session read back from disk, brought to a point it can go on from.
@@ -137,9 +130,8 @@ impl<W: Workers> Actor<W> {
         let (log, records) = Log::open(dir)?;
         let state = State::replay(&records)?;
 
-        let glance = Glance::of(&records);
         let machine = Machine::new(config, state);
-        let (mut actor, mailbox) = Self::around(machine, log, glance, workers);
+        let (mut actor, mailbox) = Self::around(machine, log, workers);
 
         let effects = actor.machine.recover(now);
         actor.perform(effects)?;
@@ -147,7 +139,7 @@ impl<W: Workers> Actor<W> {
         Ok((actor, mailbox))
     }
 
-    fn around(machine: Machine, log: Log, glance: Glance, workers: W) -> (Self, Receiver<Mail>) {
+    fn around(machine: Machine, log: Log, workers: W) -> (Self, Receiver<Mail>) {
         let (sender, mailbox) = channel();
 
         let actor = Self {
@@ -156,7 +148,6 @@ impl<W: Workers> Actor<W> {
             workers,
             inbox: Handle(sender),
             subscribers: Vec::new(),
-            glance,
             stream: Stream::default(),
             written: Vec::new(),
             shown: Shown::of(&None),
@@ -221,7 +212,7 @@ impl<W: Workers> Actor<W> {
             Mail::Subscribe(view) => {
                 let mut events = vec![Event::Head {
                     next: self.log.len(),
-                    glance: Box::new(self.glance.clone()),
+                    glance: Box::new(self.machine.state().glance().clone()),
                     status: self.machine.status(now.at),
                 }];
 
@@ -259,7 +250,6 @@ impl<W: Workers> Actor<W> {
             match effect {
                 Effect::Append(record) => {
                     let seq = self.log.append(&record)?;
-                    self.glance.apply(&record);
                     self.stream.record(&record);
 
                     let record = Arc::from(record);
