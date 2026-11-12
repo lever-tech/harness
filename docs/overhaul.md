@@ -97,6 +97,28 @@ of truth, not the conversation.
 | I6 | todo | An evaluation harness: recorded and scripted tasks, offline where possible, small live runs on GPT-6 Luna; defaults come from it (`docs/overhaul/experiments.md`). |
 | I7 | todo | Cache economics: breakpoints, warming, what breaks the cache. |
 
+## K. The new spine (added by the user, turn 6; see `docs/overhaul/rewrite.md`)
+
+Worktree `overhaul-spine`, branch `wt/overhaul-spine`, rebased on integration. The old spine stays
+the daily driver until cutover (K6).
+
+| id | status | item |
+|----|--------|------|
+| K0 | done | Evaluation: measurements, diagnosis, options, gate. Verdict: new spine, same leaves, gated by the foundation itself. |
+| K1 | done (coordinator) | `lh-session`: records with stable sources, the fold (context, queue, turn, open calls, rewind across edits), the machine (prompt, reply, retry inside an elapsed budget, policy rules and programs, approval, shell batch, stop in every stage, steering queue, recovery of a cut log), status from the ledger. 23 tests, no thread or clock. |
+| K2 | todo (coordinator, then runtime) | `lh-daemon`: one actor per session (mailbox, machine, log writer, subscribers); workers for request, shell, consult over the host leaves; `lh run` on the new spine. |
+| K3a | todo (runtime) | The other tools in the batch: `mcp` and `agent` checks, rules and records; agent calls as ordinary calls the daemon runs. |
+| K3b | doing (compaction) | Compaction as a stage of the machine, with the H3 policy unchanged. |
+| K3c | todo | Credential renewal, media, warming, send-now, force stop. |
+| K4 | todo (coordinator, then web) | Protocol: records by sequence number, live deltas, status; the history projection clients share. |
+| K5 | todo (coordinator, then front) | `lh-view`: one tree, one menu surface, composer, key model; terminal and DOM renderers. |
+| K6 | todo | Cutover: delete the old spine, port the binary tests that still say something. |
+
+Gate so far (`rewrite.md`): 1. six of ten scenario shapes run in process (prompt, retry, ask and
+deny, no approver, cancel mid-stream, queued input); the other four need K3. 2. shown by
+`a_stop_ends_the_turn_from_every_stage`. 3. K1 is about 1,700 production lines, largest file 550.
+4. shown by `a_log_cut_anywhere_recovers_to_a_context_a_request_can_send`.
+
 ## Found along the way
 
 | id | status | item |
@@ -112,6 +134,9 @@ of truth, not the conversation.
 - D-04 Live provider runs are allowed for smoke checks. Budget 100 USD (ask before exceeding). Model: GPT-6 Luna only. Ledger below.
 - D-05 Keyboard model: explore all options; choose what is objectively best for experts and intuitive for newcomers.
 - D-06 Tauri is in scope (G2).
+- D-08 The spine is rewritten, the leaves are kept (option C of `rewrite.md`). The foundation is the experiment; its gate can still send the work back to repair in place.
+- D-09 Foundations are written by the coordinator: anything that lays a base or starts a piece from scratch. Children extend a pattern that already exists and is tested.
+- D-10 The old spine receives no new spine-shaped slices (S7, F3, F4 as specified against `front::state`). Their behaviour is specified in `design.md` and is built once, on the new one. Leaf work and finished slices are merged as before.
 - D-07 Order: evidence and research, then foundations (history, errors, phase and time model), TUI, multitasking, web and Tauri. Rework happens inside each step.
 
 ## Live-run ledger
