@@ -86,6 +86,12 @@ task("lint", seq(
 ))
 task("check", needs("fmt-check", "clippy", "test", "test-client-js", "wasm-core", "lint"))
 
+-- A pinned headless engine, separate from the fast gate and provider-free.
+task("test-browser", seq(
+  node("--test", "tests/browser/cdp.test.mjs"),
+  step(60, "nix", "develop", "--offline", ".#browser", "-c", "node", "tests/browser/run.mjs")
+))
+
 -- Slow checks. Run one only when you believe the task is finished and it is
 -- your last step, or when the user asks: they are not part of `mk check`.
 -- Linking the WebAssembly module stays out of `mk check`; its portable core's
