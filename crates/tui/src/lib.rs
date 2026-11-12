@@ -47,8 +47,6 @@ use lh_host::{
 #[cfg(test)]
 use input::Key;
 use input::{Code, Input};
-#[cfg(test)]
-use lh_core::record::Entry;
 use lh_core::{command::Command, error::Class};
 use lh_core::{
     record::Frame,
@@ -3322,25 +3320,24 @@ mod tests {
         assert!(ui.enter("/compact").contains("NothingToCompact"));
         ui.enter("alpha 3");
         ui.enter("beta");
-        // The last prompt and what followed go; the prompt holds it again.
-        let listed = "›   beta     drops 1 prompt|    alpha 3  drops 2 prompts|2/2";
+        // Every user and sendable assistant boundary remains available.
+        let listed = "›   beta reply   restores point 1|    beta         restores point 2|    alpha reply  restores point 3|    alpha 3      restores point 4|4/4";
         assert_eq!(
             ui.list("/rewind").join("|"),
             listed,
-            "newest first, each with what it drops"
+            "newest first, including assistant boundaries"
         );
         // A count is never matched against the prompts' text.
-        assert_eq!(ui.enter("/rewind 3"), "NothingToRewind");
-        ui.key("/rewind");
-        ui.press(Code::Enter);
-        let shown = ui.shown();
+        assert_eq!(ui.enter("/rewind 5"), "NothingToRewind");
+        let shown = ui.enter("/rewind 2");
         assert!(
-            shown.ends_with("rewound 1 prompt; the model no longer sees them")
-                && !shown.contains("beta reply"),
+            shown.ends_with("rewound 2 prompts; the model no longer sees them")
+                && shown.contains("beta reply"),
             "{shown}"
         );
         assert_eq!(ui.state.prompt.text, "beta");
-        assert!(log(&ui.path).contains(&json!({"type":"edit","messages":[0,1,2]})));
+        let records = log(&ui.path);
+        assert!(records.iter().any(|r| r["type"] == "rewind"));
         ui.enter("gamma");
         // Without text, `/compact` sends the built-in compaction prompt.
         let shown = ui.enter("/compact");
@@ -3615,7 +3612,12 @@ mod tests {
         ui.settled();
         assert_eq!(ui.state.prompt.text, "undelivered\nfull text");
         assert!(ui.state.activity.is_none());
-        assert!(log(&ui.path).contains(&json!({"type":"edit","messages":[0,1,2]})));
+        let records = log(&ui.path);
+        let restored = records.iter().rev().find(|r| r["type"] == "edit").unwrap();
+        assert_eq!(restored["kind"], "compaction");
+        let kept = restored["messages"].as_array().unwrap();
+        assert_eq!(kept.len(), 3);
+        assert!(kept.iter().all(|source| source["end"].as_u64().is_some()));
         ui.enter("recovered");
         let last = body(&peer.finish()[2]);
         assert!(last.contains("first") && last.contains("recovered"));
@@ -3691,7 +3693,7 @@ mod tests {
         let shown = b.shown_until(|shown| shown.lines().any(|row| row == note));
         let row = |text: &str| shown.lines().any(|row| row == text);
         assert!(
-            row("three") && row("third") && !shown.contains("fourth"),
+            row("three") && row("third") && shown.contains("fourth"),
             "{shown}"
         );
         // A log that no longer goes on from what was read is shown again.
