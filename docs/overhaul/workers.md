@@ -38,3 +38,43 @@
 - MCP/agent workers return Unsupported pending sibling integration; media/view, renewal and warming are K3.
 - Daemon-wide admission budgets, mailbox backpressure, transactional settings changes and retry
   classification/diagnostic policy belong to coordinator/next slices, not these effect-only workers.
+
+# K2r: sessions through the registry
+- Branch `wt/spine-registry`, based on spine `5d6fe62`; code HEAD `6c3b3b7`.
+- R1 `795c84b`: real `sessions::Host`, watched actor threads, retained/reaped joins;
+  saved settings restored, changed frame/settings refused; `Actor::resume` opens each log once.
+- R2 `af8ad59`: asynchronous agent send/wait/stop, parent allow-list, limit, shell and dispatch;
+  callbacks use executor capture/report/store and sync output before Ran; killed/dropped waits answer once.
+- R3 `5c2dc4b`: `LH_SPINE=1 lh run` uses Registry::run and Post::{Create,Mail,Close};
+  one LIVE_BUDGET = 32; no direct CLI actor ownership; registry closes before session joins.
+- R4 `87d9477`: cold recursive scan, life-0 reports, no links followed, 64 retained diagnostics
+  plus a full unreadable count; receiver loss stops scanning. No helper thread is started yet.
+- R5 `6c3b3b7`: startup soft descriptor limit raised to hard, capped at 10240 on macOS,
+  never lowered; hard limit unchanged. Inherited-descriptor fixture now checks the raised limit.
+- PASS: fmt and workspace clippy --all-targets -D warnings (including the final fixture change).
+- PASS: daemon 37 tests; session 68; spine binary test; descriptor leaf 2 tests.
+- New real-actor evidence: send/wait puts the child's answer in parent context, child's shell is
+  inherited, store uses the shell envelope, stopping the parent releases a wait before its child ends,
+  and disallowed profiles/unresolved loads are tool errors without launching a child.
+- Scan tests cover grandchildren, old-version logs, linked directories/logs/agents, diagnostic cap,
+  and disconnected registry. The existing two-invocation binary test still resumes complete context.
+- First scaled gate found a stale FD fixture expecting soft limit 64, got 10240; fixed its expectation
+  and reran only binary_startup_protects_inherited_descriptors: PASS.
+- Final scaled gate: FAILED in unchanged old-spine lh-tui test
+  prompts_sent_during_a_turn_join_it_and_a_cancel_returns_the_rest (lib.rs:3215): recovered-prompt
+  notice count 0, expected 1, with "the log changed; shown again"; then 8031ms > scaled 8s window.
+  Not rerun or modified: this is outside K2r ownership, not a green gate or a dismissed flake.
+- Logs: target/k2r-tests.log, target/k2r-check.log, target/k2r-check-final.log.
+- Production lines (before cfg(test), including comments/blanks): daemon/src 2917; workers 1007;
+  sessions 165; scan 128; CLI spine 199; host descriptors 48. No new production file exceeds 317.
+- Foundation edits only: actor.rs adds resume and open delegates; registry.rs exports scan;
+  agents.rs unchanged. No session/view edits. Also updated lh/tests/worker.rs for the new FD contract.
+## Remaining gaps and proposals
+- Agent send with load deliberately returns a clear tool error until resolved input addresses land.
+  Shell and agent ordinals still page the actor log; no session state is cached in workers.
+- Agent waits hold only a registry callback, not an effect-slot thread or an artifact descriptor;
+  the short preparation thread exists solely for current mailbox-based ordinal resolution.
+- Proposed foundation change: Report::read should fold a bounded record stream rather than retain
+  the entire log; cold scan uses that API unchanged. Registry mailbox/wait/held-mail budgets remain open.
+- Idle retirement is not a hard limit on busy sessions; descriptor raising is capacity, not admission.
+  MCP/media/renewal/warming, transactional settings changes and total history-scan bounds remain deferred.
