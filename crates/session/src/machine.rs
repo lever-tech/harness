@@ -14,6 +14,7 @@
 //! handled in whatever stage it arrives. A record is applied to the fold
 //! before it is handed out, so the machine never holds a fact its log lacks.
 mod batch;
+mod compact;
 mod request;
 
 use crate::{
@@ -57,9 +58,18 @@ pub struct Config {
     /// Seconds a command may take when its call names none.
     pub command_timeout_s: u32,
     pub retry: Budget,
+    /// Compact at this many input tokens; unset disables automatic summaries.
+    pub compact_threshold: Option<u64>,
+    /// Model window, including the output reservation from the frame.
+    pub context_tokens: Option<u64>,
+    pub compaction: lh_core::compaction::Policy,
+    /// Overrides the built-in summary instruction; focus always augments it.
+    pub compact_prompt: Option<String>,
 }
 
 pub enum Input {
+    /// Summarize an idle session, optionally emphasizing the user’s focus.
+    Compact { focus: Option<String> },
     /// A client or a parent sends a prompt. `key` is the sender's own number
     /// for it: the same one twice is taken once.
     Prompt {
@@ -169,9 +179,18 @@ pub enum Effect {
     /// The machine met a state it cannot explain and takes no more input.
     /// The log is whole up to the last `Append`.
     Fault(Error),
+    /// An unkeyed control was not accepted.
+    Rejected(Error),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Purpose {
+    Reply,
+    Summary,
 }
 
 pub struct Request {
+    pub purpose: Purpose,
     pub frame: Frame,
     pub messages: Vec<Arc<Message>>,
     /// From 1, within one model call.
@@ -233,6 +252,8 @@ pub struct Machine {
     /// The user stopped the turn: it ends at the first point it can.
     stopping: bool,
     requests: u64,
+    compacting: Option<compact::Compacting>,
+    summary_failed: bool,
     effects: Vec<Effect>,
     fault: Option<Error>,
 }
@@ -247,6 +268,8 @@ impl Machine {
             ledger: None,
             stopping: false,
             requests: 0,
+            compacting: None,
+            summary_failed: false,
             effects: Vec::new(),
             fault: None,
         }
@@ -322,6 +345,7 @@ impl Machine {
 
     fn dispatch(&mut self, input: Input, now: Now) -> Result<()> {
         match input {
+            Input::Compact { focus } => self.manual_compact(focus, now),
             Input::Prompt {
                 client,
                 key,
@@ -402,6 +426,11 @@ impl Machine {
     }
 
     fn begin(&mut self, now: Now) -> Result<()> {
+        self.start_turn(now)?;
+        self.step(now)
+    }
+
+    fn start_turn(&mut self, now: Now) -> Result<()> {
         let turn = self.state.turns() + 1;
 
         self.append(Record::Started {
@@ -410,8 +439,9 @@ impl Machine {
         })?;
         self.ledger = Some(Ledger::new(turn, now.at, now.wall.millis()));
         self.stopping = false;
+        self.summary_failed = false;
 
-        self.step(now)
+        Ok(())
     }
 
     /// The top of a turn's loop: what waits in the queue enters the context,
@@ -422,6 +452,9 @@ impl Machine {
         }
 
         self.deliver()?;
+        if self.should_compact() {
+            return self.start_compact(None, false, now);
+        }
         self.request(1, Default::default(), now)
     }
 
@@ -456,6 +489,7 @@ impl Machine {
             timing,
         }))?;
         self.stage = Stage::Idle;
+        self.compacting = None;
         self.stopping = false;
 
         // A turn that did not complete takes no follow-up: what waited goes
