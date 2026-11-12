@@ -4,15 +4,13 @@ use crate::{
     model::{Exchange, ModelRequest},
 };
 use lh_core::{
-    error::{Error, Fact, Result},
+    error::{Error, Result},
     event::Event,
-    json,
     time::Moment,
-    wire::{self, Decode, Wire, anthropic, chat, responses},
+    wire::{Wire, anthropic, chat, responses, stream::decode},
 };
 use std::{
-    io::{BufReader, Read},
-    time::Duration,
+    io::Read,
 };
 /// Total transport bytes; decoder output has its own smaller limits.
 pub const STREAM_LIMIT: usize = 256 * 1024 * 1024;
@@ -98,161 +96,10 @@ impl Reply for Pump<'_> {
         self.host.observe(event)
     }
 }
-fn decode<D: Decode + Default>(reply: &mut dyn Reply, started: Moment) -> Exchange {
-    let head = reply.head();
-    let retry_after = head
-        .retry_after
-        .filter(|_| matches!(head.status, 429 | 500..=599))
-        .map(Duration::from_secs);
-    let mut decoder = D::default();
-    let mut shown = (0, 0);
-    let mut timed = Timed::default();
-    let mut accounted = false;
-    let result = match (head.status, head.event_stream) {
-        (200, true) => {
-            // Reading and observing borrow one response, never the engine or owner.
-            // The framing reader invokes the callback after releasing its read.
-            let mut reader = BufReader::new(&mut *reply);
-            let result = wire::decode(&mut decoder, &mut reader, &mut |decoder, reader| {
-                let reply = &mut **reader.get_mut();
-                let now = reply.now();
-                let first = timed.any.is_none();
-                timed.saw(decoder.streamed(), now);
-                if first && timed.any.is_some() {
-                    reply.observe(Event::Generating)?;
-                }
-                show(decoder, &mut shown, now.since(started), &mut |event| {
-                    reply.observe(event)
-                })
-            });
-            // Only protocol termination plus successful trailing framing
-            // establishes billing. Rejection finality below is independent;
-            // neither it nor the model layer owns a second usage fold.
-            accounted = result.is_ok() && decoder.terminal();
-            result
-        }
-        (status, _) => {
-            let mut bytes = Vec::new();
-            let read = reply.take(8 * 1024).read_to_end(&mut bytes);
-            let error = if status == 200 {
-                Error::new("NotEventStream")
-            } else {
-                let error = Error::new("HttpStatus").with(Fact::Status(status));
-                match retry_after {
-                    Some(wait) => {
-                        error.with(Fact::Detail("retry after", format!("{}s", wait.as_secs())))
-                    }
-                    None => error,
-                }
-            };
-            let mut provider = read
-                .ok()
-                .and_then(|_| json::value(&bytes).ok())
-                .as_ref()
-                .map(lh_core::diagnostic::Provider::parse)
-                .unwrap_or_default();
-            let lower = provider
-                .message
-                .as_deref()
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            let overflow = matches!(status, 400 | 413 | 422)
-                && lower.contains("context")
-                && ["length", "window", "exceed", "too long"]
-                    .iter()
-                    .any(|word| lower.contains(word));
-            let error = if overflow {
-                Error::new("ContextTooLarge").with(Fact::Status(status))
-            } else {
-                error
-            };
-            provider.status = status;
-            provider.request_id = head.request_id.clone().or(provider.request_id);
-            Err(reply.provider_error(error, provider))
-        }
-    };
-    // A provider's observed semantic end stays final even if its terminator,
-    // trailing framing or read fails. Only that explicit decoder fact may
-    // override a framing error; successful replies still require full framing.
-    let result = match decoder.rejection() {
-        Some(error) => Err(error),
-        None => result.and_then(|()| decoder.result()),
-    };
-    let result = result.map_err(|error| {
-        if error
-            .facts()
-            .iter()
-            .any(|fact| matches!(fact, Fact::Provider(_)))
-        {
-            return error;
-        }
-        let mut provider = decoder.provider().cloned().unwrap_or_default();
-        provider.status = head.status;
-        provider.request_id = head.request_id.clone().or(provider.request_id);
-        reply.provider_error(error, provider)
-    });
-    let usage = accounted.then(|| decoder.usage().ok().flatten()).flatten();
-    let (text, thought) = decoder.shown();
-    let ms = |span: Option<(Moment, Moment)>| {
-        span.map(|(first, last)| [first.since(started), last.since(started)])
-    };
-    Exchange {
-        result,
-        usage,
-        content: text[..shown.0].into(),
-        reasoning: thought[..shown.1].into(),
-        status: head.status,
-        retry_after,
-        bytes: Reply::bytes(reply),
-        output_ms: ms(timed.any),
-        answer_ms: ms(timed.answer),
-        request_id: head.request_id,
-        affinity: head.affinity,
-    }
-}
-#[derive(Default)]
-struct Timed {
-    seen: (usize, usize),
-    any: Option<(Moment, Moment)>,
-    answer: Option<(Moment, Moment)>,
-}
-impl Timed {
-    fn saw(&mut self, (answer, reasoning): (usize, usize), now: Moment) {
-        let grow = |span: &mut Option<(Moment, Moment)>| span.get_or_insert((now, now)).1 = now;
-        if answer > self.seen.0 {
-            grow(&mut self.answer);
-        }
-        if (answer, reasoning) != self.seen {
-            grow(&mut self.any);
-        }
-        self.seen = (answer, reasoning);
-    }
-}
-fn show(
-    decoder: &impl Decode,
-    (content, reasoning): &mut (usize, usize),
-    elapsed_ms: u64,
-    emit: &mut dyn FnMut(Event) -> Result<()>,
-) -> Result<()> {
-    let (text, thought) = decoder.shown();
-    if thought.len() > *reasoning {
-        emit(Event::Reasoning {
-            content: thought[*reasoning..].into(),
-            elapsed_ms,
-        })?;
-        *reasoning = thought.len();
-    }
-    if text.len() > *content {
-        emit(Event::Text {
-            content: text[*content..].into(),
-        })?;
-        *content = text.len();
-    }
-    Ok(())
-}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lh_core::error::Fact;
 
     struct FailingReply(std::io::Cursor<Vec<u8>>);
     impl Read for FailingReply {

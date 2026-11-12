@@ -45,7 +45,7 @@ use lh_host::{
 use lh_core::{conversation::Message, record::Settings};
 use lh_core::{record::Header, record::Outcome, record::Record};
 use lh_engine::tools::{AgentCall, McpCall};
-pub(crate) use model::headers;
+pub(crate) use lh_host::inference::headers;
 use std::{
     path::{Path, PathBuf},
     sync::Arc,

@@ -14,6 +14,9 @@ pub mod anthropic;
 pub mod chat;
 pub mod responses;
 
+pub mod request;
+pub mod stream;
+
 use crate::{
     authority::Failure as AuthorityFailure,
     conversation::{Call, Message, Prompt, Replay, Role, ToolResult},
