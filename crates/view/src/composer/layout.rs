@@ -1,0 +1,182 @@
+//! The old prompt's word preflight and source-side caret seams, using display clusters.
+use lh_front::{
+    Line,
+    line::Style,
+    width::{clusters, columns},
+};
+
+pub(super) struct Row {
+    pub line: Line,
+    start: usize,
+    end: usize,
+    marks: Vec<(usize, usize, usize)>,
+}
+
+impl Row {
+    /// Begin a visual row at a whole source-cluster seam.
+    fn new(start: usize) -> Self {
+        Self {
+            line: Line(Vec::new()),
+            start,
+            end: start,
+            marks: Vec::new(),
+        }
+    }
+
+    /// Keep the byte boundary and display column of the row's current gap.
+    fn gap(&self) -> (usize, usize) {
+        (self.line.0.len(), self.marks.len())
+    }
+
+    /// Drop the gap that moved with its following word, preserving source caret positions.
+    fn cut(&mut self, (spans, marks): (usize, usize)) {
+        if let Some(mark) = self.marks.get(marks) {
+            self.end = mark.0;
+        }
+        self.line.0.truncate(spans);
+        self.marks.truncate(marks);
+    }
+
+    /// Find a source caret's column without splitting a display cluster.
+    fn column(&self, at: usize) -> usize {
+        let mut cursor = 0;
+        for &(offset, column, cells) in &self.marks {
+            if offset >= at {
+                return column;
+            }
+            cursor = column + cells;
+        }
+        cursor
+    }
+}
+
+/// Escape source controls and bidi; an unrepresentable wide cluster uses one replacement cell.
+fn shown(cluster: &str, width: usize) -> String {
+    let text = Line::new(Style::User, cluster).text();
+    if columns(&text) > width {
+        "�".into()
+    } else {
+        text
+    }
+}
+
+/// Materialize at most PROMPT_LIMIT + 1 rows and cluster marks from the bounded source.
+pub(super) fn rows(text: &str, width: usize) -> Vec<Row> {
+    let mut rows = Vec::new();
+    let mut row = Row::new(0);
+    let mut used = 0;
+    let mut gap = None;
+    let mut index = 0;
+
+    for cluster in clusters(text) {
+        let at = index;
+        index += cluster.len();
+        if cluster.ends_with('\n') {
+            rows.push(row);
+            row = Row::new(index);
+            used = 0;
+            gap = None;
+            continue;
+        }
+        let space = cluster == " ";
+        if !space && let Some(before_word) = gap.filter(|(_, marks)| *marks > 0) {
+            let mut remaining = width.saturating_sub(used);
+            let overflow = clusters(&text[at..])
+                .take_while(|part| !matches!(*part, " " | "\n" | "\r\n"))
+                .any(|part| {
+                    let cells = columns(&shown(part, width));
+                    if cells > remaining {
+                        return true;
+                    }
+                    remaining -= cells;
+                    false
+                });
+            if overflow {
+                row.cut(before_word);
+                rows.push(row);
+                row = Row::new(at);
+                used = 0;
+                gap = None;
+            }
+        }
+        let cell = shown(cluster, width);
+        let cells = columns(&cell);
+        if space {
+            if used + cells > width {
+                continue;
+            }
+            if gap.is_none() {
+                gap = Some(row.gap());
+            }
+        } else if used + cells > width && used > 0 {
+            if let Some(gap) = gap.take() {
+                row.cut(gap);
+            }
+            rows.push(row);
+            row = Row::new(at);
+            used = 0;
+        }
+        if !space {
+            gap = None;
+        }
+        row.marks.push((at, used, cells));
+        row.end = index;
+        row.line.0.push((Style::User, cell));
+        used += cells;
+    }
+    rows.push(row);
+    if used == width {
+        rows.push(Row::new(text.len()));
+    }
+    rows
+}
+
+/// Locate soft-wrap seams on the following row and keep exact-width end carets on screen.
+pub(super) fn position(rows: &[Row], at: usize, width: usize) -> (usize, usize) {
+    let mut position = (0, 0);
+    for (index, row) in rows.iter().enumerate() {
+        if row.start <= at {
+            position = (index, row.column(at));
+        }
+    }
+    if position.1 >= width {
+        if position.0 + 1 < rows.len() {
+            (position.0 + 1, 0)
+        } else {
+            (position.0, width - 1)
+        }
+    } else {
+        position
+    }
+}
+
+/// Choose the furthest caret not beyond the preferred column on the adjacent visual row.
+pub(super) fn vertical(
+    rows: &[Row],
+    row: usize,
+    column: usize,
+    down: bool,
+    width: usize,
+) -> Option<usize> {
+    let target = if down {
+        (row + 1 < rows.len()).then_some(row + 1)?
+    } else {
+        row.checked_sub(1)?
+    };
+    let row = &rows[target];
+    let mut offset = row.start;
+    for &(at, cell, _) in &row.marks {
+        if cell > column || cell >= width {
+            break;
+        }
+        offset = at;
+    }
+    let end_column = row.column(row.end);
+    let soft_seam = rows
+        .get(target + 1)
+        .is_some_and(|next| next.start == row.end);
+    if !soft_seam && end_column <= column && end_column < width {
+        offset = row.end;
+    }
+    Some(offset)
+}

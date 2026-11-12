@@ -457,3 +457,30 @@ Source-established findings are separate from hypotheses below. No runtime repro
   and the wasm32-unknown-unknown check passed. No full gate or extra target directories.
 - Production source: 2,045 lines total (183 net added); largest file is outline.rs at 546 lines.
   New live/calendar modules are 89/30 lines; paint.rs including the cached Frame is 82 lines.
+
+## V4 composer port inventory and decisions
+
+- `tui/src/edit.rs` is the external-$EDITOR conversation block format/parser: authored messages,
+  tool/result ids, attachment references, preserved provider reasoning, validation and roundtrip tests.
+  It is not the inline prompt editor. None of its conversation editing or host attachment work is ported.
+- `front/src/input.rs` holds key/paste/mouse event values. Composer uses the same core Key/Code as
+  the new keymap; decoding, paste framing, mouse input and host events remain outside this value.
+- `front/src/prompt.rs` holds the bounded buffer, caret, logical-line and whitespace-word editing,
+  sent recall/draft, recovery receipts and replay learning. Ported its line/word conventions, recall
+  semantics, adjacent deduplication and one-MiB history bound, plus its editing/recall/limit/model tests.
+  Not ported: recovery receipts, staged replay learning, external-editor handoff or manual prompt scrolling.
+- Wrapped visual motion ports the old line leaf's word preflight and source caret seams, using the
+  existing width::clusters policy. Undo/redo, coalesced typing, directional kill/yank and sticky visual
+  columns are requested additions: the old Prompt has no undo or yank implementation to reuse.
+- Each prompt is limited to PROMPT_LIMIT. set/paste return Refused::PromptLimit atomically; key returns
+  handled/not-handled, with refusal() exposing a refused insertion. No over-limit recalled-buffer exception.
+- Recall and combined undo/redo are each capped at 128 entries and one MiB. New typing after undo
+  drops redo; any non-typing edit/motion separates typing runs, without time windows or a clock.
+- Per the paste contract, LF stays and other control characters (including Tab and CR) are dropped.
+  This differs from old clean(), which kept tabs and converted lone CR to LF; a missed Tab key still edits.
+- Vertical motion uses the last lay width; before the first lay it uses explicit lines only. Home/End
+  retain logical-line meaning. A zero-sized viewport has no drawable cursor; exact-width end carets get
+  a following empty row. A cluster too wide for a one-cell viewport paints as one replacement glyph,
+  never changing or splitting the source. Controls/bidi in restored text are escaped for painting.
+- Segmentation reuses the existing pinned terminal display-cluster policy, not a new full UAX #29
+  implementation. Full Unicode segmentation beyond that policy remains a leaf-level gap.
