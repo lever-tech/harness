@@ -1,0 +1,14 @@
+[package]
+name = "lh-view"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "What a person sees of a session and does to it, as values: one outline, one menu, one composer, for a terminal and for a page"
+
+[lib]
+doctest = false
+
+[dependencies]
+
+[lints]
+workspace = true
