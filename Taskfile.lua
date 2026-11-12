@@ -86,6 +86,9 @@ task("lint", seq(
 ))
 task("check", needs("fmt-check", "clippy", "test", "test-client-js", "wasm-core", "lint"))
 
+-- Builds an unsigned macOS qualification shell; no GUI enters the gate.
+task("desktop-attach", nix("build", ".#desktop-attach", "--no-link", "--print-out-paths"))
+
 -- A pinned headless engine, separate from the fast gate and provider-free.
 task("test-browser", seq(
   node("--test", "tests/browser/cdp.test.mjs"),

@@ -108,6 +108,8 @@
       # it.
       packages = forAll (system: {
         default = lh system false;
+      } // (pkgsFor system).lib.optionalAttrs (pkgsFor system).stdenv.hostPlatform.isDarwin {
+        desktop-attach = import ./desktop/attach.nix { pkgs = pkgsFor system; };
       });
 
       # Checks are derivations: content-hashed and cached in the store.
