@@ -16,3 +16,5 @@ pub mod log;
 pub mod open;
 pub mod registry;
 pub mod workers;
+
+pub mod sessions;
