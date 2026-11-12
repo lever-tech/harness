@@ -39,7 +39,7 @@ impl Drop for Running {
     /// Stops work before closing the actor, also on a broken output pipe.
     fn drop(&mut self) {
         self.handle.send(Input::Stop);
-        self.handle.mail(Mail::Close);
+        let _ = self.handle.mail(Mail::Close);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -109,7 +109,7 @@ pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8
     let client = lh_core::digest::hex(&identity);
     let handle = actor.handle();
     let (subscriber, events) = mpsc::sync_channel(256);
-    handle.mail(Mail::Subscribe(subscriber));
+    let _ = handle.mail(Mail::Subscribe(subscriber));
     let worker_clock = clock.clone();
     let thread = std::thread::Builder::new()
         .name("session".into())
