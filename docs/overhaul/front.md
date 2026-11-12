@@ -484,3 +484,13 @@ Source-established findings are separate from hypotheses below. No runtime repro
   never changing or splitting the source. Controls/bidi in restored text are escaped for painting.
 - Segmentation reuses the existing pinned terminal display-cluster policy, not a new full UAX #29
   implementation. Full Unicode segmentation beyond that policy remains a leaf-level gap.
+- V4b lives in the new `composer_paint` module because existing paint.rs is outside this slice's
+  new-files-only boundary. It paints one border plus the requested prompt rows, translating the caret
+  by exactly one row. Caller spans keep their styles; the right badge has priority, then left ellipsis,
+  and finally right clipping when even the right badge cannot fit. No prompt marker or teaching text.
+- Adapters still own keymap dispatch, bracketed-paste decoding and assembling this composer frame with
+  the history/status surfaces. This slice adds no I/O, input routing replacement or existing-file wiring.
+- V4 final checks: fmt check, lh-view all-target clippy `-D warnings`, all 70 lh-view tests,
+  and wasm32-unknown-unknown passed offline. No extra target directory or full gate.
+- Production: 745 lines in the new composer/paint files, plus two module declarations; lh-view
+  totals 2,792 production lines. New files max out at composer.rs (382); existing outline.rs is 546.
