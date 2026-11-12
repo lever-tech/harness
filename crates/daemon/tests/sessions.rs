@@ -3,7 +3,7 @@ use lh_core::record::InputOrigin;
 use lh_daemon::{
     actor::Mail,
     registry::{Post, Registry},
-    sessions::{Host, Options},
+    sessions::{Host, LIVE_BUDGET, Options},
 };
 use lh_host::clock::Clock;
 use lh_session::{
@@ -35,7 +35,7 @@ impl Running {
                 ..Options::default()
             },
         );
-        let (registry, mailbox) = Registry::new(root.into(), host, 32);
+        let (registry, mailbox) = Registry::new(root.into(), host, LIVE_BUDGET);
         let inbox = registry.inbox();
         let thread = std::thread::spawn(move || registry.run(mailbox, || clock.moment()));
         Self {
