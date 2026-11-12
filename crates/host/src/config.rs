@@ -521,10 +521,11 @@ mod tests {
         assert_eq!(prompts(&mut cfg.prompts).map(|p| p.clone()), built);
         let cfg = config(profile(json!({"rules": []}))).unwrap();
         assert_eq!(cfg.prompts.instructions, "");
-        // An empty compaction or resume prompt fails, naming its field.
-        for field in ["compact"] {
-            fails(config(profile(json!({field: []}))), "InvalidPrompt", field);
-        }
+        fails(
+            config(profile(json!({"compact": []}))),
+            "InvalidPrompt",
+            "compact",
+        );
         let other = profile(json!({"tool_descriptions": {"other": "a.md"}}));
         assert_eq!(error(other), "InvalidYaml");
     }

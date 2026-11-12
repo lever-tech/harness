@@ -895,11 +895,9 @@ mod tests {
         for text in ["queued in the same turn", "queued\nmultiline input"] {
             append(&mut bytes, user(text));
         }
-        for prompt in [Prompt::Checkpoint] {
-            let mut message = Message::text(Role::Assistant, "not typed input".into());
-            message.prompt = Some(prompt);
-            append(&mut bytes, said(message));
-        }
+        let mut message = Message::text(Role::Assistant, "not typed input".into());
+        message.prompt = Some(Prompt::Checkpoint);
+        append(&mut bytes, said(message));
         let edited = Message::text(Role::User, "history edit, not a Message record".into());
         let messages = vec![lh_core::record::Entry::New(Box::new(edited))];
         append(
