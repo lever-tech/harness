@@ -44,8 +44,7 @@ pub(super) fn report(
             Event::Compacting => live.append(Kind::State {
                 name: Phase::Compacting,
             }),
-            Event::Compacted { removed, failure } => live.append(Kind::Compacted {
-                removed: *removed,
+            Event::Compacted { failure } => live.append(Kind::Compacted {
                 failure: failure.clone(),
             }),
             Event::Text { content } => live.append(Kind::Delta {

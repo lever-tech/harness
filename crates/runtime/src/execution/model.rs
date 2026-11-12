@@ -1010,16 +1010,16 @@ mod tests {
             let messages =
                 |turn: &Turn<'_, '_, '_>| serde_json::to_value(&turn.session.history.messages);
             let before = messages(turn).unwrap();
-            let error = engine.compact(turn, run, "summarize".into()).unwrap_err();
+            let error = engine.compact(turn, run, Some("summarize")).unwrap_err();
             assert_eq!(error.name(), "HttpStatus");
             assert!(!error.to_string().contains(PRIVATE));
             assert_eq!(messages(turn).unwrap(), before);
-            engine.compact(turn, run, "summarize".into()).unwrap();
+            engine.compact(turn, run, Some("summarize")).unwrap();
             turn.record(Message::text(Role::User, "more work".into()))
                 .unwrap();
             let usage = json!({"prompt_tokens": 1, "completion_tokens": 0});
             turn.session.history.usage.last = Some(lh_core::usage::Usage::parse(&usage).unwrap());
-            engine.auto_compact(turn, run, true).unwrap();
+            engine.auto_compact(turn, run, 0).unwrap();
             engine.call(turn, run).unwrap();
         });
         let first = Some("synthetic-routing-first");

@@ -6025,8 +6025,8 @@ mod tests {
             pending: VecDeque::from([prompt(1, "same"), prompt(2, "same"), prompt(3, "later")]),
             ..State::default()
         };
-        let mut compact = user("same");
-        compact.prompt = Some(lh_core::conversation::Prompt::Compact);
+        let mut compact = Message::text(Role::Assistant, "same".into());
+        compact.prompt = Some(lh_core::conversation::Prompt::Checkpoint);
         deliver(&mut state, None, compact, end);
         let admitted = "compaction's same-text prompt was not the admitted input";
         assert!(state.initial().is_some(), "{admitted}");
@@ -6058,8 +6058,8 @@ mod tests {
             fs::write(tmp.path().join(LOG), &log).unwrap();
             log.len() as u64
         };
-        let mut resume = user("same text");
-        resume.prompt = Some(lh_core::conversation::Prompt::Resume);
+        let mut resume = Message::text(Role::Assistant, "same text".into());
+        resume.prompt = Some(lh_core::conversation::Prompt::Checkpoint);
         deliver(&mut state, None, resume, append(b"resume record\n"));
         assert_eq!(state.child.as_ref().unwrap().delivered, None);
         let cutoff = append(b"parent prompt record\n");

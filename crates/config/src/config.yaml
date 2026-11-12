@@ -90,9 +90,9 @@ profiles:
 # rules: [instructions.md]
 # Summaries never run tools; an unusable summary leaves earlier messages unchanged.
 # /compact stops unless more work is queued; automatic compaction continues.
-# The compaction prompt, and the prompt after a mid-turn compaction:
+# The base checkpoint instruction; /compact TEXT adds focus to it.
 # compact: [compact.md]
-# resume: [resume.md]
+# compaction: {tail_tokens: 20000, keep_user_tokens: 0, mask_outputs: false}
 # Each tool's description; lh adds the facts it knows, such as limits:
 # tool_descriptions: {shell: shell.md, mcp: mcp.md, agent: agent.md}
 # Mounts are host directories: `read` (the default) lets the model load them;

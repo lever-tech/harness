@@ -52,11 +52,10 @@ pub enum Kind {
         content: String,
         level: Level,
     },
-    /// The end of a compaction, with the numbers a state line cannot carry.
+    /// End the live compaction phase; successful numbers live in the Edit.
     /// `failure` is nested, not flattened: it carries its own `at`, and one
     /// object may not hold two of them.
     Compacted {
-        removed: usize,
         failure: Failure,
     },
 }
@@ -92,7 +91,7 @@ impl Kind {
                 Level::Warning => Event::Warning { content },
                 Level::Detail => Event::Note { content },
             },
-            Self::Compacted { removed, failure } => Event::Compacted { removed, failure },
+            Self::Compacted { failure } => Event::Compacted { failure },
         }
     }
 }

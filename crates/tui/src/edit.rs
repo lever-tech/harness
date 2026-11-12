@@ -5,7 +5,7 @@
 //! `arguments`, which is its text. A file block follows its user or result block: its
 //! argument is the stored file's `sha256`, or a new one's text is a path. Info is only for
 //! reading. Unchanged messages are kept exactly as they were, so the cached prefix stays.
-use lh_core::conversation::{Call, Message, Prompt, Role, Status, ToolResult};
+use lh_core::conversation::{Call, Message, Role, Status, ToolResult};
 use lh_core::media::Media;
 use lh_core::wire;
 use lh_host::client::EditEntry as Entry;
@@ -18,8 +18,6 @@ pub(crate) const LIMIT: usize = 64 * 1024 * 1024;
 enum Kind {
     System,
     User,
-    Compact,
-    Resume,
     Reasoning,
     Assistant,
     Shell,
@@ -32,11 +30,9 @@ enum Kind {
     /// own.
     Message,
 }
-const KINDS: [(&str, Kind); 13] = [
+const KINDS: [(&str, Kind); 11] = [
     ("system", Kind::System),
     ("user", Kind::User),
-    ("compact", Kind::Compact),
-    ("resume", Kind::Resume),
     ("thinking", Kind::Reasoning),
     ("assistant", Kind::Assistant),
     ("shell", Kind::Shell),
@@ -112,10 +108,12 @@ fn message_blocks(n: usize, message: &Message) -> Vec<Block> {
     blocks
 }
 fn text_blocks(n: usize, message: &Message) -> Vec<Block> {
-    if message.tool_calls.iter().any(|call| {
-        !matches!(call.function.name.as_str(), "shell" | "mcp" | "agent")
-            || call.tool(true, true, true).is_err()
-    }) {
+    if message.prompt.is_some()
+        || message.tool_calls.iter().any(|call| {
+            !matches!(call.function.name.as_str(), "shell" | "mcp" | "agent")
+                || call.tool(true, true, true).is_err()
+        })
+    {
         return vec![Block::new(
             Kind::Message,
             n,
@@ -125,14 +123,7 @@ fn text_blocks(n: usize, message: &Message) -> Vec<Block> {
     let content = message.content.as_deref().unwrap_or("");
     match message.role {
         Role::System => vec![Block::new(Kind::System, n, content)],
-        Role::User => {
-            let kind = match message.prompt {
-                Some(Prompt::Compact) => Kind::Compact,
-                Some(Prompt::Resume) => Kind::Resume,
-                None => Kind::User,
-            };
-            vec![Block::new(kind, n, content)]
-        }
+        Role::User => vec![Block::new(Kind::User, n, content)],
         Role::Tool => {
             let artifact = message.result.as_ref().and_then(|r| r.artifact.as_deref());
             vec![Block {
@@ -517,20 +508,9 @@ impl Builder<'_> {
             Kind::User if head.text.trim().is_empty() && blocks.len() == 1 => {
                 return Err(format!("line {line}: a user block needs text or a file"));
             }
-            Kind::Compact | Kind::Resume if head.text.trim().is_empty() => {
-                return Err(format!(
-                    "line {line}: a {} block needs text",
-                    head.kind.name()
-                ));
-            }
-            Kind::User | Kind::Compact | Kind::Resume => match base {
+            Kind::User => match base {
                 Some((_, message)) if unchanged => message.clone(),
                 _ => Message {
-                    prompt: match head.kind {
-                        Kind::Compact => Some(Prompt::Compact),
-                        Kind::Resume => Some(Prompt::Resume),
-                        _ => None,
-                    },
                     files: self.files(&blocks[1..], base, true)?,
                     ..Message::text(Role::User, head.text.clone())
                 },
@@ -977,18 +957,14 @@ mod tests {
         );
     }
     #[test]
-    fn compaction_prompts_keep_their_kind() {
+    fn checkpoints_roundtrip_as_authored_messages() {
         let mut messages = conversation();
-        messages[1].prompt = Some(Prompt::Compact);
+        let mut checkpoint = Message::text(Role::Assistant, "checkpoint".into());
+        checkpoint.prompt = Some(lh_core::conversation::Prompt::Checkpoint);
+        messages.push(checkpoint);
         let text = render(&messages, "");
-        assert!(text.contains(":::: compact 1\nhi\n"));
+        assert!(text.contains("\"prompt\": \"checkpoint\""));
         assert_eq!(chat(&text, &messages).unwrap().entries, None);
-        let user = made(&text.replace(":::: compact 1", ":::: user 1"), &messages, 1);
-        assert_eq!(user.prompt, None);
-        let text = "::: system 0\nbe brief\n::: user 1\nhi\n::: compact\nagain\n";
-        assert_eq!(made(text, &messages, 2).prompt, Some(Prompt::Compact));
-        let text = "::: system 0\nbe brief\n::: user 1\nhi\n::: resume\ngo on\n";
-        assert_eq!(made(text, &messages, 2).prompt, Some(Prompt::Resume));
     }
     #[test]
     fn mistakes_are_explained_with_their_line() {

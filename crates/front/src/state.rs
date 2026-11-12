@@ -35,11 +35,6 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Range;
 use std::time::Duration;
 
-/// Shown where a compaction prompt went; the summary follows.
-pub const COMPACTING: &str = "compaction: the reply is the summary";
-/// Shown where a resume prompt went, after a compaction cut a turn.
-pub const RESUMING: &str = "resumed after the compaction";
-
 /// `45/s`, tokens per second, when known; `~` when measured.
 pub fn rate(rate: Rate) -> Option<String> {
     let speed = rate.per_second()?;
@@ -2994,15 +2989,6 @@ impl Core {
         }
         match message.role {
             Role::System => {}
-            // As `:compact` shows it: a turn that starts with the note.
-            Role::User if message.prompt == Some(conversation::Prompt::Compact) => {
-                self.gap();
-                self.note(COMPACTING)
-            }
-            Role::User if message.prompt == Some(conversation::Prompt::Resume) => {
-                self.gap();
-                self.note(RESUMING)
-            }
             Role::User => self.user(message.content.as_deref().unwrap_or("")),
             Role::Assistant => {
                 let recording = std::mem::replace(&mut self.recording, true);
@@ -3194,11 +3180,13 @@ impl Core {
                     self.model_activity = Some(ModelActivity::Generating);
                 }
             }
+            Event::Text { .. } if self.compacting => {}
             Event::Text { content } => {
                 self.activity = Some(self.working());
                 self.streamed = true;
                 self.stream(Style::Plain, &content);
             }
+            Event::Reasoning { .. } if self.compacting => {}
             Event::Reasoning { .. } => self.think(),
             // The terminal shows command effects on its status line.
             Event::Note { content } => self.note(&content),
@@ -3217,17 +3205,14 @@ impl Core {
                 self.flush();
                 self.compacting = true;
                 self.activity = Some(self.working());
-                self.note(COMPACTING);
             }
-            Event::Compacted { removed, failure } => {
+            Event::Compacted { failure } => {
                 self.flush();
                 self.compacting = false;
                 self.activity = Some(self.working());
                 match failure.error {
                     None => {
                         self.usage.last = None;
-                        let messages = plural(removed, "message");
-                        self.note(&format!("compacted: {messages} removed"));
                     }
                     Some(error) => {
                         self.alert(&format!("compaction failed: {error}"));
@@ -3243,8 +3228,18 @@ impl Core {
     /// fold usage the same way, so a resumed session shows its times, speed,
     /// and cost.
     pub fn record_event(&mut self, record: Record, now: Moment) {
-        if let Some(record) = lh_core::wire::Recorded::from_record(&record) {
-            self.display_record(record, now);
+        if let Some(display) = lh_core::wire::Recorded::from_record(&record) {
+            self.display_record(display, now);
+        }
+        if let Record::Edit { messages, .. } = &record {
+            for entry in messages {
+                if let lh_core::record::Entry::New(message) = entry
+                    && message.role != Role::System
+                {
+                    let message = lh_core::wire::RecordedMessage::from(&**message).into_owned();
+                    self.display_record(lh_core::wire::Recorded::Message { message }, now);
+                }
+            }
         }
     }
     pub fn display_record(&mut self, record: lh_core::wire::Recorded, now: Moment) {
@@ -3333,13 +3328,19 @@ impl Core {
                 self.flush();
                 self.calls.clear();
                 self.usage.last = None;
-                self.note(match record {
+                let label = match record {
                     lh_core::wire::Recorded::Edit {
                         kind: lh_core::record::EditKind::Compaction,
-                    } => "compacted",
-                    lh_core::wire::Recorded::Rewind { .. } => "rewound",
-                    _ => "context edit",
-                });
+                        tokens: Some([before, after]),
+                    } => format!("compacted · {before} → {after}"),
+                    lh_core::wire::Recorded::Edit {
+                        kind: lh_core::record::EditKind::Compaction,
+                        ..
+                    } => "compacted".into(),
+                    lh_core::wire::Recorded::Rewind { .. } => "rewound".into(),
+                    _ => "context edit".into(),
+                };
+                self.note(&label);
             }
             lh_core::wire::Recorded::Done(lh_core::wire::Done {
                 outcome,
@@ -3392,11 +3393,29 @@ impl Core {
     /// no display rank. Its end is known here; its physical start stays with
     /// the owner until queried, so zero means unknown start.
     pub fn followed_record(&mut self, record: Record, end: u64, now: Moment) {
-        if let Some(record) = lh_core::wire::Recorded::from_record(&record) {
-            self.followed_display(record, end, now);
+        if let Some(display) = lh_core::wire::Recorded::from_record(&record) {
+            self.followed_at(display, end, 0, now);
+        }
+        if let Record::Edit { messages, .. } = record {
+            for (slot, entry) in messages.into_iter().enumerate() {
+                if let lh_core::record::Entry::New(message) = entry
+                    && message.role != Role::System
+                {
+                    let message = lh_core::wire::RecordedMessage::from(&*message).into_owned();
+                    self.followed_at(
+                        lh_core::wire::Recorded::Message { message },
+                        end,
+                        slot as u64,
+                        now,
+                    );
+                }
+            }
         }
     }
     pub fn followed_display(&mut self, record: lh_core::wire::Recorded, end: u64, now: Moment) {
+        self.followed_at(record, end, 0, now);
+    }
+    fn followed_at(&mut self, record: lh_core::wire::Recorded, end: u64, slot: u64, now: Moment) {
         self.release_text_replay();
         self.text_target = None;
         if self.display.is_some() {
@@ -3406,6 +3425,7 @@ impl Core {
                 part: 0,
                 source: lh_core::projection::Source {
                     end,
+                    slot,
                     ..Default::default()
                 },
             });

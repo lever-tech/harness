@@ -83,10 +83,26 @@ impl Engine {
     /// takes no reply to continue, so there a retry drops that text. A failure
     /// of the request itself marks the run's `request_failed`.
     pub fn call(&self, host: &mut dyn Host, run: &mut Run) -> Result<ModelResult> {
+        self.call_context(host, run, None)
+    }
+
+    /// Summary input is transient: it is never installed as active context,
+    /// and a broken summary stream never writes an assistant prefix.
+    pub(crate) fn call_context(
+        &self,
+        host: &mut dyn Host,
+        run: &mut Run,
+        context: Option<&[Message]>,
+    ) -> Result<ModelResult> {
         host.credential(false)?;
-        let frame = frame(host).clone();
+        let mut frame = frame(host).clone();
+        if context.is_some()
+            && let Some(model) = &self.settings.profile.compaction.summary_model
+        {
+            frame.model.clone_from(model);
+        }
         let mut body = self
-            .request(host, &frame)
+            .request(host, &frame, context)
             .inspect_err(|_| run.request_failed = true)?;
         let (mut attempt, mut retries, mut renewed) = (0, 0, false);
         loop {
@@ -125,7 +141,13 @@ impl Engine {
             // failure, transcript rejection or late cancellation: it was spent.
             // A reply that reuses an earlier call ID cannot be answered.
             let transcript = &host.history().transcript;
-            let result = result.and_then(|r| transcript.check(&r.message).map(|()| r));
+            let result = result.and_then(|r| {
+                if context.is_some() {
+                    Ok(r)
+                } else {
+                    transcript.check(&r.message).map(|()| r)
+                }
+            });
             let result = run.boundary(host, Boundary::Step).and(result);
             // Every failure after the reply began names the request.
             let result = match &request_id {
@@ -159,6 +181,7 @@ impl Engine {
             log(
                 host,
                 Record::Attempt(Attempt {
+                    summary: context.is_some(),
                     attempt: attempt + 1,
                     http_status: status,
                     error,
@@ -200,12 +223,13 @@ impl Engine {
             let empty = error.name() == Error::EMPTY_RESPONSE;
             let dropped = (empty && (!content.is_empty() || !reasoning.is_empty()))
                 || (frame.wire == Wire::AnthropicMessages && !cancelled && !content.is_empty());
-            let keep = (retryable || cancelled)
+            let keep = context.is_none()
+                && (retryable || cancelled)
                 && !empty
                 && record_shown(host, frame.wire, content, reasoning, cancelled)?;
             if keep && delay.is_some() {
                 body = self
-                    .request(host, &frame)
+                    .request(host, &frame, context)
                     .inspect_err(|_| run.request_failed = true)?;
             }
             let Some(delay) = delay else {
@@ -228,13 +252,18 @@ impl Engine {
     }
     /// The request body for the conversation so far, its files read back,
     /// with the shell tool naming the session's shell.
-    fn request(&self, host: &mut dyn Host, frame: &Frame) -> Result<Body> {
+    fn request(
+        &self,
+        host: &mut dyn Host,
+        frame: &Frame,
+        context: Option<&[Message]>,
+    ) -> Result<Body> {
         let mut urls = host.media(&self.settings.profile.media)?;
         let placed = Frame {
             tools: lh_core::conversation::placed(&frame.tools, host.shell()),
             ..frame.clone()
         };
-        let messages = &host.history().messages;
+        let messages = context.unwrap_or(&host.history().messages);
         let warm = self.settings.file.cache_warming != Mode::Off;
         body(
             &placed,
@@ -340,8 +369,29 @@ pub fn body(
         cache_ttl: frame.cache_ttl.unwrap_or_default(),
         reasoning: reasoning(backend_host(&frame.endpoint).as_deref()),
     };
+    let messages = if messages
+        .iter()
+        .any(|message| message.prompt == Some(lh_core::conversation::Prompt::Checkpoint))
+    {
+        let mut messages = messages.to_vec();
+        for message in &mut messages {
+            if message.role == Role::Assistant
+                && message.prompt == Some(lh_core::conversation::Prompt::Checkpoint)
+            {
+                message.content = Some(format!(
+                    "{}\n\n{}",
+                    lh_core::compaction::CHECKPOINT,
+                    message.content.as_deref().unwrap_or_default()
+                ));
+                message.provider_state = None;
+            }
+        }
+        std::borrow::Cow::Owned(messages)
+    } else {
+        std::borrow::Cow::Borrowed(messages)
+    };
     let tools = frame.tools.clone();
-    let mut request = frame.wire.request(&to, tools, messages, urls, digest)?;
+    let mut request = frame.wire.request(&to, tools, &messages, urls, digest)?;
     if let (Some(extra), Some(body)) = (&frame.extra_body, request.body.as_object_mut()) {
         body.extend(extra.clone());
     }

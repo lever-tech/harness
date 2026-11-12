@@ -16,6 +16,15 @@ use std::{
 const RETRIES: usize = ::lh_config::settings::RETRY_MAX as usize;
 const WIRES: [&str; 3] = ["chat_completions", "openai_responses", "anthropic_messages"];
 
+fn checkpoint(summary: &str) -> (String, String) {
+    said(
+        "assistant",
+        &format!(
+            "Checkpoint from earlier work. Continue the user's task using this summary and the verbatim messages that follow; do not summarize again.\n\n{summary}"
+        ),
+    )
+}
+
 fn turn<'a>(config: &'a str, session: &'a str, prompt: &'a str) -> [&'a str; 8] {
     let flags = ["run", "--config", config, "--session", session, "--prompt"];
     [
@@ -1900,7 +1909,7 @@ fn returning_to_a_responses_model_restores_only_its_own_persisted_state() {
                 .replace("message-fixture", &format!("message-{name}"))
                 .replace("opaque-synthetic-reasoning", &format!("sealed-{name}"))
                 .replace("\"finished\"", &json!(format!("answer-{name}")).to_string());
-            reported(wire, &reply, 100)
+            reported(wire, &reply, 10000)
         })
         .collect();
     let (tmp, peer) = fixture(
@@ -1963,7 +1972,7 @@ fn returning_to_a_responses_model_restores_only_its_own_persisted_state() {
     }
     assert_eq!(unsent(dir), [0, 1, 1, 1]);
     for attempt in of_type(&log, "attempt") {
-        assert_eq!(attempt["usage"]["prompt_tokens"], 100);
+        assert_eq!(attempt["usage"]["prompt_tokens"], 10000);
         assert!(attempt["usage"]["cost"].is_null());
         assert!(attempt["cost_usd_estimate"].is_null(), "{attempt}");
     }
@@ -2844,12 +2853,12 @@ fn signed_thinking_goes_back_only_while_what_came_before_is_unchanged() {
 fn a_compacted_summary_does_not_send_its_thinking_back() {
     let text = |text: &str| json!({"delta":{"content":text},"finish_reason":"stop"});
     let replies = vec![
-        reported("chat_completions", &thought("one", text("first")), 100),
+        reported("chat_completions", &thought("one", text("first")), 10000),
         response(&thought("sum", text("the summary"))),
         response(&thought("three", text("second"))),
         response(&chat(None)),
     ];
-    let (tmp, peer) = fixture(replies, json!({"compact_threshold":100}));
+    let (tmp, peer) = fixture(replies, json!({"compact_threshold":10000}));
     lh_testkit::succeeded(&run_in(tmp.path()));
     let output = run_in(tmp.path());
     lh_testkit::succeeded(&output);
@@ -2861,8 +2870,8 @@ fn a_compacted_summary_does_not_send_its_thinking_back() {
     assert_eq!(signed(&requests[1]), [true]);
     // After it, the summary goes without its thinking; the reply after the
     // summary with its own.
-    assert_eq!(signed(&requests[2]), [false]);
-    assert_eq!(signed(&requests[3]), [false, true]);
+    assert_eq!(signed(&requests[2]), [false, false]);
+    assert_eq!(signed(&requests[3]), [false, false, true]);
 }
 
 /// A provider's wait after 429 or 5xx: a retry waits at least that long; a wait
@@ -2929,7 +2938,7 @@ fn model_requests_are_not_capped_by_a_step_budget() {
 
 fn answer(wire: &str, text: &str) -> Vec<u8> {
     let stream = stream(wire, None).replace("\"finished\"", &json!(text).to_string());
-    reported(wire, &stream, 100)
+    reported(wire, &stream, 1)
 }
 fn reported(wire: &str, stream: &str, prompt: u64) -> Vec<u8> {
     let chat = wire == "chat_completions";
@@ -2953,7 +2962,11 @@ fn reported(wire: &str, stream: &str, prompt: u64) -> Vec<u8> {
 /// A reply that calls `true` as call `id`, reporting 100 prompt tokens: past
 /// a threshold of 100, the turn compacts after it.
 fn work(wire: &str, id: &str) -> Vec<u8> {
-    reported(wire, &stream(wire, Some(json!([call(0, id, "true")]))), 100)
+    reported(
+        wire,
+        &stream(wire, Some(json!([call(0, id, "true")]))),
+        10000,
+    )
 }
 /// The roles and texts a request sends: on Responses, the system message is
 /// the `instructions`; on Claude, the `system`.
@@ -2993,7 +3006,7 @@ fn said(role: &str, text: &str) -> (String, String) {
     (role.into(), text.into())
 }
 fn failed_compaction(error: &str) -> String {
-    format!(r#""type":"compacted","removed":0,"error":"{error}""#)
+    format!(r#""type":"compacted","error":"{error}""#)
 }
 
 #[test]
@@ -3001,18 +3014,17 @@ fn a_threshold_compaction_extends_the_cached_request_and_keeps_only_the_summary(
     for wire in WIRES {
         let calls = json!([call(0, "call-1", "echo tool-output")]);
         let replies = vec![
-            reported(wire, &stream(wire, Some(calls)), 100),
+            reported(wire, &stream(wire, Some(calls)), 10000),
             answer(wire, "the summary"),
             answer(wire, "after the compaction"),
             answer(wire, "second answer"),
         ];
         // The config's own prompts replace the built-in ones.
-        let extra = json!({"wire":wire,"compact":["snips/compact"],"resume":["snips/resume"],"compact_threshold":100});
+        let extra = json!({"wire":wire,"compact":["snips/compact"],"compact_threshold":10000});
         let (tmp, peer) = fixture(replies, extra);
         let dir = tmp.path();
         fs::create_dir(dir.join("snips")).unwrap();
         fs::write(dir.join("snips/compact"), "Summarize.").unwrap();
-        fs::write(dir.join("snips/resume"), "Go on.").unwrap();
         // Text mode: the summary is not the answer.
         let output = lh_testkit::output(lh(dir).args(&turn("config", "./session", "first")[..7]));
         lh_testkit::succeeded(&output);
@@ -3030,9 +3042,9 @@ fn a_threshold_compaction_extends_the_cached_request_and_keeps_only_the_summary(
         // The turn goes on after the resume prompt, and the second turn
         // carries none of what the edit deleted.
         let mut expected = sent(wire, &requests[0])[..1].to_vec();
-        expected.push(said("user", "Summarize."));
-        expected.push(said("assistant", "the summary"));
-        expected.push(said("user", "Go on."));
+        expected.push(checkpoint("the summary"));
+        let prior = sent(wire, &requests[1]);
+        expected.extend_from_slice(&prior[1..prior.len() - 1]);
         assert_eq!(sent(wire, &requests[2]), expected, "{wire}");
         expected.push(said("assistant", "after the compaction"));
         expected.push(said("user", "second"));
@@ -3041,9 +3053,13 @@ fn a_threshold_compaction_extends_the_cached_request_and_keeps_only_the_summary(
         let edit = of_type(&log, "edit")[0];
         assert_eq!(edit["kind"], "compaction");
         let kept = edit["messages"].as_array().unwrap();
-        assert_eq!(kept.len(), 3);
-        assert!(kept.iter().all(|source| source["end"].as_u64().is_some()));
-        assert!(log.iter().any(|r| r["message"]["prompt"] == "compact"));
+        assert!(kept.len() >= 3);
+        assert_eq!(kept[1]["content"], "the summary");
+        assert!(kept[0]["end"].as_u64().is_some());
+        assert!(
+            log.iter()
+                .any(|r| r["type"] == "edit" && r["kind"] == "compaction")
+        );
         // The summary's thinking came after history the compaction removed,
         // so it is no longer sent, and each request after says so.
         let claude = wire == "anthropic_messages";
@@ -3053,54 +3069,50 @@ fn a_threshold_compaction_extends_the_cached_request_and_keeps_only_the_summary(
 }
 
 #[test]
-fn a_failed_compaction_changes_nothing_and_the_turn_goes_on() {
+fn a_failed_compaction_changes_nothing_and_pauses_the_turn() {
     let wire = "chat_completions";
     let calls = json!([call(0, "call-1", "echo tool-output")]);
     let replies = vec![
-        reported(wire, &stream(wire, Some(calls)), 100),
+        reported(wire, &stream(wire, Some(calls)), 10000),
         error_reply("400 Bad Request"),
         answer(wire, "after the failure"),
     ];
-    let (tmp, peer) = fixture(replies, json!({"compact_threshold":100}));
+    let (tmp, peer) = fixture(replies, json!({"compact_threshold":10000}));
     let output = run(tmp.path(), "first");
-    lh_testkit::succeeded(&output);
+    assert!(!output.status.success());
     assert_eq!(kinds(&output, "compacting"), 1);
     let compacted = stdout(&output);
     assert!(
         compacted.contains(&failed_compaction("HttpStatus")),
         "{compacted}"
     );
-    let requests = peer.finish();
-    assert_eq!(requests.len(), 3);
+    let requests = peer.stop();
+    assert_eq!(requests.len(), 2);
     // Without a `compact` snippet the built-in prompt is sent; the failure left the
     // conversation as it was.
     assert_eq!(last_sent(wire, &requests[1]), COMPACT);
-    let after = String::from_utf8_lossy(&requests[2].body).into_owned();
-    assert!(after.contains("tool-output"), "{after}");
-    assert!(!after.contains("The context is nearly full"), "{after}");
+    assert!(of_type(&log(tmp.path()), "edit").is_empty());
 }
 
 #[test]
-fn an_unusable_summary_restores_history_and_automatic_work_continues() {
+fn an_unusable_summary_preserves_history_and_pauses_automatic_work() {
     for wire in WIRES {
         let empty = stream(wire, None).replace("\"finished\"", "\" \"");
         // The empty summary is retried until no retry is left.
         let mut replies = vec![work(wire, "work")];
-        replies.extend(vec![reported(wire, &empty, 100); 1 + RETRIES]);
+        replies.extend(vec![reported(wire, &empty, 10000); 1 + RETRIES]);
         replies.push(answer(wire, "continued"));
-        let (tmp, peer) = fixture(replies, json!({"wire":wire,"compact_threshold":100}));
+        let (tmp, peer) = fixture(replies, json!({"wire":wire,"compact_threshold":10000}));
         let output = run(tmp.path(), "work");
-        lh_testkit::succeeded(&output);
+        assert!(!output.status.success());
         let stdout = stdout(&output);
         assert!(
             stdout.contains(&failed_compaction("EmptyResponse")),
             "{wire}: {stdout}"
         );
-        let mut requests = peer.finish();
-        assert_eq!(requests.len(), 3 + RETRIES);
-        requests.drain(1..2 + RETRIES);
-        assert_prefix_stable(wire, &requests);
-        assert!(!String::from_utf8_lossy(&requests[1].body).contains(COMPACT));
+        let requests = peer.stop();
+        assert_eq!(requests.len(), 2 + RETRIES);
+        assert!(of_type(&log(tmp.path()), "edit").is_empty());
     }
 }
 
@@ -3128,8 +3140,8 @@ fn a_late_summary_log_failure_stops_without_repeating_effects() {
     summary.push(json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}));
     let calls = json!([call(0, "work", "sh -c 'printf x >> counter'")]);
     let replies = [
-        reported(wire, &stream(wire, Some(calls)), 100),
-        reported(wire, &events(&summary), 100),
+        reported(wire, &stream(wire, Some(calls)), 10000),
+        reported(wire, &events(&summary), 10000),
         // Surplus replies expose an unintended automatic continuation.
         answer(wire, "recovered"),
         answer(wire, "unintended second continuation"),
@@ -3142,7 +3154,7 @@ fn a_late_summary_log_failure_stops_without_repeating_effects() {
     });
     let (tmp, _) = fixture(
         Vec::new(),
-        json!({"endpoint":peer.url,"compact_threshold":100}),
+        json!({"endpoint":peer.url,"compact_threshold":10000}),
     );
     let dir = tmp.path();
     let mut command = turned(dir, "work");
@@ -3188,8 +3200,8 @@ fn a_late_summary_log_failure_stops_without_repeating_effects() {
     let log = log(dir);
     assert_eq!(log.last().unwrap()["type"], "attempt");
     assert_eq!(of_type(&log, "attempt").len(), 2);
-    assert_eq!(log.last().unwrap()["usage"]["prompt_tokens"], 100);
-    assert!(log.iter().any(|r| r["message"]["prompt"] == "compact"));
+    assert_eq!(log.last().unwrap()["usage"]["prompt_tokens"], 10000);
+    assert!(log.iter().all(|r| r["type"] != "edit"));
     assert!(log.iter().any(|r| r["message"]["role"] == "tool"));
     assert!(
         !log.iter()
@@ -3204,15 +3216,18 @@ fn a_late_summary_log_failure_stops_without_repeating_effects() {
         failed.open && !failed.torn,
         "failed work is not persisted as Done"
     );
-    let prompt = failed.messages.last().unwrap().prompt;
-    assert_eq!(prompt, Some(lh_core::conversation::Prompt::Compact));
+    assert!(
+        failed
+            .messages
+            .iter()
+            .all(|message| message.prompt.is_none())
+    );
     assert!(!String::from_utf8_lossy(&persisted).contains("summary-that-cannot-be-logged"));
     let events: Vec<Value> = (stdout(&output).lines())
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     let compacted = events.iter().find(|e| e["type"] == "compacted");
     let compacted = compacted.expect("a failed write must end compaction activity");
-    assert_eq!(compacted["removed"], 0);
     assert_eq!(compacted["error"], "IoError");
     let detail = compacted["detail"].as_str().unwrap();
     assert!(
@@ -3235,8 +3250,8 @@ fn a_late_summary_log_failure_stops_without_repeating_effects() {
     assert_eq!(requests.len(), 3);
     assert_eq!(last_sent(wire, &requests[1]), COMPACT);
     let resumed = sent(wire, &requests[2]);
-    let expected = [said("user", COMPACT), said("user", "new work")];
-    assert_eq!(resumed[resumed.len() - 2..], expected);
+    assert_eq!(resumed.last(), Some(&said("user", "new work")));
+    assert!(!resumed.iter().any(|(_, text)| text == COMPACT));
     assert_eq!(read(dir, "counter"), b"x");
     let recovered = history();
     assert!(!recovered.open && !recovered.torn);
@@ -3251,7 +3266,7 @@ fn a_summary_retry_preserves_the_request_frame_and_attempt_accounting() {
             answer(wire, "summary after retry"),
             answer(wire, "continued"),
         ];
-        let (tmp, peer) = fixture(replies, json!({"wire":wire,"compact_threshold":100}));
+        let (tmp, peer) = fixture(replies, json!({"wire":wire,"compact_threshold":10000}));
         lh_testkit::succeeded(&run(tmp.path(), "work"));
         let requests = peer.finish();
         assert_eq!(requests.len(), 4);
@@ -3285,15 +3300,15 @@ fn a_compaction_never_executes_a_summary_tool_call() {
         }
         let replies = vec![
             work(wire, "work"),
-            reported(wire, &stream(wire, Some(json!(calls))), 100),
+            reported(wire, &stream(wire, Some(json!(calls))), 10000),
             answer(wire, "after rejection"),
             // A surplus reply lets unintended summary continuation finish,
             // so execution is diagnosed without waiting for a missing reply.
             answer(wire, "after old summary"),
         ];
-        let (tmp, peer) = fixture(replies, json!({"wire":wire,"compact_threshold":100}));
+        let (tmp, peer) = fixture(replies, json!({"wire":wire,"compact_threshold":10000}));
         let output = run(tmp.path(), "work");
-        lh_testkit::succeeded(&output);
+        assert!(!output.status.success());
         let stdout = stdout(&output);
         let ran = tmp.path().join("summary-marker").exists();
         assert!(!ran, "{wire}, asks={asks}: {stdout}");
@@ -3303,24 +3318,22 @@ fn a_compaction_never_executes_a_summary_tool_call() {
         );
         let log = log(tmp.path());
         let attempts = of_type(&log, "attempt");
-        assert_eq!(attempts.len(), 3);
-        assert!(
-            !of_type(&log, "edit").is_empty(),
-            "the prompt is rolled back"
-        );
+        assert_eq!(attempts.len(), 2);
+        assert!(of_type(&log, "edit").is_empty());
         let logged = serde_json::to_string(&log).unwrap();
         assert!(!logged.contains("summary-effect"));
         assert!(!logged.contains("summary-approval"));
         // Request accounting survives even though its unusable reply does not.
-        assert!(attempts.iter().all(|r| r["usage"]["prompt_tokens"] == 100));
+        assert!(
+            attempts
+                .iter()
+                .all(|r| r["usage"]["prompt_tokens"] == 10000)
+        );
         let mut requests = peer.stop();
-        assert_eq!(requests.len(), 3, "{wire}");
+        assert_eq!(requests.len(), 2, "{wire}");
         let summary = requests.remove(1);
         assert_eq!(last_sent(wire, &summary), COMPACT);
-        // Both requests extend the original tool-bearing frame unchanged;
-        // rollback removes only the compaction prompt, not performed work.
-        assert_prefix_stable(wire, &requests);
-        assert!(!String::from_utf8_lossy(&requests[1].body).contains("summary-effect"));
+        assert_eq!(requests.len(), 1);
     }
 }
 
@@ -3339,9 +3352,9 @@ fn a_failed_automatic_compaction_is_not_retried_in_the_same_turn() {
         // rather than waited for.
         answer(wire, "surplus"),
     ];
-    let (tmp, peer) = fixture(replies, json!({"wire":wire,"compact_threshold":100}));
+    let (tmp, peer) = fixture(replies, json!({"wire":wire,"compact_threshold":10000}));
     let output = run(tmp.path(), "work");
-    lh_testkit::succeeded(&output);
+    assert!(!output.status.success());
     let stdout = stdout(&output);
     let compactions = stdout.matches(r#""type":"compacted""#).count();
     assert_eq!(compactions, 1, "{stdout}");
@@ -3350,7 +3363,7 @@ fn a_failed_automatic_compaction_is_not_retried_in_the_same_turn() {
         .filter(|request| last_sent(wire, request) == COMPACT)
         .count();
     assert_eq!(summaries, 1);
-    assert_eq!(requests.len(), 4);
+    assert_eq!(requests.len(), 2);
 }
 fn run_at(dir: &Path, session: &str, prompt: &str, args: &[&str]) -> Output {
     lh_testkit::output(lh(dir).args(turn("config", session, prompt)).args(args))
@@ -3448,11 +3461,11 @@ fn a_chat_only_turn_compacts_at_the_next_prompt_without_losing_it() {
         // No tool call at all: each reply ends its turn, so nothing but the
         // threshold can start a compaction.
         let replies = vec![
-            reported(wire, &stream(wire, None), 100),
+            reported(wire, &stream(wire, None), 10000),
             answer(wire, "the summary"),
             answer(wire, "second answer"),
         ];
-        let (tmp, peer) = fixture(replies, json!({"wire":wire,"compact_threshold":100}));
+        let (tmp, peer) = fixture(replies, json!({"wire":wire,"compact_threshold":10000}));
         let first = run(tmp.path(), "first");
         lh_testkit::succeeded(&first);
         assert_eq!(
@@ -3475,8 +3488,9 @@ fn a_chat_only_turn_compacts_at_the_next_prompt_without_losing_it() {
         let compaction = sent(wire, &requests[1]).pop().unwrap();
         assert_eq!(compaction, said("user", COMPACT), "{wire}");
         let mut expected = sent(wire, &requests[0])[..1].to_vec();
-        expected.push(said("user", COMPACT));
-        expected.push(said("assistant", "the summary"));
+        expected.push(checkpoint("the summary"));
+        let prior = sent(wire, &requests[1]);
+        expected.extend_from_slice(&prior[1..prior.len() - 1]);
         expected.push(said("user", "second"));
         assert_eq!(sent(wire, &requests[2]), expected, "{wire}");
         let log = log(tmp.path());
@@ -3915,7 +3929,7 @@ fn automatic_compaction_keeps_a_live_child_outside_the_summary() {
     let wire = "chat_completions";
     let start = json!({"name":"w","profile":"worker","prompt":"look"});
     let lead = Peer::start(vec![
-        reported(wire, &chat(Some(json!([agent(0, "send", start)]))), 100),
+        reported(wire, &chat(Some(json!([agent(0, "send", start)]))), 10000),
         answer(wire, "the summary"),
         reported(wire, &chat(None), 1),
         reported(wire, &chat(None), 1),
@@ -3924,7 +3938,7 @@ fn automatic_compaction_keeps_a_live_child_outside_the_summary() {
     team(
         dir,
         (&lead, &worker),
-        (json!({"compact_threshold":100}), json!({})),
+        (json!({"compact_threshold":10000}), json!({})),
     );
     let mut parent = spawned(dir, "delegate");
     // Inspect when the parent needs its child's result, before releasing it.
@@ -3942,9 +3956,9 @@ fn automatic_compaction_keeps_a_live_child_outside_the_summary() {
     let at = |test: &dyn Fn(&Value) -> bool| before.iter().position(test);
     let edit =
         at(&|r| r["type"] == "edit").expect("summary finished without waiting for the child");
-    let resume = at(&|r| r["message"]["prompt"] == "resume").unwrap();
+    assert!(at(&|r| r["message"]["prompt"] == "resume").is_none());
     let wait = at(&|r| r["message"]["tool_calls"][0]["id"] == "lh-wait-1").unwrap();
-    assert!(edit < resume && resume < wait);
+    assert!(edit < wait);
     let lead = lead.finish();
     assert_eq!(lead.len(), 4);
     assert!(tool_result(&lead[3], "lh-wait-1").contains("w (worker): done"));
@@ -4940,11 +4954,11 @@ fn tracing_groups_retries_and_marks_compaction_requests() {
     let calls = chat(Some(json!([call(0, "trace-check", "printf result")])));
     let replies = vec![
         retry.to_vec(),
-        reported("chat_completions", &calls, 100),
+        reported("chat_completions", &calls, 10000),
         answer("chat_completions", "summary"),
         answer("chat_completions", "finished"),
     ];
-    let (tmp, peer) = fixture(replies, json!({"tracing":true,"compact_threshold":100}));
+    let (tmp, peer) = fixture(replies, json!({"tracing":true,"compact_threshold":10000}));
     lh_testkit::succeeded(&run(tmp.path(), "work"));
     peer.finish();
     let log = log(tmp.path());
@@ -4954,7 +4968,10 @@ fn tracing_groups_retries_and_marks_compaction_requests() {
         .map(|r| r["attempt"].as_u64().unwrap())
         .collect();
     assert_eq!(attempts, [1, 2, 1, 1]);
-    assert!(log.iter().any(|r| r["message"]["prompt"] == "compact"));
+    assert!(
+        log.iter()
+            .any(|r| r["type"] == "edit" && r["kind"] == "compaction")
+    );
     assert_eq!(of_type(&log, "trace").len(), 1);
 }
 

@@ -41,10 +41,9 @@ pub enum Event {
     Dropped,
     /// A compaction prompt was sent; the reply that follows is its summary.
     Compacting,
-    /// The end of compaction: the messages removed, or its failure. A failed
-    /// log leaves already-written messages active instead of restoring history.
+    /// End the live compaction phase. Success is the durable context node;
+    /// failure leaves the original projection unchanged.
     Compacted {
-        removed: usize,
         #[serde(flatten)]
         failure: Failure,
     },

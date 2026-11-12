@@ -336,6 +336,7 @@ impl Session {
             writer.history.check_sendable(&messages)?;
             let record = lh_core::record::Record::Edit {
                 kind: lh_core::record::EditKind::Manual,
+                tokens: None,
                 frame,
                 messages,
             };

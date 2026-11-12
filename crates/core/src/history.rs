@@ -76,6 +76,9 @@ pub struct History {
     /// Edits keep them, as they keep output numbers.
     pub outputs: HashMap<String, usize>,
     pub usage: UsageTotal,
+    /// Provider input usage and the projection length it measured. Summary
+    /// requests are billed, but never replace this context measurement.
+    usage_context: Option<(u64, usize)>,
     /// Cache-refresh billing, kept apart from inference context and speeds.
     pub warming: UsageTotal,
     pub warm_requests: usize,
@@ -534,6 +537,7 @@ impl History {
                     .push((source.end, ContextChange::Replace(self.sources.clone())));
             }
             Record::Frame(frame) => {
+                self.usage_context = None;
                 match self.messages.first_mut() {
                     Some(system) => {
                         self.archived.insert(self.sources[0], system.clone());
@@ -555,7 +559,14 @@ impl History {
                 self.started_ms = Some(at_ms);
             }
             Record::Trace(_) => self.traced = true,
-            Record::Attempt(attempt) => attempt.count(&mut self.usage),
+            Record::Attempt(attempt) => {
+                if !attempt.summary
+                    && let Some(usage) = attempt.usage
+                {
+                    self.usage_context = Some((usage.prompt_tokens, self.messages.len()));
+                }
+                attempt.count(&mut self.usage);
+            }
             Record::Warm(warm) => {
                 warm.count(&mut self.warming);
                 self.warm_requests += 1;
@@ -593,6 +604,20 @@ impl History {
             .and_then(|index| self.messages.get(index))
             .or_else(|| self.archived.get(&source))
     }
+    /// Current provider input usage plus estimated additions since it was
+    /// measured. Edits and frames invalidate the measurement, not the bill.
+    pub fn context_tokens(&self) -> u64 {
+        match self.usage_context {
+            Some((tokens, from)) => {
+                tokens.saturating_add(crate::compaction::estimate(&self.messages[from..]))
+            }
+            None => {
+                let tools = self.frame.as_ref().map_or(0, crate::compaction::overhead);
+                crate::compaction::estimate(&self.messages).saturating_add(tools)
+            }
+        }
+    }
+
     /// Entries addressing the current model context by immutable source.
     pub fn kept(&self) -> Vec<Entry> {
         self.sources.iter().copied().map(Entry::Keep).collect()
@@ -884,6 +909,7 @@ impl History {
         self.batch_source = Default::default();
         self.batch_profiles.clear();
         self.usage.last = None;
+        self.usage_context = None;
     }
     /// Retaining a factual result in authored context needs its original ID
     /// AND envelope, not a matching value attached to a different call. This
@@ -1012,6 +1038,7 @@ pub(crate) mod tests {
             history
                 .apply(Record::Edit {
                     kind: crate::record::EditKind::Compaction,
+                    tokens: None,
                     frame: None,
                     messages: vec![
                         Entry::Keep(system),
@@ -1037,6 +1064,7 @@ pub(crate) mod tests {
         history
             .apply(Record::Edit {
                 kind: crate::record::EditKind::Manual,
+                tokens: None,
                 frame: None,
                 messages: vec![Entry::Keep(system), Entry::Keep(first_user)],
             })
@@ -1100,6 +1128,7 @@ pub(crate) mod tests {
         history.commit_source(
             Record::Edit {
                 kind: crate::record::EditKind::Manual,
+                tokens: None,
                 frame: None,
                 messages: vec![Entry::Keep(history.sources[0])],
             },

@@ -69,8 +69,6 @@ pub struct Run {
     /// The last model call failed by its request: the network, the provider,
     /// or what the provider sent; not lh, its log, or a cancel.
     request_failed: bool,
-    /// A compaction failed on its own in this run: no automatic one again.
-    compaction_failed: bool,
     /// The user stopped the run while its children ran: it waits for them, and
     /// only a close or a force ends its boundaries.
     stopped: bool,

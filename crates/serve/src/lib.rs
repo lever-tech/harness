@@ -7262,7 +7262,6 @@ mod tests {
                         })],
                         Some("compacted") => vec![json!({
                             "type": "compacted",
-                            "removed": live["removed"],
                             "failure": live["failure"],
                         })],
                         _ => vec![live.clone()],

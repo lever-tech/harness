@@ -27,7 +27,6 @@ use std::{
 /// The compaction prompt and the prompt after a mid-turn compaction, each of
 /// which a field may replace: the engine's, not the configuration's.
 pub const COMPACT: &str = include_str!("prompts/compact.md");
-pub const RESUME: &str = include_str!("prompts/resume.md");
 
 /// One selected profile and the shared settings, as `lh-config` merged them
 /// from the files read here, with the host's variables beside them.
@@ -199,7 +198,6 @@ fn read_prompts(file: &File) -> Result<Prompts> {
     let prompts = Prompts {
         instructions: joined(&file.rules, "rules", INSTRUCTIONS)?,
         compact: joined(&file.compact, "compact", COMPACT)?,
-        resume: joined(&file.resume, "resume", RESUME)?,
         shell: tool(&tools.shell, SHELL)?,
         mcp: tool(&tools.mcp, MCP)?,
         agent: tool(&tools.agent, AGENT)?,
@@ -490,11 +488,10 @@ mod tests {
         assert!(report.contains(text), "{report}");
         error
     }
-    fn prompts(p: &mut Prompts) -> [&mut String; 6] {
+    fn prompts(p: &mut Prompts) -> [&mut String; 5] {
         [
             &mut p.instructions,
             &mut p.compact,
-            &mut p.resume,
             &mut p.shell,
             &mut p.mcp,
             &mut p.agent,
@@ -516,17 +513,16 @@ mod tests {
         // A tool the field leaves out keeps its built-in description, as
         // does a prompt no field names.
         assert_eq!(cfg.prompts.shell, SHELL);
-        assert_eq!(cfg.prompts.resume, RESUME);
         std::fs::remove_file(tmp.path().join("b.md")).unwrap();
         fails(Config::load(&path, None), "FileNotFound", "field `rules`");
         // Unset, every prompt is built in; a profile sets its own.
         let mut cfg = config(profile(json!({}))).unwrap();
-        let built = [INSTRUCTIONS, COMPACT, RESUME, SHELL, MCP, AGENT];
+        let built = [INSTRUCTIONS, COMPACT, SHELL, MCP, AGENT];
         assert_eq!(prompts(&mut cfg.prompts).map(|p| p.clone()), built);
         let cfg = config(profile(json!({"rules": []}))).unwrap();
         assert_eq!(cfg.prompts.instructions, "");
         // An empty compaction or resume prompt fails, naming its field.
-        for field in ["compact", "resume"] {
+        for field in ["compact"] {
             fails(config(profile(json!({field: []}))), "InvalidPrompt", field);
         }
         let other = profile(json!({"tool_descriptions": {"other": "a.md"}}));
@@ -555,7 +551,7 @@ mod tests {
     fn a_snapshot_uses_the_validated_source_and_all_resolved_prompts_without_reopening_files() {
         let (tmp, path) = dir(&profile(json!({
             "rules": ["prompt.txt"], "compact": ["prompt.txt"],
-            "resume": ["prompt.txt"], "tool_descriptions": {
+            "tool_descriptions": {
                 "shell": "prompt.txt", "mcp": "prompt.txt", "agent": "prompt.txt"
             }, "command_timeout_s": 2,
         })));
@@ -595,7 +591,7 @@ mod tests {
             snapshot.source.extend(std::iter::repeat_n(' ', pad));
             assert_eq!(snapshot.validate().is_ok(), length <= LIMIT);
         }
-        for index in 0..6 {
+        for index in 0..5 {
             for length in [PROMPT_LIMIT - 1, PROMPT_LIMIT, PROMPT_LIMIT + 1] {
                 let mut snapshot = cfg.snapshot();
                 *prompts(&mut snapshot.prompts)
@@ -605,13 +601,9 @@ mod tests {
                 assert_eq!(snapshot.validate().is_ok(), length <= PROMPT_LIMIT);
             }
         }
-        for compact in [true, false] {
+        for compact in ["", " \n"] {
             let mut snapshot = cfg.snapshot();
-            if compact {
-                snapshot.prompts.compact.clear();
-            } else {
-                snapshot.prompts.resume = " \n".into();
-            }
+            snapshot.prompts.compact = compact.into();
             assert_eq!(snapshot.validate().unwrap_err().name(), "InvalidPrompt");
         }
     }

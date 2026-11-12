@@ -514,8 +514,8 @@ pub struct Message {
     /// reads `content`, which says the same in words.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<ToolResult>,
-    /// User messages only: a prompt the harness sent from the config, not
-    /// one the user typed. Never sent.
+    /// Harness framing, never user authority. Compaction checkpoints are
+    /// assistant messages; their continuation framing is added only on wire.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<Prompt>,
     /// Tool and user messages only: files the model looks at, stored in the
@@ -526,11 +526,8 @@ pub struct Message {
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Prompt {
-    /// Asks for a summary: the assistant messages without calls that end its
-    /// turn.
-    Compact,
-    /// Goes on with the turn a compaction cut.
-    Resume,
+    /// A summary-only checkpoint, framed for continuation on the wire.
+    Checkpoint,
 }
 impl Message {
     pub fn text(role: Role, content: String) -> Self {
@@ -914,7 +911,11 @@ impl Transcript {
             _ => 0,
         };
         if (message.reasoning.is_some() && message.role != Role::Assistant)
-            || (message.prompt.is_some() && message.role != Role::User)
+            || (message.prompt.is_some()
+                && (message.role != Role::Assistant
+                    || !message.tool_calls.is_empty()
+                    || message.reasoning.is_some()
+                    || message.provider_state.is_some()))
             || (message.result.is_some() != (message.role == Role::Tool))
             || message.files.len() > files
             || !message.files.iter().all(Media::valid)

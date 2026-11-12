@@ -895,8 +895,8 @@ mod tests {
         for text in ["queued in the same turn", "queued\nmultiline input"] {
             append(&mut bytes, user(text));
         }
-        for prompt in [Prompt::Compact, Prompt::Resume] {
-            let mut message = Message::text(Role::User, "not typed input".into());
+        for prompt in [Prompt::Checkpoint] {
+            let mut message = Message::text(Role::Assistant, "not typed input".into());
             message.prompt = Some(prompt);
             append(&mut bytes, said(message));
         }
@@ -906,6 +906,7 @@ mod tests {
             &mut bytes,
             Record::Edit {
                 kind: lh_core::record::EditKind::Manual,
+                tokens: None,
                 frame: None,
                 messages,
             },
