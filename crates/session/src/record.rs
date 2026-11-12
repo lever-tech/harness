@@ -1,0 +1,231 @@
+//! The records of a session log: one JSON object per line, appended and never
+//! rewritten. A record's place in the log is its address, and every other
+//! fact about a session is derived from the records before it.
+use lh_core::{
+    argv::Argv,
+    conversation::Message,
+    record::{Attempt, Dispatch, Failure, Frame, InputOrigin, PolicyRecord, Settings, Warm},
+    status::Timing,
+};
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+/// The log format. A change bumps it; there are no converters.
+pub const VERSION: u32 = 19;
+
+/// A record's ordinal in its log. The `session` record is 0.
+pub type Seq = u64;
+
+/// Where a message of the context came from: the record that brought it into
+/// the log and, for a message an edit authored, its place among that edit's
+/// entries from 1. Stable for the log's life, whatever later records do to
+/// the context.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
+#[serde(from = "SourceForm", into = "SourceForm")]
+pub struct Source {
+    pub seq: Seq,
+    pub entry: u32,
+}
+
+impl Source {
+    /// The message a `message` record carries.
+    pub fn record(seq: Seq) -> Self {
+        Self { seq, entry: 0 }
+    }
+}
+
+/// A plain record's source is its number; an authored message's is a pair.
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+enum SourceForm {
+    Record(Seq),
+    Authored(Seq, u32),
+}
+
+impl From<SourceForm> for Source {
+    fn from(form: SourceForm) -> Self {
+        match form {
+            SourceForm::Record(seq) => Self { seq, entry: 0 },
+            SourceForm::Authored(seq, entry) => Self { seq, entry },
+        }
+    }
+}
+
+impl From<Source> for SourceForm {
+    fn from(source: Source) -> Self {
+        match source.entry {
+            0 => Self::Record(source.seq),
+            entry => Self::Authored(source.seq, entry),
+        }
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Record {
+    /// The first record, and only the first.
+    Session(Header),
+    /// Where requests go and what they carry besides the messages.
+    Frame(Frame),
+    /// The name, profile, effort and shell later turns run with.
+    Settings(Settings),
+    /// A prompt taken from a client or a parent. It is durable before its
+    /// sender hears of it, and waits in the queue for a turn.
+    Input(Accepted),
+    /// Queued prompts given back unused: their senders hold the text again.
+    Withdrawn { inputs: Vec<u64> },
+    /// A turn begins.
+    Started { turn: u64, at_ms: u64 },
+    /// A message enters the context. `input` names the queued prompt a user
+    /// message consumes.
+    Message {
+        message: Box<Message>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input: Option<u64>,
+    },
+    /// One exchange with the model, as facts: never content or a credential.
+    Attempt(Attempt),
+    /// The decision for one call, written before the call has any effect.
+    Policy(PolicyRecord),
+    /// A new context made of kept and authored messages. The history keeps
+    /// every message it leaves out.
+    Edit(Edit),
+    /// The context is again what it was after record `to`. Nothing is undone
+    /// and nothing is replayed: the span between stays in the history.
+    Rewind { to: Seq },
+    /// An `agent` call addressed the child `name`.
+    Child {
+        name: String,
+        profile: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dispatch: Option<Dispatch>,
+    },
+    /// A billed cache refresh. Never part of the context.
+    Warm(Warm),
+    /// A turn ended.
+    Done(Done),
+}
+
+impl fmt::Debug for Record {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match serde_json::to_string(self) {
+            Ok(line) => f.write_str(&line),
+            Err(_) => f.write_str("<unprintable record>"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Header {
+    pub version: u32,
+    /// What commands run through, until a `settings` record names another.
+    pub shell: Argv,
+    pub created_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Accepted {
+    /// The session's own number for it, from 1.
+    pub id: u64,
+    /// Who sent it and their number for it. A sender's numbers only grow, so
+    /// a prompt sent twice over a bad connection is taken once.
+    pub client: String,
+    pub key: u64,
+    pub text: String,
+    pub at_ms: u64,
+    #[serde(default, skip_serializing_if = "InputOrigin::is_view")]
+    pub origin: InputOrigin,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EditKind {
+    /// The harness summarized the context to make room.
+    Compaction,
+    /// The user rewrote it.
+    Manual,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Edit {
+    pub kind: EditKind,
+    pub entries: Vec<Entry>,
+    /// The frame that goes with the new context, when the edit changes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame: Option<Frame>,
+}
+
+/// One message of an edited context: one the log already holds, named by its
+/// source, or a new one.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum Entry {
+    Keep(Source),
+    New(Box<Message>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Completed,
+    /// A call needs an approval nobody was there to give.
+    ApprovalRequired,
+    /// The user stopped it.
+    Cancelled,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Done {
+    pub turn: u64,
+    pub outcome: Outcome,
+    /// What failed, for `failed` only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<Failure>,
+    /// Every millisecond of the turn, in exactly one phase.
+    pub timing: Timing,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn written(record: &Record) -> Value {
+        serde_json::to_value(record).unwrap()
+    }
+
+    #[test]
+    fn a_source_is_a_number_or_a_pair() {
+        let plain = json!({"type": "rewind", "to": 7});
+        let record: Record = serde_json::from_value(plain.clone()).unwrap();
+        assert_eq!(written(&record), plain);
+
+        let edit = json!({
+            "type": "edit",
+            "kind": "compaction",
+            "entries": [3, [5, 2], {"role": "user", "content": "summary"}],
+        });
+        let record: Record = serde_json::from_value(edit.clone()).unwrap();
+        assert_eq!(written(&record), edit);
+
+        let Record::Edit(edit) = record else {
+            panic!("an edit");
+        };
+        assert_eq!(edit.entries[0], Entry::Keep(Source::record(3)));
+        assert_eq!(edit.entries[1], Entry::Keep(Source { seq: 5, entry: 2 }));
+    }
+
+    #[test]
+    fn an_unknown_field_or_type_is_refused() {
+        let extra = json!({"type": "started", "turn": 1, "at_ms": 2, "more": true});
+        assert!(serde_json::from_value::<Record>(extra).is_err());
+
+        let unknown = json!({"type": "resumed"});
+        assert!(serde_json::from_value::<Record>(unknown).is_err());
+    }
+}

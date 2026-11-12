@@ -209,6 +209,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lh-session"
+version = "0.0.0"
+dependencies = [
+ "lh-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "lh-testkit"
 version = "0.0.0"
 dependencies = [
