@@ -37,6 +37,7 @@ use lh_core::{
     usage::Usage,
     wire::ModelResult,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
 
@@ -117,7 +118,8 @@ pub enum Input {
     Tick,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "type", content = "text", rename_all = "snake_case")]
 pub enum Delta {
     Reasoning(String),
     Text(String),
@@ -230,7 +232,8 @@ pub struct AgentCall {
     pub dispatch: Option<Dispatch>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum Live {
     Delta(Delta),
     /// Text a broken reply showed is not kept: the retry starts over.

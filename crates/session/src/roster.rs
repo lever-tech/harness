@@ -5,10 +5,11 @@
 //! page and the phone agree on what comes first.
 use crate::record::{Outcome, Seq};
 use lh_core::{status::Phase, usage::UsageTotal};
+use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 
 /// How a session's last turn ended.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Ended {
     /// The `done` record.
     pub seq: Seq,
@@ -31,7 +32,7 @@ pub enum Attention {
 }
 
 /// One session in the list.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct Brief {
     /// `ROOT`, or `PARENT/NAME` for a child.
     pub id: String,
