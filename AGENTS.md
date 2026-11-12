@@ -17,3 +17,13 @@
 - The far side of `shell` may be remote and not UNIX, and holds none of the host's files. What lh already holds reaches the model without a process.
 - Before adding a mechanism, name the measured gain it buys (data kept out of context, definitions on demand, fewer round trips) and its cost. Deferred until a need is measured: writable mounts, named launchers, a directory as tar, calls as data.
 - Other harnesses' sources, when present: `~/.cache/harness-refs/{pi,opencode,codex,deepseek-harness}`.
+
+## Interface
+
+- No perpetual teaching. The interface never spends permanent or recurring space on how to operate it: no line that repeats a key or a command the user learns in the first few uses (`press enter again to send the queue`). Operation is learned on demand, from one place that shows the effective bindings (help, palette). What may appear unasked is state and consequence: what is happening, what a destructive or consent-giving action will do, what was lost or is uncertain. The test: does the line still inform on the user's thousandth day? If not, it belongs in help.
+- History holds what was said and done. Lifecycle chatter goes nowhere, transient feedback goes to the status line and expires.
+- A client renders what the runtime states. It does not invent a phase, a clock or a history.
+
+## Style
+
+- Code reads top to bottom: blank lines between logical steps, one thing per line, a long chain broken over lines. No dense one-liners.
