@@ -12,6 +12,7 @@
 
 pub mod command;
 pub mod composer;
+pub mod composer_paint;
 pub mod keys;
 pub mod outline;
 pub mod page;

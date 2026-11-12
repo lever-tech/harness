@@ -1,0 +1,107 @@
+//! Composer border badges are spans, not parsed strings, and never displace the caret.
+use lh_front::{Line, line::Style, width::columns};
+use lh_view::{
+    composer::Composer,
+    composer_paint::{Painted, paint},
+};
+
+/// Preserve all row boundaries when comparing a painted frame.
+fn words(frame: &Painted) -> Vec<String> {
+    frame.lines.iter().map(Line::text).collect()
+}
+
+/// Wide and narrow frame snapshots include the border, body, padding and cursor translation.
+#[test]
+fn snapshots_at_two_widths() {
+    let left = Line::new(Style::Accent, "session name");
+    let right = Line::new(Style::Name, "14:32");
+    let mut editor = Composer::new();
+    editor.set("hello 世界\nnext".into()).unwrap();
+    let wide = paint(&editor.lay(40, 3), 40, 3, &left, &right);
+    assert_eq!(
+        words(&wide),
+        [
+            "session name───────────────────────14:32",
+            "hello 世界",
+            "next",
+            "",
+        ]
+    );
+    assert_eq!(wide.cursor, Some((2, 4)));
+    let narrow = paint(&editor.lay(12, 3), 12, 3, &left, &right);
+    assert_eq!(words(&narrow), ["sessi…─14:32", "hello 世界", "next", ""]);
+    assert_eq!(narrow.cursor, Some((2, 4)));
+    assert_eq!(narrow.lines[0].0[0], (Style::Accent, "sessi".into()));
+    assert_eq!(
+        narrow.lines[0].0.last().unwrap(),
+        &(Style::Name, "14:32".into())
+    );
+}
+
+/// The border clips left first, retains whole wide/combining clusters and favors the right badge.
+#[test]
+fn badge_priority_and_clusters() {
+    let mut editor = Composer::new();
+    let left = Line::new(Style::Bold, "世界e\u{301} abc");
+    let right = Line::new(Style::Accent, "R");
+    let frame = paint(&editor.lay(7, 1), 7, 1, &left, &right);
+    assert_eq!(words(&frame), ["世界…─R", ""]);
+    assert_eq!(frame.cursor, Some((1, 0)));
+
+    let frame = paint(
+        &editor.lay(2, 1),
+        2,
+        1,
+        &left,
+        &Line::new(Style::Name, "right"),
+    );
+    assert_eq!(frame.lines[0].text(), "ri");
+    let frame = paint(&editor.lay(1, 1), 1, 1, &left, &Line(Vec::new()));
+    assert_eq!(frame.lines[0].text(), "…");
+}
+
+/// Empty badges are a plain border; zero rows or zero columns have no drawable caret.
+#[test]
+fn empty_and_zero_geometry() {
+    let mut editor = Composer::new();
+    let empty = Line(Vec::new());
+    for (width, rows, expected, cursor) in [
+        (4, 2, vec!["────", "", ""], Some((1, 0))),
+        (4, 0, vec!["────"], None),
+        (0, 2, vec!["", "", ""], None),
+        (0, 0, vec![""], None),
+    ] {
+        let frame = paint(&editor.lay(width, rows), width, rows, &empty, &empty);
+        assert_eq!(words(&frame), expected);
+        assert_eq!(frame.cursor, cursor);
+    }
+}
+
+/// The scrolled viewport's cursor is offset by exactly the border, not the hidden source rows.
+#[test]
+fn scrolled_cursor_and_width_bounds() {
+    let mut editor = Composer::new();
+    editor.set("one\ntwo\nthree\nfour".into()).unwrap();
+    let left = Line::new(Style::Accent, "👩\u{200d}💻 session");
+    let right = Line::new(Style::Secondary, "世界");
+    let laid = editor.lay(12, 2);
+    assert_eq!(laid.scroll, 2);
+    let frame = paint(&laid, 12, 2, &left, &right);
+    assert_eq!(frame.cursor, Some((2, 4)));
+    assert_eq!(&words(&frame)[1..], ["three", "four"]);
+
+    for width in 0..=40 {
+        let frame = paint(&editor.lay(width, 2), width, 2, &left, &right);
+        assert_eq!(frame.lines.len(), 3);
+        assert!(
+            frame
+                .lines
+                .iter()
+                .all(|line| columns(&line.text()) <= usize::from(width))
+        );
+        if let Some((row, column)) = frame.cursor {
+            assert!((1..=2).contains(&row));
+            assert!(column < width);
+        }
+    }
+}
