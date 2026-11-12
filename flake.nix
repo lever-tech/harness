@@ -3,7 +3,7 @@
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/31ecbaca1bdefa45dffc409f0250bd8039ea0010";
 
-  outputs = { nixpkgs, ... }:
+  outputs = { self, nixpkgs, ... }:
     let
       systems = [ "aarch64-darwin" "x86_64-darwin" "aarch64-linux" "x86_64-linux" ];
       forAll = nixpkgs.lib.genAttrs systems;
@@ -93,6 +93,14 @@
               pkgs.rustc pkgs.cargo pkgs.rustfmt pkgs.clippy pkgs.gitMinimal
               pkgs.cacert pkgs.nodejs pkgs.lld.out pkgs.coreutils pkgs.binaryen
             ];
+          };
+        } // pkgs.lib.optionalAttrs (system != "x86_64-darwin") {
+          browser = pkgs.mkShell {
+            inputsFrom = [ self.devShells.${system}.default ];
+            LH_BROWSER = "${pkgs.playwright-driver.components.chromium-headless-shell}"
+              + (if pkgs.stdenv.hostPlatform.isDarwin
+                then "/chrome-headless-shell-mac-arm64/chrome-headless-shell"
+                else "/chrome-headless-shell-linux64/chrome-headless-shell");
           };
         });
 

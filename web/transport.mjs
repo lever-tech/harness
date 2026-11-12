@@ -174,7 +174,8 @@ class Transport {
       }
     }
     try {
-      return await this.fetch(path, {
+      const fetch = this.fetch;
+      return await fetch(path, {
         ...options,
         signal,
         headers: asset ? {} : this.headers(options),
