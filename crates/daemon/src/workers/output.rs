@@ -20,25 +20,73 @@ pub(super) fn text(
     started: Moment,
     given: std::result::Result<String, String>,
 ) -> Result<Message> {
-    let dir = Directory::open(&settings.directory)?;
-    let artifact = conversation::artifact(number);
-    let mut output = dir.file(&artifact, Open::New)?;
+    let capture = Capture::new(
+        settings,
+        number,
+        id,
+        store,
+        settings.config.file.command_timeout_s.0,
+        started,
+    )?;
     let (code, text) = match given {
         Ok(text) => (0, text),
         Err(error) => (1, error),
     };
     let end = (Status::Exited, None, Some(ExitStatus::from_raw(code << 8)));
-    let keep = settings.config.profile.command_output_bytes.0 as usize;
-    let mut run = executor::capture(&mut output, end, text.as_bytes(), keep)?;
-    run.elapsed_ms = settings.clock.since_moment(started);
-    file::sync(&output)?;
-    dir.sync()?;
-    let (result, text) = run.report(
-        (store, settings.config.file.command_timeout_s.0),
-        number,
-        None,
-    );
-    Ok(Message::tool(id, result, text))
+    capture.finish(end, text.as_bytes(), None)
+}
+
+/// A non-streaming effect's output, opened before the effect and synced before publication.
+pub(super) struct Capture<'a> {
+    settings: &'a Settings,
+    dir: Directory,
+    file: std::fs::File,
+    number: usize,
+    id: String,
+    store: Option<String>,
+    timeout: u32,
+    started: Moment,
+}
+
+impl<'a> Capture<'a> {
+    /// Reserves this call's one artifact before issuing its effect.
+    pub(super) fn new(
+        settings: &'a Settings,
+        number: usize,
+        id: String,
+        store: Option<&str>,
+        timeout: u32,
+        started: Moment,
+    ) -> Result<Self> {
+        let dir = Directory::open(&settings.directory)?;
+        let file = dir.file(&conversation::artifact(number), Open::New)?;
+        Ok(Self {
+            settings,
+            dir,
+            file,
+            number,
+            id,
+            store: store.map(str::to_owned),
+            timeout,
+            started,
+        })
+    }
+
+    /// Uses exactly the executor's capture limit, envelope, truncation and store rendering.
+    pub(super) fn finish(
+        mut self,
+        end: (Status, Option<&'static str>, Option<ExitStatus>),
+        bytes: &[u8],
+        note: Option<&str>,
+    ) -> Result<Message> {
+        let keep = self.settings.config.profile.command_output_bytes.0 as usize;
+        let mut run = executor::capture(&mut self.file, end, bytes, keep)?;
+        run.elapsed_ms = self.settings.clock.since_moment(self.started);
+        file::sync(&self.file)?;
+        self.dir.sync()?;
+        let (result, text) = run.report((self.store.as_deref(), self.timeout), self.number, note);
+        Ok(Message::tool(self.id, result, text))
+    }
 }
 
 /// Opens only a fold-resolved output/attachment or a readable mounted file.

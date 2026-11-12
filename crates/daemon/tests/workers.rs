@@ -428,9 +428,9 @@ fn shell_timeout_and_effect_slot_bound() {
     peer.finish();
 }
 
-/// Sibling tool variants receive one explicit refusal instead of disappearing.
+/// A direct worker call still cannot start a server the profile does not offer.
 #[test]
-fn unimplemented_tools_answer_unsupported() {
+fn unoffered_mcp_server_is_refused_without_starting() {
     use lh_core::conversation::McpArguments;
     use lh_session::machine::{McpCall, ToolRequest};
     use std::sync::Arc;
@@ -464,7 +464,10 @@ fn unimplemented_tools_answer_unsupported() {
             panic!()
         };
         assert_eq!(call, id);
-        assert_eq!(ran.unwrap_err(), "Unsupported");
+        assert!(
+            ran.unwrap_err()
+                .contains("unknown server \"server\"; none is available now")
+        );
         assert!(session.mailbox.try_recv().is_err());
     }
 }

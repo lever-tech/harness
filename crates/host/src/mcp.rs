@@ -279,6 +279,8 @@ struct Server {
     changed: bool,
     /// Its stderr goes to its log in the session directory.
     logged: bool,
+    stderr_done: Option<Receiver<io::Result<()>>>,
+    stderr_error: Option<String>,
     clock: Clock,
 }
 impl Server {
@@ -291,6 +293,17 @@ impl Server {
         if let Some(stop) = stopped(clock, until) {
             return Err(stop);
         }
+        let log_file = launch
+            .logs
+            .map(|logs| {
+                logs.file(&log(name), Open::Either).map_err(|error| {
+                    Failure::Failed(format!(
+                        "could not open its stderr log {}: {error}",
+                        log(name)
+                    ))
+                })
+            })
+            .transpose()?;
         let mut command = Command::new(launch.program);
         command
             .args(launch.args)
@@ -330,7 +343,9 @@ impl Server {
             tools: None,
             noise: Vec::new(),
             changed: false,
-            logged: launch.logs.is_some(),
+            logged: log_file.is_some(),
+            stderr_done: None,
+            stderr_error: None,
             clock: clock.clone(),
         };
         let (stdin, stdout, stderr) = {
@@ -340,9 +355,12 @@ impl Server {
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
         };
         let (stdin, stdout) = (stdin.expect("piped stdin"), stdout.expect("piped stdout"));
-        if let (Some(logs), Some(stderr)) = (launch.logs, stderr) {
-            let log = (logs.file(&log(name), Open::Either)).ok();
-            server.helper("stderr", move || keep(stderr, log))?;
+        if let (Some(log), Some(stderr)) = (log_file, stderr) {
+            let (done, drained) = mpsc::channel();
+            server.stderr_done = Some(drained);
+            server.helper("stderr", move || {
+                let _ = done.send(keep(stderr, Some(log)));
+            })?;
         }
         server.helper("reader", move || read(stdout, &sender))?;
         server.helper("writer", move || write(stdin, &lines, written_tx))?;
@@ -668,13 +686,33 @@ impl Server {
             _ => String::new(),
         };
         self.noise.clear();
+        let capture = self
+            .stderr_error
+            .as_ref()
+            .map(|error| format!("; stderr capture failed: {error}"))
+            .unwrap_or_default();
         Failure::Failed(match self.logged {
             true => format!(
-                "{why}{exit}{noise}; its stderr is in {} in the session directory",
+                "{why}{exit}{noise}{capture}; its stderr is in {} in the session directory",
                 log(&self.name)
             ),
             false => format!("{why}{exit}{noise}"),
         })
+    }
+    /// A cleanup guard, shared across the stopped batch, not a protocol deadline.
+    fn drain_stderr(&mut self, clock: &Clock, deadline: Instant) {
+        let Some(done) = self.stderr_done.take() else {
+            return;
+        };
+        let result = done.recv_timeout(deadline.saturating_duration_since(clock.now()));
+        self.stderr_error = match result {
+            Ok(Ok(())) => None,
+            Ok(Err(error)) => Some(error.to_string()),
+            Err(RecvTimeoutError::Timeout) => {
+                Some("did not drain before the cleanup deadline".into())
+            }
+            Err(RecvTimeoutError::Disconnected) => Some("its capture helper stopped".into()),
+        };
     }
     /// Stops it alone; how it exited.
     fn stop(&mut self) -> Option<ExitStatus> {
@@ -737,7 +775,10 @@ fn stopped(clock: &Clock, (deadline, flag): (Instant, &Flag)) -> Option<Failure>
 /// says how it exited. The grace sleeps on the clock, so a test clock passes
 /// it at once.
 fn stop<'a>(servers: impl IntoIterator<Item = &'a mut Server>, clock: &Clock) {
-    let mut running: Vec<_> = (servers.into_iter())
+    let mut servers: Vec<_> = servers.into_iter().collect();
+    let mut running: Vec<_> = servers
+        .iter_mut()
+        .map(|server| &mut **server)
         .filter(|server| server.child().is_some())
         .collect();
     let pid = |server: &Server| server.child().expect("unreaped").id() as libc::pid_t;
@@ -767,6 +808,12 @@ fn stop<'a>(servers: impl IntoIterator<Item = &'a mut Server>, clock: &Clock) {
         server.state = Lifecycle::Exited {
             status: child.wait().ok(),
         };
+    }
+    // This bounds scheduling and I/O cleanup, even when the protocol clock is frozen.
+    let cleanup = Clock::default();
+    let deadline = cleanup.now() + GRACE;
+    for server in servers {
+        server.drain_stderr(&cleanup, deadline);
     }
 }
 impl Drop for Server {
@@ -919,28 +966,50 @@ fn write(mut stdin: ChildStdin, lines: &Receiver<Vec<u8>>, _written: SyncSender<
 /// `LOG_LIMIT` bytes: a full log starts over, so it always ends with the
 /// newest stderr, the reason for the latest exit. Without a log, stderr is
 /// read and dropped, so the server never blocks.
-fn keep(mut stderr: impl Read, log: Option<File>) {
-    let mut log = log.and_then(|mut log| {
-        let size = log.seek(SeekFrom::End(0)).ok()?;
-        Some((log, size))
+fn keep(mut stderr: impl Read, log: Option<File>) -> io::Result<()> {
+    let mut failure = None;
+    let mut log = log.and_then(|mut log| match log.seek(SeekFrom::End(0)) {
+        Ok(size) => Some((log, size)),
+        Err(error) => {
+            failure = Some(error);
+            None
+        }
     });
     let mut bytes = [0u8; 8192];
-    while let Ok(count @ 1..) = stderr.read(&mut bytes) {
+    loop {
+        let count = match stderr.read(&mut bytes) {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                failure = Some(error);
+                break;
+            }
+        };
         let Some((file, size)) = &mut log else {
             continue;
         };
-        if *size + count as u64 > LOG_LIMIT {
-            *size = 0;
-            if file.set_len(0).and_then(|()| file.rewind()).is_err() {
-                log = None;
-                continue;
+        let written = (|| {
+            if *size + count as u64 > LOG_LIMIT {
+                *size = 0;
+                file.set_len(0)?;
+                file.rewind()?;
             }
-        }
-        if file.write_all(&bytes[..count]).is_err() {
+            file.write_all(&bytes[..count])?;
+            *size += count as u64;
+            io::Result::Ok(())
+        })();
+        if let Err(error) = written {
+            failure = Some(error);
             log = None;
-            continue;
         }
-        *size += count as u64;
+    }
+    if let Some((file, _)) = log {
+        file::sync(&file)?;
+    }
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(()),
     }
 }
 
@@ -1597,14 +1666,14 @@ mod tests {
         };
         let expected = "it exited before it answered (exit 3); its stderr is in mcp-fake.log in the session directory";
         assert_eq!(why, expected);
-        // Its stderr reaches the log once the pipe drains.
+        // Failure is not published until stderr has drained within the cleanup bound.
         let log = fake.dir.path().join("mcp-fake.log");
         let logged = || {
             fs::read_to_string(&log)
                 .unwrap_or_default()
                 .contains("crashing on purpose")
         };
-        assert!(until(logged), "no stderr in the log");
+        assert!(logged(), "stderr must already be in the log");
         // Reaped, it has no process left to signal, so dropping it, as
         // starting it again would, only says how it exited.
         let mut server = fake.servers.running.lock().unwrap().remove("fake").unwrap();
@@ -2004,6 +2073,75 @@ mod tests {
         joined(reader);
     }
 
+    /// Log-open failures are visible instead of silently draining stderr into nothing.
+    #[test]
+    fn an_unwritable_stderr_log_refuses_server_start() {
+        let fake = fixture("2025-06-18");
+        fs::create_dir(fake.dir.path().join("mcp-fake.log")).unwrap();
+        let Err(Failure::Failed(why)) = fake.tools() else {
+            panic!("log must fail");
+        };
+        assert!(
+            why.contains("could not open its stderr log mcp-fake.log"),
+            "{why}"
+        );
+    }
+
+    /// A stuck or lost helper cannot make cleanup wait without bound or claim capture succeeded.
+    #[test]
+    fn stderr_completion_is_bounded_and_reports_lost_helpers() {
+        let fake = fixture("2025-06-18");
+        fake.tools().unwrap();
+        let mut server = fake.servers.running.lock().unwrap().remove("fake").unwrap();
+        server.stop();
+        let clock = Clock::test(None);
+        let deadline = clock.now();
+
+        let (sender, receiver) = mpsc::channel();
+        server.stderr_done = Some(receiver);
+        server.drain_stderr(&clock, deadline);
+        assert_eq!(
+            server.stderr_error.as_deref(),
+            Some("did not drain before the cleanup deadline")
+        );
+        drop(sender);
+
+        let (sender, receiver) = mpsc::channel();
+        drop(sender);
+        server.stderr_done = Some(receiver);
+        server.drain_stderr(&clock, deadline);
+        assert_eq!(
+            server.stderr_error.as_deref(),
+            Some("its capture helper stopped")
+        );
+
+        let (sender, receiver) = mpsc::channel();
+        sender
+            .send(Err(io::Error::other("cannot save stderr")))
+            .unwrap();
+        server.stderr_done = Some(receiver);
+        server.drain_stderr(&clock, deadline);
+        let Failure::Failed(why) = server.died("stopped") else {
+            panic!("failure expected");
+        };
+        assert!(
+            why.contains("stderr capture failed: cannot save stderr"),
+            "{why}"
+        );
+    }
+
+    /// A failed log write still drains the pipe but no longer pretends capture succeeded.
+    #[test]
+    fn stderr_write_failure_is_reported_after_draining() {
+        let dir = tempdir();
+        let path = dir.path().join("log");
+        fs::write(&path, "before").unwrap();
+        let mut input = Cursor::new(b"failure reason".to_vec());
+        assert!(keep(&mut input, Some(File::open(&path).unwrap())).is_err());
+        assert_eq!(input.position(), b"failure reason".len() as u64);
+        assert_eq!(fs::read_to_string(path).unwrap(), "before");
+    }
+
     #[test]
     fn a_log_keeps_the_newest_stderr_under_its_limit() {
         let dir = tempdir();
@@ -2011,16 +2149,16 @@ mod tests {
         fs::write(&path, "before\n").unwrap();
         let open = || File::options().read(true).write(true).open(&path).ok();
         let mut stderr = Cursor::new(vec![b'x'; LOG_LIMIT as usize - 7]);
-        keep(&mut stderr, open());
+        keep(&mut stderr, open()).unwrap();
         assert_eq!(fs::metadata(&path).unwrap().len(), LOG_LIMIT);
         assert_eq!(stderr.position(), LOG_LIMIT - 7);
         // A full log starts over: what came last is what it keeps.
         let mut stderr = Cursor::new(b"crash reason\n".to_vec());
-        keep(&mut stderr, open());
+        keep(&mut stderr, open()).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"crash reason\n");
         // Without a log, all is read too.
         let mut stderr = Cursor::new(b"more".to_vec());
-        keep(&mut stderr, None);
+        keep(&mut stderr, None).unwrap();
         assert_eq!(stderr.position(), 4);
     }
 
