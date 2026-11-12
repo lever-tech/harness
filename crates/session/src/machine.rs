@@ -174,7 +174,7 @@ pub enum Effect {
     Kill { call: String },
     /// Tell the views something no record holds.
     Live(Live),
-    /// A sender's prompt was not taken.
+    /// A sender's input was not taken.
     Refused {
         client: String,
         key: u64,
@@ -185,6 +185,7 @@ pub enum Effect {
     Fault(Error),
 }
 
+/// Whether a request answers the user or prepares a context checkpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Purpose {
     Reply,
@@ -427,11 +428,14 @@ impl Machine {
         self.append(Record::Withdrawn { inputs })
     }
 
+    /// Starts a prompt-driven turn and enters its request loop.
     fn begin(&mut self, now: Now) -> Result<()> {
         self.start_turn(now)?;
+
         self.step(now)
     }
 
+    /// Opens a durable turn and resets its timing and compaction guard.
     fn start_turn(&mut self, now: Now) -> Result<()> {
         let turn = self.state.turns() + 1;
 
@@ -439,6 +443,7 @@ impl Machine {
             turn,
             at_ms: now.wall.millis(),
         })?;
+
         self.ledger = Some(Ledger::new(turn, now.at, now.wall.millis()));
         self.stopping = false;
         self.summary_failed = false;
@@ -454,9 +459,11 @@ impl Machine {
         }
 
         self.deliver()?;
+
         if self.should_compact() {
             return self.start_compact(None, false, now);
         }
+
         self.request(1, Default::default(), now)
     }
 
