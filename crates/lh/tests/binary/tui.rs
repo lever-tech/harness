@@ -1624,14 +1624,14 @@ fn the_screen_lays_out_prompts_replies_and_tables_and_a_rewind_repaints_it() {
     ];
     assert_eq!(rows[head - 1..head + 4], boxed, "{shown:?}");
     assert!(!shown.contains(":---:"), "{shown:?}");
-    // A rewind repaints the whole screen from the log, without the rows of
-    // the prompt it dropped, and returns that prompt to the input: clear it.
-    tui.send(b"/rewind 1\r");
-    tui.until("rewound 1 prompt");
+    // A rewind restores model context while retaining the historical rows.
+    // Selecting the user point returns its text to the input: clear it.
+    tui.send(b"/rewind 2\r");
+    tui.until("rewound 2 prompts");
     tui.idle();
     let shown = tui.shown();
     assert!(
-        shown.contains("an answer") && !shown.contains("bbbb"),
+        shown.contains("an answer") && shown.contains("bbbb"),
         "{shown:?}"
     );
     tui.send(b"\x03");
