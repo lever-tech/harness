@@ -1,76 +1,18 @@
 //! Which blocks a session is, from a log written by hand.
+mod common;
+use common::*;
 use lh_session::{
     history::Part,
     machine::{Delta, Live},
-    protocol::{Event, Glance, Mirror},
+    protocol::{Event, Mirror},
     record::Record,
 };
 use lh_view::{
     outline::Shape,
     page::{self, Key},
 };
-use serde_json::{Value, json};
+use serde_json::json;
 use std::sync::Arc;
-
-fn message(message: Value) -> Value {
-    json!({"type": "message", "message": message})
-}
-
-fn user(text: &str) -> Value {
-    message(json!({"role": "user", "content": text}))
-}
-
-fn calls(ids: &[&str]) -> Value {
-    let call = |id: &&str| json!({"id": id, "type": "function", "function": {"name": "shell", "arguments": "{}"}});
-    let calls: Vec<Value> = ids.iter().map(call).collect();
-
-    message(json!({"role": "assistant", "tool_calls": calls}))
-}
-
-fn result(call: &str) -> Value {
-    message(json!({
-        "role": "tool", "tool_call_id": call, "content": "ok", "result": {"status": "exited"},
-    }))
-}
-
-fn answer(text: &str) -> Value {
-    message(json!({"role": "assistant", "content": text}))
-}
-
-fn started(turn: u64) -> Value {
-    json!({"type": "started", "turn": turn, "at_ms": 1})
-}
-
-fn done(turn: u64) -> Value {
-    let timing = json!({"total_ms": 0, "ended_unix_ms": 0, "by_phase": {}});
-    json!({"type": "done", "turn": turn, "outcome": "completed", "timing": timing})
-}
-
-fn queued(id: u64) -> Value {
-    json!({
-        "type": "input", "id": id, "client": "00000000000000aa", "key": id,
-        "text": "wait", "at_ms": 1,
-    })
-}
-
-fn mirror(records: Vec<Value>) -> Mirror {
-    let mut mirror = Mirror::new(64);
-
-    mirror.apply(Event::Head {
-        next: 0,
-        glance: Box::new(Glance::default()),
-        status: None,
-    });
-    for (seq, record) in records.into_iter().enumerate() {
-        let record: Record = serde_json::from_value(record).unwrap();
-        mirror.apply(Event::Record {
-            seq: seq as u64,
-            record: Arc::new(record),
-        });
-    }
-
-    mirror
-}
 
 /// One line per block: its depth, its shape, what it is.
 fn outline(mirror: &Mirror) -> Vec<String> {

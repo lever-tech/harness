@@ -14,6 +14,8 @@
 //! What a block's lines say is the renderer's business ([`Key`] names what
 //! to draw); which blocks there are, how deep, and when their lines change
 //! is decided here, once, for every surface.
+pub mod lines;
+
 use crate::outline::{Block, Shape};
 use lh_session::{
     history::{End, Id, Kind, Node},
