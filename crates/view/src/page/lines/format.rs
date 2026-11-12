@@ -1,5 +1,5 @@
 //! Width-bounded leaf rendering and recorded turn facts.
-use super::Env;
+use super::{Env, calendar};
 use lh_core::usage::dollars;
 use lh_front::{
     Line,
@@ -133,14 +133,6 @@ pub(super) fn edit(edited: &Edited) -> String {
     format!("{label} · {measurement}")
 }
 
-/// Derive local hours and minutes solely from the recorded wall time and offset.
-fn wall(ms: u64, env: &Env) -> String {
-    let seconds = i128::from(ms / 1000) + i128::from(env.utc_offset_seconds);
-    let day = seconds.rem_euclid(86_400);
-
-    format!("{:02}:{:02}", day / 3600, day % 3600 / 60)
-}
-
 /// Render the outcome, recorded total, local end time and known usage price.
 pub(super) fn footer(turn: &Turn, env: &Env, width: usize) -> Vec<Line> {
     let End::Done(done) = &turn.end else {
@@ -161,7 +153,10 @@ pub(super) fn footer(turn: &Turn, env: &Env, width: usize) -> Vec<Line> {
     }
 
     parts.push(duration(done.timing.total_ms, true));
-    parts.push(wall(done.timing.ended_unix_ms, env));
+    parts.push(calendar::time(
+        done.timing.ended_unix_ms,
+        env.utc_offset_seconds,
+    ));
 
     let usage = &turn.usage;
     if usage.priced && usage.unpriced {
@@ -180,8 +175,9 @@ pub(super) fn footer(turn: &Turn, env: &Env, width: usize) -> Vec<Line> {
 }
 
 /// Show each recorded phase in phase order, usage counts, then failure detail.
-pub(super) fn ledger(turn: &Turn, done: &Done, width: usize) -> Vec<Line> {
-    let mut lines = Vec::new();
+pub(super) fn ledger(turn: &Turn, done: &Done, env: &Env, width: usize) -> Vec<Line> {
+    let ended = calendar::datetime(done.timing.ended_unix_ms, env.utc_offset_seconds);
+    let mut lines = text(&format!("ended · {ended}"), Style::Secondary, width);
     for (phase, ms) in &done.timing.by_phase {
         let fact = format!("{} · {}", phase.label(), duration(*ms, true));
         lines.extend(text(&fact, Style::Secondary, width));

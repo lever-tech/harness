@@ -295,6 +295,7 @@ fn footer() {
     assert_eq!(
         words(lines.body(&key, 40)),
         [
+            "ended · 1970-01-01 14:32",
             "requested · 10s",
             "thinking · 1m 30s",
             "tool · 30s",
@@ -334,7 +335,11 @@ fn footer_outcomes_and_unpriced_usage() {
         );
         assert_eq!(
             words(lines.body(&key, 80)),
-            ["1.2k in · 300 out · 0 cached", "socket closed"]
+            [
+                "ended · 1969-12-31 23:00",
+                "1.2k in · 300 out · 0 cached",
+                "socket closed"
+            ]
         );
     }
 }
@@ -496,15 +501,15 @@ fn session_screen() {
             "done",
             "",
             "▾ 0s · 00:00",
+            "│ ended · 1970-01-01 00:00",
             "│ 0 in · 0 out · 0 cached",
-            "",
             "",
             "",
         ]
     );
     assert_eq!(screen[5].0.last().unwrap().0, Style::Bold);
     assert_eq!(screen[7].0[0], (Style::Secondary, "▾ ".into()));
-    assert!(screen[7..9].iter().all(|line| {
+    assert!(screen[7..10].iter().all(|line| {
         line.0
             .iter()
             .skip(1)
@@ -514,6 +519,10 @@ fn session_screen() {
     outline.lay(&blocks, &lines, 40, 3);
     assert_eq!(
         words(paint(&outline, 3)),
-        ["", "▾ 0s · 00:00", "│ 0 in · 0 out · 0 cached"]
+        [
+            "▾ 0s · 00:00",
+            "│ ended · 1970-01-01 00:00",
+            "│ 0 in · 0 out · 0 cached"
+        ]
     );
 }
