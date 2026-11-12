@@ -254,6 +254,7 @@ name = "lh-view"
 version = "0.0.0"
 dependencies = [
  "lh-core",
+ "lh-front",
  "lh-session",
  "serde_json",
 ]

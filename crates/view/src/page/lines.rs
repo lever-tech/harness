@@ -1,0 +1,154 @@
+//! The words of each session block, borrowed from the owner's mirror.
+mod calls;
+mod format;
+mod index;
+
+use super::Key;
+use crate::outline::Content;
+use lh_front::{Line, line::Style};
+use lh_session::{
+    history::{End, Id, Kind},
+    protocol::Mirror,
+};
+use std::collections::BTreeMap;
+
+/// Local calendar information, supplied by the surface rather than read here.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Env {
+    pub utc_offset_seconds: i32,
+}
+
+/// One indexed, immutable view of the mirror for an outline layout.
+pub struct Lines<'a> {
+    mirror: &'a Mirror,
+    env: &'a Env,
+    nodes: BTreeMap<Id, index::Entry<'a>>,
+    queued: BTreeMap<u64, &'a str>,
+}
+
+impl<'a> Lines<'a> {
+    /// Index nodes and queued prompts once, before the outline asks for lines.
+    pub fn new(mirror: &'a Mirror, env: &'a Env) -> Self {
+        Self {
+            mirror,
+            env,
+            nodes: index::nodes(mirror.history().nodes()),
+            queued: mirror
+                .glance
+                .queue
+                .iter()
+                .map(|input| (input.id, input.text.as_str()))
+                .collect(),
+        }
+    }
+
+    /// Render the recorded node's head without searching its ancestry.
+    fn node(&self, id: &Id, width: usize) -> Vec<Line> {
+        let Some(entry) = self.nodes.get(id) else {
+            return Vec::new();
+        };
+
+        let text = match &entry.node.kind {
+            Kind::User(said) => {
+                return format::text(
+                    said.content.as_deref().unwrap_or_default(),
+                    Style::User,
+                    width,
+                );
+            }
+            Kind::Text(said) => {
+                return format::markdown(said.content.as_deref().unwrap_or_default(), width);
+            }
+            Kind::Thought(_) => "thought".into(),
+            Kind::Call(called) => return calls::head(called, width),
+            Kind::Failure(tried) => {
+                let mut facts = vec![tried.error.as_deref().unwrap_or("UnknownError").to_owned()];
+                if tried.http_status != 0 {
+                    facts.push(tried.http_status.to_string());
+                }
+                if entry.retried {
+                    facts.push("retried".into());
+                }
+                facts.join(" · ")
+            }
+            Kind::Edit(edited) => format::edit(edited),
+            Kind::Work => {
+                let counts = &entry.counts;
+                let mut text = format!("{} calls", counts.calls);
+                if counts.failed > 0 {
+                    text += &format!(" · {} failed", counts.failed);
+                }
+                if counts.calls == 0 && counts.thoughts > 0 {
+                    text += &format!(" · {} thoughts", counts.thoughts);
+                }
+                text
+            }
+            Kind::Rewind { .. } => format!("rewound · {} turns left behind", entry.counts.turns),
+            Kind::Turn(_) => return Vec::new(),
+        };
+
+        format::text(&text, Style::Secondary, width)
+    }
+}
+
+impl Content<Key> for Lines<'_> {
+    type Line = Line;
+
+    /// A block's visible text, clipped or wrapped to the outline's content width.
+    fn head(&self, key: &Key, width: usize) -> Vec<Line> {
+        match key {
+            Key::Node(id) => self.node(id, width),
+            Key::Footer(id) => {
+                let Some(index::Entry { node, .. }) = self.nodes.get(id) else {
+                    return Vec::new();
+                };
+                let Kind::Turn(turn) = &node.kind else {
+                    return Vec::new();
+                };
+                format::footer(turn, self.env, width)
+            }
+            Key::Thinking => format::text("thinking", Style::Secondary, width),
+            Key::Saying => format::markdown(&self.mirror.stream.text, width),
+            Key::Queued(id) => self.queued.get(id).map_or_else(Vec::new, |text| {
+                format::text(&format!("queued · {text}"), Style::Secondary, width)
+            }),
+        }
+    }
+
+    /// An unfolded block's detail, retaining the same source and width bound.
+    fn body(&self, key: &Key, width: usize) -> Vec<Line> {
+        if *key == Key::Thinking {
+            return format::text(&self.mirror.stream.reasoning, Style::Secondary, width);
+        }
+
+        let id = match key {
+            Key::Node(id) | Key::Footer(id) => id,
+            _ => return Vec::new(),
+        };
+        let Some(entry) = self.nodes.get(id) else {
+            return Vec::new();
+        };
+
+        match &entry.node.kind {
+            Kind::Thought(said) => format::text(
+                said.reasoning.as_deref().unwrap_or_default(),
+                Style::Secondary,
+                width,
+            ),
+            Kind::Call(called) => calls::body(called, width),
+            Kind::Failure(tried) => format::text(
+                tried.detail.as_deref().unwrap_or_default(),
+                Style::Secondary,
+                width,
+            ),
+            Kind::Edit(edited) => format::markdown(edited.summary().unwrap_or_default(), width),
+            Kind::Turn(turn) if matches!(key, Key::Footer(_)) => {
+                let End::Done(done) = &turn.end else {
+                    return Vec::new();
+                };
+                format::ledger(turn, done, width)
+            }
+            _ => Vec::new(),
+        }
+    }
+}
