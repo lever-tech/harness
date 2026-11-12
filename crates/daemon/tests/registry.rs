@@ -12,11 +12,11 @@ use lh_daemon::{
     actor::{self, Actor, Handle, Mail, Report, Watcher, Workers},
     log,
     registry::{
-        Birth, Host, PARENT, Post, Registry, SEEN,
+        Host, PARENT, Post, Registry, SEEN, Start,
         agents::{Ask, Reply},
     },
 };
-use lh_host::file::{Directory, Open};
+use lh_host::file::Open;
 use lh_session::{
     machine::{Input, Request, ToolRequest},
     protocol::{Event, Glance},
@@ -62,6 +62,7 @@ fn send(parent: &str, name: &str, prompt: &str, record: u64, limit: usize, reply
             name: name.into(),
             profile: "reviewer".into(),
             prompt: prompt.into(),
+            shell: Argv::try_from(vec!["sh".to_owned(), "-c".to_owned()]).unwrap(),
             dispatch: Dispatch {
                 turn: 1,
                 tool_call_id: call,
@@ -95,24 +96,19 @@ struct Played {
 }
 
 impl Host for Played {
-    fn start(
-        &mut self,
-        id: &str,
-        dir: &Directory,
-        birth: Option<&Birth>,
-        watcher: Watcher,
-    ) -> Result<Handle> {
-        match birth {
-            Some(_) => drop(dir.file(log::NAME, Open::New)?),
-            None => drop(dir.file(log::NAME, Open::Read)?),
+    fn start(&mut self, start: Start<'_>) -> Result<Handle> {
+        match start.birth {
+            Some(_) => drop(start.dir.file(log::NAME, Open::New)?),
+            None => drop(start.dir.file(log::NAME, Open::Read)?),
         }
 
         let (handle, mailbox) = actor::mailbox();
-        let profile = birth.map(|birth| birth.profile.clone());
+        let profile = start.birth.map(|birth| birth.profile.clone());
+        let id = start.id.to_owned();
 
-        self.started.push((id.into(), profile));
-        self.mail.insert(id.into(), mailbox);
-        self.watchers.insert(id.into(), watcher);
+        self.started.push((id.clone(), profile));
+        self.mail.insert(id.clone(), mailbox);
+        self.watchers.insert(id, start.watcher);
 
         Ok(handle)
     }
@@ -177,6 +173,7 @@ impl Stage {
         let (sender, made) = channel();
         let profile = "default".into();
         stage.post(Post::Create {
+            id: None,
             profile,
             reply: sender,
         });
@@ -262,6 +259,26 @@ fn mail_starts_its_session_and_a_view_of_none_is_told() {
         panic!("a fault");
     };
     assert!(fault.contains("UnknownSession"), "{fault}");
+
+    // A session by a name of the caller's is made once, then only found.
+    for _ in 0..2 {
+        let (sender, made) = channel();
+        stage.post(Post::Create {
+            id: Some("named".into()),
+            profile: "default".into(),
+            reply: sender,
+        });
+        assert_eq!(made.recv().unwrap().unwrap(), "named");
+    }
+    assert_eq!(stage.starts("named"), 1);
+
+    let (sender, made) = channel();
+    stage.post(Post::Create {
+        id: Some("a/child".into()),
+        profile: "default".into(),
+        reply: sender,
+    });
+    assert!(made.recv().unwrap().is_err());
 }
 
 #[test]
@@ -602,14 +619,10 @@ impl Workers for Echo {
 struct Threads;
 
 impl Host for Threads {
-    fn start(
-        &mut self,
-        _id: &str,
-        dir: &Directory,
-        birth: Option<&Birth>,
-        watcher: Watcher,
-    ) -> Result<Handle> {
-        let (mut actor, mailbox) = match birth {
+    fn start(&mut self, start: Start<'_>) -> Result<Handle> {
+        let dir = start.dir;
+
+        let (mut actor, mailbox) = match start.birth {
             Some(birth) => {
                 let mut records = opening();
                 records.push(Record::Settings(Settings {
@@ -624,7 +637,7 @@ impl Host for Threads {
             None => Actor::open(dir, config(), Echo, now(0))?,
         };
 
-        actor.watch(watcher, now(0));
+        actor.watch(start.watcher, now(0));
         let handle = actor.handle();
 
         thread::spawn(move || actor.run(mailbox, || now(1)));
@@ -657,6 +670,7 @@ fn a_parent_sends_and_waits_while_every_idle_session_retires() {
     let profile = "default".into();
     inbox
         .send(Post::Create {
+            id: None,
             profile,
             reply: sender,
         })
@@ -744,13 +758,7 @@ fn a_start_that_fails_is_the_sends_answer() {
     struct Broken;
 
     impl Host for Broken {
-        fn start(
-            &mut self,
-            _: &str,
-            _: &Directory,
-            _: Option<&Birth>,
-            _: Watcher,
-        ) -> Result<Handle> {
+        fn start(&mut self, _: Start<'_>) -> Result<Handle> {
             Err(Error::new("SessionBusy"))
         }
     }

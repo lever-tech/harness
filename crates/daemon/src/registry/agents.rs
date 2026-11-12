@@ -6,6 +6,7 @@
 use super::{Birth, Host, PARENT, Registry};
 use crate::actor::{Mail, Report};
 use lh_core::{
+    argv::Argv,
     conversation::PROMPT_LIMIT,
     error::Error,
     record::{Dispatch, InputOrigin},
@@ -16,12 +17,14 @@ use lh_session::{machine::Input, record::Outcome};
 
 /// An `agent` call, as far as its parent's worker could take it alone.
 pub enum Ask {
-    /// Start the child `name`, or send it its next message. At most `limit`
-    /// of the parent's children may run.
+    /// Start the child `name`, or send it its next message. A new child
+    /// runs its commands through `shell`, the parent's. At most `limit` of
+    /// the parent's children may run.
     Send {
         name: String,
         profile: String,
         prompt: String,
+        shell: Argv,
         dispatch: Dispatch,
         limit: usize,
     },
@@ -68,9 +71,16 @@ impl<H: Host> Registry<H> {
                 name,
                 profile,
                 prompt,
+                shell,
                 dispatch,
                 limit,
-            } => reply(self.send(&parent, &name, profile, prompt, dispatch, limit)),
+            } => {
+                let birth = Birth {
+                    profile,
+                    shell: Some(shell),
+                };
+                reply(self.send(&parent, &name, birth, prompt, dispatch, limit));
+            }
 
             Ask::Wait { names, timeout_s } => {
                 let runs = |name: &&String| self.busy(&child(&parent, name));
@@ -110,7 +120,7 @@ impl<H: Host> Registry<H> {
         &mut self,
         parent: &str,
         name: &str,
-        profile: String,
+        birth: Birth,
         prompt: String,
         dispatch: Dispatch,
         limit: usize,
@@ -154,16 +164,14 @@ impl<H: Host> Registry<H> {
             text: prompt,
             origin: InputOrigin::Parent { dispatch },
         });
-        let birth = Birth {
-            profile: profile.clone(),
-        };
 
         if let Err(error) = self.forward(&id, mail, Some(&birth)) {
             return Err(format!("{name} could not start: {}", error.report(false)));
         }
 
         Ok(format!(
-            "{name} ({profile}) is on it; {{\"wait\": [\"{name}\"]}} waits for its answer\n"
+            "{name} ({}) is on it; {{\"wait\": [\"{name}\"]}} waits for its answer\n",
+            birth.profile
         ))
     }
 

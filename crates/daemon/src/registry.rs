@@ -21,6 +21,7 @@ use crate::{
 };
 use agents::{Ask, Reply, Wait};
 use lh_core::{
+    argv::Argv,
     error::{Error, Fact, Result},
     time::Moment,
 };
@@ -49,21 +50,28 @@ pub const PARENT: &str = "0000000000000000";
 
 /// What starts a session's actor.
 pub trait Host {
-    /// Starts the session `id` in `dir` on a thread of its own, and has its
-    /// actor report to `watcher`. `birth` comes with a session that has no
-    /// log yet.
-    fn start(
-        &mut self,
-        id: &str,
-        dir: &Directory,
-        birth: Option<&Birth>,
-        watcher: Watcher,
-    ) -> Result<Handle>;
+    /// Starts a session on a thread of its own.
+    fn start(&mut self, start: Start<'_>) -> Result<Handle>;
+}
+
+/// A session to start.
+pub struct Start<'a> {
+    pub id: &'a str,
+    pub dir: &'a Directory,
+    /// Given with a session that has no log yet.
+    pub birth: Option<&'a Birth>,
+    /// Where its actor reports.
+    pub watcher: Watcher,
+    /// Where its workers bring its `agent` calls.
+    pub registry: Sender<Post>,
 }
 
 /// What a new session begins with.
 pub struct Birth {
     pub profile: String,
+    /// What its commands run through: a child's is its parent's. A session
+    /// nobody started finds its own.
+    pub shell: Option<Argv>,
 }
 
 pub enum Post {
@@ -72,8 +80,10 @@ pub enum Post {
         id: String,
         mail: Mail,
     },
-    /// A new session. The reply is its id.
+    /// The session `id`, made if it has no log: a name under the root, not
+    /// a child's. Without one, a new session. The reply is its id.
     Create {
+        id: Option<String>,
         profile: String,
         reply: Sender<Result<String>>,
     },
@@ -226,8 +236,8 @@ impl<H: Host> Registry<H> {
                 let _ = self.forward(&id, mail, None);
             }
 
-            Post::Create { profile, reply } => {
-                let _ = reply.send(self.create(profile));
+            Post::Create { id, profile, reply } => {
+                let _ = reply.send(self.create(id, profile));
             }
 
             Post::Report { id, life, report } => self.report(&id, life, *report),
@@ -316,8 +326,13 @@ impl<H: Host> Registry<H> {
                 let _ = inbox.send(Post::Report { id, life, report });
             });
 
-            let birth = birth.filter(|_| new);
-            let handle = self.host.start(id, &dir, birth, watcher)?;
+            let handle = self.host.start(Start {
+                id,
+                dir: &dir,
+                birth: birth.filter(|_| new),
+                watcher,
+                registry: self.inbox.clone(),
+            })?;
 
             // A start is when those that would not retire are asked again.
             for entry in self.live.values_mut() {
@@ -339,11 +354,19 @@ impl<H: Host> Registry<H> {
         Ok(self.live.get_mut(id).expect("it is live"))
     }
 
-    fn create(&mut self, profile: String) -> Result<String> {
-        let id = id::new_id()?;
-        Directory::create(&self.root.join(&id))?;
+    fn create(&mut self, id: Option<String>, profile: String) -> Result<String> {
+        let id = match id {
+            Some(id) if id::valid_id(&id) && !id.contains('/') => id,
+            Some(id) => return Err(unknown(&id)),
+            None => id::new_id()?,
+        };
+        file::create_dir(&self.root.join(&id))?;
 
-        self.wake(&id, Some(&Birth { profile }))?;
+        let birth = Birth {
+            profile,
+            shell: None,
+        };
+        self.wake(&id, Some(&birth))?;
         Ok(id)
     }
 
