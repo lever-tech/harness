@@ -283,6 +283,17 @@ impl<W: Workers> Actor<W> {
         now: Now,
     ) -> Result<(Self, Receiver<Mail>)> {
         let (log, records) = Log::open(dir)?;
+        Self::resume(log, records, config, workers, now)
+    }
+
+    /// Continues an already locked and read log without opening it a second time.
+    pub fn resume(
+        log: Log,
+        records: Vec<Record>,
+        config: Config,
+        workers: W,
+        now: Now,
+    ) -> Result<(Self, Receiver<Mail>)> {
         let state = State::replay(&records)?;
         let standing = Standing::of(&records, &state);
 

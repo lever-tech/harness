@@ -1,15 +1,14 @@
 //! Temporary opt-in headless entry point for the new session actor.
-use super::{Invocation, apply, config_path, exit_code, prompt, session};
+use super::{Invocation, config_path, exit_code, prompt, session};
 use lh_core::{
     conversation::Role,
     error::{Error, Result},
     record::InputOrigin,
 };
 use lh_daemon::{
-    actor::{Actor, Handle, Mail},
-    log::Log,
-    open,
-    workers::Host,
+    actor::{Handle, Mail},
+    registry::{Birth, Host as RegistryHost, Start},
+    sessions::{Host, Options},
 };
 use lh_host::{
     cancel::{self, Signals},
@@ -18,21 +17,19 @@ use lh_host::{
     file::{self, Directory},
 };
 use lh_session::{
-    fold::State,
-    machine::{Delta, Input, Live, Now},
+    machine::{Delta, Input, Live},
     protocol::Event,
     record::{Done, Outcome, Record},
 };
 use std::{
     io::Write,
     sync::mpsc::{self, RecvTimeoutError},
-    thread::JoinHandle,
     time::Duration,
 };
 
 struct Running {
     handle: Handle,
-    thread: Option<JoinHandle<()>>,
+    _host: Host,
 }
 
 impl Drop for Running {
@@ -40,9 +37,6 @@ impl Drop for Running {
     fn drop(&mut self) {
         self.handle.send(Input::Stop);
         let _ = self.handle.mail(Mail::Close);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
     }
 }
 
@@ -54,74 +48,41 @@ pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8
     let clock = Clock::from_env();
     file::create_dir(&path)?;
     let dir = Directory::open(&path)?;
-    let saved = if path.join(lh_daemon::log::NAME).try_exists()? {
-        let (_log, records) = Log::open(&dir)?;
-        Some(State::replay(&records)?)
-    } else {
-        None
+    let config = Config::load(&config_path(invocation)?, invocation.get("profile"))?;
+    let id = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or(Error::new("InvalidSession"))?;
+    let options = Options {
+        profile: invocation.get("profile").map(str::to_owned),
+        model: invocation.get("model").map(str::to_owned),
+        effort: invocation
+            .get("effort")
+            .and_then(lh_core::wire::Effort::parse),
+        name: invocation.get("name").map(str::to_owned),
+        auto: invocation.has("auto"),
     };
-    let last = saved
-        .as_ref()
-        .and_then(State::settings)
-        .map(|settings| settings.profile.as_str());
-    let profile = invocation.get("profile").or(last);
-    let mut config = Config::load(&config_path(invocation)?, profile)?;
-    if let Some(settings) = saved.as_ref().and_then(State::settings) {
-        if settings.profile != config.name {
-            return Err(Error::new("SettingsChanged"));
-        }
-        config.effort = settings.effort;
-        if invocation
-            .get("name")
-            .is_some_and(|name| settings.name.as_deref() != Some(name))
-        {
-            return Err(Error::new("SettingsChanged"));
-        }
-    }
-    let mut config = apply(config, invocation)?;
-    config.shell = match &saved {
-        Some(state) => state.shell().cloned(),
-        None => Some(lh_host::view::shell(&config, &clock)?),
+    let mut host = Host::new(&config_path(invocation)?, clock).with_root(id.into(), options);
+    let birth = Birth {
+        profile: config.name.clone(),
+        shell: None,
     };
-    let (mut opening, machine) = open::configured(&config, &clock)?;
-    if let Some(name) = invocation.get("name")
-        && let Record::Settings(settings) = &mut opening[2]
-    {
-        settings.name = Some(name.into());
-    }
-    if let Some(state) = &saved
-        && let Record::Frame(frame) = &opening[1]
-        && state.frame() != Some(frame)
-    {
-        return Err(Error::new("FrameChanged"));
-    }
-    let workers = Host::new(config, &path, clock.clone());
-    let now = || Now {
-        at: clock.moment(),
-        wall: clock.wall(),
-    };
-    let (actor, mailbox) = match saved {
-        Some(_) => Actor::open(&dir, machine, workers, now())?,
-        None => Actor::create(&dir, &opening, machine, workers)?,
-    };
+    let (registry, _posts) = mpsc::channel();
+    let handle = host.start(Start {
+        id,
+        dir: &dir,
+        birth: Some(&birth),
+        watcher: Box::new(|_| {}),
+        registry,
+    })?;
     let mut identity = [0; 8];
     file::fill(&mut identity)?;
     let client = lh_core::digest::hex(&identity);
-    let handle = actor.handle();
     let (subscriber, events) = mpsc::sync_channel(256);
-    let _ = handle.mail(Mail::Subscribe(subscriber.into()));
-    let worker_clock = clock.clone();
-    let thread = std::thread::Builder::new()
-        .name("session".into())
-        .spawn(move || {
-            actor.run(mailbox, || Now {
-                at: worker_clock.moment(),
-                wall: worker_clock.wall(),
-            });
-        })?;
+    let _ = handle.mail(Mail::Subscribe(subscriber));
     let running = Running {
         handle,
-        thread: Some(thread),
+        _host: host,
     };
     running.handle.send(Input::Prompt {
         client,

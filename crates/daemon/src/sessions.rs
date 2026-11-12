@@ -1,0 +1,161 @@
+//! Configured session actors, started by the registry and joined after it closes.
+use crate::{
+    actor::{Actor, Handle},
+    log::{self, Log},
+    open,
+    registry::{Host as RegistryHost, Start},
+    workers,
+};
+use lh_core::{
+    error::{Error, Result},
+    wire::Effort,
+};
+use lh_host::{clock::Clock, config::Config};
+use lh_session::{fold::State, machine::Now, record::Record};
+use std::{
+    path::{Path, PathBuf},
+    thread::JoinHandle,
+};
+
+/// Invocation overrides apply to one root only, never to its children's profiles.
+#[derive(Default)]
+pub struct Options {
+    pub profile: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<Effort>,
+    pub name: Option<String>,
+    pub auto: bool,
+}
+
+pub struct Host {
+    path: PathBuf,
+    clock: Clock,
+    root: Option<(String, Options)>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl Host {
+    /// Shares only a config source and clock; every start resolves its own profile.
+    pub fn new(path: &Path, clock: Clock) -> Self {
+        Self {
+            path: path.into(),
+            clock,
+            root: None,
+            threads: vec![],
+        }
+    }
+
+    /// Attaches headless overrides to the named root, including future restarts.
+    pub fn with_root(mut self, id: String, options: Options) -> Self {
+        self.root = Some((id, options));
+        self
+    }
+}
+
+impl RegistryHost for Host {
+    /// Opens a log once, recovers its machine, and starts its watched actor.
+    fn start(&mut self, start: Start<'_>) -> Result<Handle> {
+        // Retired actors have no resources left to keep until process shutdown.
+        let mut live = Vec::new();
+        for thread in self.threads.drain(..) {
+            if thread.is_finished() {
+                let _ = thread.join();
+            } else {
+                live.push(thread);
+            }
+        }
+        self.threads = live;
+
+        let existing = if start.dir.path().join(log::NAME).try_exists()? {
+            Some(Log::open(start.dir)?)
+        } else {
+            None
+        };
+        let saved = existing
+            .as_ref()
+            .map(|(_, records)| State::replay(records))
+            .transpose()?;
+        let settings = saved.as_ref().and_then(State::settings);
+        let options = self
+            .root
+            .as_ref()
+            .filter(|(id, _)| id == start.id)
+            .map(|(_, options)| options);
+        let profile = options
+            .and_then(|options| options.profile.as_deref())
+            .or_else(|| settings.map(|settings| settings.profile.as_str()))
+            .or_else(|| start.birth.map(|birth| birth.profile.as_str()));
+        let mut config = Config::load(&self.path, profile)?;
+        if let Some(settings) = settings {
+            if settings.profile != config.name {
+                return Err(Error::new("SettingsChanged"));
+            }
+            config.effort = settings.effort;
+            if options
+                .and_then(|options| options.name.as_deref())
+                .is_some_and(|name| settings.name.as_deref() != Some(name))
+            {
+                return Err(Error::new("SettingsChanged"));
+            }
+        }
+        if let Some(options) = options {
+            config.auto = options.auto;
+            if let Some(model) = &options.model {
+                config.profile.model = model.clone();
+            }
+            if let Some(effort) = options.effort {
+                config.set_effort(effort)?;
+            }
+        }
+        config.shell = match &saved {
+            Some(state) => state.shell().cloned(),
+            None => Some(match start.birth.and_then(|birth| birth.shell.clone()) {
+                Some(shell) => shell,
+                None => lh_host::view::shell(&config, &self.clock)?,
+            }),
+        };
+        let (mut opening, machine) = open::configured(&config, &self.clock)?;
+        if let Record::Settings(opened) = &mut opening[2] {
+            opened.name = settings
+                .and_then(|settings| settings.name.clone())
+                .or_else(|| options.and_then(|options| options.name.clone()));
+        }
+        if let Some(state) = &saved
+            && let Record::Frame(frame) = &opening[1]
+            && state.frame() != Some(frame)
+        {
+            return Err(Error::new("FrameChanged"));
+        }
+        let workers = workers::Host::new(config, start.dir.path(), self.clock.clone());
+        let now = Now {
+            at: self.clock.moment(),
+            wall: self.clock.wall(),
+        };
+        let (mut actor, mailbox) = match existing {
+            Some((log, records)) => Actor::resume(log, records, machine, workers, now)?,
+            None => Actor::create(start.dir, &opening, machine, workers)?,
+        };
+        actor.watch(start.watcher, now);
+        let handle = actor.handle();
+        let clock = self.clock.clone();
+        let thread = std::thread::Builder::new()
+            .name(format!("session:{}", start.id))
+            .spawn(move || {
+                actor.run(mailbox, || Now {
+                    at: clock.moment(),
+                    wall: clock.wall(),
+                });
+            })?;
+        self.threads.push(thread);
+        Ok(handle)
+    }
+}
+
+impl Drop for Host {
+    /// The registry has closed its actors before releasing its host.
+    fn drop(&mut self) {
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+    }
+}
