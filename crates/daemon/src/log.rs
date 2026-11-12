@@ -44,8 +44,13 @@ impl Log {
         let file = dir.file(NAME, Open::Write)?;
         lock(&file)?;
 
-        let (records, offsets) = parse(&file)?;
-        let end = offsets[offsets.len() - 1];
+        let mut records = Vec::new();
+        let mut offsets = vec![0];
+        let end = parse(&file, |_, record, end| {
+            records.push(record);
+            offsets.push(end);
+            Ok(())
+        })?;
 
         file.set_len(end)?;
 
@@ -112,39 +117,45 @@ impl Log {
 /// The records of the log in `dir`, read as a stranger: without its lock,
 /// so beside whoever writes it, and up to the last whole line.
 pub fn read(dir: &Directory) -> Result<Vec<Record>> {
-    let file = dir.file(NAME, Open::Read)?;
-    Ok(parse(&file)?.0)
+    let mut records = Vec::new();
+    scan(dir, |_, record| {
+        records.push(record);
+        Ok(())
+    })?;
+    Ok(records)
 }
 
-/// The whole lines of `file` as records, and where each begins, then where
-/// the last ends.
-fn parse(file: &File) -> Result<(Vec<Record>, Vec<u64>)> {
-    let mut records = Vec::new();
-    let mut offsets = vec![0];
-    let mut end = 0u64;
+/// Visits whole records without retaining the log or taking the writer's lock.
+pub fn scan(dir: &Directory, mut each: impl FnMut(Seq, Record) -> Result<()>) -> Result<()> {
+    let file = dir.file(NAME, Open::Read)?;
+    parse(&file, |seq, record, _| each(seq, record))?;
+    Ok(())
+}
 
+/// One bounded line parser for owners, snapshots and streaming readers; returns the last whole byte.
+fn parse(file: &File, mut each: impl FnMut(Seq, Record, u64) -> Result<()>) -> Result<u64> {
+    let mut seq = 0;
+    let mut end = 0;
     let mut reader = BufReader::new(file);
-
     loop {
         let mut line = Vec::new();
-        let limit = RECORD_LIMIT as u64 + 1;
-        let read = (&mut reader).take(limit).read_until(b'\n', &mut line)?;
-
+        let read = (&mut reader)
+            .take(RECORD_LIMIT as u64 + 1)
+            .read_until(b'\n', &mut line)?;
+        if read > RECORD_LIMIT {
+            return Err(Error::new("RecordLimit"));
+        }
         if read == 0 || line.last() != Some(&b'\n') {
             break;
         }
-
         let record = serde_json::from_slice(&line).map_err(|error| {
-            let line = records.len() + 1;
-            Error::from(error).with(Fact::Detail("record", line.to_string()))
+            Error::from(error).with(Fact::Detail("record", (seq + 1).to_string()))
         })?;
-        records.push(record);
-
         end += read as u64;
-        offsets.push(end);
+        each(seq, record, end)?;
+        seq += 1;
     }
-
-    Ok((records, offsets))
+    Ok(end)
 }
 
 /// One writer per log: a second owner fails here instead of interleaving.
