@@ -77,7 +77,13 @@ impl Machine {
                 .is_some_and(|threshold| self.context_tokens() >= threshold)
     }
 
-    pub(super) fn manual_compact(&mut self, focus: Option<String>, now: Now) -> Result<()> {
+    pub(super) fn manual_compact(
+        &mut self,
+        client: String,
+        key: u64,
+        focus: Option<String>,
+        now: Now,
+    ) -> Result<()> {
         let error = if !matches!(self.stage, Stage::Idle) {
             Some(Error::new("SessionBusy"))
         } else if self.state.frame().is_none() || !self.fresh() {
@@ -86,7 +92,7 @@ impl Machine {
             None
         };
         if let Some(error) = error {
-            self.effects.push(Effect::Rejected(error));
+            self.effects.push(Effect::Refused { client, key, error });
             return Ok(());
         }
         self.start_turn(now)?;
