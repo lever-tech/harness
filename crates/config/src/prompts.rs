@@ -24,7 +24,6 @@ pub struct Prompts {
     /// The system message.
     pub instructions: String,
     pub compact: String,
-    pub resume: String,
     /// The tools' own descriptions.
     pub shell: String,
     pub mcp: String,
@@ -41,7 +40,6 @@ impl Prompts {
         for (field, text) in [
             ("rules", &self.instructions),
             ("compact", &self.compact),
-            ("resume", &self.resume),
             ("shell", &self.shell),
             ("mcp", &self.mcp),
             ("agent", &self.agent),
@@ -51,11 +49,8 @@ impl Prompts {
                 return Err(Error::new("InvalidPrompt").field(field));
             }
         }
-        // A compaction must ask for something, and say how to go on.
-        for (field, text) in [("compact", &self.compact), ("resume", &self.resume)] {
-            if text.trim().is_empty() {
-                return Err(Error::new("InvalidPrompt").field(field));
-            }
+        if self.compact.trim().is_empty() {
+            return Err(Error::new("InvalidPrompt").field("compact"));
         }
         Ok(())
     }

@@ -97,9 +97,6 @@ impl Engine {
                 return end.result;
             }
             let first = next.expect("host continues only an offered follow-up");
-            if inbox.intent == Intent::Force {
-                input.defer();
-            }
             task = Task::Prompt(first.text.clone());
             initial = Some(first);
         }
@@ -113,9 +110,11 @@ impl Engine {
     ) -> Result<Outcome> {
         match task {
             Task::Prompt(prompt) => {
-                if !input.take_deferred() {
-                    self.auto_compact(host, run, false)?;
-                }
+                self.auto_compact(
+                    host,
+                    run,
+                    lh_core::compaction::estimate(&[Message::text(Role::User, prompt.clone())]),
+                )?;
                 if input.first().is_some() {
                     Self::insert(host, input)?;
                 } else {
@@ -130,12 +129,7 @@ impl Engine {
                 self.steps(host, run, input)
             }
             Task::Compact(text) => {
-                self.compact(
-                    host,
-                    run,
-                    text.clone()
-                        .unwrap_or_else(|| self.settings.prompts.compact.clone()),
-                )?;
+                self.compact(host, run, text.as_deref())?;
                 if self.deliver(host, run, input)? {
                     self.steps(host, run, input)
                 } else {
@@ -182,6 +176,16 @@ impl Engine {
                 }
                 return Ok(delivered);
             }
+            let pending = host
+                .history()
+                .inputs
+                .get(input.first().expect("pending input"))
+                .ok_or(Error::new("InvalidInputIdentity"))?;
+            let incoming = lh_core::compaction::estimate(&[Message::text(
+                Role::User,
+                pending.text.to_string(),
+            )]);
+            self.auto_compact(host, run, incoming)?;
             Self::insert(host, input)?;
             delivered = true;
         }
@@ -189,6 +193,7 @@ impl Engine {
     fn steps(&self, host: &mut dyn Host, run: &mut Run, input: &mut Input) -> Result<Outcome> {
         loop {
             self.deliver(host, run, input)?;
+            self.auto_compact(host, run, 0)?;
             let response = self.call(host, run)?;
             let calls = response.message.tool_calls.clone();
             log(
@@ -212,7 +217,7 @@ impl Engine {
             if self.batch(host, run, &calls, &replaced)? {
                 return Ok(Outcome::ApprovalRequired);
             }
-            self.auto_compact(host, run, true)?;
+            self.auto_compact(host, run, 0)?;
         }
     }
 }

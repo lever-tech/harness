@@ -151,6 +151,19 @@ fn decode<D: Decode + Default>(reply: &mut dyn Reply, started: Moment) -> Exchan
             if read.is_ok()
                 && let Some(line) = provider_said(&bytes)
             {
+                // Classify overflow without persisting provider text, which
+                // can echo credentials or user input.
+                let lower = line.to_ascii_lowercase();
+                let overflow = matches!(status, 400 | 413 | 422)
+                    && lower.contains("context")
+                    && ["length", "window", "exceed", "too long"]
+                        .iter()
+                        .any(|word| lower.contains(word));
+                let error = if overflow {
+                    Error::new("ContextTooLarge").with(Fact::Status(status))
+                } else {
+                    error
+                };
                 reply
                     .observe(Event::Warning {
                         content: format!("provider {status}: {line}"),

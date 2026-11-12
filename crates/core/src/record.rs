@@ -76,6 +76,9 @@ pub enum Record {
     Policy(PolicyRecord),
     Edit {
         kind: EditKind,
+        /// Input tokens before and estimated tokens after compaction.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tokens: Option<[u64; 2]>,
         messages: Vec<Entry>,
         /// One checked editor transaction, never a separate instructions save.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -287,6 +290,9 @@ impl Frame {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Attempt {
+    /// A summary-only request, not usage for the active model projection.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub summary: bool,
     pub attempt: u32,
     pub http_status: u16,
     pub error: Option<String>,

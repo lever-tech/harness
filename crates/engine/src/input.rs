@@ -55,7 +55,6 @@ pub fn eligible(end: &Completion, intent: Intent, close: bool) -> bool {
 #[derive(Debug, Default)]
 pub(crate) struct Input {
     pending: VecDeque<u64>,
-    deferred: bool,
 }
 impl Input {
     pub(crate) fn accept(&mut self, inputs: Vec<u64>) -> Result<()> {
@@ -82,12 +81,6 @@ impl Input {
     }
     pub(crate) fn consumed(&mut self) {
         self.pending.pop_front().expect("accepted input");
-    }
-    pub(crate) fn defer(&mut self) {
-        self.deferred = true;
-    }
-    pub(crate) fn take_deferred(&mut self) -> bool {
-        std::mem::take(&mut self.deferred)
     }
     pub(crate) fn clear(&mut self) {
         *self = Self::default();
@@ -129,15 +122,12 @@ mod tests {
         }
     }
     #[test]
-    fn selection_keeps_only_ordered_identities_and_one_shot_deferral() {
+    fn selection_keeps_only_ordered_identities() {
         let mut input = Input::default();
         input.accept(vec![1, 2, 1]).unwrap();
         assert_eq!(input.first(), Some(1));
         input.consumed();
         assert_eq!(input.first(), Some(2));
-        input.defer();
-        assert!(input.take_deferred());
-        assert!(!input.take_deferred());
         input.consumed();
         assert!(input.first().is_none());
     }

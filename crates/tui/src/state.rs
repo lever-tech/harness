@@ -44,7 +44,7 @@ use lh_core::policy::Approval;
 #[allow(clippy::useless_attribute, clippy::pub_use)]
 pub(crate) use lh_front::state::{Action, Click, Frame, Pinned, Program, Selection};
 #[cfg(test)]
-use lh_front::state::{COMPACTING, Call, ModelActivity, duration};
+use lh_front::state::{Call, ModelActivity, duration};
 
 /// Holds what only a host with a terminal knows; a browser keeps only [`Meta`].
 #[derive(Clone, Default)]
@@ -3261,13 +3261,13 @@ pub(crate) mod tests {
     }
     #[test]
     fn a_compaction_is_a_turn_with_its_own_activity_and_a_failed_one_ends_it() {
-        let compacted = |ui: &mut State, removed, error: Option<&str>| {
+        let compacted = |ui: &mut State, error: Option<&str>| {
             let failure = lh_core::record::Failure {
                 error: error.map(Into::into),
                 detail: error.map(|_| "File too large".into()),
                 at: None,
             };
-            ui.update(Event::Compacted { removed, failure });
+            ui.update(Event::Compacted { failure });
         };
         let mut ui = state();
         ui.user("hi");
@@ -3276,15 +3276,15 @@ pub(crate) mod tests {
         ui.update(Event::Compacting);
         stream(&mut ui, "summary\n");
         assert_eq!(ui.activity, Some("compacting"), "text keeps the activity");
-        compacted(&mut ui, 1, None);
+        compacted(&mut ui, None);
         assert_eq!(ui.activity, Some("working"));
-        let shown = ["", COMPACTING, "summary", "compacted: 1 message removed"];
+        let shown = [""];
         assert_eq!(took(&mut ui), shown);
         // A failed compaction ends its activity without promising rollback.
         let mut ui = state();
         ui.begin();
         ui.update(Event::Compacting);
-        compacted(&mut ui, 0, Some("IoError"));
+        compacted(&mut ui, Some("IoError"));
         assert!(!ui.compacting);
         assert_eq!(ui.activity, Some("working"));
         let rows = took(&mut ui);

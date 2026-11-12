@@ -878,6 +878,7 @@ mod tests {
                 .unwrap();
             log.append(Record::Edit {
                 kind: lh_core::record::EditKind::Manual,
+                tokens: None,
                 frame: None,
                 messages: vec![Entry::Keep(log.history.sources[0])],
             })
@@ -1267,6 +1268,7 @@ mod tests {
             let messages = vec![Entry::Keep(log.history.sources[0])];
             log.append(Record::Edit {
                 kind: lh_core::record::EditKind::Manual,
+                tokens: None,
                 messages,
                 frame: None,
             })
@@ -1302,6 +1304,7 @@ mod tests {
         parent
             .append(Record::Edit {
                 kind: lh_core::record::EditKind::Manual,
+                tokens: None,
                 messages,
                 frame: None,
             })
@@ -1495,6 +1498,7 @@ mod tests {
         ];
         log.append(Record::Edit {
             kind: lh_core::record::EditKind::Manual,
+            tokens: None,
             frame: None,
             messages,
         })
@@ -1621,6 +1625,7 @@ mod tests {
         );
         assert!(
             matches!(&records[0].1, Record::Edit { kind: lh_core::record::EditKind::Manual,
+tokens: None,
 frame: Some(frame), messages } if frame.instructions == atomic && messages.len() == 4)
         );
         let read = Read::Message {
@@ -1930,6 +1935,7 @@ frame: Some(frame), messages } if frame.instructions == atomic && messages.len()
         // Another view's rewind replaces the display this window was built on.
         log.append(Record::Edit {
             kind: lh_core::record::EditKind::Manual,
+            tokens: None,
             frame: None,
             messages: vec![
                 Entry::Keep(log.history.sources[0]),

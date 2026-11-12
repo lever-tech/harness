@@ -66,6 +66,7 @@ pub struct Profile {
     pub cost: Option<Cost>,
     pub context_tokens: Option<Int<1, 1_000_000_000>>,
     pub compact_threshold: Option<Int<1, 1_000_000_000>>,
+    pub compaction: lh_core::compaction::Policy,
     pub command_output_bytes: Int<1024, 1_048_576>,
     pub media: Vec<Kind>,
     pub mcp: Vec<McpEntry>,
@@ -83,7 +84,6 @@ pub struct File {
     /// Each prompt's files; unset, the built-in prompt.
     pub rules: Option<Vec<PathBuf>>,
     pub compact: Option<Vec<PathBuf>>,
-    pub resume: Option<Vec<PathBuf>>,
     pub tool_descriptions: ToolDescriptions,
     pub mcp_servers: BTreeMap<ServerName, McpServer>,
     /// The directories `load` reads as `NAME/PATH`, each name 1 to 64 of
@@ -141,7 +141,6 @@ impl File {
             cache_warming: need(layer.cache_warming, "cache_warming")?,
             rules: layer.rules.take(),
             compact: layer.compact.take(),
-            resume: layer.resume.take(),
             tool_descriptions: layer.tool_descriptions.take().unwrap_or_default(),
             mcp_servers: layer.mcp_servers.take().unwrap_or_default(),
             mounts: mounts(layer.mounts.take())?,
@@ -197,7 +196,12 @@ impl Profile {
         // fills the window.
         let reserve = need(layer.compact_reserve, "compact_reserve")?.0;
         let room = context_tokens.map(|window| Int(window.0.saturating_sub(reserve).max(1)));
+        let compaction = layer.compaction.take().unwrap_or_default();
+        compaction
+            .check()
+            .map_err(|error| error.field("compaction"))?;
         Ok(Self {
+            compaction,
             endpoint,
             configured_model: model.clone(),
             model,

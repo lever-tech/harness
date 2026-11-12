@@ -503,7 +503,7 @@ mod tests {
         );
         append(
             &mut log,
-            json!({"type":"message","message":{"role":"user","content":"not the label","prompt":"resume"}}),
+            json!({"type":"message","message":{"role":"assistant","content":"not the label","prompt":"checkpoint"}}),
         );
         append(
             &mut log,

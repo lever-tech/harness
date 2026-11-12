@@ -216,6 +216,8 @@ pub enum Recorded {
     /// tail resets and reads it again.
     Edit {
         kind: crate::record::EditKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tokens: Option<[u64; 2]>,
     },
     Rewind {
         to: u64,
@@ -242,7 +244,10 @@ impl Recorded {
                 message: RecordedMessage::from(message).into_owned(),
             },
             Record::Policy(policy) => Self::Policy(policy.into()),
-            Record::Edit { kind, .. } => Self::Edit { kind: *kind },
+            Record::Edit { kind, tokens, .. } => Self::Edit {
+                kind: *kind,
+                tokens: *tokens,
+            },
             Record::Rewind { to } => Self::Rewind { to: *to },
             Record::Settings(settings) => Self::Settings(settings.into()),
             Record::Started { at_ms, .. } => Self::Started { at_ms: *at_ms },
@@ -387,6 +392,8 @@ impl From<&Settings> for RecordedSettings {
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RecordedAttempt {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub summary: bool,
     pub attempt: u32,
     pub http_status: u16,
     pub error: Option<String>,
@@ -405,6 +412,7 @@ pub struct RecordedAttempt {
 impl From<&Attempt> for RecordedAttempt {
     fn from(attempt: &Attempt) -> Self {
         Self {
+            summary: attempt.summary,
             attempt: attempt.attempt,
             http_status: attempt.http_status,
             error: attempt.error.clone(),
@@ -1255,7 +1263,6 @@ mod recorded_tests {
                 level: Level::Warning,
             },
             Live::Compacted {
-                removed: 2,
                 failure: Failure::default(),
             },
         ];
@@ -2251,6 +2258,7 @@ impl RecordedAttempt {
         // A cancel that carries usage reports what it spent; one without usage
         // is unknown, and a broken or refused response may have metered only
         // part of its output. Both mark the total incomplete.
+        let last = total.last;
         let cancelled = self.error.as_deref() == Some(Error::CANCELLED);
         if self.error.is_some() && !(cancelled && self.usage.is_some()) {
             total.complete = false;
@@ -2261,6 +2269,9 @@ impl RecordedAttempt {
             total.timed(self.speed());
         } else if self.output_ms.is_some() {
             total.add(None, None);
+        }
+        if self.summary {
+            total.last = last;
         }
     }
 }

@@ -890,7 +890,6 @@ impl<'a> Ui<'a> {
     }
     /// Folds one covered record or live event, and says whether an edit needs a new seed.
     fn recorded(&mut self, line: worker::Seen) -> bool {
-        let mut reload = false;
         // What this view already showed is not shown twice: a record it replayed itself, a
         // line another read applied, or live lines read again from their start.
         let seen = self.worker.as_ref().map_or(0, Worker::seen);
@@ -927,24 +926,16 @@ impl<'a> Ui<'a> {
         {
             self.take_frame(frame);
         }
-        // An edit another view made replaces the conversation: read the log
-        // whole and replace the rows, not add to them. An edit of this
-        // view's own turn — a compaction — keeps the rows it shows.
-        if matches!(event, lh_core::event::Event::Record(Record::Edit { .. })) {
-            if !self.working() {
-                reload = true;
-            }
+        // Context changes append history nodes; their earlier rows stay valid.
+        if let Some(position) = line.position {
+            self.state.followed_live(event, end.unwrap_or(0), position);
         } else {
-            if let Some(position) = line.position {
-                self.state.followed_live(event, end.unwrap_or(0), position);
-            } else {
-                self.state.followed(event, end.unwrap_or(0));
-            }
+            self.state.followed(event, end.unwrap_or(0));
         }
         if record && let Some(worker) = &self.worker {
             worker.rendered(end);
         }
-        reload
+        false
     }
     /// Applies the worker batch; questions wait while the terminal is lent.
     fn drain(&mut self, mut term: Option<&mut Terminal>) -> Result<bool> {
@@ -3066,7 +3057,7 @@ mod tests {
         let prompt = tmp.path().join("custom.txt");
         fs::write(&prompt, "custom prompt retained exactly\n").unwrap();
         let tools = json!({"shell": prompt, "mcp": prompt, "agent": prompt});
-        let extra = json!({"rules": [prompt], "compact": [prompt], "resume": [prompt],
+        let extra = json!({"rules": [prompt], "compact": [prompt],
             "tool_descriptions": tools});
         let (config, sessions) = config_in(tmp.path(), &peer.url, extra);
         let mut ui = Ui::test(&config, &sessions, None, None);
@@ -3341,22 +3332,22 @@ mod tests {
         ui.enter("gamma");
         // Without text, `/compact` sends the built-in compaction prompt.
         let shown = ui.enter("/compact");
-        assert!(shown.contains("compacted: 4 messages removed"), "{shown:?}");
+        assert!(shown.contains("compacted ·"), "{shown:?}");
         ui.enter("delta");
-        assert!(ui.enter("/compact keep names").contains("compacted: "));
+        assert!(ui.enter("/compact keep names").contains("compacted ·"));
         ui.enter("epsilon");
         let requests: Vec<_> = peer.finish().iter().map(body).collect();
         assert!(requests[2].contains("alpha reply") && !requests[2].contains("beta"));
-        assert!(requests[3].contains("Replace the conversation above"));
-        assert!(requests[4].contains("first summary") && !requests[4].contains("alpha"));
+        assert!(requests[3].contains("Write a checkpoint"));
+        assert!(requests[4].contains("first summary") && requests[4].contains("alpha"));
         // A compaction keeps only its prompt and the summary.
         let last = &requests[6];
         assert!(
-            last.contains("keep names") && last.contains("second summary"),
+            !last.contains("keep names") && last.contains("second summary"),
             "{last}"
         );
         assert!(
-            !last.contains("delta") && !last.contains("Summarize"),
+            last.contains("delta") && !last.contains("Write a checkpoint"),
             "{last}"
         );
     }
@@ -3512,8 +3503,20 @@ mod tests {
     #[test]
     fn empty_enter_interrupts_startup_compaction_and_preserves_the_initial_prompt() {
         // The startup summary never ends naturally.
-        let (peer, arrived, _go) = held(vec![text("seed answer"), Vec::new(), text("done")], 1);
-        let (_tmp, config, sessions) = setup(&peer.url, json!({"compact_threshold": 100}));
+        let (peer, arrived, _go) = held(
+            vec![
+                reply(
+                    "seed answer",
+                    None,
+                    json!({"prompt_tokens":10000,"completion_tokens":1}),
+                ),
+                Vec::new(),
+                text("checkpoint"),
+                text("done"),
+            ],
+            1,
+        );
+        let (_tmp, config, sessions) = setup(&peer.url, json!({"compact_threshold": 5000}));
         let mut ui = Ui::test(&config, &sessions, None, None);
         ui.enter("seed");
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -3535,12 +3538,12 @@ mod tests {
         let requests = peer.finish();
         assert_eq!(
             requests.len(),
-            3,
-            "the forced restart must not request another summary"
+            4,
+            "the forced restart must pass context safety before delivering inputs"
         );
         let users = ["seed", "initial waiting for compaction", "queued one"];
         let users = [&users[..], &["queued two"]].concat();
-        assert_eq!(asked(&requests, 2), users);
+        assert_eq!(asked(&requests, 3), users);
         assert_eq!(logged(&ui.path), users);
     }
 
@@ -3561,7 +3564,7 @@ mod tests {
         assert!(!body(&requests[1]).contains("continue explicitly"));
         let last = body(&requests[2]);
         assert!(last.contains("continue explicitly\\nkeep the second line"));
-        assert!(!last.contains("\"content\":\"first\""));
+        assert!(last.contains("\"content\":\"first\""));
         let records = log(&ui.path);
         let at = |hit: fn(&Value) -> bool| records.iter().position(hit).unwrap();
         let queued = at(|r| r["message"]["content"] == "continue explicitly\nkeep the second line");
@@ -3571,9 +3574,17 @@ mod tests {
 
     #[test]
     fn automatic_midturn_compaction_resumes_before_delivering_queued_work() {
-        let replies = vec![calls("true"), text("summary"), text("continued")];
+        let replies = vec![
+            reply(
+                "",
+                Some("true"),
+                json!({"prompt_tokens":10000,"completion_tokens":1}),
+            ),
+            text("summary"),
+            text("continued"),
+        ];
         let (peer, arrived, go) = held(replies, 1);
-        let (_tmp, config, sessions) = setup(&peer.url, json!({"compact_threshold":2}));
+        let (_tmp, config, sessions) = setup(&peer.url, json!({"compact_threshold":5000}));
         let mut ui = Ui::test(&config, &sessions, None, None);
         ui.key("first");
         ui.pump(|_| arrived.try_recv().ok());
@@ -3583,18 +3594,14 @@ mod tests {
         let requests = peer.finish();
         assert_eq!(requests.len(), 3);
         assert!(!body(&requests[1]).contains("queued work"));
-        let sent = sent(&requests);
-        let messages = sent[2]["messages"].as_array().unwrap();
-        let tail: Vec<_> = (messages[2..].iter())
-            .map(|m| m["content"].as_str().unwrap())
-            .collect();
-        let resume = lh_host::config::RESUME;
-        assert_eq!(tail, ["summary", resume, "queued work\nsecond line"]);
+        let last = body(&requests[2]);
+        assert!(last.contains("summary") && last.contains("queued work\\nsecond line"));
+        assert!(!last.contains("Go on."));
         let records = log(&ui.path);
         let at = |hit: fn(&Value) -> bool| records.iter().position(hit).unwrap();
-        let resume = at(|r| r["message"]["prompt"] == "resume");
         let queued = at(|r| r["message"]["content"] == "queued work\nsecond line");
-        assert!(at(|r| r["type"] == "edit") < resume && resume < queued);
+        assert!(at(|r| r["type"] == "edit") < queued);
+        assert!(!records.iter().any(|r| r["message"]["prompt"] == "resume"));
     }
 
     #[test]
@@ -3613,11 +3620,7 @@ mod tests {
         assert_eq!(ui.state.prompt.text, "undelivered\nfull text");
         assert!(ui.state.activity.is_none());
         let records = log(&ui.path);
-        let restored = records.iter().rev().find(|r| r["type"] == "edit").unwrap();
-        assert_eq!(restored["kind"], "compaction");
-        let kept = restored["messages"].as_array().unwrap();
-        assert_eq!(kept.len(), 3);
-        assert!(kept.iter().all(|source| source["end"].as_u64().is_some()));
+        assert!(records.iter().all(|record| record["type"] != "edit"));
         ui.enter("recovered");
         let last = body(&peer.finish()[2]);
         assert!(last.contains("first") && last.contains("recovered"));
@@ -3728,9 +3731,17 @@ mod tests {
 
     #[test]
     fn a_click_on_a_block_an_edit_left_behind_reads_the_log_again() {
-        let replies = vec![calls("true"), text("summary"), text("continued")];
+        let replies = vec![
+            reply(
+                "",
+                Some("true"),
+                json!({"prompt_tokens":10000,"completion_tokens":1}),
+            ),
+            text("summary"),
+            text("continued"),
+        ];
         let (peer, arrived, go) = held(replies, 1);
-        let (_tmp, config, sessions) = setup(&peer.url, json!({"compact_threshold":2}));
+        let (_tmp, config, sessions) = setup(&peer.url, json!({"compact_threshold":5000}));
         let mut ui = Ui::test(&config, &sessions, None, None);
         ui.key("first");
         ui.pump(|_| arrived.try_recv().ok());

@@ -32,7 +32,6 @@ fn from_source(path: &Path, profile: Option<&str>, source: &str) -> Result<Confi
     let prompts = Prompts {
         instructions: INSTRUCTIONS.to_owned(),
         compact: "Summarize.".to_owned(),
-        resume: "Go on.".to_owned(),
         shell: SHELL.to_owned(),
         mcp: MCP.to_owned(),
         agent: AGENT.to_owned(),
@@ -813,4 +812,31 @@ fn a_server_may_set_the_deadline_a_call_that_names_none_gets() {
     assert_eq!(cfg.file.mcp_servers["fake"].timeout_s, None);
     // A deadline of zero is not a deadline.
     assert!(top(server(json!({"timeout_s": 0}))).is_err());
+}
+
+#[test]
+fn compaction_policy_is_one_bounded_value_with_opt_in_variants() {
+    let defaults = ok(json!({})).profile.compaction;
+    assert_eq!(defaults, lh_core::compaction::Policy::default());
+    let cfg = ok(
+        json!({"compaction": {"tail_tokens": 300, "keep_user_tokens": 50,
+        "mask_outputs": true, "summary_model": "smaller"}}),
+    );
+    assert_eq!(cfg.profile.compaction.tail_tokens, 300);
+    assert_eq!(
+        cfg.profile.compaction.summary_model.as_deref(),
+        Some("smaller")
+    );
+    for value in [
+        json!({"tail_tokens": 1_000_000_001}),
+        json!({"keep_user_tokens": 1_000_000_001}),
+        json!({"summary_model": ""}),
+        json!({"summary_model": "x".repeat(257)}),
+    ] {
+        refused(
+            profile(json!({"compaction": value})),
+            "InvalidCompactionPolicy",
+            "compaction",
+        );
+    }
 }

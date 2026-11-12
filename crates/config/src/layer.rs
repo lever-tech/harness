@@ -92,6 +92,9 @@ pub struct Layer {
     /// Tokens the window keeps free when compaction starts, so the turn that
     /// crosses the threshold still fits; default 32000.
     pub compact_reserve: Option<Int<1, 1_000_000_000>>,
+    /// Compaction policy: whole-atom tail tokens (20000), extra user tokens
+    /// (0), output masking (false), and an optional same-endpoint summary model.
+    pub compaction: Option<lh_core::compaction::Policy>,
     /// Bytes of each command's output the model reads, from its start and its
     /// end; default 32768. The output file keeps all of it.
     pub command_output_bytes: Option<Int<1024, 1_048_576>>,
@@ -114,8 +117,6 @@ pub struct Layer {
     pub rules: Option<Vec<PathBuf>>,
     /// The compaction prompt, and the prompt after a mid-turn compaction.
     pub compact: Option<Vec<PathBuf>>,
-    /// The prompt that resumes a conversation.
-    pub resume: Option<Vec<PathBuf>>,
     /// Each tool's description, in place of the one built in; lh adds the
     /// facts it knows, such as limits.
     pub tool_descriptions: Option<ToolDescriptions>,
@@ -227,6 +228,7 @@ takes! {
     BTreeMap<String, Mount> => "NAME to DIRECTORY or {dir: DIRECTORY, model: read | none}",
     Colors => "a [color block](#colors)",
     Cost => "a [cost block](#cost)",
+    lh_core::compaction::Policy => "{tail_tokens, keep_user_tokens, mask_outputs, summary_model}",
     PromptCache => "a map of `short` and `long`, each 1 to 86400 seconds",
     Policy => "a map of `shell`, `mcp`, `agent` to [rules](#policy)",
     ToolDescriptions => "a map of `shell`, `mcp`, `agent` to FILE",
@@ -430,7 +432,6 @@ impl Layer {
         for (field, paths) in [
             ("rules", self.rules.as_mut()),
             ("compact", self.compact.as_mut()),
-            ("resume", self.resume.as_mut()),
         ] {
             paths.into_iter().flatten().try_for_each(at(field))?;
         }

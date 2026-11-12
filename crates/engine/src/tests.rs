@@ -35,7 +35,6 @@ fn settings(fields: Value) -> EngineSettings {
     let prompts = Prompts {
         instructions: "instructions".into(),
         compact: "Summarize.".into(),
-        resume: "Go on.".into(),
         ..Prompts::default()
     };
     EngineSettings::of(&Config::parse(&path, &[document], None, |_| Ok(prompts)).unwrap())
@@ -673,9 +672,9 @@ fn serve(engine: &mut Engine, host: &mut SyntheticHost, text: &str, id: u64) -> 
     engine.serve(host, Task::Prompt(text.into()), Some(accepted(id, text)))
 }
 #[test]
-fn forced_followup_defers_compaction_once_and_duplicate_text_keeps_its_identity() {
-    use lh_core::{conversation::Prompt, event::Event};
-    let usage = usage(7, 2);
+fn forced_followup_checks_context_and_duplicate_text_keeps_its_identity() {
+    use lh_core::event::Event;
+    let usage = usage(700, 2);
     let late = Reply {
         usage: Some(usage),
         stop: true,
@@ -687,11 +686,12 @@ fn forced_followup_defers_compaction_once_and_duplicate_text_keeps_its_identity(
     };
     let replies = vec![
         late,
+        Reply::text("first checkpoint"),
         full,
-        Reply::text("summary"),
+        Reply::text("second checkpoint"),
         Reply::text("second follow-up"),
     ];
-    let (mut engine, mut host) = serving(json!({"compact_threshold": 1}), replies);
+    let (mut engine, mut host) = serving(json!({"compact_threshold": 200}), replies);
     host.idle
         .push_back(idle(accepted(2, "same"), Intent::Force));
     host.idle.push_back(idle(accepted(3, "same"), Intent::Run));
@@ -701,7 +701,7 @@ fn forced_followup_defers_compaction_once_and_duplicate_text_keeps_its_identity(
     );
     let ids = [1, 2, 3].map(|id| accepted(id, "same").id);
     assert_eq!(host.delivered, ids);
-    assert_eq!(host.sent.len(), 4);
+    assert_eq!(host.sent.len(), 5);
     let (mut open, mut compacted, mut runs) = (false, Vec::new(), 0);
     for record in &host.records {
         match record {
@@ -714,25 +714,21 @@ fn forced_followup_defers_compaction_once_and_duplicate_text_keeps_its_identity(
                 assert!(open);
                 open = false;
             }
-            Record::Message {
-                input: None,
-                message,
-            } if message.prompt == Some(Prompt::Compact) => compacted.push(runs),
+            Record::Edit {
+                kind: lh_core::record::EditKind::Compaction,
+                ..
+            } => compacted.push(runs),
             _ => {}
         }
     }
     assert!(!open);
     assert_eq!(runs, 3);
-    assert_eq!(
-        compacted,
-        [3],
-        "force skips the first check, not every future check"
-    );
+    assert_eq!(compacted, [2, 3], "force never bypasses context safety");
     let compacting = host
         .events
         .iter()
         .filter(|e| matches!(e, Event::Compacting));
-    assert_eq!(compacting.count(), 1);
+    assert_eq!(compacting.count(), 2);
     assert!(!host.history().open);
 }
 #[test]
@@ -1194,6 +1190,7 @@ fn authored_unanswered_rebound_calls_are_context_not_recovery_or_execution() {
     let messages = vec![Entry::Keep(host.history().sources[0]), new(), new()];
     host.append(Record::Edit {
         kind: lh_core::record::EditKind::Manual,
+        tokens: None,
         messages,
         frame: None,
     })
@@ -1239,6 +1236,7 @@ fn editing_a_possibly_issued_id_does_not_transfer_its_reserved_artifact_to_autho
     ];
     host.append(Record::Edit {
         kind: lh_core::record::EditKind::Manual,
+        tokens: None,
         messages,
         frame: None,
     })
@@ -1266,6 +1264,7 @@ fn original_child_occurrence_reconciles_after_edit_without_repairing_a_rebound_a
     let messages = vec![Entry::Keep(host.history().sources[0]), authored];
     host.append(Record::Edit {
         kind: lh_core::record::EditKind::Manual,
+        tokens: None,
         messages,
         frame: None,
     })
@@ -1509,4 +1508,215 @@ fn a_stopped_run_waits_through_its_stop_for_its_children_until_close_or_force() 
     assert!(!result.unwrap());
     assert!(host.child_boundaries.is_empty());
     assert!(host.child_stops.is_empty());
+}
+
+#[test]
+fn compaction_is_one_summary_only_edit_with_a_verbatim_tail_on_every_wire() {
+    for wire in [
+        Wire::ChatCompletions,
+        Wire::OpenaiResponses,
+        Wire::AnthropicMessages,
+    ] {
+        let engine = engine();
+        let mut host = host_with_wire(
+            wire,
+            vec![Reply::text("checkpoint"), Reply::text("continued")],
+        );
+        let source = host.history().sources[1];
+        let before = host.records.len();
+        engine
+            .compact(&mut host, &mut Run::default(), Some("keep exact paths"))
+            .unwrap();
+        assert_eq!(host.history().messages.len(), 3);
+        assert_eq!(
+            host.history().messages[1].content.as_deref(),
+            Some("checkpoint")
+        );
+        assert_eq!(host.history().sources[2], source);
+        let records = &host.records[before..];
+        assert_eq!(
+            records
+                .iter()
+                .filter(|record| matches!(record, Record::Edit { .. }))
+                .count(),
+            1
+        );
+        assert!(
+            !records
+                .iter()
+                .any(|record| matches!(record, Record::Message { .. }))
+        );
+        assert!(
+            host.history()
+                .messages
+                .iter()
+                .all(|m| m.role != Role::User || m.prompt.is_none())
+        );
+        let request = String::from_utf8_lossy(&host.sent[0].body);
+        assert!(request.contains("Summarize.") && request.contains("keep exact paths"));
+        engine.call(&mut host, &mut Run::default()).unwrap();
+        let next = String::from_utf8_lossy(&host.sent[1].body);
+        assert!(next.contains("Continue the user's task") && next.contains("checkpoint"));
+        assert!(!next.contains("Summarize.") && !next.contains("keep exact paths"));
+        assert_eq!(
+            engine
+                .compact(&mut host, &mut Run::default(), None)
+                .unwrap_err()
+                .name(),
+            "NothingToCompact"
+        );
+    }
+}
+
+#[test]
+fn failed_summary_leaves_both_context_and_display_unchanged() {
+    for reply in [Reply::status(400), raw("data: {\"choices\":[{\"delta\":{\"content\":\"cut\"},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n".into())] {
+        let mut host = host(vec![reply]);
+        let before = host.history().messages.clone();
+        let rows = host.history().display.len();
+        assert!(engine().compact(&mut host, &mut Run::default(), None).is_err());
+        assert_eq!(host.history().messages, before);
+        assert!(host.history().display.len() >= rows); // Accounting remains durable.
+        assert!(host.records.iter().all(|record| !matches!(record, Record::Edit { .. })));
+        assert_eq!(host.sent.len(), 1);
+    }
+}
+
+#[test]
+fn context_trigger_includes_local_additions_and_is_invalidated_by_an_edit() {
+    let mut host = host(Vec::new());
+    let initial = host.history().context_tokens();
+    let attempt = Attempt {
+        attempt: 1,
+        usage: Some(usage(100, 5)),
+        body_sha256: "0123456789abcdef".into(),
+        ..Attempt::default()
+    };
+    host.append(Record::Attempt(attempt.clone())).unwrap();
+    assert_eq!(host.history().context_tokens(), 100);
+    host.append(Record::Message {
+        input: None,
+        message: Message::text(Role::Assistant, "answer".repeat(100)),
+    })
+    .unwrap();
+    assert!(host.history().context_tokens() > 200);
+    let mut summary = attempt;
+    summary.summary = true;
+    summary.usage = Some(usage(1, 1));
+    let tokens = host.history().context_tokens();
+    host.append(Record::Attempt(summary)).unwrap();
+    assert_eq!(host.history().context_tokens(), tokens);
+    assert_eq!(host.history().usage.last.unwrap().prompt_tokens, 100);
+    host.append(Record::Edit {
+        kind: lh_core::record::EditKind::Manual,
+        tokens: None,
+        frame: None,
+        messages: vec![
+            Entry::Keep(host.history().sources[0]),
+            Entry::Keep(host.history().sources[1]),
+        ],
+    })
+    .unwrap();
+    assert_eq!(host.history().context_tokens(), initial);
+}
+
+#[test]
+fn automatic_summary_failure_pauses_instead_of_sending_the_old_context() {
+    let (mut engine, mut host) = serving(
+        json!({"compact_threshold":1}),
+        vec![Reply::status(400), Reply::text("must not run")],
+    );
+    let error = serve(&mut engine, &mut host, "work", 1).unwrap_err();
+    assert_eq!(error.name(), "HttpStatus");
+    assert_eq!(host.sent.len(), 1);
+    assert!(host.effects.is_empty());
+}
+
+#[test]
+fn summary_overflow_has_one_reduced_attempt_and_never_changes_context_on_failure() {
+    let overflow = || Reply {
+        status: 400,
+        raw: Some(r#"{"error":{"message":"context length exceeded"}}"#.into()),
+        ..Reply::default()
+    };
+    let mut host = host(vec![overflow(), overflow(), Reply::text("never requested")]);
+    for message in [
+        Message::text(Role::Assistant, "old work ".repeat(10_000)),
+        Message::text(Role::User, "latest work".into()),
+    ] {
+        host.append(Record::Message {
+            input: None,
+            message,
+        })
+        .unwrap();
+    }
+    let engine = engine();
+    let before = host.history().messages.clone();
+    assert_eq!(
+        engine
+            .compact(&mut host, &mut Run::default(), None)
+            .unwrap_err()
+            .name(),
+        "ContextTooLarge"
+    );
+    assert_eq!(host.sent.len(), 2);
+    assert!(host.sent[1].body.len() < host.sent[0].body.len());
+    assert_eq!(host.history().messages, before);
+    assert!(host.effects.is_empty());
+}
+
+#[test]
+fn summary_tool_calls_never_execute_or_enter_the_log() {
+    let response = lh_testkit::events(&[json!({"choices":[{"index":0,"delta":{"tool_calls":[
+        lh_testkit::call(0, "bad", "touch must-not-run")
+    ]},"finish_reason":"tool_calls"}]})])
+        + "data: [DONE]\n\n";
+    let mut host = host(vec![raw(response)]);
+    assert_eq!(
+        engine()
+            .compact(&mut host, &mut Run::default(), None)
+            .unwrap_err()
+            .name(),
+        "SummaryToolCall"
+    );
+    assert!(host.effects.is_empty());
+    assert!(
+        host.records
+            .iter()
+            .all(|record| !matches!(record, Record::Edit { .. } | Record::Policy(_)))
+    );
+}
+
+#[test]
+fn oversized_initial_input_pauses_before_delivery_or_a_provider_request() {
+    let (mut engine, mut host) = serving(
+        json!({"context_tokens":1024, "compact_reserve":512}),
+        vec![],
+    );
+    let error = serve(&mut engine, &mut host, &"large input ".repeat(10_000), 1).unwrap_err();
+    assert_eq!(error.name(), "ContextTooLarge");
+    assert!(host.sent.is_empty() && host.delivered.is_empty() && host.effects.is_empty());
+    assert_eq!(host.history().messages.len(), 1);
+}
+
+#[test]
+fn summary_model_override_never_changes_the_session_frame() {
+    let engine = Engine::open(
+        settings(json!({"compaction":{"summary_model":"summary-only"}})),
+        lh_testkit::sha256,
+        b"session",
+    );
+    let mut host = host(vec![Reply::text("checkpoint"), Reply::text("continued")]);
+    engine
+        .compact(&mut host, &mut Run::default(), None)
+        .unwrap();
+    engine.call(&mut host, &mut Run::default()).unwrap();
+    let bodies: Vec<Value> = host
+        .sent
+        .iter()
+        .map(|sent| serde_json::from_slice(&sent.body).unwrap())
+        .collect();
+    assert_eq!(bodies[0]["model"], "summary-only");
+    assert_eq!(bodies[1]["model"], "fixture");
+    assert_eq!(host.history().frame.as_ref().unwrap().model, "fixture");
 }

@@ -11,6 +11,7 @@ pub mod authority;
 pub mod base64;
 pub mod color;
 pub mod command;
+pub mod compaction;
 pub mod conversation;
 pub mod digest;
 pub mod error;

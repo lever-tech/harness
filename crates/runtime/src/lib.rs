@@ -422,7 +422,6 @@ mod tests {
         cfg.prompts = lh_config::prompts::Prompts {
             instructions: "effective instructions\nkept exactly".into(),
             compact: "effective compact\nkept exactly".into(),
-            resume: "effective resume\nkept exactly".into(),
             shell: "effective shell\nkept exactly".into(),
             mcp: "effective mcp\nkept exactly".into(),
             agent: "effective agent\nkept exactly".into(),

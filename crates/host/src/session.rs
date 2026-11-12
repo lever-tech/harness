@@ -42,7 +42,7 @@ use std::{
 /// The log's file name inside its session directory.
 pub const LOG: &str = "conversation.jsonl";
 /// The only session format accepted by this build; older logs are never converted.
-pub const VERSION: u64 = 18;
+pub const VERSION: u64 = 19;
 const RECORD_LIMIT: usize = 16 * 1024 * 1024;
 /// The session record itself is far smaller than a general record; bound the
 /// header-only read independently so listing many sessions stays cheap.
@@ -770,6 +770,7 @@ pub fn edit(
     let start = session.bytes();
     session.append(Record::Edit {
         kind: lh_core::record::EditKind::Manual,
+        tokens: None,
         frame: None,
         messages: entries,
     })?;
@@ -950,6 +951,7 @@ mod tests {
     fn keep_system(history: &History) -> Record {
         Record::Edit {
             kind: lh_core::record::EditKind::Manual,
+            tokens: None,
             frame: None,
             messages: vec![Entry::Keep(history.sources[0])],
         }
@@ -1897,6 +1899,7 @@ mod tests {
         session
             .append(Record::Edit {
                 kind: lh_core::record::EditKind::Manual,
+                tokens: None,
                 frame: Some(Frame {
                     instructions: "new instructions\n".into(),
                     ..frame()
@@ -2766,6 +2769,7 @@ mod tests {
                 }
                 serde_json::to_value(Record::Edit {
                     kind: lh_core::record::EditKind::Manual,
+                    tokens: None,
                     frame: None,
                     messages,
                 })
@@ -2910,10 +2914,10 @@ mod typed_count_tests {
             json!({"type":"session", "version":crate::session::VERSION, "shell":["/bin/sh","-c"], "created_ms":0}),
             json!({"type":"accepted", "input":1, "client":"hidden-client", "id":1, "text":"not delivered", "at_ms":0}),
             json!({"type":"message", "message":{"role":"user","content":"first é"}}),
-            json!({"type":"message", "message":{"role":"user","content":"harness", "prompt":"compact"}}),
+            json!({"type":"message", "message":{"role":"assistant","content":"harness", "prompt":"checkpoint"}}),
             json!({"type":"message", "message":{"role":"assistant","content":"reply"}}),
             json!({"type":"message", "message":{"role":"user","content":"second 😀"}}),
-            json!({"type":"edit", "messages":[0]}),
+            json!({"type":"edit", "kind":"manual", "messages":[]}),
         ] {
             bytes.extend(serde_json::to_vec(&line).unwrap());
             bytes.push(b'\n');

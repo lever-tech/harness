@@ -740,7 +740,7 @@ mod tests {
         let engine = lh_engine::Engine::open(settings, file::sha256, b"fixture");
         let mut run = lh_engine::Run::default();
         engine
-            .compact(turn, &mut run, "summarize".into())
+            .compact(turn, &mut run, Some("summarize"))
             .unwrap_err()
     }
 
@@ -770,7 +770,6 @@ mod tests {
             },
             Event::Compacting,
             Event::Compacted {
-                removed: 2,
                 failure: Failure::default(),
             },
         ];
@@ -1113,13 +1112,9 @@ mod tests {
             Event::Dropped,
             Event::Compacting,
             Event::Compacted {
-                removed: 2,
                 failure: Failure::default(),
             },
-            Event::Compacted {
-                removed: 0,
-                failure,
-            },
+            Event::Compacted { failure },
             Event::Note {
                 content: "note".into(),
             },
@@ -1150,6 +1145,7 @@ mod tests {
             }),
             Record::Edit {
                 kind: lh_core::record::EditKind::Manual,
+                tokens: None,
                 frame: None,
                 messages: vec![
                     Entry::Keep(lh_core::projection::Source {
@@ -1322,7 +1318,7 @@ mod tests {
     }
 
     #[test]
-    fn a_rollback_reporting_failure_is_fatal_and_ends_compaction() {
+    fn a_failed_summary_needs_no_rollback_and_preserves_the_original_error() {
         let tmp = tempdir();
         let peer = Peer::start(vec![
             b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
@@ -1364,22 +1360,20 @@ mod tests {
             turn.record(Message::text(Role::User, "work".into()))
                 .unwrap();
             let before = messages(&turn);
-            // A request failure would normally be recoverable. Failure to report its rollback must
-            // instead be fatal, even though the log is writable.
+            // The observer rejects edits, but a failed summary emits none.
             let error = compaction_error(&cfg, &mut turn);
-            assert_eq!(error.name(), "RestoreReportingFailed");
+            assert_eq!(error.name(), "HttpStatus");
             assert!(!turn.session.journal.failed);
             assert_eq!(messages(&turn), before);
             before
         });
         let persisted = lh_host::session::history(&session, &flag).unwrap();
         assert_eq!(serde_json::to_value(&persisted.messages).unwrap(), before);
-        let restore = |e: &&serde_json::Value| e["error"] == "RestoreReportingFailed";
+        assert!(events.iter().all(|event| event["type"] != "edit"));
         assert!(
             events
                 .iter()
-                .filter(restore)
-                .any(|e| e["type"] == "compacted")
+                .any(|event| event["type"] == "compacted" && event["error"] == "HttpStatus")
         );
         assert_eq!(peer.finish().len(), 1);
     }
