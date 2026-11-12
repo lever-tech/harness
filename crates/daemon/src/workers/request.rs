@@ -1,0 +1,317 @@
+//! One provider request, with no retry or session state.
+use super::{Job, Settings};
+use crate::actor::Handle;
+use lh_core::{
+    conversation::Message,
+    error::{Error, Fact, Result},
+    event::Event,
+    media::Urls,
+    wire::{
+        self,
+        request::{backend_host, body, cache_key},
+        stream::{self, Head, Reply},
+    },
+};
+use lh_host::{
+    auth,
+    cancel::{self, Flag},
+    clock::Clock,
+    file,
+    http::{self, Client},
+    inference,
+};
+use lh_session::machine::{Delta, Exchange, Input, Request, Sent};
+use std::{
+    io::Read,
+    os::unix::ffi::OsStrExt,
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+};
+
+/// Starts a request worker; spawn failure is also one terminal reply.
+pub(super) fn start(
+    settings: Arc<Settings>,
+    id: u64,
+    request: Request,
+    back: Handle,
+) -> Option<Job<u64>> {
+    let cancel = Arc::new(Flag::new(false));
+    let flag = cancel.clone();
+    let completed = Arc::new(AtomicBool::new(false));
+    let done = completed.clone();
+    let reply = back.clone();
+    let spawned = thread::Builder::new()
+        .name("provider".into())
+        .spawn(move || {
+            let mut exchange = empty(Error::new("WorkerPanicked"));
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                perform(&settings, id, request, &flag, &reply, &mut exchange)
+            }));
+            match result {
+                Ok(Err(error)) => exchange.result = Err(error),
+                Err(_) => exchange.result = Err(Error::new("WorkerPanicked")),
+                Ok(Ok(())) => {}
+            }
+            if cancel::check(&flag).is_err() {
+                exchange.result = Err(Error::new(Error::CANCELLED));
+            }
+            done.store(true, Ordering::Release);
+            reply.send(Input::Replied {
+                request: id,
+                exchange: Box::new(exchange),
+            });
+        });
+    match spawned {
+        Ok(thread) => Some(Job {
+            key: id,
+            cancel,
+            completed,
+            thread,
+        }),
+        Err(error) => {
+            back.send(failed(id, Error::from(error)));
+            None
+        }
+    }
+}
+
+/// Gives even a failure before encoding truthful absent transport evidence.
+fn empty(error: Error) -> Exchange {
+    Exchange {
+        result: Err(error),
+        usage: None,
+        content: String::new(),
+        reasoning: String::new(),
+        status: 0,
+        retry_after_ms: None,
+        bytes: 0,
+        output_ms: None,
+        answer_ms: None,
+        request_id: None,
+        cost_usd_estimate: None,
+        sent: Sent {
+            body_sha256: lh_core::digest::hex(&file::sha256(&[])[..8]),
+            prefix: None,
+            unsent_thinking: 0,
+        },
+    }
+}
+
+/// Constructs the exactly-once terminal input for a refused worker start.
+pub(super) fn failed(id: u64, error: Error) -> Input {
+    Input::Replied {
+        request: id,
+        exchange: Box::new(empty(error)),
+    }
+}
+
+/// Encodes, fetches a credential, sends and reconciles exactly one exchange.
+fn perform(
+    settings: &Settings,
+    id: u64,
+    request: Request,
+    flag: &Flag,
+    back: &Handle,
+    evidence: &mut Exchange,
+) -> Result<()> {
+    let config = &settings.config;
+    if request.frame.endpoint != config.profile.endpoint {
+        return Err(Error::new("EndpointChanged"));
+    }
+    let key = cache_key(file::sha256, settings.directory.as_os_str().as_bytes());
+    let mut messages: Vec<Message> = request
+        .messages
+        .iter()
+        .map(|message| (**message).clone())
+        .collect();
+    if messages
+        .first()
+        .is_none_or(|message| message.role != lh_core::conversation::Role::System)
+    {
+        messages.insert(0, request.frame.system());
+    }
+    let encoded = body(
+        &request.frame,
+        &messages,
+        &mut Urls::default(),
+        &key,
+        file::sha256,
+        false,
+    )?;
+    evidence.sent = Sent {
+        body_sha256: encoded.sha256,
+        prefix: encoded.prefix,
+        unsent_thinking: encoded.unsent,
+    };
+
+    let secret = config
+        .profile
+        .api_key_command
+        .as_deref()
+        .map(|command| auth::api_key(config, command, flag, &settings.clock))
+        .transpose()?;
+    let backend = backend_host(&request.frame.endpoint);
+    let headers = inference::headers(
+        request.frame.wire,
+        backend.as_deref(),
+        secret.as_deref(),
+        &key,
+        None,
+    );
+    let client = Client::new(
+        config.file.ca_file.as_deref(),
+        config.file.proxy_env,
+        settings.clock.clone(),
+    )?;
+    let started = settings.clock.moment();
+    let response = client.post(
+        &request.frame.endpoint,
+        http::Request {
+            body: &encoded.bytes,
+            headers: &headers,
+            response_limit: 256 * 1024 * 1024,
+            ..http::Request::default()
+        },
+        flag,
+    )?;
+    evidence.status = response.status;
+    evidence.request_id = response.request_id.clone();
+    evidence.retry_after_ms = response
+        .retry_after
+        .filter(|_| matches!(response.status, 429 | 500..=599))
+        .map(|seconds| seconds.saturating_mul(1000));
+    let mut reply = Response {
+        response,
+        clock: &settings.clock,
+        secret: secret.as_deref(),
+        id,
+        back,
+        started,
+        shown: evidence,
+    };
+    let decoded = match request.frame.wire {
+        wire::Wire::ChatCompletions => stream::decode::<wire::chat::Decoder>(&mut reply, started),
+        wire::Wire::OpenaiResponses => {
+            stream::decode::<wire::responses::Decoder>(&mut reply, started)
+        }
+        wire::Wire::AnthropicMessages => {
+            stream::decode::<wire::anthropic::Decoder>(&mut reply, started)
+        }
+    };
+    evidence.result = decoded.result;
+    evidence.usage = decoded.usage;
+    evidence.content = decoded.content;
+    evidence.reasoning = decoded.reasoning;
+    evidence.status = decoded.status;
+    evidence.retry_after_ms = decoded
+        .retry_after
+        .map(|wait| wait.as_millis().min(u128::from(u64::MAX)) as u64);
+    evidence.bytes = decoded.bytes;
+    evidence.output_ms = decoded.output_ms;
+    evidence.answer_ms = decoded.answer_ms;
+    evidence.request_id = decoded.request_id;
+    evidence.cost_usd_estimate = decoded
+        .usage
+        .filter(|usage| !usage.reports_cost())
+        .zip(config.profile.rates(&request.frame.model))
+        .and_then(|(usage, rates)| usage.estimate(&rates, request.frame.cache_ttl));
+    Ok(())
+}
+
+struct Response<'a, 'http> {
+    response: http::Response<'http>,
+    clock: &'a Clock,
+    secret: Option<&'a str>,
+    id: u64,
+    back: &'a Handle,
+    started: lh_core::time::Moment,
+    shown: &'a mut Exchange,
+}
+
+impl Read for Response<'_, '_> {
+    /// Reads within the HTTP leaf's idle, byte and cancellation bounds.
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.response.read(bytes);
+        self.shown.bytes = self.response.bytes;
+        read
+    }
+}
+
+impl Reply for Response<'_, '_> {
+    /// Removes the fetched credential before retaining allowlisted provider fields.
+    fn provider_error(&self, error: Error, provider: lh_core::diagnostic::Provider) -> Error {
+        let secrets: Vec<_> = self.secret.into_iter().collect();
+        error.with(Fact::Provider(provider.sanitized(&secrets)))
+    }
+    /// Tool arguments, not the first text byte, mark a streamed call.
+    fn calling(&mut self) -> Result<()> {
+        self.timing(true);
+        if self.back.send(Input::Delta {
+            request: self.id,
+            delta: Delta::Call,
+        }) {
+            Ok(())
+        } else {
+            Err(Error::new(Error::CANCELLED))
+        }
+    }
+    /// Reports the response head without payloads or credentials.
+    fn head(&self) -> Head {
+        Head {
+            status: self.response.status,
+            event_stream: self.response.event_stream,
+            retry_after: self.response.retry_after,
+            request_id: self.response.request_id.clone(),
+            affinity: None,
+        }
+    }
+    /// Reports transport bytes actually read, not decoded text length.
+    fn bytes(&self) -> usize {
+        self.response.bytes
+    }
+    /// Samples the host's real or injected monotonic clock.
+    fn now(&self) -> lh_core::time::Moment {
+        self.clock.moment()
+    }
+    /// Retains shown content even if decoding panics, then posts visible deltas.
+    fn observe(&mut self, event: Event) -> Result<()> {
+        let delta = match event {
+            Event::Reasoning { content, .. } => {
+                self.shown.reasoning.push_str(&content);
+                Delta::Reasoning(content)
+            }
+            Event::Text { content } => {
+                self.shown.content.push_str(&content);
+                Delta::Text(content)
+            }
+            Event::Generating => {
+                self.timing(false);
+                return Ok(());
+            }
+            _ => return Ok(()),
+        };
+        self.timing(matches!(delta, Delta::Text(_)));
+        if !self.back.send(Input::Delta {
+            request: self.id,
+            delta,
+        }) {
+            return Err(Error::new(Error::CANCELLED));
+        }
+        Ok(())
+    }
+}
+
+impl Response<'_, '_> {
+    /// Keeps observed timing if the decoder unwinds before returning its evidence.
+    fn timing(&mut self, answer: bool) {
+        let ms = self.clock.moment().since(self.started);
+        self.shown.output_ms.get_or_insert([ms, ms])[1] = ms;
+        if answer {
+            self.shown.answer_ms.get_or_insert([ms, ms])[1] = ms;
+        }
+    }
+}
