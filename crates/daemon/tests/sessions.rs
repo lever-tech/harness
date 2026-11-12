@@ -226,19 +226,12 @@ fn stop_parent_releases_agent_wait_without_waiting_for_child() {
 
 /// Parent-only validation is a normal tool error, never a child launched under the wrong profile.
 #[test]
-fn denied_profile_and_unresolved_load_are_tool_errors() {
-    for (profile, load, expected) in [
-        (
-            "blocked",
-            None,
-            "profile \"blocked\" cannot be started here; the profiles are reviewer",
-        ),
-        (
-            "reviewer",
-            Some("saved"),
-            "agent send with load is not available",
-        ),
-    ] {
+fn denied_profile_is_a_tool_error() {
+    for (profile, load, expected) in [(
+        "blocked",
+        None::<&str>,
+        "profile \"blocked\" cannot be started here; the profiles are reviewer",
+    )] {
         let root = tempdir();
         let parent = Peer::start(vec![
             agent(
@@ -277,4 +270,117 @@ fn denied_profile_and_unresolved_load_are_tool_errors() {
         );
         assert!(!root.path().join("parent/agents/review").exists());
     }
+}
+
+/// A shell store in the same batch resolves into a child's prompt without reading the log.
+#[test]
+fn addressed_agent_load_is_appended_to_the_child_prompt() {
+    let root = tempdir();
+    let calls = json!([
+        {"index":0,"id":"notes","type":"function","function":{"name":"shell","arguments":json!({"command":"printf 'loaded notes'","store":"notes"}).to_string()}},
+        {"index":1,"id":"send","type":"function","function":{"name":"agent","arguments":json!({"name":"review","profile":"reviewer","prompt":"review it","load":"notes"}).to_string()}},
+        {"index":2,"id":"wait","type":"function","function":{"name":"agent","arguments":json!({"wait":["review"]}).to_string()}}
+    ]);
+    let parent = Peer::start(vec![response(&chat(Some(calls))), response(&chat(None))]);
+    let child = Peer::start(vec![response(&chat(None))]);
+    let config = root.path().join("config.json");
+    write(
+        &config,
+        json!({"profiles":{
+            "parent":{"endpoint":parent.url,"wire":"chat_completions","model":"m","shell":sh(),"agents":["reviewer"]},
+            "reviewer":{"endpoint":child.url,"wire":"chat_completions","model":"m"}
+        }}),
+    );
+    let running = Running::new(root.path(), &config);
+    let events = running.prompt();
+    loop {
+        if let Event::Record { record, .. } = events.recv_timeout(lh_testkit::HANG).unwrap()
+            && let Record::Done(done) = record.as_ref()
+        {
+            assert_eq!(done.outcome, Outcome::Completed);
+            break;
+        }
+    }
+    drop(running);
+    let requests = child.finish();
+    assert!(
+        body(&requests[0])["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| message["role"] == "user"
+                && message["content"] == "review it\n\nloaded notes")
+    );
+    parent.finish();
+}
+
+/// Both loaded sends and direct registry requests refuse prompts past the same text budget.
+#[test]
+fn oversized_agent_prompt_is_a_clear_error_and_never_starts_a_child() {
+    use lh_core::{argv::Argv, conversation::PROMPT_LIMIT, record::Dispatch};
+    use lh_daemon::registry::agents::Ask;
+
+    let root = tempdir();
+    let command = format!("head -c {PROMPT_LIMIT} /dev/zero | tr '\\000' x");
+    let calls = json!([
+        {"index":0,"id":"notes","type":"function","function":{"name":"shell","arguments":json!({"command":command,"store":"notes"}).to_string()}},
+        {"index":1,"id":"send","type":"function","function":{"name":"agent","arguments":json!({"name":"review","profile":"reviewer","prompt":"review","load":"notes"}).to_string()}}
+    ]);
+    let parent = Peer::start(vec![response(&chat(Some(calls))), response(&chat(None))]);
+    let config = root.path().join("config.json");
+    write(
+        &config,
+        json!({"profiles":{
+            "parent":{"endpoint":parent.url,"wire":"chat_completions","model":"m","shell":sh(),"agents":["reviewer"]},
+            "reviewer":{"endpoint":"http://127.0.0.1:1","wire":"chat_completions","model":"m"}
+        }}),
+    );
+    let running = Running::new(root.path(), &config);
+    let events = running.prompt();
+    loop {
+        if let Event::Record { record, .. } = events.recv_timeout(lh_testkit::HANG).unwrap()
+            && matches!(*record, Record::Done(_))
+        {
+            break;
+        }
+    }
+    let (reply, answer) = mpsc::channel();
+    running
+        .inbox
+        .send(Post::Agent {
+            parent: "parent".into(),
+            call: "too-large".into(),
+            ask: Ask::Send {
+                name: "review".into(),
+                profile: "reviewer".into(),
+                prompt: "x".repeat(PROMPT_LIMIT + 1),
+                shell: Argv::read("/bin/sh\n-c").unwrap(),
+                dispatch: Dispatch {
+                    turn: 1,
+                    tool_call_id: "too-large".into(),
+                    parent_bytes: 100,
+                },
+                limit: 1,
+            },
+            reply: Box::new(move |text| {
+                let _ = reply.send(text);
+            }),
+        })
+        .unwrap();
+    let error = answer.recv_timeout(lh_testkit::HANG).unwrap().unwrap_err();
+    assert!(error.contains("must be text of at most 256 KiB"), "{error}");
+    drop(running);
+    let requests = parent.finish();
+    assert!(
+        body(&requests[1])["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| message["role"] == "tool"
+                && message["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("load \"notes\" makes the prompt over 256 KiB"))
+    );
+    assert!(!root.path().join("parent/agents/review").exists());
 }

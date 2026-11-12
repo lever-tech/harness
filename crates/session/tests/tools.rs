@@ -56,7 +56,7 @@ fn running<'a>(session: &'a Session, id: &str) -> &'a ToolRequest {
         .effects
         .iter()
         .find_map(|effect| match effect {
-            Effect::Run(request) if request.call() == id => Some(request.as_ref()),
+            Effect::Run(request) if request.request.call() == id => Some(&request.request),
             _ => None,
         })
         .expect("a worker was asked to run this call")

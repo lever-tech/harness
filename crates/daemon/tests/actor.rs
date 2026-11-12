@@ -8,7 +8,7 @@ use lh_daemon::{
     log::Log,
 };
 use lh_session::{
-    machine::{Delta, Exchange, Input, Request, ToolRequest},
+    machine::{AddressedCall, Delta, Exchange, Input, Request},
     protocol::{Event, Mirror, Want},
     record::Record,
 };
@@ -134,9 +134,9 @@ impl Workers for Notes {
         unreachable!("no policy program is configured");
     }
 
-    fn run(&mut self, request: ToolRequest, _: Handle) {
+    fn run(&mut self, request: AddressedCall, _: Handle) {
         self.asked.push(Asked::Run {
-            call: request.call().to_owned(),
+            call: request.request.call().to_owned(),
             on_disk: lines(&self.path),
         });
     }

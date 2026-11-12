@@ -176,7 +176,7 @@ impl Session {
     }
 
     pub fn runs(&self, call: &str) -> bool {
-        self.has(|effect| matches!(effect, Effect::Run(request) if request.call() == call))
+        self.has(|effect| matches!(effect, Effect::Run(request) if request.request.call() == call))
     }
 
     /// The log after its opening, one word per record.
