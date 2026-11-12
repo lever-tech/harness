@@ -16,6 +16,7 @@
 mod batch;
 mod compact;
 mod request;
+pub mod settings;
 mod tools;
 
 use crate::{
@@ -76,6 +77,12 @@ pub struct Config {
 }
 
 pub enum Input {
+    /// Change only the named settings; name and effort may wait for idle.
+    Settings {
+        client: String,
+        key: u64,
+        change: Box<settings::SettingsChange>,
+    },
     /// Summarize an idle session, optionally emphasizing the user’s focus.
     Compact {
         client: String,
@@ -277,6 +284,7 @@ pub struct Machine {
     requests: u64,
     compacting: Option<compact::Compacting>,
     summary_failed: bool,
+    pending_settings: settings::SettingsChange,
     effects: Vec<Effect>,
     fault: Option<Error>,
 }
@@ -293,6 +301,7 @@ impl Machine {
             requests: 0,
             compacting: None,
             summary_failed: false,
+            pending_settings: settings::SettingsChange::default(),
             effects: Vec::new(),
             fault: None,
         }
@@ -300,10 +309,6 @@ impl Machine {
 
     pub fn state(&self) -> &State {
         &self.state
-    }
-
-    pub fn configure(&mut self, config: Config) {
-        self.config = config;
     }
 
     /// The running turn's phase and times, as every view shows them.
@@ -368,6 +373,11 @@ impl Machine {
 
     fn dispatch(&mut self, input: Input, now: Now) -> Result<()> {
         match input {
+            Input::Settings {
+                client,
+                key,
+                change,
+            } => self.settings(client, key, *change),
             Input::Compact { client, key, focus } => self.manual_compact(client, key, focus, now),
             Input::Prompt {
                 client,
@@ -520,6 +530,7 @@ impl Machine {
         self.stage = Stage::Idle;
         self.compacting = None;
         self.stopping = false;
+        self.settle_settings()?;
 
         // A turn that did not complete takes no follow-up: what waited goes
         // back to whoever sent it.

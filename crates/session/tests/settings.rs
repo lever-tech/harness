@@ -1,0 +1,485 @@
+//! Settings transitions use values, including the crash prefixes.
+mod common;
+use common::*;
+use lh_core::{
+    argv::{Argv, LAUNCHER_LIMIT},
+    conversation::PROMPT_LIMIT,
+    record::Settings,
+    wire::{Effort, Wire},
+};
+use lh_session::{
+    fold::State,
+    machine::{Effect, Input, Machine, settings::SettingsChange},
+    record::Record,
+};
+
+fn change(session: &mut Session, change: SettingsChange) {
+    session.feed(Input::Settings {
+        client: CLIENT.into(),
+        key: 71,
+        change: Box::new(change),
+    });
+}
+
+fn named(name: &str) -> SettingsChange {
+    SettingsChange {
+        name: Some(Some(name.into())),
+        ..SettingsChange::default()
+    }
+}
+
+fn effort(effort: Option<Effort>) -> SettingsChange {
+    SettingsChange {
+        effort: Some(effort),
+        ..SettingsChange::default()
+    }
+}
+
+fn shell(program: &str) -> Argv {
+    Argv::try_from(vec![program.into(), "-c".into()]).unwrap()
+}
+
+fn settings(session: &Session) -> &Settings {
+    session.machine.state().settings().unwrap()
+}
+
+fn refused(session: &mut Session, name: &str) {
+    let index = session
+        .effects
+        .iter()
+        .position(|effect| matches!(effect, Effect::Refused { .. }));
+    let Effect::Refused { client, key, error } = session.effects.remove(index.unwrap()) else {
+        unreachable!()
+    };
+    assert_eq!(client, CLIENT);
+    assert_eq!(key, 71);
+    assert_eq!(error.name(), name);
+    assert!(session.machine.fault().is_none());
+}
+
+#[test]
+fn idle_changes_append_only_differences_then_fence_even_on_reissue() {
+    let mut session = Session::new(auto());
+    change(&mut session, SettingsChange::default());
+    assert_eq!(session.log.len(), 2);
+    assert!(matches!(session.effects.pop(), Some(Effect::Sync)));
+
+    let patch = SettingsChange {
+        name: Some(Some("named".into())),
+        effort: Some(Some(Effort::High)),
+        shell: Some(Some(shell("bash"))),
+        ..SettingsChange::default()
+    };
+    change(&mut session, patch.clone());
+    assert_eq!(session.kinds(), ["settings", "frame"]);
+    assert_eq!(session.machine.state().shell(), Some(&shell("bash")));
+    assert!(matches!(session.effects.pop(), Some(Effect::Sync)));
+
+    let end = session.log.len();
+    session.effects.clear();
+    change(&mut session, patch);
+    assert_eq!(session.log.len(), end);
+    assert!(matches!(session.effects.as_slice(), [Effect::Sync]));
+
+    change(
+        &mut session,
+        SettingsChange {
+            name: Some(None),
+            effort: Some(None),
+            shell: Some(None),
+            ..SettingsChange::default()
+        },
+    );
+    assert_eq!(settings(&session).name, None);
+    assert_eq!(settings(&session).effort, None);
+    assert_eq!(session.machine.state().frame().unwrap().effort, None);
+    assert_eq!(session.machine.state().shell(), Some(&shell("sh")));
+}
+
+#[test]
+fn busy_refuses_each_idle_only_field_without_partially_taking_name() {
+    let source = Session::new(auto());
+    let frame = source.machine.state().frame().unwrap().clone();
+    let changes = [
+        SettingsChange {
+            profile: Some("other".into()),
+            ..named("not-taken")
+        },
+        SettingsChange {
+            shell: Some(Some(shell("bash"))),
+            ..named("not-taken")
+        },
+        SettingsChange {
+            frame: Some(frame),
+            ..named("not-taken")
+        },
+        SettingsChange {
+            config: Some(auto()),
+            ..named("not-taken")
+        },
+    ];
+
+    for patch in changes {
+        let mut session = Session::new(auto());
+        session.prompt("busy");
+        let end = session.log.len();
+        change(&mut session, patch);
+        refused(&mut session, "Busy");
+        assert_eq!(session.log.len(), end);
+        assert!(!session.machine.settings_pending());
+        session.reply(answer("done"));
+        assert!(session.machine.state().settings().is_none());
+    }
+}
+
+#[test]
+fn deferred_fields_merge_last_touched_value_and_apply_after_every_outcome() {
+    for ending in ["completed", "cancelled", "failed"] {
+        let mut session = Session::new(auto());
+        change(
+            &mut session,
+            SettingsChange {
+                shell: Some(Some(shell("bash"))),
+                ..named("before")
+            },
+        );
+        session.prompt("busy");
+        let end = session.log.len();
+        change(&mut session, named("first"));
+        change(&mut session, effort(Some(Effort::High)));
+        change(&mut session, named("last"));
+        change(&mut session, effort(Some(Effort::Low)));
+        assert_eq!(session.log.len(), end);
+        assert_eq!(settings(&session).name.as_deref(), Some("before"));
+        assert!(session.machine.settings_pending());
+
+        match ending {
+            "completed" => session.reply(answer("done")),
+            "cancelled" => {
+                session.feed(Input::Stop);
+                session.reply(cancelled(""));
+            }
+            _ => session.reply(failed("HttpStatus", 400)),
+        }
+
+        let kinds = session.kinds();
+        assert_eq!(
+            &kinds[kinds.len() - 3..],
+            [format!("done:{ending}"), "settings".into(), "frame".into()]
+        );
+        assert_eq!(settings(&session).name.as_deref(), Some("last"));
+        assert_eq!(settings(&session).effort, Some(Effort::Low));
+        assert_eq!(
+            session.machine.state().frame().unwrap().effort,
+            Some(Effort::Low)
+        );
+        assert_eq!(session.machine.state().shell(), Some(&shell("bash")));
+        assert!(!session.machine.settings_pending());
+    }
+}
+
+#[test]
+fn deferred_clears_are_changes_not_missing_fields() {
+    let mut session = Session::new(auto());
+    change(
+        &mut session,
+        SettingsChange {
+            effort: Some(Some(Effort::High)),
+            ..named("before")
+        },
+    );
+    session.prompt("busy");
+    change(
+        &mut session,
+        SettingsChange {
+            name: Some(None),
+            effort: Some(None),
+            ..SettingsChange::default()
+        },
+    );
+    session.reply(answer("done"));
+    assert_eq!(settings(&session).name, None);
+    assert_eq!(settings(&session).effort, None);
+    assert_eq!(session.machine.state().frame().unwrap().effort, None);
+}
+
+#[test]
+fn bad_changes_refuse_atomically_and_do_not_replace_pending_intent() {
+    let mut session = Session::new(auto());
+    let mut frame = session.machine.state().frame().unwrap().clone();
+    frame.wire = Wire::AnthropicMessages;
+    change(
+        &mut session,
+        SettingsChange {
+            frame: Some(frame),
+            ..SettingsChange::default()
+        },
+    );
+    session.prompt("busy");
+    change(&mut session, named("kept"));
+    let end = session.log.len();
+
+    for (patch, error) in [
+        (named("bad\nname"), "InvalidName"),
+        (named(&"n".repeat(65)), "InvalidName"),
+        (
+            SettingsChange {
+                effort: Some(Some(Effort::Disabled)),
+                ..named("lost")
+            },
+            "InvalidEffort",
+        ),
+    ] {
+        change(&mut session, patch);
+        refused(&mut session, error);
+        assert_eq!(session.log.len(), end);
+    }
+
+    session.reply(answer("done"));
+    assert_eq!(settings(&session).name.as_deref(), Some("kept"));
+    assert_eq!(settings(&session).effort, None);
+}
+
+#[test]
+fn invalid_idle_settings_and_frames_never_append_a_partial_transaction() {
+    let mut session = Session::new(auto());
+    let original = session.machine.state().frame().unwrap().clone();
+    let mut invalid = original.clone();
+    invalid.instructions = "x".repeat(PROMPT_LIMIT + 1);
+    let mut unsupported = original;
+    unsupported.wire = Wire::AnthropicMessages;
+    unsupported.effort = Some(Effort::Disabled);
+
+    for (patch, error) in [
+        (
+            SettingsChange {
+                profile: Some("other".into()),
+                ..named("lost")
+            },
+            "InvalidSettings",
+        ),
+        (
+            SettingsChange {
+                shell: Some(Some(shell(&"s".repeat(LAUNCHER_LIMIT + 1)))),
+                ..named("lost")
+            },
+            "InvalidSettings",
+        ),
+        (
+            SettingsChange {
+                frame: Some(invalid),
+                ..named("lost")
+            },
+            "InvalidRecord",
+        ),
+        (
+            SettingsChange {
+                frame: Some(unsupported),
+                ..named("lost")
+            },
+            "InvalidEffort",
+        ),
+    ] {
+        change(&mut session, patch);
+        refused(&mut session, error);
+        assert_eq!(session.log.len(), 2);
+    }
+}
+
+#[test]
+fn an_idle_profile_installs_resolved_frame_and_policy_together() {
+    let mut session = Session::new(auto());
+    let mut frame = session.machine.state().frame().unwrap().clone();
+    frame.model = "other-model".into();
+    let mut config = config(serde_json::json!({}));
+    config.profile = "other".into();
+    config.approver = false;
+    change(
+        &mut session,
+        SettingsChange {
+            profile: Some("other".into()),
+            frame: Some(frame),
+            config: Some(config),
+            ..SettingsChange::default()
+        },
+    );
+    assert_eq!(settings(&session).profile, "other");
+    session.prompt("hello");
+    let (id, request) = session.request_body();
+    assert_eq!(request.frame.model, "other-model");
+    session.feed(Input::Replied {
+        request: id,
+        exchange: Box::new(calls(&[("c1", "ls")])),
+    });
+    assert!(!session.runs("c1"));
+    assert_eq!(
+        outcome(&session),
+        lh_session::record::Outcome::ApprovalRequired
+    );
+}
+
+#[test]
+fn recovery_uses_each_durable_prefix_not_unrecorded_intent() {
+    let mut session = Session::new(auto());
+    change(
+        &mut session,
+        SettingsChange {
+            effort: Some(Some(Effort::High)),
+            ..named("saved")
+        },
+    );
+
+    for prefix in 2..=4 {
+        let state = State::replay(&session.log[..prefix]).unwrap();
+        let mut machine = Machine::new(auto(), state);
+        assert!(machine.recover(session.now()).is_empty());
+        assert!(!machine.settings_pending());
+        assert_eq!(machine.state().settings().is_some(), prefix >= 3);
+        assert_eq!(
+            machine.state().frame().unwrap().effort,
+            if prefix == 4 {
+                Some(Effort::High)
+            } else {
+                None
+            }
+        );
+    }
+
+    session.prompt("busy");
+    change(&mut session, named("not-durable"));
+    let mut recovered = Session::resumed(auto(), session.log.clone());
+    let effects = recovered.machine.recover(recovered.now());
+    recovered.take(effects);
+    assert_eq!(settings(&recovered).name.as_deref(), Some("saved"));
+    assert!(!recovered.machine.settings_pending());
+    assert!(matches!(recovered.log.last(), Some(Record::Done(_))));
+}
+
+#[test]
+fn name_and_effort_wait_in_every_busy_stage_and_fence_after_done() {
+    use lh_core::{conversation::Status, policy::Action};
+    use lh_session::machine::Ruling;
+
+    for stage in [
+        "request", "retry", "consult", "approval", "run", "stopping", "summary",
+    ] {
+        let cfg = match stage {
+            "consult" => config(serde_json::json!({"shell": ["judge"]})),
+            "approval" => config(serde_json::json!({})),
+            "summary" => lh_session::machine::Config {
+                compact_threshold: Some(1),
+                compaction: lh_core::compaction::Policy {
+                    tail_tokens: 0,
+                    ..lh_core::compaction::Policy::default()
+                },
+                ..auto()
+            },
+            _ => auto(),
+        };
+        let mut session = Session::new(cfg);
+        session.prompt("busy");
+        match stage {
+            "retry" => session.reply(failed("HttpStatus", 503)),
+            "consult" | "approval" | "run" => session.reply(calls(&[("c1", "ls")])),
+            "stopping" => session.feed(Input::Stop),
+            _ => {}
+        }
+
+        let end = session.log.len();
+        change(
+            &mut session,
+            SettingsChange {
+                effort: Some(Some(Effort::High)),
+                ..named("after")
+            },
+        );
+        assert_eq!(session.log.len(), end, "{stage}");
+        assert!(session.machine.settings_pending(), "{stage}");
+        assert!(session.machine.state().settings().is_none(), "{stage}");
+
+        session.effects.clear();
+        session.feed(Input::Stop);
+        match stage {
+            "consult" => session.feed(Input::Ruled {
+                call: "c1".into(),
+                ruling: Ok(Ruling {
+                    action: Action::Allow,
+                    why: None,
+                }),
+            }),
+            "run" => session.ran("c1", Status::Cancelled),
+            "request" | "stopping" | "summary" => session.feed(Input::Replied {
+                request: 1,
+                exchange: Box::new(cancelled("")),
+            }),
+            _ => {}
+        }
+
+        assert_eq!(settings(&session).name.as_deref(), Some("after"), "{stage}");
+        assert!(!session.machine.settings_pending(), "{stage}");
+        let kinds = session.kinds();
+        assert_eq!(
+            &kinds[kinds.len() - 3..],
+            ["done:cancelled", "settings", "frame"],
+            "{stage}"
+        );
+        assert!(
+            matches!(session.effects.last(), Some(Effect::Sync)),
+            "{stage}"
+        );
+    }
+}
+
+#[test]
+fn effort_does_not_change_any_request_until_the_turn_ends() {
+    use lh_core::conversation::Status;
+
+    let mut session = Session::new(auto());
+    session.prompt("busy");
+    change(&mut session, effort(Some(Effort::High)));
+    session.reply(calls(&[("c1", "ls")]));
+    session.ran("c1", Status::Exited);
+    let (id, request) = session.request_body();
+    assert_eq!(request.frame.effort, None);
+    assert!(session.machine.settings_pending());
+    session.feed(Input::Replied {
+        request: id,
+        exchange: Box::new(answer("done")),
+    });
+    session.prompt("next turn");
+    let (_, request) = session.request_body();
+    assert_eq!(request.frame.effort, Some(Effort::High));
+}
+
+#[test]
+fn valid_limits_are_taken_and_mismatched_resolved_profile_is_refused() {
+    let mut session = Session::new(auto());
+    change(&mut session, named(&"n".repeat(64)));
+    assert_eq!(settings(&session).name.as_ref().unwrap().len(), 64);
+    let mut frame = session.machine.state().frame().unwrap().clone();
+    frame.instructions = "x".repeat(PROMPT_LIMIT);
+    change(
+        &mut session,
+        SettingsChange {
+            frame: Some(frame.clone()),
+            ..SettingsChange::default()
+        },
+    );
+    assert_eq!(
+        session.machine.state().frame().unwrap().instructions.len(),
+        PROMPT_LIMIT
+    );
+
+    let end = session.log.len();
+    change(
+        &mut session,
+        SettingsChange {
+            profile: Some("other".into()),
+            config: Some(auto()),
+            frame: Some(frame),
+            ..SettingsChange::default()
+        },
+    );
+    refused(&mut session, "InvalidSettings");
+    assert_eq!(session.log.len(), end);
+}
