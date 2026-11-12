@@ -35,6 +35,8 @@ lh-config = { path = "../config" }
 lh-core = { path = "../core" }
 lh-host = { path = "../host" }
 lh-runtime = { path = "../runtime" }
+lh-daemon = { path = "../daemon" }
+lh-session = { path = "../session" }
 lh-serve = { path = "../serve" }
 lh-tui = { path = "../tui" }
 
