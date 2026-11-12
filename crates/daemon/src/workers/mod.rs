@@ -1,0 +1,150 @@
+//! Stateless effect runners. One request and one ordered batch effect may run
+//! per host. Completed workers release all I/O before posting their terminal input.
+//! A request owns one HTTP exchange (plus bounded HTTP lookup helpers); a shell
+//! owns an artifact, optional input, process pipes and the executor's bounded
+//! supervisor; a consultation owns its temporary stdin and stderr pipes.
+mod consult;
+mod request;
+mod shell;
+
+use crate::actor::{Handle, Workers};
+use lh_core::{argv::Argv, error::Error};
+use lh_host::{cancel::Flag, clock::Clock, config::Config};
+use lh_session::machine::{Input, Request, ToolRequest};
+use serde_json::Value;
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::JoinHandle,
+};
+
+pub struct Host {
+    settings: Arc<Settings>,
+    request: Option<Job<u64>>,
+    effect: Option<Job<String>>,
+}
+
+struct Settings {
+    config: Config,
+    directory: PathBuf,
+    clock: Clock,
+}
+
+struct Job<K> {
+    key: K,
+    cancel: Arc<Flag>,
+    completed: Arc<AtomicBool>,
+    thread: JoinHandle<()>,
+}
+
+impl Host {
+    /// Binds effects to immutable resolved configuration and a session directory.
+    pub fn new(config: Config, directory: &Path, clock: Clock) -> Self {
+        Self {
+            settings: Arc::new(Settings {
+                config,
+                directory: directory.into(),
+                clock,
+            }),
+            request: None,
+            effect: None,
+        }
+    }
+}
+
+/// Reclaims a worker only after its I/O and user code have finished.
+fn available<K>(slot: &mut Option<Job<K>>) -> bool {
+    if slot
+        .as_ref()
+        .is_some_and(|job| job.completed.load(Ordering::Acquire))
+    {
+        let job = slot.take().expect("completed worker");
+        let _ = job.thread.join();
+    }
+    slot.is_none()
+}
+
+impl Workers for Host {
+    /// Starts exactly one exchange, or reports the exhausted request slot.
+    fn request(&mut self, id: u64, request: Request, back: Handle) {
+        if !available(&mut self.request) {
+            back.send(request::failed(id, Error::new("WorkerLimit")));
+            return;
+        }
+        self.request = request::start(self.settings.clone(), id, request, back);
+    }
+
+    /// Cancels only the exchange with this identity.
+    fn abort(&mut self, id: u64) {
+        if let Some(job) = self.request.as_ref().filter(|job| job.key == id) {
+            job.cancel.store(true, Ordering::Release);
+        }
+    }
+
+    /// Starts one policy program in the ordered batch's effect slot.
+    fn consult(&mut self, call: String, program: Argv, input: Value, back: Handle) {
+        if !available(&mut self.effect) {
+            back.send(Input::Ruled {
+                call,
+                ruling: Err(Error::new("WorkerLimit")),
+            });
+            return;
+        }
+        self.effect = consult::start(self.settings.clone(), call, program, input, back);
+    }
+
+    /// Starts one shell effect; tools not implemented here answer once as Unsupported.
+    #[allow(unreachable_patterns)]
+    fn run(&mut self, request: ToolRequest, back: Handle) {
+        let call = request.call().to_owned();
+        if !available(&mut self.effect) {
+            back.send(Input::Ran {
+                call,
+                ran: Err("WorkerLimit".into()),
+            });
+            return;
+        }
+        match request {
+            ToolRequest::Shell(shell) => {
+                self.effect = shell::start(self.settings.clone(), shell, back);
+            }
+            _ => {
+                back.send(Input::Ran {
+                    call,
+                    ran: Err("Unsupported".into()),
+                });
+            }
+        }
+    }
+
+    /// Cancels only the batch effect with this call identity.
+    fn kill(&mut self, call: &str) {
+        if let Some(job) = self.effect.as_ref().filter(|job| job.key == call) {
+            job.cancel.store(true, Ordering::Release);
+        }
+    }
+}
+
+impl Drop for Host {
+    /// Cancels before joining, so no worker outlives the session owner.
+    fn drop(&mut self) {
+        for flag in self
+            .request
+            .as_ref()
+            .map(|job| &job.cancel)
+            .into_iter()
+            .chain(self.effect.as_ref().map(|job| &job.cancel))
+        {
+            flag.store(true, Ordering::Release);
+        }
+        if let Some(job) = self.request.take() {
+            let _ = job.thread.join();
+        }
+        if let Some(job) = self.effect.take() {
+            let _ = job.thread.join();
+        }
+    }
+}

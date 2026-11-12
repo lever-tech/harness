@@ -97,9 +97,11 @@ version = "0.0.0"
 dependencies = [
  "lh-config",
  "lh-core",
+ "lh-daemon",
  "lh-host",
  "lh-runtime",
  "lh-serve",
+ "lh-session",
  "lh-testkit",
  "lh-tui",
  "libc",
@@ -133,9 +135,11 @@ dependencies = [
 name = "lh-daemon"
 version = "0.0.0"
 dependencies = [
+ "lh-config",
  "lh-core",
  "lh-host",
  "lh-session",
+ "lh-testkit",
  "serde_json",
 ]
 

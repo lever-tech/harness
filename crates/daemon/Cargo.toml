@@ -9,6 +9,7 @@ description = "The owner of live sessions: one actor per session around its mach
 doctest = false
 
 [dependencies]
+lh-config = { path = "../config" }
 lh-core = { path = "../core" }
 lh-host = { path = "../host" }
 lh-session = { path = "../session" }
@@ -16,3 +17,6 @@ serde_json = { workspace = true }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+lh-testkit = { path = "../testkit" }
