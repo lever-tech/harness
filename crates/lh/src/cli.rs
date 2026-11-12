@@ -1,5 +1,6 @@
 //! A small explicit grammar: help and validation share one command table.
 mod control;
+mod spine;
 use lh_config::roff;
 use lh_core::error::{Error, Fact, Result};
 use lh_core::event::{Event, Task};
@@ -1247,6 +1248,9 @@ fn login(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
 }
 /// `run`: exit 0 when done, 4 when a call awaits approval.
 fn headless(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
+    if std::env::var_os("LH_SPINE").is_some_and(|value| value == "1") {
+        return spine::run(invocation, out);
+    }
     let json = invocation.has("json");
     let mut run = Run::default();
     let result = run.execute(invocation, out, json);
