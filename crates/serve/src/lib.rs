@@ -7124,19 +7124,12 @@ mod tests {
         state.applied();
         let requester_events = drain(&mut state, &mut requester);
         let observer_events = drain(&mut state, &mut observer);
-        // The page cannot fold an edit record, so the head it supersedes goes
-        // out whole: the observer's window is replaced, and it reads the kept
-        // prompt again.
+        // Rewind appends a redacted context node; earlier rows remain valid.
+        assert!(observer_events.iter().all(|event| event["type"] != "reset"));
         assert!(
-            (observer_events.iter()).any(|event| event["type"] == "reset"),
-            "the observer's window is replaced: {observer_events:?}"
-        );
-        assert!(
-            !has(
-                &observer_events,
-                json!({"type": "recorded", "record": {"type": "edit"}})
-            ),
-            "no edit record reaches a page: {observer_events:?}"
+            observer_events.iter().any(|event| {
+                event["type"] == "recorded" && event["record"]["type"] == "rewind"
+            })
         );
         for events in [&requester_events, &observer_events] {
             let encoded = serde_json::to_string(events).unwrap();
