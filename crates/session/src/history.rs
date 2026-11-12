@@ -61,7 +61,8 @@ pub enum Kind {
     /// The text of one reply.
     Text(Said),
     Call(Called),
-    /// A request that failed. The turn went on if another followed.
+    /// An attempt without a visible reply, usually failed. A successful
+    /// exchange with no following visible reply has `error: None`.
     Failure(Tried),
     /// The context was made anew. What it left out stays above.
     Edit(Edited),
@@ -106,10 +107,34 @@ held!(
     /// A `message` record's message.
     Said, Message, Record::Message { message, .. } => message
 );
-held!(
-    /// An `attempt` record.
-    Tried, Attempt, Record::Attempt(attempt) => attempt
-);
+/// An attempt with no visible reply, plus whether a later attempt of the
+/// same model call actually followed it (a scheduled retry alone is not enough).
+#[derive(Clone)]
+pub struct Tried {
+    record: Arc<Record>,
+    pub retried: bool,
+}
+
+impl Tried {
+    /// Holds the original exchange without copying its accounting or diagnostics.
+    fn of(record: &Arc<Record>) -> Option<Self> {
+        matches!(record.as_ref(), Record::Attempt(_)).then(|| Self {
+            record: record.clone(),
+            retried: false,
+        })
+    }
+}
+
+impl Deref for Tried {
+    type Target = Attempt;
+
+    fn deref(&self) -> &Attempt {
+        match self.record.as_ref() {
+            Record::Attempt(attempt) => attempt,
+            _ => unreachable!("checked when it was made"),
+        }
+    }
+}
 held!(
     /// A `policy` record.
     Ruled, PolicyRecord, Record::Policy(policy) => policy
@@ -194,6 +219,9 @@ pub struct History {
     measured: Option<u64>,
     /// An edit no request has measured yet.
     unmeasured: Option<Id>,
+    last_attempt: Option<(Id, u32, bool)>,
+    /// Success is not visibly empty until another attempt or Done confirms it.
+    unreplied: Option<(Seq, Arc<Record>)>,
 }
 
 impl History {
@@ -207,6 +235,8 @@ impl History {
             open: false,
             measured: None,
             unmeasured: None,
+            last_attempt: None,
+            unreplied: None,
         }
     }
 
@@ -247,6 +277,8 @@ impl History {
         if let Record::Started { turn, at_ms } = &**record {
             self.whole = true;
             self.open = true;
+            self.last_attempt = None;
+            self.unreplied = None;
             self.nodes.push(Node {
                 id: Id {
                     seq,
@@ -276,9 +308,18 @@ impl History {
                     called.decision = decision;
                 }
             }
-            Record::Edit(_) => self.edit(seq, record),
-            Record::Rewind { to } => self.rewind(seq, *to),
+            Record::Edit(_) => {
+                self.flush_unreplied();
+                self.edit(seq, record);
+            }
+            Record::Rewind { to } => {
+                self.flush_unreplied();
+                self.rewind(seq, *to);
+            }
             Record::Done(done) => {
+                self.flush_unreplied();
+                self.last_attempt = None;
+
                 if let Some((turn, _)) = self.turn() {
                     turn.end = End::Done(done.clone());
                 }
@@ -334,12 +375,22 @@ impl History {
 
         match message.role {
             Role::User => {
+                self.flush_unreplied();
+
                 if let Some((_, children)) = self.turn() {
                     children.push(leaf(Part::User, Kind::User(said)));
                 }
             }
 
             Role::Assistant => {
+                let visible = some(&message.reasoning)
+                    || some(&message.content)
+                    || !message.tool_calls.is_empty();
+
+                if visible {
+                    self.unreplied = None;
+                }
+
                 if some(&message.reasoning)
                     && let Some(work) = self.work(id(Part::Thought))
                 {
@@ -384,21 +435,32 @@ impl History {
             attempt.count(&mut turn.usage);
         }
 
-        if attempt.error.is_some() {
-            let id = Id {
-                seq,
-                part: Part::Failure,
-            };
-            let failure = Tried::of(record).map(|tried| Node {
-                id,
-                kind: Kind::Failure(tried),
-                children: Vec::new(),
-            });
+        self.flush_unreplied();
 
-            if let (Some(failure), Some(work)) = (failure, self.work(id)) {
-                work.push(failure);
+        if let Some((id, number, summary)) = self.last_attempt {
+            let same = summary == attempt.summary && attempt.attempt > number;
+
+            if same
+                && let Some(node) = find(&mut self.nodes, id)
+                && let Kind::Failure(tried) = &mut node.kind
+            {
+                tried.retried = true;
             }
+        }
+
+        let id = Id {
+            seq,
+            part: Part::Failure,
+        };
+        self.last_attempt = Some((id, attempt.attempt, attempt.summary));
+
+        if attempt.error.is_some() {
+            self.unseen_attempt(seq, record);
             return;
+        }
+
+        if !attempt.summary {
+            self.unreplied = Some((seq, record.clone()));
         }
 
         // A summary request measures its own input, not the context.
@@ -413,6 +475,34 @@ impl History {
         {
             // What the reply added is not what the edit left.
             edited.after = Some(usage.prompt_tokens);
+        }
+    }
+
+    /// Makes a successful but unreplied exchange visible only when later
+    /// records prove that no reply was recorded for it.
+    fn flush_unreplied(&mut self) {
+        if let Some((seq, record)) = self.unreplied.take() {
+            self.unseen_attempt(seq, &record);
+        }
+    }
+
+    /// Places an exchange with no visible reply in its chronological work group.
+    fn unseen_attempt(&mut self, seq: Seq, record: &Arc<Record>) {
+        let id = Id {
+            seq,
+            part: Part::Failure,
+        };
+        let Some(tried) = Tried::of(record) else {
+            return;
+        };
+        let node = Node {
+            id,
+            kind: Kind::Failure(tried),
+            children: Vec::new(),
+        };
+
+        if let Some(work) = self.work(id) {
+            work.push(node);
         }
     }
 
