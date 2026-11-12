@@ -382,6 +382,102 @@ fn framing_failures_without_semantic_rejection_never_trust_usage() {
 }
 
 #[test]
+fn cancelled_prefixes_followed_by_a_user_have_exact_continuations_without_opaque_state() {
+    for wire in Wire::ALL {
+        let mut host = host_with_wire(wire, vec![Reply::text("answer")]);
+        let initial = model::body(
+            &frame(wire),
+            &host.history().messages,
+            &mut Default::default(),
+            engine().cache_key(),
+            lh_testkit::sha256,
+            false,
+        )
+        .unwrap();
+        let mut expected: Value = serde_json::from_slice(&initial.bytes).unwrap();
+        assert!(
+            model::record_shown(&mut host, wire, "partial".into(), "thought".into(), true).unwrap()
+        );
+        host.append(Record::Message {
+            input: None,
+            message: Message::text(Role::User, "continue".into()),
+        })
+        .unwrap();
+        let field = if wire == Wire::OpenaiResponses {
+            "input"
+        } else {
+            "messages"
+        };
+        let additions = match wire {
+            Wire::ChatCompletions => vec![
+                json!({"role":"assistant","content":"partial","reasoning":"thought"}),
+                json!({"role":"user","content":"continue"}),
+            ],
+            Wire::OpenaiResponses => vec![
+                json!({"type":"message","role":"assistant","content":"partial"}),
+                json!({"type":"message","role":"user","content":"continue"}),
+            ],
+            Wire::AnthropicMessages => vec![
+                json!({"role":"assistant","content":[{"type":"text","text":"partial"}]}),
+                json!({"role":"user","content":[{"type":"text","text":"continue"}]}),
+            ],
+        };
+        expected[field].as_array_mut().unwrap().extend(additions);
+        engine().call(&mut host, &mut Run::default()).unwrap();
+        let actual: Value = serde_json::from_slice(&host.sent[0].body).unwrap();
+        assert_eq!(actual, expected, "{wire:?}");
+    }
+}
+
+#[test]
+fn interrupted_prefixes_have_an_exact_sendable_disposition_on_each_wire() {
+    for wire in Wire::ALL {
+        let values = match wire {
+            Wire::ChatCompletions => vec![
+                json!({"choices":[{"index":0,"delta":{"content":"partial", "reasoning_content":"thought"}}]}),
+            ],
+            Wire::OpenaiResponses => vec![
+                json!({"type":"response.created","response":{"id":"r"}}),
+                json!({"type":"response.output_item.added","output_index":0,"item":{"id":"m","type":"message"}}),
+                json!({"type":"response.output_text.delta","output_index":0,"item_id":"m","delta":"partial"}),
+            ],
+            Wire::AnthropicMessages => vec![
+                json!({"type":"message_start","message":{"id":"m"}}),
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}),
+            ],
+        };
+        let mut host = host_with_wire(
+            wire,
+            vec![raw(lh_testkit::events(&values)), Reply::text("answer")],
+        );
+        retrying(1).call(&mut host, &mut Run::default()).unwrap();
+        assert_eq!(host.sent.len(), 2);
+        let mut expected: Value = serde_json::from_slice(&host.sent[0].body).unwrap();
+        match wire {
+            Wire::ChatCompletions => expected["messages"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"role":"assistant","content":"partial","reasoning":"thought"})),
+            Wire::OpenaiResponses => expected["input"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"type":"message","role":"assistant","content":"partial"})),
+            Wire::AnthropicMessages => {}
+        }
+        let actual: Value = serde_json::from_slice(&host.sent[1].body).unwrap();
+        assert_eq!(actual, expected, "{wire:?}");
+        assert!(host.history().transcript.pending().is_empty());
+        assert!(
+            host.history()
+                .messages
+                .iter()
+                .all(|message| message.provider_state.is_none())
+        );
+    }
+}
+
+#[test]
 fn an_incomplete_stream_without_semantic_rejection_still_retries() {
     for wire in Wire::ALL {
         let (prefix, _) = normal_tool_reply(wire);
@@ -1402,13 +1498,13 @@ fn a_stop_during_approval_cleanup_ends_the_turn_cancelled() {
 }
 
 #[test]
-fn a_wait_error_during_approval_cleanup_is_dropped() {
+fn a_wait_error_during_approval_cleanup_keeps_its_cause() {
     let mut host = parent();
     host.child_activity.push_back(running(&["A", "B"]));
     host.fail_watch_at = Some(1);
     let mut run = Run::default();
     let result = engine().finish_children(&mut host, &mut run, &Ok(Outcome::ApprovalRequired));
-    assert!(!result.unwrap(), "the wait error does not replace approval");
+    assert!(result.is_err(), "the wait failure cannot become absence");
     assert_eq!(host.child_stops, ["A", "B"]);
 }
 

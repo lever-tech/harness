@@ -304,7 +304,7 @@ fn renew_credential(host: &mut dyn Host, run: &mut Run) -> Result<()> {
 /// kept, run, or sent back. Claude refuses a request that ends in its own
 /// reply, so there the text is kept only when cancelled: the user's next
 /// prompt follows it. A retry drops it, and says so.
-fn record_shown(
+pub(crate) fn record_shown(
     host: &mut dyn Host,
     wire: Wire,
     content: String,

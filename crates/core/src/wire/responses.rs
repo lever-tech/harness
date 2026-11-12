@@ -52,7 +52,10 @@ impl Decode for Decoder {
             return Err(Error::new("InvalidStream"));
         }
         match name {
-            "error" => Err(Error::new("ProviderError")),
+            "error" => {
+                self.out.failure = Some(crate::diagnostic::Provider::parse(&value));
+                Err(Error::new("ProviderError"))
+            }
             "response.created" if self.id.is_none() => {
                 self.id = Some(id(field(&value, "response")?, "id")?.into());
                 Ok(false)
@@ -162,6 +165,7 @@ impl Decoder {
         }
         self.count(response)?;
         if name == "response.failed" || present(response, "error").is_some() {
+            self.out.failure = Some(crate::diagnostic::Provider::parse(response));
             return Err(Error::new("ProviderError"));
         }
         let status = if name == "response.completed" {
@@ -224,6 +228,7 @@ impl Decoder {
         {
             return Err(Error::new("IncompleteResponse"));
         }
+        self.reconcile(response)?;
         let (items, replaced) = self.items()?;
         let message = assemble(&items)?;
         let content = message.content.as_deref().unwrap_or("");
@@ -234,6 +239,52 @@ impl Decoder {
         self.reply = Some((message, replaced));
         Ok(())
     }
+    fn reconcile(&mut self, response: &Value) -> Result<()> {
+        let Some(output) = present(response, "output") else {
+            return Ok(());
+        };
+        let output = output.as_array().ok_or(Error::new("InvalidResponse"))?;
+        if !bounded(output) {
+            return Err(Error::new("ResponseLimit"));
+        }
+        if output.len() < self.slots.len() {
+            return Err(Error::new("ConflictingResponse"));
+        }
+        let mut ids = HashSet::new();
+        for (index, item) in output.iter().enumerate() {
+            let id = id(item, "id")?;
+            let kind = item_kind(item)?;
+            if !ids.insert(id) {
+                return Err(Error::new("DuplicateResponseItem"));
+            }
+            if let Some(slot) = self.slots.get_mut(index) {
+                if slot.id != id || slot.kind != kind {
+                    return Err(Error::new("ConflictingResponse"));
+                }
+                if let Some(prior) = &slot.item {
+                    let fields = prior.as_object().ok_or(Error::new("InvalidResponseItem"))?;
+                    for (key, value) in fields {
+                        let enrichment = kind == "reasoning"
+                            && key == "encrypted_content"
+                            && (value.is_null() || value.as_str() == Some(""));
+                        if !enrichment && item.get(key) != Some(value) {
+                            return Err(Error::new("ConflictingResponse"));
+                        }
+                    }
+                }
+                slot.item = Some(item.clone());
+            } else {
+                self.slots.push(Slot {
+                    id: id.into(),
+                    kind: kind.into(),
+                    item: Some(item.clone()),
+                });
+            }
+        }
+        self.retained = json::encode(output, REPLAY_LIMIT)?.len();
+        Ok(())
+    }
+
     fn count(&mut self, response: &Value) -> Result<()> {
         if let Some(value) = present(response, "usage") {
             self.usage = Some(Usage::parse(value)?);
@@ -479,6 +530,71 @@ mod tests {
         feed(&mut d, stream.as_bytes(), 64)?;
         Ok(d)
     }
+    #[test]
+    fn terminal_items_supply_late_encrypted_reasoning_and_unstreamed_items_exactly() {
+        let earlier = json!({"id":"r", "type":"reasoning", "summary":[], "encrypted_content":null});
+        let final_reasoning =
+            json!({"id":"r", "type":"reasoning", "summary":[], "encrypted_content":"sealed"});
+        let message = json!({"id":"m", "type":"message", "role":"assistant", "status":"completed",
+            "content":[{"type":"output_text", "text":"answer"}]});
+        for streamed in [false, true] {
+            let mut values = vec![json!({"type":"response.created", "response":{"id":"resp"}})];
+            if streamed {
+                values.extend([
+                    json!({"type":"response.output_item.added", "output_index":0,"item":earlier}),
+                    json!({"type":"response.output_item.done", "output_index":0,"item":earlier}),
+                ]);
+            }
+            let output = json!([final_reasoning, message]);
+            values.push(
+                json!({"type":"response.completed", "response":{"id":"resp", "output":output}}),
+            );
+            let decoded = decoder(&events(&values)).unwrap().result().unwrap();
+            assert_eq!(
+                decoded.message.provider_state.as_ref().unwrap().output,
+                output.as_array().unwrap().clone()
+            );
+            let body = sent(&[decoded.message]).unwrap();
+            assert_eq!(body["input"], output);
+        }
+    }
+
+    #[test]
+    fn terminal_reconciliation_rejects_identity_content_reordering_and_duplicate_conflicts() {
+        let message = json!({"id":"m","type":"message","role":"assistant", "status":"completed",
+            "content":[{"type":"output_text","text":"answer"}]});
+        let mut changed = message.clone();
+        changed["content"][0]["text"] = json!("different");
+        let mut identity = message.clone();
+        identity["id"] = json!("other");
+        for output in [
+            json!([changed]),
+            json!([identity]),
+            json!([]),
+            json!([message, message]),
+        ] {
+            let values = [
+                json!({"type":"response.created","response":{"id":"resp"}}),
+                json!({"type":"response.output_item.added","output_index":0,"item":message}),
+                json!({"type":"response.output_item.done","output_index":0,"item":message}),
+                json!({"type":"response.completed","response":{"id":"resp","output":output}}),
+            ];
+            assert!(decoder(&events(&values)).is_err(), "{output}");
+        }
+        let output: Vec<_> = (0..65)
+            .map(|n| {
+                let mut item = message.clone();
+                item["id"] = json!(format!("m{n}"));
+                item
+            })
+            .collect();
+        let values = [
+            json!({"type":"response.created","response":{"id":"resp"}}),
+            json!({"type":"response.completed","response":{"id":"resp","output":output}}),
+        ];
+        assert!(matches!(decoder(&events(&values)), Err(error) if error.name() == "ResponseLimit"));
+    }
+
     #[test]
     fn reasoning_effort_is_encoded_and_default_is_omitted() {
         let message = [Message::text(Role::User, "hi".into())];
