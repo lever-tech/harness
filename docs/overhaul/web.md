@@ -386,3 +386,17 @@ Reconnect uses injected monotonic time and jitter: 500ms exponential ceiling to 
 Bounds: eight concurrent requests per instance; outgoing bodies match HTTP's 1,576,960-byte limit; finite responses/SSE frames cap at 16 MiB + 4 KiB. Response slabs and frame byte storage no longer accumulate one string/object per arbitrary network chunk; SSE also caps lines at 1,024 (the server emits single-data-line frames). Eight live download object URLs, each released after 30s or on disposal. Tests cover exact boundaries and one beyond using virtual time/byte streams. The existing HTTP deadline boundary test now uses the test clock; binding/auth/Origin behavior stays covered by existing serve tests.
 
 Startup shows safe, actionable authorization/storage/build/timeout recovery text. JavaScript owns these pre-core adapter failures; it does not invent runtime phases or semantic rendering. Semantic DOM/menu work remains deferred to the front contract.
+
+## Implementation journal — W2
+
+Extracted only the embedded page/asset responsibility, because it removes actual duplication: one manifest now drives byte storage, MIME types, lookup, bundle identity and HTTP fixture enumeration (`crates/serve/src/assets.rs:10-115`). Bundle identity hashes names, MIME types and per-file digests, avoiding the former temporary concatenation of the complete WASM plus JavaScript/CSS. Build-addressed URLs intentionally change; no compatibility route is kept.
+
+Deleted the separate JavaScript/CSS constants, duplicated hash input list, MIME dispatch match, copied HTTP-test asset list, `wasm_asset`/`asset_bytes` wrappers and superseded storage-owner test. Deleted unused `lh-unavailable` HTML metadata and its `front::Labels` replacement, made dead by W1's pre-core startup diagnostics. Added manifest uniqueness/dependency/exact-path/storage-identity tests (`crates/serve/src/assets.rs:150-181`); retained full HTTP asset/security/ETag/optional-WASM assertions in `lib.rs`.
+
+`lib.rs` is 8,331 lines after this slice, not artificially reduced to a target. The remaining runtime adapter/projection/watch code is coupled to active front/runtime work; moving it or thousands of fixtures into new files without deleting a second mechanism would be cosmetic. No such shuffling was done. No other owner's implementation files were edited.
+
+### W1 + W2 handoff checks
+
+Rebased onto integration `e2ce3fa` before the required `nix develop -c mk check`. The gate **did not pass**: `lh` binary integration tests exceeded their fixed 13s window (13,017ms), and the runner stopped. No failed test assertion was reported before timeout. The gate completed TUI (184 passed, 3 ignored), serve (115 passed), runtime (238 passed), and CLI unit tests (14 passed). Later targets and lint/clippy/fmt/client gate steps were not reached; no claim of their gate success is made.
+
+Before that gate, targeted JS virtual-time/byte-budget/page-lifecycle checks, the HTTP deadline boundary test, the two asset-manifest tests and the full HTTP asset/ETag/policy case passed. A fixture typo (`clock` referenced before definition) found by the JS run was corrected and only its three failed read tests rerun successfully. Web lint was checked separately before W2. No repeated full run, timing-window increase, or edits to another owner's tests were attempted. Coordinator must resolve the binary gate budget before a green integration verdict; W3/W4 have not started.

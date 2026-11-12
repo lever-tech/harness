@@ -4,6 +4,7 @@
 //! Loopback TCP requires a per-start private-file capability, and external
 //! authenticated HTTPS ingress uses the private Unix backend.
 #![deny(unreachable_pub, clippy::pub_use)]
+mod assets;
 mod http;
 mod local;
 mod socket;
@@ -21,6 +22,7 @@ use lh_host::{
     file, session,
 };
 
+use assets::APP_PAGE;
 use http::Stream;
 use lh_core::authority::Question;
 use lh_core::{
@@ -55,67 +57,6 @@ const ARTIFACT_LIMIT: usize = 16 * 1024 * 1024;
 const NOTE_COUNT: usize = 64;
 /// Warnings one view keeps: the authority's own memory, bounded the same way.
 const WARNING_COUNT: usize = 256;
-/// `/` is the capability hop. It carries only the session id, and its script moves
-/// the fragment capability to the session page, which strips it there.
-const BOOT: &str = r#"<!doctype html>
-<html lang="en">
-<meta charset="utf-8">
-<meta name="lh-session" content="@SESSION@">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>lh</title>
-<body>
-<p>opening the session…</p>
-<script type="module" src="@ASSETS@/boot.mjs"></script>
-</body>
-</html>
-"#;
-/// The page the portable core runs in, at `/s/ID/` and `/s/ID/app.html`. It has no
-/// inline script and no inline style, so its policy admits only this origin's files.
-const APP_PAGE: &str = "app.html";
-const APP: &str = r#"<!doctype html>
-<html lang="en">
-<meta charset="utf-8">
-<meta name="lh-access" content="capability">
-<meta name="lh-program" content="@PROGRAM@">
-<meta name="lh-title" content="@TITLE@">
-<meta name="lh-version" content="@VERSION@">
-<meta name="lh-unavailable" content="@UNAVAILABLE@">
-<meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
-<title>lh</title>
-<link rel="stylesheet" href="@ASSETS@/lh.css">
-<body>
-<div id="lh"></div>
-<noscript>this page needs JavaScript: the session is a document the browser draws.</noscript>
-<script type="module" src="@ASSETS@/app.mjs"></script>
-</body>
-</html>
-"#;
-/// The meta a page reads to know how it is authorized: a local listener hands the tab
-/// a capability, and a proxy leaves authorization to itself.
-const ACCESS_META_CAPABILITY: &str = "name=\"lh-access\" content=\"capability\"";
-const ACCESS_META_PROXY: &str = "name=\"lh-access\" content=\"proxy\"";
-/// The browser bundle: the page's controller and the modules it imports, served at
-/// the origin root so every session's page loads one copy.
-const APP_JS: &str = include_str!("../../../web/app.mjs");
-/// The transcript's painter: logical rows in, elements out.
-const DOCUMENT_JS: &str = include_str!("../../../web/document.mjs");
-/// The composer: one textarea, one diff, one edit.
-const COMPOSER_JS: &str = include_str!("../../../web/composer.mjs");
-/// `/`: the capability hop from the startup link to the session's page.
-const BOOT_JS: &str = include_str!("../../../web/boot.mjs");
-const TRANSPORT_JS: &str = include_str!("../../../web/transport.mjs");
-/// The browser bundle holds the C ABI wrapper, the renderer an embedding host names,
-/// and one stylesheet for the page.
-const LH_JS: &str = include_str!("../../../web/lh.mjs");
-const JSON_JS: &str = include_str!("../../../web/json.mjs");
-const LH_CSS: &str = include_str!("../../../web/lh.css");
-/// The WebAssembly client this build embeds. Distribution selects a checked artifact
-/// through `LH_WASM`, and only an absent optional local artifact may omit it.
-// One storage owner across bundle hashing and serving, not a const whose
-// materializations can duplicate the complete module in separate codegen units.
-static WASM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/lh.wasm"));
-/// What `/lh.wasm` says when this build carries no client.
-const WASM_ABSENT: &str = "this build of lh serves no WebAssembly client: rebuild with LH_WASM set to a lh-wasm artifact\n";
 
 fn ui_commands(cfg: &Config) -> std::collections::BTreeMap<String, String> {
     let rows = cfg.ui.commands.rows();
@@ -1267,70 +1208,11 @@ impl Access {
 fn public_page(request: &http::Request) -> bool {
     request.method == "GET"
         && (request.path() == "/"
-            || is_asset(request.path())
+            || assets::at(request.path()).is_some()
             || selected(request.path())
                 .is_ok_and(|(_, action)| action.is_empty() || action == APP_PAGE))
 }
 
-/// One build-addressed bundle: relative module imports retain this prefix.
-fn bundle_version() -> &'static str {
-    static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    VERSION.get_or_init(|| {
-        let mut bytes = Vec::new();
-        for asset in [
-            APP_JS.as_bytes(),
-            DOCUMENT_JS.as_bytes(),
-            COMPOSER_JS.as_bytes(),
-            BOOT_JS.as_bytes(),
-            TRANSPORT_JS.as_bytes(),
-            LH_JS.as_bytes(),
-            JSON_JS.as_bytes(),
-            LH_CSS.as_bytes(),
-            WASM,
-        ] {
-            bytes.extend_from_slice(&(asset.len() as u64).to_le_bytes());
-            bytes.extend_from_slice(asset);
-        }
-        lh_core::digest::hex(&file::sha256(&bytes))
-    })
-}
-fn asset_name(path: &str) -> Option<&str> {
-    let rest = path.strip_prefix("/assets/")?;
-    let (version, name) = rest.split_once('/')?;
-    (version == bundle_version() && !name.contains('/')).then_some(name)
-}
-fn is_asset(path: &str) -> bool {
-    asset_name(path).and_then(asset_bytes).is_some()
-}
-fn wasm_asset() -> Option<&'static [u8]> {
-    (!WASM.is_empty()).then_some(WASM)
-}
-fn asset_bytes(name: &str) -> Option<(&'static str, &'static [u8])> {
-    let js = "text/javascript; charset=utf-8";
-    Some(match name {
-        "app.mjs" => (js, APP_JS.as_bytes()),
-        "document.mjs" => (js, DOCUMENT_JS.as_bytes()),
-        "composer.mjs" => (js, COMPOSER_JS.as_bytes()),
-        "boot.mjs" => (js, BOOT_JS.as_bytes()),
-        "transport.mjs" => (js, TRANSPORT_JS.as_bytes()),
-        "lh.mjs" => (js, LH_JS.as_bytes()),
-        "json.mjs" => (js, JSON_JS.as_bytes()),
-        "lh.css" => ("text/css; charset=utf-8", LH_CSS.as_bytes()),
-        "lh.wasm" => ("application/wasm", WASM),
-        _ => return None,
-    })
-}
-fn asset_of(stream: &mut Stream, path: &str, cached: Option<&str>) -> Result<()> {
-    let name = asset_name(path).ok_or(Error::new("NotFound"))?;
-    let (kind, bytes) = asset_bytes(name).ok_or(Error::new("NotFound"))?;
-    if name == "lh.wasm" && wasm_asset().is_none() {
-        return http::missing_asset(stream, WASM_ABSENT);
-    }
-    http::asset(stream, kind, bytes, cached)
-}
-fn bundle_page(page: &str) -> String {
-    page.replace("@ASSETS@", &format!("/assets/{}", bundle_version()))
-}
 fn authorize(access: &Access, request: &http::Request) -> Result<()> {
     guard_authority(access, request)?;
     if let Access::Local { capability, .. } = access {
@@ -1539,34 +1421,21 @@ fn route(
                 }
                 // The public shell is inert even after cache eviction. Its
                 // known startup ID is resolved only by an authorized action.
-                let page = BOOT.replace("@SESSION@", &server.initial);
-                return http::app(&mut stream, &bundle_page(&page));
+                return http::app(&mut stream, &assets::boot(&server.initial));
             }
             (_, "/") => return Err(Error::new("MethodNotAllowed")),
-            ("GET", asset) if is_asset(asset) => {
-                return asset_of(&mut stream, asset, request.header("if-none-match"));
-            }
-            (_, asset) if is_asset(asset) => return Err(Error::new("MethodNotAllowed")),
             _ => {}
+        }
+        if let Some(asset) = assets::at(path) {
+            if method != "GET" {
+                return Err(Error::new("MethodNotAllowed"));
+            }
+            return assets::serve(&mut stream, asset, request.header("if-none-match"));
         }
         let (id, action) = selected(path)?;
         if method == "GET" && (action == APP_PAGE || action.is_empty()) {
-            // The page says how this origin authorizes it; the rest is static.
-            let page = match access {
-                Access::Local { .. } => APP.to_owned(),
-                Access::Proxy { .. } => APP.replace(ACCESS_META_CAPABILITY, ACCESS_META_PROXY),
-            };
-            // The shell is the same bytes for every id: a session's own facts
-            // arrive, authenticated, with the first state packet.
-            let page = page
-                .replace("@PROGRAM@", lh_host::NAME)
-                .replace("@TITLE@", lh_host::TITLE)
-                .replace("@VERSION@", lh_host::VERSION)
-                .replace(
-                    "@UNAVAILABLE@",
-                    lh_front::projection::Labels::default().unavailable,
-                );
-            return http::app(&mut stream, &bundle_page(&page));
+            let proxy = matches!(access, Access::Proxy { .. });
+            return http::app(&mut stream, &assets::app(proxy));
         }
 
         // Parse every mutation before cache admission/eviction or runtime
@@ -3309,16 +3178,6 @@ mod tests {
             unreachable!()
         };
         capability.header()
-    }
-
-    #[test]
-    fn embedded_wasm_routes_share_the_same_storage_owner() {
-        let (_, served) = asset_bytes("lh.wasm").unwrap();
-        assert!(std::ptr::eq(served, WASM));
-        match wasm_asset() {
-            Some(browser) => assert!(std::ptr::eq(browser, served)),
-            None => assert!(served.is_empty()),
-        }
     }
 
     #[test]
@@ -8033,41 +7892,17 @@ mod tests {
             unreachable!()
         };
         let policy = format!("content-security-policy: {}", http::APP_POLICY);
-        let assets = [
-            ("app.mjs", include_bytes!("../../../web/app.mjs").as_slice()),
-            (
-                "document.mjs",
-                include_bytes!("../../../web/document.mjs").as_slice(),
-            ),
-            (
-                "composer.mjs",
-                include_bytes!("../../../web/composer.mjs").as_slice(),
-            ),
-            (
-                "boot.mjs",
-                include_bytes!("../../../web/boot.mjs").as_slice(),
-            ),
-            (
-                "transport.mjs",
-                include_bytes!("../../../web/transport.mjs").as_slice(),
-            ),
-            ("lh.mjs", include_bytes!("../../../web/lh.mjs").as_slice()),
-            ("lh.css", include_bytes!("../../../web/lh.css").as_slice()),
-            (
-                "json.mjs",
-                include_bytes!("../../../web/json.mjs").as_slice(),
-            ),
-        ];
-        for (name, expected) in assets {
-            let kind = match name.ends_with(".css") {
-                true => "text/css; charset=utf-8",
-                false => "text/javascript; charset=utf-8",
-            };
-            let path = format!("/assets/{}/{name}", bundle_version());
+        for asset in assets::FILES.iter().filter(|asset| asset.name != "lh.wasm") {
+            let assets::Asset {
+                name,
+                kind,
+                bytes: expected,
+            } = asset;
+            let path = format!("/assets/{}/{name}", assets::version());
             let request = local_request("GET", &path, vec![]);
             let (status, body, head) = exchange_request(&server, &access, request);
             assert_eq!(status, 200, "{path}");
-            assert_eq!(body, expected, "served bytes are built bytes: {path}");
+            assert_eq!(body, *expected, "served bytes are built bytes: {path}");
             assert!(head.contains(&format!("content-type: {kind}")), "{head}");
             assert!(head.contains("x-content-type-options: nosniff"), "{head}");
             assert!(
@@ -8091,11 +7926,14 @@ mod tests {
         }
         let request = local_request(
             "GET",
-            &format!("/assets/{}/lh.wasm", bundle_version()),
+            &format!("/assets/{}/lh.wasm", assets::version()),
             vec![],
         );
         let (status, body, head) = exchange_request(&server, &access, request);
-        match wasm_asset() {
+        match assets::named("lh.wasm")
+            .map(|asset| asset.bytes)
+            .filter(|bytes| !bytes.is_empty())
+        {
             Some(wasm) => {
                 assert_eq!(status, 200);
                 assert!(head.contains("content-type: application/wasm"), "{head}");
@@ -8107,7 +7945,7 @@ mod tests {
                     head.contains("content-type: text/plain; charset=utf-8"),
                     "{head}"
                 );
-                assert_eq!(body, WASM_ABSENT.as_bytes());
+                assert_eq!(body, assets::WASM_ABSENT.as_bytes());
                 assert_eq!(
                     body.iter().filter(|byte| **byte == b'\n').count(),
                     1,
@@ -8117,10 +7955,10 @@ mod tests {
         }
         assert!(head.contains(&policy), "{head}");
         // Never a session action: no route reads one as an id or an action.
-        for name in assets.map(|(name, _)| name).into_iter().chain(["lh.wasm"]) {
+        for name in assets::FILES.iter().map(|asset| asset.name) {
             let path = &format!("/{name}");
             assert_eq!(selected(path).unwrap_err().name(), "NotFound", "{path}");
-            let versioned = format!("/assets/{}{path}", bundle_version());
+            let versioned = format!("/assets/{}{path}", assets::version());
             assert!(
                 public_page(&local_request("GET", &versioned, vec![])),
                 "{versioned}"
@@ -8209,7 +8047,7 @@ mod tests {
                         "name=\"lh-session\" content=\"{}\"",
                         server.initial
                     )));
-                    assert!(shell.contains(&format!("/assets/{}/boot.mjs", bundle_version())));
+                    assert!(shell.contains(&format!("/assets/{}/boot.mjs", assets::version())));
                 }
                 assert_eq!(cached(), before, "a public/refused root changed the cache");
                 assert_eq!(files(), before_files, "a root request created state files");
@@ -8315,8 +8153,8 @@ mod tests {
                 .filter(|word| word.starts_with('/'))
                 .collect();
             assert!(
-                assets.contains(&format!("/assets/{}/app.mjs", bundle_version()).as_str())
-                    && assets.contains(&format!("/assets/{}/lh.css", bundle_version()).as_str()),
+                assets.contains(&format!("/assets/{}/app.mjs", assets::version()).as_str())
+                    && assets.contains(&format!("/assets/{}/lh.css", assets::version()).as_str()),
                 "{page}"
             );
             assert!(
@@ -8326,7 +8164,10 @@ mod tests {
                 "{head}"
             );
             for asset in assets {
-                assert!(is_asset(asset), "{asset} is not one of the bundle's files");
+                assert!(
+                    assets::at(asset).is_some(),
+                    "{asset} is not one of the bundle's files"
+                );
                 let request = local_request("GET", asset, vec![]);
                 let (status, _, head) = exchange_request(&server, &access, request);
                 assert!(status == 200 || status == 501, "{asset}: {status}");
