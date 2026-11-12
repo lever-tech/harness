@@ -44,30 +44,8 @@ impl Log {
         let file = dir.file(NAME, Open::Write)?;
         lock(&file)?;
 
-        let mut records = Vec::new();
-        let mut offsets = vec![0];
-        let mut end = 0u64;
-
-        let mut reader = BufReader::new(&file);
-
-        loop {
-            let mut line = Vec::new();
-            let limit = RECORD_LIMIT as u64 + 1;
-            let read = (&mut reader).take(limit).read_until(b'\n', &mut line)?;
-
-            if read == 0 || line.last() != Some(&b'\n') {
-                break;
-            }
-
-            let record = serde_json::from_slice(&line).map_err(|error| {
-                let line = records.len() + 1;
-                Error::from(error).with(Fact::Detail("record", line.to_string()))
-            })?;
-            records.push(record);
-
-            end += read as u64;
-            offsets.push(end);
-        }
+        let (records, offsets) = parse(&file)?;
+        let end = offsets[offsets.len() - 1];
 
         file.set_len(end)?;
 
@@ -129,6 +107,44 @@ impl Log {
 
         Ok(records)
     }
+}
+
+/// The records of the log in `dir`, read as a stranger: without its lock,
+/// so beside whoever writes it, and up to the last whole line.
+pub fn read(dir: &Directory) -> Result<Vec<Record>> {
+    let file = dir.file(NAME, Open::Read)?;
+    Ok(parse(&file)?.0)
+}
+
+/// The whole lines of `file` as records, and where each begins, then where
+/// the last ends.
+fn parse(file: &File) -> Result<(Vec<Record>, Vec<u64>)> {
+    let mut records = Vec::new();
+    let mut offsets = vec![0];
+    let mut end = 0u64;
+
+    let mut reader = BufReader::new(file);
+
+    loop {
+        let mut line = Vec::new();
+        let limit = RECORD_LIMIT as u64 + 1;
+        let read = (&mut reader).take(limit).read_until(b'\n', &mut line)?;
+
+        if read == 0 || line.last() != Some(&b'\n') {
+            break;
+        }
+
+        let record = serde_json::from_slice(&line).map_err(|error| {
+            let line = records.len() + 1;
+            Error::from(error).with(Fact::Detail("record", line.to_string()))
+        })?;
+        records.push(record);
+
+        end += read as u64;
+        offsets.push(end);
+    }
+
+    Ok((records, offsets))
 }
 
 /// One writer per log: a second owner fails here instead of interleaving.

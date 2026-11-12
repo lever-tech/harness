@@ -7,14 +7,21 @@
 //!   view is shown it and before a worker acts on it;
 //! - the log is the state: an actor that fails to write stops, and the next
 //!   one starts from what the disk holds.
-use crate::log::Log;
-use lh_core::{argv::Argv, error::Result, status::Status, time::Moment};
+use crate::log::{self, Log};
+use lh_core::{
+    argv::Argv,
+    conversation::{Message, Role},
+    error::Result,
+    status::{Phase, Status},
+    time::Moment,
+};
 use lh_host::file::Directory;
 use lh_session::{
     fold::State,
     machine::{Config, Effect, Input, Live, Machine, Now, Request, ToolRequest},
-    protocol::{Event, Stream},
+    protocol::{Event, Glance, Stream},
     record::{Record, Seq},
+    roster::Ended,
 };
 use serde_json::Value;
 use std::{
@@ -48,6 +55,11 @@ pub enum Mail {
         limit: usize,
         reply: Sender<Result<Vec<Record>>>,
     },
+    /// A point in the mail: the next report names it, and so says that it
+    /// holds everything mailed before.
+    Mark(u64),
+    /// Leave if no turn runs. Either way the next report answers.
+    Retire,
     Close,
 }
 
@@ -61,8 +73,115 @@ impl Handle {
         self.0.send(Mail::Input(input)).is_ok()
     }
 
-    pub fn mail(&self, mail: Mail) -> bool {
-        self.0.send(mail).is_ok()
+    /// The mail comes back when the session is gone.
+    pub fn mail(&self, mail: Mail) -> std::result::Result<(), Mail> {
+        self.0.send(mail).map_err(|unsent| unsent.0)
+    }
+}
+
+/// A mailbox with nobody behind it yet.
+pub fn mailbox() -> (Handle, Receiver<Mail>) {
+    let (sender, mailbox) = channel();
+    (Handle(sender), mailbox)
+}
+
+/// How a session stands, for whoever keeps all of them. An actor sends one
+/// whenever a record, the phase, the views or the mark changed.
+#[derive(Clone, Debug)]
+pub struct Report {
+    pub glance: Glance,
+    /// The running turn's phase.
+    pub phase: Option<Phase>,
+    /// How the last turn ended, while no turn runs.
+    pub ended: Option<Ended>,
+    /// The last thing the model said in that turn.
+    pub answer: Option<Arc<str>>,
+    pub views: usize,
+    /// The last `Mark` taken.
+    pub mark: u64,
+    /// The actor is gone: asked to, or on `fault`.
+    pub gone: bool,
+    pub fault: Option<String>,
+}
+
+impl Report {
+    /// The report of a session nobody owns, read from its log.
+    pub fn read(dir: &Directory) -> Result<Self> {
+        let records = log::read(dir)?;
+        let state = State::replay(&records)?;
+        let standing = Standing::of(&records, &state);
+
+        Ok(Self {
+            glance: state.glance().clone(),
+            phase: None,
+            ended: standing.ended,
+            answer: standing.answer,
+            views: 0,
+            mark: 0,
+            gone: true,
+            fault: None,
+        })
+    }
+}
+
+/// Where an actor sends its reports.
+pub type Watcher = Box<dyn Fn(Report) + Send>;
+
+/// The last turn's end, kept as the records pass.
+#[derive(Default)]
+struct Standing {
+    /// The `started` record of the running or the last turn.
+    from: Seq,
+    ended: Option<Ended>,
+    answer: Option<Arc<str>>,
+}
+
+impl Standing {
+    /// Of a whole log, and the state it folds to.
+    fn of(records: &[Record], state: &State) -> Self {
+        let started = |record: &Record| matches!(record, Record::Started { .. });
+        let from = records.iter().rposition(started).unwrap_or(0);
+
+        let mut standing = Self::default();
+        for (seq, record) in records.iter().enumerate().skip(from) {
+            standing.record(seq as Seq, record, state);
+        }
+        standing
+    }
+
+    /// Takes a record that `state` already holds.
+    fn record(&mut self, seq: Seq, record: &Record, state: &State) {
+        match record {
+            Record::Started { .. } => {
+                *self = Self {
+                    from: seq,
+                    ended: None,
+                    answer: None,
+                };
+            }
+
+            Record::Done(done) => {
+                let failure = done.failure.as_ref();
+
+                self.ended = Some(Ended {
+                    seq,
+                    outcome: done.outcome,
+                    error: failure.and_then(|failure| failure.error.clone()),
+                });
+
+                let said = |message: &Message| {
+                    let text = message.content.as_deref()?;
+                    let says = message.role == Role::Assistant && !text.is_empty();
+                    says.then(|| Arc::from(text))
+                };
+                let turn = state.context().iter().rev();
+                self.answer = turn
+                    .take_while(|slot| slot.source.seq > self.from)
+                    .find_map(|slot| said(&slot.message));
+            }
+
+            _ => {}
+        }
     }
 }
 
@@ -97,7 +216,12 @@ pub struct Actor<W> {
     /// Records written but not synced yet, so not shown yet.
     written: Vec<Event>,
     shown: Shown,
-    stopped: bool,
+    standing: Standing,
+    watcher: Option<Watcher>,
+    /// What the last report was about: records, phase, views, mark.
+    told: (Seq, Option<Phase>, usize, u64),
+    mark: u64,
+    fault: Option<String>,
 }
 
 impl<W: Workers> Actor<W> {
@@ -117,7 +241,10 @@ impl<W: Workers> Actor<W> {
         }
         log.sync()?;
 
-        Ok(Self::around(Machine::new(config, state), log, workers))
+        let standing = Standing::of(opening, &state);
+        let machine = Machine::new(config, state);
+
+        Ok(Self::around(machine, log, workers, standing))
     }
 
     /// A session read back from disk, brought to a point it can go on from.
@@ -129,9 +256,10 @@ impl<W: Workers> Actor<W> {
     ) -> Result<(Self, Receiver<Mail>)> {
         let (log, records) = Log::open(dir)?;
         let state = State::replay(&records)?;
+        let standing = Standing::of(&records, &state);
 
         let machine = Machine::new(config, state);
-        let (mut actor, mailbox) = Self::around(machine, log, workers);
+        let (mut actor, mailbox) = Self::around(machine, log, workers, standing);
 
         let effects = actor.machine.recover(now);
         actor.perform(effects)?;
@@ -139,21 +267,38 @@ impl<W: Workers> Actor<W> {
         Ok((actor, mailbox))
     }
 
-    fn around(machine: Machine, log: Log, workers: W) -> (Self, Receiver<Mail>) {
-        let (sender, mailbox) = channel();
+    fn around(
+        machine: Machine,
+        log: Log,
+        workers: W,
+        standing: Standing,
+    ) -> (Self, Receiver<Mail>) {
+        let (inbox, mailbox) = mailbox();
 
         let actor = Self {
             machine,
             log,
             workers,
-            inbox: Handle(sender),
+            inbox,
             subscribers: Vec::new(),
             stream: Stream::default(),
             written: Vec::new(),
             shown: Shown::of(&None),
-            stopped: false,
+            standing,
+            watcher: None,
+            told: (0, None, 0, 0),
+            mark: 0,
+            fault: None,
         };
         (actor, mailbox)
+    }
+
+    /// Reports go to `watcher` from now on, the first at once.
+    pub fn watch(&mut self, watcher: Watcher, now: Now) {
+        self.watcher = Some(watcher);
+
+        let phase = self.machine.status(now.at).map(|status| status.phase);
+        self.tell(phase, false, true);
     }
 
     pub fn handle(&self) -> Handle {
@@ -198,15 +343,18 @@ impl<W: Workers> Actor<W> {
 
     /// Takes one piece of mail. False when the actor is done.
     pub fn deliver(&mut self, mail: Mail, now: Now) -> bool {
+        let mut leaves = false;
+        let mut asked = false;
+
         match mail {
             Mail::Input(input) => {
                 let effects = self.machine.handle(input, now);
 
                 if let Err(error) = self.perform(effects) {
-                    self.publish(Event::Fault(error.report(false)));
-                    self.stopped = true;
+                    let fault = error.report(false);
+                    self.publish(Event::Fault(fault.clone()));
+                    self.fault = Some(fault);
                 }
-                self.show_status(now);
             }
 
             Mail::Subscribe(view) => {
@@ -234,10 +382,27 @@ impl<W: Workers> Actor<W> {
                 let _ = reply.send(self.log.read(from, limit));
             }
 
-            Mail::Close => return false,
+            Mail::Mark(mark) => self.mark = mark,
+
+            Mail::Retire => {
+                asked = true;
+
+                // A view that is gone is found by writing to it.
+                let status = self.machine.status(now.at);
+                let idle = status.is_none();
+                self.publish(Event::Status(status));
+
+                leaves = idle && self.subscribers.is_empty();
+            }
+
+            Mail::Close => leaves = true,
         }
 
-        !self.stopped
+        let phase = self.show_status(now);
+        let gone = leaves || self.fault.is_some();
+        self.tell(phase, gone, asked);
+
+        !gone
     }
 
     fn perform(&mut self, effects: Vec<Effect>) -> Result<()> {
@@ -251,6 +416,7 @@ impl<W: Workers> Actor<W> {
                 Effect::Append(record) => {
                     let seq = self.log.append(&record)?;
                     self.stream.record(&record);
+                    self.standing.record(seq, &record, self.machine.state());
 
                     let record = Arc::from(record);
                     self.written.push(Event::Record { seq, record });
@@ -303,14 +469,41 @@ impl<W: Workers> Actor<W> {
         Ok(())
     }
 
-    fn show_status(&mut self, now: Now) {
+    /// Tells the views a phase they have not been told, and returns it.
+    fn show_status(&mut self, now: Now) -> Option<Phase> {
         let status = self.machine.status(now.at);
+        let phase = status.as_ref().map(|status| status.phase);
         let shown = Shown::of(&status);
 
         if shown != self.shown {
             self.shown = shown;
             self.publish(Event::Status(status));
         }
+        phase
+    }
+
+    /// Reports, if there is news or `always`.
+    fn tell(&mut self, phase: Option<Phase>, gone: bool, always: bool) {
+        let Some(watcher) = &self.watcher else {
+            return;
+        };
+
+        let about = (self.log.len(), phase, self.subscribers.len(), self.mark);
+        if about == self.told && !gone && !always {
+            return;
+        }
+        self.told = about;
+
+        watcher(Report {
+            glance: self.machine.state().glance().clone(),
+            phase,
+            ended: self.standing.ended.clone(),
+            answer: self.standing.answer.clone(),
+            views: self.subscribers.len(),
+            mark: self.mark,
+            gone,
+            fault: self.fault.clone(),
+        });
     }
 
     fn publish(&mut self, event: Event) {

@@ -2,21 +2,15 @@
 use lh_core::{
     argv::Argv,
     conversation::{Call, Message, Role},
-    record::InputOrigin,
-    time::{Moment, Wall},
-    usage::Speed,
-    wire::ModelResult,
 };
 use lh_daemon::{
     actor::{Actor, Handle, Mail, Workers},
-    log::{self, Log},
+    log::Log,
 };
-use lh_host::file::Directory;
 use lh_session::{
-    machine::{Config, Delta, Exchange, Input, Now, Request, Sent, ToolRequest},
+    machine::{Delta, Exchange, Input, Request, ToolRequest},
     protocol::{Event, Mirror, Want},
-    record::{Record, VERSION},
-    retry::Budget,
+    record::Record,
 };
 use serde_json::{Value, json};
 use std::{
@@ -25,104 +19,13 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicU32, Ordering},
         mpsc::{Receiver, channel, sync_channel},
     },
     thread,
 };
 
-const CLIENT: &str = "00000000000000aa";
-
-/// A directory of the test's own, gone with it.
-struct Dir(Directory);
-
-impl Dir {
-    fn new() -> Self {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-
-        let name = format!(
-            "lh-daemon-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        );
-        let path = std::env::temp_dir().join(name);
-
-        Self(Directory::create(&path).unwrap())
-    }
-
-    fn log(&self) -> PathBuf {
-        self.0.path().join(log::NAME)
-    }
-}
-
-impl Drop for Dir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(self.0.path());
-    }
-}
-
-fn opening() -> Vec<Record> {
-    let records = json!([
-        {"type": "session", "version": VERSION, "shell": ["sh", "-c"], "created_ms": 1},
-        {"type": "frame", "endpoint": "https://example.test/v1", "wire": "chat_completions",
-         "model": "m", "effort": null, "max_tokens": null, "instructions": "be brief",
-         "tools": [{"name": "shell", "parameters": {"properties": {}}}],
-         "extra_body": null, "cache_ttl": null},
-    ]);
-
-    serde_json::from_value(records).unwrap()
-}
-
-fn config() -> Config {
-    Config {
-        profile: "default".into(),
-        auto: true,
-        approver: true,
-        policy: serde_json::from_value(json!({})).unwrap(),
-        command_timeout_s: 60,
-        retry: Budget::default(),
-        ..Config::default()
-    }
-}
-
-fn now(ms: u64) -> Now {
-    Now {
-        at: Moment::from_millis(ms),
-        wall: Wall::from_millis(1_700_000_000_000 + ms),
-    }
-}
-
-fn said(message: Message) -> Exchange {
-    let reply = ModelResult {
-        message,
-        usage: None,
-        speed: Speed::default(),
-        replaced: Vec::new(),
-    };
-
-    Exchange {
-        result: Ok(reply),
-        usage: None,
-        content: String::new(),
-        reasoning: String::new(),
-        status: 200,
-        retry_after_ms: None,
-        bytes: 0,
-        output_ms: None,
-        answer_ms: None,
-        request_id: None,
-        cost_usd_estimate: None,
-        sent: Sent {
-            body_sha256: "0123456789abcdef".into(),
-            prefix: None,
-            unsent_thinking: 0,
-        },
-    }
-}
-
-fn answer(text: &str) -> Exchange {
-    said(Message::text(Role::Assistant, text.into()))
-}
+mod common;
+use common::*;
 
 fn calls(commands: &[(&str, &str)]) -> Exchange {
     let tool_calls = (commands.iter())
@@ -136,15 +39,6 @@ fn calls(commands: &[(&str, &str)]) -> Exchange {
         content: None,
         tool_calls,
         ..Message::text(Role::Assistant, String::new())
-    })
-}
-
-fn prompt(key: u64, text: &str) -> Mail {
-    Mail::Input(Input::Prompt {
-        client: CLIENT.into(),
-        key,
-        text: text.into(),
-        origin: InputOrigin::View,
     })
 }
 
@@ -507,8 +401,8 @@ fn a_thread_runs_the_session_until_it_is_closed() {
     let handle = actor.handle();
 
     let (view, events) = sync_channel(64);
-    handle.mail(Mail::Subscribe(view));
-    handle.mail(prompt(1, "hello"));
+    assert!(handle.mail(Mail::Subscribe(view)).is_ok());
+    assert!(handle.mail(prompt(1, "hello")).is_ok());
 
     let session = thread::spawn(move || actor.run(mailbox, || now(1_000)));
 
@@ -518,7 +412,7 @@ fn a_thread_runs_the_session_until_it_is_closed() {
     });
     assert_eq!(done, Some(7));
 
-    handle.mail(Mail::Close);
+    assert!(handle.mail(Mail::Close).is_ok());
     session.join().unwrap();
     assert!(!handle.send(Input::Stop), "the session is gone");
 
