@@ -1,0 +1,17 @@
+[package]
+name = "lh-session"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "A session as a value: its records, their fold, and the machine that turns inputs into effects"
+
+[lib]
+doctest = false
+
+[dependencies]
+lh-core = { path = "../core" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

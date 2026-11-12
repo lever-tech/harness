@@ -1,0 +1,549 @@
+//! A session's behaviour, as a machine without I/O.
+//!
+//! `handle` takes one input and the time it happened, and returns the effects
+//! the machine wants, in order. Everything that can happen to a session is an
+//! [`Input`]; everything it can cause is an [`Effect`]. The owner performs the
+//! effects and reports back:
+//!
+//! - every `Request` ends in exactly one `Replied`, also after an `Abort`;
+//! - every `Consult` ends in exactly one `Ruled`;
+//! - every `Run` ends in exactly one `Ran`, also after a `Kill`;
+//! - `Tick` is due at [`Machine::deadline`].
+//!
+//! Nothing here waits, so nothing is polled: a prompt, a stop or an answer is
+//! handled in whatever stage it arrives. A record is applied to the fold
+//! before it is handed out, so the machine never holds a fact its log lacks.
+mod batch;
+mod request;
+
+use crate::{
+    fold::State,
+    record::{Accepted, Done, Outcome, Record},
+    retry::Budget,
+};
+use lh_core::{
+    argv::Argv,
+    conversation::{Message, Role, Skip, Status as CallStatus, ToolResult},
+    error::{Error, Result},
+    policy::{self, Action, Approval, Policy},
+    record::{Failure, Frame, InputOrigin},
+    status::{Ledger, Phase, Status, Timing},
+    time::{Moment, Wall},
+    tool::ShellCall,
+    usage::Usage,
+    wire::ModelResult,
+};
+use serde_json::Value;
+use std::sync::Arc;
+
+/// When an input happened: on the owner's monotonic clock, and on the wall.
+#[derive(Clone, Copy, Debug)]
+pub struct Now {
+    pub at: Moment,
+    pub wall: Wall,
+}
+
+/// What a session runs by. A change of settings makes a new one.
+#[derive(Clone, Debug, Default)]
+pub struct Config {
+    /// The profile's name, which a policy program reads.
+    pub profile: String,
+    /// Allow every call unasked.
+    pub auto: bool,
+    /// Somebody can answer an `ask`. Without one, a turn that needs an
+    /// approval ends and says so.
+    pub approver: bool,
+    pub policy: Policy,
+    /// Seconds a command may take when its call names none.
+    pub command_timeout_s: u32,
+    pub retry: Budget,
+}
+
+pub enum Input {
+    /// A client or a parent sends a prompt. `key` is the sender's own number
+    /// for it: the same one twice is taken once.
+    Prompt {
+        client: String,
+        key: u64,
+        text: String,
+        origin: InputOrigin,
+    },
+    /// A sender takes queued prompts back.
+    Withdraw { inputs: Vec<u64> },
+    /// The user stops the turn.
+    Stop,
+    /// The user's answer about the call the machine asked of.
+    Answer { call: String, approval: Approval },
+
+    /// More of a reply arrived.
+    Delta { request: u64, delta: Delta },
+    /// A request ended, with a reply or without.
+    Replied {
+        request: u64,
+        exchange: Box<Exchange>,
+    },
+    /// A policy program ruled on a call, or could not.
+    Ruled {
+        call: String,
+        ruling: Result<Ruling>,
+    },
+    /// A call ended: its result message, or why it could not start.
+    Ran {
+        call: String,
+        ran: std::result::Result<Box<Message>, String>,
+    },
+    /// The deadline passed.
+    Tick,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Delta {
+    Reasoning(String),
+    Text(String),
+    /// A call's arguments grew: output the user does not read.
+    Call,
+}
+
+/// How one request ended, as its worker saw it.
+pub struct Exchange {
+    pub result: Result<ModelResult>,
+    /// What the provider metered, when the stream framed it whole: it was
+    /// spent whatever became of the reply.
+    pub usage: Option<Usage>,
+    /// The answer and the reasoning shown before the end.
+    pub content: String,
+    pub reasoning: String,
+    pub status: u16,
+    /// The provider's `Retry-After`.
+    pub retry_after_ms: Option<u64>,
+    pub bytes: usize,
+    pub output_ms: Option<[u64; 2]>,
+    pub answer_ms: Option<[u64; 2]>,
+    pub request_id: Option<String>,
+    /// The cost at the profile's rates, when the provider reported none.
+    pub cost_usd_estimate: Option<f64>,
+    pub sent: Sent,
+}
+
+/// What the worker knows of the body it built.
+#[derive(Clone, Debug)]
+pub struct Sent {
+    /// Sixteen hex digits, also for a body that was never sent.
+    pub body_sha256: String,
+    pub prefix: Option<String>,
+    pub unsent_thinking: usize,
+}
+
+pub struct Ruling {
+    pub action: Action,
+    pub why: Option<String>,
+}
+
+pub enum Effect {
+    /// Write the record. The fold already holds it.
+    Append(Box<Record>),
+    /// Everything appended is on disk before the next effect starts.
+    Sync,
+    /// Ask the model.
+    Request { id: u64, request: Box<Request> },
+    /// Stop a request; its `Replied` still comes.
+    Abort { id: u64 },
+    /// Ask a policy program about a call.
+    Consult {
+        call: String,
+        program: Argv,
+        input: Value,
+    },
+    /// Run an approved call.
+    Run(Box<ToolRequest>),
+    /// Stop a running call; its `Ran` still comes.
+    Kill { call: String },
+    /// Tell the views something no record holds.
+    Live(Live),
+    /// A sender's prompt was not taken.
+    Refused {
+        client: String,
+        key: u64,
+        error: Error,
+    },
+    /// The machine met a state it cannot explain and takes no more input.
+    /// The log is whole up to the last `Append`.
+    Fault(Error),
+}
+
+pub struct Request {
+    pub frame: Frame,
+    pub messages: Vec<Arc<Message>>,
+    /// From 1, within one model call.
+    pub attempt: u32,
+}
+
+#[derive(Clone)]
+pub enum ToolRequest {
+    Shell(ShellCall),
+}
+
+impl ToolRequest {
+    pub fn call(&self) -> &str {
+        match self {
+            Self::Shell(call) => &call.tool_call_id,
+        }
+    }
+
+    /// A few words for the status line.
+    fn label(&self) -> &str {
+        match self {
+            Self::Shell(call) => call.command.as_deref().unwrap_or("load"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Live {
+    Delta(Delta),
+    /// Text a broken reply showed is not kept: the retry starts over.
+    Dropped,
+    /// The user is asked about a call.
+    Asked {
+        call: String,
+        why: String,
+    },
+}
+
+enum Stage {
+    Idle,
+    /// A request is out.
+    Request(request::Requesting),
+    /// A failed request waits for its retry.
+    Backoff(request::Backoff),
+    /// A policy program decides `calls[next]` of the batch.
+    Consult(batch::Batch),
+    /// The user decides `calls[next]`.
+    Approval(batch::Batch),
+    /// `calls[next]` runs.
+    Run(batch::Batch),
+}
+
+pub struct Machine {
+    config: Config,
+    state: State,
+    stage: Stage,
+    /// The running turn's phases and their time.
+    ledger: Option<Ledger>,
+    /// The user stopped the turn: it ends at the first point it can.
+    stopping: bool,
+    requests: u64,
+    effects: Vec<Effect>,
+    fault: Option<Error>,
+}
+
+impl Machine {
+    /// The machine for a log folded to `state`.
+    pub fn new(config: Config, state: State) -> Self {
+        Self {
+            config,
+            state,
+            stage: Stage::Idle,
+            ledger: None,
+            stopping: false,
+            requests: 0,
+            effects: Vec::new(),
+            fault: None,
+        }
+    }
+
+    pub fn state(&self) -> &State {
+        &self.state
+    }
+
+    pub fn configure(&mut self, config: Config) {
+        self.config = config;
+    }
+
+    /// The running turn's phase and times, as every view shows them.
+    pub fn status(&self, now: Moment) -> Option<Status> {
+        self.ledger.as_ref().map(|ledger| ledger.snapshot(now))
+    }
+
+    /// When the machine wants a `Tick`.
+    pub fn deadline(&self) -> Option<Moment> {
+        match &self.stage {
+            Stage::Backoff(backoff) => Some(backoff.until),
+            _ => None,
+        }
+    }
+
+    /// The call the user is asked about, and why.
+    pub fn question(&self) -> Option<(&ToolRequest, &str)> {
+        match &self.stage {
+            Stage::Approval(batch) => batch.question(),
+            _ => None,
+        }
+    }
+
+    pub fn fault(&self) -> Option<&Error> {
+        self.fault.as_ref()
+    }
+
+    pub fn handle(&mut self, input: Input, now: Now) -> Vec<Effect> {
+        if self.fault.is_some() {
+            return Vec::new();
+        }
+
+        if let Err(error) = self.dispatch(input, now) {
+            self.fault = Some(error.clone());
+            self.effects.push(Effect::Fault(error));
+        }
+
+        std::mem::take(&mut self.effects)
+    }
+
+    /// Brings a log read back from disk to a point the session can go on
+    /// from. A turn it left open ends as failed: the process that ran it is
+    /// gone, and a call without a result may have run, which its result
+    /// says. A prompt that was taken and never started gets its turn.
+    pub fn recover(&mut self, now: Now) -> Vec<Effect> {
+        let recovered = self.close_open_turn(now).and_then(|()| {
+            let waits = !self.state.queue().is_empty();
+
+            match waits && self.state.frame().is_some() {
+                true => self.begin(now),
+                false => Ok(()),
+            }
+        });
+
+        if let Err(error) = recovered {
+            self.fault = Some(error.clone());
+            self.effects.push(Effect::Fault(error));
+        }
+
+        std::mem::take(&mut self.effects)
+    }
+
+    fn dispatch(&mut self, input: Input, now: Now) -> Result<()> {
+        match input {
+            Input::Prompt {
+                client,
+                key,
+                text,
+                origin,
+            } => self.prompt(client, key, text, origin, now),
+            Input::Withdraw { inputs } => self.withdraw(inputs),
+            Input::Stop => self.stop(now),
+            Input::Answer { call, approval } => self.answer(&call, approval, now),
+            Input::Delta { request, delta } => self.delta(request, delta, now),
+            Input::Replied { request, exchange } => self.replied(request, *exchange, now),
+            Input::Ruled { call, ruling } => self.ruled(&call, ruling, now),
+            Input::Ran { call, ran } => self.ran(&call, ran, now),
+            Input::Tick => self.tick(now),
+        }
+    }
+
+    fn append(&mut self, record: Record) -> Result<()> {
+        self.state.apply(&record)?;
+        self.effects.push(Effect::Append(Box::new(record)));
+        Ok(())
+    }
+
+    fn message(&mut self, message: Message) -> Result<()> {
+        self.append(Record::Message {
+            message: Box::new(message),
+            input: None,
+        })
+    }
+
+    fn phase(&mut self, now: Now, phase: Phase, call: Option<&str>) {
+        if let Some(ledger) = &mut self.ledger {
+            ledger.transition(now.at, phase, call);
+        }
+    }
+
+    fn prompt(
+        &mut self,
+        client: String,
+        key: u64,
+        text: String,
+        origin: InputOrigin,
+        now: Now,
+    ) -> Result<()> {
+        if self.state.taken(&client, key) {
+            return Ok(());
+        }
+
+        let record = Record::Input(Accepted {
+            id: self.state.next_input(),
+            client: client.clone(),
+            key,
+            text,
+            at_ms: now.wall.millis(),
+            origin,
+        });
+
+        // The sender's mistake, not the session's: nothing changed.
+        if let Err(error) = self.append(record) {
+            self.effects.push(Effect::Refused { client, key, error });
+            return Ok(());
+        }
+
+        match self.stage {
+            Stage::Idle => self.begin(now),
+            _ => Ok(()),
+        }
+    }
+
+    fn withdraw(&mut self, inputs: Vec<u64>) -> Result<()> {
+        let queued = |id: &u64| self.state.queue().iter().any(|input| input.id == *id);
+        let inputs: Vec<u64> = inputs.into_iter().filter(queued).collect();
+
+        if inputs.is_empty() {
+            return Ok(());
+        }
+        self.append(Record::Withdrawn { inputs })
+    }
+
+    fn begin(&mut self, now: Now) -> Result<()> {
+        let turn = self.state.turns() + 1;
+
+        self.append(Record::Started {
+            turn,
+            at_ms: now.wall.millis(),
+        })?;
+        self.ledger = Some(Ledger::new(turn, now.at, now.wall.millis()));
+        self.stopping = false;
+
+        self.step(now)
+    }
+
+    /// The top of a turn's loop: what waits in the queue enters the context,
+    /// then the model is asked.
+    fn step(&mut self, now: Now) -> Result<()> {
+        if self.stopping {
+            return self.finish(Outcome::Cancelled, None, now);
+        }
+
+        self.deliver()?;
+        self.request(1, Default::default(), now)
+    }
+
+    /// Moves every queued prompt into the context. True if there was one.
+    fn deliver(&mut self) -> Result<bool> {
+        let queued: Vec<Accepted> = self.state.queue().iter().cloned().collect();
+
+        for input in &queued {
+            self.append(Record::Message {
+                message: Box::new(Message::text(Role::User, input.text.clone())),
+                input: Some(input.id),
+            })?;
+        }
+
+        Ok(!queued.is_empty())
+    }
+
+    fn finish(&mut self, outcome: Outcome, error: Option<Error>, now: Now) -> Result<()> {
+        let turn = self.state.turn().expect("only a running turn ends");
+        let timing = match self.ledger.take() {
+            Some(ledger) => ledger.finish(now.at, now.wall.millis()),
+            None => Timing {
+                ended_unix_ms: now.wall.millis(),
+                ..Timing::default()
+            },
+        };
+
+        self.append(Record::Done(Done {
+            turn: turn.number,
+            outcome,
+            failure: error.map(|error| Failure::of::<()>(&Err(error))),
+            timing,
+        }))?;
+        self.stage = Stage::Idle;
+        self.stopping = false;
+
+        // A turn that did not complete takes no follow-up: what waited goes
+        // back to whoever sent it.
+        let waiting: Vec<u64> = self.state.queue().iter().map(|input| input.id).collect();
+        if waiting.is_empty() {
+            return Ok(());
+        }
+        match outcome {
+            Outcome::Completed => self.begin(now),
+            _ => self.append(Record::Withdrawn { inputs: waiting }),
+        }
+    }
+
+    fn stop(&mut self, now: Now) -> Result<()> {
+        if self.state.turn().is_none() || self.stopping {
+            return Ok(());
+        }
+        self.stopping = true;
+
+        match std::mem::replace(&mut self.stage, Stage::Idle) {
+            Stage::Idle => Ok(()),
+
+            Stage::Request(requesting) => {
+                self.phase(now, Phase::Stopping, None);
+                self.effects.push(Effect::Abort { id: requesting.id });
+                self.stage = Stage::Request(requesting);
+                Ok(())
+            }
+
+            Stage::Backoff(_) => self.finish(Outcome::Cancelled, None, now),
+
+            // Its ruling still comes; the batch ends there.
+            Stage::Consult(batch) => {
+                self.phase(now, Phase::Stopping, None);
+                self.stage = Stage::Consult(batch);
+                Ok(())
+            }
+
+            Stage::Approval(batch) => self.answered(batch, Approval::Cancelled, now),
+
+            Stage::Run(batch) => {
+                self.phase(now, Phase::Stopping, None);
+                self.effects.push(Effect::Kill {
+                    call: batch.current().to_owned(),
+                });
+                self.stage = Stage::Run(batch);
+                Ok(())
+            }
+        }
+    }
+
+    fn close_open_turn(&mut self, now: Now) -> Result<()> {
+        if self.state.turn().is_none() {
+            return Ok(());
+        }
+
+        // Calls run one at a time, in order, and only after their decisions
+        // are on disk. So at most one open call may have run: the first one
+        // its decision let through. The others never started.
+        let open: Vec<(String, bool)> = (self.state.open_calls().iter())
+            .map(|call| {
+                let decision = self.state.decision(&call.id);
+                let allowed = decision.is_some_and(|policy| {
+                    policy::skip_reason(policy.decision, policy.approval) == Ok(None)
+                });
+
+                (call.id.clone(), allowed)
+            })
+            .collect();
+
+        let mut started = false;
+
+        for (call, allowed) in open {
+            let message = match allowed && !started {
+                true => {
+                    started = true;
+
+                    let result = ToolResult::new(CallStatus::Interrupted);
+                    let text = result.headline();
+                    Message::tool(call, result, text)
+                }
+                false => batch::skipped(call, Skip::NotRun, None),
+            };
+
+            self.message(message)?;
+        }
+
+        self.finish(Outcome::Failed, Some(Error::new("Interrupted")), now)
+    }
+}
