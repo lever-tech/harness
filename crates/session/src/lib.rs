@@ -13,6 +13,8 @@
 #![deny(unreachable_pub, clippy::pub_use)]
 
 pub mod fold;
+pub mod history;
 pub mod machine;
+pub mod protocol;
 pub mod record;
 pub mod retry;

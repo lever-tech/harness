@@ -8,12 +8,13 @@ use lh_core::{
     wire::ModelResult,
 };
 use lh_daemon::{
-    actor::{Actor, Event, Handle, Mail, Workers},
+    actor::{Actor, Handle, Mail, Workers},
     log::{self, Log},
 };
 use lh_host::file::Directory;
 use lh_session::{
-    machine::{Config, Exchange, Input, Now, Request, Sent, ToolRequest},
+    machine::{Config, Delta, Exchange, Input, Now, Request, Sent, ToolRequest},
+    protocol::{Event, Mirror, Want},
     record::{Record, VERSION},
     retry::Budget,
 };
@@ -23,6 +24,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::{
+        Arc,
         atomic::{AtomicU32, Ordering},
         mpsc::{Receiver, channel, sync_channel},
     },
@@ -272,7 +274,7 @@ fn seen(events: &Receiver<Event>) -> Vec<String> {
     events
         .try_iter()
         .map(|event| match event {
-            Event::Head { next, status } => {
+            Event::Head { next, status, .. } => {
                 format!("head:{next}:{}", phase(&status))
             }
             Event::Record { seq, record } => format!("{seq}:{}", kind(&record)),
@@ -534,4 +536,87 @@ fn a_session_must_begin_with_its_header() {
 
     assert!(refused.is_err());
     assert!(!path.exists(), "a refused opening leaves no file");
+}
+
+/// Gives a mirror what came for it, and reads back whatever it then wants:
+/// with `more`, all the way to the log's beginning.
+fn catch_up(actor: &mut Actor<Notes>, events: &Receiver<Event>, mirror: &mut Mirror, more: bool) {
+    for event in events.try_iter() {
+        mirror.apply(event);
+    }
+
+    while let Some(Want::Read { from, limit }) = mirror.want(more) {
+        let (reply, records) = channel();
+        actor.deliver(Mail::Read { from, limit, reply }, now(0));
+
+        let records = records.recv().unwrap().unwrap();
+        mirror.page(from, records.into_iter().map(Arc::new).collect());
+    }
+}
+
+#[test]
+fn a_view_that_joins_late_holds_what_one_there_from_the_start_does() {
+    let dir = Dir::new();
+    let mut actor = create(&dir);
+
+    let early_events = subscribe(&mut actor, 64);
+    let mut early = Mirror::new(4);
+
+    actor.deliver(prompt(1, "hello"), now(1_000));
+    actor.deliver(replied(1, answer("hi")), now(1_500));
+    actor.deliver(prompt(2, "and now?"), now(2_000));
+    actor.deliver(prompt(3, "wait"), now(2_100));
+
+    let delta = |text: &str| {
+        Mail::Input(Input::Delta {
+            request: 2,
+            delta: Delta::Text(text.into()),
+        })
+    };
+    actor.deliver(delta("he"), now(2_200));
+
+    // It joins while the second reply streams, and reads back in pages.
+    let late_events = subscribe(&mut actor, 64);
+    let mut late = Mirror::new(4);
+
+    actor.deliver(delta("llo"), now(2_300));
+
+    catch_up(&mut actor, &early_events, &mut early, false);
+    catch_up(&mut actor, &late_events, &mut late, false);
+
+    // A page of four was enough to show the turn that runs.
+    assert_eq!(late.history().first(), 8);
+    assert_eq!(late.history().nodes().len(), 1);
+    assert_eq!(late.stream.text, "hello");
+
+    // The user scrolls up.
+    catch_up(&mut actor, &late_events, &mut late, true);
+
+    for mirror in [&early, &late] {
+        assert_eq!(mirror.stream.text, "hello");
+        assert_eq!(mirror.glance.model, "m");
+        assert_eq!(mirror.glance.turns, 2);
+        assert_eq!(mirror.glance.queue.len(), 1, "the third prompt waits");
+        assert_eq!(phase(&mirror.status), "generating");
+
+        let turns = mirror.history().nodes();
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[1].children.len(), 1, "the prompt, and no reply yet");
+    }
+    assert_eq!(early.glance, late.glance);
+    assert_eq!(
+        early.history().first(),
+        2,
+        "it was there from the first turn on"
+    );
+    assert_eq!(late.history().first(), 0, "it read back all of it");
+
+    // The reply lands: the stream is the record now.
+    actor.deliver(replied(2, answer("hello")), now(2_400));
+    catch_up(&mut actor, &late_events, &mut late, false);
+
+    assert!(late.stream.is_empty());
+    assert!(late.glance.queue.is_empty());
+    // The prompt, the reply, and the prompt that waited: it joined the turn.
+    assert_eq!(late.history().nodes()[1].children.len(), 3);
 }
