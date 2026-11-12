@@ -103,7 +103,7 @@ impl Session {
     /// Drives worker replies and read requests until a durable Done is published.
     fn finish(&mut self) -> Vec<Record> {
         let (sender, events) = mpsc::sync_channel(256);
-        self.deliver(Mail::Subscribe(sender));
+        self.deliver(Mail::Subscribe(sender.into()));
         let mut records = vec![];
         loop {
             for event in events.try_iter() {

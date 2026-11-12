@@ -16,7 +16,7 @@
 //! a session is followed by a mark, and the session counts as running until
 //! a report names the last mark.
 use crate::{
-    actor::{Handle, Mail, Report, Watcher},
+    actor::{Handle, Mail, Report, Sink, Watcher},
     log,
 };
 use agents::{Ask, Reply, Wait};
@@ -35,7 +35,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel},
+        mpsc::{Receiver, RecvTimeoutError, Sender, channel},
     },
     time::Duration,
 };
@@ -113,7 +113,7 @@ pub enum Post {
     },
     /// A client lists the sessions: all that are known at once, then each
     /// one again when it changes.
-    Watch(SyncSender<Vec<Brief>>),
+    Watch(Sink<Vec<Brief>>),
     /// A wait's time may be up.
     Tick,
     Close,
@@ -149,7 +149,7 @@ pub struct Registry<H> {
     live: BTreeMap<String, Entry>,
     known: BTreeMap<String, Known>,
     waits: Vec<Wait>,
-    watchers: Vec<SyncSender<Vec<Brief>>>,
+    watchers: Vec<Sink<Vec<Brief>>>,
     lives: u64,
     used: u64,
 }
@@ -161,8 +161,8 @@ fn unknown(id: &str) -> Error {
 /// Tells whoever sent `mail` that its session did not take it.
 fn refuse(mail: Mail, error: &Error) {
     match mail {
-        Mail::Subscribe(view) => {
-            let _ = view.try_send(Event::Fault(error.report(false)));
+        Mail::Subscribe(mut view) => {
+            view.send(Event::Fault(error.report(false)));
         }
         Mail::Read { reply, .. } => {
             let _ = reply.send(Err(error.clone()));
@@ -253,10 +253,10 @@ impl<H: Host> Registry<H> {
 
             Post::Seen { id, seq } => self.seen(&id, seq),
 
-            Post::Watch(watcher) => {
+            Post::Watch(mut watcher) => {
                 let briefs = self.known.values().map(|known| known.brief.clone());
 
-                if watcher.try_send(briefs.collect()).is_ok() {
+                if watcher.send(briefs.collect()) {
                     self.watchers.push(watcher);
                 }
             }
@@ -486,7 +486,7 @@ impl<H: Host> Registry<H> {
 
     fn publish(&mut self, brief: &Brief) {
         self.watchers
-            .retain(|watcher| watcher.try_send(vec![brief.clone()]).is_ok());
+            .retain_mut(|watcher| watcher.send(vec![brief.clone()]));
     }
 
     fn read_seen(&self, id: &str) -> Option<Seq> {

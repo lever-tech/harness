@@ -241,7 +241,7 @@ fn mail_starts_its_session_and_a_view_of_none_is_told() {
     let (view, _events) = sync_channel(8);
     stage.post(Post::Mail {
         id: root.clone(),
-        mail: Mail::Subscribe(view),
+        mail: Mail::Subscribe(view.into()),
     });
     stage.post(Post::Mail {
         id: root.clone(),
@@ -252,7 +252,7 @@ fn mail_starts_its_session_and_a_view_of_none_is_told() {
     let (view, events) = sync_channel(8);
     stage.post(Post::Mail {
         id: "nobody".into(),
-        mail: Mail::Subscribe(view),
+        mail: Mail::Subscribe(view.into()),
     });
 
     let Ok(Event::Fault(fault)) = events.try_recv() else {
@@ -496,7 +496,7 @@ fn past_the_budget_the_idle_retire_and_their_mail_waits_for_the_answer() {
     let (view, _events) = sync_channel(8);
     stage.post(Post::Mail {
         id: root.clone(),
-        mail: Mail::Subscribe(view),
+        mail: Mail::Subscribe(view.into()),
     });
     stage.post(Post::Mail {
         id: root.clone(),
@@ -525,7 +525,7 @@ fn past_the_budget_the_idle_retire_and_their_mail_waits_for_the_answer() {
     let (view, _events) = sync_channel(8);
     stage.post(Post::Mail {
         id: review.clone(),
-        mail: Mail::Subscribe(view),
+        mail: Mail::Subscribe(view.into()),
     });
 
     let mut viewed = done(1, 6, "fine");
@@ -543,7 +543,7 @@ fn a_brief_goes_to_the_lists_when_it_changes_and_seen_is_kept_on_disk() {
     let root = stage.root.clone();
 
     let (list, briefs) = sync_channel::<Vec<Brief>>(8);
-    stage.post(Post::Watch(list));
+    stage.post(Post::Watch(list.into()));
 
     let all = briefs.try_recv().unwrap();
     assert_eq!(all.len(), 1);
@@ -590,7 +590,7 @@ fn a_brief_goes_to_the_lists_when_it_changes_and_seen_is_kept_on_disk() {
     );
 
     let (list, briefs) = sync_channel::<Vec<Brief>>(8);
-    registry.deliver(Post::Watch(list), at(0));
+    registry.deliver(Post::Watch(list.into()), at(0));
     assert_eq!(briefs.try_recv().unwrap()[0].seen, Some(6));
 }
 

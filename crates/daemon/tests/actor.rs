@@ -160,7 +160,7 @@ fn open(dir: &Dir, ms: u64) -> Actor<Notes> {
 
 fn subscribe(actor: &mut Actor<Notes>, room: usize) -> Receiver<Event> {
     let (view, events) = sync_channel(room);
-    assert!(actor.deliver(Mail::Subscribe(view), now(0)));
+    assert!(actor.deliver(Mail::Subscribe(view.into()), now(0)));
     events
 }
 
@@ -401,7 +401,7 @@ fn a_thread_runs_the_session_until_it_is_closed() {
     let handle = actor.handle();
 
     let (view, events) = sync_channel(64);
-    assert!(handle.mail(Mail::Subscribe(view)).is_ok());
+    assert!(handle.mail(Mail::Subscribe(view.into())).is_ok());
     assert!(handle.mail(prompt(1, "hello")).is_ok());
 
     let session = thread::spawn(move || actor.run(mailbox, || now(1_000)));
