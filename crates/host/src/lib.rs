@@ -72,3 +72,6 @@ pub mod policy;
 pub mod diagnostic;
 
 pub mod inference;
+
+// Process-start descriptor capacity.
+pub mod descriptors;
