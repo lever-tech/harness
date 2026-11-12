@@ -446,3 +446,85 @@ mod mirror {
         assert_eq!(mirror.history().first(), 0);
     }
 }
+
+/// Looks through work groups without teaching a view to infer retry state.
+fn attempts(nodes: &[Node]) -> Vec<(u32, bool, bool)> {
+    let mut found = Vec::new();
+
+    for node in nodes {
+        if let Kind::Failure(tried) = &node.kind {
+            found.push((tried.attempt, tried.error.is_some(), tried.retried));
+        }
+        found.extend(attempts(&node.children));
+    }
+
+    found
+}
+
+#[test]
+fn retry_status_requires_a_later_attempt_of_the_same_model_call() {
+    let attempt = |number, error: Option<&str>, wait| {
+        Record::Attempt(Attempt {
+            attempt: number,
+            error: error.map(str::to_owned),
+            retry_ms: wait,
+            ..Attempt::default()
+        })
+    };
+    let records = log(vec![
+        started(1),
+        user("go"),
+        attempt(1, Some("Busy"), Some(500)),
+        attempt(2, Some("Busy"), Some(1000)),
+        attempt(3, None, None),
+        reply("", "answer", &[]),
+        // A distinct call starts from one; it did not retry the successful call.
+        attempt(1, Some("Permanent"), None),
+        done(1),
+    ]);
+    let history = History::of(0, &records);
+    assert_eq!(
+        attempts(history.nodes()),
+        [(1, true, true), (2, true, true), (1, true, false)]
+    );
+
+    let scheduled = History::of(0, &records[..3]);
+    assert_eq!(attempts(scheduled.nodes()), [(1, true, false)]);
+}
+
+#[test]
+fn a_success_without_a_visible_reply_is_represented_only_when_confirmed() {
+    let records = log(vec![started(1), user("go"), measured(10), done(1)]);
+    let pending = History::of(0, &records[..3]);
+    assert!(attempts(pending.nodes()).is_empty());
+    let finished = History::of(0, &records);
+    assert_eq!(attempts(finished.nodes()), [(0, false, false)]);
+
+    let visible = log(vec![
+        started(1),
+        user("go"),
+        measured(10),
+        reply("thinking", "", &[]),
+        done(1),
+    ]);
+    assert!(attempts(History::of(0, &visible).nodes()).is_empty());
+}
+
+#[test]
+fn a_summary_attempt_does_not_retry_an_ordinary_failure() {
+    let ordinary = Record::Attempt(Attempt {
+        attempt: 1,
+        error: Some("Failed".into()),
+        ..Attempt::default()
+    });
+    let summary = Record::Attempt(Attempt {
+        attempt: 2,
+        summary: true,
+        ..Attempt::default()
+    });
+    let records = log(vec![started(1), user("go"), ordinary, summary, done(1)]);
+    assert_eq!(
+        attempts(History::of(0, &records).nodes()),
+        [(1, true, false)]
+    );
+}
