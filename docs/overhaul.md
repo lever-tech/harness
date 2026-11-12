@@ -106,12 +106,12 @@ the daily driver until cutover (K6).
 |----|--------|------|
 | K0 | done | Evaluation: measurements, diagnosis, options, gate. Verdict: new spine, same leaves, gated by the foundation itself. |
 | K1 | done (coordinator) | `lh-session`: records with stable sources, the fold (context, queue, turn, open calls, rewind across edits), the machine (prompt, reply, retry inside an elapsed budget, policy rules and programs, approval, shell batch, stop in every stage, steering queue, recovery of a cut log), status from the ledger. 23 tests, no thread or clock. |
-| K2 | todo (coordinator, then runtime) | `lh-daemon`: one actor per session (mailbox, machine, log writer, subscribers); workers for request, shell, consult over the host leaves; `lh run` on the new spine. |
-| K3a | todo (runtime) | The other tools in the batch: `mcp` and `agent` checks, rules and records; agent calls as ordinary calls the daemon runs. |
-| K3b | doing (compaction) | Compaction as a stage of the machine, with the H3 policy unchanged. |
+| K2 | doing (coordinator, then runtime) | `lh-daemon`: done by the coordinator: `log` (one writer by lock, torn last line cut, records read by number) and `actor` (mailbox, machine, sync before anything is shown or acted on, subscribers that are dropped when slow, live reply and question handed to a view that joins); 11 tests over a real file. Open: the registry of live sessions (coordinator), workers for request, shell, consult over the host leaves and `lh run` on the new spine (runtime). |
+| K3a | doing (compaction) | The other tools in the batch: `mcp` and `agent` checks, rules and records; agent calls as ordinary calls the daemon runs. Machine side only. |
+| K3b | done (compaction) | Compaction as a stage of the machine, with the H3 policy unchanged: request purpose, trigger at a step, manual `Compact` addressed to its sender, one deterministic reduction, never a request known not to fit. |
 | K3c | todo | Credential renewal, media, warming, send-now, force stop. |
-| K4 | todo (coordinator, then web) | Protocol: records by sequence number, live deltas, status; the history projection clients share. |
-| K5 | todo (coordinator, then front) | `lh-view`: one tree, one menu surface, composer, key model; terminal and DOM renderers. |
+| K4 | doing (coordinator, then web) | Done by the coordinator in `lh-session`: `history` (one tree of turns, work, calls, edits, rewinds with stable ids; a window shows whole turns), `protocol` (`Event`, `Glance` shared with the fold, `Stream`, `Mirror` with paging and resubscription). Open: serialized transports (socket, HTTP) and the client-to-owner messages. |
+| K5 | doing (coordinator, then front) | Done by the coordinator: `lh-view::outline`, the one tree widget as a value (plain, leaf, group; folds, cursor and place by key; glyph column folds, the rest of a row is its block; follows the end until the person looks back). Open: the session page over `Mirror`, the menu surface, composer, key model (coordinator lays each), then renderers and widgets (front, web). |
 | K6 | todo | Cutover: delete the old spine, port the binary tests that still say something. |
 
 Gate so far (`rewrite.md`): 1. six of ten scenario shapes run in process (prompt, retry, ask and
@@ -124,6 +124,9 @@ deny, no approver, cancel mid-stream, queued input); the other four need K3. 2. 
 | id | status | item |
 |----|--------|------|
 | X1 | todo | ~20 `runtime-*.lock` files and a socket linger in `~/.local/state/lh`; check lifecycle and cleanup. |
+| X3 | todo | Both spines say log version 20 now (`host::session::VERSION` after S4, `lh_session::record::VERSION`). Different file names keep them apart; bump the new one to 21 at the next spine merge. |
+| X4 | todo | One readiness timeout under load in `a_view_seeded_with_a_snapshot_head_draws_what_a_terminal_replay_does` (`runtime/src/transport.rs:235`), seen once in the bench worktree's gate while four builds ran. Old-spine code; not chased. |
+| X5 | todo | Suite 1 of the bench found a real failure: after a truncated output, two bare `load` calls showed the same truncation again. Experiment E2 tests the notice wording; consider `load` taking a range or pattern. |
 | X2 | todo | `docs/state-machines.md` is a finished plan kept as a doc; decide whether it stays once implemented (`b3bc77c`). |
 
 ## Decisions
@@ -143,6 +146,8 @@ deny, no approver, cancel mid-stream, queued input); the other four need K3. 2. 
 
 | date | who | purpose | model | cost |
 |------|-----|---------|-------|------|
+| 2026-11-12 | evidence | suite 1 baseline, 14 tasks, 69 attempts (13/14 artifacts correct) | gpt-6-luna | $0.0135 est. |
+| 2026-11-12 | evidence | round 1 experiments E1-E4 (cap $10), in progress | gpt-6-luna | open |
 
 ## Agent roster
 
@@ -150,12 +155,12 @@ All `sol-child`. Reports live in `docs/overhaul/<name>.md`.
 
 | name | owns | worktree / branch | assignment |
 |------|------|-------------------|------------|
-| compaction | history: log fold, Edit kinds, Rewind, compaction policy (B1-B5) | `overhaul-history` / `wt/overhaul-history` | H1 H2 (report) H3 H4 (report) |
-| runtime | Status + ledger, diagnostics, wires, retry, fds, artifacts, owner phases (A1-A4, C*) | `overhaul-runtime` / `wt/overhaul-runtime` | S1 (report) S2-S4 (report) S5-S7 (report) |
-| front | front, tui, command table, ids (C, D, E, F) | `overhaul-front` / `wt/overhaul-front` | F1 (report) F2 F3 F4, each reported; later: status rendering, context nodes, keyboard, multitasking |
-| web | serve, wasm, web, Tauri (G) | `overhaul-web` / `wt/overhaul-web` | W1 W2 (report) W3 W4 (report); DOM rendering waits for front's semantic model |
-| evidence | real-session analysis | integration, report only | `docs/overhaul/agent-surface.md`: the model-facing surface and how models use it |
-| ux | external research | integration, report only | `docs/overhaul/agent-research.md`: tools, code mode, skills, MCP, sub-agents, durability, caching, evals |
+| compaction | the session machine: history fold, compaction policy, then `lh-session` stages | `overhaul-history` / `wt/spine-compaction` (from `wt/overhaul-spine`) | H1-H4 merged; K3b, K3b.1 merged into the spine; K3a running |
+| runtime | host leaves and the old runtime: diagnostics, wires, retry (A1-A4, C*) | `overhaul-runtime` / `wt/overhaul-runtime` | S1-S4 merged (`602e814`); next: K2 workers on the new spine |
+| front | front, tui (C, D, E, F) | `overhaul-front` / `wt/overhaul-front` | F1, F2, F5 done, rebasing for merge; F3/F4 not started (D-10); next: renderers and widgets on `lh-view` |
+| web | serve, wasm, web, Tauri (G) | `overhaul-web` / `wt/overhaul-web` | W1-W4 merged (`e9a5020`); next: transports and DOM renderer on the new spine |
+| evidence | the bench and its experiments (I) | `overhaul-bench` / `wt/overhaul-bench` | suite 1 baseline done; round 1 (E1-E4) running |
+| ux | external research | integration, report only | `agent-research.md` done; idle |
 
 Slice definitions are in each child's conversation and summarized in `docs/overhaul/design.md`; the protocol is `docs/overhaul/protocol.md`. The coordinator merges child branches into `wt/overhaul-AGt0lS`.
 ## Findings from phase 1 (see the reports for evidence)
