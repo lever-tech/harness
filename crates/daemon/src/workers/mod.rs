@@ -6,6 +6,7 @@
 //! supervisor; a consultation owns its temporary stdin and stderr pipes.
 mod agent;
 mod consult;
+mod mcp;
 mod output;
 mod request;
 mod shell;
@@ -15,7 +16,7 @@ use crate::{
     registry::Post,
 };
 use lh_core::{argv::Argv, error::Error};
-use lh_host::{cancel::Flag, clock::Clock, config::Config};
+use lh_host::{cancel::Flag, clock::Clock, config::Config, mcp::Servers};
 use lh_session::machine::{AddressedCall, Input, Request, ToolRequest};
 use serde_json::Value;
 use std::{
@@ -45,6 +46,7 @@ struct Settings {
     config: Config,
     directory: PathBuf,
     clock: Clock,
+    servers: Servers,
 }
 
 struct Job<K> {
@@ -61,6 +63,7 @@ impl Host {
             settings: Arc::new(Settings {
                 config,
                 directory: directory.into(),
+                servers: Servers::new(clock.clone()),
                 clock,
             }),
             request: None,
@@ -117,7 +120,7 @@ impl Workers for Host {
         self.effect = consult::start(self.settings.clone(), call, program, input, back);
     }
 
-    /// Starts a shell or asynchronous child effect; MCP remains Unsupported.
+    /// Starts shell/MCP in the ordered effect slot, or hands a child wait to the registry.
     fn run(&mut self, addressed: AddressedCall, back: Handle) {
         let AddressedCall { request, addresses } = addressed;
         let call = request.call().to_owned();
@@ -150,12 +153,10 @@ impl Workers for Host {
             ToolRequest::Shell(shell) => {
                 self.effect = shell::start(self.settings.clone(), shell, addresses, back);
             }
-            _ => {
-                back.send(Input::Ran {
-                    call,
-                    ran: Err("Unsupported".into()),
-                });
+            ToolRequest::Mcp(call) => {
+                self.effect = mcp::start(self.settings.clone(), call, addresses, back);
             }
+            ToolRequest::Agent(_) => unreachable!("agent routed before the effect slot"),
         }
     }
 

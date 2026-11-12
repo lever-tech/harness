@@ -1,0 +1,367 @@
+//! The old MCP contracts through addressed daemon effects and the real stdio leaf.
+use lh_core::{
+    argv::Argv,
+    conversation::{McpArguments, Message, Status},
+};
+use lh_daemon::{
+    actor::{Actor, Mail, Workers},
+    open,
+    workers::Host,
+};
+use lh_host::{
+    clock::Clock,
+    config::Config,
+    executor::Variables,
+    file::{self, Directory},
+};
+use lh_session::{
+    fold::Addresses,
+    machine::{AddressedCall, Input, McpCall, ToolRequest},
+};
+use lh_testkit::{TempDir, config, mcp_command, tempdir, write};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    sync::{Arc, mpsc::Receiver},
+};
+
+/// A subprocess server, with the same scripted protocol cases as the host leaf's tests.
+#[test]
+fn server() {
+    lh_testkit::mcp_server();
+}
+
+struct Fixture {
+    actor: Actor<Host>,
+    mailbox: Receiver<Mail>,
+    root: TempDir,
+    next: usize,
+}
+
+impl Fixture {
+    /// Real configured workers, with optional wire faults and a shared or frozen injected clock.
+    fn new(offered: &[&str], env: &[(&str, &str)], shared_clock: bool) -> Self {
+        let root = tempdir();
+        let path = root.path().join("config.json");
+        let clock_path = root.path().join("clock");
+        let command = mcp_command(
+            "server",
+            &root.path().join("received"),
+            &clock_path,
+            "2025-06-18",
+        );
+        write(
+            &path,
+            config(
+                json!({"endpoint":"http://127.0.0.1:1","model":"m","mcp":offered,
+            "mcp_servers":{"fake":{"command":command}},"command_output_bytes":1024}),
+            ),
+        );
+        let mut config = Config::load(&path, None).unwrap();
+        config.shell = Some(Argv::read("/bin/sh\n-c").unwrap());
+        let mut variables: Vec<_> = std::env::vars_os().collect();
+        variables.extend(
+            env.iter()
+                .map(|(key, value)| ((*key).into(), (*value).into())),
+        );
+        config.variables = Arc::new(Variables::new(variables));
+        let clock = Clock::test(shared_clock.then_some(clock_path));
+        let (opening, machine) = open::configured(&config, &clock).unwrap();
+        let workers = Host::new(config, root.path(), clock);
+        let dir = Directory::open(root.path()).unwrap();
+        let (actor, mailbox) = Actor::create(&dir, &opening, machine, workers).unwrap();
+        Self {
+            actor,
+            mailbox,
+            root,
+            next: 0,
+        }
+    }
+
+    /// Hands a frozen address directly to the worker: no log read or actor pumping is needed.
+    fn start(&mut self, value: Value, load: Option<&str>) -> String {
+        let number = self.next;
+        self.next += 1;
+        let id = format!("call-{number}");
+        let arguments = McpArguments {
+            server: value["server"].as_str().unwrap_or("fake").into(),
+            tool: value["tool"].as_str().map(str::to_owned),
+            arguments: value["arguments"].as_object().cloned(),
+            load: value["load"].as_str().map(str::to_owned),
+            store: value["store"].as_str().map(str::to_owned),
+            timeout: value["timeout"].as_u64().map(|n| n as u32),
+        };
+        let call = AddressedCall {
+            request: ToolRequest::Mcp(McpCall {
+                tool_call_id: id.clone(),
+                arguments: Arc::new(arguments),
+            }),
+            addresses: Addresses {
+                number,
+                load: load.map(str::to_owned),
+            },
+        };
+        let back = self.actor.handle();
+        self.actor.workers().run(call, back);
+        id
+    }
+
+    /// One terminal answer, not a stream of second attempts.
+    fn finish(&self, id: &str) -> std::result::Result<Box<Message>, String> {
+        let Mail::Input(Input::Ran { call, ran }) =
+            self.mailbox.recv_timeout(lh_testkit::HANG).unwrap()
+        else {
+            panic!("nonterminal MCP input");
+        };
+        assert_eq!(call, id);
+        assert!(self.mailbox.try_recv().is_err());
+        ran
+    }
+
+    /// Runs one effect to completion within the hang guard.
+    fn run(&mut self, value: Value) -> Box<Message> {
+        let id = self.start(value, None);
+        self.finish(&id).unwrap()
+    }
+
+    /// Complete JSON-RPC lines the fake server actually received.
+    fn received(&self) -> Vec<Value> {
+        let path = self.root.path().join("received");
+        if !path.exists() {
+            return vec![];
+        }
+        let text = fs::read_to_string(path).unwrap();
+        text.lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect()
+    }
+}
+
+/// List/describe are shared catalogs; calls reuse the process and retain structured/error semantics.
+#[test]
+fn listing_description_calls_errors_and_process_reuse() {
+    let mut fixture = Fixture::new(&["fake e*", "fake fail", "fake structured"], &[], true);
+    let listed = fixture.run(json!({}));
+    let text = listed.content.as_deref().unwrap();
+    assert!(text.contains("echo: Gives its arguments back."));
+    assert!(!text.contains("crash:"));
+    let described = fixture.run(json!({"tool":"echo"}));
+    assert!(described.content.as_deref().unwrap().contains("input:"));
+    let echoed = fixture.run(json!({"tool":"echo","arguments":{"a":[1]}}));
+    assert!(echoed.content.as_deref().unwrap().contains(r#"{"a":[1]}"#));
+    let failed = fixture.run(json!({"tool":"fail","arguments":{}}));
+    assert_eq!(failed.result.as_ref().unwrap().exit_code, Some(1));
+    assert!(failed.content.as_deref().unwrap().contains("it failed"));
+    let structured = fixture.run(json!({"tool":"structured","arguments":{}}));
+    assert!(structured.content.as_deref().unwrap().contains("\"n\": 1"));
+    assert_eq!(
+        fixture
+            .received()
+            .iter()
+            .filter(|value| value["method"] == "initialize")
+            .count(),
+        1
+    );
+}
+
+/// Hidden and unoffered names do not launch a process; an unknown catalog tool never runs.
+#[test]
+fn unavailable_hidden_and_unknown_tools_keep_the_old_model_facing_texts() {
+    let mut fixture = Fixture::new(&["fake echo"], &[], true);
+    for (value, expected) in [
+        (
+            json!({"server":"other"}),
+            "unknown server \"other\"; the servers are fake",
+        ),
+        (
+            json!({"tool":"fail","arguments":{}}),
+            "server \"fake\" has no tool \"fail\"; list them with {\"server\":\"fake\"}",
+        ),
+    ] {
+        let id = fixture.start(value, None);
+        assert!(fixture.finish(&id).unwrap_err().contains(expected));
+    }
+    assert!(fixture.received().is_empty());
+    let mut all = Fixture::new(&["fake"], &[], true);
+    let message = all.run(json!({"tool":"absent","arguments":{}}));
+    assert_eq!(
+        message.result.as_ref().unwrap().error.as_deref(),
+        Some("UnknownTool")
+    );
+    assert!(
+        message
+            .content
+            .as_deref()
+            .unwrap()
+            .contains("not run: server \"fake\" has no tool \"absent\"")
+    );
+    assert!(
+        !all.received()
+            .iter()
+            .any(|value| value["method"] == "tools/call")
+    );
+}
+
+/// Loaded JSON is strict, store saves whole output, and long text uses the shell's truncation envelope.
+#[test]
+fn addressed_load_store_and_capture_limits() {
+    let mut fixture = Fixture::new(&["fake"], &[], true);
+    file::create_file(
+        &fixture.root.path().join("tool-90.bin"),
+        br#"{"loaded":[1]}"#,
+    )
+    .unwrap();
+    let id = fixture.start(
+        json!({"tool":"echo","load":"args","store":"saved"}),
+        Some("tool-90.bin"),
+    );
+    let message = fixture.finish(&id).unwrap();
+    assert!(
+        message
+            .content
+            .as_deref()
+            .unwrap()
+            .contains("stored as \"saved\"")
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.root.path().join("tool-0.bin")).unwrap(),
+        r#"{"loaded":[1]}"#
+    );
+    file::create_file(&fixture.root.path().join("bad.bin"), br#"{"a":1,"a":2}"#).unwrap();
+    let id = fixture.start(json!({"tool":"echo","load":"bad"}), Some("bad.bin"));
+    assert!(
+        fixture
+            .finish(&id)
+            .unwrap_err()
+            .contains("must hold the arguments as one JSON object")
+    );
+    let long = "x".repeat(4096);
+    let message = fixture.run(json!({"tool":"echo","arguments":{"text":long}}));
+    assert!(
+        message
+            .content
+            .as_deref()
+            .unwrap()
+            .contains("omitted; load \"2\" for the whole output")
+    );
+    assert!(message.content.as_deref().unwrap().len() < 2048);
+    assert!(
+        fs::metadata(fixture.root.path().join("tool-2.bin"))
+            .unwrap()
+            .len()
+            > 4096
+    );
+}
+
+/// A server's failure publishes the preserved stderr immediately, not eventually after the result.
+#[test]
+fn failing_server_keeps_stderr_before_ran() {
+    let mut fixture = Fixture::new(&["fake"], &[], true);
+    let message = fixture.run(json!({"tool":"crash","arguments":{}}));
+    assert_eq!(
+        message.result.as_ref().unwrap().error.as_deref(),
+        Some("ServerFailed")
+    );
+    assert!(
+        message
+            .content
+            .as_deref()
+            .unwrap()
+            .contains("its stderr is in mcp-fake.log")
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.root.path().join("mcp-fake.log")).unwrap(),
+        "crashing on purpose\n"
+    );
+}
+
+/// Kill cancels the actual stdio request; the persistent server remains usable afterward.
+#[test]
+fn kill_cancels_mcp_and_the_server_can_answer_the_next_call() {
+    let mut fixture = Fixture::new(&["fake"], &[], false);
+    let id = fixture.start(json!({"tool":"slow","arguments":{}}), None);
+    assert!(lh_testkit::until(|| fixture
+        .received()
+        .iter()
+        .any(|value| value["method"] == "tools/call")));
+    fixture.actor.workers().kill(&id);
+    let message = fixture.finish(&id).unwrap();
+    assert_eq!(message.result.as_ref().unwrap().status, Status::Cancelled);
+    let message = fixture.run(json!({"tool":"echo","arguments":{}}));
+    assert_eq!(message.result.as_ref().unwrap().exit_code, Some(0));
+    assert_eq!(
+        fixture
+            .received()
+            .iter()
+            .filter(|value| value["method"] == "initialize")
+            .count(),
+        1
+    );
+}
+
+/// Provider-independent test time drives a real MCP timeout and forces the next call to restart it.
+#[test]
+fn mcp_timeout_stops_the_server_and_restarts_on_next_use() {
+    let mut fixture = Fixture::new(&["fake"], &[], true);
+    let message = fixture.run(json!({"tool":"slow","arguments":{},"timeout":1}));
+    assert_eq!(message.result.as_ref().unwrap().status, Status::Timeout);
+    let message = fixture.run(json!({"tool":"echo","arguments":{}}));
+    assert_eq!(message.result.as_ref().unwrap().exit_code, Some(0));
+    assert_eq!(
+        fixture
+            .received()
+            .iter()
+            .filter(|value| value["method"] == "initialize")
+            .count(),
+        2
+    );
+}
+
+/// A refused catalog is not evidence that a named tool is absent: the call is still sent once.
+#[test]
+fn catalog_failure_does_not_hide_a_valid_call() {
+    let mut fixture = Fixture::new(&["fake"], &[("LH_TEST_MCP_LIST_FAIL", "1")], true);
+    let message = fixture.run(json!({"tool":"echo","arguments":{"a":1}}));
+    assert_eq!(message.result.as_ref().unwrap().exit_code, Some(0));
+    assert_eq!(
+        fixture
+            .received()
+            .iter()
+            .filter(|value| value["method"] == "tools/call")
+            .count(),
+        1
+    );
+}
+
+/// A wire-size overflow preserves a bounded prefix without poisoning the shared process.
+#[test]
+fn oversized_answer_keeps_prefix_and_server() {
+    let mut fixture = Fixture::new(&["fake"], &[("LH_TEST_MCP_OVERSIZED", "1")], true);
+    let message = fixture.run(json!({"tool":"huge","arguments":{}}));
+    let result = message.result.as_ref().unwrap();
+    assert_eq!(result.status, Status::Limit);
+    assert_eq!(result.error.as_deref(), Some("OutputLimit"));
+    assert!(
+        message
+            .content
+            .as_deref()
+            .unwrap()
+            .contains("the server is still running")
+    );
+    assert_eq!(
+        fs::metadata(fixture.root.path().join("tool-0.bin"))
+            .unwrap()
+            .len(),
+        lh_core::conversation::OUTPUT_LIMIT as u64
+    );
+    let message = fixture.run(json!({"tool":"echo","arguments":{}}));
+    assert_eq!(message.result.as_ref().unwrap().exit_code, Some(0));
+    assert_eq!(
+        fixture
+            .received()
+            .iter()
+            .filter(|value| value["method"] == "initialize")
+            .count(),
+        1
+    );
+}

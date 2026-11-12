@@ -87,3 +87,13 @@
 - R7: log::scan shares one bounded line parser with owners/snapshots; Report folds per record.
   Resume uses the same per-record standing semantics. Tests cover torn tails, unknown versions,
   answers preserved across later context edits, visitor failure and oversized lines; registry tests pass.
+- R8: MCP uses the ordered effect slot and the existing host pool/catalog/renderers; one Ran,
+  strict addressed JSON load, synced capture/store, cancellation, timeout, visibility and refusal texts.
+- Offline daemon MCP tests: nine cases including process reuse, catalog failure, crash stderr,
+  load/store/truncation, wire overflow, cancellation and timeout/restart; daemon total 52 passed.
+- Stderr finding: detached capture could publish failure before draining; log-open/write errors were
+  silently discarded. Open before spawn, retain completion, drain after reap within one shared 200ms
+  scheduling guard, sync and report capture failures. No claim that every historical empty log was this race.
+- Host leaf tests cover failed helper starts, log-open/write failures, rollover, missing/stuck capture;
+  initial crate run caught direct Instant reads; replaced with a Clock-backed cleanup guard, failed test passes.
+- Session 79 tests and spine binary test pass; fmt and workspace/all-target clippy -D warnings pass.
