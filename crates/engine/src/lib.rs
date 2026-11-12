@@ -38,7 +38,7 @@ impl Engine {
     /// The engine for the session the host names by `session`'s bytes.
     pub fn open(settings: EngineSettings, digest: Digest, session: &[u8]) -> Self {
         Self {
-            cache_key: model::cache_key(digest, session),
+            cache_key: lh_core::wire::request::cache_key(digest, session),
             settings,
             digest,
         }

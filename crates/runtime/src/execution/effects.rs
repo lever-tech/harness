@@ -5,7 +5,7 @@
 use super::{ActiveFlag, Connection};
 use lh_core::error::{Error, Result};
 use lh_core::lock;
-use lh_engine::host::Head;
+use lh_core::wire::stream::Head;
 use lh_host::{cancel::Flag, http::Request};
 use std::sync::atomic::Ordering;
 use std::{

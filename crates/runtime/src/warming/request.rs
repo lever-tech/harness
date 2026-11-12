@@ -63,7 +63,7 @@ pub(crate) fn prepare(
         },
         body: warm.clone(),
         endpoint: frame.endpoint.as_str().into(),
-        backend: lh_engine::model::backend_host(&frame.endpoint),
+        backend: lh_core::wire::request::backend_host(&frame.endpoint),
         wire: frame.wire,
         cache_ttl: frame.cache_ttl,
         session: session.into(),

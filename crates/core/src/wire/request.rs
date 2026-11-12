@@ -1,5 +1,15 @@
 //! Shared request encoding and backend identity, independent of either spine.
-use crate::{base64, conversation::{Message, Role}, digest::{Digest, hex}, error::{Error, Result}, json, media::Urls, record::Frame, url::Url, wire::{self, Reasoning, Wire}};
+use crate::{
+    base64,
+    conversation::{Message, Role},
+    digest::{Digest, hex},
+    error::{Error, Result},
+    json,
+    media::Urls,
+    record::Frame,
+    url::Url,
+    wire::{self, Reasoning, Wire},
+};
 use std::sync::Arc;
 
 /// A request body, built once for all attempts that send it.
@@ -113,4 +123,3 @@ pub fn backend_host(endpoint: &str) -> Option<String> {
         .filter(|url| url.scheme == "https")
         .map(|url| url.host)
 }
-

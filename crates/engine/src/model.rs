@@ -21,8 +21,7 @@ pub const RETRY_BASE: Duration = Duration::from_millis(500);
 pub const RETRY_CEILING: Duration = Duration::from_secs(60);
 pub const MAX_ATTEMPTS: u32 = 64;
 
-#[allow(clippy::pub_use)]
-pub use lh_core::wire::request::{Body, body, cache_key, reasoning, backend_host};
+use lh_core::wire::request::{Body, body};
 
 /// One attempt as the engine asks for it. Credentials never cross: the host
 /// attaches its current key and the backend's headers.
@@ -36,8 +35,7 @@ pub struct ModelRequest<'a> {
     pub cache_key: &'a str,
 }
 
-#[allow(clippy::pub_use)]
-pub use lh_core::wire::stream::Exchange;
+use lh_core::wire::stream::Exchange;
 
 impl Engine {
     /// One model call within an elapsed retry budget and a finite attempt bound.

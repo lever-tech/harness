@@ -1,17 +1,15 @@
 //! Provider stream framing, decoding, visible deltas and accounting.
-use crate::{
-    host::{Head, Host, Reply},
-    model::{Exchange, ModelRequest},
-};
+use crate::{host::Host, model::ModelRequest};
 use lh_core::{
     error::{Error, Result},
     event::Event,
     time::Moment,
-    wire::{Wire, anthropic, chat, responses, stream::decode},
+    wire::{
+        Wire, anthropic, chat, responses,
+        stream::{Exchange, Head, Reply, decode},
+    },
 };
-use std::{
-    io::Read,
-};
+use std::io::Read;
 /// Total transport bytes; decoder output has its own smaller limits.
 pub const STREAM_LIMIT: usize = 256 * 1024 * 1024;
 

@@ -1,6 +1,16 @@
 //! Shared stream reconciliation, accounting and visible output.
-use crate::{error::{Error, Fact, Result}, event::Event, json, time::Moment, usage::Usage, wire::{self, Decode, ModelResult}};
-use std::{io::{BufReader, Read}, time::Duration};
+use crate::{
+    error::{Error, Fact, Result},
+    event::Event,
+    json,
+    time::Moment,
+    usage::Usage,
+    wire::{self, Decode, ModelResult},
+};
+use std::{
+    io::{BufReader, Read},
+    time::Duration,
+};
 
 /// HTTP metadata, with no credential or native connection.
 #[derive(Clone, Default)]
@@ -34,11 +44,20 @@ pub struct Exchange {
 
 /// The engine-owned reader beneath the unchanged framing and decoder stack.
 pub trait Reply: std::io::Read {
+    /// Attaches only sanitized, allowlisted provider evidence.
     fn provider_error(&self, error: Error, provider: crate::diagnostic::Provider) -> Error;
+    /// The received status and safe response headers.
     fn head(&self) -> Head;
+    /// Bytes consumed from the transport body.
     fn bytes(&self) -> usize;
+    /// The host clock at this point in decoding.
     fn now(&self) -> Moment;
+    /// Publishes newly visible output.
     fn observe(&mut self, event: Event) -> Result<()>;
+    /// Reports the first growth of tool arguments, independently of visible text.
+    fn calling(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Reconciles one framed provider response and returns its evidence.
@@ -52,6 +71,7 @@ pub fn decode<D: Decode + Default>(reply: &mut dyn Reply, started: Moment) -> Ex
     let mut shown = (0, 0);
     let mut timed = Timed::default();
     let mut accounted = false;
+    let mut calling = false;
     let result = match (head.status, head.event_stream) {
         (200, true) => {
             // Reading and observing borrow one response, never the engine or owner.
@@ -64,6 +84,10 @@ pub fn decode<D: Decode + Default>(reply: &mut dyn Reply, started: Moment) -> Ex
                 timed.saw(decoder.streamed(), now);
                 if first && timed.any.is_some() {
                     reply.observe(Event::Generating)?;
+                }
+                if !calling && decoder.out().arguments > 0 {
+                    reply.calling()?;
+                    calling = true;
                 }
                 show(decoder, &mut shown, now.since(started), &mut |event| {
                     reply.observe(event)

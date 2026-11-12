@@ -48,4 +48,3 @@ pub fn backend_headers(
         _ => Vec::new(),
     }
 }
-

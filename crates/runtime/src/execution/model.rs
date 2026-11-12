@@ -1,6 +1,10 @@
 //! The native host for the engine's model calls: what one attempt sends and how its
 //! reply streams back, plus the session's files, the credential, the journal and the views.
 use super::{Event, Task, Turn, effects::Fact};
+use lh_core::wire::{
+    request::{backend_host, cache_key},
+    stream::Head,
+};
 use lh_core::{
     conversation::Message,
     error::{Error, Result},
@@ -10,8 +14,8 @@ use lh_core::{
     time::Moment,
 };
 use lh_engine::{
-    host::{Boundary, Head, Host, Ran, Renewal, Ruling},
-    model::{ModelRequest, backend_host, cache_key},
+    host::{Boundary, Host, Ran, Renewal, Ruling},
+    model::ModelRequest,
     tools::Request,
 };
 use lh_host::{
@@ -621,7 +625,10 @@ pub(crate) fn dropped(
     }
     let mut urls = urls(taken, &messages, &dir, &mut HashMap::new())?;
     let key = cache_key(file::sha256, path.as_os_str().as_bytes());
-    Ok(lh_engine::model::body(frame, &messages, &mut urls, &key, file::sha256, false)?.unsent)
+    Ok(
+        lh_core::wire::request::body(frame, &messages, &mut urls, &key, file::sha256, false)?
+            .unsent,
+    )
 }
 
 use lh_host::inference::headers;
@@ -629,12 +636,12 @@ use lh_host::inference::headers;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lh_core::wire::Wire;
-    use lh_host::inference::backend_headers;
     use crate::execution::{Fixture, Task};
     use crate::test_support::without_shell;
     use lh_core::json;
     use lh_core::record::Outcome;
+    use lh_core::wire::Wire;
+    use lh_host::inference::backend_headers;
     use lh_host::{
         cancel::Flag, clock::Clock, executor::Variables, http::tls_acceptor, mcp::Servers,
     };
@@ -647,8 +654,8 @@ mod tests {
         sync::{Arc, Mutex},
     };
 
+    use lh_core::wire::request::Body;
     use lh_core::{base64, conversation::Role};
-    use lh_engine::model::Body;
     use lh_host::config::Config;
 
     fn session_id(path: &Path) -> String {
@@ -664,7 +671,7 @@ mod tests {
         backend_headers(host.as_deref(), key, &session_id(path), affinity)
     }
     fn body(frame: &Frame, messages: &[Message], urls: &mut Urls, path: &Path) -> Result<Body> {
-        lh_engine::model::body(
+        lh_core::wire::request::body(
             frame,
             messages,
             urls,
