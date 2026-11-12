@@ -216,6 +216,14 @@ pub enum ToolRequest {
     Agent(AgentCall),
 }
 
+/// A worker handoff with all log-derived facts resolved. The existing Run
+/// effect remains unchanged until the daemon can adopt this envelope.
+#[derive(Clone)]
+pub struct AddressedCall {
+    pub request: ToolRequest,
+    pub addresses: crate::fold::Addresses,
+}
+
 /// A parsed MCP call; endpoint configuration belongs to the worker, not the session.
 #[derive(Clone)]
 pub struct McpCall {

@@ -1,5 +1,5 @@
 //! Per-tool planning supplies the shared batch, policy and execution paths.
-use super::{AgentCall, Machine, McpCall, ToolRequest};
+use super::{AddressedCall, AgentCall, Machine, McpCall, ToolRequest};
 use crate::record::Record;
 use lh_core::{
     argv::Argv,
@@ -12,6 +12,16 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc};
 
 impl ToolRequest {
+    /// Freezes the fold's addresses for any tool, without paging the log.
+    pub fn addressed(self, state: &crate::fold::State) -> Option<AddressedCall> {
+        let addresses = state.addresses(self.call())?;
+
+        Some(AddressedCall {
+            request: self,
+            addresses,
+        })
+    }
+
     /// Correlates a worker result with its outstanding call.
     pub fn call(&self) -> &str {
         match self {

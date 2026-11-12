@@ -5,6 +5,8 @@
 //! `apply` checks a record against everything before it and then takes it.
 //! A record it refuses changes nothing, so the same function guards the
 //! writer and validates a log read back from disk.
+mod addresses;
+
 use crate::{
     protocol::Glance,
     record::{Accepted, Done, Edit, Entry, Header, Outcome, Record, Seq, Source, VERSION},
@@ -18,6 +20,15 @@ use lh_core::{
     usage::{Usage, UsageTotal},
 };
 use std::{collections::BTreeMap, sync::Arc};
+
+/// The recorded execution addresses a worker needs without reading the log.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Addresses {
+    /// Zero-based ordinal among original message calls, never reused by edits.
+    pub number: usize,
+    /// A recorded output or attachment file; mounts keep the parsed load name.
+    pub load: Option<String>,
+}
 
 /// One message of a context.
 #[derive(Clone, Debug)]
@@ -69,6 +80,7 @@ pub struct State {
     children: BTreeMap<String, String>,
 
     measured_len: usize,
+    addresses: addresses::Index,
 }
 
 impl Default for State {
@@ -91,6 +103,7 @@ impl Default for State {
             decided: BTreeMap::new(),
             children: BTreeMap::new(),
             measured_len: 0,
+            addresses: addresses::Index::default(),
         }
     }
 }
@@ -143,6 +156,11 @@ impl State {
     /// The messages the next request sends, after the frame's instructions.
     pub fn context(&self) -> &[Slot] {
         &self.current().slots
+    }
+
+    /// Execution addresses from this fold, including earlier results in the batch.
+    pub fn addresses(&self, call: &str) -> Option<Addresses> {
+        self.addresses.get(call)
     }
 
     pub fn queue(&self) -> &[Accepted] {
@@ -289,6 +307,7 @@ impl State {
             Record::Message { message, input } => {
                 require(self.turn.is_some())?;
                 self.transcript.check(message)?;
+                require(self.addresses.fits(message))?;
 
                 if let Some(id) = input {
                     let queued = self.queue().iter().any(|input| input.id == *id);
@@ -358,6 +377,7 @@ impl State {
     }
 
     fn place(&mut self, source: Source, placed: Seq, message: Arc<Message>) {
+        self.addresses.message(source, &message);
         self.messages.insert(source, message.clone());
 
         let context = self.contexts.last_mut().expect("a context");
@@ -379,6 +399,7 @@ impl State {
 
         self.transcript = Transcript::sendable(slots.iter().map(|slot| &*slot.message))
             .expect("the caller checked that the context is sendable");
+        self.addresses.replace(&slots);
         self.contexts.push(Context { from: seq, slots });
         self.decided.clear();
         self.measured_len = 0;
