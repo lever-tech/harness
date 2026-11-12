@@ -9,15 +9,15 @@ use super::{Effect, Live, Machine, Now, Ruling, Stage, ToolRequest};
 use crate::record::{Outcome, Record};
 use lh_core::{
     argv::Argv,
-    conversation::{Call, Message, Skip, Tool, ToolResult},
+    conversation::{Call, Message, Skip, ToolResult},
     error::{Error, Result},
     policy::{self, Action, Approval, Rules, Verdict},
     record::{PolicyRecord, WHY_LIMIT},
     status::Phase,
     text,
-    tool::ShellCall,
 };
-use serde_json::{Value, json};
+use serde_json::Value;
+use std::collections::BTreeMap;
 
 pub(super) struct Batch {
     calls: Vec<Planned>,
@@ -57,10 +57,28 @@ enum Rule {
 }
 
 impl Batch {
+    /// Agents own the phase only after every non-agent call has a result.
+    fn phase(&self) -> Phase {
+        let remaining = &self.calls[self.next..];
+        let other = remaining.iter().any(|planned| {
+            matches!(
+                planned.request,
+                Ok(ToolRequest::Shell(_) | ToolRequest::Mcp(_))
+            )
+        });
+
+        match other {
+            true => Phase::Tool,
+            false => Phase::Agents,
+        }
+    }
+
+    /// Correlates the next event with the one call this batch awaits.
     pub(super) fn current(&self) -> &str {
         &self.calls[self.next].id
     }
 
+    /// Supplies the request and rule explanation while an approval is pending.
     pub(super) fn question(&self) -> Option<(&ToolRequest, &str)> {
         let planned = &self.calls[self.next];
         let request = planned.request.as_ref().ok()?;
@@ -70,12 +88,14 @@ impl Batch {
 }
 
 impl Machine {
+    /// Freezes the whole reply's calls before deciding or running any of them.
     pub(super) fn batch(
         &mut self,
         calls: &[Call],
         replaced: &[(String, String)],
         now: Now,
     ) -> Result<()> {
+        let mut children = BTreeMap::new();
         let planned = (calls.iter())
             .map(|call| {
                 let repaired = replaced.iter().find(|(id, _)| *id == call.id);
@@ -84,7 +104,7 @@ impl Machine {
                     id: call.id.clone(),
                     request: match repaired {
                         Some((_, why)) => Err(why.clone()),
-                        None => self.prepare(call),
+                        None => self.prepare(call, &mut children),
                     },
                     decided: Decided::default(),
                 }
@@ -143,7 +163,7 @@ impl Machine {
             let answer = planned.decided.approval;
 
             if asks && answer.is_none() && self.config.approver {
-                let label = request.label().to_owned();
+                let label = request.label();
                 let asked = Live::Asked {
                     call: planned.id.clone(),
                     why: planned.decided.why.clone().unwrap_or_default(),
@@ -265,10 +285,19 @@ impl Machine {
                 Some(skip) => skipped(id, skip, planned.decided.reason.clone()),
                 None if halted => skipped(id, Skip::NotRun, None),
                 None => {
-                    let label = request.label().to_owned();
-                    let request = Box::new(request.clone());
+                    let mut request = request.clone();
 
-                    self.phase(now, Phase::Tool, Some(&label));
+                    if let Err(why) = self.ready(&mut request)? {
+                        self.message(invalid(id, &why))?;
+                        batch.next += 1;
+                        continue;
+                    }
+
+                    let label = request.label();
+                    let phase = batch.phase();
+                    let request = Box::new(request);
+
+                    self.phase(now, phase, Some(&label));
                     self.effects.push(Effect::Run(request));
                     self.stage = Stage::Run(batch);
                     return Ok(());
@@ -326,40 +355,7 @@ impl Machine {
         self.run(batch, now)
     }
 
-    /// What a call asks for, or why it cannot run.
-    fn prepare(&self, call: &Call) -> std::result::Result<ToolRequest, String> {
-        // What the model was offered is in the frame.
-        let shell_tool = self.state.frame().and_then(|frame| frame.tool("shell"));
-        let view =
-            shell_tool.is_some_and(|shell| shell["parameters"]["properties"].get("view").is_some());
-
-        match call.tool(view, false, false)? {
-            Tool::Shell(args) => {
-                let shell = self.state.shell().expect("a session has a shell");
-
-                // A leading dash would be an option of the shell's own,
-                // unless its argv ends in `--`.
-                let dashed = (args.command.as_deref()).is_some_and(|c| c.starts_with('-'));
-                if dashed && !shell.takes_dash() {
-                    return Err("a command must not start with \"-\": the program \
-                                that runs it would read it as an option"
-                        .into());
-                }
-
-                Ok(ToolRequest::Shell(ShellCall {
-                    tool_call_id: call.id.clone(),
-                    command: args.command,
-                    shell: shell.clone(),
-                    timeout: args.timeout.unwrap_or(self.config.command_timeout_s),
-                    load: args.load,
-                    store: args.store,
-                    view: args.view,
-                }))
-            }
-            Tool::Mcp(_) | Tool::Agent(_) => Err("this tool is not available".into()),
-        }
-    }
-
+    /// Applies one tool's rules through the shared automatic and program paths.
     fn rule(&self, request: &ToolRequest) -> Rule {
         let allowed = Rule::Decided(Decided {
             decision: Some(Action::Allow),
@@ -371,22 +367,21 @@ impl Machine {
             return allowed;
         }
 
-        let ToolRequest::Shell(call) = request;
-
-        // A direct read reaches only what the session may read; no rule or
-        // program sees it.
-        let Some(command) = &call.command else {
+        let Some((tool, text)) = request.policy_text() else {
             return allowed;
         };
+        let rules = self
+            .config
+            .policy
+            .rules(tool)
+            .expect("a known tool has rules");
+        let matched = rules.decide(&text);
 
-        // Stdin is part of what runs: a rule sees it as a redirect.
-        let text = match &call.load {
-            Some(load) => format!("{command} < {load:?}"),
-            None => command.clone(),
-        };
+        if request.discovery() && matched.is_none() {
+            return allowed;
+        }
 
-        let matched = self.config.policy.shell.decide(&text);
-        let why = policy::describe("shell", matched);
+        let why = policy::describe(tool, matched);
 
         let decided = Decided {
             rule: matched.map(|(number, _)| number as u32),
@@ -400,15 +395,8 @@ impl Machine {
                 ..decided
             }),
             Verdict::Program(program) => {
-                let mut input = json!({
-                    "tool": "shell",
-                    "text": text,
-                    "profile": self.config.profile,
-                    "shell": call.shell.words(),
-                });
-                if let Some(load) = &call.load {
-                    input["load"] = json!(load);
-                }
+                let shell = self.state.shell().expect("a session has a shell");
+                let input = request.policy_input(tool, &text, &self.config.profile, shell);
 
                 Rule::Program {
                     program: program.clone(),
@@ -420,14 +408,15 @@ impl Machine {
     }
 }
 
+/// Preserves a decision and its tool-specific facts before execution.
 fn policy_record(request: &ToolRequest, decided: &Decided) -> PolicyRecord {
-    let ToolRequest::Shell(call) = request;
+    let (command, mcp, agent) = request.policy_fields();
 
     PolicyRecord {
-        tool_call_id: call.tool_call_id.clone(),
-        command: call.command.clone(),
-        mcp: None,
-        agent: None,
+        tool_call_id: request.call().into(),
+        command,
+        mcp,
+        agent,
         decision: decided.decision,
         rule: decided.rule,
         why: decided.why.clone(),
@@ -435,6 +424,7 @@ fn policy_record(request: &ToolRequest, decided: &Decided) -> PolicyRecord {
     }
 }
 
+/// Answers an unusable call without scheduling any worker effects.
 fn invalid(id: String, why: &str) -> Message {
     let result = ToolResult::invalid(why);
     let text = result.headline();
