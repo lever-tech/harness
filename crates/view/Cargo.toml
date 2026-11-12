@@ -9,10 +9,10 @@ description = "What a person sees of a session and does to it, as values: one ou
 doctest = false
 
 [dependencies]
+lh-core = { path = "../core" }
 lh-session = { path = "../session" }
 
 [dev-dependencies]
-lh-core = { path = "../core" }
 serde_json = { workspace = true }
 
 [lints]
