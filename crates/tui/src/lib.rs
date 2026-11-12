@@ -921,8 +921,14 @@ impl<'a> Ui<'a> {
                 self.settled = Some(settings);
             }
         }
-        if let lh_core::event::Event::Record(Record::Frame(frame)) = &event
-            && !self.reframe.pending()
+        if let lh_core::event::Event::Record(
+            Record::Frame(frame)
+            | Record::Edit {
+                frame: Some(frame), ..
+            },
+        ) = &event
+            && !self.reframe.whole
+            && self.reframe.instructions.is_none()
         {
             self.take_frame(frame);
         }
@@ -1047,6 +1053,9 @@ impl<'a> Ui<'a> {
         }
         if reload {
             self.reload();
+        }
+        if changed {
+            self.settle();
         }
         if self.working() && self.state.activity.is_none() {
             self.state.activity = Some("working");
