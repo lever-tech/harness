@@ -57,6 +57,7 @@ pub(crate) use lh_core::event::{Event, Task};
 
 /// What a view shows while a session's log is faulted, and what the warning that faulted
 /// it begins with.
+#[cfg(test)]
 pub(crate) const LOG_FAILED: &str = lh_core::authority::LOG_FAILED;
 
 /// A follow-up carries its run, the log length its user saw, and its cancel flag.
@@ -236,6 +237,25 @@ pub(crate) fn run(
             result
         })
     })();
+    let result = result.map_err(|error| {
+        if error.diagnosed() {
+            return error;
+        }
+        let root = channels
+            .sessions
+            .and_then(Path::parent)
+            .or_else(|| path.parent())
+            .unwrap_or(path);
+        let mut writer = host.writer(path, flag);
+        crate::diagnostics::report(
+            writer.as_mut().map_err(|error| error.clone()),
+            root,
+            start.live.as_ref(),
+            error,
+            clock,
+            channels.emit,
+        )
+    });
     let _ = done_at;
     Ended {
         result,
@@ -617,6 +637,30 @@ impl Turn<'_, '_, '_> {
             message,
         })
     }
+    fn diagnose(&mut self, error: Error) -> Error {
+        let root = self
+            .channels
+            .sessions
+            .and_then(Path::parent)
+            .or_else(|| self.path.parent())
+            .unwrap_or(&self.path);
+        let error = crate::diagnostics::report(
+            Ok(&mut self.session),
+            root,
+            self.live.as_ref(),
+            error,
+            &self.clock,
+            self.channels.emit,
+        );
+        if self.session.journal.failed {
+            self.faulted = true;
+            if let Some(mailbox) = self.channels.mailbox.as_ref() {
+                mailbox.log_failed();
+            }
+        }
+        error
+    }
+
     fn log(&mut self, record: Record) -> Result<()> {
         self.write(record.clone())?;
         self.emit(Event::Record(record))
@@ -655,8 +699,7 @@ impl Turn<'_, '_, '_> {
             mailbox.log_failed();
         }
         if !std::mem::replace(&mut self.faulted, true) {
-            let content = format!("{LOG_FAILED}: {}", error.name());
-            let _ = self.report(Event::Warning { content });
+            let _ = self.diagnose(error.clone());
         }
     }
     fn emit(&mut self, event: Event) -> Result<()> {

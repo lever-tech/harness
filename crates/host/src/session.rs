@@ -239,7 +239,7 @@ impl Writer<'_> {
     /// Done reach the disk before anyone acts on their publication.
     pub fn append(&mut self, record: Record) -> Result<()> {
         let sync = match &record {
-            Record::Warm(_) => Sync::Warm,
+            Record::Warm(_) | Record::Diagnostic(_) => Sync::Warm,
             Record::Done { .. } => Sync::Done,
             Record::Accepted { .. } => Sync::Fence(Fence::Accepted),
             Record::Acked { .. } => Sync::Fence(Fence::Acked),

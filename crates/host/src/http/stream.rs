@@ -372,24 +372,44 @@ fn failure(error: &io::Error) -> Error {
 fn open((host, port): (String, u16), deadline: Instant, clock: &Clock) -> Result<TcpStream> {
     let addresses: Vec<_> = (host.as_str(), port)
         .to_socket_addrs()
-        .map_err(|_| Error::new("LookupFailed"))?
+        .map_err(|error| {
+            let mut failed = Error::new("LookupFailed");
+            if let Some(code) = error.raw_os_error() {
+                failed = failed.with(lh_core::error::Fact::Os(code));
+            }
+            failed
+        })?
         .collect();
     // Each address gets an equal share of the time left, so one that drops
     // packets (often IPv6) cannot use it all before the next is tried.
+    let mut cause = None;
     for (index, address) in addresses.iter().enumerate() {
         let left = deadline.saturating_duration_since(clock.now());
         if left.is_zero() {
             return Err(Error::new("RequestTimeout"));
         }
         let share = left / (addresses.len() - index) as u32;
-        if let Ok(socket) = TcpStream::connect_timeout(address, share) {
-            if clock.now() >= deadline {
-                return Err(Error::new("RequestTimeout"));
+        match TcpStream::connect_timeout(address, share) {
+            Ok(socket) => {
+                if clock.now() >= deadline {
+                    return Err(Error::new("RequestTimeout"));
+                }
+                return Ok(socket);
             }
-            return Ok(socket);
+            Err(error) => {
+                cause = error.raw_os_error();
+                if matches!(cause, Some(libc::EMFILE | libc::ENFILE | libc::ENOMEM)) {
+                    return Err(Error::new("ResourceExhausted")
+                        .with(lh_core::error::Fact::Os(cause.unwrap())));
+                }
+            }
         }
     }
-    Err(Error::new("ConnectFailed"))
+    let error = Error::new("ConnectFailed");
+    Err(match cause {
+        Some(code) => error.with(lh_core::error::Fact::Os(code)),
+        None => error,
+    })
 }
 
 #[cfg(test)]

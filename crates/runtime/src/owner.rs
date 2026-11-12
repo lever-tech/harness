@@ -1120,6 +1120,34 @@ impl Session {
         self.admit_key_report(view, key, admit, launch)?
             .into_result()
     }
+    fn diagnose_on(&self, host: &mut NativeHost, error: Error) -> Error {
+        if error.diagnosed() {
+            return error;
+        }
+        let clock = lock(&self.machine).clock.clone();
+        let root = self
+            .sessions
+            .as_deref()
+            .and_then(std::path::Path::parent)
+            .or_else(|| self.path.parent())
+            .unwrap_or(&self.path);
+        let mut writer = host.writer(&self.path, &lh_host::cancel::Flag::new(false));
+        let mut emit = |event| {
+            let end = lock(&self.state).log_end.unwrap_or(0);
+            let result = lock(&self.state).event(event, end);
+            self.signal.bump();
+            result
+        };
+        crate::diagnostics::report(
+            writer.as_mut().map_err(|error| error.clone()),
+            root,
+            Some(&self.live),
+            error,
+            &clock,
+            &mut emit,
+        )
+    }
+
     fn target(&self, id: u64, seen: Option<u64>) -> Run {
         self.progress.begin(id);
         Run {

@@ -23,6 +23,15 @@ use lh_host::{
 use std::{collections::HashMap, os::unix::ffi::OsStrExt, path::Path};
 
 impl Host for Turn<'_, '_, '_> {
+    fn diagnose(&mut self, error: Error) -> Error {
+        self.diagnose(error)
+    }
+    fn provider_error(&self, error: Error, provider: lh_core::diagnostic::Provider) -> Error {
+        let key = self.connection.key();
+        let secrets: Vec<_> = self.key.iter().chain(&key).map(String::as_str).collect();
+        error.with(lh_core::error::Fact::Provider(provider.sanitized(&secrets)))
+    }
+
     fn service_reads(&mut self) {
         if let Some(mailbox) = self.channels.mailbox.as_ref() {
             mailbox.service_reads(
@@ -670,7 +679,6 @@ mod tests {
     use crate::test_support::without_shell;
     use lh_core::json;
     use lh_core::record::Outcome;
-    use lh_engine::stream::provider_said;
     use lh_host::{
         cancel::Flag, clock::Clock, executor::Variables, http::tls_acceptor, mcp::Servers,
     };
@@ -1101,25 +1109,42 @@ mod tests {
     }
 
     #[test]
-    fn an_error_body_says_what_the_provider_said_in_each_shape() {
-        let said = |body: &str| provider_said(body.as_bytes());
-        let words = Some("over capacity".to_owned());
-        for body in [
-            r#"{"error":{"message":"over capacity"}}"#,
-            r#"{"error":"over capacity"}"#,
-            r#"{"message":"over capacity"}"#,
-            r#"{"detail":"over capacity"}"#,
-            "over capacity\n",
-        ] {
-            assert_eq!(said(body), words, "{body}");
-        }
-        assert_eq!(said(r#"{"detail":[{"loc":"body"}]}"#), None);
-        assert_eq!(
-            said(&"x".repeat(2048)),
-            None,
-            "a long text body is not words"
+    fn provider_diagnostic_keeps_cause_and_request_identity_without_credentials_or_payloads() {
+        let tmp = tempdir();
+        let body = json!({"error":{"type":"invalid_request_error", "code":"bad_model",
+            "message":"synthetic-key cannot use this model", "payload":"private-payload"}})
+        .to_string();
+        let response = format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nx-request-id: req-7\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
         );
-        assert_eq!(provider_said(&[0xff, 0xfe]), None);
+        let peer = CodexPeer::start(vec![response.into_bytes()]);
+        let mut cfg = codex_config(tmp.path(), &peer);
+        cfg.profile.api_key_command = Some("printf synthetic-key".into());
+        cfg.file.retry_max = 0;
+        let path = tmp.path().join("session");
+        in_turn(&cfg, &path, |engine, run, turn| {
+            let error = engine.call(turn, run).unwrap_err();
+            assert!(error.diagnosed());
+            assert!(!error.to_string().contains("synthetic-key"));
+            let _ = turn.diagnose(error);
+        });
+        assert_eq!(peer.finish().len(), 1);
+        let records = lh_testkit::records(&path.join(lh_host::session::LOG));
+        let diagnostics: Vec<_> = records
+            .iter()
+            .filter(|r| r["type"] == "diagnostic")
+            .collect();
+        assert_eq!(diagnostics.len(), 1);
+        let provider = &diagnostics[0]["provider"];
+        assert_eq!(provider["status"], 400);
+        assert_eq!(provider["error_type"], "invalid_request_error");
+        assert_eq!(provider["code"], "bad_model");
+        assert_eq!(provider["request_id"], "req-7");
+        assert_eq!(provider["message"], "[redacted] cannot use this model");
+        let encoded = diagnostics[0].to_string();
+        assert!(!encoded.contains("private-payload"));
+        assert!(!encoded.contains("synthetic-key"));
     }
 
     #[test]

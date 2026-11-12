@@ -113,7 +113,7 @@ impl Decoder {
                     "error" => value,
                     _ => &value["response"]["error"],
                 };
-                self.out.failure = error["message"].as_str().map(Into::into);
+                self.out.failure = Some(crate::diagnostic::Provider::parse(error));
                 Err(Error::new("ProviderError"))
             }
             // Streamed before the item that holds it.

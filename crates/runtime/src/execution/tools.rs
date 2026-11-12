@@ -177,7 +177,26 @@ impl<'a, 'b: 'scope, 'scope> Turn<'a, 'b, 'scope> {
                 profile: child.profile,
             })?;
         }
-        Ok(completion.result)
+        let (mut message, error) = completion.result;
+        let stops = error.is_some();
+        let failure = error.or_else(|| {
+            message
+                .result
+                .as_ref()
+                .and_then(|result| result.error.as_deref())
+                .map(|name| Error::new(lh_core::error::intern(name).unwrap_or("ToolFailed")))
+        });
+        let error = failure.map(|error| {
+            let summary =
+                lh_core::diagnostic::Diagnostic::of(&error, self.clock.wall_ms()).summary();
+            message.content = Some(format!(
+                "{summary}\n{}",
+                message.content.take().unwrap_or_default()
+            ));
+            self.diagnose(error)
+        });
+        let stop = error.filter(|_| stops);
+        Ok((message, stop))
     }
     #[cfg(test)]
     fn execute(&mut self, call: &ShellCall, input: Option<&Input>) -> (Message, Option<Error>) {

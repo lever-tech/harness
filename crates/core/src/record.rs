@@ -56,6 +56,7 @@ pub enum Outcome {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Record {
+    Diagnostic(crate::diagnostic::Diagnostic),
     Accepted {
         input: u64,
         client: String,

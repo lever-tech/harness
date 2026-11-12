@@ -89,6 +89,9 @@ impl Lines {
 
 /// The most encoded size a line adds to a reply: its escaped text and its envelope.
 fn cost(line: &Line) -> u64 {
+    if matches!(line.kind, Kind::Diagnostic(_)) {
+        return lh_core::diagnostic::RECORD_LIMIT as u64;
+    }
     let overhead = match &line.kind {
         Kind::Status { .. } => 512,
         _ => LINE_COST as u64,

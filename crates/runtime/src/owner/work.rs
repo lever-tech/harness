@@ -99,7 +99,9 @@ impl Session {
             host.journal = None;
             host.release();
         }
-        let result = result.unwrap_or_else(|_| Err(Error::new("RuntimeEngineFailed")));
+        let result = result
+            .unwrap_or_else(|_| Err(Error::new("RuntimeEngineFailed")))
+            .map_err(|error| self.diagnose_on(host, error));
         if faulted {
             lock(&self.state).log_failed = true;
         }
