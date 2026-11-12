@@ -2,6 +2,7 @@
 //! estimate. Never a bill.
 use crate::error::{Error, Result};
 use crate::json::Int;
+use crate::record::Attempt;
 use crate::wire::CacheTtl;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -255,9 +256,18 @@ pub struct UsageTotal {
     /// Some cost is unknown: a response had none, or a failed exchange may
     /// have spent more than it metered. `cost_usd` is then a lower bound.
     pub unpriced: bool,
+    /// Metered prompt plus completion tokens whose response had no price.
+    #[serde(default, skip_serializing_if = "zero_tokens")]
+    pub unpriced_tokens: u64,
+    /// Some spending was not metered, including a failed exchange's unknown suffix.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unmetered: bool,
     /// Summed rates of the responses that reported or measured one.
     pub encode: Rate,
     pub decode: Rate,
+}
+fn zero_tokens(tokens: &u64) -> bool {
+    *tokens == 0
 }
 impl Default for UsageTotal {
     fn default() -> Self {
@@ -274,12 +284,25 @@ impl Default for UsageTotal {
             priced: false,
             estimated: false,
             unpriced: false,
+            unpriced_tokens: 0,
+            unmetered: false,
             encode: Rate::default(),
             decode: Rate::default(),
         }
     }
 }
 impl UsageTotal {
+    /// Counts an attempt's metering and its potentially unmetered failure suffix.
+    pub fn count(&mut self, attempt: &Attempt) {
+        let cancelled = attempt.error.as_deref() == Some(Error::CANCELLED);
+
+        if attempt.error.is_some() && !(cancelled && attempt.usage.is_some()) {
+            self.unmetered = true;
+        }
+
+        attempt.count(self);
+    }
+
     /// Adds one response's usage, and the cost estimated for it when it was
     /// recorded. Recorded usage gets the same checks as usage fresh from the
     /// wire.
@@ -289,6 +312,7 @@ impl UsageTotal {
         let Some(usage) = usage else {
             self.complete = false;
             self.unpriced = true;
+            self.unmetered = true;
             return;
         };
         let sane = |cost: &f64| cost.is_finite() && (0.0..=1_000_000.0).contains(cost);
@@ -306,7 +330,12 @@ impl UsageTotal {
                 self.priced = true;
                 self.estimated |= estimated;
             }
-            None => self.unpriced = true,
+            None => {
+                self.unpriced = true;
+
+                let tokens = usage.prompt_tokens.saturating_add(usage.completion_tokens);
+                self.unpriced_tokens = self.unpriced_tokens.saturating_add(tokens);
+            }
         }
         match (
             self.prompt.checked_add(usage.prompt_tokens),
@@ -347,6 +376,8 @@ impl UsageTotal {
         self.priced |= other.priced;
         self.estimated |= other.estimated;
         self.unpriced |= other.unpriced;
+        self.unpriced_tokens = self.unpriced_tokens.saturating_add(other.unpriced_tokens);
+        self.unmetered |= other.unmetered;
     }
     /// The cost so far: `$X` when every price is known and no failure may
     /// have left spend unmeasured; `≥ $X` when some response had no price or
@@ -685,9 +716,21 @@ mod tests {
         assert_eq!(cost(&both).as_deref(), Some("$0.75"));
         let floor = [&both[..], &[unpriced]].concat();
         assert_eq!(cost(&floor).as_deref(), Some("≥ $0.75"));
+        let split = total(&floor);
+        assert_eq!(split.unpriced_tokens, 11);
+        assert!(!split.unmetered);
+        let mut failed = UsageTotal::default();
+        failed.count(&Attempt {
+            error: Some("ConnectFailed".into()),
+            ..Default::default()
+        });
+        assert!(failed.unmetered);
+        assert_eq!(failed.unpriced_tokens, 0);
         // Spent but never counted is no price either.
         let unknown = total(&[(priced(Some(1.0)), None), (None, None)]);
         assert_eq!(unknown.cost().as_deref(), Some("≥ $1.00"));
+        assert_eq!(unknown.unpriced_tokens, 0);
+        assert!(unknown.unmetered);
         assert_eq!(total(&[(priced(None), None)]).cost(), None);
     }
 
@@ -740,6 +783,8 @@ mod tests {
         session.spent(&total(&[(priced(Some(0.25)), None)]));
         assert_eq!(session.cost().as_deref(), Some("$0.25"));
         session.spent(&total(&[(priced(None), None)]));
+        assert_eq!(session.unpriced_tokens, 11);
+        assert!(!session.unmetered);
         assert_eq!(session.cost().as_deref(), Some("≥ $0.25"));
     }
 }

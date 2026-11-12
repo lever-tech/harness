@@ -220,14 +220,14 @@ impl Glance {
             Record::Done(done) => self.active_ms = done.timing.ended_unix_ms,
 
             Record::Attempt(attempt) => {
-                attempt.count(&mut self.usage);
+                self.usage.count(attempt);
 
                 let measures = attempt.error.is_none() && !attempt.summary;
                 if measures && attempt.usage.is_some() {
                     self.measured = attempt.usage;
                 }
             }
-            Record::Warm(warm) => warm.count(&mut self.usage),
+            Record::Warm(warm) => self.usage.count(&warm.exchange),
 
             Record::Edit(edit) => {
                 if let Some(frame) = &edit.frame {

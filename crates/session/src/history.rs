@@ -432,7 +432,7 @@ impl History {
 
     fn attempt(&mut self, seq: Seq, record: &Arc<Record>, attempt: &Attempt) {
         if let Some((turn, _)) = self.turn() {
-            attempt.count(&mut turn.usage);
+            turn.usage.count(attempt);
         }
 
         self.flush_unreplied();

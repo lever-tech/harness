@@ -120,3 +120,47 @@ fn replacing_the_projection_resets_the_measurement_for_owner_and_view() {
         assert_eq!(state.measured_len(), 0);
     }
 }
+
+#[test]
+fn metered_unpriced_tokens_and_unmetered_failures_are_distinct() {
+    let mut session = Session::new(auto());
+    session.prompt("task");
+    let mut reply = answer("done");
+    reply.usage = Some(
+        serde_json::from_value(json!({
+            "prompt_tokens": 100, "completion_tokens": 23
+        }))
+        .unwrap(),
+    );
+    session.reply(reply);
+    let usage = session.machine.state().usage();
+    assert_eq!(usage.unpriced_tokens, 123);
+    assert!(!usage.unmetered);
+
+    session.prompt("fail");
+    session.reply(failed("BadRequest", 400));
+    let usage = session.machine.state().usage();
+    assert_eq!(usage.unpriced_tokens, 123);
+    assert!(usage.unmetered);
+    assert_eq!(State::replay(&session.log).unwrap().usage(), usage);
+}
+
+#[test]
+fn a_priced_cancel_is_metered_but_a_broken_exchange_has_an_unknown_suffix() {
+    for (error, unmetered) in [("Cancelled", false), ("BadRequest", true)] {
+        let mut session = Session::new(auto());
+        session.prompt("task");
+        let mut exchange = failed(error, 400);
+        exchange.usage = Some(
+            serde_json::from_value(json!({
+                "prompt_tokens": 100, "completion_tokens": 23, "cost": 0.2
+            }))
+            .unwrap(),
+        );
+        session.reply(exchange);
+        let usage = session.machine.state().usage();
+        assert_eq!(usage.unpriced_tokens, 0);
+        assert_eq!(usage.unmetered, unmetered);
+        assert_eq!(usage.cost_usd, 0.2);
+    }
+}
