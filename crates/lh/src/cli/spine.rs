@@ -97,7 +97,7 @@ pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8
         .send(Post::Create {
             id: Some(id.into()),
             profile: config.name.clone(),
-            reply,
+            reply: reply.into(),
         })
         .map_err(|_| Error::new("RegistryClosed"))?;
     running.id = created

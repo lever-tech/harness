@@ -51,7 +51,7 @@ impl Running {
             .send(Post::Create {
                 id: Some("parent".into()),
                 profile: "parent".into(),
-                reply,
+                reply: reply.into(),
             })
             .unwrap();
         assert_eq!(
