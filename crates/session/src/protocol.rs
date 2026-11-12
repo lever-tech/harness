@@ -1,0 +1,318 @@
+//! What a session's owner tells its views, and what a view makes of it.
+//!
+//! A view is sent records by number, in order, each after it is on disk. It
+//! folds them with [`History`] and [`Glance`], the code the owner runs, so a
+//! view never holds a fact the log does not. What is not a record is small
+//! and passing: the reply as it streams, a question, the phase.
+use crate::{
+    history::History,
+    machine::{Delta, Live},
+    record::{Accepted, Record, Seq},
+};
+use lh_core::{
+    conversation::Role,
+    status::{Phase, Status},
+    usage::{Usage, UsageTotal},
+    wire::Effort,
+};
+use std::{collections::VecDeque, sync::Arc};
+
+/// What a view is told.
+#[derive(Clone, Debug)]
+pub enum Event {
+    /// Where a subscription begins: records from `next` on will follow, and
+    /// `glance` is the session as of the record before.
+    Head {
+        next: Seq,
+        glance: Box<Glance>,
+        status: Option<Status>,
+    },
+    Record {
+        seq: Seq,
+        record: Arc<Record>,
+    },
+    Live(Live),
+    /// The turn's phase changed. A view counts the time on from here.
+    Status(Option<Status>),
+    /// A prompt of this view's was not taken.
+    Refused {
+        client: String,
+        key: u64,
+        error: String,
+    },
+    /// The session stopped on an error it could not explain or write.
+    Fault(String),
+}
+
+/// A session at a glance: what a view shows of it besides its history, and
+/// cannot work out from a window of the log.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Glance {
+    pub name: Option<String>,
+    pub profile: String,
+    pub model: String,
+    pub effort: Option<Effort>,
+    /// Prompts no turn has taken yet.
+    pub queue: Vec<Accepted>,
+    pub turns: u64,
+    pub usage: UsageTotal,
+    /// What the provider counted for the context, until it is made anew.
+    pub measured: Option<Usage>,
+}
+
+impl Glance {
+    pub fn of<'a>(records: impl IntoIterator<Item = &'a Record>) -> Self {
+        let mut glance = Self::default();
+
+        for record in records {
+            glance.apply(record);
+        }
+        glance
+    }
+
+    /// Takes a record the owner wrote: it is valid, so nothing is checked.
+    pub fn apply(&mut self, record: &Record) {
+        match record {
+            Record::Frame(frame) => {
+                self.model = frame.model.clone();
+                self.effort = frame.effort;
+            }
+
+            Record::Settings(settings) => {
+                self.name = settings.name.clone();
+                self.profile = settings.profile.clone();
+            }
+
+            Record::Input(input) => self.queue.push(input.clone()),
+            Record::Withdrawn { inputs } => {
+                self.queue.retain(|input| !inputs.contains(&input.id));
+            }
+            Record::Message {
+                input: Some(taken), ..
+            } => {
+                self.queue.retain(|input| input.id != *taken);
+            }
+
+            Record::Started { turn, .. } => self.turns = *turn,
+
+            Record::Attempt(attempt) => {
+                attempt.count(&mut self.usage);
+
+                let measures = attempt.error.is_none() && !attempt.summary;
+                if measures && attempt.usage.is_some() {
+                    self.measured = attempt.usage;
+                }
+            }
+            Record::Warm(warm) => warm.count(&mut self.usage),
+
+            Record::Edit(edit) => {
+                if let Some(frame) = &edit.frame {
+                    self.model = frame.model.clone();
+                    self.effort = frame.effort;
+                }
+                self.measured = None;
+            }
+            Record::Rewind { .. } => self.measured = None,
+
+            _ => {}
+        }
+    }
+}
+
+/// The reply that is arriving: what the model has sent of a message that is
+/// no record yet.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Stream {
+    pub reasoning: String,
+    pub text: String,
+    /// The arguments of a call are arriving.
+    pub calling: bool,
+}
+
+impl Stream {
+    pub fn is_empty(&self) -> bool {
+        self.reasoning.is_empty() && self.text.is_empty() && !self.calling
+    }
+
+    pub fn live(&mut self, live: &Live) {
+        match live {
+            Live::Delta(Delta::Reasoning(more)) => self.reasoning.push_str(more),
+            Live::Delta(Delta::Text(more)) => self.text.push_str(more),
+            Live::Delta(Delta::Call) => self.calling = true,
+            Live::Dropped => *self = Self::default(),
+            Live::Asked { .. } => {}
+        }
+    }
+
+    /// The reply became a record, or the turn ended without one.
+    pub fn record(&mut self, record: &Record) {
+        let over = match record {
+            Record::Message { message, .. } => message.role == Role::Assistant,
+            Record::Done(_) => true,
+            _ => false,
+        };
+
+        if over {
+            *self = Self::default();
+        }
+    }
+
+    /// What tells a view that joins now all of it.
+    pub fn events(&self) -> Vec<Live> {
+        let mut events = Vec::new();
+
+        if !self.reasoning.is_empty() {
+            events.push(Live::Delta(Delta::Reasoning(self.reasoning.clone())));
+        }
+        if !self.text.is_empty() {
+            events.push(Live::Delta(Delta::Text(self.text.clone())));
+        }
+        if self.calling {
+            events.push(Live::Delta(Delta::Call));
+        }
+        events
+    }
+}
+
+/// The user is asked whether a call may run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Question {
+    pub call: String,
+    pub why: String,
+}
+
+/// What a view needs from its owner next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Want {
+    /// Records `from..from + limit`, to hand to `Mirror::page`.
+    Read { from: Seq, limit: usize },
+    /// A record was missed: subscribe again.
+    Subscribe,
+}
+
+/// A session as one view holds it: a window of the log that ends at its
+/// head, and what the window means.
+pub struct Mirror {
+    /// Records `history.first()..history.next()`.
+    records: VecDeque<Arc<Record>>,
+    history: History,
+    pub glance: Glance,
+    pub status: Option<Status>,
+    pub stream: Stream,
+    pub question: Option<Question>,
+    pub fault: Option<String>,
+    /// An event came that does not follow the last: nothing is taken until
+    /// the next `Head`.
+    lost: bool,
+    /// Records it reads back at a time.
+    page: usize,
+}
+
+impl Mirror {
+    pub fn new(page: usize) -> Self {
+        Self {
+            records: VecDeque::new(),
+            history: History::new(0),
+            glance: Glance::default(),
+            status: None,
+            stream: Stream::default(),
+            question: None,
+            fault: None,
+            lost: true,
+            page,
+        }
+    }
+
+    pub fn history(&self) -> &History {
+        &self.history
+    }
+
+    pub fn apply(&mut self, event: Event) {
+        match event {
+            Event::Head {
+                next,
+                glance,
+                status,
+            } => {
+                // What was held is kept only if nothing was missed.
+                if self.lost || self.history.next() != next {
+                    self.records.clear();
+                    self.history = History::new(next);
+                }
+                self.lost = false;
+
+                self.glance = *glance;
+                self.stream = Stream::default();
+                self.question = None;
+                self.fault = None;
+                self.set(status);
+            }
+
+            _ if self.lost => {}
+
+            Event::Record { seq, record } => {
+                if seq != self.history.next() {
+                    self.lost = true;
+                    return;
+                }
+
+                self.glance.apply(&record);
+                self.stream.record(&record);
+                self.history.push(&record);
+                self.records.push_back(record);
+            }
+
+            Event::Live(Live::Asked { call, why }) => {
+                self.question = Some(Question { call, why });
+            }
+            Event::Live(live) => self.stream.live(&live),
+
+            Event::Status(status) => self.set(status),
+            Event::Refused { .. } => {}
+            Event::Fault(error) => self.fault = Some(error),
+        }
+    }
+
+    fn set(&mut self, status: Option<Status>) {
+        let asking = matches!(&status, Some(status) if status.phase == Phase::Approval);
+        if !asking {
+            self.question = None;
+        }
+        self.status = status;
+    }
+
+    /// What to ask the owner for. `more` says the user wants to see further
+    /// back than the tree goes; without it, a window is read back only until
+    /// it shows a turn.
+    pub fn want(&self, more: bool) -> Option<Want> {
+        if self.lost {
+            return Some(Want::Subscribe);
+        }
+
+        let first = self.history.first();
+        let shows = self.history.whole() && !self.history.nodes().is_empty();
+        if first == 0 || (shows && !more) {
+            return None;
+        }
+
+        let from = first.saturating_sub(self.page as Seq);
+        Some(Want::Read {
+            from,
+            limit: (first - from) as usize,
+        })
+    }
+
+    /// Takes records read back from `from`. They are kept if they end where
+    /// the window begins: anything else answers a question no longer asked.
+    pub fn page(&mut self, from: Seq, records: Vec<Arc<Record>>) {
+        let joins = from + records.len() as Seq == self.history.first();
+        if self.lost || !joins || records.is_empty() {
+            return;
+        }
+
+        for record in records.into_iter().rev() {
+            self.records.push_front(record);
+        }
+        self.history = History::of(from, self.records.make_contiguous());
+    }
+}

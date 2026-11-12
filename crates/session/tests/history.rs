@@ -1,0 +1,448 @@
+//! The tree a log folds to, from records written by hand: the fold checks
+//! nothing, so each test says exactly what it is about.
+use lh_core::{
+    conversation::{Call, Message, Prompt, Role, Status, ToolResult},
+    record::Attempt,
+    status::Timing,
+    usage::Usage,
+};
+use lh_session::{
+    history::{End, History, Id, Kind, Node},
+    record::{Done, Edit, EditKind, Entry, Outcome, Record, Source},
+};
+use serde_json::json;
+use std::{collections::BTreeSet, sync::Arc};
+
+fn started(turn: u64) -> Record {
+    Record::Started { turn, at_ms: 1 }
+}
+
+fn said(message: Message) -> Record {
+    Record::Message {
+        message: Box::new(message),
+        input: None,
+    }
+}
+
+fn user(text: &str) -> Record {
+    said(Message::text(Role::User, text.into()))
+}
+
+fn reply(reasoning: &str, text: &str, calls: &[&str]) -> Record {
+    let some = |text: &str| (!text.is_empty()).then(|| text.to_owned());
+    let call = |id: &&str| Call::shell((*id).into(), json!({ "command": id }).to_string());
+
+    said(Message {
+        reasoning: some(reasoning),
+        content: some(text),
+        tool_calls: calls.iter().map(call).collect(),
+        ..Message::text(Role::Assistant, String::new())
+    })
+}
+
+fn result(call: &str) -> Record {
+    let result = ToolResult::new(Status::Exited);
+    said(Message::tool(call.into(), result, "ok".into()))
+}
+
+fn measured(prompt_tokens: u64) -> Record {
+    Record::Attempt(Attempt {
+        http_status: 200,
+        usage: Some(Usage {
+            prompt_tokens,
+            completion_tokens: 10,
+            cached_tokens: None,
+            cache_write_tokens: None,
+            cache_write_1h_tokens: None,
+            reasoning_tokens: None,
+            cost_usd: None,
+        }),
+        ..Attempt::default()
+    })
+}
+
+fn failed(error: &str) -> Record {
+    Record::Attempt(Attempt {
+        http_status: 503,
+        error: Some(error.into()),
+        ..Attempt::default()
+    })
+}
+
+fn allowed(call: &str) -> Record {
+    let policy = json!({"type": "policy", "tool_call_id": call, "decision": "allow"});
+    serde_json::from_value(policy).unwrap()
+}
+
+fn done(turn: u64) -> Record {
+    Record::Done(Done {
+        turn,
+        outcome: Outcome::Completed,
+        failure: None,
+        timing: Timing::default(),
+    })
+}
+
+fn compacted(keep: &[u64], summary: &str) -> Record {
+    let checkpoint = Message {
+        prompt: Some(Prompt::Checkpoint),
+        ..Message::text(Role::Assistant, summary.into())
+    };
+
+    let mut entries: Vec<Entry> = vec![Entry::New(Box::new(checkpoint))];
+    entries.extend(keep.iter().map(|seq| Entry::Keep(Source::record(*seq))));
+
+    Record::Edit(Edit {
+        kind: EditKind::Compaction,
+        entries,
+        frame: None,
+    })
+}
+
+fn log(records: Vec<Record>) -> Vec<Arc<Record>> {
+    records.into_iter().map(Arc::new).collect()
+}
+
+/// One line per node: its record, what it is, and its children indented.
+fn outline(nodes: &[Node]) -> Vec<String> {
+    fn walk(nodes: &[Node], depth: usize, lines: &mut Vec<String>) {
+        for node in nodes {
+            let what = match &node.kind {
+                Kind::Turn(turn) => {
+                    let end = match &turn.end {
+                        End::Open => "open",
+                        End::Done(_) => "done",
+                        End::Cut => "cut",
+                    };
+                    format!("turn {} {end}", turn.number)
+                }
+                Kind::User(said) => format!("user {}", said.content.as_deref().unwrap()),
+                Kind::Work => "work".into(),
+                Kind::Thought(said) => format!("thought {}", said.reasoning.as_deref().unwrap()),
+                Kind::Text(said) => format!("text {}", said.content.as_deref().unwrap()),
+                Kind::Call(called) => {
+                    let decided = match &called.decision {
+                        Some(_) => " decided",
+                        None => "",
+                    };
+                    let state = match &called.result {
+                        Some(_) => "ran",
+                        None => "open",
+                    };
+                    format!("call {}{decided} {state}", called.call().id)
+                }
+                Kind::Failure(tried) => format!("failure {}", tried.error.as_deref().unwrap()),
+                Kind::Edit(edited) => {
+                    let tokens = |tokens: Option<u64>| match tokens {
+                        Some(tokens) => tokens.to_string(),
+                        None => "?".into(),
+                    };
+                    format!(
+                        "edit {} -> {}, kept {}: {}",
+                        tokens(edited.before),
+                        tokens(edited.after),
+                        edited.kept(),
+                        edited.summary().unwrap_or("-"),
+                    )
+                }
+                Kind::Rewind { to } => format!("rewind to {to}"),
+            };
+
+            lines.push(format!("{}{} {what}", "  ".repeat(depth), node.id.seq));
+            walk(&node.children, depth + 1, lines);
+        }
+    }
+
+    let mut lines = Vec::new();
+    walk(nodes, 0, &mut lines);
+    lines
+}
+
+fn ids(nodes: &[Node], into: &mut Vec<Id>) {
+    for node in nodes {
+        into.push(node.id);
+        ids(&node.children, into);
+    }
+}
+
+/// Every node has a name of its own.
+fn named(history: &History) -> BTreeSet<Id> {
+    let mut all = Vec::new();
+    ids(history.nodes(), &mut all);
+
+    let distinct: BTreeSet<Id> = all.iter().copied().collect();
+    assert_eq!(distinct.len(), all.len(), "two nodes share a name");
+    distinct
+}
+
+fn two_turns() -> Vec<Arc<Record>> {
+    log(vec![
+        started(1),                    // 0
+        user("list"),                  // 1
+        failed("Overloaded"),          // 2
+        measured(100),                 // 3
+        reply("hm", "", &["a", "b"]),  // 4
+        allowed("a"),                  // 5
+        allowed("b"),                  // 6
+        result("a"),                   // 7
+        result("b"),                   // 8
+        measured(200),                 // 9
+        reply("more", "", &["c"]),     // 10
+        result("c"),                   // 11
+        measured(300),                 // 12
+        reply("so", "two files", &[]), // 13
+        done(1),                       // 14
+        started(2),                    // 15
+        user("thanks"),                // 16
+        measured(400),                 // 17
+        reply("", "welcome", &[]),     // 18
+        done(2),                       // 19
+    ])
+}
+
+#[test]
+fn a_turn_is_what_was_said_around_what_was_done() {
+    let history = History::of(0, &two_turns());
+
+    assert_eq!(
+        outline(history.nodes()),
+        [
+            "0 turn 1 done",
+            "  1 user list",
+            "  2 work",
+            "    2 failure Overloaded",
+            "    4 thought hm",
+            "    4 call a decided ran",
+            "    4 call b decided ran",
+            "    10 thought more",
+            "    10 call c ran",
+            "    13 thought so",
+            "  13 text two files",
+            "15 turn 2 done",
+            "  16 user thanks",
+            "  18 text welcome",
+        ]
+    );
+    named(&history);
+
+    let Kind::Turn(turn) = &history.nodes()[0].kind else {
+        panic!("a turn");
+    };
+    assert_eq!(turn.usage.prompt, 600, "a turn counts its own requests");
+}
+
+#[test]
+fn a_reply_that_thinks_speaks_and_calls_begins_two_works() {
+    let records = log(vec![
+        started(1),
+        user("go"),
+        reply("hm", "first this", &["a"]),
+    ]);
+    let history = History::of(0, &records);
+
+    assert_eq!(
+        outline(history.nodes()),
+        [
+            "0 turn 1 open",
+            "  1 user go",
+            "  2 work",
+            "    2 thought hm",
+            "  2 text first this",
+            "  2 work",
+            "    2 call a open",
+        ]
+    );
+    named(&history);
+}
+
+#[test]
+fn a_window_shows_whole_turns_and_names_them_as_the_whole_log_does() {
+    let records = two_turns();
+    let all = named(&History::of(0, &records));
+
+    // From inside the first turn: only the second is shown.
+    let window = History::of(7, &records[7..]);
+    assert_eq!(outline(window.nodes())[0], "15 turn 2 done");
+    assert_eq!(window.nodes().len(), 1);
+    assert!(named(&window).is_subset(&all));
+
+    // From inside the last turn: nothing yet, and it says so.
+    let window = History::of(17, &records[17..]);
+    assert!(window.nodes().is_empty());
+    assert!(!window.whole());
+    assert_eq!((window.first(), window.next()), (17, 20));
+}
+
+#[test]
+fn an_edit_is_a_node_and_takes_nothing_away() {
+    let mut records = two_turns();
+    records.extend(log(vec![
+        compacted(&[16, 18], "they listed two files"), // 20
+        started(3),                                    // 21
+        user("again"),                                 // 22
+        measured(40),                                  // 23
+        reply("", "sure", &[]),                        // 24
+        done(3),                                       // 25
+    ]));
+    let history = History::of(0, &records);
+    let lines = outline(history.nodes());
+
+    assert_eq!(lines.len(), 14 + 4);
+    assert_eq!(
+        lines[14..],
+        [
+            "20 edit 410 -> 40, kept 2: they listed two files",
+            "21 turn 3 done",
+            "  22 user again",
+            "  24 text sure",
+        ]
+    );
+    named(&history);
+}
+
+#[test]
+fn a_rewind_folds_under_it_what_the_model_no_longer_sees() {
+    let mut records = two_turns();
+    // Back to where the first two calls had their results.
+    records.push(Arc::new(Record::Rewind { to: 8 })); // 20
+    records.extend(log(vec![started(3), user("other way")]));
+
+    let before = named(&History::of(0, &records[..20]));
+    let history = History::of(0, &records);
+
+    assert_eq!(
+        outline(history.nodes()),
+        [
+            "0 turn 1 cut",
+            "  1 user list",
+            "  2 work",
+            "    2 failure Overloaded",
+            "    4 thought hm",
+            "    4 call a decided ran",
+            "    4 call b decided ran",
+            "20 rewind to 8",
+            "  10 turn 1 done",
+            "    10 work",
+            "      10 thought more",
+            "      10 call c ran",
+            "      13 thought so",
+            "    13 text two files",
+            "  15 turn 2 done",
+            "    16 user thanks",
+            "    18 text welcome",
+            "21 turn 3 open",
+            "  22 user other way",
+        ]
+    );
+
+    // What moved kept its name; the two halves a rewind made are new.
+    let after = named(&history);
+    assert!(before.is_subset(&after));
+    assert_eq!(after.len(), before.len() + 2 + 3);
+}
+
+#[test]
+fn a_rewind_past_the_window_takes_everything_shown() {
+    let mut records = two_turns();
+    records.push(Arc::new(Record::Rewind { to: 8 }));
+
+    let window = History::of(15, &records[15..]);
+
+    assert_eq!(
+        outline(window.nodes()),
+        [
+            "20 rewind to 8",
+            "  15 turn 2 done",
+            "    16 user thanks",
+            "    18 text welcome",
+        ]
+    );
+}
+
+mod mirror {
+    use super::*;
+    use lh_session::protocol::{Event, Glance, Mirror, Want};
+
+    fn head(next: u64) -> Event {
+        Event::Head {
+            next,
+            glance: Box::new(Glance::default()),
+            status: None,
+        }
+    }
+
+    /// Answers every read the mirror wants from `records`.
+    fn read(mirror: &mut Mirror, records: &[Arc<Record>], more: bool) -> Vec<(u64, usize)> {
+        let mut reads = Vec::new();
+
+        while let Some(Want::Read { from, limit }) = mirror.want(more) {
+            let page = records[from as usize..from as usize + limit].to_vec();
+            mirror.page(from, page);
+            reads.push((from, limit));
+
+            if more {
+                break;
+            }
+        }
+        reads
+    }
+
+    #[test]
+    fn it_reads_back_until_it_shows_a_turn_and_further_when_asked() {
+        let records = two_turns();
+        let mut mirror = Mirror::new(4);
+
+        assert_eq!(mirror.want(false), Some(Want::Subscribe));
+        mirror.apply(head(20));
+
+        // Records 16..20 hold no turn's start; 12..16 hold the second's.
+        assert_eq!(read(&mut mirror, &records, false), [(16, 4), (12, 4)]);
+        assert_eq!(outline(mirror.history().nodes())[0], "15 turn 2 done");
+
+        assert_eq!(read(&mut mirror, &records, true), [(8, 4)]);
+        assert_eq!(
+            mirror.history().nodes().len(),
+            1,
+            "the first turn is not whole yet"
+        );
+
+        assert_eq!(read(&mut mirror, &records, true), [(4, 4)]);
+        assert_eq!(read(&mut mirror, &records, true), [(0, 4)]);
+        assert_eq!(mirror.want(true), None, "the window begins the log");
+
+        let whole = History::of(0, &records);
+        assert_eq!(outline(mirror.history().nodes()), outline(whole.nodes()));
+    }
+
+    #[test]
+    fn a_missed_record_makes_it_subscribe_again_and_keep_what_still_follows() {
+        let records = two_turns();
+        let mut mirror = Mirror::new(64);
+
+        mirror.apply(head(15));
+        read(&mut mirror, &records, false);
+
+        let record = |seq: u64| Event::Record {
+            seq,
+            record: records[seq as usize].clone(),
+        };
+        mirror.apply(record(15));
+        mirror.apply(record(17));
+        assert_eq!(mirror.want(false), Some(Want::Subscribe));
+
+        // Nothing is taken until the owner says where it is.
+        mirror.apply(record(18));
+        assert_eq!(mirror.history().next(), 16);
+
+        // It missed nothing it cannot have back: the window is dropped, and
+        // read again from the head.
+        mirror.apply(head(20));
+        assert_eq!(mirror.history().first(), 20);
+        read(&mut mirror, &records, false);
+        assert_eq!(mirror.history().nodes().len(), 2);
+
+        // A head that follows what it holds changes nothing.
+        mirror.apply(head(20));
+        assert_eq!(mirror.history().first(), 0);
+    }
+}

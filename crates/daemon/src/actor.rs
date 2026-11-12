@@ -13,6 +13,7 @@ use lh_host::file::Directory;
 use lh_session::{
     fold::State,
     machine::{Config, Effect, Input, Live, Machine, Now, Request, ToolRequest},
+    protocol::{Event, Glance, Stream},
     record::{Record, Seq},
 };
 use serde_json::Value;
@@ -37,7 +38,9 @@ pub trait Workers {
 
 pub enum Mail {
     Input(Input),
-    /// A view wants what happens from now on. It first gets `Head`.
+    /// A view wants what happens from now on. It first gets `Head`, and
+    /// what there is of a reply or a question. A view that falls behind is
+    /// dropped, and subscribes again.
     Subscribe(SyncSender<Event>),
     /// Up to `limit` records from `from` on: how a view pages the history.
     Read {
@@ -46,31 +49,6 @@ pub enum Mail {
         reply: Sender<Result<Vec<Record>>>,
     },
     Close,
-}
-
-/// What a view is told. A view that falls behind is dropped, and subscribes
-/// again from the last record it holds.
-#[derive(Clone, Debug)]
-pub enum Event {
-    /// Where the subscription begins: records from `next` on will follow.
-    Head {
-        next: Seq,
-        status: Option<Status>,
-    },
-    Record {
-        seq: Seq,
-        record: Arc<Record>,
-    },
-    Live(Live),
-    /// The turn's phase changed. A view counts the time on from here.
-    Status(Option<Status>),
-    Refused {
-        client: String,
-        key: u64,
-        error: String,
-    },
-    /// The session stopped on an error it could not explain or write.
-    Fault(String),
 }
 
 /// A sender into one session's mailbox.
@@ -115,6 +93,8 @@ pub struct Actor<W> {
     workers: W,
     inbox: Handle,
     subscribers: Vec<SyncSender<Event>>,
+    glance: Glance,
+    stream: Stream,
     /// Records written but not synced yet, so not shown yet.
     written: Vec<Event>,
     shown: Shown,
@@ -138,7 +118,13 @@ impl<W: Workers> Actor<W> {
         }
         log.sync()?;
 
-        Ok(Self::around(Machine::new(config, state), log, workers))
+        let glance = Glance::of(opening);
+        Ok(Self::around(
+            Machine::new(config, state),
+            log,
+            glance,
+            workers,
+        ))
     }
 
     /// A session read back from disk, brought to a point it can go on from.
@@ -151,7 +137,9 @@ impl<W: Workers> Actor<W> {
         let (log, records) = Log::open(dir)?;
         let state = State::replay(&records)?;
 
-        let (mut actor, mailbox) = Self::around(Machine::new(config, state), log, workers);
+        let glance = Glance::of(&records);
+        let machine = Machine::new(config, state);
+        let (mut actor, mailbox) = Self::around(machine, log, glance, workers);
 
         let effects = actor.machine.recover(now);
         actor.perform(effects)?;
@@ -159,7 +147,7 @@ impl<W: Workers> Actor<W> {
         Ok((actor, mailbox))
     }
 
-    fn around(machine: Machine, log: Log, workers: W) -> (Self, Receiver<Mail>) {
+    fn around(machine: Machine, log: Log, glance: Glance, workers: W) -> (Self, Receiver<Mail>) {
         let (sender, mailbox) = channel();
 
         let actor = Self {
@@ -168,6 +156,8 @@ impl<W: Workers> Actor<W> {
             workers,
             inbox: Handle(sender),
             subscribers: Vec::new(),
+            glance,
+            stream: Stream::default(),
             written: Vec::new(),
             shown: Shown::of(&None),
             stopped: false,
@@ -229,12 +219,22 @@ impl<W: Workers> Actor<W> {
             }
 
             Mail::Subscribe(view) => {
-                let head = Event::Head {
+                let mut events = vec![Event::Head {
                     next: self.log.len(),
+                    glance: Box::new(self.glance.clone()),
                     status: self.machine.status(now.at),
-                };
+                }];
 
-                if view.try_send(head).is_ok() {
+                events.extend(self.stream.events().into_iter().map(Event::Live));
+
+                if let Some((request, why)) = self.machine.question() {
+                    events.push(Event::Live(Live::Asked {
+                        call: request.call().to_owned(),
+                        why: why.to_owned(),
+                    }));
+                }
+
+                if events.into_iter().all(|event| view.try_send(event).is_ok()) {
                     self.subscribers.push(view);
                 }
             }
@@ -259,6 +259,9 @@ impl<W: Workers> Actor<W> {
             match effect {
                 Effect::Append(record) => {
                     let seq = self.log.append(&record)?;
+                    self.glance.apply(&record);
+                    self.stream.record(&record);
+
                     let record = Arc::from(record);
                     self.written.push(Event::Record { seq, record });
                 }
@@ -282,7 +285,10 @@ impl<W: Workers> Actor<W> {
                 Effect::Run(request) => self.workers.run(*request, self.inbox.clone()),
                 Effect::Kill { call } => self.workers.kill(&call),
 
-                Effect::Live(live) => self.publish(Event::Live(live)),
+                Effect::Live(live) => {
+                    self.stream.live(&live);
+                    self.publish(Event::Live(live));
+                }
 
                 Effect::Refused { client, key, error } => self.publish(Event::Refused {
                     client,
