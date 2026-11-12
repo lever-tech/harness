@@ -71,11 +71,12 @@ fn addresses(back: &Handle, call: &ShellCall, flag: &Flag) -> Result<(usize, Opt
     loop {
         cancel::check(flag)?;
         let (reply, records) = mpsc::channel();
-        if !back.mail(Mail::Read {
+        let read = Mail::Read {
             from,
             limit: 4,
             reply,
-        }) {
+        };
+        if back.mail(read).is_err() {
             return Err(Error::new("SessionClosed"));
         }
         let records = records
