@@ -302,7 +302,9 @@ impl State {
                 require(self.turn.is_some() && attempt.valid())?;
 
                 attempt.count(&mut self.usage);
-                if attempt.error.is_none() && attempt.usage.is_some() {
+                // A summary request measures its own input, not the context.
+                let measures = attempt.error.is_none() && !attempt.summary;
+                if measures && attempt.usage.is_some() {
                     self.measured = attempt.usage;
                 }
             }

@@ -141,6 +141,7 @@ impl Machine {
             .filter(|speed| *speed != Speed::default());
 
         self.append(Record::Attempt(Attempt {
+            summary: false,
             attempt: requesting.attempt,
             http_status: status,
             error,
