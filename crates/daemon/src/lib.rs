@@ -16,6 +16,7 @@ pub mod connection;
 pub mod log;
 pub mod open;
 pub mod registry;
+pub mod socket;
 pub mod workers;
 
 pub mod sessions;

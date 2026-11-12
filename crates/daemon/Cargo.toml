@@ -13,6 +13,7 @@ lh-config = { path = "../config" }
 lh-core = { path = "../core" }
 lh-host = { path = "../host" }
 lh-session = { path = "../session" }
+serde = { workspace = true }
 serde_json = { workspace = true }
 
 [lints]
