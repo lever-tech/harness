@@ -185,6 +185,11 @@ impl State {
         self.decided.get(call)
     }
 
+    /// Child names and their established profiles, for resolving a call before it runs.
+    pub(crate) fn children(&self) -> &BTreeMap<String, String> {
+        &self.children
+    }
+
     pub fn child(&self, name: &str) -> Option<&str> {
         self.children.get(name).map(String::as_str)
     }

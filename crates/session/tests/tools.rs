@@ -1,0 +1,718 @@
+//! All tools share durable policy, ordered execution and cancellation.
+mod common;
+use common::*;
+use lh_core::{
+    conversation::{AgentAction, Call, Message, Role, Skip, Status},
+    policy::{Action, Approval},
+    status::Phase,
+};
+use lh_session::{
+    fold::State,
+    machine::{Config, Effect, Input, Ruling, ToolRequest},
+    record::{Outcome, Record},
+};
+use serde_json::{Value, json};
+
+/// Offers every tool while retaining the shared driver's policy defaults.
+fn offered(policy: Value) -> Config {
+    Config {
+        mcp: true,
+        agents: true,
+        ..config(policy)
+    }
+}
+
+/// Makes a provider call without bypassing the core argument parser.
+fn call(id: &str, tool: &str, arguments: Value) -> Call {
+    let mut call = Call::shell(id.into(), arguments.to_string());
+    call.function.name = tool.into();
+
+    call
+}
+
+/// Returns one assistant batch to the current request.
+fn batch(session: &mut Session, calls: Vec<Call>) {
+    let mut message = Message::text(Role::Assistant, String::new());
+    message.tool_calls = calls;
+
+    session.reply(said(message));
+}
+
+/// Begins with a known child but no worker activity to infer from it.
+fn parent(config: Config) -> Session {
+    let mut log = opening();
+    log.push(Record::Child {
+        name: "worker".into(),
+        profile: "coder".into(),
+        dispatch: None,
+    });
+
+    Session::resumed(config, log)
+}
+
+/// Finds the worker request that was emitted for this call.
+fn running<'a>(session: &'a Session, id: &str) -> &'a ToolRequest {
+    session
+        .effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Run(request) if request.call() == id => Some(request.as_ref()),
+            _ => None,
+        })
+        .expect("a worker was asked to run this call")
+}
+
+/// Reads an invalid or skipped result, not an assistant's description of it.
+fn result<'a>(session: &'a Session, id: &str) -> &'a Message {
+    session
+        .log
+        .iter()
+        .find_map(|record| match record {
+            Record::Message { message, .. } if message.tool_call_id.as_deref() == Some(id) => {
+                Some(message.as_ref())
+            }
+            _ => None,
+        })
+        .expect("the call has a result")
+}
+
+#[test]
+fn an_allowed_mcp_call_runs_and_its_result_goes_back() {
+    let mut session = Session::new(offered(json!({"mcp": {"server lookup": "allow"}})));
+    session.prompt("look up");
+    batch(
+        &mut session,
+        vec![call(
+            "m1",
+            "mcp",
+            json!({
+                "server": "server", "tool": "lookup", "arguments": {"query": "hello"},
+                "timeout": 17, "store": "found"
+            }),
+        )],
+    );
+
+    let ToolRequest::Mcp(request) = running(&session, "m1") else {
+        panic!("MCP request")
+    };
+    assert_eq!(request.arguments.server, "server");
+    assert_eq!(request.arguments.timeout, Some(17));
+    assert_eq!(request.arguments.store.as_deref(), Some("found"));
+    assert_eq!(
+        request.arguments.arguments.as_ref().unwrap()["query"],
+        "hello"
+    );
+    let status = session.machine.status(session.now().at).unwrap();
+    assert_eq!(status.phase, Phase::Tool);
+    assert_eq!(status.call.as_deref(), Some("server lookup"));
+
+    let policy = session.machine.state().decision("m1").unwrap();
+    assert_eq!(policy.decision, Some(Action::Allow));
+    assert_eq!(policy.rule, Some(1));
+    assert_eq!(
+        policy.mcp.as_ref().unwrap().arguments.as_ref().unwrap()["query"],
+        "hello"
+    );
+
+    session.ran("m1", Status::Exited);
+    let (_, request) = session.request_body();
+    assert_eq!(
+        request.messages.last().unwrap().tool_call_id.as_deref(),
+        Some("m1")
+    );
+    assert!(State::replay(&session.log).is_ok());
+}
+
+#[test]
+fn a_denied_mcp_call_never_runs() {
+    let mut session = Session::new(offered(json!({"mcp": {"server .*": "deny"}})));
+    session.prompt("look up");
+    batch(
+        &mut session,
+        vec![call(
+            "m1",
+            "mcp",
+            json!({
+                "server": "server", "tool": "lookup", "arguments": {}
+            }),
+        )],
+    );
+
+    assert!(!session.runs("m1"));
+    assert_eq!(
+        result(&session, "m1").result.as_ref().unwrap().reason,
+        Some(Skip::Denied)
+    );
+}
+
+#[test]
+fn mcp_discovery_is_allowed_without_a_match_but_obeys_explicit_rules() {
+    for arguments in [
+        json!({"server": "server"}),
+        json!({"server": "server", "tool": "lookup"}),
+    ] {
+        let mut session = Session::new(offered(json!({})));
+        session.prompt("discover");
+        batch(&mut session, vec![call("m1", "mcp", arguments.clone())]);
+        assert!(session.runs("m1"));
+        assert!(
+            session
+                .machine
+                .state()
+                .decision("m1")
+                .unwrap()
+                .rule
+                .is_none()
+        );
+
+        let mut denied = Session::new(offered(json!({"mcp": {".*": "deny"}})));
+        denied.prompt("discover");
+        batch(&mut denied, vec![call("m1", "mcp", arguments)]);
+        assert!(!denied.runs("m1"));
+    }
+}
+
+#[test]
+fn unavailable_and_malformed_tools_get_invalid_results() {
+    for (config, tool, args) in [
+        (auto(), "mcp", json!({"server": "server"})),
+        (
+            auto(),
+            "agent",
+            json!({"name": "new", "profile": "coder", "prompt": "go"}),
+        ),
+        (
+            offered(json!({})),
+            "mcp",
+            json!({"server": "server", "arguments": {}}),
+        ),
+        (
+            offered(json!({})),
+            "agent",
+            json!({"wait": [], "timeout": 3601}),
+        ),
+        (
+            offered(json!({})),
+            "shell",
+            json!({"command": "true", "view": true}),
+        ),
+    ] {
+        let mut session = Session::new(config);
+        session.prompt("go");
+        batch(&mut session, vec![call("bad", tool, args)]);
+        assert!(!session.runs("bad"));
+        assert_eq!(
+            result(&session, "bad").result.as_ref().unwrap().reason,
+            Some(Skip::Invalid)
+        );
+        assert!(session.machine.state().decision("bad").is_none());
+    }
+}
+
+#[test]
+fn a_send_records_its_child_and_dispatch_before_running() {
+    let mut session = Session::new(offered(json!({"agent": {"coder": "allow"}})));
+    session.prompt("delegate");
+    batch(
+        &mut session,
+        vec![call(
+            "a1",
+            "agent",
+            json!({
+                "name": "worker", "profile": "coder", "prompt": "implement", "load": "notes", "store": "answer"
+            }),
+        )],
+    );
+
+    let (seq, dispatch) = session
+        .log
+        .iter()
+        .enumerate()
+        .find_map(|(seq, record)| match record {
+            Record::Child {
+                name,
+                profile,
+                dispatch,
+            } => {
+                assert_eq!(name, "worker");
+                assert_eq!(profile, "coder");
+                Some((seq, dispatch.as_ref().unwrap()))
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(dispatch.turn, 1);
+    assert_eq!(dispatch.tool_call_id, "a1");
+    assert_eq!(dispatch.parent_bytes, seq as u64);
+
+    let ToolRequest::Agent(request) = running(&session, "a1") else {
+        panic!("agent request")
+    };
+    assert_eq!(request.dispatch.as_ref(), Some(dispatch));
+    assert_eq!(request.arguments.store.as_deref(), Some("answer"));
+    assert!(matches!(&request.arguments.action,
+        AgentAction::Send { profile: Some(profile), load: Some(load), .. }
+            if profile == "coder" && load == "notes"
+    ));
+    assert_eq!(
+        session
+            .machine
+            .state()
+            .decision("a1")
+            .unwrap()
+            .agent
+            .as_deref(),
+        Some("coder")
+    );
+    assert_eq!(session.phase(), Some(Phase::Agents));
+    let status = session.machine.status(session.now().at).unwrap();
+    assert_eq!(status.call.as_deref(), Some("worker (coder): implement"));
+
+    let child = session
+        .effects
+        .iter()
+        .position(|effect| {
+            matches!(effect,
+                Effect::Append(record) if matches!(record.as_ref(), Record::Child { .. })
+            )
+        })
+        .unwrap();
+    let run = session
+        .effects
+        .iter()
+        .position(|effect| matches!(effect, Effect::Run(_)))
+        .unwrap();
+    assert!(child < run);
+}
+
+#[test]
+fn known_names_keep_their_profile_and_new_names_require_one() {
+    let cfg = Config {
+        auto: true,
+        ..offered(json!({}))
+    };
+    let mut session = parent(cfg);
+    session.prompt("delegate");
+    batch(
+        &mut session,
+        vec![
+            call(
+                "wrong",
+                "agent",
+                json!({"name": "worker", "profile": "other", "prompt": "go"}),
+            ),
+            call("missing", "agent", json!({"name": "new", "prompt": "go"})),
+            call("right", "agent", json!({"name": "worker", "prompt": "go"})),
+        ],
+    );
+
+    assert!(!session.runs("wrong"));
+    assert!(!session.runs("missing"));
+    assert!(
+        result(&session, "wrong")
+            .content
+            .as_deref()
+            .unwrap()
+            .contains("runs profile")
+    );
+    assert!(
+        result(&session, "missing")
+            .content
+            .as_deref()
+            .unwrap()
+            .contains("give its profile")
+    );
+    let ToolRequest::Agent(request) = running(&session, "right") else {
+        panic!("agent request")
+    };
+    assert!(
+        matches!(&request.arguments.action, AgentAction::Send { profile: Some(profile), .. } if profile == "coder")
+    );
+    assert!(request.dispatch.is_some());
+}
+
+#[test]
+fn earlier_sends_resolve_later_profiles_before_policy_and_effects() {
+    let mut session = Session::new(offered(json!({"agent": {"coder": "allow"}})));
+    session.prompt("delegate twice");
+    batch(
+        &mut session,
+        vec![
+            call(
+                "first",
+                "agent",
+                json!({"name": "worker", "profile": "coder", "prompt": "one"}),
+            ),
+            call(
+                "second",
+                "agent",
+                json!({"name": "worker", "prompt": "two"}),
+            ),
+        ],
+    );
+    assert_eq!(
+        session
+            .machine
+            .state()
+            .decision("second")
+            .unwrap()
+            .agent
+            .as_deref(),
+        Some("coder")
+    );
+    assert!(!session.runs("second"));
+
+    session.ran("first", Status::Exited);
+    assert!(session.runs("second"));
+    let children = session
+        .log
+        .iter()
+        .filter(|record| matches!(record, Record::Child { .. }))
+        .count();
+    assert_eq!(children, 2);
+    let ToolRequest::Agent(request) = running(&session, "second") else {
+        panic!("agent request")
+    };
+    assert!(request.dispatch.as_ref().unwrap().parent_bytes > 0);
+}
+
+#[test]
+fn waits_and_stops_bypass_rules_and_stopping_a_wait_only_kills_the_wait() {
+    let mut session = parent(offered(json!({"agent": {".*": "deny"}})));
+    session.prompt("wait");
+    batch(
+        &mut session,
+        vec![call("wait", "agent", json!({"wait": [], "timeout": 0}))],
+    );
+    assert_eq!(session.phase(), Some(Phase::Agents));
+    let ToolRequest::Agent(request) = running(&session, "wait") else {
+        panic!("agent request")
+    };
+    assert!(request.dispatch.is_none());
+    assert!(
+        matches!(&request.arguments.action, AgentAction::Wait { names, timeout: Some(0) } if names == &["worker"])
+    );
+    assert!(
+        session
+            .machine
+            .state()
+            .decision("wait")
+            .unwrap()
+            .rule
+            .is_none()
+    );
+
+    session.feed(Input::Stop);
+    assert!(session.has(|effect| matches!(effect, Effect::Kill { call } if call == "wait")));
+    assert_eq!(session.phase(), Some(Phase::Stopping));
+    assert_eq!(
+        session
+            .effects
+            .iter()
+            .filter(|effect| matches!(effect, Effect::Run(_)))
+            .count(),
+        1
+    );
+    session.ran("wait", Status::Cancelled);
+    assert_eq!(outcome(&session), Outcome::Cancelled);
+
+    let mut stopped = parent(offered(json!({"agent": {".*": "deny"}})));
+    stopped.prompt("stop child");
+    batch(
+        &mut stopped,
+        vec![call(
+            "stop",
+            "agent",
+            json!({"name": "worker", "stop": true}),
+        )],
+    );
+    assert!(stopped.runs("stop"));
+}
+
+#[test]
+fn mixed_batches_stay_in_tool_until_the_last_non_agent_result() {
+    for agent_first in [false, true] {
+        let mut session = parent(Config {
+            auto: true,
+            ..offered(json!({}))
+        });
+        session.prompt("work and wait");
+        let shell = call("shell", "shell", json!({"command": "true"}));
+        let wait = call("wait", "agent", json!({"wait": ["worker"]}));
+        let calls = if agent_first {
+            vec![wait, shell]
+        } else {
+            vec![shell, wait]
+        };
+        batch(&mut session, calls);
+        assert_eq!(session.phase(), Some(Phase::Tool));
+
+        if agent_first {
+            session.ran("wait", Status::Exited);
+            assert_eq!(session.phase(), Some(Phase::Tool));
+        } else {
+            session.ran("shell", Status::Exited);
+            assert_eq!(session.phase(), Some(Phase::Agents));
+        }
+    }
+}
+
+#[test]
+fn all_tool_kinds_recover_a_cut_log_to_sendable_context() {
+    let mut session = Session::new(Config {
+        auto: true,
+        ..offered(json!({}))
+    });
+    session.prompt("delegate");
+    batch(
+        &mut session,
+        vec![
+            call(
+                "send",
+                "agent",
+                json!({"name": "worker", "profile": "coder", "prompt": "go"}),
+            ),
+            call(
+                "mcp",
+                "mcp",
+                json!({"server": "server", "tool": "lookup", "arguments": {}}),
+            ),
+            call("shell", "shell", json!({"command": "true"})),
+        ],
+    );
+    assert!(matches!(session.log.last(), Some(Record::Child { .. })));
+    let mut recovered = Session::resumed(offered(json!({})), session.log);
+    let effects = recovered.machine.recover(recovered.now());
+    recovered.take(effects);
+
+    assert_eq!(
+        result(&recovered, "send").result.as_ref().unwrap().status,
+        Status::Interrupted
+    );
+    for id in ["mcp", "shell"] {
+        assert_eq!(
+            result(&recovered, id).result.as_ref().unwrap().reason,
+            Some(Skip::NotRun)
+        );
+    }
+    assert_eq!(outcome(&recovered), Outcome::Failed);
+    assert!(State::replay(&recovered.log).is_ok());
+    recovered.prompt("continue");
+    assert_eq!(recovered.request_body().1.messages.len(), 6);
+}
+
+#[test]
+fn mcp_and_agent_share_approval_program_and_stop_paths() {
+    for (tool, arguments) in [
+        (
+            "mcp",
+            json!({"server": "server", "tool": "lookup", "arguments": {}}),
+        ),
+        (
+            "agent",
+            json!({"name": "worker", "profile": "coder", "prompt": "go"}),
+        ),
+    ] {
+        let mut session = Session::new(offered(json!({})));
+        session.prompt("ask");
+        batch(&mut session, vec![call("one", tool, arguments.clone())]);
+        assert_eq!(session.phase(), Some(Phase::Approval));
+        session.feed(Input::Answer {
+            call: "one".into(),
+            approval: Approval::AllowOnce,
+        });
+        assert!(session.runs("one"));
+        session.feed(Input::Stop);
+        assert!(session.has(|effect| matches!(effect, Effect::Kill { call } if call == "one")));
+        session.ran("one", Status::Cancelled);
+        assert_eq!(outcome(&session), Outcome::Cancelled);
+
+        let mut awaiting = Session::new(offered(json!({})));
+        awaiting.prompt("ask then stop");
+        batch(&mut awaiting, vec![call("one", tool, arguments.clone())]);
+        awaiting.feed(Input::Stop);
+        assert_eq!(outcome(&awaiting), Outcome::Cancelled);
+        assert!(!awaiting.runs("one"));
+
+        let mut cfg = offered(json!({}));
+        cfg.approver = false;
+        let mut unattended = Session::new(cfg);
+        unattended.prompt("ask");
+        batch(&mut unattended, vec![call("one", tool, arguments.clone())]);
+        assert_eq!(outcome(&unattended), Outcome::ApprovalRequired);
+        assert!(!unattended.runs("one"));
+        assert!(unattended.machine.state().child("worker").is_none());
+
+        let mut rules = json!({});
+        rules[tool] = json!(["judge"]);
+        let mut consulted = Session::new(offered(rules));
+        consulted.prompt("consult");
+        batch(&mut consulted, vec![call("one", tool, arguments)]);
+        assert!(consulted.has(|effect| matches!(effect, Effect::Consult { .. })));
+        consulted.feed(Input::Stop);
+        consulted.feed(Input::Ruled {
+            call: "one".into(),
+            ruling: Ok(Ruling {
+                action: Action::Allow,
+                why: None,
+            }),
+        });
+        assert!(!consulted.runs("one"));
+        assert_eq!(outcome(&consulted), Outcome::Cancelled);
+    }
+}
+
+#[test]
+fn policy_program_inputs_keep_mcp_loads_and_child_profiles() {
+    for (tool, arguments, text, extra) in [
+        (
+            "mcp",
+            json!({"server": "server", "tool": "lookup", "load": "args"}),
+            "server lookup < \"args\"",
+            json!({"load": "args"}),
+        ),
+        (
+            "mcp",
+            json!({"server": "server", "tool": "lookup", "arguments": {"query": "hello"}}),
+            "server lookup",
+            json!({"arguments": {"query": "hello"}}),
+        ),
+        (
+            "agent",
+            json!({"name": "worker", "prompt": "go"}),
+            "coder",
+            json!({"name": "worker", "prompt": "go"}),
+        ),
+    ] {
+        let mut rules = json!({});
+        rules[tool] = json!(["judge"]);
+        let mut session = parent(offered(rules));
+        session.prompt("consult");
+        batch(&mut session, vec![call("one", tool, arguments)]);
+        let input = session
+            .effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Consult { input, .. } => Some(input),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(input["tool"], tool);
+        assert_eq!(input["text"], text);
+        assert_eq!(input["profile"], "default");
+        for (key, value) in extra.as_object().unwrap() {
+            assert_eq!(&input[key], value);
+        }
+        session.feed(Input::Ruled {
+            call: "one".into(),
+            ruling: Ok(Ruling {
+                action: Action::Deny,
+                why: Some("not here".into()),
+            }),
+        });
+        assert_eq!(
+            result(&session, "one")
+                .result
+                .as_ref()
+                .unwrap()
+                .error
+                .as_deref(),
+            Some("not here")
+        );
+        assert!(!session.runs("one"));
+    }
+}
+
+#[test]
+fn invalid_sends_and_unknown_child_actions_never_schedule_a_worker() {
+    for args in [
+        json!({"name": "worker", "profile": "other", "prompt": "go"}),
+        json!({"name": "new", "prompt": "go"}),
+        json!({"name": "WORKER", "profile": "coder", "prompt": "go"}),
+        json!({"wait": ["missing"]}),
+        json!({"name": "missing", "stop": true}),
+    ] {
+        let mut session = parent(Config {
+            auto: true,
+            ..offered(json!({}))
+        });
+        let children = session
+            .log
+            .iter()
+            .filter(|record| matches!(record, Record::Child { .. }))
+            .count();
+        session.prompt("go");
+        batch(&mut session, vec![call("bad", "agent", args)]);
+        assert!(!session.has(|effect| matches!(effect, Effect::Run(_))));
+        assert_eq!(
+            result(&session, "bad").result.as_ref().unwrap().reason,
+            Some(Skip::Invalid)
+        );
+        assert_eq!(
+            session
+                .log
+                .iter()
+                .filter(|record| matches!(record, Record::Child { .. }))
+                .count(),
+            children
+        );
+    }
+}
+
+#[test]
+fn auto_bypasses_denies_for_both_tools_and_view_is_an_offered_fact() {
+    for (tool, args) in [
+        (
+            "mcp",
+            json!({"server": "server", "tool": "lookup", "arguments": {}}),
+        ),
+        (
+            "agent",
+            json!({"name": "worker", "profile": "coder", "prompt": "go"}),
+        ),
+        ("shell", json!({"command": "true", "view": true})),
+    ] {
+        let cfg = Config {
+            auto: true,
+            view: true,
+            ..offered(
+                json!({"mcp": {".*": "deny"}, "agent": {".*": "deny"}, "shell": {".*": "deny"}}),
+            )
+        };
+        let mut session = Session::new(cfg);
+        session.prompt("go");
+        batch(&mut session, vec![call("one", tool, args)]);
+        assert!(session.runs("one"));
+        let policy = session.machine.state().decision("one").unwrap();
+        assert_eq!(policy.decision, Some(Action::Allow));
+        assert!(policy.rule.is_none());
+    }
+}
+
+#[test]
+fn a_wait_in_the_same_batch_sees_the_child_created_by_its_send() {
+    let mut session = Session::new(Config {
+        auto: true,
+        ..offered(json!({}))
+    });
+    session.prompt("delegate then wait");
+    batch(
+        &mut session,
+        vec![
+            call(
+                "send",
+                "agent",
+                json!({"name": "worker", "profile": "coder", "prompt": "go"}),
+            ),
+            call("wait", "agent", json!({"wait": []})),
+        ],
+    );
+    assert!(!session.runs("wait"));
+    session.ran("send", Status::Exited);
+    let ToolRequest::Agent(request) = running(&session, "wait") else {
+        panic!("agent wait")
+    };
+    assert!(
+        matches!(&request.arguments.action, AgentAction::Wait { names, .. } if names == &["worker"])
+    );
+}

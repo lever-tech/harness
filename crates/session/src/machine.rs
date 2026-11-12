@@ -16,6 +16,7 @@
 mod batch;
 mod compact;
 mod request;
+mod tools;
 
 use crate::{
     fold::State,
@@ -24,10 +25,12 @@ use crate::{
 };
 use lh_core::{
     argv::Argv,
-    conversation::{Message, Role, Skip, Status as CallStatus, ToolResult},
+    conversation::{
+        AgentArguments, McpArguments, Message, Role, Skip, Status as CallStatus, ToolResult,
+    },
     error::{Error, Result},
     policy::{self, Action, Approval, Policy},
-    record::{Failure, Frame, InputOrigin},
+    record::{Dispatch, Failure, Frame, InputOrigin},
     status::{Ledger, Phase, Status, Timing},
     time::{Moment, Wall},
     tool::ShellCall,
@@ -58,6 +61,10 @@ pub struct Config {
     /// Seconds a command may take when its call names none.
     pub command_timeout_s: u32,
     pub retry: Budget,
+    /// Whether MCP calls, child calls and shell image output were offered.
+    pub mcp: bool,
+    pub agents: bool,
+    pub view: bool,
     /// Compact at this many input tokens; unset disables automatic summaries.
     pub compact_threshold: Option<u64>,
     /// Model window, including the output reservation from the frame.
@@ -203,21 +210,24 @@ pub struct Request {
 #[derive(Clone)]
 pub enum ToolRequest {
     Shell(ShellCall),
+    Mcp(McpCall),
+    Agent(AgentCall),
 }
 
-impl ToolRequest {
-    pub fn call(&self) -> &str {
-        match self {
-            Self::Shell(call) => &call.tool_call_id,
-        }
-    }
+/// A parsed MCP call; endpoint configuration belongs to the worker, not the session.
+#[derive(Clone)]
+pub struct McpCall {
+    pub tool_call_id: String,
+    pub arguments: Arc<McpArguments>,
+}
 
-    /// A few words for the status line.
-    fn label(&self) -> &str {
-        match self {
-            Self::Shell(call) => call.command.as_deref().unwrap_or("load"),
-        }
-    }
+/// A parsed child call. Every outgoing Send has a resolved profile in its
+/// arguments and a dispatch; waits and stops have no dispatch.
+#[derive(Clone)]
+pub struct AgentCall {
+    pub tool_call_id: String,
+    pub arguments: AgentArguments,
+    pub dispatch: Option<Dispatch>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
