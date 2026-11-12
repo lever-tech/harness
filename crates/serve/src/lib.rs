@@ -5224,16 +5224,8 @@ mod tests {
         assert!(!stderr.contains("http://"));
         drop(endpoint);
         assert!(!path.exists());
-        // Dropped, it listens no more. Binding the port again would race any
-        // test that binds port 0 meanwhile; a connection asks the port itself.
-        let refused = std::net::TcpStream::connect(address).unwrap_err();
-        assert!(
-            matches!(
-                refused.kind(),
-                std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset
-            ),
-            "{refused}"
-        );
+        // The released port may already belong to another parallel test.
+        // Its next listener or connection says nothing about this endpoint.
     }
 
     #[test]
