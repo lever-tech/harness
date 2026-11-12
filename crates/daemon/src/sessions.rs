@@ -17,6 +17,9 @@ use std::{
     thread::JoinHandle,
 };
 
+/// Idle actors above this budget are retired by the registry.
+pub const LIVE_BUDGET: usize = 32;
+
 /// Invocation overrides apply to one root only, never to its children's profiles.
 #[derive(Default)]
 pub struct Options {

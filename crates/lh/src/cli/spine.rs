@@ -6,15 +6,15 @@ use lh_core::{
     record::InputOrigin,
 };
 use lh_daemon::{
-    actor::{Handle, Mail},
-    registry::{Birth, Host as RegistryHost, Start},
-    sessions::{Host, Options},
+    actor::Mail,
+    registry::{Post, Registry},
+    sessions::{Host, LIVE_BUDGET, Options},
 };
 use lh_host::{
     cancel::{self, Signals},
     clock::Clock,
     config::Config,
-    file::{self, Directory},
+    file,
 };
 use lh_session::{
     machine::{Delta, Input, Live},
@@ -23,20 +23,37 @@ use lh_session::{
 };
 use std::{
     io::Write,
-    sync::mpsc::{self, RecvTimeoutError},
+    sync::mpsc::{self, RecvTimeoutError, Sender},
+    thread::JoinHandle,
     time::Duration,
 };
 
 struct Running {
-    handle: Handle,
-    _host: Host,
+    inbox: Sender<Post>,
+    id: String,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Running {
+    /// Clients address sessions only through the registry, including cancellation.
+    fn mail(&self, mail: Mail) -> Result<()> {
+        self.inbox
+            .send(Post::Mail {
+                id: self.id.clone(),
+                mail,
+            })
+            .map_err(|_| Error::new("RegistryClosed"))
+    }
 }
 
 impl Drop for Running {
-    /// Stops work before closing the actor, also on a broken output pipe.
+    /// Closes the registry before its host joins every session thread.
     fn drop(&mut self) {
-        self.handle.send(Input::Stop);
-        let _ = self.handle.mail(Mail::Close);
+        let _ = self.mail(Mail::Input(Input::Stop));
+        let _ = self.inbox.send(Post::Close);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -46,8 +63,6 @@ pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8
     let _signals = Signals::install()?;
     let path = session(invocation)?.expect("required by grammar");
     let clock = Clock::from_env();
-    file::create_dir(&path)?;
-    let dir = Directory::open(&path)?;
     let config = Config::load(&config_path(invocation)?, invocation.get("profile"))?;
     let id = path
         .file_name()
@@ -62,41 +77,50 @@ pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8
         name: invocation.get("name").map(str::to_owned),
         auto: invocation.has("auto"),
     };
-    let mut host = Host::new(&config_path(invocation)?, clock).with_root(id.into(), options);
-    let birth = Birth {
-        profile: config.name.clone(),
-        shell: None,
+    let host = Host::new(&config_path(invocation)?, clock.clone()).with_root(id.into(), options);
+    let root = path.parent().ok_or(Error::new("InvalidSession"))?;
+    let (registry, mailbox) = Registry::new(root.into(), host, LIVE_BUDGET);
+    let inbox = registry.inbox();
+    let thread = std::thread::Builder::new()
+        .name("registry".into())
+        .spawn(move || {
+            registry.run(mailbox, || clock.moment());
+        })?;
+    let mut running = Running {
+        inbox,
+        id: id.into(),
+        thread: Some(thread),
     };
-    let (registry, _posts) = mpsc::channel();
-    let handle = host.start(Start {
-        id,
-        dir: &dir,
-        birth: Some(&birth),
-        watcher: Box::new(|_| {}),
-        registry,
-    })?;
+    let (reply, created) = mpsc::channel();
+    running
+        .inbox
+        .send(Post::Create {
+            id: Some(id.into()),
+            profile: config.name.clone(),
+            reply,
+        })
+        .map_err(|_| Error::new("RegistryClosed"))?;
+    running.id = created
+        .recv_timeout(Duration::from_secs(30))
+        .map_err(|_| Error::new("RegistryTimeout"))??;
     let mut identity = [0; 8];
     file::fill(&mut identity)?;
     let client = lh_core::digest::hex(&identity);
     let (subscriber, events) = mpsc::sync_channel(256);
-    let _ = handle.mail(Mail::Subscribe(subscriber));
-    let running = Running {
-        handle,
-        _host: host,
-    };
-    running.handle.send(Input::Prompt {
+    running.mail(Mail::Subscribe(subscriber))?;
+    running.mail(Mail::Input(Input::Prompt {
         client,
         key: 1,
         text,
         origin: InputOrigin::View,
-    });
+    }))?;
     let mut answer = String::new();
     loop {
         let event = match events.recv_timeout(Duration::from_millis(100)) {
             Ok(event) => event,
             Err(RecvTimeoutError::Timeout) => {
                 if cancel::check(&cancel::CANCELLED).is_err() {
-                    running.handle.send(Input::Stop);
+                    running.mail(Mail::Input(Input::Stop))?;
                 }
                 continue;
             }
