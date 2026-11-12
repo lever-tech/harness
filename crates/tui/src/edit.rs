@@ -7,7 +7,8 @@
 //! reading. Unchanged messages are kept exactly as they were, so the cached prefix stays.
 use lh_core::conversation::{Call, Message, Prompt, Role, Status, ToolResult};
 use lh_core::media::Media;
-use lh_core::{record::Entry, wire};
+use lh_core::wire;
+use lh_host::client::EditEntry as Entry;
 use serde_json::{Map, Value};
 use std::collections::{HashSet, VecDeque};
 

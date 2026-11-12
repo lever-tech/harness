@@ -100,10 +100,19 @@ impl Engine {
         let result = result.and_then(|()| {
             let messages = &host.history().messages;
             let start = summary(messages, before + 1).ok_or(Error::new("EmptySummary"))?;
-            let mut entries = vec![Entry::Keep(0), Entry::Keep(before)];
-            entries.extend((start..messages.len()).map(Entry::Keep));
+            let mut entries = vec![
+                Entry::Keep(host.history().sources[0]),
+                Entry::Keep(host.history().sources[before]),
+            ];
+            entries.extend(
+                host.history().sources[start..messages.len()]
+                    .iter()
+                    .copied()
+                    .map(Entry::Keep),
+            );
             let removed = messages.len() - entries.len();
             let edit = Record::Edit {
+                kind: lh_core::record::EditKind::Compaction,
                 frame: None,
                 messages: entries,
             };
@@ -133,10 +142,15 @@ impl Engine {
         // Otherwise restore the conversation before the prompt. A restore
         // failure is fatal too, but still ends the compaction activity.
         if !host.failed() && host.history().messages.len() > before {
-            let messages = (0..before).map(Entry::Keep).collect();
+            let messages = host.history().sources[..before]
+                .iter()
+                .copied()
+                .map(Entry::Keep)
+                .collect();
             if let Err(restore) = log(
                 host,
                 Record::Edit {
+                    kind: lh_core::record::EditKind::Compaction,
                     frame: None,
                     messages,
                 },

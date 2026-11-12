@@ -242,7 +242,9 @@ impl Lane {
             {
                 Some("new user input")
             }
-            Record::Edit { .. } | Record::Frame(_) => Some("conversation frame or history changed"),
+            Record::Edit { .. } | Record::Rewind { .. } | Record::Frame(_) => {
+                Some("conversation frame or history changed")
+            }
             _ => None,
         };
         if let Some(reason) = reason {

@@ -3329,11 +3329,17 @@ impl Core {
                     self.display_message(&message, indexed_text, now);
                 }
             }
-            lh_core::wire::Recorded::Edit { .. } => {
+            lh_core::wire::Recorded::Edit { .. } | lh_core::wire::Recorded::Rewind { .. } => {
                 self.flush();
                 self.calls.clear();
                 self.usage.last = None;
-                self.note("context changed");
+                self.note(match record {
+                    lh_core::wire::Recorded::Edit {
+                        kind: lh_core::record::EditKind::Compaction,
+                    } => "compacted",
+                    lh_core::wire::Recorded::Rewind { .. } => "rewound",
+                    _ => "context edit",
+                });
             }
             lh_core::wire::Recorded::Done(lh_core::wire::Done {
                 outcome,

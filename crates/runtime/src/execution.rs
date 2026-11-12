@@ -1149,8 +1149,16 @@ mod tests {
                 approval: None,
             }),
             Record::Edit {
+                kind: lh_core::record::EditKind::Manual,
                 frame: None,
-                messages: vec![Entry::Keep(0), edited],
+                messages: vec![
+                    Entry::Keep(lh_core::projection::Source {
+                        start: 1,
+                        end: 2,
+                        slot: 0,
+                    }),
+                    edited,
+                ],
             },
             Record::Frame(frame(&cfg, &[])),
             Record::Settings(Settings {

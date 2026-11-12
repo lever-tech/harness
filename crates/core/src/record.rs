@@ -75,10 +75,14 @@ pub enum Record {
     },
     Policy(PolicyRecord),
     Edit {
+        kind: EditKind,
         messages: Vec<Entry>,
         /// One checked editor transaction, never a separate instructions save.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         frame: Option<Frame>,
+    },
+    Rewind {
+        to: u64,
     },
     Frame(Frame),
     /// What `/name`, `/profile`, or `/effort` changed.
@@ -163,12 +167,18 @@ impl Dispatch {
     }
 }
 
-/// One message of an edited conversation: the number of a message kept as it
-/// was, or a new one.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum EditKind {
+    Compaction,
+    Manual,
+}
+
+/// An original message occurrence, or an authored message at this edit source.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(untagged)]
 pub enum Entry {
-    Keep(usize),
+    Keep(crate::projection::Source),
     New(Box<Message>),
 }
 /// The policy decision for one call, written before its result.

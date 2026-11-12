@@ -221,15 +221,21 @@ fn answer(
             before,
         } => {
             let before = usize::try_from(before).map_err(|_| Error::new("ProjectionOffset"))?;
-            if expected != revision || total != h.prompts.len() as u64 || before > h.prompts.len() {
+            if expected != revision
+                || total != h.rewind_points.len() as u64
+                || before > h.rewind_points.len()
+            {
                 return Ok(stale(h, end));
             }
             let start = before.saturating_sub(128);
-            let labels = h.prompts[start..before]
+            let labels = h.rewind_points[start..before]
                 .iter()
                 .rev()
                 .map(|n| {
-                    let text = h.messages[*n].content.as_deref().unwrap_or("");
+                    let text = h
+                        .message_at(n.source)
+                        .and_then(|message| message.content.as_deref())
+                        .unwrap_or("");
                     let line = text.lines().next().unwrap_or("");
                     let first = lh_core::text::prefix(line, 256);
                     format!(
@@ -243,9 +249,9 @@ fn answer(
                 })
                 .collect();
             Ok(Reply::Prompts(projection::Prompts {
-                first: (h.prompts.len() - before) as u64,
+                first: (h.rewind_points.len() - before) as u64,
                 next: (start > 0).then_some(start as u64),
-                total: h.prompts.len() as u64,
+                total: h.rewind_points.len() as u64,
                 labels,
             }))
         }
@@ -464,7 +470,7 @@ fn facts(h: &History, end: u64, durable: u64, run: Option<u64>) -> projection::F
         messages: h.messages.len() as u64,
         used_mcp: h.used_mcp,
         used_agent: h.used_agent,
-        prompts: h.prompts.len() as u64,
+        prompts: h.rewind_points.len() as u64,
         header: h.header().cloned(),
         settings: h.settings.clone(),
         usage: h.usage.clone(),
@@ -777,7 +783,7 @@ mod tests {
         append(
             json!({"type":"session","version":lh_host::session::VERSION,"shell":["/bin/sh","-c"],"created_ms":7}),
         );
-        append(
+        let system = append(
             json!({"type":"frame","endpoint":"http://127.0.0.1:1/model", "wire":"chat_completions",
             "model":"fixture","instructions":"private instructions", "tools":[],
             "effort":null,"max_tokens":null,"extra_body":null,"cache_ttl":null}),
@@ -795,7 +801,7 @@ mod tests {
             json!({"type":"done","outcome":"completed","error":null,"total_ms":1,"ended_unix_ms":0,"by_phase":{"queued":1}}),
         );
         let edit = append(
-            json!({"type":"edit","messages":[0,1,{"role":"assistant","content":"inserted answer"}]}),
+            json!({"type":"edit","kind":"manual","messages":[Source { start: system.0, end: system.1, slot: 0 }, Source { start: user.0, end: user.1, slot: 0 },{"role":"assistant","content":"inserted answer"}]}),
         );
         log.flush().unwrap();
         drop(log);
@@ -871,8 +877,9 @@ mod tests {
             log.append(message(Role::Assistant, &"x".repeat(900_000)))
                 .unwrap();
             log.append(Record::Edit {
+                kind: lh_core::record::EditKind::Manual,
                 frame: None,
-                messages: vec![Entry::Keep(0)],
+                messages: vec![Entry::Keep(log.history.sources[0])],
             })
             .unwrap();
         }
@@ -990,7 +997,7 @@ mod tests {
     }
     #[test]
     fn an_edit_that_would_wedge_the_request_path_is_refused() {
-        use lh_host::client::Edit;
+        use lh_host::client::{Edit, EditEntry as Entry};
         let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("session");
         let mut log = journal(&path);
@@ -1031,7 +1038,7 @@ mod tests {
 
     #[test]
     fn a_rebinding_edit_balances_and_a_pure_removal_is_refused() {
-        use lh_host::client::Edit;
+        use lh_host::client::{Edit, EditEntry as Entry};
         let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("session");
         let mut log = journal(&path);
@@ -1257,8 +1264,9 @@ mod tests {
         })
         .unwrap();
         if edited {
-            let messages = vec![Entry::Keep(0)];
+            let messages = vec![Entry::Keep(log.history.sources[0])];
             log.append(Record::Edit {
+                kind: lh_core::record::EditKind::Manual,
                 messages,
                 frame: None,
             })
@@ -1287,9 +1295,13 @@ mod tests {
             tool_call_id: "original".into(),
             parent_bytes: parent.bytes(),
         };
-        let messages = vec![Entry::Keep(0), Entry::Keep(1)];
+        let messages = vec![
+            Entry::Keep(parent.history.sources[0]),
+            Entry::Keep(parent.history.sources[1]),
+        ];
         parent
             .append(Record::Edit {
+                kind: lh_core::record::EditKind::Manual,
                 messages,
                 frame: None,
             })
@@ -1477,22 +1489,26 @@ mod tests {
             (revision, log.bytes()),
             "the appended prompt moved the count, not the order"
         );
-        let messages = vec![Entry::Keep(0), Entry::Keep(1)];
+        let messages = vec![
+            Entry::Keep(log.history.sources[0]),
+            Entry::Keep(log.history.sources[1]),
+        ];
         log.append(Record::Edit {
+            kind: lh_core::record::EditKind::Manual,
             frame: None,
             messages,
         })
         .unwrap();
         assert_eq!(log.history.prompts, [1]);
         let current = [log.history.epoch, log.history.order];
-        let last = paged(page(&log, current, 1, 1));
-        assert_eq!((last.first, last.next, last.total), (0, None, 1));
+        let last = paged(page(&log, current, 258, 1));
+        assert_eq!((last.first, last.next, last.total), (257, None, 258));
         assert_eq!(last.labels, ["prompt-000"]);
     }
     #[test]
     fn owner_frame_preview_settlement_and_edit_share_one_validated_fold() {
         use lh_core::wire::Effort;
-        use lh_host::client::{Edit, FrameDraft, Reframe};
+        use lh_host::client::{Edit, EditEntry as Entry, FrameDraft, Reframe};
         let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("session");
         let mut log = journal(&path);
@@ -1517,7 +1533,7 @@ mod tests {
         drop(log);
         let owner = opened(&path, tmp.path());
         let first = facts(&owner);
-        assert_eq!(first.prompts, 1);
+        assert_eq!(first.prompts, 2);
         assert_eq!(owner.resident_facts().loaded_bytes, initial_end);
         let replaced = "explicitly replaced instructions";
         frame.effort = Some(Effort::Low);
@@ -1604,7 +1620,8 @@ mod tests {
             "one atomic record, not adjacent Edit and Frame"
         );
         assert!(
-            matches!(&records[0].1, Record::Edit { frame: Some(frame), messages } if frame.instructions == atomic && messages.len() == 4)
+            matches!(&records[0].1, Record::Edit { kind: lh_core::record::EditKind::Manual,
+frame: Some(frame), messages } if frame.instructions == atomic && messages.len() == 4)
         );
         let read = Read::Message {
             revision,
@@ -1912,8 +1929,12 @@ mod tests {
         };
         // Another view's rewind replaces the display this window was built on.
         log.append(Record::Edit {
+            kind: lh_core::record::EditKind::Manual,
             frame: None,
-            messages: vec![Entry::Keep(0), Entry::Keep(1)],
+            messages: vec![
+                Entry::Keep(log.history.sources[0]),
+                Entry::Keep(log.history.sources[1]),
+            ],
         })
         .unwrap();
         let now = match read(&log, Read::Facts).unwrap() {

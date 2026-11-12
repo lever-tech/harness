@@ -3910,6 +3910,7 @@ mod tests {
     /// The user adds `shot.png` from the working directory in the editor,
     /// under a block `look` of their own, and the view follows the edit.
     fn look(ui: &mut Ui<'_>) -> Media {
+        use lh_host::client::EditEntry as Entry;
         let history = session::history(&ui.path, &cancel::CANCELLED).unwrap();
         let (cwd, kinds) = (&ui.state.host.cwd, &ui.cfg.profile.media);
         let media = attach("shot.png", cwd, kinds, &ui.path).unwrap();

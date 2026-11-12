@@ -905,6 +905,7 @@ mod tests {
         append(
             &mut bytes,
             Record::Edit {
+                kind: lh_core::record::EditKind::Manual,
                 frame: None,
                 messages,
             },
