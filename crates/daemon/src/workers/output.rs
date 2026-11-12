@@ -32,7 +32,7 @@ pub(super) fn addresses(
         let read = Mail::Read {
             from,
             limit: 4,
-            reply,
+            reply: reply.into(),
         };
         if back.mail(read).is_err() {
             return Err(Error::new("SessionClosed"));

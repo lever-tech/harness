@@ -107,7 +107,7 @@ pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8
     file::fill(&mut identity)?;
     let client = lh_core::digest::hex(&identity);
     let (subscriber, events) = mpsc::sync_channel(256);
-    running.mail(Mail::Subscribe(subscriber))?;
+    running.mail(Mail::Subscribe(subscriber.into()))?;
     running.mail(Mail::Input(Input::Prompt {
         client,
         key: 1,
