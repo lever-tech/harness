@@ -69,7 +69,11 @@ pub struct Config {
 
 pub enum Input {
     /// Summarize an idle session, optionally emphasizing the user’s focus.
-    Compact { focus: Option<String> },
+    Compact {
+        client: String,
+        key: u64,
+        focus: Option<String>,
+    },
     /// A client or a parent sends a prompt. `key` is the sender's own number
     /// for it: the same one twice is taken once.
     Prompt {
@@ -179,8 +183,6 @@ pub enum Effect {
     /// The machine met a state it cannot explain and takes no more input.
     /// The log is whole up to the last `Append`.
     Fault(Error),
-    /// An unkeyed control was not accepted.
-    Rejected(Error),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -345,7 +347,7 @@ impl Machine {
 
     fn dispatch(&mut self, input: Input, now: Now) -> Result<()> {
         match input {
-            Input::Compact { focus } => self.manual_compact(focus, now),
+            Input::Compact { client, key, focus } => self.manual_compact(client, key, focus, now),
             Input::Prompt {
                 client,
                 key,

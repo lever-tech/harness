@@ -81,6 +81,7 @@ fn config() -> Config {
         policy: serde_json::from_value(json!({})).unwrap(),
         command_timeout_s: 60,
         retry: Budget::default(),
+        ..Config::default()
     }
 }
 

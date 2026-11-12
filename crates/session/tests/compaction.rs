@@ -229,6 +229,8 @@ fn irreducible_overflow_never_repeats_identical_input() {
 fn manual_compaction_is_a_standalone_turn_and_focus_augments_the_prompt() {
     let mut session = Session::resumed(auto(), history());
     session.feed(Input::Compact {
+        client: CLIENT.into(),
+        key: 7,
         focus: Some("retain paths".into()),
     });
     let (id, request) = session.request_body();
@@ -240,9 +242,13 @@ fn manual_compaction_is_a_standalone_turn_and_focus_augments_the_prompt() {
     assert_eq!(outcome(&session), Outcome::Completed);
     assert!(!session.has(|effect| matches!(effect, Effect::Request { .. })));
     assert_eq!(edits(&session), 1);
-    session.feed(Input::Compact { focus: None });
+    session.feed(Input::Compact {
+        client: CLIENT.into(),
+        key: 7,
+        focus: None,
+    });
     assert!(session.has(
-        |effect| matches!(effect, Effect::Rejected(error) if error.name() == "NothingToCompact")
+        |effect| matches!(effect, Effect::Refused { client, key: 7, error } if client == CLIENT && error.name() == "NothingToCompact")
     ));
 }
 
@@ -250,10 +256,14 @@ fn manual_compaction_is_a_standalone_turn_and_focus_augments_the_prompt() {
 fn manual_busy_is_unkeyed_and_stop_cancels_without_mutation() {
     let mut session = Session::new(compact_config());
     session.prompt("task");
-    session.feed(Input::Compact { focus: None });
+    session.feed(Input::Compact {
+        client: CLIENT.into(),
+        key: 7,
+        focus: None,
+    });
     assert!(
         session.has(
-            |effect| matches!(effect, Effect::Rejected(error) if error.name() == "SessionBusy")
+            |effect| matches!(effect, Effect::Refused { client, key: 7, error } if client == CLIENT && error.name() == "SessionBusy")
         )
     );
     session.feed(Input::Stop);
@@ -293,11 +303,17 @@ fn transient_summary_failure_uses_shared_backoff_and_stop() {
 fn manual_failure_and_prompt_limits_are_bounded() {
     let mut session = Session::resumed(auto(), history());
     session.feed(Input::Compact {
+        client: CLIENT.into(),
+        key: 7,
         focus: Some("x".repeat(PROMPT_LIMIT)),
     });
     assert_eq!(outcome(&session), Outcome::Failed);
     assert!(!session.has(|effect| matches!(effect, Effect::Request { .. })));
-    session.feed(Input::Compact { focus: None });
+    session.feed(Input::Compact {
+        client: CLIENT.into(),
+        key: 7,
+        focus: None,
+    });
     session.reply(failed(Error::EMPTY_RESPONSE, 200));
     // Empty responses are transient; stop the bounded shared retry.
     session.feed(Input::Stop);
@@ -321,7 +337,11 @@ fn summary_usage_does_not_replace_the_context_measurement_and_frame_clears_it() 
         session.machine.state().measured().unwrap().prompt_tokens,
         123
     );
-    session.feed(Input::Compact { focus: None });
+    session.feed(Input::Compact {
+        client: CLIENT.into(),
+        key: 7,
+        focus: None,
+    });
     let mut summary = failed("HttpStatus", 400);
     summary.usage = Some(
         serde_json::from_value(json!({
@@ -373,4 +393,32 @@ fn a_prompt_during_a_summary_stays_queued_and_stale_replies_are_ignored() {
     send(&mut session, next, answer("updated summary"));
     assert_eq!(session.request_body().1.purpose, Purpose::Reply);
     assert_eq!(session.machine.state().queue().len(), 0);
+}
+
+#[test]
+fn compact_refusals_echo_the_sender_without_logging_or_deduplication() {
+    let mut session = Session::new(auto());
+    let before = session.log.len();
+
+    for _ in 0..2 {
+        session.feed(Input::Compact {
+            client: "control sender".into(),
+            key: 99,
+            focus: None,
+        });
+    }
+
+    let refusals = session
+        .effects
+        .iter()
+        .filter(|effect| {
+            matches!(effect,
+                Effect::Refused { client, key: 99, error }
+                    if client == "control sender" && error.name() == "NothingToCompact"
+            )
+        })
+        .count();
+    assert_eq!(refusals, 2);
+    assert_eq!(session.log.len(), before);
+    assert!(!session.machine.state().taken("control sender", 99));
 }
