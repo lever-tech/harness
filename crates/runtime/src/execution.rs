@@ -261,14 +261,13 @@ pub(crate) fn run(
             .and_then(Path::parent)
             .or_else(|| path.parent())
             .unwrap_or(path);
-        let mut writer = host.writer(path, flag);
         crate::diagnostics::report(
-            writer.as_mut().map_err(|error| error.clone()),
+            Err(Error::new("DiagnosticNoWriter")),
             root,
             start.live.as_ref(),
             error,
             clock,
-            &mut |event, _| (channels.emit)(event),
+            &mut |_, _| Ok(()),
         )
     });
     let _ = done_at;
@@ -1024,7 +1023,9 @@ mod tests {
         let (result, faulted, warnings, seen) = planted(tmp.path(), "done");
         assert_eq!(result.unwrap(), Outcome::Completed);
         assert!(faulted, "the owner starts nothing after this turn");
-        assert_eq!(warnings, [format!("{LOG_FAILED}: IoError")]);
+        assert!(warnings.is_empty());
+        let evidence = std::fs::read_to_string(tmp.path().join("diagnostics.jsonl")).unwrap();
+        assert!(evidence.contains("IoError"), "{evidence}");
         assert_eq!(seen, 0, "an unsynced Done is no completion boundary");
     }
 
@@ -1047,7 +1048,9 @@ mod tests {
         let (result, faulted, warnings, seen) = planted(tmp.path(), "warm");
         assert_eq!(result.unwrap(), Outcome::Completed);
         assert!(faulted);
-        assert_eq!(warnings, [format!("{LOG_FAILED}: IoError")]);
+        assert!(warnings.is_empty());
+        let evidence = std::fs::read_to_string(tmp.path().join("diagnostics.jsonl")).unwrap();
+        assert!(evidence.contains("IoError"), "{evidence}");
         assert_eq!(seen, 0);
         // Nothing follows the faulted refresh, not even the Done.
         let session = tmp.path().join("session");
@@ -1091,7 +1094,9 @@ mod tests {
         assert_eq!(result.unwrap_err().name(), "IoError");
         assert!(sink.faulted);
         drop(sink);
-        assert_eq!(warnings, [format!("{LOG_FAILED}: IoError")]);
+        assert!(warnings.is_empty());
+        let evidence = std::fs::read_to_string(tmp.path().join("diagnostics.jsonl")).unwrap();
+        assert!(evidence.contains("IoError"), "{evidence}");
         assert!(
             !counter.exists(),
             "the call ran before its decision was durable"

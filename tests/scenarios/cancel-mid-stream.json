@@ -26,6 +26,7 @@
     "accepted",
     "started",
     "message:user",
+    "diagnostic",
     "attempt:Cancelled",
     "done:Cancelled"
   ]

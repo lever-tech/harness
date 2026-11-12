@@ -26,8 +26,12 @@ pub struct Error {
     at: &'static Location<'static>,
     /// Most errors carry none, and allocate nothing. Boxed for a thin
     /// pointer: every `Result` carries this field.
-    #[allow(clippy::box_collection)]
-    facts: Option<Box<Vec<Fact>>>,
+    facts: Option<Box<Context>>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Context {
+    facts: Vec<Fact>,
     diagnosed: bool,
 }
 
@@ -72,16 +76,15 @@ impl Error {
             name,
             at: Location::caller(),
             facts: None,
-            diagnosed: false,
         }
     }
 
     pub fn diagnosed(&self) -> bool {
-        self.diagnosed
+        self.facts.as_ref().is_some_and(|context| context.diagnosed)
     }
 
     pub fn mark_diagnosed(mut self) -> Self {
-        self.diagnosed = true;
+        self.facts.get_or_insert_default().diagnosed = true;
         self
     }
 
@@ -94,13 +97,13 @@ impl Error {
     }
 
     pub fn facts(&self) -> &[Fact] {
-        self.facts.as_deref().map_or(&[], Vec::as_slice)
+        self.facts.as_deref().map_or(&[], |context| &context.facts)
     }
 
     /// The error with `fact`, unless it has it: a cause passed up
     /// through two layers that both know the path names it once.
     pub fn with(mut self, fact: Fact) -> Self {
-        let facts = self.facts.get_or_insert_default();
+        let facts = &mut self.facts.get_or_insert_default().facts;
         if !facts.contains(&fact) && facts.len() < 16 {
             facts.push(fact);
         }

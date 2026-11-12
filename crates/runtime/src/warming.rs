@@ -27,7 +27,7 @@ pub(crate) struct Lane {
 struct Job {
     flag: Arc<Flag>,
     handle: JoinHandle<()>,
-    result: Receiver<(Option<(Warm, bool)>, Option<Error>)>,
+    result: Receiver<lh_host::warm::Outcome>,
 }
 struct Inner {
     lane: policy::Lane,
@@ -57,9 +57,9 @@ impl Inner {
             self.connection = None;
         }
     }
-    fn collect(&mut self, result: &Receiver<(Option<(Warm, bool)>, Option<Error>)>) {
+    fn collect(&mut self, result: &Receiver<lh_host::warm::Outcome>) {
         match result.try_recv() {
-            Ok((billing, error)) => {
+            Ok(lh_host::warm::Outcome { billing, error }) => {
                 if let Some(error) = error {
                     self.failures.push(error);
                 }

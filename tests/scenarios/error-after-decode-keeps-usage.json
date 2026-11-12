@@ -14,8 +14,7 @@
       ]
     },
     {
-      "raw": "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-1\",\"type\":\"function\",\"function\":{\"name\":\"shell\",\"arguments\":\"{\\\"command\\\":\\\"printf x >> counter\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":2,\"total_tokens\":9}}\n\ndata: [DONE]\n\n",
-      "times": 5
+      "raw": "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-1\",\"type\":\"function\",\"function\":{\"name\":\"shell\",\"arguments\":\"{\\\"command\\\":\\\"printf x >> counter\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":2,\"total_tokens\":9}}\n\ndata: [DONE]\n\n"
     }
   ],
   "steps": [
@@ -24,8 +23,8 @@
       "exit": 1
     }
   ],
-  "requests": 6,
-  "usage": 35,
+  "requests": 2,
+  "usage": 7,
   "records": [
     "session",
     "frame",
@@ -37,10 +36,7 @@
     "message:assistant",
     "policy:allow",
     "message:tool",
-    "attempt:DuplicateToolCall",
-    "attempt:DuplicateToolCall",
-    "attempt:DuplicateToolCall",
-    "attempt:DuplicateToolCall",
+    "diagnostic",
     "attempt:DuplicateToolCall",
     "done:DuplicateToolCall"
   ]

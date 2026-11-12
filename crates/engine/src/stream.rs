@@ -151,13 +151,21 @@ fn decode<D: Decode + Default>(reply: &mut dyn Reply, started: Moment) -> Exchan
                 .as_ref()
                 .map(lh_core::diagnostic::Provider::parse)
                 .unwrap_or_default();
-            let lower = provider.message.as_deref().unwrap_or_default().to_ascii_lowercase();
+            let lower = provider
+                .message
+                .as_deref()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
             let overflow = matches!(status, 400 | 413 | 422)
                 && lower.contains("context")
-                && ["length", "window", "exceed", "too long"].iter().any(|word| lower.contains(word));
+                && ["length", "window", "exceed", "too long"]
+                    .iter()
+                    .any(|word| lower.contains(word));
             let error = if overflow {
                 Error::new("ContextTooLarge").with(Fact::Status(status))
-            } else { error };
+            } else {
+                error
+            };
             provider.status = status;
             provider.request_id = head.request_id.clone().or(provider.request_id);
             Err(reply.provider_error(error, provider))
