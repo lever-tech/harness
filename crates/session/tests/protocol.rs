@@ -1,0 +1,213 @@
+//! What goes over a connection reads back as it was sent, in a form that
+//! is written down here so that it does not change by accident.
+use lh_core::{
+    policy::Approval,
+    status::{Phase, Status},
+    usage::UsageTotal,
+};
+use lh_session::{
+    machine::{Delta, Live},
+    protocol::{Down, Event, Glance, Up, VERSION},
+    record::{Outcome, Record},
+    roster::{Brief, Ended},
+};
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::{Value, from_value, json, to_value};
+use std::sync::Arc;
+
+/// The JSON of `value`, which reads back to a value that writes the same.
+fn written<T: Serialize + DeserializeOwned>(value: &T) -> Value {
+    let json = to_value(value).unwrap();
+    let back: T = from_value(json.clone()).unwrap();
+
+    assert_eq!(to_value(&back).unwrap(), json);
+    json
+}
+
+#[test]
+fn every_message_up_reads_back_as_it_was() {
+    let session = || "abcd1234/review".to_owned();
+
+    let ups = [
+        Up::Hello {
+            version: VERSION,
+            client: "00000000000000aa".into(),
+        },
+        Up::Watch,
+        Up::Create {
+            tag: 1,
+            profile: "default".into(),
+        },
+        Up::Subscribe { session: session() },
+        Up::Leave { session: session() },
+        Up::Read {
+            tag: 2,
+            session: session(),
+            from: 40,
+            limit: 64,
+        },
+        Up::Prompt {
+            session: session(),
+            key: 3,
+            text: "hi".into(),
+        },
+        Up::Withdraw {
+            session: session(),
+            inputs: vec![4, 5],
+        },
+        Up::Stop { session: session() },
+        Up::Answer {
+            session: session(),
+            call: "call-1".into(),
+            approval: Approval::AllowOnce,
+        },
+        Up::Compact {
+            session: session(),
+            key: 6,
+            focus: None,
+        },
+        Up::Seen {
+            session: session(),
+            seq: 77,
+        },
+    ];
+
+    for up in &ups {
+        let back: Up = from_value(written(up)).unwrap();
+        assert_eq!(&back, up);
+    }
+
+    assert_eq!(to_value(&ups[1]).unwrap(), json!({"type": "watch"}));
+    assert_eq!(
+        to_value(&ups[6]).unwrap(),
+        json!({"type": "prompt", "session": "abcd1234/review", "key": 3, "text": "hi"})
+    );
+    assert_eq!(
+        to_value(&ups[9]).unwrap(),
+        json!({"type": "answer", "session": "abcd1234/review", "call": "call-1",
+               "approval": "allow_once"})
+    );
+
+    let more = json!({"type": "stop", "session": "a", "force": true});
+    assert!(from_value::<Up>(more).is_err());
+}
+
+#[test]
+fn every_message_down_reads_back_as_it_was() {
+    let started = json!({"type": "started", "turn": 1, "at_ms": 2});
+    let record: Arc<Record> = Arc::new(from_value(started.clone()).unwrap());
+
+    let status = Status {
+        run: 1,
+        phase: Phase::Thinking,
+        phase_elapsed_ms: 10,
+        turn_started_unix_ms: 1_700_000_000_000,
+        turn_elapsed_ms: 20,
+        attempt: 1,
+        retry: None,
+        call: None,
+    };
+
+    let events = [
+        Event::Head {
+            next: 9,
+            glance: Box::new(Glance::default()),
+            status: Some(status.clone()),
+        },
+        Event::Record {
+            seq: 9,
+            record: record.clone(),
+        },
+        Event::Live(Live::Delta(Delta::Reasoning("hm".into()))),
+        Event::Live(Live::Delta(Delta::Text("hi".into()))),
+        Event::Live(Live::Delta(Delta::Call)),
+        Event::Live(Live::Dropped),
+        Event::Live(Live::Asked {
+            call: "call-1".into(),
+            why: "rm".into(),
+        }),
+        Event::Status(None),
+        Event::Status(Some(status)),
+        Event::Refused {
+            client: "00000000000000aa".into(),
+            key: 3,
+            error: "QueueFull".into(),
+        },
+        Event::Fault("IoError".into()),
+    ];
+
+    let brief = Brief {
+        id: "abcd1234".into(),
+        name: Some("fix".into()),
+        profile: "default".into(),
+        model: "m".into(),
+        turns: 2,
+        usage: UsageTotal::default(),
+        active_ms: 5,
+        phase: None,
+        ended: Some(Ended {
+            seq: 30,
+            outcome: Outcome::Completed,
+            error: None,
+        }),
+        seen: None,
+        fault: None,
+    };
+
+    let mut downs = vec![
+        Down::Hello { version: VERSION },
+        Down::Briefs {
+            briefs: vec![brief],
+        },
+        Down::Created {
+            tag: 1,
+            session: "abcd1234".into(),
+        },
+        Down::Failed {
+            tag: 2,
+            error: "UnknownSession".into(),
+        },
+        Down::Page {
+            tag: 2,
+            session: "abcd1234".into(),
+            from: 9,
+            records: vec![record],
+        },
+    ];
+    downs.extend(events.map(|event| Down::Event {
+        session: "abcd1234".into(),
+        event,
+    }));
+
+    let written: Vec<Value> = downs.iter().map(written).collect();
+
+    assert_eq!(
+        written[4],
+        json!({"type": "page", "tag": 2, "session": "abcd1234", "from": 9, "records": [started]})
+    );
+    assert_eq!(
+        written[6],
+        json!({"type": "event", "session": "abcd1234",
+               "event": {"type": "record", "data": {"seq": 9, "record": started}}})
+    );
+    assert_eq!(
+        written[8]["event"],
+        json!({"type": "live", "data": {"type": "delta", "data": {"type": "text", "text": "hi"}}})
+    );
+    assert_eq!(
+        written[9]["event"],
+        json!({"type": "live", "data": {"type": "delta", "data": {"type": "call"}}})
+    );
+    assert_eq!(
+        written[10]["event"],
+        json!({"type": "live", "data": {"type": "dropped"}})
+    );
+    assert_eq!(
+        written[12]["event"],
+        json!({"type": "status", "data": null})
+    );
+    assert_eq!(
+        written[15]["event"],
+        json!({"type": "fault", "data": "IoError"})
+    );
+}

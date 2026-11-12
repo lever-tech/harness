@@ -8,17 +8,129 @@ use crate::{
     history::History,
     machine::{Delta, Live},
     record::{Accepted, Record, Seq},
+    roster::Brief,
 };
 use lh_core::{
     conversation::Role,
+    policy::Approval,
     status::{Phase, Status},
     usage::{Usage, UsageTotal},
     wire::Effort,
 };
+use serde::{Deserialize, Serialize};
 use std::{collections::VecDeque, sync::Arc};
 
+/// The version of what goes over a connection: `Up`, `Down` and all they
+/// hold. Owner and client must agree on it.
+pub const VERSION: u32 = 1;
+
+/// What a client sends up to the owner of the sessions, over one
+/// connection. Nothing is answered unless it says so: what a client asked
+/// for shows in the events that come down.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Up {
+    /// The first message. `client` is sixteen hex digits the client made
+    /// up: who its prompts are from, with their keys. Not all zeros, which
+    /// is a parent session.
+    Hello {
+        version: u32,
+        client: String,
+    },
+    /// List the sessions: all that are known, then each when it changes.
+    Watch,
+    /// A new session. `Created` or `Failed` answers by `tag`.
+    Create {
+        tag: u64,
+        profile: String,
+    },
+    /// Follow a session from its head on.
+    Subscribe {
+        session: String,
+    },
+    /// Stop following it.
+    Leave {
+        session: String,
+    },
+    /// Records `from..from + limit`. `Page` or `Failed` answers.
+    Read {
+        tag: u64,
+        session: String,
+        from: Seq,
+        limit: usize,
+    },
+    /// `key` is the client's own number for the prompt, and only grows:
+    /// the same one twice is taken once.
+    Prompt {
+        session: String,
+        key: u64,
+        text: String,
+    },
+    /// Take queued prompts back.
+    Withdraw {
+        session: String,
+        inputs: Vec<u64>,
+    },
+    Stop {
+        session: String,
+    },
+    /// The answer to the question about `call`.
+    Answer {
+        session: String,
+        call: String,
+        approval: Approval,
+    },
+    /// Summarize the context now.
+    Compact {
+        session: String,
+        key: u64,
+        focus: Option<String>,
+    },
+    /// The end of a turn, the `done` record `seq`, was looked at.
+    Seen {
+        session: String,
+        seq: Seq,
+    },
+}
+
+/// What comes down to a client.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Down {
+    /// The answer to `Hello`. A client of another version leaves.
+    Hello {
+        version: u32,
+    },
+    /// Sessions that are new to the list, or changed.
+    Briefs {
+        briefs: Vec<Brief>,
+    },
+    Created {
+        tag: u64,
+        session: String,
+    },
+    /// What was asked with `tag` could not be done.
+    Failed {
+        tag: u64,
+        error: String,
+    },
+    /// Something happened in a session the client follows.
+    Event {
+        session: String,
+        event: Event,
+    },
+    /// Records of a session, from `from` on.
+    Page {
+        tag: u64,
+        session: String,
+        from: Seq,
+        records: Vec<Arc<Record>>,
+    },
+}
+
 /// What a view is told.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum Event {
     /// Where a subscription begins: records from `next` on will follow, and
     /// `glance` is the session as of the record before.
@@ -46,7 +158,7 @@ pub enum Event {
 
 /// A session at a glance: what a view shows of it besides its history, and
 /// cannot work out from a window of the log.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct Glance {
     pub name: Option<String>,
     pub profile: String,
