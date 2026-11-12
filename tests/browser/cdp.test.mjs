@@ -33,3 +33,16 @@ test("CDP pending and outbound bounds refuse before writing, and exit rejects al
   assert.ok((await settled).every(reply => reply.status === "rejected"));
   await assert.rejects(engine.call("Page.enable"), /BrowserExit/);
 });
+
+
+test("a failed browser spawn settles shutdown even without an exit event", async () => {
+  const child = new EventEmitter();
+  child.stderr = new PassThrough();
+  child.stdio = [null, null, child.stderr, new PassThrough(), new PassThrough()];
+  child.kill = () => false;
+  const engine = browser("fixture", "profile", () => child);
+  const reply = engine.call("Page.enable");
+  child.emit("error", new Error("FixtureSpawnFailed"));
+  await assert.rejects(reply, /FixtureSpawnFailed/);
+  await engine.close();
+});

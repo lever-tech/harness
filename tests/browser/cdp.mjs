@@ -41,11 +41,16 @@ export function browser(executable, profile, launch = spawn) {
   child.stderr.on("data", chunk => {
     diagnostic = (diagnostic + chunk.toString("utf8")).slice(-8192);
   });
-  child.on("error", fail);
-  const exited = new Promise(resolve => child.on("exit", (code, signal) => {
-    fail(new Error(`BrowserExit ${code ?? signal}: ${diagnostic}`));
-    resolve();
-  }));
+  const exited = new Promise(resolve => {
+    child.once("error", error => {
+      fail(error);
+      resolve();
+    });
+    child.once("exit", (code, signal) => {
+      fail(new Error(`BrowserExit ${code ?? signal}: ${diagnostic}`));
+      resolve();
+    });
+  });
   child.stdio[4].on("data", chunk => {
     try {
       decoder.accept(chunk, message => {
