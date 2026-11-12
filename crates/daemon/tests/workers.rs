@@ -450,7 +450,16 @@ fn unimplemented_tools_answer_unsupported() {
     for request in requests {
         let id = request.call().to_owned();
         let back = session.actor.handle();
-        session.actor.workers().run(request, back);
+        session.actor.workers().run(
+            lh_session::machine::AddressedCall {
+                request,
+                addresses: lh_session::fold::Addresses {
+                    number: 0,
+                    load: None,
+                },
+            },
+            back,
+        );
         let Mail::Input(Input::Ran { call, ran }) = session.receive() else {
             panic!()
         };

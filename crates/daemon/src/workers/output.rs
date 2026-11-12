@@ -1,82 +1,15 @@
-//! Artifact addressing and the executor's common non-streaming result envelope.
+//! Resolved input files and the executor's common non-streaming result envelope.
 use super::Settings;
-use crate::actor::{Handle, Mail};
 use lh_core::{
-    conversation::{self, Message, Role, Status},
-    error::{Error, Result},
+    conversation::{self, Message, Status},
+    error::{Error, Fact, Result},
     time::Moment,
 };
 use lh_host::{
-    cancel::{self, Flag},
     executor,
     file::{self, Directory, Open},
 };
-use lh_session::record::Record;
-use std::{os::unix::process::ExitStatusExt, process::ExitStatus, sync::mpsc, time::Duration};
-
-/// Resolves the call ordinal and a prior saved output from authoritative records.
-pub(super) fn addresses(
-    back: &Handle,
-    id: &str,
-    name: Option<&str>,
-    flag: &Flag,
-) -> Result<(usize, Option<String>)> {
-    let mut from = 0;
-    let mut number = 0;
-    let mut target = None;
-    let mut candidate = None;
-    let mut load = None;
-    loop {
-        cancel::check(flag)?;
-        let (reply, records) = mpsc::channel();
-        let read = Mail::Read {
-            from,
-            limit: 4,
-            reply: reply.into(),
-        };
-        if back.mail(read).is_err() {
-            return Err(Error::new("SessionClosed"));
-        }
-        let records = records
-            .recv_timeout(Duration::from_secs(5))
-            .map_err(|_| Error::new("ActorTimeout"))??;
-        if records.is_empty() {
-            return target
-                .map(|number| (number, load))
-                .ok_or(Error::new("UnknownCall"));
-        }
-        from += records.len() as u64;
-        for record in records {
-            let Record::Message { message, .. } = record else {
-                continue;
-            };
-            if message.role == Role::Assistant {
-                for declared in &message.tool_calls {
-                    if declared.id == id {
-                        target = Some(number);
-                    }
-                    if let Some(name) = name.filter(|_| target.is_none()) {
-                        let store = declared.store();
-                        if name == number.to_string() || store.as_deref() == Some(name) {
-                            candidate = Some(declared.id.clone());
-                            load = None;
-                        }
-                    }
-                    number += 1;
-                }
-            }
-            if message.role == Role::Tool && message.tool_call_id.as_ref() == candidate.as_ref() {
-                load = message.result.and_then(|result| result.artifact);
-            }
-        }
-        if let Some(number) = target {
-            let mounted = name.is_some_and(|name| conversation::mounted(name).is_some());
-            if name.is_none() || mounted || candidate.is_none() || load.is_some() {
-                return Ok((number, load));
-            }
-        }
-    }
-}
+use std::{os::unix::process::ExitStatusExt, process::ExitStatus};
 
 /// Saves an asynchronous tool's answer with the shell's limits, store and truncation path.
 pub(super) fn text(
@@ -106,4 +39,37 @@ pub(super) fn text(
         None,
     );
     Ok(Message::tool(id, result, text))
+}
+
+/// Opens only a fold-resolved output/attachment or a readable mounted file.
+pub(super) fn input(
+    settings: &Settings,
+    dir: &Directory,
+    name: Option<&str>,
+    artifact: Option<&str>,
+) -> Result<Option<std::fs::File>> {
+    let Some(name) = name else {
+        return Ok(None);
+    };
+    let unreadable =
+        |error: Error| error.with(Fact::Reason(format!("load {name:?} cannot be read")));
+    if let Some((mount, path)) = conversation::mounted(name) {
+        let root = settings
+            .config
+            .file
+            .mounts
+            .get(mount)
+            .filter(|mount| mount.model == lh_config::layer::ModelAccess::Read)
+            .ok_or_else(|| {
+                Error::new("UnknownMount")
+                    .with(Fact::Reason(format!("no mount is named {mount:?}")))
+            })?;
+        return file::regular(&root.dir.join(path))
+            .map(Some)
+            .map_err(unreadable);
+    }
+    let artifact = artifact.ok_or_else(|| {
+        Error::new("UnknownLoad").with(Fact::Reason(format!("nothing to load is named {name:?}")))
+    })?;
+    dir.file(artifact, Open::Read).map(Some).map_err(unreadable)
 }

@@ -70,11 +70,17 @@
 - Foundation edits only: actor.rs adds resume and open delegates; registry.rs exports scan;
   agents.rs unchanged. No session/view edits. Also updated lh/tests/worker.rs for the new FD contract.
 ## Remaining gaps and proposals
-- Agent send with load deliberately returns a clear tool error until resolved input addresses land.
-  Shell and agent ordinals still page the actor log; no session state is cached in workers.
+- R6 resolves the former addressed-call gap: shell and agent receive frozen numbers/load files;
+  agent sends append loaded text within PROMPT_LIMIT, with no worker log paging.
 - Agent waits hold only a registry callback, not an effect-slot thread or an artifact descriptor;
-  the short preparation thread exists solely for current mailbox-based ordinal resolution.
+  the short preparation thread performs bounded input loading before handing off its callback.
 - Proposed foundation change: Report::read should fold a bounded record stream rather than retain
   the entire log; cold scan uses that API unchanged. Registry mailbox/wait/held-mail budgets remain open.
 - Idle retirement is not a hard limit on busy sessions; descriptor raising is capacity, not admission.
   MCP/media/renewal/warming, transactional settings changes and total history-scan bounds remain deferred.
+
+
+# K3r: addressed calls, streaming reports and MCP
+- R6: Effect::Run and Workers::run carry AddressedCall; batch resolves it from its own fold.
+  Deleted worker log paging. Shell/agent load uses only resolved files or readable mounts.
+  Same-batch store→agent load and both worker/registry prompt-size refusals are tested offline.

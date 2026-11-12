@@ -159,7 +159,7 @@ fn authored_outputs_and_attachments_resolve_without_execution_ordinals() {
             _ => None,
         })
         .unwrap();
-    let addressed = request.addressed(session.machine.state()).unwrap();
+    let addressed = request;
     assert_eq!(addressed.addresses.number, 3);
     assert_eq!(addressed.addresses.load.as_deref(), Some("tool-0.bin"));
     let replayed = State::replay(&session.log).unwrap();

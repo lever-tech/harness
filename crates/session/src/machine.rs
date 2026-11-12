@@ -178,7 +178,7 @@ pub enum Effect {
         input: Value,
     },
     /// Run an approved call.
-    Run(Box<ToolRequest>),
+    Run(Box<AddressedCall>),
     /// Stop a running call; its `Ran` still comes.
     Kill { call: String },
     /// Tell the views something no record holds.
@@ -216,8 +216,7 @@ pub enum ToolRequest {
     Agent(AgentCall),
 }
 
-/// A worker handoff with all log-derived facts resolved. The existing Run
-/// effect remains unchanged until the daemon can adopt this envelope.
+/// A worker handoff with all log-derived facts resolved by the machine.
 #[derive(Clone)]
 pub struct AddressedCall {
     pub request: ToolRequest,

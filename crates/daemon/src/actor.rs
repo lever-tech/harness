@@ -18,7 +18,7 @@ use lh_core::{
 use lh_host::file::Directory;
 use lh_session::{
     fold::State,
-    machine::{Config, Effect, Input, Live, Machine, Now, Request, ToolRequest},
+    machine::{AddressedCall, Config, Effect, Input, Live, Machine, Now, Request},
     protocol::{Event, Glance, Stream},
     record::{Record, Seq},
     roster::Ended,
@@ -39,7 +39,7 @@ pub trait Workers {
     fn request(&mut self, id: u64, request: Request, back: Handle);
     fn abort(&mut self, id: u64);
     fn consult(&mut self, call: String, program: Argv, input: Value, back: Handle);
-    fn run(&mut self, request: ToolRequest, back: Handle);
+    fn run(&mut self, call: AddressedCall, back: Handle);
     fn kill(&mut self, call: &str);
 }
 

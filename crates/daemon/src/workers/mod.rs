@@ -16,7 +16,7 @@ use crate::{
 };
 use lh_core::{argv::Argv, error::Error};
 use lh_host::{cancel::Flag, clock::Clock, config::Config};
-use lh_session::machine::{Input, Request, ToolRequest};
+use lh_session::machine::{AddressedCall, Input, Request, ToolRequest};
 use serde_json::Value;
 use std::{
     path::{Path, PathBuf},
@@ -118,7 +118,8 @@ impl Workers for Host {
     }
 
     /// Starts a shell or asynchronous child effect; MCP remains Unsupported.
-    fn run(&mut self, request: ToolRequest, back: Handle) {
+    fn run(&mut self, addressed: AddressedCall, back: Handle) {
+        let AddressedCall { request, addresses } = addressed;
         let call = request.call().to_owned();
         if let ToolRequest::Agent(request) = request {
             if !available(&mut self.agent) {
@@ -135,7 +136,7 @@ impl Workers for Host {
                 });
                 return;
             };
-            self.agent = agent::start(self.settings.clone(), registry, request, back);
+            self.agent = agent::start(self.settings.clone(), registry, request, addresses, back);
             return;
         }
         if !available(&mut self.effect) {
@@ -147,7 +148,7 @@ impl Workers for Host {
         }
         match request {
             ToolRequest::Shell(shell) => {
-                self.effect = shell::start(self.settings.clone(), shell, back);
+                self.effect = shell::start(self.settings.clone(), shell, addresses, back);
             }
             _ => {
                 back.send(Input::Ran {

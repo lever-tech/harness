@@ -295,7 +295,10 @@ impl Machine {
 
                     let label = request.label();
                     let phase = batch.phase();
-                    let request = Box::new(request);
+                    let addressed = request
+                        .addressed(&self.state)
+                        .ok_or(Error::new("UnknownCall"))?;
+                    let request = Box::new(addressed);
 
                     self.phase(now, phase, Some(&label));
                     self.effects.push(Effect::Run(request));

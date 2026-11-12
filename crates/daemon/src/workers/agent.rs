@@ -9,7 +9,10 @@ use lh_core::{
     error::Error,
 };
 use lh_host::cancel::{self, Flag};
-use lh_session::machine::{AgentCall, Input};
+use lh_session::{
+    fold::Addresses,
+    machine::{AgentCall, Input},
+};
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
@@ -51,11 +54,12 @@ impl Drop for Terminal {
     }
 }
 
-/// Uses a short preparation thread for paging; the returned callback owns the wait.
+/// Uses a short preparation thread for bounded input reads; the callback owns the wait.
 pub(super) fn start(
     settings: Arc<Settings>,
     registry: &Registry,
-    call: AgentCall,
+    mut call: AgentCall,
+    addresses: Addresses,
     back: Handle,
 ) -> Option<Job<String>> {
     let cancel = Arc::new(Flag::new(false));
@@ -77,14 +81,9 @@ pub(super) fn start(
         };
         let _ = catch_unwind(AssertUnwindSafe(|| {
             let started = settings.clock.moment();
-            let number = match output::addresses(&terminal.back, &terminal.call, None, &flag) {
-                Ok((number, _)) => number,
-                Err(error) => {
-                    terminal.send(Err(error.name().into()));
-                    return;
-                }
-            };
-            let ask = ask(&settings, &call);
+            let number = addresses.number;
+            let ask = loaded(&settings, &mut call, addresses.load.as_deref())
+                .and_then(|()| ask(&settings, &call));
             let store = call.arguments.store.clone();
             let reply: crate::registry::agents::Reply = Box::new(move |given| {
                 let result = catch_unwind(AssertUnwindSafe(|| {
@@ -149,11 +148,8 @@ fn ask(settings: &Settings, call: &AgentCall) -> std::result::Result<Ask, String
             name,
             profile,
             prompt,
-            load,
+            ..
         } => {
-            if load.is_some() {
-                return Err("agent send with load is not available until resolved input addresses are supplied".into());
-            }
             let profile = profile.as_deref().unwrap_or_default();
             let allowed = &settings.config.profile.agents;
             if !allowed.iter().any(|name| name == profile) {
@@ -180,6 +176,57 @@ fn ask(settings: &Settings, call: &AgentCall) -> std::result::Result<Ask, String
         }),
         AgentAction::Stop { name } => Ok(Ask::Stop { name: name.clone() }),
     }
+}
+
+/// Adds loaded text with the old two-newline separator, bounding metadata and the actual read.
+fn loaded(
+    settings: &Settings,
+    call: &mut AgentCall,
+    artifact: Option<&str>,
+) -> std::result::Result<(), String> {
+    use lh_core::conversation::PROMPT_LIMIT;
+    use lh_host::file::Directory;
+    use std::io::Read;
+
+    let AgentAction::Send {
+        prompt,
+        load: Some(load),
+        ..
+    } = &mut call.arguments.action
+    else {
+        return Ok(());
+    };
+    let dir = Directory::open(&settings.directory).map_err(|error| error.report(false))?;
+    let input = output::input(settings, &dir, Some(load), artifact)
+        .map_err(|error| error.report(false))?
+        .expect("load requested");
+    let over = || {
+        format!(
+            "load {load:?} makes the prompt over {} KiB",
+            PROMPT_LIMIT / 1024
+        )
+    };
+    let left = PROMPT_LIMIT
+        .checked_sub(prompt.len())
+        .and_then(|n| n.checked_sub(2))
+        .ok_or_else(over)?;
+    if input.metadata().map_err(|error| error.to_string())?.len() > left as u64 {
+        return Err(over());
+    }
+    let mut text = String::new();
+    input
+        .take(left as u64 + 1)
+        .read_to_string(&mut text)
+        .map_err(|_| format!("load {load:?} is not text"))?;
+    if text.len() > left {
+        return Err(over());
+    }
+    prompt.push_str("\n\n");
+    prompt.push_str(&text);
+    if !lh_core::text::valid(prompt, PROMPT_LIMIT) {
+        return Err(over());
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -1,6 +1,5 @@
 //! One shell call over the existing executor and artifact envelopes.
-//! Artifact addresses are resolved from bounded pages of the actor's log, never
-//! cached as a second session state. The machine does not yet supply them.
+//! The machine supplies immutable output and load addresses.
 use super::{Job, Settings};
 use crate::actor::Handle;
 use lh_core::{
@@ -13,7 +12,7 @@ use lh_host::{
     executor,
     file::{self, Directory, Open},
 };
-use lh_session::machine::Input;
+use lh_session::{fold::Addresses, machine::Input};
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
@@ -24,7 +23,12 @@ use std::{
 };
 
 /// Starts a supervised shell and sends one result after closing its artifacts.
-pub(super) fn start(settings: Arc<Settings>, call: ShellCall, back: Handle) -> Option<Job<String>> {
+pub(super) fn start(
+    settings: Arc<Settings>,
+    call: ShellCall,
+    addresses: Addresses,
+    back: Handle,
+) -> Option<Job<String>> {
     let cancel = Arc::new(Flag::new(false));
     let flag = cancel.clone();
     let completed = Arc::new(AtomicBool::new(false));
@@ -34,7 +38,7 @@ pub(super) fn start(settings: Arc<Settings>, call: ShellCall, back: Handle) -> O
     let reply = back.clone();
     let spawned = thread::Builder::new().name("shell".into()).spawn(move || {
         let ran = catch_unwind(AssertUnwindSafe(|| {
-            perform(&settings, &call, &flag, &reply)
+            perform(&settings, &call, addresses, &flag)
         }))
         .unwrap_or_else(|_| Err(Error::new("WorkerPanicked")))
         .map(Box::new)
@@ -59,36 +63,21 @@ pub(super) fn start(settings: Arc<Settings>, call: ShellCall, back: Handle) -> O
     }
 }
 
-/// Opens only a recorded artifact or a readable mount, never an arbitrary path.
-fn input(
-    settings: &Settings,
-    dir: &Directory,
-    call: &ShellCall,
-    artifact: Option<String>,
-) -> Result<Option<std::fs::File>> {
-    let Some(name) = &call.load else {
-        return Ok(None);
-    };
-    if let Some((mount, path)) = conversation::mounted(name) {
-        let root = settings
-            .config
-            .file
-            .mounts
-            .get(mount)
-            .filter(|mount| mount.model == lh_config::layer::ModelAccess::Read)
-            .ok_or(Error::new("UnknownMount"))?;
-        return file::regular(&root.dir.join(path)).map(Some);
-    }
-    let artifact = artifact.ok_or(Error::new("UnknownLoad"))?;
-    dir.file(&artifact, Open::Read).map(Some)
-}
-
 /// Uses exactly the old executor's capture, reporting, timeout and cancellation semantics.
-fn perform(settings: &Settings, call: &ShellCall, flag: &Flag, back: &Handle) -> Result<Message> {
-    let (number, load) =
-        super::output::addresses(back, &call.tool_call_id, call.load.as_deref(), flag)?;
+fn perform(
+    settings: &Settings,
+    call: &ShellCall,
+    addresses: Addresses,
+    flag: &Flag,
+) -> Result<Message> {
+    let number = addresses.number;
     let dir = Directory::open(&settings.directory)?;
-    let input = input(settings, &dir, call, load)?;
+    let input = super::output::input(
+        settings,
+        &dir,
+        call.load.as_deref(),
+        addresses.load.as_deref(),
+    )?;
     if call.view {
         return Err(Error::new("Unsupported"));
     }
