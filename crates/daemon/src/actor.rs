@@ -43,12 +43,34 @@ pub trait Workers {
     fn kill(&mut self, call: &str);
 }
 
+/// Where things go as they happen: a channel's sender, or whatever a
+/// connection does with them. It answers false when nobody is there any
+/// more, or is too far behind to go on, and is then dropped.
+pub struct Sink<T>(Box<dyn FnMut(T) -> bool + Send>);
+
+impl<T> Sink<T> {
+    pub fn new(send: impl FnMut(T) -> bool + Send + 'static) -> Self {
+        Self(Box::new(send))
+    }
+
+    pub fn send(&mut self, value: T) -> bool {
+        (self.0)(value)
+    }
+}
+
+impl<T: Send + 'static> From<SyncSender<T>> for Sink<T> {
+    /// A full channel is a receiver too far behind.
+    fn from(sender: SyncSender<T>) -> Self {
+        Self::new(move |value| sender.try_send(value).is_ok())
+    }
+}
+
 pub enum Mail {
     Input(Input),
     /// A view wants what happens from now on. It first gets `Head`, and
     /// what there is of a reply or a question. A view that falls behind is
     /// dropped, and subscribes again.
-    Subscribe(SyncSender<Event>),
+    Subscribe(Sink<Event>),
     /// Up to `limit` records from `from` on: how a view pages the history.
     Read {
         from: Seq,
@@ -211,7 +233,7 @@ pub struct Actor<W> {
     log: Log,
     workers: W,
     inbox: Handle,
-    subscribers: Vec<SyncSender<Event>>,
+    subscribers: Vec<Sink<Event>>,
     stream: Stream,
     /// Records written but not synced yet, so not shown yet.
     written: Vec<Event>,
@@ -357,7 +379,7 @@ impl<W: Workers> Actor<W> {
                 }
             }
 
-            Mail::Subscribe(view) => {
+            Mail::Subscribe(mut view) => {
                 let mut events = vec![Event::Head {
                     next: self.log.len(),
                     glance: Box::new(self.machine.state().glance().clone()),
@@ -373,7 +395,7 @@ impl<W: Workers> Actor<W> {
                     }));
                 }
 
-                if events.into_iter().all(|event| view.try_send(event).is_ok()) {
+                if events.into_iter().all(|event| view.send(event)) {
                     self.subscribers.push(view);
                 }
             }
@@ -507,7 +529,6 @@ impl<W: Workers> Actor<W> {
     }
 
     fn publish(&mut self, event: Event) {
-        self.subscribers
-            .retain(|view| view.try_send(event.clone()).is_ok());
+        self.subscribers.retain_mut(|view| view.send(event.clone()));
     }
 }

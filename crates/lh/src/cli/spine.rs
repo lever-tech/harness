@@ -109,7 +109,7 @@ pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8
     let client = lh_core::digest::hex(&identity);
     let handle = actor.handle();
     let (subscriber, events) = mpsc::sync_channel(256);
-    let _ = handle.mail(Mail::Subscribe(subscriber));
+    let _ = handle.mail(Mail::Subscribe(subscriber.into()));
     let worker_clock = clock.clone();
     let thread = std::thread::Builder::new()
         .name("session".into())
