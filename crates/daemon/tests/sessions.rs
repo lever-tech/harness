@@ -59,7 +59,7 @@ impl Running {
             "parent"
         );
         let (view, events) = mpsc::sync_channel(256);
-        self.mail(Mail::Subscribe(view));
+        self.mail(Mail::Subscribe(view.into()));
         self.mail(Mail::Input(Input::Prompt {
             client: "0123456789abcdef".into(),
             key: 1,
