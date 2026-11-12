@@ -444,3 +444,7 @@ Source-established findings are separate from hypotheses below. No runtime repro
 - Current history/pricing fallbacks stay unchanged while another child adds their missing fields.
 - A question received without `Status.call` can only show its opaque `Question.call` id and
   reason; the protocol has no human-readable question label of its own. No label is invented.
+- V3b stamps hash rendered policy decision, approval and reason plus result presence; group
+  revisions hash child stamps instead of summing arbitrary u64 hashes (which could overflow).
+- `Outline::invalidate_lines()` drops only content caches. Call `lay` afterwards; existing rows,
+  folds, cursor and scroll remain intact until refreshed. A timezone regression covers this use.

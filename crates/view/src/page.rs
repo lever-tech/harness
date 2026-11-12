@@ -21,6 +21,11 @@ use lh_session::{
     history::{End, Id, Kind, Node},
     protocol::Mirror,
 };
+use std::{
+    collections::hash_map::DefaultHasher,
+    hash::{Hash, Hasher},
+    mem::discriminant,
+};
 
 /// What a block of the page is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -104,7 +109,12 @@ fn nodes(nodes: &[Node], depth: usize, blocks: &mut Vec<Block<Key>>) {
                 [only] => self::nodes(std::slice::from_ref(only), depth, blocks),
                 steps => {
                     // Its summary counts its steps and says how they stand.
-                    let stamp = steps.iter().map(|step| 1 + stamp(step)).sum();
+                    let mut revision = DefaultHasher::new();
+                    for step in steps {
+                        step.id.hash(&mut revision);
+                        stamp(step).hash(&mut revision);
+                    }
+                    let stamp = revision.finish();
 
                     blocks.push(block(Shape::Group { open: true }, stamp));
                     self::nodes(steps, depth + 1, blocks);
@@ -129,10 +139,17 @@ fn nodes(nodes: &[Node], depth: usize, blocks: &mut Vec<Block<Key>>) {
 fn stamp(node: &Node) -> u64 {
     match &node.kind {
         Kind::Call(called) => {
-            let decided = u64::from(called.decision.is_some());
-            let ran = u64::from(called.result.is_some());
+            let policy = called.decision.as_ref().map(|decision| {
+                (
+                    decision.decision.as_ref().map(discriminant),
+                    decision.approval.as_ref().map(discriminant),
+                    decision.why.as_deref(),
+                )
+            });
+            let mut revision = DefaultHasher::new();
+            (policy, called.result.is_some()).hash(&mut revision);
 
-            decided + 2 * ran
+            revision.finish()
         }
         Kind::Edit(edited) => u64::from(edited.after.is_some()),
         _ => 0,
