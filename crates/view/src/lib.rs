@@ -6,8 +6,11 @@
 //!
 //! [`outline::Outline`] is the one widget that shows a tree: the history,
 //! the sessions, a menu's choices. [`page`] says what of a session goes
-//! into it.
+//! into it. [`command::COMMANDS`] is everything a person can do, and
+//! [`keys::Keymap`] is how keys reach it.
 #![deny(unreachable_pub, clippy::pub_use)]
 
+pub mod command;
+pub mod keys;
 pub mod outline;
 pub mod page;
