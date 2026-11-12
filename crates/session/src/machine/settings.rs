@@ -1,0 +1,198 @@
+//! Field-wise settings intent. Only name and effort can wait for a turn to end.
+use super::{Config, Effect, Machine};
+use crate::record::Record;
+use lh_core::{
+    argv::Argv,
+    error::{Error, Fact, Result},
+    record::{Frame, Settings},
+    text,
+    wire::Effort,
+};
+
+/// `None` leaves a field alone; `Some(None)` clears a nullable field.
+/// Profiles and whole frames are resolved by the host, never loaded here.
+#[derive(Clone, Default)]
+pub struct SettingsChange {
+    pub name: Option<Option<String>>,
+    pub profile: Option<String>,
+    pub effort: Option<Option<Effort>>,
+    pub shell: Option<Option<Argv>>,
+    pub frame: Option<Frame>,
+    pub config: Option<Config>,
+}
+
+impl SettingsChange {
+    fn idle_only(&self) -> bool {
+        self.profile.is_some()
+            || self.shell.is_some()
+            || self.frame.is_some()
+            || self.config.is_some()
+    }
+
+    fn empty(&self) -> bool {
+        self.name.is_none() && self.effort.is_none() && !self.idle_only()
+    }
+
+    fn merge(&mut self, next: Self) {
+        if next.name.is_some() {
+            self.name = next.name;
+        }
+
+        if next.effort.is_some() {
+            self.effort = next.effort;
+        }
+    }
+
+    fn apply(&self, settings: &mut Settings) {
+        if let Some(name) = &self.name {
+            settings.name.clone_from(name);
+        }
+
+        if let Some(profile) = &self.profile {
+            settings.profile.clone_from(profile);
+        }
+
+        if let Some(effort) = self.effort {
+            settings.effort = effort;
+        }
+
+        if let Some(shell) = &self.shell {
+            settings.shell.clone_from(shell);
+        }
+    }
+}
+
+impl Machine {
+    /// Deferred intent is live state, not a durable settings record.
+    pub fn settings_pending(&self) -> bool {
+        !self.pending_settings.empty()
+    }
+
+    pub(super) fn settings(
+        &mut self,
+        client: String,
+        key: u64,
+        change: SettingsChange,
+    ) -> Result<()> {
+        let validation = match self.state.turn().is_some() && change.idle_only() {
+            true => Err(Error::new("Busy")),
+            false => self.settings_plan(&change).map(|_| ()),
+        };
+
+        if let Err(error) = validation {
+            self.effects.push(Effect::Refused { client, key, error });
+            return Ok(());
+        }
+
+        if self.state.turn().is_some() {
+            self.pending_settings.merge(change);
+            return Ok(());
+        }
+
+        self.write_settings(change)
+    }
+
+    fn settings_plan(&self, change: &SettingsChange) -> Result<(Settings, Option<Frame>)> {
+        if change
+            .name
+            .as_ref()
+            .is_some_and(|name| name.as_deref().is_some_and(|name| !text::valid_label(name)))
+        {
+            return Err(Error::new("InvalidName"));
+        }
+
+        let mut settings = self.state.settings().cloned().unwrap_or_else(|| Settings {
+            name: None,
+            profile: self.config.profile.clone(),
+            effort: None,
+            shell: None,
+        });
+        change.apply(&mut settings);
+
+        if !settings.valid() {
+            return Err(Error::new("InvalidSettings"));
+        }
+
+        if change.profile.is_some() && (change.frame.is_none() || change.config.is_none()) {
+            return Err(Error::new("InvalidSettings"));
+        }
+
+        if change
+            .config
+            .as_ref()
+            .is_some_and(|config| config.profile != settings.profile)
+        {
+            return Err(Error::new("InvalidSettings"));
+        }
+
+        let mut frame = change.frame.clone();
+
+        if let Some(effort) = change.effort {
+            if frame.is_none() {
+                frame = self.state.frame().cloned();
+            }
+
+            let frame = frame.as_mut().ok_or(Error::new("InvalidSession"))?;
+            frame.effort = effort;
+        }
+
+        if let Some(frame) = &frame {
+            if !frame.valid() {
+                return Err(Error::new("InvalidRecord"));
+            }
+
+            if frame
+                .effort
+                .is_some_and(|effort| !frame.wire.efforts().contains(&effort))
+            {
+                let labels: Vec<_> = frame
+                    .wire
+                    .efforts()
+                    .iter()
+                    .map(|effort| effort.label())
+                    .collect();
+                let labels = labels.join(", ");
+
+                return Err(Error::new("InvalidEffort").with(Fact::Detail("efforts", labels)));
+            }
+        }
+
+        Ok((settings, frame))
+    }
+
+    pub(super) fn settle_settings(&mut self) -> Result<()> {
+        if self.pending_settings.empty() {
+            return Ok(());
+        }
+
+        let change = std::mem::take(&mut self.pending_settings);
+        self.write_settings(change)
+    }
+
+    fn write_settings(&mut self, change: SettingsChange) -> Result<()> {
+        if change.empty() {
+            self.effects.push(Effect::Sync);
+            return Ok(());
+        }
+
+        let (settings, frame) = self.settings_plan(&change)?;
+
+        if self.state.settings() != Some(&settings) {
+            self.append(Record::Settings(settings))?;
+        }
+
+        if let Some(frame) = frame
+            && self.state.frame() != Some(&frame)
+        {
+            self.append(Record::Frame(frame))?;
+        }
+
+        if let Some(config) = change.config {
+            self.config = config;
+        }
+
+        self.effects.push(Effect::Sync);
+
+        Ok(())
+    }
+}
