@@ -3682,23 +3682,20 @@ mod tests {
         // Both views hold the log this edit changes before it is made.
         b.read_to_end();
         a.read_to_end();
-        // An edit of its own is not shown again, and another view says so,
-        // showing the log again without the rows the edit turned back.
+        // Both views append the rewind node without removing earlier rows.
         let rewound = a.enter("/rewind 1");
         assert!(rewound.contains("rewound 1 prompt"), "{rewound}");
         a.follow();
         let own = a.shown();
         assert!(!own.contains("the log changed"), "{own}");
-        let note = "the log changed; shown again";
-        let shown = b.shown_until(|shown| shown.lines().any(|row| row == note));
-        let row = |text: &str| shown.lines().any(|row| row == text);
-        assert!(
-            row("three") && row("third") && shown.contains("fourth"),
-            "{shown}"
-        );
+        let shown = b.shown_until(|shown| shown.lines().any(|row| row == "rewound"));
+        assert!(!shown.contains("the log changed"), "{shown}");
+        let rows = b.state.frame(1000, 100).rows;
+        assert!(rows.iter().any(|row| row.text() == "fourth"));
         // A log that no longer goes on from what was read is shown again.
         let log = path.join(session::LOG);
         cut(&log, fs::metadata(&log).unwrap().len() - 1);
+        let note = "the log changed; shown again";
         let shown = b.shown_until(|shown| shown.lines().any(|row| row == note));
         assert!(shown.contains(note), "{shown}");
         assert_eq!(peer.finish().len(), 4);
