@@ -1,7 +1,9 @@
 //! The words of each session block, borrowed from the owner's mirror.
+mod calendar;
 mod calls;
 mod format;
 mod index;
+pub mod live;
 
 use super::Key;
 use crate::outline::Content;
@@ -146,7 +148,7 @@ impl Content<Key> for Lines<'_> {
                 let End::Done(done) = &turn.end else {
                     return Vec::new();
                 };
-                format::ledger(turn, done, width)
+                format::ledger(turn, done, self.env, width)
             }
             _ => Vec::new(),
         }

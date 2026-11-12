@@ -429,3 +429,18 @@ Source-established findings are separate from hypotheses below. No runtime repro
   offset changes; current line-cache stamps carry only the owner's changes and content width.
 - protocol.rs: no change required for these slices; the retry proof belongs in history.
 - Speeds and live status animation were not part of V1/V2; no runtime phase/time was invented.
+
+## V3 decisions and gaps
+
+- Live phase/consent/fault lines use a separate, uncollapsed status surface, not new history
+  keys: page.rs is limited to the requested policy-stamp fix, and §7 excludes lifecycle chatter.
+- `lines::live::Live::new(mirror, at_ms)` captures the client's monotonic observation time;
+  later `now_ms` is from the same time domain. Status has no monotonic timestamp of its own.
+  Never derive a client delta from `turn_started_unix_ms`, which is a different clock domain.
+- Existing Thinking/Saying/Queued content stays sourced from stream/glance; completed Footer
+  keeps its compact local-time header and adds the full local end datetime in its folded detail.
+- The status surface must be mounted separately from the scrollable outline by future clients;
+  this crate has no terminal/DOM compositor or fixed input/status allocation yet.
+- Current history/pricing fallbacks stay unchanged while another child adds their missing fields.
+- A question received without `Status.call` can only show its opaque `Question.call` id and
+  reason; the protocol has no human-readable question label of its own. No label is invented.
