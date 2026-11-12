@@ -1,0 +1,280 @@
+//! Real configured actors and asynchronous child calls through the registry.
+use lh_core::record::InputOrigin;
+use lh_daemon::{
+    actor::Mail,
+    registry::{Post, Registry},
+    sessions::{Host, Options},
+};
+use lh_host::clock::Clock;
+use lh_session::{
+    machine::Input,
+    protocol::Event,
+    record::{Outcome, Record},
+};
+use lh_testkit::{Peer, body, chat, events, response, sh, tempdir, write};
+use serde_json::{Value, json};
+use std::{
+    path::Path,
+    sync::mpsc::{self, Receiver, Sender},
+    thread::JoinHandle,
+};
+
+struct Running {
+    inbox: Sender<Post>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Running {
+    /// Starts an isolated registry with the real host and an injected clock.
+    fn new(root: &Path, config: &Path) -> Self {
+        let clock = Clock::test(None);
+        let host = Host::new(config, clock.clone()).with_root(
+            "parent".into(),
+            Options {
+                auto: true,
+                ..Options::default()
+            },
+        );
+        let (registry, mailbox) = Registry::new(root.into(), host, 32);
+        let inbox = registry.inbox();
+        let thread = std::thread::spawn(move || registry.run(mailbox, || clock.moment()));
+        Self {
+            inbox,
+            thread: Some(thread),
+        }
+    }
+
+    /// Creates a watched parent before mailing its first prompt.
+    fn prompt(&self) -> Receiver<Event> {
+        let (reply, made) = mpsc::channel();
+        self.inbox
+            .send(Post::Create {
+                id: Some("parent".into()),
+                profile: "parent".into(),
+                reply,
+            })
+            .unwrap();
+        assert_eq!(
+            made.recv_timeout(lh_testkit::HANG).unwrap().unwrap(),
+            "parent"
+        );
+        let (view, events) = mpsc::sync_channel(256);
+        self.mail(Mail::Subscribe(view));
+        self.mail(Mail::Input(Input::Prompt {
+            client: "0123456789abcdef".into(),
+            key: 1,
+            text: "delegate".into(),
+            origin: InputOrigin::View,
+        }));
+        events
+    }
+
+    /// Routes every parent input through the registry's mark fence.
+    fn mail(&self, mail: Mail) {
+        self.inbox
+            .send(Post::Mail {
+                id: "parent".into(),
+                mail,
+            })
+            .unwrap();
+    }
+}
+
+impl Drop for Running {
+    /// Closes the registry before its host joins the session threads.
+    fn drop(&mut self) {
+        let _ = self.inbox.send(Post::Close);
+        if let Some(thread) = self.thread.take() {
+            thread.join().unwrap();
+        }
+    }
+}
+
+/// Encodes one agent call without replacing the actual provider decoder.
+fn agent(id: &str, arguments: Value) -> Vec<u8> {
+    response(&chat(Some(
+        json!([{"index":0,"id":id,"type":"function","function":{
+            "name":"agent","arguments":arguments.to_string()
+        }}]),
+    )))
+}
+
+/// The parent sends, waits without a worker thread, and receives the child's answer as context.
+#[test]
+fn send_and_wait_put_child_answer_in_parent_context() {
+    let root = tempdir();
+    let parent = Peer::start(vec![
+        agent(
+            "send",
+            json!({"name":"review","profile":"reviewer","prompt":"review it","store":"sent"}),
+        ),
+        agent("wait", json!({"wait":["review"]})),
+        response(&chat(None)),
+    ]);
+    let answer = events(&[
+        json!({"choices":[{"index":0,"delta":{"content":"child answer"},"finish_reason":"stop"}]}),
+    ]) + "data: [DONE]\n\n";
+    let child = Peer::start(vec![response(&answer)]);
+    let config = root.path().join("config.json");
+    write(
+        &config,
+        json!({"profiles":{
+            "parent":{"endpoint":parent.url,"wire":"chat_completions","model":"parent-model","shell":sh(),"agents":["reviewer"]},
+            "reviewer":{"endpoint":child.url,"wire":"chat_completions","model":"child-model","shell":"exit 99"}
+        }}),
+    );
+    let running = Running::new(root.path(), &config);
+    let events = running.prompt();
+    loop {
+        let event = events
+            .recv_timeout(lh_testkit::HANG)
+            .expect("parent did not finish");
+        match event {
+            Event::Record { record, .. } => {
+                if let Record::Done(done) = record.as_ref() {
+                    assert_eq!(done.outcome, Outcome::Completed);
+                    break;
+                }
+            }
+            Event::Fault(error) => panic!("{error}"),
+            _ => {}
+        }
+    }
+    drop(running);
+    let requests = parent.finish();
+    let messages = body(&requests[2])["messages"].as_array().unwrap().clone();
+    assert!(messages.iter().any(|message| {
+        message["role"] == "tool"
+            && message["content"]
+                .as_str()
+                .unwrap()
+                .contains("child answer")
+    }));
+    assert!(messages.iter().any(|message| {
+        message["role"] == "tool"
+            && message["content"]
+                .as_str()
+                .unwrap()
+                .contains("stored as \"sent\"")
+    }));
+    let parent_records = lh_testkit::records(&root.path().join("parent/log.jsonl"));
+    let child_records = lh_testkit::records(&root.path().join("parent/agents/review/log.jsonl"));
+    assert_eq!(parent_records[0]["shell"], child_records[0]["shell"]);
+    assert!(
+        std::fs::read_to_string(root.path().join("parent/tool-1.bin"))
+            .unwrap()
+            .contains("child answer")
+    );
+    assert_eq!(child.finish().len(), 1);
+}
+
+/// Stop cancels an asynchronous wait while the child is still waiting for its provider.
+#[test]
+fn stop_parent_releases_agent_wait_without_waiting_for_child() {
+    let root = tempdir();
+    let parent = Peer::start(vec![
+        agent(
+            "send",
+            json!({"name":"review","profile":"reviewer","prompt":"review"}),
+        ),
+        agent("wait", json!({"wait":["review"]})),
+    ]);
+    let (started, connected) = mpsc::channel();
+    let (release, held) = mpsc::channel();
+    let child = Peer::serve(1, move |_, _| {
+        started.send(()).unwrap();
+        held.recv_timeout(lh_testkit::HANG).unwrap();
+    });
+    let config = root.path().join("config.json");
+    write(
+        &config,
+        json!({"profiles":{
+            "parent":{"endpoint":parent.url,"wire":"chat_completions","model":"m","shell":sh(),"agents":["reviewer"]},
+            "reviewer":{"endpoint":child.url,"wire":"chat_completions","model":"m"}
+        }}),
+    );
+    let running = Running::new(root.path(), &config);
+    let events = running.prompt();
+    connected.recv_timeout(lh_testkit::HANG).unwrap();
+    let mut stopped = false;
+    loop {
+        match events.recv_timeout(lh_testkit::HANG).unwrap() {
+            Event::Record { record, .. } => match record.as_ref() {
+                Record::Message { message, .. }
+                    if message.tool_calls.iter().any(|call| call.id == "wait") =>
+                {
+                    running.mail(Mail::Input(Input::Stop));
+                    stopped = true;
+                }
+                Record::Done(done) => {
+                    assert!(stopped);
+                    assert_eq!(done.outcome, Outcome::Cancelled);
+                    break;
+                }
+                _ => {}
+            },
+            Event::Fault(error) => panic!("{error}"),
+            _ => {}
+        }
+    }
+    // Closing cancels the child's request too; the parent has already finished.
+    drop(running);
+    release.send(()).unwrap();
+    parent.finish();
+    child.finish();
+}
+
+/// Parent-only validation is a normal tool error, never a child launched under the wrong profile.
+#[test]
+fn denied_profile_and_unresolved_load_are_tool_errors() {
+    for (profile, load, expected) in [
+        (
+            "blocked",
+            None,
+            "profile \"blocked\" cannot be started here; the profiles are reviewer",
+        ),
+        (
+            "reviewer",
+            Some("saved"),
+            "agent send with load is not available",
+        ),
+    ] {
+        let root = tempdir();
+        let parent = Peer::start(vec![
+            agent(
+                "send",
+                json!({"name":"review","profile":profile,"prompt":"review","load":load}),
+            ),
+            response(&chat(None)),
+        ]);
+        let config = root.path().join("config.json");
+        write(
+            &config,
+            json!({"profiles":{
+                "parent":{"endpoint":parent.url,"wire":"chat_completions","model":"m","shell":sh(),"agents":["reviewer"]},
+                "reviewer":{"endpoint":"http://127.0.0.1:1","wire":"chat_completions","model":"m"},
+                "blocked":{"endpoint":"http://127.0.0.1:1","wire":"chat_completions","model":"m"}
+            }}),
+        );
+        let running = Running::new(root.path(), &config);
+        let events = running.prompt();
+        loop {
+            if let Event::Record { record, .. } = events.recv_timeout(lh_testkit::HANG).unwrap()
+                && matches!(*record, Record::Done(_))
+            {
+                break;
+            }
+        }
+        drop(running);
+        let requests = parent.finish();
+        assert!(
+            body(&requests[1])["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|message| message["role"] == "tool"
+                    && message["content"].as_str().unwrap().contains(expected))
+        );
+        assert!(!root.path().join("parent/agents/review").exists());
+    }
+}

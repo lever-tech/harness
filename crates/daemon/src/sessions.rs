@@ -126,7 +126,8 @@ impl RegistryHost for Host {
         {
             return Err(Error::new("FrameChanged"));
         }
-        let workers = workers::Host::new(config, start.dir.path(), self.clock.clone());
+        let workers = workers::Host::new(config, start.dir.path(), self.clock.clone())
+            .with_registry(start.id.into(), start.registry);
         let now = Now {
             at: self.clock.moment(),
             wall: self.clock.wall(),

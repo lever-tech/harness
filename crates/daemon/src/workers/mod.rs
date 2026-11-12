@@ -1,19 +1,26 @@
 //! Stateless effect runners. One request and one ordered batch effect may run
-//! per host. Completed workers release all I/O before posting their terminal input.
+//! per host. A child call has one short preparation thread, then only a registry
+//! callback; its wait holds neither a thread nor an artifact descriptor. Completed workers release all I/O before posting their terminal input.
 //! A request owns one HTTP exchange (plus bounded HTTP lookup helpers); a shell
 //! owns an artifact, optional input, process pipes and the executor's bounded
 //! supervisor; a consultation owns its temporary stdin and stderr pipes.
+mod agent;
 mod consult;
+mod output;
 mod request;
 mod shell;
 
-use crate::actor::{Handle, Workers};
+use crate::{
+    actor::{Handle, Workers},
+    registry::Post,
+};
 use lh_core::{argv::Argv, error::Error};
 use lh_host::{cancel::Flag, clock::Clock, config::Config};
 use lh_session::machine::{Input, Request, ToolRequest};
 use serde_json::Value;
 use std::{
     path::{Path, PathBuf},
+    sync::mpsc::Sender,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -25,6 +32,13 @@ pub struct Host {
     settings: Arc<Settings>,
     request: Option<Job<u64>>,
     effect: Option<Job<String>>,
+    agent: Option<Job<String>>,
+    registry: Option<Registry>,
+}
+
+struct Registry {
+    parent: String,
+    inbox: Sender<Post>,
 }
 
 struct Settings {
@@ -51,7 +65,14 @@ impl Host {
             }),
             request: None,
             effect: None,
+            agent: None,
+            registry: None,
         }
+    }
+    /// Gives asynchronous child calls the registry that owns this session.
+    pub fn with_registry(mut self, parent: String, inbox: Sender<Post>) -> Self {
+        self.registry = Some(Registry { parent, inbox });
+        self
     }
 }
 
@@ -96,9 +117,27 @@ impl Workers for Host {
         self.effect = consult::start(self.settings.clone(), call, program, input, back);
     }
 
-    /// Starts one shell effect; tools not implemented here answer once as Unsupported.
+    /// Starts a shell or asynchronous child effect; MCP remains Unsupported.
     fn run(&mut self, request: ToolRequest, back: Handle) {
         let call = request.call().to_owned();
+        if let ToolRequest::Agent(request) = request {
+            if !available(&mut self.agent) {
+                back.send(Input::Ran {
+                    call,
+                    ran: Err("WorkerLimit".into()),
+                });
+                return;
+            }
+            let Some(registry) = &self.registry else {
+                back.send(Input::Ran {
+                    call,
+                    ran: Err("RegistryUnavailable".into()),
+                });
+                return;
+            };
+            self.agent = agent::start(self.settings.clone(), registry, request, back);
+            return;
+        }
         if !available(&mut self.effect) {
             back.send(Input::Ran {
                 call,
@@ -121,6 +160,15 @@ impl Workers for Host {
 
     /// Cancels only the batch effect with this call identity.
     fn kill(&mut self, call: &str) {
+        if let Some(job) = self.agent.as_ref().filter(|job| job.key == call) {
+            job.cancel.store(true, Ordering::Release);
+            if let Some(registry) = &self.registry {
+                let _ = registry.inbox.send(Post::Kill {
+                    parent: registry.parent.clone(),
+                    call: call.into(),
+                });
+            }
+        }
         if let Some(job) = self.effect.as_ref().filter(|job| job.key == call) {
             job.cancel.store(true, Ordering::Release);
         }
@@ -130,6 +178,10 @@ impl Workers for Host {
 impl Drop for Host {
     /// Cancels before joining, so no worker outlives the session owner.
     fn drop(&mut self) {
+        if let Some(job) = &self.agent {
+            let key = job.key.clone();
+            self.kill(&key);
+        }
         for flag in self
             .request
             .as_ref()
@@ -143,6 +195,9 @@ impl Drop for Host {
             let _ = job.thread.join();
         }
         if let Some(job) = self.effect.take() {
+            let _ = job.thread.join();
+        }
+        if let Some(job) = self.agent.take() {
             let _ = job.thread.join();
         }
     }
