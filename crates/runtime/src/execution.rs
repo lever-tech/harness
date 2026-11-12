@@ -126,6 +126,7 @@ pub(crate) struct RunStart {
     pub(crate) parent: Option<Parent>,
     /// Where the run reports what its views follow and the log does not hold.
     pub(crate) live: Option<Live>,
+    pub(crate) progress: Option<Arc<crate::progress::Progress>>,
     pub(crate) run: u64,
     pub(crate) seen: Option<u64>,
 }
@@ -149,6 +150,17 @@ pub(crate) fn run(
     flag: &Flag,
     clock: &Clock,
 ) -> Ended {
+    let progress = start
+        .progress
+        .get_or_insert_with(|| {
+            let progress = Arc::new(crate::progress::Progress::new(
+                clock.clone(),
+                start.live.clone(),
+            ));
+            progress.begin(start.run);
+            progress
+        })
+        .clone();
     let mut faulted = false;
     let mut done_at = None;
     let result = (|| {
@@ -157,7 +169,6 @@ pub(crate) fn run(
         }
         std::thread::scope(|scope| {
             let effects = effects::Effects::new(scope)?;
-            let started = clock.moment();
             let settings = lh_engine::settings::EngineSettings::of(cfg);
             let mut engine = match host.engine.take() {
                 Some(mut engine) => {
@@ -184,7 +195,6 @@ pub(crate) fn run(
                 ) {
                     Ok(mut turn) => {
                         turn.name = name.map(str::to_owned);
-                        turn.began.set(Some(started));
                         let initial = match task {
                             Task::Prompt(text) => Some(lh_engine::input::Accepted {
                                 id: turn.start.input.clone().unwrap_or_default(),
@@ -211,7 +221,7 @@ pub(crate) fn run(
                     faulted = host.release();
                     let result = Err(error);
                     let mut done = Record::done(&result, 0);
-                    stamp(&mut done, cfg, clock, Some(started));
+                    stamp(&mut done, progress.finish(start.run));
                     let _ = (channels.emit)(Event::Record(done));
                     host.engine = Some(engine);
                     return result;
@@ -242,14 +252,12 @@ fn new_shell(cfg: &Config) -> Result<lh_core::argv::Argv> {
         .clone()
         .ok_or_else(|| Error::new("ShellMissing").field("shell"))
 }
-fn stamp(done: &mut Record, cfg: &Config, clock: &Clock, began: Option<lh_core::time::Moment>) {
-    if let Record::Done { ms, at_ms, .. } = done {
-        if let Some(began) = began {
-            *ms = clock.since_moment(began);
-        }
-        if cfg.file.tracing {
-            *at_ms = Some(clock.wall().millis());
-        }
+fn stamp(done: &mut Record, timing: lh_core::status::Timing) {
+    if let Record::Done {
+        timing: recorded, ..
+    } = done
+    {
+        *recorded = timing;
     }
 }
 
@@ -283,9 +291,7 @@ struct Turn<'a, 'b: 'scope, 'scope> {
     operation: u64,
     child_watch: Option<(lh_engine::host::ChildWatch, child_wait::WaitSet)>,
     child_watch_error: Option<Error>,
-    /// When the first run's invocation began, before its preflight: its Done counts from
-    /// here, as Started does not.
-    began: std::cell::Cell<Option<lh_core::time::Moment>>,
+    progress: Arc<crate::progress::Progress>,
     cfg: &'a Config,
     connection: Arc<Connection>,
     clock: Clock,
@@ -436,7 +442,14 @@ impl<'a, 'b: 'scope, 'scope> Turn<'a, 'b, 'scope> {
             effects,
             reply: None,
             operation: 0,
-            began: Default::default(),
+            progress: start.progress.clone().unwrap_or_else(|| {
+                let progress = Arc::new(crate::progress::Progress::new(
+                    clock.clone(),
+                    start.live.clone(),
+                ));
+                progress.begin(start.run);
+                progress
+            }),
             child_watch: None,
             child_watch_error: None,
             cfg,
@@ -464,6 +477,14 @@ impl<'a, 'b: 'scope, 'scope> Turn<'a, 'b, 'scope> {
 }
 impl Turn<'_, '_, '_> {
     fn report(&mut self, event: Event) -> Result<()> {
+        self.progress.observe(
+            self.start.run,
+            &event,
+            self.cfg
+                .file
+                .retry_max
+                .saturating_add(1 + u32::from(self.cfg.profile.api_key_command.is_some())),
+        );
         channels::report(self.live.as_ref(), self.channels.emit, event)
     }
     fn start_task(&mut self, name: Option<&str>, task: &Task) -> Result<()> {
@@ -579,6 +600,7 @@ impl Turn<'_, '_, '_> {
         self.live = self.start.live.clone();
         if let Some(live) = &self.live {
             live.begin(self.start.run, self.session.bytes());
+            self.progress.publish();
         }
         if self.cfg.file.tracing {
             let cost = self.cfg.profile.rates(&self.frame().model);

@@ -114,6 +114,7 @@ pub struct Status {
     /// The run holding the session: whether work still runs is this, never
     /// the log's lock.
     pub busy: Option<u64>,
+    pub status: Option<lh_core::status::Status>,
     pub seen: Option<u64>,
     pub queued: Vec<Receipt>,
     pub questions: Vec<Question>,
@@ -2006,6 +2007,7 @@ mod tests {
 
     fn cursor_status(run: u64, offered: u64, warnings: &[u64]) -> Status {
         Status {
+            status: None,
             incarnation: "fixture-authority".into(),
             warming: Default::default(),
             busy: Some(run),

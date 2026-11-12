@@ -89,7 +89,15 @@ impl Lines {
 
 /// The most encoded size a line adds to a reply: its escaped text and its envelope.
 fn cost(line: &Line) -> u64 {
+    let overhead = match &line.kind {
+        Kind::Status { .. } => 512,
+        _ => LINE_COST as u64,
+    };
     let text = match &line.kind {
+        Kind::Status { status } => status
+            .as_ref()
+            .and_then(|status| status.call.as_deref())
+            .unwrap_or(""),
         Kind::Delta { content, .. } | Kind::Note { content, .. } => content.as_str(),
         _ => "",
     };
@@ -98,7 +106,7 @@ fn cost(line: &Line) -> u64 {
         0..0x20 => 6,
         _ => 1,
     });
-    escaped.sum::<u64>() + LINE_COST as u64
+    escaped.sum::<u64>() + overhead
 }
 
 /// This runtime's lines of a session's latest run, written by its turn and read by its

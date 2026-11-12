@@ -676,7 +676,7 @@ mod tests {
                 "{\"type\":\"started\",\"at_ms\":1}\n",
                 "{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"ask\"}}\n",
                 "{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":\"answer\"}}\n",
-                "{\"type\":\"done\",\"outcome\":\"completed\",\"error\":null,\"ms\":1}\n",
+                "{\"type\":\"done\",\"outcome\":\"completed\",\"error\":null,\"total_ms\":1,\"ended_unix_ms\":0,\"by_phase\":{\"queued\":1}}\n",
             ),
         );
         let registry = registry();
@@ -704,7 +704,7 @@ mod tests {
                 "{{\"type\":\"started\",\"at_ms\":1}}\n\
                  {{\"type\":\"message\",\"message\":{{\"role\":\"user\",\"content\":\"ask\"}}}}\n\
                  {message}\n\
-                 {{\"type\":\"done\",\"outcome\":\"completed\",\"error\":null,\"ms\":1}}\n"
+                 {{\"type\":\"done\",\"outcome\":\"completed\",\"error\":null,\"total_ms\":1,\"ended_unix_ms\":0,\"by_phase\":{{\"queued\":1}}}}\n"
             ),
         );
         let previous = registry();

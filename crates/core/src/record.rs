@@ -110,11 +110,8 @@ pub enum Record {
         detail: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         at: Option<String>,
-        /// Total invocation duration, including preflight, in milliseconds.
-        ms: u64,
-        /// Actual wall-clock completion time in Unix milliseconds; tracing only.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        at_ms: Option<u64>,
+        #[serde(flatten)]
+        timing: crate::status::Timing,
     },
 }
 impl Record {
@@ -127,8 +124,7 @@ impl Record {
             error,
             detail,
             at,
-            ms,
-            at_ms: None,
+            timing: crate::status::Timing::queued(ms),
         }
     }
 }

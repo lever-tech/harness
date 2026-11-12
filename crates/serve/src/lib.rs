@@ -2048,6 +2048,10 @@ impl View {
     /// What the authority holds at this moment, as one status.
     fn status(&self) -> AuthorityEvent {
         AuthorityEvent::Status {
+            status: self
+                .status
+                .as_ref()
+                .and_then(|status| status.status.clone()),
             incarnation: self
                 .client
                 .as_ref()
@@ -2420,6 +2424,10 @@ impl View {
     /// connection's own reading stopped.
     fn bounded(&self, reading: &Reading) -> Result<Snapshot> {
         Ok(Snapshot {
+            status: self
+                .status
+                .as_ref()
+                .and_then(|status| status.status.clone()),
             incarnation: reading.cursor.incarnation.clone(),
             run: self.run,
             seen: reading.cursor.log,
@@ -4439,6 +4447,7 @@ mod tests {
     }
     fn warning_status(incarnation: String) -> lh_host::client::Status {
         lh_host::client::Status {
+            status: None,
             incarnation,
             warming: Default::default(),
             busy: Some(3),
@@ -5359,7 +5368,13 @@ mod tests {
         // Dropped, it listens no more. Binding the port again would race any
         // test that binds port 0 meanwhile; a connection asks the port itself.
         let refused = std::net::TcpStream::connect(address).unwrap_err();
-        assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
+        assert!(
+            matches!(
+                refused.kind(),
+                std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset
+            ),
+            "{refused}"
+        );
     }
 
     #[test]

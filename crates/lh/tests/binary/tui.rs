@@ -818,14 +818,17 @@ fn find(output: &str, text: &str) -> Option<usize> {
     plain.find(text).map(|start| ends[start + text.len() - 1])
 }
 const SPINNER: [char; 7] = ['⢄', '⢂', '⢁', '⡁', '⡈', '⡐', '⡠'];
-const PHASES: [&str; 7] = [
+const PHASES: [&str; 10] = [
+    "queued",
     "requested",
+    "thinking",
     "generating",
-    "working",
-    "tooling",
-    "agenting",
+    "tool",
+    "agents",
+    "approval",
+    "retrying",
     "compacting",
-    "dropping",
+    "stopping",
 ];
 /// The rule cells before a phase, and the space that sets the phase off from
 /// them: no rule row without one has that space.
@@ -840,7 +843,7 @@ fn phase(row: &str) -> bool {
 /// session.
 fn running(row: &str) -> bool {
     let call = SPINNER.iter().any(|spin| row.starts_with(*spin));
-    row.starts_with(RULE) || (call && !row.contains(" · agenting · "))
+    row.starts_with(RULE) || (call && !row.contains(" · agents · "))
 }
 /// The program and its version, taken from the crate so the tests follow the
 /// one value the startup line, the window title, and `--version` share.

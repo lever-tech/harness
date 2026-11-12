@@ -283,7 +283,9 @@ fn fixture(root: &Path, endpoint: &str) -> PathBuf {
         append(json!({"type":"message", "message":{"role":"user",
             "content":format!("P1-first-sentinel-{turn}\n{text}")}}));
         let n = append(json!({"type":"message", "message":{"role":"assistant", "content":text}}));
-        append(json!({"type":"done", "outcome":"completed", "error":null, "ms":0}));
+        append(
+            json!({"type":"done", "outcome":"completed", "error":null, "total_ms":0,"ended_unix_ms":0,"by_phase":{"queued":0}}),
+        );
         turn += 1;
         if n >= 20 * 1024 * 1024 {
             break;
@@ -292,7 +294,9 @@ fn fixture(root: &Path, endpoint: &str) -> PathBuf {
     append(json!({"type":"started", "at_ms":turn}));
     append(json!({"type":"message", "message":{"role":"user", "content":"last fixture prompt"}}));
     append(json!({"type":"message", "message":{"role":"assistant", "content":"P1-tail-sentinel"}}));
-    append(json!({"type":"done", "outcome":"completed", "error":null, "ms":0}));
+    append(
+        json!({"type":"done", "outcome":"completed", "error":null, "total_ms":0,"ended_unix_ms":0,"by_phase":{"queued":0}}),
+    );
     log.sync_all().unwrap();
     path
 }

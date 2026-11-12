@@ -30,7 +30,7 @@ fn turn(prompt: &str, answer: &str) -> Vec<u8> {
         json!({"type":"started", "at_ms":0}),
         json!({"type":"message", "message":{"role":"user", "content":prompt}}),
         json!({"type":"message", "message":{"role":"assistant", "content":answer}}),
-        json!({"type":"done", "outcome":"completed", "error":null, "ms":0}),
+        json!({"type":"done", "outcome":"completed", "error":null, "total_ms":0,"ended_unix_ms":0,"by_phase":{"queued":0}}),
     ] {
         bytes.extend(line(value));
     }

@@ -86,8 +86,7 @@ pub struct Facts {
     pub completed: Option<u64>,
     pub run: Option<u64>,
     pub endpoint: Option<String>,
-    pub current: Option<String>,
-    pub activity: Option<String>,
+    pub status: Option<crate::status::Status>,
     pub last_assistant: Option<u64>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -225,6 +225,8 @@ pub fn answers(row: &Line, id: Option<u64>, keys: &Bindings) -> Vec<Hit> {
 /// clock and no terminal is in it.
 #[derive(Default)]
 pub struct Core {
+    pub status: Option<lh_core::status::Status>,
+    status_at: Moment,
     pub meta: Meta,
     pub prompt: Prompt,
     /// The last failure's name, as the status line shows it.
@@ -921,6 +923,7 @@ impl Core {
     /// No turn runs here any more: nothing times it, and neither a phase nor
     /// the model's own word stays on screen.
     pub fn end_turn(&mut self) {
+        self.status = None;
         self.activity = None;
         self.model_stopped();
         self.since = None;
@@ -1006,6 +1009,9 @@ impl Core {
     /// What the model's own events say the turn is doing, as one word: the
     /// page shows it beside the clock.
     pub fn phase_word(&self) -> Option<&'static str> {
+        if let Some(status) = &self.status {
+            return Some(status.phase.label());
+        }
         if self.compacting {
             return Some("compacting");
         }
@@ -3137,6 +3143,27 @@ impl Core {
         let elapsed = result.and_then(|r| r.elapsed_ms);
         self.call_row(call, line, elapsed, !fine);
     }
+    pub fn set_status(&mut self, status: Option<lh_core::status::Status>, now: Moment) {
+        if let Some(status) = &status {
+            self.since = Some(Moment::from_millis(
+                now.millis().saturating_sub(status.turn_elapsed_ms),
+            ));
+        }
+        self.status = status;
+        self.status_at = now;
+    }
+
+    pub fn turn_elapsed(&self, now: Moment) -> Option<u64> {
+        self.status
+            .as_ref()
+            .map(|status| {
+                status
+                    .turn_elapsed_ms
+                    .saturating_add(now.since(self.status_at))
+            })
+            .or_else(|| self.since.map(|since| now.since(since)))
+    }
+
     pub fn update(&mut self, event: Event, now: Moment) {
         if matches!(
             &event,
@@ -3152,6 +3179,7 @@ impl Core {
     }
     fn update_event(&mut self, event: Event, now: Moment) {
         match event {
+            Event::Status { status } => self.set_status(status, now),
             Event::Record(record) => self.record_event(record, now),
             Event::Requested => {
                 if self.activity.is_some()
@@ -3311,9 +3339,10 @@ impl Core {
                 outcome,
                 error,
                 detail,
-                ms,
+                timing,
                 ..
             }) => {
+                let ms = timing.total_ms;
                 self.model_stopped();
                 self.flush();
                 // The end of a turn makes an unanswered call one that may
@@ -3587,7 +3616,9 @@ impl Core {
         // model is doing, and times it from the record's own clock. A turn
         // of this view works on until the view learns it ended, as long as
         // it refuses what needs the session idle.
-        let activity = if self.calls.iter().any(|call| call.tool == "agent") {
+        let activity = if let Some(status) = &self.status {
+            status.phase.label()
+        } else if self.calls.iter().any(|call| call.tool == "agent") {
             "agenting"
         } else if !self.calls.is_empty() {
             "tooling"
@@ -4304,9 +4335,7 @@ impl Core {
     /// needs. No body comes from outside: the width is the only thing this
     /// projection needs, and it lives in `local`.
     pub fn frame(&self, local: &mut Local, now: Moment, program: &Program) -> Frame {
-        let elapsed = self
-            .since
-            .map(|since| Duration::from_millis(now.since(since)));
+        let elapsed = self.turn_elapsed(now).map(Duration::from_millis);
         let width = local.width.clamp(1, 1000);
         let height = local.height.clamp(1, 500);
         local.width = width;

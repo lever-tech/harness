@@ -59,6 +59,7 @@ impl<'b> Fixture<'b> {
             registry: self.registry.clone(),
             parent: self.parent.clone(),
             live: self.live.clone(),
+            progress: None,
             run: self.run,
             seen: self.seen,
         }

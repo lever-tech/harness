@@ -87,8 +87,8 @@ mod tests {
         let trace_bytes = serde_json::to_vec(&Record::Trace(trace)).unwrap().len() + 1;
         let mut done = Record::done(&Ok(Outcome::Completed), u64::MAX);
         let legacy_bytes = serde_json::to_vec(&done).unwrap().len();
-        if let Record::Done { at_ms, .. } = &mut done {
-            *at_ms = Some(u64::MAX);
+        if let Record::Done { timing, .. } = &mut done {
+            timing.ended_unix_ms = u64::MAX;
         }
         let completion_bytes = serde_json::to_vec(&done).unwrap().len() - legacy_bytes;
         assert!(completion_bytes > 0);

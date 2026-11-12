@@ -1097,6 +1097,7 @@ mod tests {
     }
     fn snapshot(incarnation: &str, head: lh_core::Head) -> lh_core::Snapshot {
         lh_core::Snapshot {
+            status: None,
             incarnation: incarnation.into(),
             run: None,
             seen: 20,

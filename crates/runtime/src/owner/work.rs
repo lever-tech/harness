@@ -76,6 +76,7 @@ impl Session {
                 registry,
                 parent,
                 live: Some(self.live.clone()),
+                progress: Some(self.progress.clone()),
                 run: run_id,
                 seen,
             };

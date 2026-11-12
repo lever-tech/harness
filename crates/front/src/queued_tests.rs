@@ -27,6 +27,7 @@ fn receipt(input: u64, id: u64) -> Receipt {
 }
 fn status_event(end: Option<u64>, queued: &[Receipt], log_failed: bool) -> AuthorityEvent {
     AuthorityEvent::Status {
+        status: None,
         incarnation: "owner".into(),
         end,
         run: Some(7),
@@ -300,6 +301,7 @@ fn completion_moves_one_allocation_and_byte_backpressure_keeps_the_unsent_origin
 
 fn reseed(view: &mut View, reset: bool, incarnation: &str) {
     let snapshot = lh_core::Snapshot {
+        status: None,
         incarnation: incarnation.into(),
         run: Some(7),
         seen: 90,

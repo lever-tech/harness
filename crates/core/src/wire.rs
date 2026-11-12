@@ -431,11 +431,8 @@ pub struct Done {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
-    /// Total invocation duration, including preflight, in milliseconds.
-    pub ms: u64,
-    /// Actual wall-clock completion time in Unix milliseconds; tracing only.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub at_ms: Option<u64>,
+    #[serde(flatten)]
+    pub timing: crate::status::Timing,
 }
 impl Done {
     pub fn of_record(record: &Record) -> Option<Self> {
@@ -443,8 +440,7 @@ impl Done {
             outcome,
             error,
             detail,
-            ms,
-            at_ms,
+            timing,
             ..
         } = record
         else {
@@ -454,8 +450,7 @@ impl Done {
             outcome: *outcome,
             error: error.clone(),
             detail: detail.clone(),
-            ms: *ms,
-            at_ms: *at_ms,
+            timing: timing.clone(),
         })
     }
 }
@@ -1108,7 +1103,7 @@ mod recorded_tests {
                 "max_running_agents":4,"compact_threshold":null,
                 "origin":{"turn":0,"tool_call_id":SECRET,"parent_bytes":1}},
             {"type":"child","name":"kid","profile":SECRET},
-            {"type":"done","outcome":"completed","error":null,"detail":"boom","at":SECRET,"ms":99,"at_ms":1000},
+            {"type":"done","outcome":"completed","error":null,"detail":"boom","at":SECRET,"total_ms":99,"ended_unix_ms":1000,"by_phase":{"queued":99}},
             {"type":"warm","at_ms":1001,"phase":"idle","source":99,"exchange":attempt()},
         ]))
         .unwrap()
@@ -1219,7 +1214,7 @@ mod recorded_tests {
             [2, {"type": "edit", "rewound": 2}],
             [5, {"type": "started", "at_ms": 7}],
             [8, {"type": "child", "name": "kid"}],
-            [9, {"type":"done","outcome":"completed","error":null,"detail":"boom","ms":99,"at_ms":1000}],
+            [9, {"type":"done","outcome":"completed","error":null,"detail":"boom","total_ms":99,"ended_unix_ms":1000,"by_phase":{"queued":99}}],
             [6, {"type":"attempt","attempt":1,"http_status":200,"error":null,"bytes":12,"ms":34,
                 "retry_ms":500,"output_ms":[0,10],"answer_ms":[2,9],
                 "usage":{"prompt_tokens":11,"completion_tokens":3},"timings":null,
@@ -1314,7 +1309,7 @@ mod recorded_tests {
     #[test]
     fn a_failed_run_keeps_its_outcome_and_no_record_or_diagnostic() {
         let done = json!({"type":"done","outcome":null,"error":"RemoteTurnFailed","detail":"boom",
-            "at":SECRET,"ms":9,"at_ms":10});
+            "at":SECRET,"total_ms":9,"ended_unix_ms":10,"by_phase":{"queued":9}});
         let failure = AuthorityFailure {
             run: 3,
             recorded: false,
@@ -1330,8 +1325,7 @@ mod recorded_tests {
         let bytes = serde_json::to_string(&failed).unwrap();
         assert!(!bytes.contains(SECRET));
         assert!(!bytes.contains("diagnostic"));
-        let done =
-            json!({"outcome":null,"error":"RemoteTurnFailed","detail":"boom","ms":9,"at_ms":10});
+        let done = json!({"outcome":null,"error":"RemoteTurnFailed","detail":"boom","total_ms":9,"ended_unix_ms":10,"by_phase":{"queued":9}});
         assert_eq!(failed.done, Some(serde_json::from_value(done).unwrap()));
         // A record that is not a done names nothing, and a failure the log
         // holds carries no record at all.

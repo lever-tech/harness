@@ -21,6 +21,7 @@ pub struct Agent {
     pub path: PathBuf,
     /// Unknown is never represented as idle.
     pub busy: Option<bool>,
+    pub status: Option<lh_core::status::Status>,
     pub activity: Option<&'static str>,
     /// When the newest turn began, as its record's wall clock timed it.
     pub started_ms: Option<u64>,
@@ -52,7 +53,7 @@ struct Known {
     usage: UsageTotal,
     busy: bool,
     started_ms: Option<u64>,
-    activity: Option<&'static str>,
+    status: Option<lh_core::status::Status>,
 }
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Identity {
@@ -125,12 +126,7 @@ impl Spending {
                     usage,
                     busy: facts.run.is_some(),
                     started_ms: facts.started_ms,
-                    activity: match facts.activity.as_deref() {
-                        Some("agenting") => Some("agenting"),
-                        Some("tooling") => Some("tooling"),
-                        Some("working") => Some("working"),
-                        _ => None,
-                    },
+                    status: facts.status,
                 });
                 node.available = true;
             }
@@ -177,12 +173,21 @@ impl Spending {
             let activity = match busy {
                 None => Some("unavailable"),
                 Some(false) => None,
-                Some(true) => node.cache.as_ref().and_then(|cache| cache.activity),
+                Some(true) => node
+                    .cache
+                    .as_ref()
+                    .and_then(|cache| cache.status.as_ref())
+                    .map(|status| status.phase.label()),
             };
             agents.push(Agent {
                 name: node.parts.join("/"),
                 path: node.path.clone(),
                 busy,
+                status: node
+                    .cache
+                    .as_ref()
+                    .filter(|_| node.available)
+                    .and_then(|cache| cache.status.clone()),
                 activity,
                 started_ms: node
                     .cache
@@ -333,8 +338,7 @@ mod tests {
             completed: None,
             run: None,
             endpoint: None,
-            current: None,
-            activity: None,
+            status: None,
             last_assistant: None,
         }
     }

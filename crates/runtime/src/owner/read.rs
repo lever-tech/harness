@@ -174,6 +174,20 @@ impl Session {
                 } => live_part(&self.live, history, end, source, index, offset, &mut cache),
                 request => answer(&self.path, history, end, durable, run, request, &mut cache),
             };
+            let result = result.map(|mut reply| {
+                let facts = match &mut reply {
+                    Reply::Facts(facts) => Some(facts.as_mut()),
+                    Reply::Start(start) => Some(&mut start.facts),
+                    _ => None,
+                };
+                if let Some(facts) = facts {
+                    facts.status = self
+                        .progress
+                        .snapshot()
+                        .filter(|status| Some(status.run) == run);
+                }
+                reply
+            });
             *lock(&self.read_cache) = cache;
             respond(request.reply, request.wake, result);
         }
@@ -469,15 +483,7 @@ fn facts(h: &History, end: u64, durable: u64, run: Option<u64>) -> projection::F
         completed: h.completed,
         run,
         endpoint: h.frame.as_ref().map(|f| f.endpoint.clone()),
-        current: current(h),
-        activity: run.map(|_| {
-            match pending_call(h).map(|call| call.function.name.as_str()) {
-                Some("agent") => "agenting",
-                Some(_) => "tooling",
-                None => "working",
-            }
-            .to_owned()
-        }),
+        status: None,
         last_assistant: h
             .messages
             .last()
@@ -600,29 +606,6 @@ fn head(h: &History, end: u64, through: usize, older: bool) -> lh_core::Head {
     }
 }
 
-fn pending_call(h: &History) -> Option<&lh_core::conversation::Call> {
-    let id = h.transcript.pending().front()?;
-    let message = h
-        .messages
-        .iter()
-        .rev()
-        .find(|m| m.role == lh_core::conversation::Role::Assistant)?;
-    message.tool_calls.iter().find(|c| &c.id == id)
-}
-fn current(h: &History) -> Option<String> {
-    let call = pending_call(h)?;
-    use lh_core::conversation::Tool;
-    let text = match call.tool(true, true, true) {
-        Ok(Tool::Shell(a)) => a
-            .command
-            .unwrap_or_else(|| format!("load {:?}", a.load.unwrap_or_default())),
-        Ok(Tool::Mcp(a)) => lh_core::conversation::mcp_text(&a),
-        Ok(Tool::Agent(a)) => lh_core::conversation::agent_text(&a.action),
-        Err(_) => call.function.name.clone(),
-    };
-    Some(lh_core::text::prefix(&text, 200).to_owned())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -633,6 +616,66 @@ mod tests {
     use serde_json::{Value, json};
     use std::io::Write;
     use std::path::Path;
+
+    #[test]
+    fn attach_and_agent_facts_share_the_owner_clock_even_with_a_cached_view() {
+        use lh_core::status::Phase;
+        use std::time::Duration;
+
+        let tmp = lh_testkit::tempdir();
+        let clock = Clock::test(None);
+        let owner = Session::new(
+            tmp.path().join("session"),
+            tmp.path().to_owned(),
+            clock.clone(),
+        );
+        {
+            let mut state = lock(&owner.state);
+            state.busy = Some(7);
+            state.log_end = Some(0);
+        }
+        struct Idle<'a>(&'a Session);
+        impl Drop for Idle<'_> {
+            fn drop(&mut self) {
+                lock(&self.0.state).busy = None;
+            }
+        }
+        let _idle = Idle(&owner);
+        owner.attach("view", None).unwrap();
+        owner.progress.begin(7);
+        clock.advance(Duration::from_millis(10));
+        owner.progress.observe(7, &lh_core::Event::Requested, 5);
+        let first = owner.status("view", 0, 0, false).unwrap().status.unwrap();
+        clock.advance(Duration::from_millis(15));
+        let attached = owner.status("view", 0, 0, false).unwrap().status.unwrap();
+        let builds = owner.builds();
+        let again = owner.status("view", 0, 0, false).unwrap().status.unwrap();
+        assert_eq!(owner.builds(), builds);
+        let mut projected = Vec::new();
+        for request in [Read::Facts, Read::Head] {
+            let (send, receive) = mpsc::sync_channel(1);
+            lock(&owner.state).reads.push_back(Request {
+                request,
+                reply: send,
+                wake: None,
+            });
+            owner.service_reads(&History::default(), Ok(0), 0);
+            let reply = receive.try_recv().unwrap().unwrap();
+            let facts = match reply {
+                Reply::Facts(facts) => *facts,
+                Reply::Start(start) => start.facts,
+                _ => panic!("facts"),
+            };
+            projected.push(facts.status.unwrap());
+        }
+        lock(&owner.state).busy = None;
+        assert_eq!(first.turn_elapsed_ms, 10);
+        assert_eq!(attached.turn_elapsed_ms, 25);
+        assert_eq!(attached.phase_elapsed_ms, 15);
+        assert_eq!(attached.phase, Phase::Requested);
+        assert_eq!(again, attached);
+        assert_eq!(projected, vec![attached.clone(), attached]);
+    }
 
     fn facts(owner: &Session) -> Box<projection::Facts> {
         let Reply::Facts(facts) = owner.read(Read::Facts).unwrap() else {
@@ -752,7 +795,9 @@ mod tests {
         append(
             json!({"type":"message","message":{"role":"assistant","content":"removed sentinel", "reasoning":"private thought"}}),
         );
-        let done = append(json!({"type":"done","outcome":"completed","error":null,"ms":1}));
+        let done = append(
+            json!({"type":"done","outcome":"completed","error":null,"total_ms":1,"ended_unix_ms":0,"by_phase":{"queued":1}}),
+        );
         let edit = append(
             json!({"type":"edit","messages":[0,1,{"role":"assistant","content":"inserted answer"}]}),
         );
@@ -1587,6 +1632,7 @@ mod tests {
             let b = a + literal.len() as u64;
             let (began, release) = fault::stall_failure(&path, kind);
             let mut status = lh_host::client::Status {
+                status: None,
                 incarnation: "fixture".into(),
                 warming: Default::default(),
                 busy: None,
@@ -1682,7 +1728,7 @@ mod tests {
             };
             assert_eq!(*end, b);
             match record {
-                Record::Done { ms: 37, .. } if kind == "done" => {}
+                Record::Done { timing, .. } if kind == "done" && timing.total_ms == 37 => {}
                 Record::Warm(warm) if kind == "warm" => {
                     assert_eq!(warm.exchange.usage.as_ref().unwrap().prompt_tokens, 29);
                 }

@@ -534,7 +534,12 @@ impl AgentJob<'_> {
         cost.spent(&snapshot.total);
         cost.complete &= snapshot.total.complete;
         parts.extend(cost.cost());
-        if busy && let Some(command) = &facts.current {
+        if busy
+            && let Some(command) = &facts
+                .status
+                .as_ref()
+                .and_then(|status| status.call.as_ref())
+        {
             parts.push(format!("now: {}", lh_core::text::prefix(command, 200)));
         }
         if let Some(running) = self.agents.running.get(name)
