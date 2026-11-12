@@ -605,6 +605,7 @@ fn a_view_that_joins_late_holds_what_one_there_from_the_start_does() {
         assert_eq!(turns[1].children.len(), 1, "the prompt, and no reply yet");
     }
     assert_eq!(early.glance, late.glance);
+    assert_eq!(&late.glance, actor.machine().state().glance());
     assert_eq!(
         early.history().first(),
         2,

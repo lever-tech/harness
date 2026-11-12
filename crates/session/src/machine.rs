@@ -462,7 +462,7 @@ impl Machine {
 
     /// Moves every queued prompt into the context. True if there was one.
     fn deliver(&mut self) -> Result<bool> {
-        let queued: Vec<Accepted> = self.state.queue().iter().cloned().collect();
+        let queued: Vec<Accepted> = self.state.queue().to_vec();
 
         for input in &queued {
             self.append(Record::Message {

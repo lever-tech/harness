@@ -5,7 +5,10 @@
 //! `apply` checks a record against everything before it and then takes it.
 //! A record it refuses changes nothing, so the same function guards the
 //! writer and validates a log read back from disk.
-use crate::record::{Accepted, Done, Edit, Entry, Header, Outcome, Record, Seq, Source, VERSION};
+use crate::{
+    protocol::Glance,
+    record::{Accepted, Done, Edit, Entry, Header, Outcome, Record, Seq, Source, VERSION},
+};
 use lh_core::{
     argv::Argv,
     conversation::{Call, Message, PROMPT_LIMIT, Transcript, child_named},
@@ -14,10 +17,7 @@ use lh_core::{
     record::{Frame, PolicyRecord, Settings, WHY_LIMIT},
     usage::{Usage, UsageTotal},
 };
-use std::{
-    collections::{BTreeMap, VecDeque},
-    sync::Arc,
-};
+use std::{collections::BTreeMap, sync::Arc};
 
 /// One message of a context.
 #[derive(Clone, Debug)]
@@ -58,21 +58,16 @@ pub struct State {
     /// The current context's calls and results, checked as they come.
     transcript: Transcript,
 
-    queue: VecDeque<Accepted>,
+    glance: Glance,
     inputs: u64,
     /// The highest key each client used.
     keys: BTreeMap<String, u64>,
 
     turn: Option<Turn>,
-    turns: u64,
     /// Decisions for calls that have no result yet.
     decided: BTreeMap<String, PolicyRecord>,
     children: BTreeMap<String, String>,
 
-    usage: UsageTotal,
-    /// What the provider counted for the current context, until an edit or a
-    /// rewind makes it another.
-    measured: Option<Usage>,
     measured_len: usize,
 }
 
@@ -89,15 +84,12 @@ impl Default for State {
             }],
             messages: BTreeMap::new(),
             transcript: Transcript::default(),
-            queue: VecDeque::new(),
+            glance: Glance::default(),
             inputs: 0,
             keys: BTreeMap::new(),
             turn: None,
-            turns: 0,
             decided: BTreeMap::new(),
             children: BTreeMap::new(),
-            usage: UsageTotal::default(),
-            measured: None,
             measured_len: 0,
         }
     }
@@ -129,6 +121,11 @@ impl State {
         self.next
     }
 
+    /// What a view shows besides history, from the same checked records.
+    pub fn glance(&self) -> &Glance {
+        &self.glance
+    }
+
     pub fn frame(&self) -> Option<&Frame> {
         self.frame.as_ref()
     }
@@ -148,8 +145,8 @@ impl State {
         &self.current().slots
     }
 
-    pub fn queue(&self) -> &VecDeque<Accepted> {
-        &self.queue
+    pub fn queue(&self) -> &[Accepted] {
+        &self.glance.queue
     }
 
     /// The number the next accepted prompt gets.
@@ -167,7 +164,7 @@ impl State {
     }
 
     pub fn turns(&self) -> u64 {
-        self.turns
+        self.glance.turns
     }
 
     /// The calls of the last reply that have no result yet, in order.
@@ -193,7 +190,7 @@ impl State {
     }
 
     pub fn usage(&self) -> &UsageTotal {
-        &self.usage
+        &self.glance.usage
     }
 
     /// Context slots already covered by the current provider measurement.
@@ -202,7 +199,7 @@ impl State {
     }
 
     pub fn measured(&self) -> Option<&Usage> {
-        self.measured.as_ref()
+        self.glance.measured.as_ref()
     }
 
     /// Whether a reply could be recorded now: it answers nothing open and
@@ -236,6 +233,7 @@ impl State {
             require(seq == 0 && header.version == VERSION)?;
             header.shell.shell()?;
             self.header = Some(header.clone());
+            self.glance.apply(record);
             self.next += 1;
             return Ok(());
         }
@@ -247,7 +245,6 @@ impl State {
             Record::Frame(frame) => {
                 require(frame.valid())?;
                 self.frame = Some(frame.clone());
-                self.measured = None;
                 self.measured_len = 0;
             }
 
@@ -260,25 +257,21 @@ impl State {
                 require(input.id == self.next_input())?;
                 require(valid_client(&input.client) && !self.taken(&input.client, input.key))?;
                 require(!input.text.is_empty() && input.text.len() <= PROMPT_LIMIT)?;
-                require(input.origin.valid() && self.queue.len() < PENDING_LIMIT)?;
+                require(input.origin.valid() && self.queue().len() < PENDING_LIMIT)?;
 
                 self.inputs = input.id;
                 self.keys.insert(input.client.clone(), input.key);
-                self.queue.push_back(input.clone());
             }
 
             Record::Withdrawn { inputs } => {
-                let queued = |id: &u64| self.queue.iter().any(|input| input.id == *id);
+                let queued = |id: &u64| self.queue().iter().any(|input| input.id == *id);
                 require(!inputs.is_empty() && inputs.iter().all(queued))?;
-
-                self.queue.retain(|input| !inputs.contains(&input.id));
             }
 
             Record::Started { turn, .. } => {
-                require(self.turn.is_none() && *turn == self.turns + 1)?;
+                require(self.turn.is_none() && *turn == self.turns() + 1)?;
                 require(self.frame.is_some())?;
 
-                self.turns = *turn;
                 self.turn = Some(Turn {
                     number: *turn,
                     started_ms: match record {
@@ -293,14 +286,11 @@ impl State {
                 self.transcript.check(message)?;
 
                 if let Some(id) = input {
-                    let queued = self.queue.iter().any(|input| input.id == *id);
+                    let queued = self.queue().iter().any(|input| input.id == *id);
                     require(queued && message.typed())?;
                 }
 
                 self.transcript.commit(message);
-                if let Some(id) = input {
-                    self.queue.retain(|input| input.id != *id);
-                }
                 if let Some(call) = &message.tool_call_id {
                     self.decided.remove(call);
                 }
@@ -310,11 +300,9 @@ impl State {
             Record::Attempt(attempt) => {
                 require(self.turn.is_some() && attempt.valid())?;
 
-                attempt.count(&mut self.usage);
                 // A summary request measures its own input, not the context.
                 let measures = attempt.error.is_none() && !attempt.summary;
                 if measures && attempt.usage.is_some() {
-                    self.measured = attempt.usage;
                     self.measured_len = self.context().len();
                 }
             }
@@ -348,8 +336,6 @@ impl State {
 
             Record::Warm(warm) => {
                 require(self.frame.is_some() && warm.valid())?;
-
-                warm.count(&mut self.usage);
             }
 
             Record::Done(done) => {
@@ -357,6 +343,7 @@ impl State {
             }
         }
 
+        self.glance.apply(record);
         self.next += 1;
         Ok(())
     }
@@ -389,7 +376,6 @@ impl State {
             .expect("the caller checked that the context is sendable");
         self.contexts.push(Context { from: seq, slots });
         self.decided.clear();
-        self.measured = None;
         self.measured_len = 0;
     }
 
@@ -428,8 +414,6 @@ impl State {
         }
         if let Some(frame) = &edit.frame {
             self.frame = Some(frame.clone());
-            self.measured = None;
-            self.measured_len = 0;
         }
         self.begin(seq, slots);
 

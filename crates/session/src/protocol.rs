@@ -76,6 +76,7 @@ impl Glance {
             Record::Frame(frame) => {
                 self.model = frame.model.clone();
                 self.effort = frame.effort;
+                self.measured = None;
             }
 
             Record::Settings(settings) => {
