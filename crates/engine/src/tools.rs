@@ -331,6 +331,18 @@ impl Engine {
                         },
                         request => request,
                     };
+                    let (phase, label) = match &request {
+                        Request::Shell(call) => (
+                            lh_core::status::Phase::Tool,
+                            call.command.as_deref().unwrap_or("load"),
+                        ),
+                        Request::Mcp(call) => (
+                            lh_core::status::Phase::Tool,
+                            call.tool.as_deref().unwrap_or(&call.server),
+                        ),
+                        Request::Agent(_) => (lh_core::status::Phase::Agents, "agent"),
+                    };
+                    host.phase(phase, Some(label))?;
                     let mut finished = None;
                     if let Request::Agent(call) = &request {
                         match self.await_children(host, run, call) {

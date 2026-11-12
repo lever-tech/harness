@@ -252,11 +252,12 @@ impl History {
                 error,
                 detail,
                 at,
-                ..
+                timing,
             } => {
                 self.open
                     && outcome.is_some() != error.is_some()
                     && valid_failure(error, detail, at)
+                    && timing.valid()
             }
             Record::Child {
                 name,
@@ -1171,15 +1172,20 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn done_completion_time_is_optional_and_the_helper_leaves_it_unset() {
+    fn done_carries_a_required_completion_time_and_a_checked_partition() {
         let result = Ok(Outcome::Completed);
-        let mut record = serde_json::to_value(Record::done(&result, 50)).unwrap();
-        assert!(record.get("at_ms").is_none());
-        for at_ms in [None, Some(123)] {
-            record["at_ms"] = json!(at_ms);
-            let read = serde_json::from_value::<Record>(record.clone()).unwrap();
-            assert!(matches!(read, Record::Done { ms: 50, at_ms: a, .. } if a == at_ms));
-        }
+        let record = Record::done(&result, 50);
+        let Record::Done { timing, .. } = &record else {
+            unreachable!()
+        };
+        assert_eq!(timing.total_ms, 50);
+        assert_eq!(timing.ended_unix_ms, 0);
+        assert!(timing.valid());
+        let mut encoded = serde_json::to_value(record).unwrap();
+        assert!(encoded.get("ms").is_none());
+        encoded["ended_unix_ms"] = json!(123);
+        let read = serde_json::from_value::<Record>(encoded).unwrap();
+        assert!(matches!(read, Record::Done { timing, .. } if timing.ended_unix_ms == 123));
     }
 
     #[test]

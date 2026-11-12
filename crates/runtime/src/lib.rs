@@ -7,6 +7,7 @@
 mod children;
 mod execution;
 mod live;
+mod progress;
 mod projection;
 mod settings;
 mod warming;

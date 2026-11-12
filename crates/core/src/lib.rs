@@ -26,6 +26,7 @@ pub mod policy;
 pub mod projection;
 pub mod record;
 pub mod sse;
+pub mod status;
 pub mod text;
 pub mod time;
 pub mod tool;

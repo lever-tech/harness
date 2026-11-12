@@ -168,7 +168,10 @@ impl State {
         rows
     }
     pub(crate) fn turn_time(&self) -> Option<Duration> {
-        self.since.map(|since| self.clock.elapsed(since))
+        self.view
+            .core
+            .turn_elapsed(self.clock.moment())
+            .map(Duration::from_millis)
     }
     #[cfg(test)]
     pub(crate) fn rule(&self) -> String {
@@ -406,7 +409,7 @@ impl State {
     /// Returns what the redraw loop watches of a running turn, its whole seconds and the spinner's
     /// step; the screen is redrawn when either changes.
     pub(crate) fn tick(&self) -> Option<(u64, u128)> {
-        let elapsed = self.clock.elapsed(self.since?);
+        let elapsed = self.turn_time()?;
         Some((elapsed.as_secs(), elapsed.as_millis() / SPIN.as_millis()))
     }
     /// Switching views drops local presentation only; the authority keeps accepted and queued

@@ -42,7 +42,7 @@ use std::{
 /// The log's file name inside its session directory.
 pub const LOG: &str = "conversation.jsonl";
 /// The only session format accepted by this build; older logs are never converted.
-pub const VERSION: u64 = 17;
+pub const VERSION: u64 = 18;
 const RECORD_LIMIT: usize = 16 * 1024 * 1024;
 /// The session record itself is far smaller than a general record; bound the
 /// header-only read independently so listing many sessions stays cheap.
@@ -1641,7 +1641,7 @@ mod tests {
             json!({"type":"attempt","attempt":1,"http_status":200,"error":null,"bytes":0,"ms":0,
                 "retry_ms":null,"output_ms":null,"answer_ms":null,"usage":null,"timings":null,
                 "body_sha256":"0000000000000000"}),
-            json!({"type":"done","outcome":"completed","error":null,"ms":0}),
+            json!({"type":"done","outcome":"completed","error":null,"total_ms":0,"ended_unix_ms":0,"by_phase":{"queued":0}}),
             header_line(VERSION),
         ] {
             let (_tmp, path, mut session) = fresh();
@@ -2636,7 +2636,7 @@ mod tests {
                 json!({"type": "done",
                     "outcome": if failed { json!(null) } else { json!("completed") },
                     "error": if failed || rng.chance(10) { json!("Cancelled") } else { json!(null) },
-                    "ms": 5})
+                    "total_ms":5,"ended_unix_ms":0,"by_phase":{"queued":5}})
             }
             "calls" => {
                 let mut assistant = Message::text(Role::Assistant, String::new());

@@ -64,7 +64,11 @@ pub(super) fn report(
             // Warnings may echo provider text, so they never enter the live lines. A note belongs
             // to a view's status line, a reset to its reader, and a record has its canonical
             // journal representation.
-            Event::Warning { .. } | Event::Note { .. } | Event::Reset | Event::Record(_) => {}
+            Event::Status { .. }
+            | Event::Warning { .. }
+            | Event::Note { .. }
+            | Event::Reset
+            | Event::Record(_) => {}
         }
     }
     emit(event)

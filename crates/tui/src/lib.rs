@@ -980,6 +980,7 @@ impl<'a> Ui<'a> {
                     reload = true;
                 }
                 Message::Event(line) => reload |= self.recorded(line),
+                Message::Status(status) => self.state.update(lh_core::Event::Status { status }),
                 Message::Approval(question) => match term.as_deref_mut() {
                     Some(_) => self.ask(question),
                     None => self.asked.push(question),
@@ -4137,7 +4138,9 @@ mod physical_acceptance {
             // Keep the complete dense final message: its unique tail is not
             // a separate cheap record that could hide an incomplete replay.
             append([&answer, &last][usize::from(mib == 20 && turn + 1 == mib * 2)]);
-            append(&encode(json!({"type":"done","outcome":"completed","ms":1})));
+            append(&encode(
+                json!({"type":"done","outcome":"completed","total_ms":1,"ended_unix_ms":0,"by_phase":{"queued":1}}),
+            ));
         }
         file.flush().unwrap();
         let bytes = file.get_ref().metadata().unwrap().len();

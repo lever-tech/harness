@@ -18,6 +18,9 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
+    Status {
+        status: Option<crate::status::Status>,
+    },
     /// A model request starts, before any output arrives.
     Requested,
     /// The request's first output arrived: text, reasoning, or tool arguments.
@@ -84,6 +87,7 @@ pub struct Snapshot {
     pub run: Option<u64>,
     pub seen: u64,
     pub busy: bool,
+    pub status: Option<crate::status::Status>,
     pub cursor: Cursor,
     /// The session through `head.end`, folded as a replay folds it: a view
     /// adds only the records after it.
@@ -206,6 +210,7 @@ pub enum AuthorityEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         run: Option<u64>,
         busy: bool,
+        status: Option<crate::status::Status>,
         warming: crate::warming::Status,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         failure: Option<wire::Failed>,
@@ -274,7 +279,7 @@ mod authority_events {
             "encode": {"tokens": 0, "ms": 0, "measured": false},
             "decode": {"tokens": 0, "ms": 0, "measured": false},
         });
-        json!({"incarnation": "incarnation-7", "run": 4, "seen": 40, "busy": true,
+        json!({"incarnation": "incarnation-7", "run": 4, "seen": 40, "busy": true, "status": null,
             "cursor": {"log": 40, "live": 3},
             "head": {"end": end, "open": false, "usage": totals, "warming": totals,
                 "warm_requests": 0, "first": first, "records": records,
@@ -298,8 +303,10 @@ mod authority_events {
                 error: Some("RemoteTurnFailed".into()),
                 detail: Some("boom".into()),
                 at: Some(SECRET.into()),
-                ms: 9,
-                at_ms: Some(10),
+                timing: crate::status::Timing {
+                    ended_unix_ms: 10,
+                    ..crate::status::Timing::queued(9)
+                },
             }),
             outcome: None,
             error: Some("RemoteTurnFailed".into()),
@@ -310,6 +317,7 @@ mod authority_events {
         };
         let (receipt, text) = (receipt(), "unsent".into());
         AuthorityEvent::Status {
+            status: None,
             incarnation: "incarnation-7".into(),
             end: Some(40),
             run: Some(3),

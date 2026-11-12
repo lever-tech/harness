@@ -2483,9 +2483,19 @@ fn the_log_numbers_turns_and_carries_the_facts() {
     }
     let done = log.last().unwrap();
     assert_eq!(done["outcome"], "completed");
-    assert!(done["error"].is_null() && done["ms"].is_u64(), "{done}");
+    assert!(
+        done["error"].is_null() && done["total_ms"].is_u64(),
+        "{done}"
+    );
     // `--json` printed the same records, in the same order.
-    let live = ["requested", "generating", "text", "reasoning", "warning"];
+    let live = [
+        "requested",
+        "generating",
+        "text",
+        "reasoning",
+        "warning",
+        "status",
+    ];
     let printed: Vec<Value> = (stdout(&output).lines())
         .map(|line| serde_json::from_str(line).unwrap())
         .filter(|event: &Value| !live.contains(&event["type"].as_str().unwrap()))
@@ -4087,7 +4097,7 @@ fn stopped_by(signal: libc::c_int) {
         let mut terminal = crate::tui::Pty::start(dir, &args);
         // The child's own row, with what it does and how long: the parent
         // shows no request of its own while it waits.
-        terminal.until("w · tooling · ");
+        terminal.until("w · tool · ");
         // A child wait is busy but has no model request/activity row; the
         // new real view attached to this exact still-running session.
         assert!(alive());
@@ -4801,13 +4811,13 @@ fn tracing_is_local_and_leaves_every_wire_request_unchanged() {
             let traces = of_type(&log, "trace");
             assert_eq!(traces.len(), usize::from(on), "{wire}");
             let done = of_type(&log, "done")[0];
-            assert_eq!(done.get("at_ms").is_some(), on, "{wire}");
+            assert!(done["ended_unix_ms"].is_u64(), "{wire}");
             let printed = (stdout(&output).lines())
                 .map(|line| serde_json::from_str::<Value>(line).unwrap())
                 .find(|record| record["type"] == "done");
             assert_eq!(printed.as_ref(), Some(done), "{wire}");
             if on {
-                assert!(done["at_ms"].as_u64().is_some());
+                assert!(done["ended_unix_ms"].as_u64().is_some());
                 assert_eq!(traces[0]["cost"]["above"]["tokens"], 1000);
                 let metadata = serde_json::to_string(&traces).unwrap();
                 for private in [
@@ -4839,7 +4849,7 @@ fn tracing_is_local_and_leaves_every_wire_request_unchanged() {
 }
 
 #[test]
-fn tracing_completion_time_excludes_preflight_from_the_recorded_wall_interval() {
+fn completion_ledger_includes_preflight_and_always_records_the_wall_end() {
     use std::io::Write;
     for enabled in [false, true] {
         let tmp = lh_testkit::tempdir();
@@ -4860,18 +4870,17 @@ fn tracing_completion_time_excludes_preflight_from_the_recorded_wall_interval() 
         let (started, done) = (of_type(&log, "started")[0], of_type(&log, "done")[0]);
         let start = lh_host::clock::TEST_START_MS;
         assert_eq!(started["at_ms"], start + 5000);
-        assert_eq!(done["ms"], 5700, "duration still includes preflight");
-        if enabled {
-            assert_eq!(done["at_ms"], start + 5700);
-            let naive = started["at_ms"].as_u64().unwrap() + done["ms"].as_u64().unwrap();
-            assert_ne!(
-                naive,
-                done["at_ms"].as_u64().unwrap(),
-                "Started plus invocation duration is not the wall completion time"
-            );
-        } else {
-            assert!(done.get("at_ms").is_none());
-        }
+        assert_eq!(done["total_ms"], 5700, "duration still includes preflight");
+        assert_eq!(done["ended_unix_ms"], start + 5700);
+        assert_eq!(done["by_phase"]["queued"], 5000);
+        assert_eq!(done["by_phase"]["requested"], 700);
+        let buckets: u64 = done["by_phase"]
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|value| value.as_u64().unwrap())
+            .sum();
+        assert_eq!(buckets, 5700);
     }
 }
 
@@ -4909,9 +4918,9 @@ fn tracing_can_toggle_on_resume_and_records_only_rates_for_the_logged_model() {
     );
     assert!(traces[0]["origin"].is_null());
     let completion_times: Vec<_> = (of_type(&log, "done").iter())
-        .map(|record| record.get("at_ms").is_some())
+        .map(|record| record["ended_unix_ms"].is_u64())
         .collect();
-    assert_eq!(completion_times, [false, true, false, true]);
+    assert_eq!(completion_times, [true; 4]);
 }
 
 #[test]
@@ -4960,7 +4969,7 @@ fn child_tracing_is_independent_and_correlates_the_dispatch() {
             let traces = of_type(&log, "trace");
             assert_eq!(!traces.is_empty(), enabled);
             let done = of_type(&log, "done")[0];
-            assert_eq!(done.get("at_ms").is_some(), enabled, "{path}");
+            assert!(done["ended_unix_ms"].is_u64(), "{path}");
             if !(enabled && path.ends_with("/w")) {
                 continue;
             }

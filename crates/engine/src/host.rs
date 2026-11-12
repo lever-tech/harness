@@ -114,6 +114,7 @@ pub trait Host {
     fn append(&mut self, record: Record) -> Result<()>;
     /// Whether the journal faulted: it takes no more records.
     fn failed(&self) -> bool;
+    fn phase(&mut self, phase: lh_core::status::Phase, call: Option<&str>) -> Result<()>;
     /// Reports an event to the live lines and the views.
     fn observe(&mut self, event: Event) -> Result<()>;
     fn now(&self) -> Moment;

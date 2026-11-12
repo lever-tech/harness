@@ -456,6 +456,9 @@ impl Host for SyntheticHost {
     fn failed(&self) -> bool {
         self.faulted
     }
+    fn phase(&mut self, _: lh_core::status::Phase, _: Option<&str>) -> Result<()> {
+        Ok(())
+    }
     fn observe(&mut self, event: Event) -> Result<()> {
         self.events.push(event);
         Ok(())

@@ -385,6 +385,7 @@ impl View {
                 self.seen = seen;
             }
             AuthorityEvent::Status {
+                status,
                 incarnation,
                 end,
                 run,
@@ -420,6 +421,7 @@ impl View {
                     true => self.running(),
                     false => self.stopped(),
                 }
+                self.core.set_status(status, self.now);
                 for warning in warnings {
                     // A warning is news, not history: it shows once, in the
                     // status line, and only when it is newer than the last.
@@ -855,6 +857,7 @@ impl View {
             .since
             .filter(|_| snapshot.busy && snapshot.run == self.run);
         self.adopt_run(snapshot.run);
+        self.core.set_status(snapshot.status.clone(), self.now);
         self.seen = snapshot.seen;
         self.busy = snapshot.busy;
         self.ended = None;
@@ -932,8 +935,7 @@ impl View {
                     error: done.error.clone(),
                     detail: done.detail.clone(),
                     at: None,
-                    ms: done.ms,
-                    at_ms: done.at_ms,
+                    timing: done.timing.clone(),
                 }),
                 self.now,
             );
@@ -1834,6 +1836,7 @@ mod view_tests {
     }
     fn snapshot() -> Snapshot {
         Snapshot {
+            status: None,
             incarnation: "inc-7".into(),
             run: Some(4),
             seen: 0,
@@ -1859,8 +1862,10 @@ mod view_tests {
             outcome: Some(Outcome::Completed),
             error: None,
             detail: None,
-            ms: 1_500,
-            at_ms: None,
+            timing: lh_core::status::Timing {
+                ended_unix_ms: 0,
+                ..lh_core::status::Timing::queued(1_500)
+            },
         };
         text(Recorded::Done(done), 3)
     }
@@ -1895,6 +1900,7 @@ mod view_tests {
     impl Status {
         fn event(self) -> AuthorityEvent {
             AuthorityEvent::Status {
+                status: None,
                 incarnation: self.incarnation.into(),
                 end: Some(0),
                 run: self.run,

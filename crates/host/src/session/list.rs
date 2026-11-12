@@ -371,7 +371,7 @@ mod tests {
                     }}})));
                     append(if large { &large_answer } else { &small_answer });
                     append(&line(
-                        json!({"type":"done", "outcome":"completed", "error":null, "ms":1}),
+                        json!({"type":"done", "outcome":"completed", "error":null, "total_ms":1,"ended_unix_ms":0,"by_phase":{"queued":1}}),
                     ));
                 }
             }

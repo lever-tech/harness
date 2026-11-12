@@ -212,6 +212,10 @@ impl Host for Turn<'_, '_, '_> {
         self.stop_child(name);
     }
     fn children_waiting(&mut self, waiting: bool) {
+        if waiting {
+            self.progress
+                .phase(self.start.run, lh_core::status::Phase::Agents, None);
+        }
         self.lane.iter().for_each(|lane| lane.pause(waiting));
     }
     fn release_children(&mut self) {
@@ -221,7 +225,7 @@ impl Host for Turn<'_, '_, '_> {
         self.files(error)
     }
     fn stamp_done(&self, done: &mut Record) {
-        super::stamp(done, self.cfg, &self.clock, self.began.take());
+        super::stamp(done, self.progress.finish(self.start.run));
     }
     fn end_run(&mut self, end: &lh_engine::input::Completion) {
         let done_at = end.recorded.then(|| self.session.bytes());
@@ -283,6 +287,10 @@ impl Host for Turn<'_, '_, '_> {
     }
     fn failed(&self) -> bool {
         self.session.journal.failed
+    }
+    fn phase(&mut self, phase: lh_core::status::Phase, call: Option<&str>) -> Result<()> {
+        self.progress.phase(self.start.run, phase, call);
+        Ok(())
     }
     fn observe(&mut self, event: Event) -> Result<()> {
         self.emit(event)
@@ -355,23 +363,37 @@ impl Host for Turn<'_, '_, '_> {
         let Some(mailbox) = (self.channels.mailbox.as_mut()).filter(|m| m.interactive()) else {
             return Ok(None);
         };
+        let previous = self.progress.snapshot();
+        self.progress.phase(
+            self.start.run,
+            lh_core::status::Phase::Approval,
+            Some(request.tool_call_id()),
+        );
         // The lanes pause before the question is published.
         self.lane.iter().for_each(|lane| lane.pause(true));
-        let Some((_, answer)) = mailbox.ask(request, why)? else {
-            return Ok(None);
-        };
-        let answer = self.block(
-            |_| match answer.try_recv() {
-                Ok(answer) => Some(answer),
-                Err(std::sync::mpsc::TryRecvError::Empty) => None,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    Some(Err(Error::new(Error::CANCELLED)))
-                }
-            },
-            |_| unreachable!("approval needs an interactive mailbox"),
-        );
+        let pending = mailbox.ask(request, why);
+        let answer = (|| {
+            let Some((_, answer)) = pending? else {
+                return Ok(None);
+            };
+            self.block(
+                |_| match answer.try_recv() {
+                    Ok(answer) => Some(answer),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        Some(Err(Error::new(Error::CANCELLED)))
+                    }
+                },
+                |_| unreachable!("approval needs an interactive mailbox"),
+            )
+            .map(Some)
+        })();
         self.lane.iter().for_each(|lane| lane.pause(false));
-        answer.map(Some)
+        if let Some(previous) = previous {
+            self.progress
+                .phase(self.start.run, previous.phase, previous.call.as_deref());
+        }
+        answer
     }
     fn tool(&mut self, request: &Request, finished: Option<&str>) -> Result<Ran> {
         let started = match request {

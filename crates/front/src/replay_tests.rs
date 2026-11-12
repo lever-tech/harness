@@ -210,8 +210,10 @@ fn replay_shows_calls_without_a_result() {
         error: Some("Cancelled".into()),
         detail: None,
         at: None,
-        ms: 0,
-        at_ms: None,
+        timing: lh_core::status::Timing {
+            ended_unix_ms: 0,
+            ..lh_core::status::Timing::queued(0)
+        },
     });
     let mut core = Core::default();
     let mut local = local(80);

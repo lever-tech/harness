@@ -64,6 +64,7 @@ const BATCH_BYTES: usize = 256 * 1024;
 const BATCHES: usize = 8;
 
 pub(crate) enum Message {
+    Status(Option<lh_core::status::Status>),
     Event(Seen),
     /// FIFO barrier before a fresh live replay from a completed owner seed.
     Replayed(u64),
@@ -738,6 +739,7 @@ struct Files {
     ended: Option<u64>,
     /// The busy state, receipt watermark and launch epoch last published.
     observed: Option<(Option<u64>, WatchAt)>,
+    status: Option<lh_core::status::Status>,
     warming: Option<lh_core::warming::Status>,
     log_failed: Option<bool>,
     /// The log length a failed read was last reported at, so a log that stays unreadable is
@@ -764,6 +766,7 @@ impl Files {
             pending: None,
             ended: None,
             observed: None,
+            status: None,
             warming: None,
             log_failed: None,
             trouble: None,
@@ -934,6 +937,18 @@ impl Files {
         if self.observed != Some(current) {
             outbox.post(Message::Observed(current.0, at.admitted, at.epoch));
             self.observed = Some(current);
+        }
+        let mut phase = status.status.clone();
+        if let Some(phase) = &mut phase {
+            phase.phase_elapsed_ms = 0;
+            phase.turn_elapsed_ms = 0;
+            if let Some(retry) = &mut phase.retry {
+                retry.in_ms = 0;
+            }
+        }
+        if self.status != phase {
+            outbox.post(Message::Status(status.status.clone()));
+            self.status = phase;
         }
         let (resolved, added) = Question::replace(&mut self.questions, status.questions);
         for question in resolved {
@@ -1354,6 +1369,33 @@ mod tests {
         assert_eq!(replay.waiting, None);
     }
     #[test]
+    fn status_ages_do_not_create_poll_feedback_and_transitions_reach_the_view() {
+        let mut files = files(10);
+        let (mut sender, receiver) = outbox();
+        let clock = Clock::test(None);
+        let ledger = lh_core::status::Ledger::new(7, clock.moment(), clock.wall_ms());
+        let mut update = status(Some(7), Vec::new());
+        update.status = Some(ledger.snapshot(clock.moment()));
+        publish(&mut files, &mut sender, update.clone());
+        let first = sent(&mut sender, &receiver);
+        assert!(
+            first
+                .iter()
+                .any(|message| matches!(message, Message::Status(Some(_))))
+        );
+        clock.advance(Duration::from_millis(50));
+        update.status = Some(ledger.snapshot(clock.moment()));
+        publish(&mut files, &mut sender, update.clone());
+        assert!(sent(&mut sender, &receiver).is_empty());
+        update.status.as_mut().unwrap().phase = lh_core::status::Phase::Requested;
+        publish(&mut files, &mut sender, update);
+        assert!(
+            matches!(sent(&mut sender, &receiver).as_slice(), [Message::Status(Some(status))]
+            if status.phase == lh_core::status::Phase::Requested)
+        );
+    }
+
+    #[test]
     fn idle_warming_status_changes_are_delivered_once_without_log_activity() {
         let mut files = files(10);
         let (mut sender, receiver) = outbox();
@@ -1770,6 +1812,7 @@ mod tests {
         let clock = Clock::test(None);
         clock.advance(Duration::from_secs(90));
         let agent = session::spending::Agent {
+            status: None,
             name: "parent/review".into(),
             path: PathBuf::from("/sessions/parent/agents/review"),
             busy: Some(true),

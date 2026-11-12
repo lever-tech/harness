@@ -511,7 +511,7 @@ mod tests {
         );
         let done = append(
             &mut log,
-            json!({"type":"done","outcome":"completed","error":null,"ms":0}),
+            json!({"type":"done","outcome":"completed","error":null,"total_ms":0,"ended_unix_ms":0,"by_phase":{"queued":0}}),
         );
         let mut cache = Cache::default();
         let row = row_cached(&mut cache, "id".into(), path.clone()).unwrap();
@@ -641,7 +641,7 @@ mod tests {
         );
         append(
             &mut log,
-            json!({"type":"done","outcome":"completed","error":null,"ms":0}),
+            json!({"type":"done","outcome":"completed","error":null,"total_ms":0,"ended_unix_ms":0,"by_phase":{"queued":0}}),
         );
         let original = std::fs::read(path.join(LOG)).unwrap();
         let marker = path.join(SEEN);

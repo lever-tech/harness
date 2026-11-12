@@ -213,6 +213,7 @@ pub(super) struct Session {
     incarnation: String,
     /// The latest run's lines, which its views read with the log.
     live: crate::live::Live,
+    progress: Arc<crate::progress::Progress>,
     machine: Mutex<Machine>,
     state: Arc<Mutex<State>>,
     warming: Arc<crate::warming::Lane>,
@@ -501,6 +502,10 @@ impl Session {
             reaper,
             approvals,
             incarnation,
+            progress: Arc::new(crate::progress::Progress::new(
+                clock.clone(),
+                Some(live.clone()),
+            )),
             live,
             resident: Mutex::new(None),
             writer: Arc::default(),
@@ -1116,10 +1121,11 @@ impl Session {
             .into_result()
     }
     fn target(&self, id: u64, seen: Option<u64>) -> Run {
+        self.progress.begin(id);
         Run {
             id,
             seen,
-            handle: RunControl::new(id, &self.state, &self.signal),
+            handle: RunControl::new(id, &self.state, &self.signal, &self.progress),
         }
     }
     /// Publishes this run and recovers input in one transaction. A follow-up keeps the worker's
@@ -1435,6 +1441,10 @@ impl Session {
         status.returned = state.recover(client, claim)?;
         status.ended = state.views.get(client).and_then(|view| view.ended.clone());
         drop(state);
+        status.status = self
+            .progress
+            .snapshot()
+            .filter(|progress| status.busy == Some(progress.run));
         status.warnings.retain(|(sequence, _)| *sequence > warnings);
         Ok((version, status))
     }
@@ -1456,6 +1466,7 @@ impl Session {
                 incarnation: self.incarnation.clone(),
                 warming: self.warming.status(),
                 busy: state.busy,
+                status: None,
                 seen: state.log_end,
                 queued: state
                     .pending
@@ -1733,15 +1744,22 @@ struct Control {
     closed: std::sync::atomic::AtomicBool,
     state: Weak<Mutex<State>>,
     signal: Weak<Signal>,
+    progress: Weak<crate::progress::Progress>,
 }
 impl RunControl {
-    fn new(run: u64, state: &Arc<Mutex<State>>, signal: &Arc<Signal>) -> Self {
+    fn new(
+        run: u64,
+        state: &Arc<Mutex<State>>,
+        signal: &Arc<Signal>,
+        progress: &Arc<crate::progress::Progress>,
+    ) -> Self {
         Self(Arc::new(Control {
             run,
             flag: Arc::new(lh_host::cancel::Flag::new(false)),
             closed: std::sync::atomic::AtomicBool::new(false),
             state: Arc::downgrade(state),
             signal: Arc::downgrade(signal),
+            progress: Arc::downgrade(progress),
         }))
     }
     fn flag(&self) -> &lh_host::cancel::Flag {
@@ -1751,6 +1769,9 @@ impl RunControl {
         self.0.flag.load(Ordering::Acquire)
     }
     fn stop(&self) {
+        if let Some(progress) = self.0.progress.upgrade() {
+            progress.phase(self.0.run, lh_core::status::Phase::Stopping, None);
+        }
         self.0.flag.store(true, Ordering::Release);
         self.close();
     }
