@@ -1,0 +1,382 @@
+//! A bounded prompt, its grapheme caret, sent recall and local edit history.
+mod layout;
+mod motion;
+mod undo;
+
+use lh_core::{
+    conversation::PROMPT_LIMIT,
+    keys::{Code, Key},
+    text::Texts,
+};
+use lh_front::Line;
+use undo::Undo;
+
+/// Why an atomic insertion was refused; the existing text and caret are unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refused {
+    PromptLimit,
+}
+
+/// The visible prompt rows and a viewport-relative caret; zero geometry has no caret.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Laid {
+    pub lines: Vec<Line>,
+    pub cursor: Option<(u16, u16)>,
+    pub scroll: usize,
+    pub total_rows: usize,
+}
+
+/// A pure editor. Unbound vertical keys use the width of its most recent layout.
+#[derive(Default)]
+pub struct Composer {
+    text: String,
+    cursor: usize,
+    history: Texts<String, 128, { 1024 * 1024 }>,
+    draft: String,
+    undo: Undo,
+    killed: String,
+    killing: bool,
+    width: Option<u16>,
+    scroll: usize,
+    goal: Option<usize>,
+    refused: Option<Refused>,
+}
+
+impl Composer {
+    /// Start an empty editor; before the first layout, arrows use explicit lines only.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The source text, not its escaped or wrapped presentation.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// Whether sending would supply no text.
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+
+    /// The last rejected editing-key insertion, for the caller's transient status.
+    pub fn refusal(&self) -> Option<Refused> {
+        self.refused
+    }
+
+    /// Restore a whole prompt atomically, placing its caret at the end and ending recall.
+    pub fn set(&mut self, text: String) -> Result<(), Refused> {
+        self.check(text.len())?;
+        self.text = text;
+        self.cursor = self.text.len();
+        self.history.end();
+        self.draft.clear();
+        self.reset();
+        Ok(())
+    }
+
+    /// Send the text whole, remembering nonempty, nonduplicate prompts for recall.
+    pub fn take(&mut self) -> String {
+        let text = std::mem::take(&mut self.text);
+        if !text.is_empty() && self.history.last() != Some(&text) {
+            self.history.end();
+            self.history.push(text.clone());
+        }
+        self.history.end();
+        self.draft.clear();
+        self.cursor = 0;
+        self.reset();
+        text
+    }
+
+    /// Insert a bracketed paste as one undo step, keeping LF and dropping other controls.
+    pub fn paste(&mut self, text: &str) -> Result<(), Refused> {
+        let bytes = text
+            .chars()
+            .filter(|ch| !ch.is_control() || *ch == '\n')
+            .map(char::len_utf8)
+            .sum::<usize>();
+        self.check(self.text.len().saturating_add(bytes))?;
+        let clean: String = text
+            .chars()
+            .filter(|ch| !ch.is_control() || *ch == '\n')
+            .collect();
+        self.stop();
+        self.insert(&clean, false)
+    }
+
+    /// Handle a key left unbound by the keymap; false means it has no editor meaning.
+    /// Refused printable/yank/newline insertions are handled and exposed through refusal().
+    pub fn key(&mut self, key: Key) -> bool {
+        self.refused = None;
+        if key.control && !key.alt {
+            let code = match key.code {
+                Code::Char(ch) => ch.to_ascii_lowercase(),
+                Code::Left => return self.move_word(false),
+                Code::Right => return self.move_word(true),
+                _ => return false,
+            };
+            match code {
+                'a' => self.focus(self.start()),
+                'e' => self.focus(self.end()),
+                'b' => self.focus(motion::before(&self.text, self.cursor)),
+                'f' => self.focus(motion::after(&self.text, self.cursor)),
+                'p' => self.vertical(false),
+                'n' => self.vertical(true),
+                'h' => self.erase(motion::before(&self.text, self.cursor), self.cursor),
+                'd' => self.erase(self.cursor, motion::after(&self.text, self.cursor)),
+                'k' => self.kill(self.cursor, self.kill_end(), false),
+                'u' => self.kill(self.start(), self.cursor, true),
+                'w' => self.kill(
+                    motion::word_back(&self.text, self.cursor),
+                    self.cursor,
+                    true,
+                ),
+                'y' => {
+                    self.stop();
+                    let text = self.killed.clone();
+                    let _ = self.insert(&text, false);
+                }
+                'z' if key.shift => self.restore(true),
+                'z' | '_' => self.restore(false),
+                'j' | 'm' => {
+                    self.stop();
+                    let _ = self.insert("\n", false);
+                }
+                _ => return false,
+            }
+            return true;
+        }
+        if key.alt && !key.control {
+            match key.code {
+                Code::Char('b') | Code::Left => return self.move_word(false),
+                Code::Char('f') | Code::Right => return self.move_word(true),
+                Code::Char('d') => self.kill(
+                    self.cursor,
+                    motion::word_forward(&self.text, self.cursor),
+                    false,
+                ),
+                Code::Backspace => self.kill(
+                    motion::word_back(&self.text, self.cursor),
+                    self.cursor,
+                    true,
+                ),
+                _ => return false,
+            }
+            return true;
+        }
+        if key.control || key.alt {
+            return false;
+        }
+        match key.code {
+            Code::Char(ch) if !ch.is_control() => {
+                self.killing = false;
+                self.goal = None;
+                let _ = self.insert(ch.encode_utf8(&mut [0; 4]), true);
+            }
+            Code::Enter => {
+                self.stop();
+                let _ = self.insert("\n", false);
+            }
+            Code::Tab => {
+                self.stop();
+                let _ = self.insert("\t", false);
+            }
+            Code::Backspace => self.erase(motion::before(&self.text, self.cursor), self.cursor),
+            Code::Delete => self.erase(self.cursor, motion::after(&self.text, self.cursor)),
+            Code::Left => self.focus(motion::before(&self.text, self.cursor)),
+            Code::Right => self.focus(motion::after(&self.text, self.cursor)),
+            Code::Home => self.focus(self.start()),
+            Code::End => self.focus(self.end()),
+            Code::Up => self.vertical(false),
+            Code::Down => self.vertical(true),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Lay out with the same wrapped rows used by vertical motion, keeping the caret visible.
+    pub fn lay(&mut self, width: u16, rows: u16) -> Laid {
+        if self.width != Some(width) {
+            self.goal = None;
+        }
+        self.width = Some(width);
+        let wrapped = layout::rows(&self.text, usize::from(width).max(1));
+        let position = layout::position(&wrapped, self.cursor, usize::from(width).max(1));
+        let total_rows = wrapped.len();
+        if width == 0 || rows == 0 {
+            return Laid {
+                lines: Vec::new(),
+                cursor: None,
+                scroll: self.scroll,
+                total_rows,
+            };
+        }
+        let height = usize::from(rows);
+        self.scroll = self.scroll.min(position.0);
+        self.scroll = self.scroll.max((position.0 + 1).saturating_sub(height));
+        self.scroll = self.scroll.min(total_rows.saturating_sub(height));
+        let lines = wrapped
+            .into_iter()
+            .skip(self.scroll)
+            .take(height)
+            .map(|row| row.line)
+            .collect();
+
+        Laid {
+            lines,
+            cursor: Some(((position.0 - self.scroll) as u16, position.1 as u16)),
+            scroll: self.scroll,
+            total_rows,
+        }
+    }
+
+    /// Refuse growth without altering text, selection, undo or recall.
+    fn check(&mut self, bytes: usize) -> Result<(), Refused> {
+        self.refused = (bytes > PROMPT_LIMIT).then_some(Refused::PromptLimit);
+        self.refused.map_or(Ok(()), Err)
+    }
+
+    /// Insert at a cluster seam, recording only the first snapshot of a typing run.
+    fn insert(&mut self, text: &str, typing: bool) -> Result<(), Refused> {
+        self.check(self.text.len().saturating_add(text.len()))?;
+        if text.is_empty() {
+            return Ok(());
+        }
+        self.undo.record(&self.text, self.cursor, typing);
+        self.text.insert_str(self.cursor, text);
+        self.cursor = motion::ceil(&self.text, self.cursor + text.len());
+        Ok(())
+    }
+
+    /// Delete whole clusters as one edit, without changing the yank buffer.
+    fn erase(&mut self, start: usize, end: usize) {
+        self.stop();
+        if start == end {
+            return;
+        }
+        self.undo.record(&self.text, self.cursor, false);
+        self.text.replace_range(start..end, "");
+        self.cursor = motion::ceil(&self.text, start);
+    }
+
+    /// Kill to the line end, or the newline itself when already at that end.
+    fn kill_end(&self) -> usize {
+        let end = self.end();
+        if end == self.cursor {
+            motion::after(&self.text, end)
+        } else {
+            end
+        }
+    }
+
+    /// Keep a consecutive directional kill chain in order for one later yank.
+    fn kill(&mut self, start: usize, end: usize, backward: bool) {
+        if start == end {
+            self.undo.separate();
+            return;
+        }
+        let mut cut = self.text[start..end].to_owned();
+        if self.killing {
+            if backward {
+                cut.push_str(&self.killed);
+            } else {
+                cut = format!("{}{cut}", self.killed);
+            }
+        }
+        self.erase(start, end);
+        self.killed = cut;
+        self.killing = true;
+    }
+
+    /// Break a typing/kill run and any preferred vertical column.
+    fn stop(&mut self) {
+        self.undo.separate();
+        self.killing = false;
+        self.goal = None;
+    }
+
+    /// Move without editing; every target is a cluster boundary.
+    fn focus(&mut self, at: usize) {
+        self.stop();
+        self.cursor = at;
+    }
+
+    /// The current logical line's beginning, matching the old prompt's Ctrl-A/Home.
+    fn start(&self) -> usize {
+        self.text[..self.cursor].rfind('\n').map_or(0, |at| at + 1)
+    }
+
+    /// The current logical line's end, matching the old prompt's Ctrl-E/End.
+    fn end(&self) -> usize {
+        self.text[self.cursor..]
+            .find('\n')
+            .map_or(self.text.len(), |at| self.cursor + at)
+    }
+
+    /// Move a word by the old whitespace-based shell convention.
+    fn move_word(&mut self, forward: bool) -> bool {
+        let at = if forward {
+            motion::word_forward(&self.text, self.cursor)
+        } else {
+            motion::word_back(&self.text, self.cursor)
+        };
+        self.focus(at);
+        true
+    }
+
+    /// Undo or redo a whole edit while restoring its exact cluster caret.
+    fn restore(&mut self, redo: bool) {
+        self.stop();
+        if let Some(state) = self.undo.restore(&self.text, self.cursor, redo) {
+            self.text = state.text;
+            self.cursor = state.cursor;
+        }
+    }
+
+    /// Leave a replaced or sent prompt's local editing and scroll state behind.
+    fn reset(&mut self) {
+        self.stop();
+        self.undo = Undo::default();
+        self.scroll = 0;
+        self.refused = None;
+    }
+
+    /// Keep a preferred display column across short rows; recall only at visual edges.
+    fn vertical(&mut self, down: bool) {
+        let width = self
+            .width
+            .map_or(usize::MAX, |width| usize::from(width).max(1));
+        let rows = layout::rows(&self.text, width);
+        let position = layout::position(&rows, self.cursor, width);
+        let goal = self.goal.unwrap_or(position.1);
+        if let Some(at) = layout::vertical(&rows, position.0, goal, down, width) {
+            self.focus(at);
+            self.goal = Some(goal);
+        } else {
+            self.recall(!down);
+        }
+    }
+
+    /// Return the saved draft after stepping through bounded, deduplicated sent prompts.
+    fn recall(&mut self, older: bool) {
+        let (at, len) = (self.history.cursor(), self.history.len());
+        let next = if older && at > 0 {
+            at - 1
+        } else if !older && at < len {
+            at + 1
+        } else {
+            return;
+        };
+        if at == len {
+            self.draft = self.text.clone();
+        }
+        self.text = self
+            .history
+            .get(next)
+            .cloned()
+            .unwrap_or_else(|| self.draft.clone());
+        self.cursor = self.text.len();
+        self.history.seek(next);
+        self.reset();
+    }
+}
