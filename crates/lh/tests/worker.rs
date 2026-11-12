@@ -344,6 +344,7 @@ fn fd_bootstrap(mode: &str, rest: &[String]) {
         serde_json::to_vec(&serde_json::json!({
             "fds": flags,
             "soft_limit": fd_limit().rlim_cur,
+            "hard_limit": fd_limit().rlim_max,
         }))
         .unwrap(),
     )
@@ -370,10 +371,24 @@ fn fd_probe(mode: &str) {
     let entries: Vec<(i32, i32)> = serde_json::from_value(manifest["fds"].clone()).unwrap();
     assert_eq!(entries.len(), 3);
     assert!(entries[0].0 >= 8 && entries[1].0 >= 300 && entries[2].0 >= 400);
+    let before = manifest["soft_limit"].as_u64().unwrap();
+    let hard = manifest["hard_limit"].as_u64().unwrap();
+    let cap = if cfg!(target_os = "macos") {
+        10_240
+    } else {
+        u64::MAX
+    };
+    let expected = if mode == "closed" {
+        before.max(hard.min(cap))
+    } else {
+        before
+    };
+    let limit = fd_limit();
     assert_eq!(
-        serde_json::json!(fd_limit().rlim_cur),
-        manifest["soft_limit"]
+        serde_json::json!(limit.rlim_cur),
+        serde_json::json!(expected)
     );
+    assert_eq!(serde_json::json!(limit.rlim_max), manifest["hard_limit"]);
     if mode == "marked" {
         for &(fd, _) in &entries {
             assert_eq!(fd_flags(fd) & libc::FD_CLOEXEC, 0);
