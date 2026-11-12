@@ -13,6 +13,7 @@ members = [
     "crates/serve",
     "crates/testkit",
     "crates/tui",
+    "crates/view",
     "crates/wasm",
 ]
 default-members = ["crates/lh"]
