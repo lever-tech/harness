@@ -28,23 +28,22 @@ use crate::record::{
 #[derive(Default)]
 pub struct History {
     header: Option<Header>,
-    /// Authoritative display order; messages refer to the sole message store.
+    /// Chronological display order; message sources survive context edits.
     pub display: Vec<crate::projection::Display>,
     /// One past the last row a view opens on. A refresh bill does append a row,
     /// but a trailing one never advances this: an initial read would then scan a
     /// dense suffix of bills it does not show.
     pub display_end: usize,
-    /// In-memory semantic replay start for each display item. Part of the sole
-    /// fold, rebuilt on Edit, never another disk index or renderer.
+    /// Semantic replay start for each chronological display item.
     pub display_contexts: Vec<usize>,
     // Conservatively retain call/thinking context until a user boundary. The
     // owner does not implement Markdown to guess whether a reply closes it.
     display_group: bool,
     pub sources: Vec<crate::projection::Source>,
-    /// End of the newest `Record::Edit`, the only record that can change what
-    /// a display index means: it replaces `display` whole, so a window built
-    /// before it no longer addresses the same rows. A frame, a settings change
-    /// or an append moves no index and leaves this where it was.
+    archived: BTreeMap<crate::projection::Source, Message>,
+    source_end: u64,
+    /// End of the newest context edit; fences private context reads.
+    /// Display ranks remain chronological across this revision.
     pub order: u64,
     pub epoch: u64,
     pub completed: Option<u64>,
@@ -225,12 +224,20 @@ impl History {
         let recorded = self.settings.as_ref().and_then(|s| s.shell.as_ref());
         recorded.or(self.header.as_ref().map(|header| &header.shell))
     }
-    /// Applies one record, or fails and changes nothing. A fixture fold: it
-    /// has no log offset, so its sources are empty and an edit in it moves no
-    /// order. A log's records are committed with their source.
+    /// Applies a fixture record with a stable synthetic source. Log writers
+    /// commit records with their physical source instead.
     pub fn apply(&mut self, record: Record) -> Result<()> {
         self.check(&record)?;
-        self.commit_source(record, crate::projection::Source::default());
+        let end = self
+            .source_end
+            .checked_add(1)
+            .ok_or(Error::new("LogOffsetOverflow"))?;
+        let source = crate::projection::Source {
+            start: self.source_end,
+            end,
+            slot: 0,
+        };
+        self.commit_source(record, source);
         Ok(())
     }
     /// Whether `apply` takes `record`. Changes nothing: a writer checks a
@@ -316,7 +323,9 @@ impl History {
     /// an invariant violation.
     pub fn commit_source(&mut self, record: Record, source: crate::projection::Source) {
         use crate::projection::Display;
+        self.source_end = self.source_end.max(source.end);
         let previous_display = self.display.len();
+        let context_change = matches!(&record, Record::Edit { .. });
         let checkpoint = matches!(&record, Record::Message { message, .. }
             if message.role == Role::User || (!self.display_group && message.role == Role::Assistant
                 && message.content.as_deref().is_some_and(|text| !text.trim().is_empty())));
@@ -355,27 +364,24 @@ impl History {
             }
             Record::Edit { messages, .. } => {
                 self.order = source.end;
-                self.sources = messages
-                    .iter()
-                    .enumerate()
-                    .map(|(slot, entry)| match entry {
-                        Entry::Keep(n) => self.sources.get(*n).copied().unwrap_or_default(),
-                        Entry::New(_) => crate::projection::Source {
-                            slot: slot as u64,
-                            ..source
-                        },
-                    })
-                    .collect();
-                self.display = self
-                    .sources
-                    .iter()
-                    .enumerate()
-                    .skip(1)
-                    .map(|(index, source)| Display::Message {
-                        index,
-                        source: *source,
-                    })
-                    .collect();
+                self.display_group = false;
+                self.display.push(Display::Metadata {
+                    record: Box::new(crate::wire::Recorded::from_record(&record).unwrap()),
+                    source,
+                });
+                for (slot, entry) in messages.iter().enumerate() {
+                    if let Entry::New(message) = entry
+                        && message.role != Role::System
+                    {
+                        self.display.push(Display::Message {
+                            index: slot,
+                            source: crate::projection::Source {
+                                slot: slot as u64,
+                                ..source
+                            },
+                        });
+                    }
+                }
             }
             Record::Policy(_) => {
                 self.policy_end = source.end;
@@ -410,7 +416,6 @@ impl History {
         }
         let hidden = matches!(&record, Record::Accepted { .. } | Record::Acked { .. });
         let kept = (self.keep && !hidden).then(|| record.clone());
-        let mut edited = false;
         match record {
             Record::Accepted {
                 input,
@@ -476,16 +481,22 @@ impl History {
                 }
             }
             Record::Edit { messages, frame } => {
-                self.edit(messages);
+                self.edit(messages, source);
                 if let Some(frame) = frame {
+                    self.archived
+                        .insert(self.sources[0], self.messages[0].clone());
+                    self.sources[0] = source;
                     self.messages[0] = frame.system();
                     self.frame = Some(frame);
                 }
-                edited = true;
             }
             Record::Frame(frame) => {
                 match self.messages.first_mut() {
-                    Some(system) => *system = frame.system(),
+                    Some(system) => {
+                        self.archived.insert(self.sources[0], system.clone());
+                        self.sources[0] = source;
+                        *system = frame.system();
+                    }
                     None => self.messages.push(frame.system()),
                 }
                 self.frame = Some(frame);
@@ -516,72 +527,26 @@ impl History {
                 child.sent += 1;
             }
         }
-        if edited {
-            let mut context = 0;
-            self.display_group = false;
-            self.display_contexts = self
-                .display
-                .iter()
-                .enumerate()
-                .map(|(rank, item)| {
-                    if let Display::Message { index, .. } = item {
-                        let message = &self.messages[*index];
-                        if message.role == Role::User {
-                            context = rank;
-                            self.display_group = false;
-                        } else if !self.display_group
-                            && message.role == Role::Assistant
-                            && message
-                                .content
-                                .as_deref()
-                                .is_some_and(|text| !text.trim().is_empty())
-                        {
-                            context = rank;
-                        }
-                        self.display_group |=
-                            !message.tool_calls.is_empty() || message.role == Role::Tool;
-                    }
-                    context
-                })
-                .collect();
+        let context = if checkpoint || context_change {
+            previous_display
         } else {
-            let context = if checkpoint {
-                previous_display
-            } else {
-                self.display_contexts.last().copied().unwrap_or(0)
-            };
-            self.display_contexts.resize(self.display.len(), context);
-        }
+            self.display_contexts.last().copied().unwrap_or(0)
+        };
+        self.display_contexts.resize(self.display.len(), context);
         if let Some(record) = kept {
-            if edited {
-                self.rebuild_tail();
-            } else {
-                let message = |record: &Record| matches!(record, Record::Message { .. });
-                self.shown += message(&record) as usize;
-                self.tail_warms += matches!(record, Record::Warm(_)) as usize;
-                self.tail.push_back(record);
-                self.trim_tail();
-            }
+            self.shown += usize::from(matches!(record, Record::Message { .. }));
+            self.tail_warms += usize::from(matches!(record, Record::Warm(_)));
+            self.tail.push_back(record);
+            self.trim_tail();
         }
     }
-    /// An edit replaces the conversation, and the records of what it dropped
-    /// must not be shown again: keep one message record per message it left,
-    /// oldest first, within the tail limit.
-    fn rebuild_tail(&mut self) {
-        self.tail.clear();
-        self.tail_warms = 0;
-        self.shown = self.messages.len();
-        self.skipped = 0;
-        self.tail.extend(
-            self.messages
-                .iter()
-                .cloned()
-                .map(|message| Record::Message {
-                    input: None,
-                    message,
-                }),
-        );
-        self.trim_tail();
+    /// A source remains readable after it leaves the model context.
+    pub fn message_at(&self, source: crate::projection::Source) -> Option<&Message> {
+        self.sources
+            .iter()
+            .position(|current| *current == source)
+            .and_then(|index| self.messages.get(index))
+            .or_else(|| self.archived.get(&source))
     }
     fn trim_tail(&mut self) {
         let message = |record: &Record| matches!(record, Record::Message { .. });
@@ -785,7 +750,7 @@ impl History {
         }
         Ok(())
     }
-    fn edit(&mut self, entries: Vec<Entry>) {
+    fn edit(&mut self, entries: Vec<Entry>, source: crate::projection::Source) {
         let transcript = match self.check_edit(&entries) {
             Ok(transcript) => transcript,
             Err(_) => unreachable!("commit follows check"),
@@ -794,12 +759,26 @@ impl History {
             .into_iter()
             .map(Some)
             .collect();
-        self.messages = (entries.into_iter())
-            .map(|entry| match entry {
-                Entry::Keep(n) => old[n].take().unwrap(),
-                Entry::New(message) => *message,
-            })
-            .collect();
+        let sources = std::mem::take(&mut self.sources);
+        for (slot, entry) in entries.into_iter().enumerate() {
+            let (message, origin) = match entry {
+                Entry::Keep(n) => (old[n].take().unwrap(), sources[n]),
+                Entry::New(message) => (
+                    *message,
+                    crate::projection::Source {
+                        slot: slot as u64,
+                        ..source
+                    },
+                ),
+            };
+            self.messages.push(message);
+            self.sources.push(origin);
+        }
+        for (origin, message) in sources.into_iter().zip(old) {
+            if let Some(message) = message {
+                self.archived.insert(origin, message);
+            }
+        }
         self.prompts = self
             .messages
             .iter()
@@ -1076,7 +1055,7 @@ pub(crate) mod tests {
         apply(&mut history, json!([{"type":"edit","messages":[0,1]}]));
         warmed(&history);
         let warm = |record: &Record| matches!(record, Record::Warm(_));
-        assert!(!history.tail.iter().any(warm));
+        assert!(history.tail.iter().any(warm));
     }
 
     #[test]
@@ -1117,7 +1096,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn an_edit_drops_removed_messages_from_the_display_tail() {
+    fn edits_preserve_the_chronological_display_tail() {
         let mut history = framed("instructions\n");
         history.tail_limit = Some(usize::MAX);
         for (role, text) in [
@@ -1136,7 +1115,13 @@ pub(crate) mod tests {
             _ => None,
         };
         let shown: Vec<String> = history.tail.iter().filter_map(text).collect();
-        assert_eq!(shown, ["instructions", "one", "a1"]);
+        assert_eq!(shown, ["one", "a1", "two", "a2"]);
+        assert_eq!(history.display.len(), 5);
+        for item in &history.display {
+            if let crate::projection::Display::Message { source, .. } = item {
+                assert!(history.message_at(*source).is_some());
+            }
+        }
         assert_eq!(history.skipped, 0);
     }
 
@@ -1279,7 +1264,14 @@ pub(crate) mod tests {
             Entry::New(log(json!({"role":"assistant","content":"edited"}))),
         ];
         let expected = history.check_edit(&entries).unwrap();
-        history.edit(entries);
+        history.edit(
+            entries,
+            crate::projection::Source {
+                start: 100,
+                end: 101,
+                slot: 0,
+            },
+        );
         assert_eq!(history.transcript.pending(), expected.pending());
         assert_eq!(history.messages.len(), 2);
         assert_eq!(history.messages[1].content.as_deref(), Some("edited"));
@@ -1289,9 +1281,12 @@ pub(crate) mod tests {
     #[should_panic(expected = "commit follows check")]
     fn an_unchecked_edit_is_an_invariant_violation() {
         let mut history = History::default();
-        history.edit(vec![Entry::New(log(
-            json!({"role":"user","content":"no system first"}),
-        ))]);
+        history.edit(
+            vec![Entry::New(log(
+                json!({"role":"user","content":"no system first"}),
+            ))],
+            crate::projection::Source::default(),
+        );
     }
 
     #[test]

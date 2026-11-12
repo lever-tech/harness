@@ -1,26 +1,10 @@
 //! Source identities and bounded redacted fragments of the owner's sole fold.
 //!
-//! I1. One record replaces `History.display` whole, `Record::Edit`; every other
-//! record appends or changes nothing. An index changes meaning if and only if
-//! an Edit was folded since the reader's window was made.
-//! I2. A window's identity is `revision = [incarnation, newest Edit end]`, a
-//! value the owner issues in `Head` and `Facts` and a client only adopts from
-//! one, never computes.
-//! I3. An Edit makes a shown window stale. A view reseeds from the head it is
-//! given; it never patches `display` from the Edit itself.
-//! I4. A read that names a position either answers from the owner's current
-//! fold or is refused with `Reply::Stale(Box<Head>)`, the head that supersedes
-//! it. No refusal is an error, so no refusal can reach a display. A read that
-//! names no position — `Facts`, `Busy`, `Delegated`, `Head`, `Child`,
-//! `Preview` — cannot be refused at all. The `Projection*` names and
-//! `RuntimeProtocol` are faults, not refusals: a normal session cannot produce
-//! one, and every host shows it.
-//! I5. `Fragment` carries both a read's payload and an editor's upload staging,
-//! so it keeps `(revision, index, source, offset, bytes, next)`: an upload names
-//! the position it writes and is refused exactly like a read.
-//!
-//! An edit keeps the original sources of Keep entries and assigns embedded New
-//! messages their edit slot.
+//! Display ranks are chronological and never reused by an edit. Context edits
+//! still advance the private read revision, so an editor cannot apply a stale
+//! context and clients reseed against the same source-addressed history.
+//! Fragment continuations name their revision, rank and source. A stale read
+//! returns the current head, never a partially changed record.
 use crate::{
     error::{Error, Result},
     json,

@@ -220,8 +220,10 @@ mod tests {
     }
     fn state(history: &History) -> (u64, Vec<Pending>, Value, Value) {
         let shown = |item: &Display| match item {
-            Display::Message { index, .. } => {
-                json!(crate::wire::message_record(&history.messages[*index]))
+            Display::Message { source, .. } => {
+                json!(crate::wire::message_record(
+                    history.message_at(*source).unwrap()
+                ))
             }
             Display::Metadata { record, .. } => json!(record),
         };

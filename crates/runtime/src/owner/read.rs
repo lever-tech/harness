@@ -314,13 +314,9 @@ fn answer(
                 return Ok(stale(h, end));
             };
             let part = match item {
-                Display::Message {
-                    index: message,
-                    source,
-                } => {
+                Display::Message { source, .. } => {
                     let message = h
-                        .messages
-                        .get(*message)
+                        .message_at(*source)
                         .ok_or_else(|| Error::new("ProjectionReply"))?;
                     let record = lh_core::wire::message_record(message);
                     cache.part(0, &record, revision, index as u64, *source, offset)?
@@ -806,7 +802,7 @@ mod tests {
         let owner = opened(&path, tmp.path());
         let first = facts(&owner);
         let counts = (first.end, first.durable, first.messages, first.records);
-        assert_eq!(counts, (edit.1, edit.1, 3, 2));
+        assert_eq!(counts, (edit.1, edit.1, 3, 7));
         assert_eq!(
             first.settings.as_ref().unwrap().name.as_deref(),
             Some("owner name")
@@ -832,7 +828,7 @@ mod tests {
             })
         };
         for (index, span, slot, expected) in
-            [(0, user, 0, "kept user"), (1, edit, 2, "inserted answer")]
+            [(2, user, 0, "kept user"), (6, edit, 2, "inserted answer")]
         {
             let Reply::Fragment(part) = record(first.revision, index).unwrap() else {
                 panic!("fragment")
@@ -855,7 +851,7 @@ mod tests {
             stale.revision, first.revision,
             "the head that supersedes it"
         );
-        assert_eq!((stale.records, stale.open), (2, false));
+        assert_eq!((stale.records, stale.open), (7, false));
         let after = owner.resident_facts();
         let loaded = after.loaded_bytes;
         assert_eq!(
@@ -864,6 +860,76 @@ mod tests {
         );
         assert_eq!(after.thread, initial.thread);
     }
+    #[test]
+    fn cold_pages_keep_every_message_across_multiple_context_edits() {
+        let tmp = lh_testkit::tempdir();
+        let path = tmp.path().join("session");
+        let mut log = journal(&path);
+        for turn in 0..3 {
+            log.append(message(Role::User, &format!("goal-{turn}")))
+                .unwrap();
+            log.append(message(Role::Assistant, &"x".repeat(900_000)))
+                .unwrap();
+            log.append(Record::Edit {
+                frame: None,
+                messages: vec![Entry::Keep(0)],
+            })
+            .unwrap();
+        }
+        drop(log);
+
+        let owner = opened(&path, tmp.path());
+        let Reply::Start(start) = owner.read(Read::Head).unwrap() else {
+            panic!("head");
+        };
+        assert_eq!(start.facts.messages, 1);
+        let revision = start.head.revision;
+        let mut head = start.head;
+        let mut seen = std::collections::BTreeSet::new();
+        let mut goals = Vec::new();
+        loop {
+            for index in head.first..head.records {
+                if !seen.insert(index) {
+                    continue;
+                }
+                let (record, _, _) =
+                    projection::assemble::<lh_core::wire::Recorded>(revision, index, |offset| {
+                        match owner.read(Read::Record {
+                            revision,
+                            index,
+                            offset,
+                        })? {
+                            Reply::Fragment(part) => Ok(part),
+                            _ => panic!("fragment"),
+                        }
+                    })
+                    .unwrap();
+                if let lh_core::wire::Recorded::Message { message } = record
+                    && message.role == Role::User
+                {
+                    goals.push(message.content.unwrap().into_owned());
+                }
+            }
+            if head.first == 0 {
+                break;
+            }
+            let Reply::Head(previous) = owner
+                .read(Read::Before {
+                    revision,
+                    index: head.first,
+                })
+                .unwrap()
+            else {
+                panic!("older page");
+            };
+            assert!(previous.first < head.first);
+            head = *previous;
+        }
+        goals.sort();
+        assert_eq!(goals, ["goal-0", "goal-1", "goal-2"]);
+        assert_eq!(seen.len(), start.facts.records as usize);
+    }
+
     fn journal(path: &Path) -> Log {
         use lh_core::record::{Frame, Header};
         let (mut log, _) = Log::open(path).unwrap();
