@@ -12,6 +12,7 @@
 #![deny(unreachable_pub, clippy::pub_use)]
 
 pub mod actor;
+pub mod connection;
 pub mod log;
 pub mod open;
 pub mod registry;

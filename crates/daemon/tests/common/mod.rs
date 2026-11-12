@@ -3,24 +3,37 @@
 #![allow(dead_code)]
 
 use lh_core::{
+    argv::Argv,
     conversation::{Message, Role},
-    record::InputOrigin,
+    error::Result,
+    record::{InputOrigin, Settings},
     time::{Moment, Wall},
     usage::Speed,
     wire::ModelResult,
 };
-use lh_daemon::{actor::Mail, log};
-use lh_host::file::Directory;
+use lh_daemon::{
+    actor::{self, Actor, Handle, Mail, Watcher, Workers},
+    log,
+    registry::{Host, Post, Registry, Start},
+};
+use lh_host::file::{Directory, Open};
 use lh_session::{
-    machine::{Config, Exchange, Input, Now, Sent},
+    machine::{Config, Exchange, Input, Now, Request, Sent, ToolRequest},
     record::{Record, VERSION},
     retry::Budget,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     fs,
     path::PathBuf,
-    sync::atomic::{AtomicU32, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+        mpsc::{Receiver, Sender},
+    },
+    thread,
+    time::Duration,
 };
 
 pub const CLIENT: &str = "00000000000000aa";
@@ -123,4 +136,96 @@ pub fn prompt(key: u64, text: &str) -> Mail {
         text: text.into(),
         origin: InputOrigin::View,
     })
+}
+
+/// A host whose sessions are mailboxes the test reads, and whose reports
+/// the test writes.
+#[derive(Default)]
+pub struct Played {
+    pub started: Vec<(String, Option<String>)>,
+    pub mail: BTreeMap<String, Receiver<Mail>>,
+    pub watchers: BTreeMap<String, Watcher>,
+}
+
+impl Host for Played {
+    fn start(&mut self, start: Start<'_>) -> Result<Handle> {
+        match start.birth {
+            Some(_) => drop(start.dir.file(log::NAME, Open::New)?),
+            None => drop(start.dir.file(log::NAME, Open::Read)?),
+        }
+
+        let (handle, mailbox) = actor::mailbox();
+        let profile = start.birth.map(|birth| birth.profile.clone());
+        let id = start.id.to_owned();
+
+        self.started.push((id.clone(), profile));
+        self.mail.insert(id.clone(), mailbox);
+        self.watchers.insert(id, start.watcher);
+
+        Ok(handle)
+    }
+}
+
+/// Workers whose model says what it was told.
+struct Echo;
+
+impl Workers for Echo {
+    fn request(&mut self, id: u64, request: Request, back: Handle) {
+        let user = |message: &&Arc<lh_core::conversation::Message>| message.role == Role::User;
+        let last = request.messages.iter().rev().find(user);
+        let text = last.and_then(|message| message.content.clone());
+
+        back.send(Input::Replied {
+            request: id,
+            exchange: Box::new(answer(&format!("heard: {}", text.unwrap_or_default()))),
+        });
+    }
+
+    fn abort(&mut self, _id: u64) {}
+    fn consult(&mut self, _call: String, _program: Argv, _input: Value, _back: Handle) {}
+    fn run(&mut self, _request: ToolRequest, _back: Handle) {}
+    fn kill(&mut self, _call: &str) {}
+}
+
+/// A host of real actors, each on its thread.
+pub struct Threads;
+
+impl Host for Threads {
+    fn start(&mut self, start: Start<'_>) -> Result<Handle> {
+        let dir = start.dir;
+
+        let (mut actor, mailbox) = match start.birth {
+            Some(birth) => {
+                let mut records = opening();
+                records.push(Record::Settings(Settings {
+                    name: None,
+                    profile: birth.profile.clone(),
+                    effort: None,
+                    shell: None,
+                }));
+
+                Actor::create(dir, &records, config(), Echo)?
+            }
+            None => Actor::open(dir, config(), Echo, now(0))?,
+        };
+
+        actor.watch(start.watcher, now(0));
+        let handle = actor.handle();
+
+        thread::spawn(move || actor.run(mailbox, || now(1)));
+        Ok(handle)
+    }
+}
+
+pub fn daemon(dir: &Dir, budget: usize) -> Sender<Post> {
+    let (registry, posts) = Registry::new(dir.0.path().to_owned(), Threads, budget);
+    let inbox = registry.inbox();
+
+    thread::spawn(move || registry.run(posts, || Moment::from_millis(0)));
+    inbox
+}
+
+pub fn heard<T>(receiver: &Receiver<T>) -> T {
+    let heard = receiver.recv_timeout(Duration::from_secs(20));
+    heard.unwrap_or_else(|_| panic!("an answer in time"))
 }
