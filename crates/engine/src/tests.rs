@@ -691,7 +691,7 @@ fn forced_followup_checks_context_and_duplicate_text_keeps_its_identity() {
         Reply::text("second checkpoint"),
         Reply::text("second follow-up"),
     ];
-    let (mut engine, mut host) = serving(json!({"compact_threshold": 200}), replies);
+    let (mut engine, mut host) = serving(json!({"compact_threshold": 500}), replies);
     host.idle
         .push_back(idle(accepted(2, "same"), Intent::Force));
     host.idle.push_back(idle(accepted(3, "same"), Intent::Run));
