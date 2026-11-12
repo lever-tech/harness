@@ -2,6 +2,7 @@
 members = [
     "crates/config",
     "crates/core",
+    "crates/daemon",
     "crates/engine",
     "crates/fields",
     "crates/front",

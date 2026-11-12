@@ -1,0 +1,18 @@
+[package]
+name = "lh-daemon"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "The owner of live sessions: one actor per session around its machine, its log on disk, and the workers that perform its effects"
+
+[lib]
+doctest = false
+
+[dependencies]
+lh-core = { path = "../core" }
+lh-host = { path = "../host" }
+lh-session = { path = "../session" }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

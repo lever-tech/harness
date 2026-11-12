@@ -1,0 +1,140 @@
+//! One session's log on disk: a JSON record per line, appended by the one
+//! process that holds the file's lock, and never rewritten.
+use lh_core::error::{Error, Fact, Result};
+use lh_host::file::{self, Directory, Open};
+use lh_session::record::{Record, Seq};
+use std::{
+    fs::File,
+    io::{BufRead, BufReader, Read},
+    os::unix::fs::FileExt,
+};
+
+/// The log's name in its session's directory.
+pub const NAME: &str = "log.jsonl";
+
+/// Bytes of one record's line.
+pub const RECORD_LIMIT: usize = 16 * 1024 * 1024;
+
+pub struct Log {
+    file: File,
+    /// Where each record's line begins, then where the log ends.
+    offsets: Vec<u64>,
+    /// Appended since the last sync.
+    dirty: bool,
+}
+
+impl Log {
+    /// A new log in `dir`, which must not hold one yet.
+    pub fn create(dir: &Directory) -> Result<Self> {
+        let file = dir.file(NAME, Open::New)?;
+        lock(&file)?;
+        dir.sync()?;
+
+        Ok(Self {
+            file,
+            offsets: vec![0],
+            dirty: false,
+        })
+    }
+
+    /// An existing log and its records. A last line without its newline is
+    /// a write the process did not survive: it is cut off, since nobody was
+    /// told of it. Any other line that is no record fails the open.
+    pub fn open(dir: &Directory) -> Result<(Self, Vec<Record>)> {
+        let file = dir.file(NAME, Open::Write)?;
+        lock(&file)?;
+
+        let mut records = Vec::new();
+        let mut offsets = vec![0];
+        let mut end = 0u64;
+
+        let mut reader = BufReader::new(&file);
+
+        loop {
+            let mut line = Vec::new();
+            let limit = RECORD_LIMIT as u64 + 1;
+            let read = (&mut reader).take(limit).read_until(b'\n', &mut line)?;
+
+            if read == 0 || line.last() != Some(&b'\n') {
+                break;
+            }
+
+            let record = serde_json::from_slice(&line).map_err(|error| {
+                let line = records.len() + 1;
+                Error::from(error).with(Fact::Detail("record", line.to_string()))
+            })?;
+            records.push(record);
+
+            end += read as u64;
+            offsets.push(end);
+        }
+
+        file.set_len(end)?;
+
+        let log = Self {
+            file,
+            offsets,
+            dirty: false,
+        };
+        Ok((log, records))
+    }
+
+    /// How many records the log holds: the number the next one gets.
+    pub fn len(&self) -> Seq {
+        self.offsets.len() as Seq - 1
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Writes the record's line. It is on disk after the next `sync`.
+    pub fn append(&mut self, record: &Record) -> Result<Seq> {
+        let mut line = serde_json::to_vec(record)?;
+        line.push(b'\n');
+
+        if line.len() > RECORD_LIMIT {
+            return Err(Error::new("RecordLimit"));
+        }
+        let end = self.offsets[self.offsets.len() - 1];
+        self.file.write_all_at(&line, end)?;
+
+        let seq = self.len();
+        self.offsets.push(end + line.len() as u64);
+        self.dirty = true;
+
+        Ok(seq)
+    }
+
+    pub fn sync(&mut self) -> Result<()> {
+        if self.dirty {
+            file::sync(&self.file)?;
+            self.dirty = false;
+        }
+        Ok(())
+    }
+
+    /// Up to `limit` records from `from` on.
+    pub fn read(&self, from: Seq, limit: usize) -> Result<Vec<Record>> {
+        let first = (from as usize).min(self.offsets.len() - 1);
+        let last = first.saturating_add(limit).min(self.offsets.len() - 1);
+
+        let mut bytes = vec![0; (self.offsets[last] - self.offsets[first]) as usize];
+        self.file.read_exact_at(&mut bytes, self.offsets[first])?;
+
+        let mut records = Vec::with_capacity(last - first);
+        for line in bytes.split_inclusive(|byte| *byte == b'\n') {
+            records.push(serde_json::from_slice(line)?);
+        }
+
+        Ok(records)
+    }
+}
+
+/// One writer per log: a second owner fails here instead of interleaving.
+fn lock(file: &File) -> Result<()> {
+    match file::lock(file)? {
+        true => Ok(()),
+        false => Err(Error::new("SessionBusy")),
+    }
+}
