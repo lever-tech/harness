@@ -5,7 +5,9 @@
 //! what a click, a key or a fold means.
 //!
 //! [`outline::Outline`] is the one widget that shows a tree: the history,
-//! the sessions, a menu's choices.
+//! the sessions, a menu's choices. [`page`] says what of a session goes
+//! into it.
 #![deny(unreachable_pub, clippy::pub_use)]
 
 pub mod outline;
+pub mod page;
