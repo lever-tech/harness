@@ -1,0 +1,530 @@
+//! Every session the daemon owns, by id.
+//!
+//! The registry is one more actor: a thread, a mailbox, no lock. It alone
+//! holds the sessions' handles, so it alone knows which are live. Mail for a
+//! session goes through it: a session that is not live is started for its
+//! mail, and one that nothing runs in and nobody views is retired when the
+//! live ones pass the budget. That is how a parent of a hundred children
+//! stays within the process's descriptors.
+//!
+//! It keeps a [`Brief`] of every session it has heard of, which is the list
+//! every client shows. And it is where a parent's `agent` calls meet the
+//! children: a send starts the child or mails it, a wait is answered when a
+//! child's report says its turn is over.
+//!
+//! A report may be older than the mail sent since. So every input mailed to
+//! a session is followed by a mark, and the session counts as running until
+//! a report names the last mark.
+use crate::{
+    actor::{Handle, Mail, Report, Watcher},
+    log,
+};
+use agents::{Ask, Reply, Wait};
+use lh_core::{
+    error::{Error, Fact, Result},
+    time::Moment,
+};
+use lh_host::{
+    file::{self, Directory},
+    session::id,
+};
+use lh_session::{protocol::Event, record::Seq, roster::Brief};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::{
+        Arc,
+        mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel},
+    },
+    time::Duration,
+};
+
+pub mod agents;
+
+/// The file beside a log that holds the last `done` record somebody saw.
+pub const SEEN: &str = ".seen";
+
+/// Who a child's prompts are from, in its log: the client no view is.
+pub const PARENT: &str = "0000000000000000";
+
+/// What starts a session's actor.
+pub trait Host {
+    /// Starts the session `id` in `dir` on a thread of its own, and has its
+    /// actor report to `watcher`. `birth` comes with a session that has no
+    /// log yet.
+    fn start(
+        &mut self,
+        id: &str,
+        dir: &Directory,
+        birth: Option<&Birth>,
+        watcher: Watcher,
+    ) -> Result<Handle>;
+}
+
+/// What a new session begins with.
+pub struct Birth {
+    pub profile: String,
+}
+
+pub enum Post {
+    /// Mail for the session `id`, which is started if it is not live.
+    Mail {
+        id: String,
+        mail: Mail,
+    },
+    /// A new session. The reply is its id.
+    Create {
+        profile: String,
+        reply: Sender<Result<String>>,
+    },
+    /// A session's actor says how it stands. `life` is which start of the
+    /// session speaks; 0 is a session nobody owns, read from its log.
+    Report {
+        id: String,
+        life: u64,
+        report: Box<Report>,
+    },
+    /// The `agent` call `call` of the session `parent`.
+    Agent {
+        parent: String,
+        call: String,
+        ask: Ask,
+        reply: Reply,
+    },
+    /// The parent no longer waits: its call is answered now.
+    Kill {
+        parent: String,
+        call: String,
+    },
+    /// Somebody looked at how a turn ended.
+    Seen {
+        id: String,
+        seq: Seq,
+    },
+    /// A client lists the sessions: all that are known at once, then each
+    /// one again when it changes.
+    Watch(SyncSender<Vec<Brief>>),
+    /// A wait's time may be up.
+    Tick,
+    Close,
+}
+
+struct Entry {
+    handle: Handle,
+    life: u64,
+    /// The last mark mailed.
+    mark: u64,
+    /// The mark its last report named. None before the first report.
+    told: Option<u64>,
+    /// When mail last went to it, as a count.
+    used: u64,
+    /// It was asked to retire: mail waits here until it answers.
+    held: Option<Vec<Mail>>,
+    /// It would not retire, and is not asked again until a session starts.
+    stays: bool,
+}
+
+struct Known {
+    brief: Brief,
+    answer: Option<Arc<str>>,
+    views: usize,
+}
+
+pub struct Registry<H> {
+    root: PathBuf,
+    host: H,
+    inbox: Sender<Post>,
+    /// How many sessions stay live when some could go.
+    budget: usize,
+    live: BTreeMap<String, Entry>,
+    known: BTreeMap<String, Known>,
+    waits: Vec<Wait>,
+    watchers: Vec<SyncSender<Vec<Brief>>>,
+    lives: u64,
+    used: u64,
+}
+
+fn unknown(id: &str) -> Error {
+    Error::new(Error::UNKNOWN_SESSION).with(Fact::Detail("session", id.into()))
+}
+
+/// Tells whoever sent `mail` that its session did not take it.
+fn refuse(mail: Mail, error: &Error) {
+    match mail {
+        Mail::Subscribe(view) => {
+            let _ = view.try_send(Event::Fault(error.report(false)));
+        }
+        Mail::Read { reply, .. } => {
+            let _ = reply.send(Err(error.clone()));
+        }
+        // The view an input came from is subscribed, and was told.
+        _ => {}
+    }
+}
+
+impl<H: Host> Registry<H> {
+    /// The registry of the sessions under `root`.
+    pub fn new(root: PathBuf, host: H, budget: usize) -> (Self, Receiver<Post>) {
+        let (inbox, mailbox) = channel();
+
+        let registry = Self {
+            root,
+            host,
+            inbox,
+            budget,
+            live: BTreeMap::new(),
+            known: BTreeMap::new(),
+            waits: Vec::new(),
+            watchers: Vec::new(),
+            lives: 0,
+            used: 0,
+        };
+        (registry, mailbox)
+    }
+
+    pub fn inbox(&self) -> Sender<Post> {
+        self.inbox.clone()
+    }
+
+    pub fn host(&mut self) -> &mut H {
+        &mut self.host
+    }
+
+    /// When the registry wants `Post::Tick` unless other mail comes first.
+    pub fn deadline(&self) -> Option<Moment> {
+        self.waits.iter().filter_map(|wait| wait.until).min()
+    }
+
+    /// The thread's body: mail until `Close`, a tick when one is due.
+    pub fn run(mut self, mailbox: Receiver<Post>, clock: impl Fn() -> Moment) {
+        loop {
+            let due = self.deadline().map(|due| due.since(clock()));
+
+            let post = match due {
+                None => mailbox.recv().ok(),
+                Some(ms) => match mailbox.recv_timeout(Duration::from_millis(ms)) {
+                    Ok(post) => Some(post),
+                    Err(RecvTimeoutError::Timeout) => Some(Post::Tick),
+                    Err(RecvTimeoutError::Disconnected) => None,
+                },
+            };
+
+            let Some(post) = post else {
+                break;
+            };
+            if !self.deliver(post, clock()) {
+                break;
+            }
+        }
+    }
+
+    /// Takes one piece of mail. False when the registry is done.
+    pub fn deliver(&mut self, post: Post, now: Moment) -> bool {
+        match post {
+            // Whoever sent mail that is not taken is told by `forward`.
+            Post::Mail { id, mail } => {
+                let _ = self.forward(&id, mail, None);
+            }
+
+            Post::Create { profile, reply } => {
+                let _ = reply.send(self.create(profile));
+            }
+
+            Post::Report { id, life, report } => self.report(&id, life, *report),
+
+            Post::Agent {
+                parent,
+                call,
+                ask,
+                reply,
+            } => self.agent(parent, call, ask, reply, now),
+
+            Post::Kill { parent, call } => self.kill(&parent, &call),
+
+            Post::Seen { id, seq } => self.seen(&id, seq),
+
+            Post::Watch(watcher) => {
+                let briefs = self.known.values().map(|known| known.brief.clone());
+
+                if watcher.try_send(briefs.collect()).is_ok() {
+                    self.watchers.push(watcher);
+                }
+            }
+
+            Post::Tick => {}
+
+            Post::Close => {
+                for entry in self.live.values() {
+                    let _ = entry.handle.mail(Mail::Close);
+                }
+                return false;
+            }
+        }
+
+        self.settle(now);
+        self.trim();
+        true
+    }
+
+    /// Whether a turn runs in `id`, or may: a session that is not live does
+    /// not run, and a live one runs until it reports otherwise about all
+    /// its mail.
+    fn busy(&self, id: &str) -> bool {
+        let Some(entry) = self.live.get(id) else {
+            return false;
+        };
+        let runs = |known: &Known| known.brief.phase.is_some();
+
+        entry.told != Some(entry.mark) || self.known.get(id).is_some_and(runs)
+    }
+
+    /// The directory of `id`. A child's is made if `make` and it is new.
+    fn directory(&self, id: &str, make: bool) -> Result<Directory> {
+        if !id::valid_id(id) {
+            return Err(unknown(id));
+        }
+        if let Some(path) = id::find(&self.root, id) {
+            return Directory::open(&path);
+        }
+        if !make {
+            return Err(unknown(id));
+        }
+
+        let (parent, name) = id.rsplit_once('/').ok_or_else(|| unknown(id))?;
+        let parent = id::find(&self.root, parent).ok_or_else(|| unknown(id))?;
+
+        let agents = parent.join("agents");
+        file::create_dir(&agents)?;
+        Directory::create(&agents.join(name))
+    }
+
+    /// The live entry of `id`, started if it is not. `birth` is for a child
+    /// that may be new.
+    fn wake(&mut self, id: &str, birth: Option<&Birth>) -> Result<&mut Entry> {
+        if !self.live.contains_key(id) {
+            let dir = self.directory(id, birth.is_some())?;
+            let new = !dir.path().join(log::NAME).exists();
+
+            self.lives += 1;
+            let life = self.lives;
+
+            let inbox = self.inbox.clone();
+            let name = id.to_owned();
+            let watcher: Watcher = Box::new(move |report| {
+                let id = name.clone();
+                let report = Box::new(report);
+                let _ = inbox.send(Post::Report { id, life, report });
+            });
+
+            let birth = birth.filter(|_| new);
+            let handle = self.host.start(id, &dir, birth, watcher)?;
+
+            // A start is when those that would not retire are asked again.
+            for entry in self.live.values_mut() {
+                entry.stays = false;
+            }
+
+            let entry = Entry {
+                handle,
+                life,
+                mark: 0,
+                told: None,
+                used: 0,
+                held: None,
+                stays: false,
+            };
+            self.live.insert(id.to_owned(), entry);
+        }
+
+        Ok(self.live.get_mut(id).expect("it is live"))
+    }
+
+    fn create(&mut self, profile: String) -> Result<String> {
+        let id = id::new_id()?;
+        Directory::create(&self.root.join(&id))?;
+
+        self.wake(&id, Some(&Birth { profile }))?;
+        Ok(id)
+    }
+
+    /// Mails a session, starting it first if it is not live. When the
+    /// session cannot take the mail, its sender is told why.
+    fn forward(&mut self, id: &str, mut mail: Mail, birth: Option<&Birth>) -> Result<()> {
+        self.used += 1;
+        let used = self.used;
+
+        // An actor that left without a word is started again, once.
+        for _ in 0..2 {
+            let entry = match self.wake(id, birth) {
+                Ok(entry) => entry,
+                Err(error) => {
+                    refuse(mail, &error);
+                    return Err(error);
+                }
+            };
+            entry.used = used;
+
+            let input = matches!(mail, Mail::Input(_));
+
+            if let Some(held) = &mut entry.held {
+                held.push(mail);
+                entry.mark += u64::from(input);
+                return Ok(());
+            }
+
+            match entry.handle.mail(mail) {
+                Ok(()) => {
+                    if input {
+                        entry.mark += 1;
+                        let _ = entry.handle.mail(Mail::Mark(entry.mark));
+                    }
+                    return Ok(());
+                }
+                Err(unsent) => {
+                    mail = unsent;
+                    self.live.remove(id);
+                }
+            }
+        }
+
+        let error = Error::new("SessionGone");
+        refuse(mail, &error);
+        Err(error)
+    }
+
+    fn report(&mut self, id: &str, life: u64, report: Report) {
+        match self.live.get_mut(id) {
+            Some(entry) if entry.life == life => {
+                entry.told = Some(report.mark);
+
+                if report.gone {
+                    let entry = self.live.remove(id).expect("it is live");
+                    self.learn(id, report);
+
+                    // What came for it while it left starts it again.
+                    for mail in entry.held.into_iter().flatten() {
+                        let _ = self.forward(id, mail, None);
+                    }
+                    return;
+                }
+
+                if let Some(held) = entry.held.take() {
+                    entry.stays = true;
+
+                    for mail in held {
+                        let _ = entry.handle.mail(mail);
+                    }
+                    let _ = entry.handle.mail(Mail::Mark(entry.mark));
+                }
+            }
+
+            None if life == 0 => {}
+
+            // A word from an actor that is gone already.
+            _ => return,
+        }
+
+        self.learn(id, report);
+    }
+
+    /// Keeps what a report says, and tells the lists if the brief changed.
+    fn learn(&mut self, id: &str, report: Report) {
+        let seen = match self.known.get(id) {
+            Some(known) => known.brief.seen,
+            None => self.read_seen(id),
+        };
+
+        let glance = report.glance;
+        let brief = Brief {
+            id: id.to_owned(),
+            name: glance.name,
+            profile: glance.profile,
+            model: glance.model,
+            turns: glance.turns,
+            usage: glance.usage,
+            active_ms: glance.active_ms,
+            phase: report.phase,
+            ended: report.ended,
+            seen,
+            fault: report.fault,
+        };
+
+        if self.known.get(id).is_none_or(|known| known.brief != brief) {
+            self.publish(&brief);
+        }
+
+        let known = Known {
+            brief,
+            answer: report.answer,
+            views: report.views,
+        };
+        self.known.insert(id.to_owned(), known);
+    }
+
+    fn publish(&mut self, brief: &Brief) {
+        self.watchers
+            .retain(|watcher| watcher.try_send(vec![brief.clone()]).is_ok());
+    }
+
+    fn read_seen(&self, id: &str) -> Option<Seq> {
+        let path = id::find(&self.root, id)?.join(SEEN);
+        let text = file::read(&path, 32).ok()?;
+
+        text.trim().parse().ok()
+    }
+
+    /// A mark that cannot be written is not kept either: the end stays
+    /// unseen, which is what the disk will say after a restart.
+    fn seen(&mut self, id: &str, seq: Seq) {
+        let newer = |known: &&mut Known| known.brief.seen < Some(seq);
+        let Some(known) = self.known.get_mut(id).filter(newer) else {
+            return;
+        };
+        let Some(path) = id::find(&self.root, id) else {
+            return;
+        };
+
+        let written = Directory::open(&path)
+            .and_then(|dir| file::replace(&dir, SEEN, seq.to_string().as_bytes()));
+
+        if written.is_ok() {
+            known.brief.seen = Some(seq);
+
+            let brief = known.brief.clone();
+            self.publish(&brief);
+        }
+    }
+
+    /// Asks sessions to retire while more are live than the budget: of
+    /// those nothing runs in, one nobody views before one somebody may,
+    /// then the one used longest ago.
+    fn trim(&mut self) {
+        loop {
+            let leaving = self.live.values().filter(|entry| entry.held.is_some());
+            if self.live.len() - leaving.count() <= self.budget {
+                break;
+            }
+
+            let free = |(id, entry): &(&String, &Entry)| {
+                entry.held.is_none() && !entry.stays && !self.busy(id)
+            };
+            let order = |(id, entry): &(&String, &Entry)| {
+                let viewed = self.known.get(*id).is_some_and(|known| known.views > 0);
+                (viewed, entry.used)
+            };
+
+            let pick = self.live.iter().filter(free).min_by_key(order);
+            let Some(id) = pick.map(|(id, _)| id.clone()) else {
+                break;
+            };
+
+            let entry = self.live.get_mut(&id).expect("it is live");
+            match entry.handle.mail(Mail::Retire) {
+                Ok(()) => entry.held = Some(Vec::new()),
+                Err(_) => {
+                    self.live.remove(&id);
+                }
+            }
+        }
+    }
+}

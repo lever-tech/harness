@@ -1,0 +1,296 @@
+//! Where a parent's `agent` calls meet its children.
+//!
+//! The parent's worker brings a call here as an [`Ask`], with what only it
+//! knows already settled: the profile is one the parent may start, the
+//! prompt holds what it loads. The answer is the text of the call's result.
+use super::{Birth, Host, PARENT, Registry};
+use crate::actor::{Mail, Report};
+use lh_core::{
+    conversation::PROMPT_LIMIT,
+    error::Error,
+    record::{Dispatch, InputOrigin},
+    text,
+    time::Moment,
+};
+use lh_session::{machine::Input, record::Outcome};
+
+/// An `agent` call, as far as its parent's worker could take it alone.
+pub enum Ask {
+    /// Start the child `name`, or send it its next message. At most `limit`
+    /// of the parent's children may run.
+    Send {
+        name: String,
+        profile: String,
+        prompt: String,
+        dispatch: Dispatch,
+        limit: usize,
+    },
+    /// Say how the children stand once one of those that run is idle, or
+    /// after `timeout_s`. With 0, at once.
+    Wait {
+        names: Vec<String>,
+        timeout_s: Option<u32>,
+    },
+    Stop {
+        name: String,
+    },
+}
+
+/// Takes the text of a call's result: `Err` when the call did nothing.
+pub type Reply = Box<dyn FnOnce(std::result::Result<String, String>) + Send>;
+
+pub(super) struct Wait {
+    parent: String,
+    call: String,
+    names: Vec<String>,
+    /// The children that ran when the wait began: one of them ends it.
+    running: Vec<String>,
+    pub(super) until: Option<Moment>,
+    reply: Reply,
+}
+
+fn child(parent: &str, name: &str) -> String {
+    format!("{parent}/{name}")
+}
+
+impl<H: Host> Registry<H> {
+    /// Takes the `agent` call `call` of the session `parent`.
+    pub(super) fn agent(
+        &mut self,
+        parent: String,
+        call: String,
+        ask: Ask,
+        reply: Reply,
+        now: Moment,
+    ) {
+        match ask {
+            Ask::Send {
+                name,
+                profile,
+                prompt,
+                dispatch,
+                limit,
+            } => reply(self.send(&parent, &name, profile, prompt, dispatch, limit)),
+
+            Ask::Wait { names, timeout_s } => {
+                let runs = |name: &&String| self.busy(&child(&parent, name));
+                let running: Vec<_> = names.iter().filter(runs).cloned().collect();
+
+                if running.is_empty() || timeout_s == Some(0) {
+                    reply(Ok(self.standing(&parent, &names, None)));
+                    return;
+                }
+
+                self.waits.push(Wait {
+                    parent,
+                    call,
+                    names,
+                    running,
+                    until: timeout_s.map(|s| now.after(u64::from(s) * 1000)),
+                    reply,
+                });
+            }
+
+            Ask::Stop { name } => reply(Ok(self.stop(&parent, &name))),
+        }
+    }
+
+    /// The parent no longer waits in `call`: it is answered now.
+    pub(super) fn kill(&mut self, parent: &str, call: &str) {
+        let asked = |wait: &Wait| wait.parent == parent && wait.call == call;
+
+        if let Some(index) = self.waits.iter().position(asked) {
+            let wait = self.waits.swap_remove(index);
+            let text = self.standing(&wait.parent, &wait.names, None);
+            (wait.reply)(Ok(text));
+        }
+    }
+
+    fn send(
+        &mut self,
+        parent: &str,
+        name: &str,
+        profile: String,
+        prompt: String,
+        dispatch: Dispatch,
+        limit: usize,
+    ) -> std::result::Result<String, String> {
+        let id = child(parent, name);
+
+        // A session refuses such a prompt, and has no view to tell.
+        if !text::valid(&prompt, PROMPT_LIMIT) {
+            return Err(format!(
+                "the message for {name}, with what it loads, must be text of at most {} KiB",
+                PROMPT_LIMIT / 1024
+            ));
+        }
+
+        if self.busy(&id) {
+            return Err(format!(
+                "{name} is still on its last message: wait for it, or stop it"
+            ));
+        }
+
+        let siblings = format!("{parent}/");
+        let sibling = |id: &&String| {
+            let name = id.strip_prefix(&siblings);
+            name.is_some_and(|name| !name.contains('/'))
+        };
+        let running = self.live.keys().filter(sibling);
+        let running = running.filter(|id| self.busy(id)).count();
+
+        if running >= limit {
+            let noun = if limit == 1 { "child" } else { "children" };
+            return Err(format!(
+                "{limit} {noun} already running, the most this profile allows: wait for one first"
+            ));
+        }
+
+        // The key is the parent's record of this send, so a send repeated
+        // after a crash is taken once.
+        let mail = Mail::Input(Input::Prompt {
+            client: PARENT.into(),
+            key: dispatch.parent_bytes,
+            text: prompt,
+            origin: InputOrigin::Parent { dispatch },
+        });
+        let birth = Birth {
+            profile: profile.clone(),
+        };
+
+        if let Err(error) = self.forward(&id, mail, Some(&birth)) {
+            return Err(format!("{name} could not start: {}", error.report(false)));
+        }
+
+        Ok(format!(
+            "{name} ({profile}) is on it; {{\"wait\": [\"{name}\"]}} waits for its answer\n"
+        ))
+    }
+
+    fn stop(&mut self, parent: &str, name: &str) -> String {
+        let id = child(parent, name);
+
+        if !self.busy(&id) {
+            return format!("{name} is idle: nothing to stop\n");
+        }
+        let _ = self.forward(&id, Mail::Input(Input::Stop), None);
+
+        format!("{name} is stopping: {{\"wait\": [\"{name}\"]}} waits until it has\n")
+    }
+
+    /// Answers the waits that are over: a child that ran is idle, or the
+    /// time is up.
+    pub(super) fn settle(&mut self, now: Moment) {
+        let mut index = 0;
+
+        while index < self.waits.len() {
+            let wait = &self.waits[index];
+
+            let idle = |name: &&String| !self.busy(&child(&wait.parent, name));
+            let finished = wait.running.iter().find(idle).cloned();
+            let late = wait.until.is_some_and(|until| until <= now);
+
+            if finished.is_none() && !late {
+                index += 1;
+                continue;
+            }
+
+            let wait = self.waits.swap_remove(index);
+            let text = self.standing(&wait.parent, &wait.names, finished.as_deref());
+            (wait.reply)(Ok(text));
+        }
+    }
+
+    /// How the children `names` stand: a section each. A wait that ended on
+    /// one child first says how to wait for the rest.
+    fn standing(&mut self, parent: &str, names: &[String], finished: Option<&str>) -> String {
+        let mut text = String::new();
+
+        if let Some(name) = finished {
+            let runs = |other: &&String| self.busy(&child(parent, other));
+            let others = names.iter().filter(runs);
+            let others: Vec<_> = others.map(|other| format!("\"{other}\"")).collect();
+
+            if !others.is_empty() {
+                text = format!(
+                    "{name} is done; the others still run: {{\"wait\": [{}]}} waits for them\n\n",
+                    others.join(", ")
+                );
+            }
+        }
+
+        for (index, name) in names.iter().enumerate() {
+            if index > 0 {
+                text.push_str("\n\n");
+            }
+            text.push_str(&self.section(parent, name));
+        }
+
+        text.push('\n');
+        text
+    }
+
+    /// How one child stands, in a line; then its last answer when it is
+    /// idle.
+    fn section(&mut self, parent: &str, name: &str) -> String {
+        let id = child(parent, name);
+
+        // A child this process has not run is read from its log.
+        if !self.known.contains_key(&id) && !self.live.contains_key(&id) {
+            let dir = self.directory(&id, false);
+
+            match dir.and_then(|dir| Report::read(&dir)) {
+                Ok(report) => self.learn(&id, report),
+                Err(error) => {
+                    let missing = [Error::UNKNOWN_SESSION, Error::FILE_NOT_FOUND];
+
+                    return match missing.contains(&error.name()) {
+                        true => format!("{name}: not started"),
+                        false => format!("{name}: unreadable: {}", error.report(false)),
+                    };
+                }
+            }
+        }
+
+        let busy = self.busy(&id);
+        let Some(known) = self.known.get(&id) else {
+            return format!("{name}: running");
+        };
+        let brief = &known.brief;
+
+        let state = match (&brief.ended, &brief.fault) {
+            _ if busy => match brief.phase {
+                Some(phase) => format!("running · {}", phase.label()),
+                None => "running".into(),
+            },
+            (_, Some(fault)) => format!("failed: {fault}"),
+            (Some(ended), _) => match (ended.outcome, &ended.error) {
+                (Outcome::Completed, _) => "done".into(),
+                (Outcome::ApprovalRequired, _) => {
+                    format!("needs approval: the user can give it in `lh --session {id}`")
+                }
+                (Outcome::Cancelled, _) => "stopped".into(),
+                (Outcome::Failed, Some(error)) => format!("failed: {error}"),
+                (Outcome::Failed, None) => "failed".into(),
+            },
+            (None, None) if brief.turns > 0 => "interrupted".into(),
+            (None, None) => "not started".into(),
+        };
+
+        let turns = match brief.turns {
+            1 => "1 turn".into(),
+            turns => format!("{turns} turns"),
+        };
+
+        let mut parts = vec![state, turns];
+        parts.extend(brief.usage.cost());
+
+        let mut section = format!("{name} ({}): {}", brief.profile, parts.join(" · "));
+
+        if let Some(answer) = known.answer.as_ref().filter(|_| !busy) {
+            section.push('\n');
+            section.push_str(answer);
+        }
+        section
+    }
+}

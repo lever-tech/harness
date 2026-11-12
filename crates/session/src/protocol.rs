@@ -55,6 +55,8 @@ pub struct Glance {
     /// Prompts no turn has taken yet.
     pub queue: Vec<Accepted>,
     pub turns: u64,
+    /// When it last took a prompt, or began or ended a turn.
+    pub active_ms: u64,
     pub usage: UsageTotal,
     /// What the provider counted for the context, until it is made anew.
     pub measured: Option<Usage>,
@@ -84,7 +86,12 @@ impl Glance {
                 self.profile = settings.profile.clone();
             }
 
-            Record::Input(input) => self.queue.push(input.clone()),
+            Record::Session(header) => self.active_ms = header.created_ms,
+
+            Record::Input(input) => {
+                self.active_ms = input.at_ms;
+                self.queue.push(input.clone());
+            }
             Record::Withdrawn { inputs } => {
                 self.queue.retain(|input| !inputs.contains(&input.id));
             }
@@ -94,7 +101,11 @@ impl Glance {
                 self.queue.retain(|input| input.id != *taken);
             }
 
-            Record::Started { turn, .. } => self.turns = *turn,
+            Record::Started { turn, at_ms } => {
+                self.turns = *turn;
+                self.active_ms = *at_ms;
+            }
+            Record::Done(done) => self.active_ms = done.timing.ended_unix_ms,
 
             Record::Attempt(attempt) => {
                 attempt.count(&mut self.usage);

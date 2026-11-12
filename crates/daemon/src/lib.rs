@@ -5,7 +5,12 @@
 //! mailbox, and performs the machine's effects in order. Nothing else holds
 //! the session's state, so nothing is locked: clients, workers, a parent and
 //! the children are all senders into the mailbox.
+//!
+//! The [`registry::Registry`] is the actor that owns the actors: it starts a
+//! session when mail comes for it, retires it when nobody needs it, keeps
+//! the list every client shows, and answers a parent's `agent` calls.
 #![deny(unreachable_pub, clippy::pub_use)]
 
 pub mod actor;
 pub mod log;
+pub mod registry;
