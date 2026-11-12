@@ -3,9 +3,12 @@
 # names itself, so a test that waits on real time cannot quietly make the gate
 # slow: it fails the moment it does.
 #   usage: scripts/budget SECONDS COMMAND...
+# `LH_BUDGET_SCALE=N` multiplies every window, for a machine shared with other
+# builds. The gate that decides a merge runs unscaled.
 set -u
 window=${1:?usage: budget SECONDS COMMAND...}
 shift
+window=$(( window * ${LH_BUDGET_SCALE:-1} ))
 start=$(date +%s%N)
 timeout "$window" "$@"
 status=$?
