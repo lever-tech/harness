@@ -396,3 +396,36 @@ Source-established findings are separate from hypotheses below. No runtime repro
 * Need runtime-owner agreement on status/time events, descendant unknown state, and chronological pre-compaction display access. Front cannot reconstruct absent pre-edit messages or discarded request phases (`crates/core/src/event.rs:99-118`, `crates/runtime/src/owner/read.rs:473-480`).
 * No proven dead subsystem or Rust memory-unsafety defect identified. “Unsound” findings here concern inconsistent semantics, hidden/unknown work, draft ownership and action geometry, not an assertion of unsafe Rust exploitation.
 * Recommended implementation order: independent menu/draft → region/presentation hit geometry → reusable tree → typed runtime status/timing → history/context separation. Preserve bounded source replay, offline test clock discipline, current approval presentation guards and narrow repaint performance (`crates/front/src/replay.rs:1-65`, `crates/front/src/view.rs:138-174`, `crates/lh/tests/binary/tui.rs:1775-1808`).
+
+## New-spine V1 / V2 handoff
+
+- Branch `wt/spine-view`, rebased on `wt/overhaul-spine` at `9b2dcc1` (includes `7edadab`).
+- V1: indexed, borrowed `page::lines::Lines` implements `outline::Content<Key>`.
+- V2: `paint::paint` adds gutters and cursor style to `Outline::screen()`, padding to height.
+- Only front leaves are used: `line`, `markdown`, `width`; no old front state or replay.
+- Verification: fmt check, lh-view all-target clippy with `-D warnings`, all 36 lh-view tests,
+  and the lh-view wasm32-unknown-unknown check passed offline. No full gate.
+- Disk recovery: status/diff, complete file endings and successful compilation showed no truncation.
+- No additional target directory was created; the existing target directory was reused.
+- Decisions: cursor text uses `Style::Badge`; gutters stay Secondary; padding is below content.
+- Narrow call heads wrap overwide state facts below the clipped command, preserving uncertainty.
+- Markdown uses the leaf parser; tables show cell text separated by rails, without importing grid.
+- Protected files: only `pub mod lines;` was added to page.rs; the other three were untouched.
+- Rebase auto-merged lib.rs; Cargo.toml needed semantic deduplication of the lh-core dependency.
+
+### Deferred data and owner changes
+
+- Mixed pricing lacks `UsageTotal.unpriced_tokens`: it cannot show `$1.23 + 45k tok` truthfully.
+  Current fallback is the known dollar subtotal plus `unpriced tokens`, never `≥` or a made-up count.
+  Add `UsageTotal.unmetered` too: the current unpriced flag conflates missing prices and missing usage.
+- history.rs: add a recorded/derived `Kind::Failure.retried` flag (or equivalent wrapper field).
+  Successful attempts with no visible reply are absent from the tree. Current labels use only proof
+  from later visible work/replies, so such invisible retries cannot be labelled exactly.
+- history.rs: a work group's wall span is absent; add `Kind::Work.wall_ms: Option<u64>` supplied
+  by the owner. Do not sum execution times or derive a client clock as a substitute.
+- page.rs: invalidate failure lines when retried changes, and call lines when policy content changes
+  from ask to allow/deny, not just when the decision Option becomes present.
+- outline.rs: consider `Outline::invalidate_lines()` preserving folds/cursor/scroll, for local UTC
+  offset changes; current line-cache stamps carry only the owner's changes and content width.
+- protocol.rs: no change required for these slices; the retry proof belongs in history.
+- Speeds and live status animation were not part of V1/V2; no runtime phase/time was invented.

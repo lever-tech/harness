@@ -452,3 +452,68 @@ fn narrow_call_facts() {
 
     assert_eq!(rows, ["ls", "interrupted,", "may have run"]);
 }
+
+/// The whole session screen uses the one outline's folds, gaps, gutters and cursor.
+#[test]
+fn session_screen() {
+    use lh_view::{
+        outline::{Outline, Step},
+        paint::paint,
+    };
+
+    let mirror = mirror(vec![
+        started(1),
+        user("inspect"),
+        call("shell", json!({"command": "ls"})),
+        tool_result(json!({"status": "exited", "exit_code": 0})),
+        call("shell", json!({"command": "pwd"})),
+        tool_result(json!({"status": "exited", "exit_code": 0})),
+        answer("**done**"),
+        done(1),
+    ]);
+    let env = Env::default();
+    let lines = Lines::new(&mirror, &env);
+    let blocks = page::blocks(&mirror);
+    let mut outline = Outline::default();
+    let footer = Key::Footer(Id {
+        seq: 0,
+        part: Part::Turn,
+    });
+
+    outline.toggle(footer);
+    outline.lay(&blocks, &lines, 40, 12);
+    outline.step(Step::Last);
+    let screen = paint(&outline, 12);
+
+    assert_eq!(
+        words(screen.clone()),
+        [
+            "inspect",
+            "",
+            "├ ls",
+            "└ pwd",
+            "",
+            "done",
+            "",
+            "▾ 0s · 00:00",
+            "│ 0 in · 0 out · 0 cached",
+            "",
+            "",
+            "",
+        ]
+    );
+    assert_eq!(screen[5].0.last().unwrap().0, Style::Bold);
+    assert_eq!(screen[7].0[0], (Style::Secondary, "▾ ".into()));
+    assert!(screen[7..9].iter().all(|line| {
+        line.0
+            .iter()
+            .skip(1)
+            .all(|(style, _)| *style == Style::Badge)
+    }));
+
+    outline.lay(&blocks, &lines, 40, 3);
+    assert_eq!(
+        words(paint(&outline, 3)),
+        ["", "▾ 0s · 00:00", "│ 0 in · 0 out · 0 cached"]
+    );
+}

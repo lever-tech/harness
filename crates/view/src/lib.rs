@@ -14,3 +14,4 @@ pub mod command;
 pub mod keys;
 pub mod outline;
 pub mod page;
+pub mod paint;
