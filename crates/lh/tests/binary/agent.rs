@@ -1909,7 +1909,7 @@ fn returning_to_a_responses_model_restores_only_its_own_persisted_state() {
                 .replace("message-fixture", &format!("message-{name}"))
                 .replace("opaque-synthetic-reasoning", &format!("sealed-{name}"))
                 .replace("\"finished\"", &json!(format!("answer-{name}")).to_string());
-            reported(wire, &reply, 10000)
+            reported(wire, &reply, 100)
         })
         .collect();
     let (tmp, peer) = fixture(
@@ -1972,7 +1972,7 @@ fn returning_to_a_responses_model_restores_only_its_own_persisted_state() {
     }
     assert_eq!(unsent(dir), [0, 1, 1, 1]);
     for attempt in of_type(&log, "attempt") {
-        assert_eq!(attempt["usage"]["prompt_tokens"], 10000);
+        assert_eq!(attempt["usage"]["prompt_tokens"], 100);
         assert!(attempt["usage"]["cost"].is_null());
         assert!(attempt["cost_usd_estimate"].is_null(), "{attempt}");
     }
@@ -3495,7 +3495,11 @@ fn a_chat_only_turn_compacts_at_the_next_prompt_without_losing_it() {
         assert_eq!(sent(wire, &requests[2]), expected, "{wire}");
         let log = log(tmp.path());
         let has = |key: &str, value: &str| log.iter().any(|r| r["message"][key] == value);
-        assert!(has("prompt", "compact"), "{wire}");
+        assert!(
+            log.iter()
+                .any(|r| r["type"] == "edit" && r["kind"] == "compaction"),
+            "{wire}"
+        );
         // The user's prompt survives the edit that dropped the first request.
         assert!(has("content", "second"), "{wire}");
         let resumed = has("prompt", "resume");
