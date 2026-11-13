@@ -308,11 +308,7 @@ scenario!(ask_auto_allow, "ask-auto-allow");
 scenario!(ask_deny, "ask-deny");
 scenario!(mcp_call, "mcp-call");
 scenario!(child_spawn_and_wait, "child-spawn-and-wait");
-scenario!(
-    cancel_mid_stream,
-    "cancel-mid-stream",
-    "gap: G19 cancellation table uses old process/authority coupling"
-);
+scenario!(cancel_mid_stream, "cancel-mid-stream");
 scenario!(
     error_after_decode_keeps_usage,
     "error-after-decode-keeps-usage"

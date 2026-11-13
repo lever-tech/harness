@@ -1,8 +1,7 @@
 use crate::command::Command;
 use crate::lh;
 use lh_testkit::{
-    Peer, assert_prefix_stable, body, call, chat, events, exited, records, response,
-    stream, write,
+    Peer, assert_prefix_stable, body, call, chat, events, exited, records, response, stream, write,
 };
 use serde_json::{Value, json};
 use std::{

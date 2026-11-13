@@ -54,7 +54,7 @@ impl Owner {
         Self::launch(root, command).0
     }
 
-    fn launch(root: &Path, mut command: crate::command::Command) -> (Self, Connection) {
+    pub(super) fn launch(root: &Path, mut command: crate::command::Command) -> (Self, Connection) {
         let state = root.join("daemon");
         if !state.exists() {
             Directory::create(&state).unwrap();
