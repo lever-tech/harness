@@ -39,18 +39,19 @@ end
 task("fetch", cargo("fetch", "--locked"))
 
 task("fmt", cargo("fmt", "--all"))
-task("fmt-check", step(2, "cargo", "fmt", "--all", "--", "--check"))
+task("fmt-check", step(1, "cargo", "fmt", "--all", "--", "--check"))
 task("clean", cargo("clean"))
 
 -- Offline source-size comparison; explicit revisions/cached harnesses only.
 task("loc", bin("python3")("scripts/loc-table.py", args()))
 
--- Stage B warm, unscaled measurements: fmt 729 ms, clippy 273 ms, wasm-core 124 ms.
--- Only these changed-content windows are resized; retained test windows stay put.
+-- Stage C warm, unscaled measurements: fmt 495 ms, clippy 148 ms, wasm-core 68 ms.
+-- Changed suites: host 1120 ms, core 179 ms, config 96 ms, front 127 ms.
+-- Retained session/daemon/view/terminal, binary, spawn and yaml windows stay put.
 -- The fast gate, `mk check`: offline, lockfile-pinned, every workspace crate.
-task("clippy", warmed(2, "clippy", "--offline", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"))
+task("clippy", warmed(1, "clippy", "--offline", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"))
 -- One step per target, or per crate when its suite fits one window. Windows
--- sum to 35 s. `crates/lh/tests/worker.rs` is the spawn tests' child program, a module of
+-- sum to 28 s. `crates/lh/tests/worker.rs` is the spawn tests' child program, a module of
 -- their binary. `lh-testkit` has no test target: the tests that use it are its tests.
 task("test", seq(
   tests(2, "-p", "lh-session"),
@@ -62,11 +63,11 @@ task("test", seq(
   -- (the adapted inherited-fd case alone is 0.65 s). Keep bin/spawn windows.
   tests(8, "-p", "lh", "--test", "binary"),
   tests(4, "-p", "lh", "--test", "spawn"),
-  tests(4, "-p", "lh-host", "--lib"),
-  tests(3, "-p", "lh-core"),
+  tests(2, "-p", "lh-host", "--lib"),
+  tests(1, "-p", "lh-core"),
   tests(2, "-p", "lh-yaml"),
-  tests(2, "-p", "lh-config"),
-  tests(3, "-p", "lh-front")
+  tests(1, "-p", "lh-config"),
+  tests(1, "-p", "lh-front")
 ))
 -- The portable crates build for the browser target. With Cargo's edges and
 -- their `clippy.toml` lists of host calls, this is their fence.
