@@ -449,7 +449,7 @@ fn explicit_dialect_wins_and_failed_discovery_is_never_a_tool() {
         )
         .err()
         .unwrap();
-        assert_eq!(error, protocol("HTTP status 415; not replayed"));
+        assert_eq!(error, Failure::Incompatible(Incompatibility::Http(415)));
         assert_eq!(
             attempts,
             chosen.map_or(vec![McpDialect::Current, McpDialect::Legacy], |d| vec![d])

@@ -375,6 +375,10 @@ impl Executor<'_> {
                     OUTPUT_LIMIT / (1024 * 1024)
                 )),
             ),
+            Err(Failure::Incompatible(kind)) => (
+                (Status::Failed, Some(SERVER_FAILED), None),
+                Some(format!("server {server:?}: {}", kind.message())),
+            ),
             Err(Failure::Failed(why)) => (
                 (Status::Failed, Some(SERVER_FAILED), None),
                 Some(format!("server {server:?}: {why}")),

@@ -26,7 +26,7 @@ impl Server {
             Some(McpDialect::Legacy) => &[McpDialect::Legacy],
             None => &[McpDialect::Current, McpDialect::Legacy],
         };
-        let mut failure = http::protocol("no supported dialect");
+        let mut failure = Failure::Incompatible(Incompatibility::Version);
         for dialect in dialects {
             let wire = build(*dialect)?;
             let mut server = Self::new(wire, Settings::Http(remote.clone()), clock);
@@ -50,7 +50,7 @@ impl Server {
             .and_then(Value::as_array)
             .is_some_and(|versions| versions.iter().any(|v| v.as_str() == Some(CURRENT)))
         {
-            return Err(http::protocol("no supported dialect"));
+            return Err(Failure::Incompatible(Incompatibility::Version));
         }
         Ok(())
     }
@@ -58,10 +58,14 @@ impl Server {
 
 /// Only explicit incompatibility permits the second, pre-tool attempt.
 fn incompatible(error: &Failure) -> bool {
-    matches!(error, Failure::Failed(reason) if matches!(reason.as_str(),
-        "MCP: no supported dialect" | "MCP: RPC error -32601" |
-        "MCP: HTTP status 400; not replayed" | "MCP: HTTP status 404; not replayed" |
-        "MCP: HTTP status 406; not replayed" | "MCP: HTTP status 415; not replayed"))
+    matches!(
+        error,
+        Failure::Incompatible(
+            Incompatibility::UnknownMethod
+                | Incompatibility::Version
+                | Incompatibility::Http(400 | 404 | 406 | 415)
+        )
+    )
 }
 
 pub(super) fn metadata(params: &mut Value) {
@@ -70,4 +74,27 @@ pub(super) fn metadata(params: &mut Value) {
         "io.modelcontextprotocol/clientCapabilities": {},
         "io.modelcontextprotocol/clientInfo": {"name": NAME, "version": env!("CARGO_PKG_VERSION")}
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_typed_mismatches_allow_fallback() {
+        for kind in [
+            Incompatibility::UnknownMethod,
+            Incompatibility::Version,
+            Incompatibility::Http(400),
+            Incompatibility::Http(404),
+            Incompatibility::Http(406),
+            Incompatibility::Http(415),
+        ] {
+            assert!(!incompatible(&Failure::Failed(kind.message())));
+            assert!(incompatible(&Failure::Incompatible(kind)));
+        }
+        assert!(!incompatible(&Failure::Incompatible(
+            Incompatibility::Http(401)
+        )));
+    }
 }
