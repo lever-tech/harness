@@ -1,6 +1,9 @@
 //! Native MCP commands: explicit listing and private profile-scoped sign-in.
 use super::{Invocation, config_path, missing};
-use lh_core::{error::{Error, Fact, Result}, policy::{Rules, Verdict}};
+use lh_core::{
+    error::{Error, Fact, Result},
+    policy::{Rules, Verdict},
+};
 use lh_host::{
     cancel::{self, Signals},
     clock::Clock,

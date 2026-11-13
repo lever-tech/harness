@@ -1,6 +1,6 @@
 //! Pinned-resource/issuer discovery; no redirects or credential forwarding.
 use super::*;
-use lh_config::layer::{McpOAuth, mcp_headers, mcp_url};
+use lh_config::layer::{McpOAuth, mcp_headers, mcp_oauth_url as as_url, mcp_scope, mcp_url};
 use lh_core::{
     error::{Error, Result},
     url::Url,
@@ -20,13 +20,10 @@ pub(super) struct Metadata {
     pub(super) issuer: String,
     pub(super) authorization_endpoint: String,
     pub(super) token_endpoint: String,
-    code_challenge_methods_supported: Vec<String>,
     #[serde(default)]
     pub(super) authorization_response_iss_parameter_supported: bool,
     #[serde(default)]
     pub(super) registration_endpoint: Option<String>,
-    response_types_supported: Vec<String>,
-    grant_types_supported: Option<Vec<String>>,
     #[serde(skip)]
     pub(super) scopes: Vec<String>,
 }
@@ -143,16 +140,6 @@ fn challenge(headers: &[String]) -> Result<BTreeMap<String, String>> {
     }
     Ok(result)
 }
-fn valid_scope(scope: &str) -> bool {
-    !scope.is_empty()
-        && scope.len() <= 128
-        && scope
-            .bytes()
-            .all(|b| b == 0x21 || (0x23..=0x5b).contains(&b) || (0x5d..=0x7e).contains(&b))
-}
-fn as_url(text: &str) -> Result<Url> {
-    lh_config::layer::mcp_oauth_url(text)
-}
 /// A server-supplied challenge cannot authorize discovery on another origin,
 /// downgrade HTTPS, or reach a newly discovered loopback/private endpoint.
 fn resource_metadata_url(resource: &Url, text: &str) -> Result<Url> {
@@ -260,7 +247,7 @@ pub(super) fn discover(
     scopes.extend(oauth.scopes.iter().cloned());
     scopes.sort();
     scopes.dedup();
-    if scopes.len() > 32 || scopes.iter().any(|s| !valid_scope(s)) {
+    if scopes.len() > 32 || scopes.iter().any(|s| !mcp_scope(s)) {
         return Err(Error::new("OAuthScopeInvalid"));
     }
     for url in issuer_urls(&oauth.issuer)? {
@@ -272,18 +259,6 @@ pub(super) fn discover(
             }
             as_url(&meta.authorization_endpoint)?;
             as_url(&meta.token_endpoint)?;
-            if !meta
-                .code_challenge_methods_supported
-                .iter()
-                .any(|m| m == "S256")
-                || !meta.response_types_supported.iter().any(|m| m == "code")
-                || meta
-                    .grant_types_supported
-                    .as_ref()
-                    .is_some_and(|m| !m.iter().any(|m| m == "authorization_code"))
-            {
-                return Err(Error::new("OAuthProviderUnsupported"));
-            }
             // A pre-registered public client sends no secret. Global AS metadata
             // may list confidential clients only; never infer another method.
             meta.scopes = scopes;

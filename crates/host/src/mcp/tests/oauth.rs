@@ -522,3 +522,40 @@ fn authorization_code_login_saves_before_use_and_logout_supersedes_a_pending_log
         );
     }
 }
+
+#[test]
+fn capability_advertisements_are_not_a_prerequisite_for_code_and_s256() {
+    let remote = remote();
+    let clock = Clock::test(None);
+    let (end, flag) = until(&clock);
+    let mut replies = discovery_replies();
+    let mut meta = metadata();
+    for field in [
+        "code_challenge_methods_supported",
+        "response_types_supported",
+        "grant_types_supported",
+    ] {
+        meta.as_object_mut().unwrap().remove(field);
+    }
+    replies[2] = response(200, "", meta);
+    let mut net = net::Network::new(&clock).unwrap();
+    script(&mut net, replies);
+    let meta = discovery::discover(
+        &remote,
+        remote.oauth.as_ref().unwrap(),
+        &mut net,
+        (end, &flag),
+    )
+    .unwrap();
+    let url = authorization(
+        &remote,
+        &meta,
+        "registered-client",
+        "http://127.0.0.1:3210/callback",
+        "verifier",
+        "state",
+    );
+    assert!(url.contains("response_type=code"));
+    assert!(url.contains("code_challenge_method=S256"));
+    assert!(!url.contains("client_secret"));
+}
