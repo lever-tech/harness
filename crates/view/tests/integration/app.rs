@@ -751,3 +751,6 @@ mod titles;
 
 /// Mouse reports act on the last screen without stealing approval keys.
 mod mouse;
+
+/// Copying opens only a temporary layout and bounds the resulting clipboard text.
+mod copying;

@@ -96,7 +96,8 @@ impl Screen {
                     "unexpected escape: {rest:?}"
                 );
                 let Some(length) = crate::terminal_frames::sequence(rest) else {
-                    assert!(rest.len() < 1024, "unterminated escape: {rest:?}");
+                    let limit = if rest[1] == b']' { 140_000 } else { 128 };
+                    assert!(rest.len() < limit, "unterminated escape: {rest:?}");
                     break;
                 };
 
@@ -104,7 +105,9 @@ impl Screen {
                 if rest[1] == b']' {
                     let body = &rest[2..length];
                     assert!(
-                        body.starts_with(b"2;") || body.starts_with(b"9;"),
+                        body.starts_with(b"2;")
+                            || body.starts_with(b"9;")
+                            || body.starts_with(b"52;c;"),
                         "unexpected OSC: {rest:?}"
                     );
                     used += length;
@@ -152,7 +155,7 @@ impl Screen {
             used += length;
         }
         self.pending.drain(..used);
-        assert!(self.pending.len() < 1024);
+        assert!(self.pending.len() < 140_000);
     }
 
     fn control(&mut self, command: u8, parameters: &str) {

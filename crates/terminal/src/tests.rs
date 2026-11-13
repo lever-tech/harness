@@ -649,3 +649,18 @@ fn unsupported_mouse_reports_are_dropped_without_losing_the_next_key() {
         [Input::Paste("\x1b[<0;1;1M".into())]
     );
 }
+
+/// Clipboard messages encode all UTF-8 and control bytes as data inside OSC 52.
+#[test]
+fn clipboard_output_is_base64_wrapped_in_one_osc_52_sequence() {
+    let pty = Pty::new();
+    let mut terminal = pty.terminal();
+    pty.output();
+
+    terminal.copy("foo\n\x1b\x07").unwrap();
+    assert_eq!(pty.output(), "\x1b]52;c;Zm9vChsH\x1b\\");
+    terminal.copy("界").unwrap();
+    assert_eq!(pty.output(), "\x1b]52;c;55WM\x1b\\");
+    assert!(terminal.copy(&"x".repeat(COPY_LIMIT + 1)).is_err());
+    assert!(pty.output().is_empty());
+}

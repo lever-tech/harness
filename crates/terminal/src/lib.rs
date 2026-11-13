@@ -1,6 +1,7 @@
 //! A session-independent tty: bytes to keys, lines to rows, scoped restoration.
 #![deny(unreachable_pub, clippy::pub_use)]
 
+mod base64;
 mod color;
 mod decoder;
 mod painter;
@@ -31,6 +32,9 @@ const LEAVE: &[u8] =
 const ESC_WAIT: Duration = Duration::from_millis(30);
 const WRITE_WAIT: Duration = Duration::from_secs(1);
 const MAX_BATCH: usize = 256;
+
+/// The largest clipboard payload accepted from a surface.
+const COPY_LIMIT: usize = 100_000;
 
 /// An occurrence at the tty boundary, never an application action.
 #[derive(Debug, PartialEq, Eq)]
@@ -256,6 +260,19 @@ impl Terminal {
         }
         self.frame = Some(frame);
         Ok(())
+    }
+
+    /// Sends bounded UTF-8 text to the clipboard with OSC 52 and base64 encoding.
+    pub fn copy(&mut self, text: &str) -> Result<()> {
+        if !self.active {
+            return Err(Error::new("TerminalClosed"));
+        }
+        if text.len() > COPY_LIMIT {
+            return Err(Error::new("TerminalCopyLimit"));
+        }
+        let encoded = base64::encode(text.as_bytes());
+
+        self.write(format!("\x1b]52;c;{encoded}\x1b\\").as_bytes())
     }
 
     /// Writes a bounded, control-free window title only when it changes.
