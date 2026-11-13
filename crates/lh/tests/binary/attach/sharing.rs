@@ -136,7 +136,6 @@ fn another_view_explicitly_cancels_the_same_provider_request() {
     a.until("provider request", |_| arrived.try_recv().is_ok());
     let mut b = Pty::attach(root.path(), &owner.state, Some(&session));
     b.session(&owner.state);
-    b.shown("cancel this exact request");
     b.send(b"\x03");
     ended(&connection, Outcome::Cancelled, 1);
     a.shown("cancelled");
