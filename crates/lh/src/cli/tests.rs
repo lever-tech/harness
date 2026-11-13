@@ -40,6 +40,10 @@ fn usages_are_the_grammar() {
     for line in [
         "run --session new --prompt x --profile p --auto --json",
         "run --state-dir state --session parent/child --prompt-file -",
+        "--name n --effort high --prompt x",
+        "attach --session ab --prompt x",
+        "archive --state-dir state ab",
+        "restore ab",
         "daemon --state-dir state --config c",
         "policy check --profile p shell ls",
         "mcp tools files",
@@ -66,12 +70,9 @@ fn removed_commands_and_options_are_rejected() {
         "send",
         "cancel",
         "__runtime --root state",
-        "--prompt x",
         "attach --prompt-file task",
         "--json",
         "--model m",
-        "--effort high",
-        "--name n",
         "run --session new --prompt x --model m",
         "run --session new --prompt x --effort high",
         "run --session new --prompt x --name n",
@@ -95,6 +96,8 @@ fn grammar_rejects_ambiguity() {
         "--session a --session b",
         "--profile",
         "--auto x",
+        "archive",
+        "restore a b",
         "policy check shell",
         "policy check shell ls extra",
         "mcp tools a b",
@@ -125,15 +128,7 @@ fn help_is_generated_from_the_reduced_commands() {
     }
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(flat.contains("--session ID|new"));
-    for removed in [
-        "lh serve",
-        "lh status",
-        "lh send",
-        "lh cancel",
-        "--model",
-        "--effort",
-        "--name",
-    ] {
+    for removed in ["lh serve", "lh status", "lh send", "lh cancel", "--model"] {
         assert!(!text.contains(removed), "{removed}");
     }
 }

@@ -208,16 +208,12 @@ impl Pty {
     }
 
     fn with_env(root: &Path, state: &Path, session: Option<&str>, env: &[(&str, &str)]) -> Self {
-        Self::command(root, state, "attach", session, env)
+        let named: Vec<&str> = session.iter().flat_map(|id| ["--session", id]).collect();
+
+        Self::command(root, state, "attach", &named, env)
     }
 
-    fn command(
-        root: &Path,
-        state: &Path,
-        kind: &str,
-        session: Option<&str>,
-        env: &[(&str, &str)],
-    ) -> Self {
+    fn command(root: &Path, state: &Path, kind: &str, more: &[&str], env: &[(&str, &str)]) -> Self {
         let (mut master, mut slave) = (-1, -1);
         let mut size = libc::winsize {
             ws_row: 24,
@@ -258,14 +254,12 @@ impl Pty {
             .args([kind, "--state-dir"])
             .arg(state)
             .args(["--config", "config.json"])
+            .args(more)
             .env("TERM", "xterm-256color")
             .envs(env.iter().copied())
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave.try_clone().unwrap()));
-        if let Some(session) = session {
-            command.args(["--session", session]);
-        }
         let fd = slave.as_raw_fd();
         // SAFETY: this hook only calls async-signal-safe libc operations between fork and exec.
         unsafe {
@@ -472,6 +466,42 @@ fn attach_prompt_quit_and_reattach_keep_history_and_owner() {
     second.shown("finished");
     second.quit();
     assert!(owner.alive());
+    owner.stop(libc::SIGTERM);
+    assert_eq!(provider.finish().len(), 1);
+}
+
+#[test]
+fn what_the_command_line_asks_for_is_done_in_the_session_it_opens() {
+    let provider = Peer::start(vec![response(&chat(None))]);
+    let root = fixture(&provider);
+    let (mut owner, connection) = Owner::start(root.path());
+    drop(connection);
+
+    let asked = ["--name", "errand", "--prompt", "said on the way in"];
+    let mut tty = Pty::command(root.path(), &owner.state, "attach", &asked, &[]);
+
+    // The session is known by its name, and the prompt needed no key.
+    tty.shown("─ errand ");
+    tty.shown("said on the way in");
+    tty.shown("finished");
+
+    let made = fs::read_dir(owner.state.join("sessions")).unwrap();
+    let session = made.last().unwrap().unwrap().file_name();
+    let session = session.to_str().unwrap();
+    tty.finished(&owner.state, session, 1);
+    tty.quit();
+
+    // An effort is one of the words a config has for it.
+    let mut command = crate::lh(root.path());
+    command.args(["--effort", "great", "--state-dir", "daemon"]);
+    let refused = super::command::output(&mut command);
+    assert_eq!(refused.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("argument: --effort great"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+
     owner.stop(libc::SIGTERM);
     assert_eq!(provider.finish().len(), 1);
 }

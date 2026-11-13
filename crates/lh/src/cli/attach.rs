@@ -31,16 +31,33 @@ use std::{
 const CREATE: u64 = 0;
 
 pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u8> {
+    // What cannot be read is said first, wherever it was typed.
+    let begin = Begin {
+        name: invocation.get("name").map(str::to_owned),
+        effort: super::effort(invocation)?,
+        prompt: super::prompt(invocation)?,
+    };
+
     // Refuse before starting a daemon or making a session for nobody.
     require_tty()?;
     let theme = theme(invocation)?;
+
     let mut connection = connect(invocation)?;
     let session = match invocation.get("session") {
         Some(id) => known(&mut connection, id)?,
         None => create(&mut connection, invocation)?,
     };
 
-    open(invocation, connection, session, &theme)
+    open(invocation, connection, session, &theme, begin)
+}
+
+/// What the person asked for on the command line, for the session the
+/// terminal opens in: `App::begin` does it.
+#[derive(Default)]
+struct Begin {
+    name: Option<String>,
+    effort: Option<lh_core::model::Effort>,
+    prompt: Option<String>,
 }
 
 /// Opens the first session that needs the person, without creating one.
@@ -53,7 +70,11 @@ pub(super) fn next(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u
         .find(|(_, brief)| brief.attention() < lh_session::roster::Attention::Running);
 
     match chosen {
-        Some((_, brief)) => open(invocation, connection, brief.id.clone(), &theme),
+        Some((_, brief)) => {
+            let session = brief.id.clone();
+
+            open(invocation, connection, session, &theme, Begin::default())
+        }
         None => {
             writeln!(out, "no session needs you")?;
             out.flush()?;
@@ -108,6 +129,7 @@ fn open(
     connection: Connection,
     session: String,
     theme: &Theme,
+    begin: Begin,
 ) -> Result<u8> {
     require_tty()?;
     let mut terminal = Terminal::enter()?;
@@ -133,6 +155,7 @@ fn open(
 
     let mut connection = Some(connection);
     let mut intents = VecDeque::from(app.open());
+    intents.extend(app.begin(begin.name, begin.effort, begin.prompt));
     let mut happened = VecDeque::new();
 
     loop {

@@ -5,7 +5,7 @@ fn next_without_attention_exits_without_terminal_modes() {
     let root = fixture(&provider);
     let (mut owner, mut connection) = Owner::start(root.path());
     daemon::create(&mut connection, false);
-    let mut tty = Pty::command(root.path(), &owner.state, "next", None, &[]);
+    let mut tty = Pty::command(root.path(), &owner.state, "next", &[], &[]);
     let mut status = None;
     tty.until("no attention exit", |tty| {
         status = tty.child.try_wait().unwrap();
@@ -71,7 +71,7 @@ fn next_opens_the_session_that_asks() {
     let listed = String::from_utf8(listed.stdout).unwrap();
     assert!(listed.contains("  asks you  now  printf asks\n"), "{listed}");
 
-    let mut tty = Pty::command(root.path(), &owner.state, "next", None, &[]);
+    let mut tty = Pty::command(root.path(), &owner.state, "next", &[], &[]);
     assert_eq!(tty.session(&owner.state), asking);
     tty.shown(ANSWERS);
     tty.send(b"\x1b");
