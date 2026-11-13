@@ -275,7 +275,7 @@ fn credential_target<'a>(
     if !config.profile.servers().contains(&name) {
         return Err(Error::new("UnknownServer"));
     }
-    match config.file.mcp_servers.get(name).map(|s| &s.transport) {
+    match config.profile.mcp_servers.get(name).map(|s| &s.transport) {
         Some(McpTransport::Http(remote)) if remote.oauth.is_some() => Ok(remote),
         _ => Err(Error::new("McpOAuthNotConfigured")),
     }

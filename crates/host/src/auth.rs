@@ -102,7 +102,7 @@ pub fn printed(
 /// A failure names the profile and the field, never the command, which may
 /// hold a key inline; `lh auth token` exiting 5 asks for a new login.
 pub fn api_key(cfg: &Config, command: &str, flag: &Flag, clock: &Clock) -> Result<String> {
-    let timeout = std::time::Duration::from_secs(cfg.file.command_timeout_s.0.into());
+    let timeout = std::time::Duration::from_secs(cfg.profile.command_timeout_s.0.into());
     let dir = cfg.path.parent().unwrap_or(Path::new("/"));
     command_key_with_environment(command, dir, &cfg.variables, timeout, flag, clock).map_err(
         |error| {

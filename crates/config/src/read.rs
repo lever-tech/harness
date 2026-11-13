@@ -5,7 +5,7 @@ use crate::{
     },
     prompts::Prompts,
     schema::{self, Record},
-    settings::{Config, File, Profile},
+    settings::{Config, Profile},
     tree::{At, Found, Tree, scalar},
 };
 use lh_core::{
@@ -154,7 +154,7 @@ pub(crate) fn parse(
     path: &Path,
     tree: &Tree,
     requested: Option<&str>,
-    prompts: impl Fn(&File) -> Result<Prompts>,
+    prompts: impl Fn(&Profile) -> Result<Prompts>,
 ) -> Result<Config> {
     let (name, selected) = select(tree, requested)?;
     let names = Config::names(tree)?;
@@ -196,7 +196,7 @@ pub(crate) fn inspect(
     name: &str,
     at: At<'_>,
     listed: &BTreeMap<String, String>,
-    prompts: &impl Fn(&File) -> Result<Prompts>,
+    prompts: &impl Fn(&Profile) -> Result<Prompts>,
 ) -> Result<Config> {
     let profile = Record::read(tree, at, schema::PROFILE)?;
     resolved(path, tree, name, &profile, listed, prompts)
@@ -216,7 +216,7 @@ fn resolved(
     name: &str,
     p: &Record<'_>,
     listed: &BTreeMap<String, String>,
-    prompts: &impl Fn(&File) -> Result<Prompts>,
+    prompts: &impl Fn(&Profile) -> Result<Prompts>,
 ) -> Result<Config> {
     let m = Record::read(tree, p.need("model")?, schema::MODEL).map_err(model_name)?;
     let provider = Record::read(tree, m.need("provider")?, schema::PROVIDER)?;
@@ -249,7 +249,7 @@ fn resolved(
     let profile = Profile {
         endpoint: tree.typed(provider.need("endpoint")?)?,
         configured_model: model.clone(),
-        model,
+        id: model,
         wire: provider.typed("wire")?.unwrap_or_default(),
         api_key_command: provider.typed("api_key_command")?,
         context_tokens,
@@ -258,8 +258,8 @@ fn resolved(
         media: m.typed("media")?.unwrap_or_default(),
         cache_ttl: m.typed("cache_ttl")?,
         extra_body: m.typed("extra_body")?,
-        reasoning_efforts: m.typed("efforts")?,
-        reasoning_effort: p.typed("effort")?,
+        efforts: m.typed("efforts")?,
+        effort: p.typed("effort")?,
         compact_threshold: p.typed("compact_threshold")?.or(room),
         compaction: p.typed("compaction")?.unwrap_or_default(),
         command_output_bytes: p.typed("command_output_bytes")?.unwrap_or(Int(32768)),
@@ -267,25 +267,33 @@ fn resolved(
         shell: std::mem::take(&mut shell),
         mcp: selected.entries,
         agents,
+        rules: paths.list(p, "rules")?,
+        compact: paths.list(p, "compact")?,
+        tool_descriptions: tools(p, &mut paths)?,
+        mounts: mounts(p, &mut paths)?,
+        policy: policy(p, &mut paths)?,
+        ca_file: paths.optional(&provider, "ca_file")?,
+        allow_http: provider.typed("allow_http")?.unwrap_or(false),
+        proxy_env: provider.typed("proxy_env")?.unwrap_or(false),
+        command_timeout_s: p.typed("command_timeout_s")?.unwrap_or(Int(60)),
+        retry_budget_s: p
+            .typed::<Int<0, 1800>>("retry_budget_s")?
+            .unwrap_or(Int(300))
+            .0,
+        mcp_servers: selected.definitions,
+        absent_servers: selected.absent,
+        confined: paths.confined,
     };
     profile
         .compaction
         .check()
         .map_err(|error| p.locate(error.field("compaction")))?;
-    let file = file(
-        p,
-        &provider,
-        selected.definitions,
-        selected.absent,
-        &mut paths,
-    )?;
-    let prompts = prompts(&file).map_err(|error| p.locate(error))?;
+    let prompts = prompts(&profile).map_err(|error| p.locate(error))?;
     prompts.check().map_err(|error| p.locate(error))?;
     let cfg = Config {
         name: name.into(),
         profiles: Vec::new(),
         profile,
-        file,
         prompts,
         effort: None,
         path: path.to_owned(),
@@ -308,49 +316,32 @@ fn resolved(
     Ok(cfg)
 }
 
-pub(crate) fn shared(tree: &Tree) -> Result<File> {
+/// Authentication reads the same host fields, but no prompts or model validation.
+pub(crate) fn authentication(
+    tree: &Tree,
+    confined: impl FnOnce(&[(PathBuf, PathBuf)]) -> Result<()>,
+) -> Result<(Option<PathBuf>, bool)> {
     let (_, selected) = select(tree, None)?;
-    let profile = Record::read(tree, selected.at, schema::PROFILE)?;
-    let model = Record::read(tree, profile.need("model")?, schema::MODEL).map_err(model_name)?;
+    let p = Record::read(tree, selected.at, schema::PROFILE)?;
+    let model = Record::read(tree, p.need("model")?, schema::MODEL).map_err(model_name)?;
     let _: String = tree.typed(model.need("id")?)?;
     let provider = Record::read(tree, model.need("provider")?, schema::PROVIDER)?;
     let _: String = tree.typed(provider.need("endpoint")?)?;
     let mut paths = Paths::default();
-    let selected = servers(&profile, &mut paths)?;
-    file(
-        &profile,
-        &provider,
-        selected.definitions,
-        selected.absent,
-        &mut paths,
-    )
-}
-
-fn file(
-    p: &Record<'_>,
-    provider: &Record<'_>,
-    mcp_servers: BTreeMap<ServerName, McpServer>,
-    absent_servers: Vec<String>,
-    paths: &mut Paths,
-) -> Result<File> {
-    Ok(File {
-        rules: paths.list(p, "rules")?,
-        compact: paths.list(p, "compact")?,
-        tool_descriptions: tools(p, paths)?,
-        mounts: mounts(p, paths)?,
-        policy: policy(p, paths)?,
-        ca_file: paths.optional(provider, "ca_file")?,
-        allow_http: provider.typed("allow_http")?.unwrap_or(false),
-        proxy_env: provider.typed("proxy_env")?.unwrap_or(false),
-        command_timeout_s: p.typed("command_timeout_s")?.unwrap_or(Int(60)),
-        retry_budget_s: p
-            .typed::<Int<0, 1800>>("retry_budget_s")?
-            .unwrap_or(Int(300))
-            .0,
-        mcp_servers,
-        absent_servers,
-        confined: std::mem::take(&mut paths.confined),
-    })
+    servers(&p, &mut paths)?;
+    paths.list(&p, "rules")?;
+    paths.list(&p, "compact")?;
+    tools(&p, &mut paths)?;
+    mounts(&p, &mut paths)?;
+    policy(&p, &mut paths)?;
+    let ca = paths.optional(&provider, "ca_file")?;
+    let _: Option<bool> = provider.typed("allow_http")?;
+    let proxy = provider.typed("proxy_env")?.unwrap_or(false);
+    let _: Option<Int<1, { lh_core::conversation::TIMEOUT_LIMIT }>> =
+        p.typed("command_timeout_s")?;
+    let _: Option<Int<0, 1800>> = p.typed("retry_budget_s")?;
+    confined(&paths.confined)?;
+    Ok((ca, proxy))
 }
 
 fn tools(p: &Record<'_>, paths: &mut Paths) -> Result<ToolDescriptions> {

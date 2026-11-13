@@ -34,12 +34,12 @@ pub fn configured(config: &Config, clock: &Clock) -> Result<(Vec<Record>, machin
     ];
     let machine = machine::Config {
         grant: root(config),
-        command_timeout_s: config.file.command_timeout_s.0,
+        command_timeout_s: config.profile.command_timeout_s.0,
         mcp,
         agents,
         view: !config.profile.media.is_empty(),
         retry: Budget {
-            elapsed_ms: u64::from(config.file.retry_budget_s) * 1000,
+            elapsed_ms: u64::from(config.profile.retry_budget_s) * 1000,
             ..Budget::default()
         },
         compact_threshold: config
@@ -68,10 +68,10 @@ pub(crate) fn layer(config: &Config) -> Layer {
 
     Layer {
         profile: config.name.clone(),
-        policy: config.file.policy.clone(),
+        policy: config.profile.policy.clone(),
         servers,
         mounts: config
-            .file
+            .profile
             .mounts
             .iter()
             .filter(|(_, mount)| mount.model == lh_config::layer::ModelAccess::Read)

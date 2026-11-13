@@ -24,7 +24,7 @@ fn configured<'a>(invocation: &Invocation<'a>) -> Result<(Config, &'a str)> {
     if !config.profile.servers().contains(&name) {
         return Err(Error::new("UnknownServer"));
     }
-    match config.file.mcp_servers.get(name).map(|s| &s.transport) {
+    match config.profile.mcp_servers.get(name).map(|s| &s.transport) {
         Some(lh_config::layer::McpTransport::Http(remote)) if remote.oauth.is_some() => {
             Ok((config, name))
         }
@@ -77,7 +77,7 @@ pub(super) fn tools(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<
     };
     let mut offered = std::collections::BTreeMap::new();
     for cfg in &cfgs {
-        for (name, server) in &cfg.file.mcp_servers {
+        for (name, server) in &cfg.profile.mcp_servers {
             offered.entry(name).or_insert(server);
         }
     }
@@ -118,7 +118,7 @@ pub(super) fn tools(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<
         // A list of this server runs for its own deadline, as one in a turn.
         let seconds = server
             .timeout_s
-            .map_or(cfg.file.command_timeout_s.0, |own| own.0);
+            .map_or(cfg.profile.command_timeout_s.0, |own| own.0);
         let timeout = Duration::from_secs(seconds.into());
         let until = (clock.now() + timeout, &cancel::CANCELLED);
         let listed = running.tools(name, target, true, until);
@@ -149,7 +149,7 @@ pub(super) fn tools(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<
                 let text = format!("{} {}", &**name, tool.name);
                 let state = match cfg.profile.shows(name, &tool.name) {
                     false => "hidden".into(),
-                    true => match Rules::verdict(cfg.file.policy.mcp.decide(&text)) {
+                    true => match Rules::verdict(cfg.profile.policy.mcp.decide(&text)) {
                         Verdict::Program(_) => "program".into(),
                         verdict => verdict.to_string(),
                     },

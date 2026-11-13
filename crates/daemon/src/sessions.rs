@@ -125,7 +125,7 @@ impl RegistryHost for Host {
         if let Some(options) = options {
             config.auto = options.auto;
             if let Some(model) = &options.model {
-                config.profile.model = model.clone();
+                config.profile.id = model.clone();
             }
             if let Some(effort) = options.effort {
                 config.set_effort(effort)?;

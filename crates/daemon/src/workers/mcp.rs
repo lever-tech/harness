@@ -125,7 +125,7 @@ fn perform(
         return Err(refused(format!("unknown server {server:?}")));
     }
     let configured = config
-        .file
+        .profile
         .mcp_servers
         .get(server)
         .ok_or_else(|| refused(format!("unknown server {server:?}")))?;
@@ -136,7 +136,7 @@ fn perform(
     let timeout = args
         .timeout
         .or(configured.timeout_s.map(|seconds| seconds.0))
-        .unwrap_or(config.file.command_timeout_s.0);
+        .unwrap_or(config.profile.command_timeout_s.0);
     let started = settings.clock.moment();
     let deadline = settings.clock.now() + Duration::from_secs(u64::from(timeout));
     let dir = Directory::open(&settings.directory)?;
