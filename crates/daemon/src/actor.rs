@@ -80,6 +80,11 @@ impl<T: Send + 'static> From<SyncSender<T>> for Sink<T> {
 
 pub enum Mail {
     Input(Input),
+    /// A keyed client input whose sender must hear a failure to open the session.
+    Submit {
+        input: Input,
+        refused: Sink<Event>,
+    },
     /// A view wants what happens from now on. It first gets `Head`, and
     /// what there is of a reply or a question. A view that falls behind is
     /// dropped, and subscribes again.
@@ -398,7 +403,7 @@ impl<W: Workers> Actor<W> {
         let mut asked = false;
 
         match mail {
-            Mail::Input(input) => {
+            Mail::Input(input) | Mail::Submit { input, .. } => {
                 let effects = self.machine.handle(input, now);
 
                 if let Err(error) = self.perform(effects) {

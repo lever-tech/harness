@@ -61,6 +61,8 @@ impl Stage {
 
     fn create(&mut self) -> String {
         self.take(Up::Create {
+            auto: false,
+            attended: false,
             tag: 1,
             profile: "test".into(),
         });
@@ -102,6 +104,8 @@ fn hello_is_first_and_agrees_on_version_and_client_identity() {
         ));
         assert!(stage.connection.is_closed());
         stage.take(Up::Create {
+            auto: false,
+            attended: false,
             tag: 1,
             profile: "ignored".into(),
         });
@@ -228,7 +232,7 @@ fn every_input_and_seen_goes_by_session_to_the_registry() {
     let inputs: Vec<_> = stage.registry.host().mail[&session]
         .try_iter()
         .filter_map(|mail| match mail {
-            Mail::Input(input) => Some(input),
+            Mail::Input(input) | Mail::Submit { input, .. } => Some(input),
             _ => None,
         })
         .collect();
@@ -306,6 +310,8 @@ fn reads_and_creation_reply_without_waiting_and_keep_their_tags() {
     });
     down.try_recv().unwrap();
     connection.take(Up::Create {
+        auto: false,
+        attended: false,
         tag: 9,
         profile: "no".into(),
     });
@@ -376,6 +382,8 @@ fn a_connection_mirrors_a_turn_from_real_actors() {
     });
     assert!(matches!(heard(&down), Down::Hello { .. }));
     connection.take(Up::Create {
+        auto: false,
+        attended: false,
         tag: 1,
         profile: "default".into(),
     });
@@ -419,4 +427,52 @@ fn a_connection_mirrors_a_turn_from_real_actors() {
     }
     assert_eq!(mirror.history().first(), 0);
     registry.send(Post::Close).ok().unwrap();
+}
+
+#[test]
+fn unopened_prompt_is_refused_directly_without_a_subscription() {
+    let mut stage = Stage::new();
+    stage.hello();
+    stage.take(Up::Prompt {
+        session: "missing".into(),
+        key: 9,
+        text: "keep me".into(),
+    });
+    assert!(matches!(stage.down.try_recv().unwrap(), Down::Event {
+        session, event: Event::Refused { client, key: 9, .. }
+    } if session == "missing" && client == CLIENT));
+}
+
+#[test]
+fn create_carries_explicit_tree_flags_and_old_json_defaults_to_false() {
+    let up: Up = serde_json::from_str(r#"{"type":"create","tag":1,"profile":"p"}"#).unwrap();
+    assert!(matches!(
+        up,
+        Up::Create {
+            auto: false,
+            attended: false,
+            ..
+        }
+    ));
+    let (registry, posts) = channel();
+    let (send, down) = channel();
+    let mut connection = Connection::new(registry, send.into());
+    connection.take(Up::Hello {
+        version: VERSION,
+        client: CLIENT.into(),
+    });
+    down.try_recv().unwrap();
+    connection.take(Up::Create {
+        tag: 2,
+        profile: "p".into(),
+        auto: true,
+        attended: true,
+    });
+    assert!(matches!(
+        posts.try_recv().unwrap(),
+        Post::Create {
+            tree: Some((true, true)),
+            ..
+        }
+    ));
 }

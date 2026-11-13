@@ -75,6 +75,8 @@ pub struct Birth {
     /// nobody started finds its own.
     pub shell: Option<Argv>,
     pub grant: Option<Arc<Grant>>,
+    /// A new root's auto/attended flags; children inherit their parent grant.
+    pub tree: Option<(bool, bool)>,
 }
 
 pub enum Post {
@@ -88,6 +90,7 @@ pub enum Post {
     Create {
         id: Option<String>,
         profile: String,
+        tree: Option<(bool, bool)>,
         reply: Sink<Result<String>>,
     },
     /// A session's actor says how it stands. `life` is which start of the
@@ -119,6 +122,8 @@ pub enum Post {
     Watch(Sink<Vec<Brief>>),
     /// A wait's time may be up.
     Tick,
+    /// Stops turns, waits for their synced completion, then closes all actors.
+    Shutdown,
     Close,
 }
 
@@ -156,6 +161,7 @@ pub struct Registry<H> {
     watchers: Vec<Sink<Vec<Brief>>>,
     lives: u64,
     used: u64,
+    closing: bool,
 }
 
 fn unknown(id: &str) -> Error {
@@ -171,7 +177,17 @@ fn refuse(mail: Mail, error: &Error) {
         Mail::Read { mut reply, .. } => {
             reply.send(Err(error.clone()));
         }
-        // The view an input came from is subscribed, and was told.
+        Mail::Submit { input, mut refused } => {
+            use lh_session::machine::Input;
+            if let Input::Prompt { client, key, .. } | Input::Compact { client, key, .. } = input {
+                refused.send(Event::Refused {
+                    client,
+                    key,
+                    error: error.report(false),
+                });
+            }
+        }
+        // Unkeyed internal inputs have no remote sender.
         _ => {}
     }
 }
@@ -192,6 +208,7 @@ impl<H: Host> Registry<H> {
             watchers: Vec::new(),
             lives: 0,
             used: 0,
+            closing: false,
         };
         (registry, mailbox)
     }
@@ -243,9 +260,10 @@ impl<H: Host> Registry<H> {
             Post::Create {
                 id,
                 profile,
+                tree,
                 mut reply,
             } => {
-                let _ = reply.send(self.create(id, profile));
+                let _ = reply.send(self.create(id, profile, tree));
             }
 
             Post::Report { id, life, report } => self.report(&id, life, *report),
@@ -271,12 +289,28 @@ impl<H: Host> Registry<H> {
 
             Post::Tick => {}
 
+            Post::Shutdown => {
+                self.closing = true;
+                let ids: Vec<_> = self.live.keys().cloned().collect();
+                for id in ids {
+                    let _ =
+                        self.forward_one(&id, Mail::Input(lh_session::machine::Input::Stop), None);
+                }
+            }
+
             Post::Close => {
                 for entry in self.live.values() {
                     let _ = entry.handle.mail(Mail::Close);
                 }
                 return false;
             }
+        }
+
+        if self.closing && self.live.keys().all(|id| !self.busy(id)) {
+            for entry in self.live.values() {
+                let _ = entry.handle.mail(Mail::Close);
+            }
+            return false;
         }
 
         self.settle(now);
@@ -363,7 +397,12 @@ impl<H: Host> Registry<H> {
         Ok(self.live.get_mut(id).expect("it is live"))
     }
 
-    fn create(&mut self, id: Option<String>, profile: String) -> Result<String> {
+    fn create(
+        &mut self,
+        id: Option<String>,
+        profile: String,
+        tree: Option<(bool, bool)>,
+    ) -> Result<String> {
         let id = match id {
             Some(id) if id::valid_id(&id) && !id.contains('/') => id,
             Some(id) => return Err(unknown(&id)),
@@ -375,6 +414,7 @@ impl<H: Host> Registry<H> {
             profile,
             shell: None,
             grant: None,
+            tree,
         };
         self.wake(&id, Some(&birth))?;
         Ok(id)
@@ -433,7 +473,7 @@ impl<H: Host> Registry<H> {
             };
             entry.used = used;
 
-            let input = matches!(mail, Mail::Input(_));
+            let input = matches!(mail, Mail::Input(_) | Mail::Submit { .. });
 
             if let Some(held) = &mut entry.held {
                 held.push(mail);

@@ -13,7 +13,7 @@ use std::{
 pub const NAME: &str = "log.jsonl";
 
 /// Bytes of one record's line.
-pub const RECORD_LIMIT: usize = 16 * 1024 * 1024;
+pub const RECORD_LIMIT: usize = crate::transport::RECORD_LIMIT;
 
 pub struct Log {
     file: File,

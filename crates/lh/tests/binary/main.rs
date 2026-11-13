@@ -29,3 +29,5 @@ mod tui;
 mod control;
 
 mod spine;
+
+mod daemon;

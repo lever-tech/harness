@@ -35,6 +35,8 @@ fn every_message_up_reads_back_as_it_was() {
         },
         Up::Watch,
         Up::Create {
+            auto: false,
+            attended: false,
             tag: 1,
             profile: "default".into(),
         },

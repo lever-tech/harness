@@ -146,6 +146,7 @@ dependencies = [
  "lh-host",
  "lh-session",
  "lh-testkit",
+ "libc",
  "serde",
  "serde_json",
 ]

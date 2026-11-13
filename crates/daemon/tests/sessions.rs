@@ -50,6 +50,7 @@ impl Running {
         let (reply, made) = mpsc::channel();
         self.inbox
             .send(Post::Create {
+                tree: None,
                 id: Some("parent".into()),
                 profile: "parent".into(),
                 reply: reply.into(),

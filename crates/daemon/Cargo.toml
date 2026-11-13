@@ -8,8 +8,13 @@ description = "The owner of live sessions: one actor per session around its mach
 [lib]
 doctest = false
 
+[features]
+default = ["server"]
+server = ["dep:lh-config"]
+
 [dependencies]
-lh-config = { path = "../config" }
+libc = "0.2"
+lh-config = { path = "../config", optional = true }
 lh-core = { path = "../core" }
 lh-host = { path = "../host" }
 lh-session = { path = "../session" }

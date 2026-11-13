@@ -101,6 +101,7 @@ fn child_authority() {
     let (reply, made) = mpsc::channel();
     inbox
         .send(Post::Create {
+            tree: None,
             id: Some("parent".into()),
             profile: "parent".into(),
             reply: reply.into(),
@@ -255,6 +256,7 @@ fn reopened_child_keeps_tree() {
     let (_, machine) = open::configured(&config, &clock).unwrap();
     let tree = machine.grant.tree;
     let birth = Birth {
+        tree: None,
         profile: "child".into(),
         shell: config.shell.clone(),
         grant: Some(Arc::new(machine.grant)),
