@@ -139,18 +139,18 @@ pub fn encode(value: &impl Serialize, limit: usize) -> Result<Vec<u8>> {
     Ok(out.bytes)
 }
 
-pub(crate) fn field<'a>(value: &'a Value, name: &str) -> Result<&'a Value> {
+pub fn field<'a>(value: &'a Value, name: &str) -> Result<&'a Value> {
     value.get(name).ok_or(Error::new("InvalidResponse"))
 }
-pub(crate) fn text<'a>(value: &'a Value, name: &str) -> Result<&'a str> {
+pub fn text<'a>(value: &'a Value, name: &str) -> Result<&'a str> {
     field(value, name)?
         .as_str()
         .ok_or(Error::new("InvalidResponse"))
 }
-pub(crate) fn present<'a>(value: &'a Value, name: &str) -> Option<&'a Value> {
+pub fn present<'a>(value: &'a Value, name: &str) -> Option<&'a Value> {
     value.get(name).filter(|v| !v.is_null())
 }
-pub(crate) fn optional<'a>(value: &'a Value, name: &str) -> Result<Option<&'a str>> {
+pub fn optional<'a>(value: &'a Value, name: &str) -> Result<Option<&'a str>> {
     present(value, name)
         .map(|v| v.as_str().ok_or(Error::new("InvalidResponse")))
         .transpose()

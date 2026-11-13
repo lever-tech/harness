@@ -1,10 +1,6 @@
-//! lh's portable values, formats and rules: records, messages, errors with
-//! their class, usage and cost, time as a value, URLs, strict JSON, base64,
-//! argv, key and colour values, provider observations,
-//! the provider wires (request bodies, stream decoding, the prefix hash
-//! over a host-supplied digest), SSE framing, policy
-//! rules and decisions. No host I/O, no clock, no
-//! paths: every crate above it builds on these.
+//! Portable values and rules for sessions and models.
+//! Records, conversations, policy, usage and model vocabulary live here.
+//! No provider codecs, host I/O or clocks.
 #![deny(unreachable_pub, clippy::pub_use)]
 pub mod argv;
 pub mod base64;
@@ -12,14 +8,12 @@ pub mod compaction;
 pub mod conversation;
 pub mod digest;
 pub mod error;
-pub mod event;
 pub mod grant;
 pub mod json;
 pub mod media;
 pub mod model;
 pub mod policy;
 pub mod record;
-pub mod sse;
 pub mod status;
 pub mod text;
 pub mod time;
@@ -27,7 +21,6 @@ pub mod tool;
 pub mod url;
 pub mod usage;
 pub mod value;
-pub mod wire;
 
 // The names every crate above uses most, at the root.
 #[allow(clippy::useless_attribute, clippy::pub_use)]

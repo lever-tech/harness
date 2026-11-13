@@ -1,6 +1,6 @@
 //! Shared request encoding and backend identity, independent of either spine.
 use crate::{
-    base64,
+    Reasoning, base64,
     conversation::{Message, Role},
     digest::{Digest, hex},
     error::{Error, Result},
@@ -9,7 +9,6 @@ use crate::{
     model::Wire,
     record::Frame,
     url::Url,
-    wire::{self, Reasoning},
 };
 
 /// A request body, built once for all attempts that send it.
@@ -47,7 +46,7 @@ pub fn body(
     };
     // A trailing call without a result is equally unrepresentable here.
     crate::conversation::Transcript::sendable(context).map_err(|_| invalid())?;
-    let to = wire::Target {
+    let to = crate::Target {
         endpoint: &frame.endpoint,
         model: &frame.model,
         max_tokens: frame.max_tokens,
@@ -78,11 +77,11 @@ pub fn body(
         std::borrow::Cow::Borrowed(messages)
     };
     let tools = frame.tools.clone();
-    let mut request = frame.wire.request(&to, tools, &messages, urls, digest)?;
+    let mut request = crate::request(frame.wire, &to, tools, &messages, urls, digest)?;
     if let (Some(extra), Some(body)) = (&frame.extra_body, request.body.as_object_mut()) {
         body.extend(extra.clone());
     }
-    let bytes = json::encode(&request.body, wire::BODY_LIMIT)?;
+    let bytes = json::encode(&request.body, crate::BODY_LIMIT)?;
     Ok(Body {
         sha256: hex(&digest(&bytes)[..8]),
         bytes,

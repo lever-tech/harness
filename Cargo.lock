@@ -120,6 +120,7 @@ version = "0.0.0"
 dependencies = [
  "lh-core",
  "lh-fields",
+ "lh-wire",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -144,6 +145,7 @@ dependencies = [
  "lh-host",
  "lh-session",
  "lh-testkit",
+ "lh-wire",
  "libc",
  "serde",
  "serde_json",
@@ -176,6 +178,7 @@ dependencies = [
  "lh-config",
  "lh-core",
  "lh-testkit",
+ "lh-wire",
  "libc",
  "ring",
  "rustls",
@@ -218,6 +221,16 @@ dependencies = [
  "lh-core",
  "lh-front",
  "lh-session",
+ "serde_json",
+]
+
+[[package]]
+name = "lh-wire"
+version = "0.0.0"
+dependencies = [
+ "lh-core",
+ "lh-testkit",
+ "serde",
  "serde_json",
 ]
 

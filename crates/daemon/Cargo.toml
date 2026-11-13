@@ -13,6 +13,7 @@ default = ["server"]
 server = ["dep:lh-config"]
 
 [dependencies]
+lh-wire = { path = "../wire" }
 libc = "0.2"
 lh-config = { path = "../config", optional = true }
 lh-core = { path = "../core" }

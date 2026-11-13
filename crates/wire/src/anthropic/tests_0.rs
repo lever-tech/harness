@@ -1,8 +1,8 @@
 use super::*;
-use crate::wire::feed;
+use crate::feed;
 use lh_testkit::fuzz;
 fn tool() -> Vec<Value> {
-    let prompt = include_str!("../../../../config/src/prompts/shell.md");
+    let prompt = include_str!("../../../config/src/prompts/shell.md");
     vec![conversation::shell_schema(prompt, 60, &[], "")]
 }
 fn stream(values: &[Value]) -> String {

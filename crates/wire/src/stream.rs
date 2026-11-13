@@ -1,11 +1,11 @@
 //! Shared stream reconciliation, accounting and visible output.
 use crate::{
+    Decode, ModelResult,
     error::{Error, Fact, Result},
     event::Event,
     json,
     time::Moment,
     usage::Usage,
-    wire::{self, Decode, ModelResult},
 };
 use std::{
     io::{BufReader, Read},
@@ -77,7 +77,7 @@ pub fn decode<D: Decode + Default>(reply: &mut dyn Reply, started: Moment) -> Ex
             // Reading and observing borrow one response, never the engine or owner.
             // The framing reader invokes the callback after releasing its read.
             let mut reader = BufReader::new(&mut *reply);
-            let result = wire::decode(&mut decoder, &mut reader, &mut |decoder, reader| {
+            let result = crate::decode(&mut decoder, &mut reader, &mut |decoder, reader| {
                 let reply = &mut **reader.get_mut();
                 let now = reply.now();
                 let first = timed.any.is_none();

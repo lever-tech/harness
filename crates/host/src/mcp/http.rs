@@ -2,7 +2,8 @@
 use super::*;
 use crate::http::{Client, Request};
 use lh_config::layer::{McpDialect, RemoteMcp, mcp_headers, mcp_url};
-use lh_core::{error::Error, sse::Events};
+use lh_core::error::Error;
+use lh_wire::sse::Events;
 use std::collections::VecDeque;
 
 pub(super) struct Http {

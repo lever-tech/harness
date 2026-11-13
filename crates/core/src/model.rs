@@ -92,7 +92,7 @@ impl Effort {
             Self::Max => "max",
         }
     }
-    pub(crate) fn wire(self) -> Option<&'static str> {
+    pub fn wire(self) -> Option<&'static str> {
         match self {
             Self::Default => None,
             other => Some(other.label()),
@@ -109,7 +109,7 @@ pub struct ModelResult {
     pub replaced: Replaced,
 }
 /// Calls whose arguments `conversation::repair` replaced: ID, and why.
-pub(crate) type Replaced = Vec<(String, String)>;
+pub type Replaced = Vec<(String, String)>;
 
 #[cfg(test)]
 mod tests {

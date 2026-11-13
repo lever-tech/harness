@@ -4,13 +4,7 @@ use crate::actor::Handle;
 use lh_core::{
     conversation::Message,
     error::{Error, Fact, Result},
-    event::Event,
     media::Urls,
-    wire::{
-        self,
-        request::{backend_host, body, cache_key},
-        stream::{self, Head, Reply},
-    },
 };
 use lh_host::{
     auth,
@@ -21,6 +15,12 @@ use lh_host::{
     inference,
 };
 use lh_session::machine::{Delta, Exchange, Input, Request, Sent};
+use lh_wire::{
+    self as wire,
+    event::Event,
+    request::{backend_host, body, cache_key},
+    stream::{self, Head, Reply},
+};
 use std::{
     io::Read,
     os::unix::ffi::OsStrExt,

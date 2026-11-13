@@ -376,7 +376,8 @@ impl Config {
         if (mcp.iter().enumerate()).any(|(index, entry)| mcp[..index].contains(entry)) {
             return Err(Error::new("InvalidConfig").field("mcp"));
         }
-        let bad_key = |key: &String| key.is_empty() || key.len() > 64 || profile.wire.reserved(key);
+        let bad_key =
+            |key: &String| key.is_empty() || key.len() > 64 || lh_wire::reserved(profile.wire, key);
         if let Some(extra) = &profile.extra_body
             && (json::encode(extra, 4096).is_err() || extra.keys().any(bad_key))
         {

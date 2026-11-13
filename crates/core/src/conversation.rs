@@ -12,8 +12,8 @@ use serde_json::{Map, Value, json};
 use std::collections::{HashSet, VecDeque};
 
 /// Calls a reply may hold; a reply with more is not answered.
-pub(crate) const CALL_LIMIT: usize = 16;
-pub(crate) const ARGUMENT_LIMIT: usize = 64 * 1024;
+pub const CALL_LIMIT: usize = 16;
+pub const ARGUMENT_LIMIT: usize = 64 * 1024;
 /// Bytes of one command: room for a whole file in a heredoc.
 pub(crate) const COMMAND_LIMIT: usize = 60 * 1024;
 /// The longest time limit a call may ask for, in seconds.
@@ -446,7 +446,7 @@ pub fn tool_named(name: &str) -> bool {
 /// Arguments a provider would not take back become `{}`: a provider that
 /// parses them would reject every later request. Returns why, with the start
 /// of what the model sent. `long` says the stream sent more than was kept.
-pub(crate) fn repair(arguments: &mut String, long: bool) -> Option<String> {
+pub fn repair(arguments: &mut String, long: bool) -> Option<String> {
     let why = object(arguments, long).err()?;
     let shown = text::prefix(arguments, 256);
     let verb = if shown.len() == arguments.len() {

@@ -11,6 +11,7 @@ members = [
     "crates/testkit",
     "crates/terminal",
     "crates/view",
+    "crates/wire",
     "crates/yaml",
 ]
 default-members = ["crates/lh"]
@@ -43,6 +44,8 @@ split-debuginfo = "unpacked"
 [profile.dev.package."*"]
 opt-level = 3
 [profile.dev.package.lh-core]
+opt-level = 3
+[profile.dev.package.lh-wire]
 opt-level = 3
 [profile.dev.package.lh-front]
 opt-level = 3
