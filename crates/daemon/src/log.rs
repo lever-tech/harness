@@ -1,7 +1,7 @@
 //! One session's log on disk: a JSON record per line, appended by the one
 //! process that holds the file's lock, and never rewritten.
 use lh_core::error::{Error, Fact, Result};
-use lh_host::file::{self, Directory, Open};
+use lh_host::file::{self, Directory, Locked, Open};
 use lh_session::record::{Record, Seq};
 use std::{
     fs::File,
@@ -16,7 +16,7 @@ pub const NAME: &str = "log.jsonl";
 pub const RECORD_LIMIT: usize = crate::transport::RECORD_LIMIT;
 
 pub struct Log {
-    file: File,
+    file: Locked,
     /// Where each record's line begins, then where the log ends.
     offsets: Vec<u64>,
     /// Appended since the last sync.
@@ -27,7 +27,7 @@ impl Log {
     /// A new log in `dir`, which must not hold one yet.
     pub fn create(dir: &Directory) -> Result<Self> {
         let file = dir.file(NAME, Open::New)?;
-        lock(&file)?;
+        let file = lock(file)?;
         dir.sync()?;
 
         Ok(Self {
@@ -42,7 +42,7 @@ impl Log {
     /// told of it. Any other line that is no record fails the open.
     pub fn open(dir: &Directory) -> Result<(Self, Vec<Record>)> {
         let file = dir.file(NAME, Open::Write)?;
-        lock(&file)?;
+        let file = lock(file)?;
 
         let mut records = Vec::new();
         let mut offsets = vec![0];
@@ -166,9 +166,6 @@ fn parse(file: &File, mut each: impl FnMut(Seq, Record, u64) -> Result<()>) -> R
 }
 
 /// One writer per log: a second owner fails here instead of interleaving.
-fn lock(file: &File) -> Result<()> {
-    match file::lock(file)? {
-        true => Ok(()),
-        false => Err(Error::new("SessionBusy")),
-    }
+fn lock(file: File) -> Result<Locked> {
+    Locked::take(file)?.map_err(|_| Error::new("SessionBusy"))
 }

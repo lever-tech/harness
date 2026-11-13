@@ -2,7 +2,7 @@
 use super::{Until, credentials::check};
 use crate::{
     clock::Clock,
-    file::{self, Directory, Open},
+    file::{self, Directory, Locked, Open},
 };
 use lh_config::layer::RemoteMcp;
 use lh_core::{
@@ -64,7 +64,7 @@ pub(super) struct Store {
 }
 pub(super) struct Held {
     dir: Directory,
-    lock: File,
+    _lock: Locked,
     name: String,
     binding: String,
     #[cfg(test)]
@@ -94,37 +94,48 @@ impl Store {
         })
     }
 
-    fn prepare(&self) -> Result<Held> {
+    fn prepare(&self) -> Result<(Directory, File)> {
         file::create_dir(&self.root)?;
         let dir = Directory::open(&self.root)?;
         let lock = dir.file(&format!("{}.lock", self.name), Open::Either)?;
-        Ok(Held {
+        Ok((dir, lock))
+    }
+
+    fn held(&self, dir: Directory, lock: Locked) -> Held {
+        Held {
             dir,
-            lock,
+            _lock: lock,
             name: self.name.clone(),
             binding: self.binding.clone(),
             #[cfg(test)]
             fail_save: self.fail_save.clone(),
-        })
+        }
     }
 
     pub(super) fn lock(&self, clock: &Clock, until: Until<'_>) -> Result<Held> {
         check(clock, until)?;
-        let held = self.prepare()?;
-        while !file::lock(&held.lock)? {
+        let (dir, mut file) = self.prepare()?;
+        let lock = loop {
+            match Locked::take(file)? {
+                Ok(lock) => break lock,
+                Err(held) => file = held,
+            }
+
             check(clock, until)?;
             clock.sleep(until.1, std::time::Duration::from_millis(5))?;
-        }
+        };
+
         check(clock, until)?;
-        Ok(held)
+        Ok(self.held(dir, lock))
     }
 
     /// A refusal never waits behind a refresh or overwrites a newer generation.
     pub(super) fn refuse(&self, generation: &str) -> Result<()> {
-        let held = self.prepare()?;
-        if !file::lock(&held.lock)? {
+        let (dir, file) = self.prepare()?;
+        let Ok(lock) = Locked::take(file)? else {
             return Ok(());
-        }
+        };
+        let held = self.held(dir, lock);
         let record = held.read()?;
         if record.as_ref().is_some_and(|r| r.generation == generation) {
             held.put(None, Some(generation))?;
@@ -191,10 +202,5 @@ impl Held {
             &serde_json::to_vec(&record).map_err(|_| Error::new("InvalidCredential"))?,
         )?;
         Ok(generation)
-    }
-}
-impl Drop for Held {
-    fn drop(&mut self) {
-        file::unlock(&self.lock);
     }
 }

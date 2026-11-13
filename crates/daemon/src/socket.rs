@@ -8,7 +8,10 @@ use crate::{
     transport::{encode, read_line},
 };
 use lh_core::error::{Error, Fact, Result};
-use lh_host::{file::Directory, socket as host};
+use lh_host::{
+    file::{Directory, Locked},
+    socket as host,
+};
 use lh_session::protocol::{Down, Up};
 use std::{
     io::{BufReader, Write},
@@ -42,7 +45,7 @@ const WRITE_WAIT: Duration = Duration::from_secs(5);
 
 pub struct Server {
     bound: Option<host::PrivateSocket>,
-    _gate: std::fs::File,
+    _gate: Locked,
     lock_identity: (u64, u64),
     path: PathBuf,
     active: Arc<AtomicUsize>,
@@ -65,9 +68,9 @@ impl Server {
         // The directory inode is the stable lock rendezvous. Unlike an unlinked
         // lock file it cannot give two racing starters different lock inodes.
         let gate = std::fs::File::open(&path)?;
-        if !lh_host::file::lock(&gate)? {
+        let Ok(gate) = Locked::take(gate)? else {
             return Err(Error::new("SocketInUse"));
-        }
+        };
         let bound = host::PrivateSocket::bind(directory, NAME, ".daemon.lock")?;
         let lock = std::fs::symlink_metadata(path.join(".daemon.lock"))?;
         let lock_identity = (lock.dev(), lock.ino());

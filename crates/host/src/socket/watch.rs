@@ -340,9 +340,6 @@ impl LockWatch {
             // Register BEFORE checking: unlock between registration and this
             // nonblocking check is either queued or already observable.
             let ready = shared_lock(&held, true)?;
-            if ready {
-                crate::file::unlock(&held);
-            }
             Ok(Self {
                 events,
                 _held: held,
@@ -386,7 +383,7 @@ impl LockWatch {
             .name("lh-child-unlock".into())
             .spawn(move || {
                 let result = shared_lock(&held, false).map(|_| ());
-                // Close releases our shared lock BEFORE publishing readiness.
+                // The probe unlocks BEFORE publishing readiness.
                 drop(held);
                 *lh_core::lock(&worker.result) = Some(result);
                 // EOF is level-readable for every coalesced subscriber; none
@@ -481,23 +478,31 @@ fn vnode(events: &OwnedFd, held: &fs::File, notes: u32) -> Result<()> {
     }
     Ok(())
 }
+/// Waits or checks for a writer to let go, then lets go of the shared probe.
 fn shared_lock(file: &fs::File, nonblocking: bool) -> Result<bool> {
-    if nonblocking {
-        return crate::file::taken(file.try_lock_shared());
-    }
-    loop {
-        match file.lock_shared() {
-            Ok(()) => return Ok(true),
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error.into()),
+    let acquired = if nonblocking {
+        crate::file::taken(file.try_lock_shared())?
+    } else {
+        loop {
+            match file.lock_shared() {
+                Ok(()) => break true,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error.into()),
+            }
         }
+    };
+
+    if acquired {
+        file.unlock()?;
     }
+
+    Ok(acquired)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::clock::Wake;
+    use crate::{clock::Wake, file::Locked};
     use lh_testkit::tempdir;
 
     fn identity(path: &Path) -> (u64, u64) {
@@ -582,15 +587,18 @@ mod tests {
         let tmp = tempdir();
         for close in [false, true] {
             let path = tmp.path().join(if close { "close" } else { "unlock" });
-            let mut writer = Some(fs::File::create(&path).unwrap());
-            assert!(crate::file::lock(writer.as_ref().unwrap()).unwrap());
+            let writer = Locked::take(fs::File::create(&path).unwrap())
+                .unwrap()
+                .unwrap();
             let mut watch = LockWatch::new(&path, identity(&path)).unwrap();
             assert!(!watch.completed().unwrap());
-            if close {
-                drop(writer.take());
+            let copy = if close {
+                None
             } else {
-                crate::file::unlock(writer.as_ref().unwrap());
-            }
+                Some(writer.try_clone().unwrap())
+            };
+
+            drop(writer);
             ready(watch.fd());
             assert!(watch.completed().unwrap());
             assert_eq!(
@@ -598,9 +606,9 @@ mod tests {
                 0,
                 "no append supplied the wake"
             );
-            // In the explicit-unlock branch the original writer descriptor
-            // stays open until AFTER the event and completion assertions.
-            drop(writer);
+            // The copy stays open until AFTER the event and completion
+            // assertions, so close alone could not have released the lock.
+            drop(copy);
         }
     }
     #[test]
@@ -623,8 +631,9 @@ mod tests {
         let tmp = tempdir();
         let pool = LockPool::new(Vec::new());
         let path = tmp.path().join("log");
-        let writer = fs::File::create(&path).unwrap();
-        assert!(crate::file::lock(&writer).unwrap());
+        let writer = Locked::take(fs::File::create(&path).unwrap())
+            .unwrap()
+            .unwrap();
         let make =
             || LockWatch::linux(fs::File::open(&path).unwrap(), identity(&path), &pool).unwrap();
         let first = make();
@@ -644,8 +653,9 @@ mod tests {
         ready(again.fd());
         assert!(again.completed().unwrap());
         // Even an old live subscriber cannot hide a new writer on this inode.
-        let writer = fs::File::open(&path).unwrap();
-        assert!(crate::file::lock(&writer).unwrap());
+        let writer = Locked::take(fs::File::open(&path).unwrap())
+            .unwrap()
+            .unwrap();
         let mut next = make();
         assert!(!Arc::ptr_eq(&again.state, &next.state));
         assert!(!next.completed().unwrap());
@@ -662,16 +672,18 @@ mod tests {
         let mut watches = Vec::new();
         for index in 0..32 {
             let path = tmp.path().join(index.to_string());
-            let writer = fs::File::create(&path).unwrap();
-            assert!(crate::file::lock(&writer).unwrap());
+            let writer = Locked::take(fs::File::create(&path).unwrap())
+                .unwrap()
+                .unwrap();
             watches.push(
                 LockWatch::linux(fs::File::open(&path).unwrap(), identity(&path), &pool).unwrap(),
             );
             writers.push(writer);
         }
         let path = tmp.path().join("extra");
-        let writer = fs::File::create(&path).unwrap();
-        assert!(crate::file::lock(&writer).unwrap());
+        let writer = Locked::take(fs::File::create(&path).unwrap())
+            .unwrap()
+            .unwrap();
         assert_eq!(
             LockWatch::linux(fs::File::open(&path).unwrap(), identity(&path), &pool)
                 .err()

@@ -117,16 +117,18 @@ fn unavailable(error: &Error) -> bool {
 }
 
 // Waits on an unlock notification, then competes for the exclusive launch gate.
-fn startup_lock(path: &Path, until: Instant) -> Result<std::fs::File> {
+fn startup_lock(path: &Path, until: Instant) -> Result<file::Locked> {
     file::create_dir(path)?;
     let _directory = Directory::open(path)?;
-    let held = std::fs::File::open(path)?;
+    let mut held = std::fs::File::open(path)?;
     let meta = held.metadata()?;
     loop {
         let watch = LockWatch::new(path, (meta.dev(), meta.ino()))?;
-        if file::lock(&held)? {
-            return Ok(held);
+        match file::Locked::take(held)? {
+            Ok(lock) => return Ok(lock),
+            Err(file) => held = file,
         }
+
         let remaining = until.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(Error::new("DaemonStartupTimeout"));
