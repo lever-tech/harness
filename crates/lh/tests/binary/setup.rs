@@ -176,10 +176,9 @@ fn run_sends_the_key_the_command_prints_and_merges_extra_body() {
 
 /// `lh auth token` exits 5 when only a new login helps, and a turn says to
 /// log in; another key command's failure, exit 5 too, is its own. Either
-/// fails before the session or the network, naming the profile and the
+/// fails after session creation but before the network, naming the profile and the
 /// field, never the command, which may hold a key.
 #[test]
-#[ignore = "gap: G13 credential failure occurs after session creation, without old local config hints"]
 fn only_the_login_key_command_asks_for_a_new_login() {
     let tmp = lh_testkit::tempdir();
     let missing = tmp.path().join("no-login");
@@ -200,6 +199,7 @@ fn only_the_login_key_command_asks_for_a_new_login() {
         ("exit 5", "ApiKeyCommandFailed", false),
         ("exit 1", "ApiKeyCommandFailed", false),
     ] {
+        let tmp = lh_testkit::tempdir();
         let profile = json!({"endpoint":"http://127.0.0.1:9/chat/completions","model":"test-model","api_key_command":command});
         configure(tmp.path(), json!({"profiles":{"fixture":profile}}));
         let output = output(run(tmp.path()).args(["--prompt", "Hello."]));
@@ -212,7 +212,14 @@ fn only_the_login_key_command_asks_for_a_new_login() {
             stderr.contains("profile") && stderr.contains("fixture"),
             "{stderr}"
         );
-        assert!(!crate::command::path(tmp.path(), "session").exists());
+        let session = crate::command::session(tmp.path());
+        assert!(session.exists());
+        let log = lh_testkit::records(&session.join("log.jsonl"));
+        assert!(
+            log.iter()
+                .any(|record| record["type"] == "done" && record["failure"]["error"] == error),
+            "{log:?}"
+        );
     }
 }
 

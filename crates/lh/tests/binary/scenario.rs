@@ -315,14 +315,9 @@ scenario!(
 );
 scenario!(
     error_after_decode_keeps_usage,
-    "error-after-decode-keeps-usage",
-    "gap: G20 durable provider Diagnostic records and duplicate-call retry semantics differ"
+    "error-after-decode-keeps-usage"
 );
-scenario!(
-    retry_then_success,
-    "retry-then-success",
-    "gap: G20 durable provider Diagnostic records are not emitted"
-);
+scenario!(retry_then_success, "retry-then-success");
 
 /// The fake MCP server the MCP table starts; a plain test run does nothing.
 #[test]
