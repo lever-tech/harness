@@ -21,6 +21,10 @@ use lh_session::{
     roster::{Attention, Brief},
 };
 
+/// How many sessions are followed beside the one on screen: coming back
+/// to one of them asks the owner for nothing.
+const FOLLOWED: usize = 16;
+
 /// How long the end of a turn is in sight before it counts as looked at.
 const DWELL_MS: u64 = 1_000;
 
@@ -46,12 +50,35 @@ impl App {
         if std::mem::take(&mut self.orphan) {
             self.before = None;
         } else {
+            let mut last = last;
+            self.leavings += 1;
+            last.left = self.leavings;
+
             self.before = Some(last.session.clone());
             self.hidden.insert(last.session.clone(), last);
         }
 
+        self.view.rest(false);
         self.pending.clear();
         self.regarded = None;
+    }
+
+    /// Stops following the sessions left longest ago, while more are
+    /// followed than `FOLLOWED`. Each is followed anew when it is shown.
+    pub(super) fn rest(&mut self, intents: &mut Vec<Intent>) {
+        let mut followed: Vec<&mut View> = (self.hidden.values_mut())
+            .filter(|view| view.followed())
+            .collect();
+        let over = followed.len().saturating_sub(FOLLOWED);
+
+        followed.sort_by_key(|view| view.left);
+
+        for view in followed.into_iter().take(over) {
+            view.rest(true);
+            intents.push(Intent::Send(Up::Leave {
+                session: view.session.clone(),
+            }));
+        }
     }
 
     /// Asks for a session to be put away: the one on screen, or the one
