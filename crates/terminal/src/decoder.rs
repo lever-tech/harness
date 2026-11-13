@@ -1,6 +1,6 @@
 //! Byte-fed legacy/kitty keys and atomic bracketed paste, adapted from tui/input.rs.
 use crate::Input;
-use lh_front::keys::{Code, Key};
+use lh_front::keys::{Code, Key, Mouse, MouseKind};
 
 pub(crate) const PASTE_LIMIT: usize = 1024 * 1024;
 const PASTE_END: &[u8] = b"\x1b[201~";
@@ -21,6 +21,8 @@ enum Step {
     Key(Key, usize),
     /// A focus report consumes a whole sequence, never an editor key.
     Focused(bool, usize),
+    /// A primary press or wheel step consumes its whole report.
+    Mouse(Mouse, usize),
     PasteStart(usize),
     Skip(usize),
     More,
@@ -65,6 +67,7 @@ impl Decoder {
             }
             let (input, used) = match step(&self.bytes, end) {
                 Step::Key(key, used) => (Some(Input::Key(key)), used),
+                Step::Mouse(mouse, used) => (Some(Input::Mouse(mouse)), used),
                 Step::Focused(focused, used) => (Some(Input::Focused(focused)), used),
                 Step::PasteStart(used) => {
                     self.pasting = true;
@@ -190,8 +193,43 @@ fn csi(bytes: &[u8], end: bool) -> Step {
         return Step::Skip(used - 1);
     }
     let text = std::str::from_utf8(&bytes[2..2 + at]).unwrap_or_default();
-    if used > SEQUENCE_LIMIT || text.starts_with('<') {
+    if used > SEQUENCE_LIMIT {
         return Step::Skip(used);
+    }
+    if let Some(report) = text.strip_prefix('<') {
+        if last != b'M' {
+            return Step::Skip(used);
+        }
+        let fields = report.split(';').map(|field| {
+            if field.is_empty() || !field.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            field.parse::<u16>().ok()
+        });
+        let Some(fields) = fields.collect::<Option<Vec<_>>>() else {
+            return Step::Skip(used);
+        };
+        let [button, column, row] = fields.as_slice() else {
+            return Step::Skip(used);
+        };
+        let kind = match button {
+            0 => MouseKind::Press,
+            64 => MouseKind::WheelUp,
+            65 => MouseKind::WheelDown,
+            _ => return Step::Skip(used),
+        };
+        if *column == 0 || *row == 0 {
+            return Step::Skip(used);
+        }
+
+        return Step::Mouse(
+            Mouse {
+                kind,
+                column: column - 1,
+                row: row - 1,
+            },
+            used,
+        );
     }
     let mut parameters = text.split(';');
     let mut codes = parameters.next().unwrap_or_default().split(':');

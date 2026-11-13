@@ -2,6 +2,25 @@
 use lh_core::error::{Error, Fact, Result};
 use serde::{Deserialize, Serialize};
 
+/// A mouse report that the shared view can use without knowing its surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mouse {
+    pub kind: MouseKind,
+    /// The cell's column, counted from zero.
+    pub column: u16,
+    /// The cell's row, counted from zero.
+    pub row: u16,
+}
+
+/// A primary press or a wheel step, never pointer motion or a release.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MouseKind {
+    Press,
+    WheelUp,
+    WheelDown,
+}
+
 /// A page sends a key as the terminal decodes it, so the two agree on one
 /// vocabulary: `{"code":"enter"}`, or `{"code":{"char":"y"}}`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

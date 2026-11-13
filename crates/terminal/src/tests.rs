@@ -304,10 +304,14 @@ fn same_modes(a: libc::termios, b: libc::termios) {
 /// Each entered mode is left once, in order, including after failed entry or a signal.
 fn modes_balanced(pty: &Pty, cycles: usize) {
     let output = pty.output();
+    assert!(!output.contains("\x1b[?1002h") && !output.contains("\x1b[?1003h"));
+
     for (enter, leave) in [
         ("\x1b[?1049h", "\x1b[?1049l"),
         ("\x1b[?2004h", "\x1b[?2004l"),
         ("\x1b[?1004h", "\x1b[?1004l"),
+        ("\x1b[?1000h", "\x1b[?1000l"),
+        ("\x1b[?1006h", "\x1b[?1006l"),
         ("\x1b[>1u", "\x1b[<1u"),
         ("\x1b[22;0t", "\x1b[23;0t"),
     ] {
@@ -583,4 +587,65 @@ fn resume_rewrites_the_title_after_restoring_the_terminals_own_title() {
 
     drop(terminal);
     assert!(pty.output().ends_with("\x1b[23;0t\x1b[?1049l"));
+}
+
+/// Presses and wheel steps survive split reads and use zero-based cell coordinates.
+#[test]
+fn sgr_mouse_reports_decode_at_every_read_boundary() {
+    use lh_front::keys::MouseKind;
+
+    for (report, kind) in [
+        ("\x1b[<0;12;3M", MouseKind::Press),
+        ("\x1b[<64;1;1M", MouseKind::WheelUp),
+        ("\x1b[<65;65535;65535M", MouseKind::WheelDown),
+    ] {
+        let (column, row) = match kind {
+            MouseKind::Press => (11, 2),
+            MouseKind::WheelUp => (0, 0),
+            MouseKind::WheelDown => (65534, 65534),
+        };
+        for split in 0..=report.len() {
+            let mut decoder = Decoder::default();
+            decoder.push(&report.as_bytes()[..split]);
+            let mut inputs: Vec<_> = std::iter::from_fn(|| decoder.next(false)).collect();
+            decoder.push(&report.as_bytes()[split..]);
+            inputs.extend(std::iter::from_fn(|| decoder.next(false)));
+
+            assert_eq!(inputs, [Input::Mouse(Mouse { kind, column, row })]);
+        }
+    }
+}
+
+/// Releases, modified presses, motion, other buttons and malformed coordinates never become input.
+#[test]
+fn unsupported_mouse_reports_are_dropped_without_losing_the_next_key() {
+    for report in [
+        "<0;1;1m",
+        "<1;1;1M",
+        "<2;1;1M",
+        "<3;1;1M",
+        "<4;1;1M",
+        "<8;1;1M",
+        "<16;1;1M",
+        "<32;1;1M",
+        "<68;1;1M",
+        "<0;0;1M",
+        "<0;1;0M",
+        "<0;65536;1M",
+        "<0;1;65536M",
+        "<0;1M",
+        "<0;1;1;1M",
+        "<0;;1M",
+        "<0;+1;1M",
+    ] {
+        assert_eq!(
+            decode(format!("\x1b[{report}x").as_bytes()),
+            decode(b"x"),
+            "{report}"
+        );
+    }
+    assert_eq!(
+        decode(b"\x1b[200~\x1b[<0;1;1M\x1b[201~"),
+        [Input::Paste("\x1b[<0;1;1M".into())]
+    );
 }
