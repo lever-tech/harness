@@ -1,4 +1,5 @@
 use super::*;
+use crate::conversation::Call;
 use crate::conversation::{Status, ToolResult};
 use crate::error::Error;
 use lh_testkit::{Pieces, Rng, fuzz};

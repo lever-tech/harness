@@ -1,6 +1,6 @@
 use super::*;
-use crate::wire::{account, feed};
-use lh_testkit::{Rng, fuzz};
+use crate::wire::feed;
+use lh_testkit::fuzz;
 fn tool() -> Vec<Value> {
     let prompt = include_str!("../../../../config/src/prompts/shell.md");
     vec![conversation::shell_schema(prompt, 60, &[], "")]
@@ -172,62 +172,29 @@ fn observed_semantic_stops_are_final_before_message_stop() {
     }
 }
 
-fn details(
-    values: &[Value],
-    accounting: bool,
-) -> (std::result::Result<(), String>, bool, Option<String>) {
+fn verdict(values: &[Value]) -> std::result::Result<(), String> {
     let bytes = stream(values);
     let mut decoder = Decoder::default();
-    let result = if accounting {
-        account(&mut decoder, bytes.as_bytes()).map_err(|error| error.name().into())
-    } else {
-        match feed(&mut decoder, bytes.as_bytes(), 7) {
-            // `feed` stops at a terminator or an error; an unfinished stream is
-            // incomplete, as `account` already reports at EOF.
-            Ok(()) if !decoder.terminal() => Err("IncompleteStream".into()),
-            other => other.map_err(|error| error.name().into()),
-        }
-    };
-    (
-        result,
-        decoder.terminal(),
-        decoder.rejection().map(|e| e.name().into()),
-    )
-}
-
-fn accounted(values: &[Value]) -> std::result::Result<(), String> {
-    details(values, true).0
-}
-
-fn verdict(values: &[Value]) -> std::result::Result<(), String> {
-    details(values, false).0
+    match feed(&mut decoder, bytes.as_bytes(), 7) {
+        Ok(()) if !decoder.terminal() => Err("IncompleteStream".into()),
+        other => other.map_err(|error| error.name().into()),
+    }
 }
 
 #[test]
-fn accounting_rejects_stop_sequence() {
+fn reply_rejects_stop_sequence() {
     let values = [vec![start(json!([]))], end("stop_sequence").to_vec()].concat();
-    assert_eq!(accounted(&values).unwrap_err(), "InvalidStream");
     assert_eq!(verdict(&values).unwrap_err(), "InvalidStream");
 }
 
 #[test]
-fn accounting_names_an_empty_reason_incomplete() {
+fn reply_names_an_empty_reason_incomplete() {
     let values = [vec![start(json!([]))], end("").to_vec()].concat();
-    assert_eq!(accounted(&values).unwrap_err(), "IncompleteResponse");
     assert_eq!(verdict(&values).unwrap_err(), "IncompleteResponse");
 }
 
 #[test]
-fn accounting_records_an_error_failure() {
-    let error = json!({"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}});
-    let mut decoder = Decoder::default();
-    let result = account(&mut decoder, stream(&[start(json!([])), error]).as_bytes());
-    assert_eq!(result.unwrap_err().name(), "ProviderError");
-    assert_eq!(decoder.failure(), Some("Overloaded"));
-}
-
-#[test]
-fn reply_and_accounting_agree_on_sequence_verdicts() {
+fn reply_enforces_event_sequence() {
     let text = block(0, json!({"type":"text","text":"hi"}), &[]);
     let error = json!({"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}});
     let cases: Vec<(&str, Vec<Value>)> = vec![
@@ -290,56 +257,14 @@ fn reply_and_accounting_agree_on_sequence_verdicts() {
             ),
         ];
     for (name, values) in cases {
-        assert_eq!(details(&values, false), details(&values, true), "{name}");
-    }
-}
-
-#[test]
-fn a_seeded_walk_agrees_on_sequence_verdicts() {
-    let mut rng = Rng::new(0x5eed);
-    let reasons = [
-        "end_turn",
-        "tool_use",
-        "max_tokens",
-        "refusal",
-        "stop_sequence",
-        "",
-    ];
-    for _ in 0..64 {
-        let mut values = vec![start(json!([]))];
-        let mut open: Option<usize> = None;
-        let mut next = 0;
-        for _ in 0..rng.below(256) {
-            let event = match rng.below(9) {
-                0 => json!({"type":"message_start","message":{"usage":{"input_tokens":1}}}),
-                1 | 2 if open.is_none() && next < 3 => {
-                    let index = next;
-                    next += 1;
-                    open = Some(index);
-                    json!({"type":"content_block_start","index":index,
-                            "content_block":{"type":"text","text":""}})
-                }
-                1 | 2 => json!({"type":"content_block_start","index":rng.below(4),
-                        "content_block":{"type":"text","text":""}}),
-                3 | 4 => match open {
-                    Some(index) => json!({"type":"content_block_delta","index":index,
-                            "delta":{"type":"text_delta","text":"x"}}),
-                    None => json!({"type":"content_block_delta","index":rng.below(4),
-                            "delta":{"type":"text_delta","text":"x"}}),
-                },
-                5 => match open.take() {
-                    Some(index) => json!({"type":"content_block_stop","index":index}),
-                    None => json!({"type":"content_block_stop","index":rng.below(4)}),
-                },
-                6 => json!({"type":"message_delta","delta":{"stop_reason":rng.pick(&reasons)},
-                        "usage":{"output_tokens":1}}),
-                7 => json!({"type":"message_stop"}),
-                8 => json!({"type":"ping"}),
-                _ => unreachable!(),
-            };
-            values.push(event);
-        }
-        assert_eq!(verdict(&values), accounted(&values), "{values:?}");
+        let expected = match name {
+            "valid" => Ok(()),
+            "missing stop" => Err("IncompleteStream".into()),
+            "empty reason" => Err("IncompleteResponse".into()),
+            "error" => Err("ProviderError".into()),
+            _ => Err("InvalidStream".into()),
+        };
+        assert_eq!(verdict(&values), expected, "{name}");
     }
 }
 
@@ -375,7 +300,12 @@ fn broken_or_unfinished_replies_fail_by_name() {
         assert_eq!(failure(&values), name, "{values:?}");
     }
     let (decoder, _) = decode(&[start(json!([])), error]);
-    assert_eq!(decoder.failure(), Some("Overloaded"));
+    assert_eq!(
+        decoder
+            .provider()
+            .and_then(|failure| failure.message.as_deref()),
+        Some("Overloaded")
+    );
     // An event's name must be its type.
     let mut decoder = Decoder::default();
     let named = "event: ping\ndata: {\"type\":\"message_stop\"}\n\n";

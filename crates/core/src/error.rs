@@ -32,7 +32,6 @@ pub struct Error {
 #[derive(Clone, Debug, Default)]
 struct Context {
     facts: Vec<Fact>,
-    diagnosed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -77,15 +76,6 @@ impl Error {
             at: Location::caller(),
             facts: None,
         }
-    }
-
-    pub fn diagnosed(&self) -> bool {
-        self.facts.as_ref().is_some_and(|context| context.diagnosed)
-    }
-
-    pub fn mark_diagnosed(mut self) -> Self {
-        self.facts.get_or_insert_default().diagnosed = true;
-        self
     }
 
     pub fn name(&self) -> &'static str {
@@ -246,20 +236,15 @@ impl Error {
     pub const CANCELLED: &'static str = "Cancelled";
     pub const EMPTY_RESPONSE: &'static str = "EmptyResponse";
     pub const FILE_NOT_FOUND: &'static str = "FileNotFound";
-    pub const INCOMPLETE_RECORD: &'static str = "IncompleteRecord";
     pub const INVALID_INVOCATION: &'static str = "InvalidInvocation";
     pub const PATH_ALREADY_EXISTS: &'static str = "PathAlreadyExists";
-    pub const RUNTIME_AMBIGUOUS: &'static str = "RuntimeAmbiguous";
-    pub const RUNTIME_DISCONNECTED: &'static str = "RuntimeDisconnected";
-    pub const RUNTIME_EOF: &'static str = "RuntimeEof";
-    pub const RUNTIME_IDENTITY: &'static str = "RuntimeIdentity";
-    pub const RUNTIME_INTERRUPTED: &'static str = "RuntimeInterrupted";
-    pub const RUNTIME_PROTOCOL: &'static str = "RuntimeProtocol";
-    pub const RUNTIME_QUESTION_LIMIT: &'static str = "RuntimeQuestionLimit";
+    pub(crate) const RUNTIME_AMBIGUOUS: &'static str = "RuntimeAmbiguous";
+    pub(crate) const RUNTIME_DISCONNECTED: &'static str = "RuntimeDisconnected";
+    pub(crate) const RUNTIME_PROTOCOL: &'static str = "RuntimeProtocol";
     pub const UNKNOWN_SESSION: &'static str = "UnknownSession";
 
     /// What kind of failure this is, for an HTTP status or an exit code.
-    pub fn class(&self) -> Class {
+    pub(crate) fn class(&self) -> Class {
         Class::of(self.name)
     }
 }
@@ -356,7 +341,7 @@ impl Class {
 /// A name or label that came over a wire, as the `&'static str` an error
 /// holds: each distinct one is kept once, and only a bounded few, so a name
 /// the receiver does not know stays itself.
-pub fn intern(text: &str) -> Option<&'static str> {
+pub(crate) fn intern(text: &str) -> Option<&'static str> {
     static KEPT: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
     let plain =
         (1..=64).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_graphic() || b == b' ');

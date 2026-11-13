@@ -286,16 +286,6 @@ pub struct McpArguments {
     pub timeout: Option<u32>,
     pub store: Option<String>,
 }
-/// An `mcp` call in one line, for people: its server, its tool, and its
-/// arguments as JSON, or what holds them.
-pub fn mcp_text(args: &McpArguments) -> String {
-    mcp_line(
-        &args.server,
-        args.tool.as_deref(),
-        args.arguments.as_ref(),
-        args.load.as_deref(),
-    )
-}
 /// `SERVER TOOL ARGUMENTS`, or `SERVER TOOL < "NAME"` when `load` holds the
 /// arguments.
 pub fn mcp_line(
@@ -375,7 +365,7 @@ pub enum Tool {
 /// `view` last: it is offered only to models that take files.
 const ARGUMENTS: [&str; 5] = ["command", "timeout", "load", "store", "view"];
 
-pub fn validate_calls(calls: &[Call]) -> Result<()> {
+pub(crate) fn validate_calls(calls: &[Call]) -> Result<()> {
     if calls.len() > CALL_LIMIT {
         return Err(Error::new("ToolLimit"));
     }
@@ -660,9 +650,4 @@ pub fn used(messages: &[Message], tool: &str) -> bool {
 /// The file that keeps the full output of tool call `index`.
 pub fn artifact(index: usize) -> String {
     format!("tool-{index}.bin")
-}
-pub fn artifact_index(name: &str) -> Option<usize> {
-    let digits = name.strip_prefix("tool-")?.strip_suffix(".bin")?;
-    let index: usize = digits.parse().ok()?;
-    (index < usize::MAX && digits == index.to_string()).then_some(index)
 }

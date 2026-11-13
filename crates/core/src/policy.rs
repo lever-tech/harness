@@ -49,10 +49,10 @@ pub fn skip_reason(action: Option<Action>, approval: Option<Approval>) -> Result
 pub const RULES: usize = 256;
 
 /// Bytes of one rule's regex, as written.
-pub const KEY_LIMIT: usize = 4096;
+pub(crate) const KEY_LIMIT: usize = 4096;
 /// Bytes one compiled regex may take, and how deeply its groups may nest.
-pub const SIZE_LIMIT: usize = 256 * 1024;
-pub const NEST_LIMIT: u32 = 32;
+pub(crate) const SIZE_LIMIT: usize = 256 * 1024;
+pub(crate) const NEST_LIMIT: u32 = 32;
 
 /// The rules for each tool. A tool it leaves out asks for every call.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]

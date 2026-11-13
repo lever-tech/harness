@@ -5,10 +5,9 @@
 use crate::{
     argv::Argv,
     conversation::{Message, PROMPT_LIMIT, Role},
-    error::Result,
+    error::{Error, Result},
     policy::{Action, Approval},
     text,
-    trace::Trace,
     url::Url,
     usage::{Rate, Speed, Usage, UsageTotal},
     warming::Phase,
@@ -17,125 +16,11 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-/// Messages a read-only audit tail keeps by default. Audit callers may keep
-/// more messages; tails retain at most this many warm exchanges independently.
-/// Owner-backed view seeds use source intervals, not this count limit.
-pub const REPLAY_LIMIT: usize = 64;
 /// A failure's facts in one line, cut to this many bytes.
 const DETAIL_LIMIT: usize = 4096;
 /// The most bytes of a policy record's `why`.
 pub const WHY_LIMIT: usize = 8192;
 
-/// The shell the session began with, fixed for a loaded turn. `/shell`
-/// records a later one as a settings record; lh edits neither. Where
-/// commands run belongs to the shell, whatever it is: a directory, a host, a
-/// database. Where requests go and what the model sees are frames.
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Header {
-    pub shell: Argv,
-    /// When the session began, unix milliseconds.
-    pub created_ms: u64,
-}
-impl Header {
-    pub fn validate(&self) -> Result<()> {
-        self.shell.shell().map_err(|e| e.field("shell"))
-    }
-}
-
-/// How a completed invocation ended, as recorded in the session log.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Outcome {
-    Completed,
-    ApprovalRequired,
-}
-
-/// One log line after the session record. `--json` prints each one as it is
-/// written.
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-pub enum Record {
-    Diagnostic(crate::diagnostic::Diagnostic),
-    Accepted {
-        input: u64,
-        client: String,
-        id: u64,
-        text: String,
-        at_ms: u64,
-        #[serde(default, skip_serializing_if = "InputOrigin::is_view")]
-        origin: InputOrigin,
-    },
-    Acked {
-        inputs: Vec<u64>,
-    },
-    Message {
-        message: Message,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        input: Option<u64>,
-    },
-    Policy(PolicyRecord),
-    Edit {
-        kind: EditKind,
-        /// Input tokens before and estimated tokens after compaction.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        tokens: Option<[u64; 2]>,
-        messages: Vec<Entry>,
-        /// One checked editor transaction, never a separate instructions save.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        frame: Option<Frame>,
-    },
-    Rewind {
-        to: u64,
-    },
-    Frame(Frame),
-    /// What `/name`, `/profile`, or `/effort` changed.
-    Settings(Settings),
-    /// A turn begins, at a wall-clock time.
-    Started {
-        at_ms: u64,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        inputs: Vec<u64>,
-    },
-    Attempt(Attempt),
-    /// A billed cache refresh, never part of the conversation or a turn boundary.
-    Warm(Warm),
-    /// Opt-in local metadata; never part of the model-visible conversation.
-    Trace(Trace),
-    /// An `agent` call sends the child `name`, in `agents/NAME`, a message:
-    /// the first starts it with `profile`, which it keeps.
-    Child {
-        name: String,
-        profile: String,
-        /// The same identity in the child's Accepted.origin, independent of tracing.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        dispatch: Option<Dispatch>,
-    },
-    Done {
-        outcome: Option<Outcome>,
-        error: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        detail: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        at: Option<String>,
-        #[serde(flatten)]
-        timing: crate::status::Timing,
-    },
-}
-impl Record {
-    /// The `done` record of a turn that ended with `result` after `ms`.
-    pub fn done(result: &Result<Outcome>, ms: u64) -> Self {
-        let Failure { error, detail, at } = Failure::of(result);
-        let outcome = result.as_ref().ok().copied();
-        Self::Done {
-            outcome,
-            error,
-            detail,
-            at,
-            timing: crate::status::Timing::queued(ms),
-        }
-    }
-}
 /// Parent dispatch identity. The session tree identifies the parent; the
 /// durable policy-batch boundary disambiguates call IDs reused after an edit.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
@@ -174,20 +59,6 @@ impl Dispatch {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum EditKind {
-    Compaction,
-    Manual,
-}
-
-/// An original message occurrence, or an authored message at this edit source.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(untagged)]
-pub enum Entry {
-    Keep(crate::projection::Source),
-    New(Box<Message>),
-}
 /// The policy decision for one call, written before its result.
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -362,13 +233,54 @@ impl Attempt {
     /// only the answer and its tokens are timed. A span under a second is
     /// a burst, not a measurement, and yields no rate.
     pub fn speed(&self) -> Speed {
-        crate::wire::RecordedAttempt::from(self).speed()
+        let server = self.timings.unwrap_or_default();
+        let measured = self.usage.and_then(|usage| {
+            let (tokens, [first, last]) = match usage.reasoning_tokens {
+                Some(reasoning) => (
+                    usage.completion_tokens.saturating_sub(reasoning),
+                    self.answer_ms?,
+                ),
+                None => (usage.completion_tokens, self.output_ms?),
+            };
+            // The first token arrives as the timing starts.
+            crate::usage::Rate::measured(tokens.saturating_sub(1), last - first)
+        });
+        Speed {
+            decode: server.decode.or(measured),
+            ..server
+        }
     }
+    /// How long the attempt reasoned before its answer began, when the
+    /// provider counted reasoning and timed both spans. Thinking that took
+    /// under a second is a burst, not a section of a turn, and yields none.
     pub fn thinking(&self) -> Option<u64> {
-        crate::wire::RecordedAttempt::from(self).thinking()
+        self.usage?.reasoning_tokens.filter(|count| *count > 0)?;
+        let [output, _] = self.output_ms?;
+        let [answer, _] = self.answer_ms?;
+        answer.checked_sub(output).filter(|ms| *ms >= 1_000)
     }
+    /// What it adds to `total`: the tokens and speed of a reply, or of one
+    /// that failed after its usage arrived; or, for one that failed after
+    /// output began without it, tokens spent but never counted.
     pub fn count(&self, total: &mut UsageTotal) {
-        crate::wire::RecordedAttempt::from(self).count(total);
+        // A cancel that carries usage reports what it spent; one without usage
+        // is unknown, and a broken or refused response may have metered only
+        // part of its output. Both mark the total incomplete.
+        let last = total.last;
+        let cancelled = self.error.as_deref() == Some(Error::CANCELLED);
+        if self.error.is_some() && !(cancelled && self.usage.is_some()) {
+            total.complete = false;
+            total.unpriced = true;
+        }
+        if self.error.is_none() || self.usage.is_some() {
+            total.add(self.usage, self.cost_usd_estimate);
+            total.timed(self.speed());
+        } else if self.output_ms.is_some() {
+            total.add(None, None);
+        }
+        if self.summary {
+            total.last = last;
+        }
     }
 }
 /// One cache refresh against the request snapshot at the log boundary
@@ -418,7 +330,11 @@ impl Failure {
     }
 }
 /// A record's `error`, `detail`, and `at`, as a failure names them.
-pub fn valid_failure(error: &Option<String>, detail: &Option<String>, at: &Option<String>) -> bool {
+pub(crate) fn valid_failure(
+    error: &Option<String>,
+    detail: &Option<String>,
+    at: &Option<String>,
+) -> bool {
     match error {
         None => detail.is_none() && at.is_none(),
         Some(error) => {
@@ -430,14 +346,6 @@ pub fn valid_failure(error: &Option<String>, detail: &Option<String>, at: &Optio
                 && at.as_deref().is_none_or(|at| text::valid(at, 256))
         }
     }
-}
-
-/// A child of the session: its profile, and how many messages its parent
-/// sent it; the user may have sent it others.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Child {
-    pub profile: String,
-    pub sent: u64,
 }
 
 #[cfg(test)]
@@ -505,16 +413,13 @@ mod warming_tests {
     #[test]
     fn warming_shares_metadata_checks_and_has_a_strict_round_trip() {
         let warm = warm();
-        let value = serde_json::to_value(Record::Warm(warm.clone())).unwrap();
-        assert_eq!(value["type"], "warm");
+        let value = serde_json::to_value(warm.clone()).unwrap();
         assert_eq!(value["phase"], "idle");
-        let Record::Warm(decoded) = serde_json::from_value(value.clone()).unwrap() else {
-            panic!("expected warm record");
-        };
+        let decoded: Warm = serde_json::from_value(value.clone()).unwrap();
         assert_eq!(decoded, warm);
         let mut invalid = value;
         invalid["extra"] = json!(true);
-        assert!(serde_json::from_value::<Record>(invalid).is_err());
+        assert!(serde_json::from_value::<Warm>(invalid).is_err());
         for mutation in 0..5 {
             let mut invalid = warm.clone();
             match mutation {

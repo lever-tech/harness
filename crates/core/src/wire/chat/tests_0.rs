@@ -657,6 +657,11 @@ fn a_streamed_error_keeps_its_words_nested_or_alone() {
         let mut decoder = Decoder::default();
         let result = crate::wire::decode(&mut decoder, body.as_bytes(), &mut |_, _| Ok(()));
         assert_eq!(result.unwrap_err().name(), "ProviderError");
-        assert_eq!(decoder.failure(), Some("overloaded"));
+        assert_eq!(
+            decoder
+                .provider()
+                .and_then(|failure| failure.message.as_deref()),
+            Some("overloaded")
+        );
     }
 }

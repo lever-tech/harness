@@ -12,10 +12,10 @@ use serde_json::{Map, Value, json};
 use std::collections::{HashSet, VecDeque};
 
 /// Calls a reply may hold; a reply with more is not answered.
-pub const CALL_LIMIT: usize = 16;
+pub(crate) const CALL_LIMIT: usize = 16;
 pub const ARGUMENT_LIMIT: usize = 64 * 1024;
 /// Bytes of one command: room for a whole file in a heredoc.
-pub const COMMAND_LIMIT: usize = 60 * 1024;
+pub(crate) const COMMAND_LIMIT: usize = 60 * 1024;
 /// The longest time limit a call may ask for, in seconds.
 pub const TIMEOUT_LIMIT: u32 = 1800;
 /// Bytes of the reason an `invalid` result gives.
@@ -358,7 +358,7 @@ pub fn store_named(name: &str) -> bool {
     named(name) && !number(name)
 }
 /// The longest name of a stored output.
-pub const NAME_LIMIT: usize = 64;
+pub(crate) const NAME_LIMIT: usize = 64;
 /// The longest `MOUNT/PATH` that `load` takes.
 pub const PATH_LIMIT: usize = 1024;
 /// A stored output's name or number: 1 to `NAME_LIMIT` of A-Z a-z 0-9 _ . -.
@@ -446,7 +446,7 @@ pub fn tool_named(name: &str) -> bool {
 /// Arguments a provider would not take back become `{}`: a provider that
 /// parses them would reject every later request. Returns why, with the start
 /// of what the model sent. `long` says the stream sent more than was kept.
-pub fn repair(arguments: &mut String, long: bool) -> Option<String> {
+pub(crate) fn repair(arguments: &mut String, long: bool) -> Option<String> {
     let why = object(arguments, long).err()?;
     let shown = text::prefix(arguments, 256);
     let verb = if shown.len() == arguments.len() {

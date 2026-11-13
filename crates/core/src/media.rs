@@ -35,7 +35,7 @@ impl Kind {
         }
     }
     /// Whether it is an image, with a width and a height.
-    pub fn pixels(self) -> bool {
+    pub(crate) fn pixels(self) -> bool {
         self != Kind::Pdf
     }
     pub fn mime(self) -> &'static str {
@@ -110,7 +110,7 @@ impl Media {
         format!("media-{}.{}", self.sha256, self.kind.extension())
     }
     /// The name a provider gets with a document: the user's, else its file's.
-    pub fn filename(&self) -> String {
+    pub(crate) fn filename(&self) -> String {
         self.name.clone().unwrap_or_else(|| self.file())
     }
     /// `bytes`, its stored file, as a data URL. Pure: the caller read them.

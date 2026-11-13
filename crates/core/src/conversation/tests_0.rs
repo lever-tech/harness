@@ -230,7 +230,12 @@ fn an_agent_call_sends_waits_or_stops() {
 fn an_mcp_call_lists_describes_or_calls() {
     let tool = |name: &str, arguments: &str, mcp| call(name, arguments).tool(false, mcp, false);
     let mcp = |arguments: &str| match tool("mcp", arguments, true) {
-        Ok(Tool::Mcp(args)) => Ok(mcp_text(&args)),
+        Ok(Tool::Mcp(args)) => Ok(mcp_line(
+            &args.server,
+            args.tool.as_deref(),
+            args.arguments.as_ref(),
+            args.load.as_deref(),
+        )),
         Ok(Tool::Shell(_) | Tool::Agent(_)) => panic!("not mcp"),
         Err(why) => Err(why),
     };

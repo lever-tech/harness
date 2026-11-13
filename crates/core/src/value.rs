@@ -17,7 +17,7 @@ pub const PARTS_LIMIT: usize = 16;
 pub const LOADS_LIMIT: usize = 16;
 pub const LOADED_LIMIT: u64 = 64 * 1024 * 1024;
 /// The longest slot or part name.
-pub const LABEL_LIMIT: usize = 64;
+pub(crate) const LABEL_LIMIT: usize = 64;
 const MEDIA_LIMIT: usize = 127;
 
 /// The SHA-256 of a value's bytes, as 64 lowercase hex digits. It is the
@@ -136,7 +136,7 @@ pub struct Part {
 }
 
 /// Whether a result may name these parts: few, each valid, no name twice.
-pub fn valid_parts(parts: &[Part]) -> bool {
+pub(crate) fn valid_parts(parts: &[Part]) -> bool {
     let mut names = BTreeSet::new();
     let each = parts.iter().all(|part| {
         let fresh = names.insert(part.name.as_str());
