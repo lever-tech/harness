@@ -21,33 +21,44 @@ pub struct Row {
 /// The list at `now_unix_ms`, in the order of `roster::list`, as read from
 /// within the session `shown`.
 pub fn rows(briefs: &BTreeMap<String, Brief>, shown: Option<&str>, now_unix_ms: u64) -> Vec<Row> {
-    let row = |(depth, brief): (usize, &Brief)| {
-        let name = format!("{}{}", "  ".repeat(depth), label(briefs, &brief.id));
+    let listed = roster::list(briefs.values(), shown);
 
-        let unseen = matches!(brief.attention(), Attention::Failed | Attention::Unseen)
-            && brief.fault.is_none();
-        let here = (Some(brief.id.as_str()) == shown).then_some("here");
-        let about: Vec<&str> = [here, Some(state(brief)), unseen.then_some("unseen")]
-            .into_iter()
-            .flatten()
-            .collect();
+    listed
+        .into_iter()
+        .map(|(_, brief)| row(briefs, brief, shown, now_unix_ms))
+        .collect()
+}
 
-        let since = since(now_unix_ms.saturating_sub(brief.active_ms));
-        let aside = match brief.name {
-            Some(_) => format!("{} · {since}", short(briefs, &brief.id)),
-            None => since,
-        };
+/// One session of `briefs` as the list words it at `now_unix_ms`.
+pub fn row(
+    briefs: &BTreeMap<String, Brief>,
+    brief: &Brief,
+    shown: Option<&str>,
+    now_unix_ms: u64,
+) -> Row {
+    let depth = brief.id.matches('/').count();
+    let name = format!("{}{}", "  ".repeat(depth), label(briefs, &brief.id));
 
-        Row {
-            id: brief.id.clone(),
-            name,
-            about: about.join(" · "),
-            aside,
-        }
+    let unseen =
+        matches!(brief.attention(), Attention::Failed | Attention::Unseen) && brief.fault.is_none();
+    let here = (Some(brief.id.as_str()) == shown).then_some("here");
+    let about: Vec<&str> = [here, Some(state(brief)), unseen.then_some("unseen")]
+        .into_iter()
+        .flatten()
+        .collect();
+
+    let since = since(now_unix_ms.saturating_sub(brief.active_ms));
+    let aside = match brief.name {
+        Some(_) => format!("{} · {since}", short(briefs, &brief.id)),
+        None => since,
     };
 
-    let listed = roster::list(briefs.values(), shown);
-    listed.into_iter().map(row).collect()
+    Row {
+        id: brief.id.clone(),
+        name,
+        about: about.join(" · "),
+        aside,
+    }
 }
 
 /// What a session is called: its name, or as much of its id as tells it
