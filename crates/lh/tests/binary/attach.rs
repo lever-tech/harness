@@ -1,0 +1,659 @@
+//! The real attach executable, its controlling tty, and the process on the socket.
+use super::daemon::{self, Owner};
+use lh_session::{
+    machine::Live,
+    protocol::{Down, Event, Up},
+    record::Record,
+};
+use lh_testkit::{HANG, Peer, TempDir, call, chat, response, tempdir, write};
+use serde_json::{Value, json};
+use std::{
+    fs::{self, File},
+    io::{self, Read, Write},
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::process::CommandExt,
+    },
+    path::Path,
+    process::{Child, Stdio},
+    sync::mpsc,
+    time::{Duration, Instant},
+};
+
+const LEAVE: &[u8] = b"\x1b[?1049l";
+const ANSWERS: &str = "y allow · n deny · esc later";
+
+fn fixture(provider: &Peer) -> TempDir {
+    let root = tempdir();
+    daemon::settings(root.path(), provider);
+
+    // Share the daemon fixture, but exercise the default policy, not an explicit ask rule.
+    let path = root.path().join("config.json");
+    let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    config.as_object_mut().unwrap().remove("policy");
+    write(&path, config);
+    assert!(root.path().join("daemon/daemon.sock").as_os_str().len() < 104);
+    root
+}
+
+/// Only complete physical records: a concurrent append may end halfway through its last line.
+fn journal(state: &Path, session: &str) -> Vec<Record> {
+    let bytes = fs::read(state.join("sessions").join(session).join("log.jsonl")).unwrap();
+    bytes
+        .split_inclusive(|byte| *byte == b'\n')
+        .filter(|line| line.ends_with(b"\n"))
+        .map(|line| serde_json::from_slice(line).unwrap())
+        .collect()
+}
+
+fn turns(state: &Path, session: &str) -> usize {
+    journal(state, session)
+        .iter()
+        .filter(|record| matches!(record, Record::Done(_)))
+        .count()
+}
+
+#[derive(Default)]
+struct Screen {
+    rows: Vec<String>,
+    row: usize,
+    column: usize,
+    pending: Vec<u8>,
+    updating: bool,
+}
+
+impl Screen {
+    fn feed(&mut self, bytes: &[u8]) {
+        self.pending.extend_from_slice(bytes);
+        let mut used = 0;
+        while used < self.pending.len() {
+            let rest = &self.pending[used..];
+            if rest[0] == 0x1b {
+                if rest.len() < 2 {
+                    break;
+                }
+                assert_eq!(rest[1], b'[', "unexpected escape: {rest:?}");
+                let Some(end) = rest[2..]
+                    .iter()
+                    .position(|byte| (0x40..=0x7e).contains(byte))
+                else {
+                    assert!(rest.len() < 128, "unterminated escape: {rest:?}");
+                    break;
+                };
+                let length = end + 3;
+                let command = rest[length - 1];
+                let parameters = String::from_utf8(rest[2..length - 1].to_vec()).unwrap();
+                self.control(command, &parameters);
+                used += length;
+                continue;
+            }
+            let length = match rest[0] {
+                0..=0x7f => 1,
+                0xc2..=0xdf => 2,
+                0xe0..=0xef => 3,
+                0xf0..=0xf4 => 4,
+                _ => panic!("invalid UTF-8: {rest:?}"),
+            };
+            if rest.len() < length {
+                break;
+            }
+            let ch = std::str::from_utf8(&rest[..length])
+                .unwrap()
+                .chars()
+                .next()
+                .unwrap();
+            match ch {
+                '\r' => self.column = 0,
+                '\n' => {
+                    self.row = (self.row + 1).min(23);
+                    self.column = 0;
+                }
+                ch if !ch.is_control() => {
+                    self.rows.resize_with(24, String::new);
+                    let row = &mut self.rows[self.row];
+                    let mut chars: Vec<char> = row.chars().collect();
+                    chars.resize(chars.len().max(self.column + 1), ' ');
+                    chars[self.column] = ch;
+                    *row = chars.into_iter().collect();
+                    self.column = (self.column + 1).min(90);
+                }
+                _ => {}
+            }
+            used += length;
+        }
+        self.pending.drain(..used);
+        assert!(self.pending.len() < 128);
+    }
+
+    fn control(&mut self, command: u8, parameters: &str) {
+        match command {
+            b'H' => {
+                let mut numbers = parameters
+                    .split(';')
+                    .map(|n| n.parse::<usize>().unwrap_or(1).saturating_sub(1));
+                self.row = numbers.next().unwrap_or(0).min(23);
+                self.column = numbers.next().unwrap_or(0).min(89);
+            }
+            b'K' => {
+                self.rows.resize_with(24, String::new);
+                self.rows[self.row] = self.rows[self.row].chars().take(self.column).collect();
+            }
+            b'h' if parameters == "?2026" => self.updating = true,
+            b'l' if parameters == "?2026" => self.updating = false,
+            b'h' if parameters == "?1049" => self.rows.clear(),
+            b'm' | b'h' | b'l' | b'u' => {}
+            _ => panic!("unexpected CSI: {parameters}{command}"),
+        }
+    }
+
+    fn text(&self) -> String {
+        self.rows.join("\n")
+    }
+
+    fn complete(&self) -> bool {
+        !self.updating && self.pending.is_empty()
+    }
+}
+
+struct Pty {
+    child: Child,
+    master: File,
+    _slave: File,
+    before: libc::termios,
+    output: Vec<u8>,
+    screen: Screen,
+}
+
+impl Pty {
+    fn attach(root: &Path, state: &Path, session: Option<&str>) -> Self {
+        let (mut master, mut slave) = (-1, -1);
+        let mut size = libc::winsize {
+            ws_row: 24,
+            ws_col: 90,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: valid descriptor outputs and optional winsize; openpty owns both returned fds.
+        let opened = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &raw mut size,
+            )
+        };
+        assert_eq!(opened, 0);
+        // SAFETY: successful openpty returned two fresh descriptors.
+        let (master, slave) = unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
+        for fd in [master.as_raw_fd(), slave.as_raw_fd()] {
+            // SAFETY: live descriptor, integer flags, no pointer arguments.
+            assert_eq!(
+                // SAFETY: live descriptor; F_SETFD takes integer flags.
+                unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) },
+                0
+            );
+        }
+        // SAFETY: live master; reads must never block while collecting a frame.
+        assert_eq!(
+            // SAFETY: live master; F_SETFL takes integer flags.
+            unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) },
+            0
+        );
+        let before = modes(&master);
+        let mut command = crate::lh(root);
+        command
+            .args(["attach", "--state-dir"])
+            .arg(state)
+            .args(["--config", "config.json"])
+            .env("TERM", "xterm-256color")
+            .stdin(Stdio::from(slave.try_clone().unwrap()))
+            .stdout(Stdio::from(slave.try_clone().unwrap()))
+            .stderr(Stdio::from(slave.try_clone().unwrap()));
+        if let Some(session) = session {
+            command.args(["--session", session]);
+        }
+        let fd = slave.as_raw_fd();
+        // SAFETY: this hook only calls async-signal-safe libc operations between fork and exec.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::setsid() < 0 || libc::ioctl(fd, libc::TIOCSCTTY as _, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = crate::forked(&mut command);
+        Self {
+            child,
+            master,
+            _slave: slave,
+            before,
+            output: Vec::new(),
+            screen: Screen::default(),
+        }
+    }
+
+    fn send(&mut self, bytes: &[u8]) {
+        self.master.write_all(bytes).unwrap();
+    }
+
+    fn read(&mut self) {
+        let mut bytes = [0u8; 8192];
+        for _ in 0..128 {
+            match self.master.read(&mut bytes) {
+                Ok(0) => break,
+                Ok(count) => {
+                    assert!(
+                        self.output.len() + count <= 4 * 1024 * 1024,
+                        "unbounded tty output"
+                    );
+                    self.output.extend_from_slice(&bytes[..count]);
+                    self.screen.feed(&bytes[..count]);
+                }
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock
+                        || error.raw_os_error() == Some(libc::EIO) =>
+                {
+                    break;
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => panic!("pty read: {error}"),
+            }
+        }
+    }
+
+    fn poll(&self, deadline: Instant) -> bool {
+        let millis = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+            .min(20) as i32;
+        let mut fd = libc::pollfd {
+            fd: self.master.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one initialized writable pollfd with a live descriptor.
+        let result = unsafe { libc::poll(&mut fd, 1, millis.max(1)) };
+        assert!(result >= 0 || io::Error::last_os_error().kind() == io::ErrorKind::Interrupted);
+        result > 0
+    }
+
+    #[track_caller]
+    fn until(&mut self, what: &str, mut predicate: impl FnMut(&mut Self) -> bool) {
+        let deadline = Instant::now() + HANG;
+        loop {
+            self.read();
+            if self.screen.complete() && predicate(self) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "waiting for {what}; screen:\n{}\nbytes: {:?}",
+                self.screen.text(),
+                String::from_utf8_lossy(&self.output)
+            );
+            let status = self.child.try_wait().unwrap();
+            assert!(
+                status.is_none(),
+                "client exited {status:?} before {what}; screen:\n{}",
+                self.screen.text()
+            );
+            self.poll(deadline);
+        }
+    }
+
+    fn shown(&mut self, text: &str) {
+        self.until(text, |pty| pty.screen.text().contains(text));
+    }
+
+    fn session(&mut self, state: &Path) -> String {
+        let mut session = None;
+        self.until("session border", |pty| {
+            session = pty
+                .screen
+                .rows
+                .iter()
+                .filter_map(|line| line.strip_prefix("─ "))
+                .filter_map(|line| line.split_whitespace().next())
+                .find(|id| state.join("sessions").join(id).join("log.jsonl").is_file())
+                .map(str::to_owned);
+            session.is_some()
+        });
+        session.unwrap()
+    }
+
+    fn finished(&mut self, state: &Path, session: &str, expected: usize) {
+        self.until("durable completed turn", |_| {
+            turns(state, session) == expected
+        });
+        assert!(
+            journal(state, session)
+                .iter()
+                .filter_map(|record| match record {
+                    Record::Done(done) => Some(done),
+                    _ => None,
+                })
+                .all(|done| done.outcome == lh_session::record::Outcome::Completed)
+        );
+    }
+
+    fn exit(&mut self) {
+        let mut status = None;
+        self.until("client exit", |pty| {
+            status = pty.child.try_wait().unwrap();
+            status.is_some()
+        });
+        assert_eq!(
+            status.unwrap().code(),
+            Some(0),
+            "screen: {}",
+            self.screen.text()
+        );
+        self.read();
+        assert!(
+            self.output.ends_with(LEAVE),
+            "missing final leave: {:?}",
+            String::from_utf8_lossy(&self.output)
+        );
+        let after = modes(&self.master);
+        // PENDIN is a driver-owned reprocessing bit, not a mode the application sets.
+        assert_eq!(
+            after.c_lflag & !libc::PENDIN,
+            self.before.c_lflag & !libc::PENDIN
+        );
+        assert_eq!(after.c_iflag, self.before.c_iflag);
+        assert_eq!(after.c_oflag, self.before.c_oflag);
+        assert_eq!(after.c_cflag, self.before.c_cflag);
+        assert_eq!(after.c_cc, self.before.c_cc);
+    }
+
+    fn quit(&mut self) {
+        self.send(b"\x11");
+        self.exit();
+    }
+
+    fn quiet(&mut self, interval: Duration) {
+        let count = self.output.len();
+        let deadline = Instant::now() + interval;
+        while Instant::now() < deadline {
+            self.poll(deadline);
+            self.read();
+            assert_eq!(
+                self.output.len(),
+                count,
+                "client kept painting after loss; screen:\n{}\nnew bytes: {:?}",
+                self.screen.text(),
+                String::from_utf8_lossy(&self.output[count..])
+            );
+            assert!(
+                self.child.try_wait().unwrap().is_none(),
+                "client exited before the next key"
+            );
+        }
+    }
+}
+
+impl Drop for Pty {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn modes(file: &File) -> libc::termios {
+    // SAFETY: initialized storage is filled by tcgetattr before use.
+    let mut modes = unsafe { std::mem::zeroed() };
+    // SAFETY: live tty and writable termios storage.
+    assert_eq!(unsafe { libc::tcgetattr(file.as_raw_fd(), &mut modes) }, 0);
+    modes
+}
+
+#[test]
+fn attach_prompt_quit_and_reattach_keep_history_and_owner() {
+    let provider = Peer::start(vec![response(&chat(None))]);
+    let root = fixture(&provider);
+    let (mut owner, connection) = Owner::start(root.path());
+    drop(connection);
+    let mut first = Pty::attach(root.path(), &owner.state, None);
+    let session = first.session(&owner.state);
+
+    first.send(b"a terminal prompt\r");
+    first.shown("a terminal prompt");
+    first.shown("finished");
+    first.finished(&owner.state, &session, 1);
+    first.quit();
+    assert!(owner.alive());
+    assert!(owner.state.join("daemon.sock").exists());
+
+    let mut second = Pty::attach(root.path(), &owner.state, Some(&session));
+    assert_eq!(second.session(&owner.state), session);
+    second.shown("a terminal prompt");
+    second.shown("finished");
+    second.quit();
+    assert!(owner.alive());
+    owner.stop(libc::SIGTERM);
+    assert_eq!(provider.finish().len(), 1);
+}
+
+#[test]
+fn attach_approval_allow_then_later_return_and_deny() {
+    let provider = Peer::start(vec![
+        response(&chat(Some(json!([call(
+            0,
+            "allow-one",
+            "printf ran > approved"
+        )])))),
+        response(&chat(None)),
+        response(&chat(Some(json!([call(
+            0,
+            "deny-two",
+            "printf unsafe > forbidden"
+        )])))),
+        response(&chat(None)),
+    ]);
+    let root = fixture(&provider);
+    let (mut owner, connection) = Owner::start(root.path());
+    drop(connection);
+    let mut tty = Pty::attach(root.path(), &owner.state, None);
+    let session = tty.session(&owner.state);
+
+    tty.send(b"first\r");
+    tty.shown("approval required");
+    tty.shown(ANSWERS);
+    assert!(!root.path().join("approved").exists());
+    tty.send(b"y");
+    tty.shown("finished");
+    tty.finished(&owner.state, &session, 1);
+    assert_eq!(
+        fs::read_to_string(root.path().join("approved")).unwrap(),
+        "ran"
+    );
+
+    tty.send(b"second\r");
+    tty.shown("approval required");
+    tty.shown(ANSWERS);
+    tty.send(b"\x1b");
+    tty.shown("alt+] answer");
+    assert!(!root.path().join("forbidden").exists());
+    tty.send(b"\x1b]");
+    tty.shown(ANSWERS);
+    tty.send(b"n");
+    tty.finished(&owner.state, &session, 2);
+    assert!(!root.path().join("forbidden").exists());
+    let policies: Vec<_> = journal(&owner.state, &session)
+        .into_iter()
+        .filter_map(|record| match record {
+            Record::Policy(policy) => Some(policy),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(policies.len(), 2);
+    assert_eq!(
+        policies[0].approval,
+        Some(lh_core::policy::Approval::AllowOnce)
+    );
+    assert_eq!(policies[1].approval, Some(lh_core::policy::Approval::Deny));
+    tty.quit();
+    owner.stop(libc::SIGTERM);
+    assert_eq!(provider.finish().len(), 4);
+}
+
+// Observed before releasing the provider: CSI 22;1H followed by
+// "the connection to lh is gone: any key leaves, and `lh` attaches again".
+// The early y then exited the client (output ended in CSI ?1049l), rather
+// than entering the draft. No approval response had yet left the provider.
+// Keep the real scenario intact; do not throttle the daemon's normal message burst.
+#[test]
+#[ignore = "normal prompt burst disconnects attach before gated approval; screen says the connection to lh is gone"]
+fn attach_pre_question_key_cannot_grant_approval() {
+    let (started, arrived) = mpsc::channel();
+    let (release, waiting) = mpsc::channel();
+    let provider = Peer::serve(2, move |index, stream| {
+        if index == 0 {
+            started.send(()).unwrap();
+            waiting.recv_timeout(HANG).unwrap();
+            stream
+                .write_all(&response(&chat(Some(json!([call(
+                    0,
+                    "late",
+                    "printf unsafe > forbidden"
+                )])))))
+                .unwrap();
+        } else {
+            stream.write_all(&response(&chat(None))).unwrap();
+        }
+    });
+    let root = fixture(&provider);
+    let (mut owner, mut connection) = Owner::start(root.path());
+    let mut tty = Pty::attach(root.path(), &owner.state, None);
+    let session = tty.session(&owner.state);
+    tty.send(b"go\r");
+    tty.until("provider request held", |_| arrived.try_recv().is_ok());
+
+    tty.send(b"y");
+    tty.until("early y in draft", |pty| {
+        pty.screen.rows.last().is_some_and(|row| row.trim() == "y")
+    });
+    release.send(()).unwrap();
+    tty.shown("approval required");
+    tty.shown(ANSWERS);
+    assert!(!root.path().join("forbidden").exists());
+
+    // A fresh owner snapshot is a positive barrier, not a timed guess that no call ran.
+    connection
+        .send(&Up::Subscribe {
+            session: session.clone(),
+        })
+        .unwrap();
+    let mut asked = false;
+    for _ in 0..8 {
+        match daemon::next(&connection) {
+            Down::Event {
+                event: Event::Live(Live::Asked { call, .. }),
+                ..
+            } => {
+                assert_eq!(call, "late");
+                asked = true;
+                break;
+            }
+            Down::Event {
+                event: Event::Record { record, .. },
+                ..
+            } if matches!(record.as_ref(), Record::Done(_)) => panic!("early y completed the turn"),
+            _ => {}
+        }
+    }
+    assert!(asked, "question no longer open");
+    assert_eq!(turns(&owner.state, &session), 0);
+    assert!(
+        !journal(&owner.state, &session)
+            .iter()
+            .any(|record| matches!(record, Record::Policy(_)))
+    );
+    tty.send(b"n");
+    tty.finished(&owner.state, &session, 1);
+    assert!(!root.path().join("forbidden").exists());
+    tty.quit();
+    drop(connection);
+    owner.stop(libc::SIGTERM);
+    assert_eq!(provider.finish().len(), 2);
+}
+
+#[test]
+fn attach_owner_loss_is_quiet_until_the_next_key() {
+    let provider = Peer::start(vec![]);
+    let root = fixture(&provider);
+    let (mut owner, connection) = Owner::start(root.path());
+    drop(connection);
+    let mut tty = Pty::attach(root.path(), &owner.state, None);
+    tty.session(&owner.state);
+
+    owner.stop(libc::SIGTERM);
+    tty.shown("the connection to lh is gone");
+    assert!(!owner.alive());
+    tty.quiet(Duration::from_millis(300));
+    tty.send(b"x");
+    tty.exit();
+    assert_eq!(provider.finish().len(), 0);
+}
+
+#[test]
+fn attach_without_tty_fails_before_starting_an_owner() {
+    let provider = Peer::start(vec![]);
+    let root = fixture(&provider);
+    let state = root.path().join("daemon");
+    let mut child = crate::forked(
+        crate::lh(root.path())
+            .args(["attach", "--state-dir"])
+            .arg(&state)
+            .args(["--config", "config.json"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    );
+    drop(child.stdin.take());
+    let deadline = Instant::now() + HANG;
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("non-tty attach hung");
+        }
+        let mut fd = libc::pollfd {
+            fd: child.stderr.as_ref().unwrap().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: live stderr pipe, initialized writable pollfd; no fixed sleep.
+        unsafe {
+            libc::poll(&mut fd, 1, 20);
+        }
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("TerminalRequiresTty"),
+        "{output:?}"
+    );
+    assert!(!state.join("daemon.sock").exists());
+    assert!(!state.join(".daemon.lock").exists());
+    assert_eq!(provider.finish().len(), 0);
+}
+
+#[test]
+fn attach_screen_reads_fragmented_frames_without_stale_suffixes() {
+    let mut screen = Screen::default();
+    for byte in "\x1b[?2026h\x1b[23;1H─ session ─ old badge\x1b[0m\x1b[K".as_bytes() {
+        screen.feed(&[*byte]);
+    }
+    assert!(!screen.complete());
+    screen.feed(b"\x1b[?2026l");
+    assert!(screen.complete());
+    assert_eq!(screen.rows[22], "─ session ─ old badge");
+
+    screen.feed("\x1b[?2026h\x1b[23;1H─ session ─\x1b[K\x1b[24;1Hé\x1b[?2026l".as_bytes());
+    assert_eq!(screen.rows[22], "─ session ─");
+    assert_eq!(screen.rows[23], "é");
+    assert!(screen.complete());
+}

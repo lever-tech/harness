@@ -22,13 +22,13 @@ use std::{
     thread,
 };
 
-struct Owner {
+pub(super) struct Owner {
     child: Option<Child>,
-    state: PathBuf,
+    pub(super) state: PathBuf,
 }
 
 impl Owner {
-    fn start(root: &Path) -> (Self, Connection) {
+    pub(super) fn start(root: &Path) -> (Self, Connection) {
         let state = root.join("daemon");
         if !state.exists() {
             Directory::create(&state).unwrap();
@@ -49,7 +49,13 @@ impl Owner {
         (owner, connection)
     }
 
-    fn stop(&mut self, signal: i32) {
+    pub(super) fn alive(&mut self) -> bool {
+        self.child
+            .as_mut()
+            .is_some_and(|child| child.try_wait().unwrap().is_none())
+    }
+
+    pub(super) fn stop(&mut self, signal: i32) {
         let mut child = self.child.take().unwrap();
         // SAFETY: the child is owned and unreaped, so this PID cannot be reused.
         assert_eq!(unsafe { libc::kill(child.id() as _, signal) }, 0);
@@ -92,7 +98,7 @@ fn ready(state: &Path) -> Connection {
     }
 }
 
-fn next(connection: &Connection) -> Down {
+pub(super) fn next(connection: &Connection) -> Down {
     let message = connection
         .events
         .recv_timeout(HANG)
@@ -170,7 +176,7 @@ fn done(connection: &Connection, mirror: &mut Mirror) -> Outcome {
     }
 }
 
-fn settings(root: &Path, provider: &Peer) {
+pub(super) fn settings(root: &Path, provider: &Peer) {
     write(
         &root.join("config.json"),
         config(json!({

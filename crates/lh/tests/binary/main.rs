@@ -31,3 +31,5 @@ mod control;
 mod spine;
 
 mod daemon;
+
+mod attach;
