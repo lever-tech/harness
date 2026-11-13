@@ -51,6 +51,9 @@ pub enum Fact {
     Quote(String),
     /// The parser's reason, from a file the user writes.
     Reason(String),
+    /// What another lh said went wrong, as its own `report` wrote it. Its
+    /// lines are kept; each is shown as plain text.
+    Told(String),
     /// The system's error number.
     Os(i32),
     /// An HTTP status.
@@ -161,6 +164,10 @@ impl Error {
                 Fact::Reason(reason) => {
                     let _ = write!(out, ": {}", plain(reason));
                 }
+                Fact::Told(report) => {
+                    let lines: Vec<_> = report.lines().map(plain).collect();
+                    let _ = write!(out, ": {}", lines.join("\n"));
+                }
                 _ => {}
             }
         }
@@ -203,6 +210,7 @@ impl Error {
                 Fact::Line { .. }
                 | Fact::Quote(_)
                 | Fact::Reason(_)
+                | Fact::Told(_)
                 | Fact::Os(_)
                 | Fact::Files(_) => continue,
             };
@@ -600,6 +608,10 @@ mod tests {
         // A reason is escaped like any shown text, bidi controls too.
         let reason = Error::new("X").with(Fact::Reason("a\u{202e}b\nc".into()));
         assert_eq!(reason.report(false), "X: a\\u{202e}b\\u{a}c");
+
+        // Another lh's report keeps its lines, and nothing else it holds.
+        let told = Error::new("X").with(Fact::Told("Y: a\u{1b}b\n  path: p".into()));
+        assert_eq!(told.report(false), "X: Y: a\\u{1b}b\n  path: p");
     }
 
     #[test]

@@ -227,7 +227,7 @@ fn create(connection: &mut Connection, invocation: &Invocation<'_>) -> Result<St
             }) => return Ok(session),
 
             Ok(Down::Failed { tag: CREATE, error }) => {
-                return Err(Error::new("SessionNotCreated").with(Fact::Reason(error)));
+                return Err(Error::new("SessionNotCreated").with(Fact::Told(error)));
             }
 
             Ok(_) => {}
