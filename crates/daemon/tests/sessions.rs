@@ -51,6 +51,7 @@ impl Running {
         self.inbox
             .send(Post::Create {
                 tree: None,
+                directory: None,
                 id: Some("parent".into()),
                 profile: "parent".into(),
                 reply: reply.into(),

@@ -120,6 +120,7 @@ fn create(connection: &mut Connection, auto: bool, attended: bool) -> String {
         .send(&Up::Create {
             tag: 1,
             profile: "fixture".into(),
+            directory: String::new(),
             auto,
             attended,
         })

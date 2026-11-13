@@ -102,6 +102,7 @@ fn child_authority() {
     inbox
         .send(Post::Create {
             tree: None,
+            directory: None,
             id: Some("parent".into()),
             profile: "parent".into(),
             reply: reply.into(),
@@ -257,6 +258,7 @@ fn reopened_child_keeps_tree() {
     let tree = machine.grant.tree;
     let birth = Birth {
         tree: None,
+        directory: None,
         profile: "child".into(),
         shell: config.shell.clone(),
         grant: Some(Arc::new(machine.grant)),

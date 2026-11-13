@@ -17,6 +17,23 @@ use std::{
     thread::JoinHandle,
 };
 
+/// Where a new session's shell is looked for.
+fn place(directory: Option<&Path>) -> Result<PathBuf> {
+    match directory {
+        // Nobody said: a session made inside the owner's own process.
+        None => Ok(std::env::current_dir()?),
+
+        Some(path) if path.as_os_str().is_empty() => std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|home| home.is_absolute())
+            .ok_or(Error::new("HomeUnavailable")),
+
+        Some(path) if path.is_absolute() => Ok(path.into()),
+
+        Some(_) => Err(Error::new("InvalidDirectory")),
+    }
+}
+
 /// Idle actors above this budget are retired by the registry.
 pub const LIVE_BUDGET: usize = 32;
 
@@ -118,7 +135,11 @@ impl RegistryHost for Host {
             Some(state) => state.shell().cloned(),
             None => Some(match start.birth.and_then(|birth| birth.shell.clone()) {
                 Some(shell) => shell,
-                None => lh_host::view::shell(&config, &self.clock)?,
+                None => {
+                    let directory = start.birth.and_then(|birth| birth.directory.as_deref());
+
+                    lh_host::view::shell(&config, &place(directory)?, &self.clock)?
+                }
             }),
         };
         let (mut opening, mut machine) = open::configured(&config, &self.clock)?;

@@ -131,6 +131,7 @@ fn create(connection: &mut Connection, invocation: &Invocation<'_>) -> Result<St
     connection.send(&Up::Create {
         tag: CREATE,
         profile: invocation.get("profile").unwrap_or_default().into(),
+        directory: here()?,
         auto: invocation.has("auto"),
         attended: true,
     })?;
@@ -151,6 +152,14 @@ fn create(connection: &mut Connection, invocation: &Invocation<'_>) -> Result<St
             Err(_) => return Err(Error::new("DaemonClosed")),
         }
     }
+}
+
+/// Where the person stands: the session works from there.
+fn here() -> Result<String> {
+    std::env::current_dir()?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| Error::new("InvalidDirectory"))
 }
 
 /// Takes every message that has come, and whether more can.
