@@ -32,6 +32,7 @@ impl Running {
             "parent".into(),
             Options {
                 auto: true,
+                attended: false,
                 ..Options::default()
             },
         );
@@ -394,6 +395,7 @@ fn oversized_agent_prompt_is_a_clear_error_and_never_starts_a_child() {
                     lh_core::grant::Tree {
                         auto: true,
                         running: 1,
+                        attended: false,
                     },
                     serde_json::from_value(
                         json!({"profile":"parent", "agents":{"reviewer":"carved"}}),

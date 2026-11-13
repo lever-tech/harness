@@ -59,9 +59,6 @@ pub struct Config {
     /// machine. The grant in force is the log's last: the machine writes
     /// this one first if the log holds another, or none.
     pub grant: Grant,
-    /// Somebody can answer an `ask`. Without one, a turn that needs an
-    /// approval ends and says so.
-    pub approver: bool,
     /// Seconds a command may take when its call names none.
     pub command_timeout_s: u32,
     pub retry: Budget,

@@ -406,7 +406,7 @@ impl Machine {
         let taken = reply.planned();
         let asks = taken.decided.decision == Some(Action::Ask);
 
-        if asks && self.config.approver {
+        if asks && self.grant().tree.attended {
             let label = taken.request.label();
             let asked = reply.asked().expect("the call was planned");
 

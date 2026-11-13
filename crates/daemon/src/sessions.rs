@@ -28,6 +28,8 @@ pub struct Options {
     pub effort: Option<Effort>,
     pub name: Option<String>,
     pub auto: bool,
+    /// A person answers what the tree asks.
+    pub attended: bool,
 }
 
 pub struct Host {
@@ -118,6 +120,7 @@ impl RegistryHost for Host {
             }),
         };
         let (mut opening, mut machine) = open::configured(&config, &self.clock)?;
+        machine.grant.tree.attended = options.is_some_and(|options| options.attended);
         let own = machine.grant.own().clone();
         machine.grant = match saved.as_ref().and_then(State::grant) {
             Some(saved) if start.id.contains('/') => {

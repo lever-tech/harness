@@ -76,6 +76,7 @@ pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8
             .and_then(lh_core::wire::Effort::parse),
         name: invocation.get("name").map(str::to_owned),
         auto: invocation.has("auto"),
+        attended: false,
     };
     let host = Host::new(&config_path(invocation)?, clock.clone()).with_root(id.into(), options);
     let root = path.parent().ok_or(Error::new("InvalidSession"))?;

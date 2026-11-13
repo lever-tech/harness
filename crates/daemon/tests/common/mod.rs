@@ -82,7 +82,11 @@ pub const OPENING: usize = 3;
 
 pub fn grant(auto: bool) -> lh_core::grant::Grant {
     lh_core::grant::Grant::root(
-        lh_core::grant::Tree { auto, running: 4 },
+        lh_core::grant::Tree {
+            auto,
+            running: 4,
+            attended: true,
+        },
         lh_core::grant::Layer {
             profile: "default".into(),
             agents: [("reviewer".into(), lh_core::grant::Edge::Carved)].into(),
@@ -94,7 +98,6 @@ pub fn grant(auto: bool) -> lh_core::grant::Grant {
 pub fn config() -> Config {
     Config {
         grant: grant(true),
-        approver: true,
         command_timeout_s: 60,
         retry: Budget::default(),
         ..Config::default()

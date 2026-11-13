@@ -275,6 +275,7 @@ fn reopened_child_keeps_tree() {
         "parent".into(),
         Options {
             auto: false,
+            attended: false,
             ..Options::default()
         },
     );

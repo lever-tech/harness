@@ -590,7 +590,7 @@ fn mcp_and_agent_share_approval_program_and_stop_paths() {
         assert!(!awaiting.runs("one"));
 
         let mut cfg = offered(json!({}));
-        cfg.approver = false;
+        cfg.grant.tree.attended = false;
         let mut unattended = Session::new(cfg);
         unattended.prompt("ask");
         batch(&mut unattended, vec![call("one", tool, arguments.clone())]);

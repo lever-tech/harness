@@ -34,7 +34,6 @@ pub fn configured(config: &Config, clock: &Clock) -> Result<(Vec<Record>, machin
     ];
     let machine = machine::Config {
         grant: root(config),
-        approver: false,
         command_timeout_s: config.file.command_timeout_s.0,
         mcp,
         agents,
@@ -92,6 +91,7 @@ fn root(config: &Config) -> Grant {
         Tree {
             auto: config.auto,
             running: config.profile.max_running_agents.0,
+            attended: false,
         },
         layer(config),
     )
