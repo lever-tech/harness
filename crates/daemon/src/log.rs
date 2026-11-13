@@ -43,17 +43,23 @@ impl Log {
     pub fn open(dir: &Directory) -> Result<(Self, Vec<Record>)> {
         let file = dir.file(NAME, Open::Write)?;
         lock(&file)?;
-        lh_host::objects::Objects::open(dir.path())?.sweep()?;
 
         let mut records = Vec::new();
         let mut offsets = vec![0];
-        let end = parse(&file, |_, record, end| {
+        let end = parse(&file, |seq, record, end| {
+            // A foreign header owns even its torn tail. Validate it with
+            // the session fold before repairing or sweeping anything.
+            if seq == 0 {
+                lh_session::fold::State::default().apply(&record)?;
+            }
+
             records.push(record);
             offsets.push(end);
             Ok(())
         })?;
 
         file.set_len(end)?;
+        lh_host::objects::Objects::open(dir.path())?.sweep()?;
 
         let log = Self {
             file,

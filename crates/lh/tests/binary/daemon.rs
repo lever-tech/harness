@@ -611,3 +611,40 @@ fn a_closed_probe_cannot_shut_down_existing_connections() {
     drop(connection);
     owner.stop(libc::SIGTERM);
 }
+
+#[test]
+fn a_foreign_version_with_a_torn_tail_is_refused_without_changing_bytes() {
+    let root = tempdir();
+    let provider = Peer::start(vec![]);
+    settings(root.path(), &provider);
+    let (mut owner, mut connection) = Owner::start(root.path());
+    let session = create(&mut connection, true, false);
+    drop(connection);
+    owner.stop(libc::SIGTERM);
+
+    let path = owner
+        .state
+        .join("sessions")
+        .join(&session)
+        .join("log.jsonl");
+    let original = fs::read(&path).unwrap();
+    let newline = original.iter().position(|byte| *byte == b'\n').unwrap();
+    let mut header: serde_json::Value = serde_json::from_slice(&original[..newline]).unwrap();
+    header["version"] = json!(lh_session::record::VERSION + 1);
+    let mut foreign = serde_json::to_vec(&header).unwrap();
+    foreign.extend_from_slice(&original[newline..]);
+    foreign.extend_from_slice(b"{\"type\":");
+    fs::write(&path, &foreign).unwrap();
+
+    let (mut owner, mut connection) = Owner::start(root.path());
+    connection.send(&Up::Subscribe { session }).unwrap();
+    let refused = next(&connection);
+    assert!(
+        matches!(refused, Down::Event { event: Event::Fault(ref error), .. } if error == "InvalidRecord"),
+        "{refused:?}"
+    );
+    assert_eq!(fs::read(&path).unwrap(), foreign);
+    drop(connection);
+    owner.stop(libc::SIGTERM);
+    assert!(provider.finish().is_empty());
+}
