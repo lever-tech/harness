@@ -727,3 +727,6 @@ mod navigation;
 
 /// All-fold commands keep a usable selection while details change.
 mod folding;
+
+/// Feedback expires on the same clock the surface uses to paint.
+mod notices;
