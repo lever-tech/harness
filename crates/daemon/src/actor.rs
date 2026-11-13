@@ -12,6 +12,7 @@ use lh_core::{
     argv::Argv,
     conversation::{Message, Role},
     error::Result,
+    record::Frame,
     status::{Phase, Status},
     time::Moment,
 };
@@ -302,7 +303,7 @@ impl<W: Workers> Actor<W> {
         now: Now,
     ) -> Result<(Self, Receiver<Mail>)> {
         let (log, records) = Log::open(dir)?;
-        Self::resume(log, records, config, workers, now)
+        Self::resume(log, records, config, None, workers, now)
     }
 
     /// Continues an already locked and read log without opening it a second time.
@@ -310,12 +311,19 @@ impl<W: Workers> Actor<W> {
         log: Log,
         records: Vec<Record>,
         config: Config,
+        frame: Option<Frame>,
         workers: W,
         now: Now,
     ) -> Result<(Self, Receiver<Mail>)> {
         let (state, standing) = Standing::replay(&records)?;
 
-        let (machine, first) = Machine::new(config, state)?;
+        let (mut machine, first) = Machine::new(config, state)?;
+
+        // What the profile asks for now, when the owner read it again.
+        if let Some(frame) = frame {
+            machine.reframe(frame)?;
+        }
+
         let (mut actor, mailbox) = Self::around(machine, log, workers, standing);
 
         actor.perform(first)?;

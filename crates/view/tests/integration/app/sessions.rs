@@ -422,3 +422,18 @@ fn the_border_names_the_parent_and_only_says_there_are_more_above() {
 
     assert!(text(&mut app).contains("─ … › the reviewer › leaf "));
 }
+
+#[test]
+fn an_id_shows_six_symbols_and_more_only_where_another_root_begins_alike() {
+    let known = |ids: &[&str]| -> std::collections::BTreeMap<String, Brief> {
+        ids.iter().map(|id| ((*id).into(), brief(id, 0))).collect()
+    };
+    let short = lh_view::roster::short;
+
+    let with_agent = known(&["abcdefgh", "abcdefgh/helper"]);
+    assert_eq!(short(&with_agent, "abcdefgh"), "abcdef");
+    assert_eq!(short(&with_agent, "abcdefgh/helper"), "helper");
+
+    let alike = known(&["abcdefgh", "abcdefxy"]);
+    assert_eq!(short(&alike, "abcdefgh"), "abcdefg");
+}

@@ -57,10 +57,11 @@ view, not a credential backup or an export of the whole delegation graph.
 `lh config check` reads every listed profile and its reachable agents, including
 prompts and skills, and reports independent failures together. Neither command runs a key command, shell launcher, policy program or server.
 
-A running session keeps the profile it started with; attaching does not reread
-the file. When a stopped session starts again, it rereads the profile, but
-rejects changes to its saved model, prompts or tools with `FrameChanged`.
-It reuses its saved shell. No command changes an existing session's shell.
+A session at work keeps the profile as it was read. When a session that
+rested is opened again (after the daemon started anew, or after a long rest)
+its profile is read again, and the session goes on with the model, prompts,
+tools and rules the file names now: the change is a line of its log. Its
+shell stays the one it began with.
 
 A command's `--session` accepts an id or any unique beginning with the same
 number of `/` parts. An exact id wins over longer ids that begin alike.
