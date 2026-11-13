@@ -391,6 +391,20 @@ pub struct RemoteMcp {
     pub allow_http: bool,
     pub headers: BTreeMap<String, String>,
     pub dialect: Option<McpDialect>,
+    pub credential_command: Option<Argv>,
+    pub oauth: Option<McpOAuth>,
+}
+/// Public-client authorization code and refresh, with a pinned issuer.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpOAuth {
+    pub issuer: String,
+    /// Omit only when the issuer permits public dynamic registration.
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    #[serde(default)]
+    pub callback_port: u16,
 }
 impl std::fmt::Debug for RemoteMcp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -407,6 +421,8 @@ struct McpWire {
     allow_http: Option<bool>,
     headers: Option<BTreeMap<String, String>>,
     dialect: Option<McpDialect>,
+    credential_command: Option<Argv>,
+    oauth: Option<McpOAuth>,
     timeout_s: Option<Int<1, { lh_core::conversation::TIMEOUT_LIMIT }>>,
 }
 impl TryFrom<McpWire> for McpServer {
@@ -417,7 +433,9 @@ impl TryFrom<McpWire> for McpServer {
             (Some(command), None)
                 if wire.allow_http.is_none()
                     && wire.headers.is_none()
-                    && wire.dialect.is_none() =>
+                    && wire.dialect.is_none()
+                    && wire.credential_command.is_none()
+                    && wire.oauth.is_none() =>
             {
                 McpTransport::Stdio(command)
             }
@@ -426,11 +444,34 @@ impl TryFrom<McpWire> for McpServer {
                 mcp_url(&url, allow_http)?;
                 let headers = wire.headers.unwrap_or_default();
                 mcp_headers(&headers)?;
+                if wire.credential_command.is_some() && wire.oauth.is_some()
+                    || (wire.credential_command.is_some() || wire.oauth.is_some())
+                        && headers
+                            .keys()
+                            .any(|n| n.eq_ignore_ascii_case("authorization"))
+                {
+                    return Err(Error::new("InvalidMcpServer"));
+                }
+                if let Some(oauth) = &wire.oauth {
+                    mcp_oauth_url(&oauth.issuer)?;
+                    if oauth.client_id.as_ref().is_some_and(|id| {
+                        id.is_empty()
+                            || id.len() > 4096
+                            || id.contains("://")
+                            || !id.bytes().all(|b| (33..127).contains(&b))
+                    }) || oauth.scopes.len() > 32
+                        || oauth.scopes.iter().any(|s| !mcp_scope(s))
+                    {
+                        return Err(Error::new("InvalidMcpOAuth"));
+                    }
+                }
                 McpTransport::Http(RemoteMcp {
                     url,
                     allow_http,
                     headers,
                     dialect: wire.dialect,
+                    credential_command: wire.credential_command,
+                    oauth: wire.oauth,
                 })
             }
             _ => return Err(Error::new("InvalidMcpServer")),
@@ -526,6 +567,21 @@ pub fn mcp_url(text: &str, allow_http: bool) -> Result<lh_core::url::Url> {
         .is_ok_and(|ip| ip.is_loopback());
     if url.scheme != "https" && !loopback && !allow_http {
         return Err(Error::new("InsecureMcpEndpoint"));
+    }
+    Ok(url)
+}
+pub fn mcp_scope(scope: &str) -> bool {
+    !scope.is_empty()
+        && scope.len() <= 128
+        && scope
+            .bytes()
+            .all(|b| b == 0x21 || (0x23..=0x5b).contains(&b) || (0x5d..=0x7e).contains(&b))
+}
+/// Authorization metadata and token endpoints never inherit plaintext opt-in.
+pub fn mcp_oauth_url(text: &str) -> Result<lh_core::url::Url> {
+    let url = lh_core::url::Url::endpoint(text)?;
+    if url.scheme != "https" {
+        return Err(Error::new("InsecureOAuthEndpoint"));
     }
     Ok(url)
 }

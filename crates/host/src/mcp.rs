@@ -5,10 +5,12 @@ mod credentials;
 mod describe;
 mod dialect;
 mod http;
+mod oauth;
 pub mod raw;
 mod routing;
 mod rpc;
 mod stdio;
+mod store;
 #[cfg(test)]
 #[path = "mcp/tests/mod.rs"]
 mod tests;
@@ -102,10 +104,16 @@ impl Target<'_> {
         }
     }
 
-    fn start(self, name: &str, until: Until<'_>, clock: &Clock) -> Result<Server, Failure> {
+    fn start(
+        self,
+        name: &str,
+        until: Until<'_>,
+        clock: &Clock,
+        context: Option<&credentials::Context>,
+    ) -> Result<Server, Failure> {
         match self {
             Self::Stdio(launch) => Server::start(name, launch, until, clock),
-            Self::Http(remote) => Server::remote(remote, until, clock),
+            Self::Http(remote) => Server::remote(remote, name, context, until, clock),
         }
     }
 }
@@ -194,6 +202,7 @@ pub trait Credentials: Send {
 /// The lazy servers owned by one host, serialized individually, never across I/O.
 pub struct Servers {
     clock: Clock,
+    context: Option<credentials::Context>,
     running: Mutex<BTreeMap<String, Arc<Mutex<Option<Server>>>>>,
 }
 
@@ -220,4 +229,53 @@ pub fn listing<'a>(tools: impl IntoIterator<Item = &'a Tool>, dropped: usize) ->
 /// One tool's description and schemas.
 pub fn describe(tool: &Tool) -> String {
     describe::describe(tool)
+}
+
+/// Explicit profile-scoped sign-in. The caller owns the private interactive output.
+pub fn login(
+    config: &crate::config::Config,
+    name: &str,
+    clock: &Clock,
+    until: Until<'_>,
+    out: &mut dyn Write,
+) -> lh_core::error::Result<()> {
+    let remote = credential_target(config, name)?;
+    credentials::login(
+        remote,
+        &credentials::Context::from_config(config),
+        name,
+        clock,
+        until,
+        out,
+    )
+}
+/// Explicit logout writes a tombstone; it never asks a command-based vault to run.
+pub fn logout(
+    config: &crate::config::Config,
+    name: &str,
+    clock: &Clock,
+    until: Until<'_>,
+) -> lh_core::error::Result<()> {
+    let remote = credential_target(config, name)?;
+    credentials::logout(
+        remote,
+        &credentials::Context::from_config(config),
+        name,
+        clock,
+        until,
+    )
+}
+fn credential_target<'a>(
+    config: &'a crate::config::Config,
+    name: &str,
+) -> lh_core::error::Result<&'a lh_config::layer::RemoteMcp> {
+    use lh_config::layer::McpTransport;
+    use lh_core::error::Error;
+    if !config.profile.servers().contains(&name) {
+        return Err(Error::new("UnknownServer"));
+    }
+    match config.file.mcp_servers.get(name).map(|s| &s.transport) {
+        Some(McpTransport::Http(remote)) if remote.oauth.is_some() => Ok(remote),
+        _ => Err(Error::new("McpOAuthNotConfigured")),
+    }
 }

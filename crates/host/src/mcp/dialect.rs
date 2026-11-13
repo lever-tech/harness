@@ -7,11 +7,18 @@ pub(super) const CURRENT: &str = "2026-07-28";
 impl Server {
     pub(super) fn remote(
         remote: &RemoteMcp,
+        name: &str,
+        context: Option<&credentials::Context>,
         until: Until<'_>,
         clock: &Clock,
     ) -> Result<Self, Failure> {
+        let credentials = credentials::Shared::new(
+            credentials::make(remote, context, name, clock).map_err(credentials::failure)?,
+        );
         Self::remote_with(remote, until, clock, |dialect| {
-            Ok(Box::new(http::Http::new(remote, dialect, clock)?))
+            let mut http = http::Http::new(remote, dialect, clock)?;
+            http.credentials(Box::new(credentials.clone()));
+            Ok(Box::new(http))
         })
     }
 

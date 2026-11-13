@@ -54,3 +54,35 @@ fn static_header_limits_include_names_and_framing() {
     assert!(mcp_header_name(&"x".repeat(128)));
     assert!(!mcp_header_name(&"x".repeat(129)));
 }
+
+#[test]
+fn remote_credentials_choose_exactly_one_auth_source_and_pin_https_issuers() {
+    for fields in [
+        json!({"credential_command":["vault","read","mcp"]}),
+        json!({"oauth":{"issuer":"https://issuer.invalid","client_id":"registered","scopes":["tools"]}}),
+        json!({"oauth":{"issuer":"https://issuer.invalid"}}),
+    ] {
+        let mut value = json!({"url":"https://mcp.invalid/rpc"});
+        value
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        assert!(serde_json::from_value::<McpServer>(value).is_ok());
+    }
+    for fields in [
+        json!({"credential_command":[],"oauth":{"issuer":"https://issuer.invalid"}}),
+        json!({"credential_command":["vault"],"oauth":{"issuer":"https://issuer.invalid"}}),
+        json!({"credential_command":["vault"],"headers":{"Authorization":"Bearer static"}}),
+        json!({"oauth":{"issuer":"http://127.0.0.1/"}}),
+        json!({"oauth":{"issuer":"https://issuer.invalid","client_id":"https://client.invalid/metadata"}}),
+        json!({"oauth":{"issuer":"https://issuer.invalid","scopes":["bad scope"]}}),
+        json!({"oauth":{"issuer":"https://issuer.invalid","credential_helper":"must-not-exist"}}),
+    ] {
+        let mut value = json!({"url":"https://mcp.invalid/rpc"});
+        value
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        assert!(serde_json::from_value::<McpServer>(value).is_err());
+    }
+}

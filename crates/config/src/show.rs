@@ -187,6 +187,8 @@ fn resolved(name: &str, layer: &Layer) -> Option<String> {
                             "url": remote.url,
                             "allow_http": remote.allow_http,
                             "dialect": remote.dialect,
+                            "credential_command": remote.credential_command.as_ref().map(|_| vec!["<redacted>"]),
+                            "oauth": remote.oauth,
                             "headers": remote.headers.keys().map(|name| (name, "<redacted>")).collect::<BTreeMap<_, _>>(),
                         }),
                     };

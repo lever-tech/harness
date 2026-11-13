@@ -49,6 +49,8 @@ fn remote(dialect: Option<McpDialect>) -> RemoteMcp {
         allow_http: false,
         headers: BTreeMap::new(),
         dialect,
+        credential_command: None,
+        oauth: None,
     }
 }
 fn response(status: u16, media: &str, headers: &str, body: &str) -> Vec<u8> {

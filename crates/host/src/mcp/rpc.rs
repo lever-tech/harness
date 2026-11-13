@@ -5,8 +5,16 @@ impl Servers {
     pub fn new(clock: Clock) -> Self {
         Self {
             clock,
+            context: None,
             running: Mutex::default(),
         }
+    }
+
+    /// Bind lazy credential lookup to the submitting profile's host environment.
+    pub fn configured(clock: Clock, config: &crate::config::Config) -> Self {
+        let mut servers = Self::new(clock);
+        servers.context = Some(credentials::Context::from_config(config));
+        servers
     }
 
     /// Retired owners close together under one lifecycle-clock grace period.
@@ -94,7 +102,7 @@ impl Servers {
             }
         }
         if held.is_none() {
-            match launch.start(name, until, &self.clock) {
+            match launch.start(name, until, &self.clock, self.context.as_ref()) {
                 Ok(server) => *held = Some(server),
                 Err(error) => {
                     let mut map = self.running.lock().unwrap_or_else(PoisonError::into_inner);
