@@ -117,6 +117,21 @@ pub fn api_key(cfg: &Config, command: &str, flag: &Flag, clock: &Clock) -> Resul
         },
     )
 }
+/// A provider's 401, with the configured key source, never the fetched key.
+pub fn refused_key(cfg: &Config, error: Error) -> Error {
+    let command = cfg.profile.api_key_command.as_deref();
+    let reason = match command {
+        Some(command) => format!("the provider refused the key from api_key_command (`{command}`)"),
+        None => "the provider refused the request: no api_key_command is set".into(),
+    };
+    let error = error.with(Fact::Reason(reason));
+    if command.is_some_and(login) {
+        key_failure(cfg, error, true)
+    } else {
+        error
+    }
+}
+
 /// `error` of the profile's key command, located: the profile, then the
 /// field of the configuration file, and how to log in again when `relogin`.
 pub(crate) fn key_failure(cfg: &Config, error: Error, relogin: bool) -> Error {
@@ -131,6 +146,47 @@ pub(crate) fn key_failure(cfg: &Config, error: Error, relogin: bool) -> Error {
 mod tests {
     use super::*;
     use lh_testkit::tempdir;
+
+    #[test]
+    fn a_refused_key_names_only_its_configured_source_and_preserves_login_advice() {
+        let tmp = tempdir();
+        let path = tmp.path().join("config.yaml");
+        std::fs::write(
+            &path,
+            r#"profiles: {a: {model: {id: m, provider: {endpoint: https://provider.invalid}}}}"#,
+        )
+        .unwrap();
+        let mut cfg = Config::load(&path, None).unwrap();
+        for (command, reason, relogin) in [
+            (
+                None,
+                "the provider refused the request: no api_key_command is set",
+                false,
+            ),
+            (
+                Some("printenv PROVIDER_KEY"),
+                "the provider refused the key from api_key_command (`printenv PROVIDER_KEY`)",
+                false,
+            ),
+            (
+                Some("lh auth token"),
+                "the provider refused the key from api_key_command (`lh auth token`)",
+                true,
+            ),
+        ] {
+            cfg.profile.api_key_command = command.map(str::to_owned);
+            let original = Error::new("HttpStatus")
+                .with(Fact::Status(401))
+                .with(Fact::Reason("provider words".into()));
+            let error = refused_key(&cfg, original.clone());
+            assert_eq!(error.name(), original.name());
+            for fact in original.facts() {
+                assert!(error.facts().contains(fact));
+            }
+            assert!(error.facts().contains(&Fact::Reason(reason.into())));
+            assert_eq!(error.report(false).contains("run `lh auth login`"), relogin);
+        }
+    }
 
     #[test]
     fn a_key_command_runs_with_the_supplied_environment() {
