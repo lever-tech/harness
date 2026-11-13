@@ -3,15 +3,13 @@ name = "lh-front"
 version = "0.0.0"
 edition = "2024"
 publish = false
-description = "Portable front end for lh: the view, its reducer and the scene"
+description = "Portable styled lines, Markdown and display widths"
 
 [lib]
 doctest = false
 
 [dependencies]
 lh-core = { path = "../core" }
-serde = { workspace = true }
-serde_json = { workspace = true }
 unicode-width = { workspace = true }
 
 [dev-dependencies]
