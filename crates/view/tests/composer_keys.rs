@@ -2,7 +2,7 @@
 #[path = "composer/common.rs"]
 mod common;
 use common::*;
-use lh_core::keys::{Code, Key};
+use lh_front::keys::{Code, Key};
 use lh_view::composer::Composer;
 
 /// Character and logical-line motions retain the old Ctrl-A/E and Home/End meanings.

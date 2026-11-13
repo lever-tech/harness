@@ -9,6 +9,7 @@ description = "Portable styled lines, Markdown and display widths"
 doctest = false
 
 [dependencies]
+serde = { workspace = true }
 lh-core = { path = "../core" }
 unicode-width = { workspace = true }
 

@@ -3,12 +3,9 @@ mod layout;
 mod motion;
 mod undo;
 
-use lh_core::{
-    conversation::PROMPT_LIMIT,
-    keys::{Code, Key},
-    text::Texts,
-};
+use lh_core::{conversation::PROMPT_LIMIT, text::Texts};
 use lh_front::Line;
+use lh_front::keys::{Code, Key};
 use undo::Undo;
 
 /// Why an atomic insertion was refused; the existing text and caret are unchanged.

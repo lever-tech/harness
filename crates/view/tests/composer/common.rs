@@ -1,5 +1,5 @@
 #![allow(dead_code)]
-use lh_core::keys::{Code, Key};
+use lh_front::keys::{Code, Key};
 use lh_front::width::clusters;
 use lh_view::{composer::Composer, keys};
 

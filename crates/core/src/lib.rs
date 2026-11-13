@@ -8,16 +8,13 @@
 #![deny(unreachable_pub, clippy::pub_use)]
 pub mod argv;
 pub mod base64;
-pub mod color;
 pub mod compaction;
 pub mod conversation;
 pub mod digest;
 pub mod error;
 pub mod event;
 pub mod grant;
-pub mod input;
 pub mod json;
-pub mod keys;
 pub mod media;
 pub mod policy;
 pub mod record;

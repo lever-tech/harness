@@ -9,7 +9,7 @@ use serde::{
 /// A terminal color: `"default"`, the terminal's own; a palette index 0–255,
 /// which follows the terminal's theme; or `"#rrggbb"`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Color {
+pub(crate) enum Color {
     Default,
     Index(u8),
     Rgb(u8, u8, u8),
@@ -67,14 +67,14 @@ impl Visitor<'_> for Color {
 /// the reader's own theme for accent.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, default)]
-pub struct Colors {
-    pub background: Color,
+pub(crate) struct Colors {
+    pub(crate) background: Color,
     /// Replies, prompts, and commands.
-    pub foreground: Color,
+    pub(crate) foreground: Color,
     /// Everything around them: output, notes, status.
-    pub secondary: Color,
+    pub(crate) secondary: Color,
     /// Markers, and whatever needs attention.
-    pub accent: Accent,
+    pub(crate) accent: Accent,
 }
 impl Default for Colors {
     fn default() -> Self {
@@ -89,7 +89,7 @@ impl Default for Colors {
 
 /// The default accent pool: the bright entries of the reader's own theme,
 /// which a theme keeps apart, never the dim ones it may show as grey.
-pub const ACCENTS: [Color; 6] = [
+pub(crate) const ACCENTS: [Color; 6] = [
     Color::Index(9),
     Color::Index(10),
     Color::Index(11),
@@ -102,15 +102,15 @@ pub const ACCENTS: [Color; 6] = [
 /// id picks one, so a session wears the same color in every view and every
 /// run, and two sessions side by side read as two.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct Accent(Vec<Color>);
+pub(crate) struct Accent(Vec<Color>);
 impl Accent {
     /// The colors a session may pick from, as the file wrote them.
-    pub fn pool(&self) -> &[Color] {
+    pub(crate) fn pool(&self) -> &[Color] {
         &self.0
     }
     /// The color `seed` picks: a stable hash of its bytes, so the choice
     /// outlives the process and the view.
-    pub fn pick(&self, seed: &str) -> Color {
+    pub(crate) fn pick(&self, seed: &str) -> Color {
         // FNV-1a: a hash a pool of a few colors needs, and one that does not
         // change between builds or runs.
         let hash = (seed.as_bytes())

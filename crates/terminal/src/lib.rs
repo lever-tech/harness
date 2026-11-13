@@ -1,17 +1,16 @@
 //! A session-independent tty: bytes to keys, lines to rows, scoped restoration.
 #![deny(unreachable_pub, clippy::pub_use)]
 
+mod color;
 mod decoder;
 mod painter;
 mod palette;
 mod signals;
 
 use decoder::Decoder;
-use lh_core::{
-    error::{Error, Result},
-    keys::Key,
-};
+use lh_core::error::{Error, Result};
 use lh_front::Line;
+use lh_front::keys::Key;
 use painter::Frame;
 use palette::{Drawn, Env};
 use signals::Signals;
@@ -111,7 +110,7 @@ impl Terminal {
             decoder: Decoder::default(),
             escape_at: None,
             frame: None,
-            colors: Env::from_env().colors(&lh_core::color::Colors::default(), ""),
+            colors: Env::from_env().colors(&crate::color::Colors::default(), ""),
             signals,
         };
         terminal.raw()?;

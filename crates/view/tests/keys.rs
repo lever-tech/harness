@@ -1,5 +1,5 @@
 //! Keys reach commands through the one table.
-use lh_core::keys::{Code, Key};
+use lh_front::keys::{Code, Key};
 use lh_view::{
     command::{Action, COMMANDS, Focus, Scroll, Way, named_command},
     keys::{Keymap, Pending, Press, parse},
