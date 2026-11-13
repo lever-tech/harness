@@ -101,10 +101,7 @@ fn status_lines(status: &Status, delta: u64, width: usize) -> Vec<Line> {
     }
     if let Some(retry) = &status.retry {
         let remaining = retry.in_ms.saturating_sub(delta).div_ceil(1000);
-        facts.push(format!(
-            "retry in {remaining}s ({}/{})",
-            retry.attempt, retry.of
-        ));
+        facts.push(format!("retry {} in {remaining}s", retry.attempt));
     }
     facts.push(format!(
         "turn {}",

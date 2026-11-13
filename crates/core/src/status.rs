@@ -38,7 +38,6 @@ impl Phase {
 pub struct Retry {
     pub in_ms: u64,
     pub attempt: u32,
-    pub of: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -178,7 +177,6 @@ mod tests {
             Retry {
                 in_ms: 10,
                 attempt: 2,
-                of: 5,
             },
         );
         ledger.requested(Moment::from_millis(11));
@@ -237,7 +235,6 @@ mod tests {
             Retry {
                 in_ms: 100,
                 attempt: 2,
-                of: 5,
             },
         );
         assert_eq!(

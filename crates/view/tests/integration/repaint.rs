@@ -60,7 +60,6 @@ fn ticks_do_not_lay_history() {
         retry: Some(Retry {
             in_ms: 3000,
             attempt: 2,
-            of: 5,
         }),
         call: None,
     });
@@ -84,18 +83,18 @@ fn ticks_do_not_lay_history() {
     let allocation = frame.history().as_ptr();
     assert_eq!(
         words(frame.status()),
-        ["⠋ retrying 1s · retry in 3s (2/5) · turn", "5s"]
+        ["⠋ retrying 1s · retry 2 in 3s · turn 5s"]
     );
 
     frame.tick(1100);
     assert_eq!(
         words(frame.status()),
-        ["⠙ retrying 1s · retry in 3s (2/5) · turn", "5s"]
+        ["⠙ retrying 1s · retry 2 in 3s · turn 5s"]
     );
     frame.tick(2000);
     assert_eq!(
         words(frame.status()),
-        ["⠹ retrying 2s · retry in 2s (2/5) · turn", "6s"]
+        ["⠹ retrying 2s · retry 2 in 2s · turn 6s"]
     );
 
     assert_eq!((content.heads.get(), content.bodies.get()), calls);
