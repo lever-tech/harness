@@ -340,3 +340,26 @@ fn lines_are_asked_for_once_until_they_change() {
     tree.outline.lay(&tree.blocks, &tree.text, 30, 20);
     assert_eq!(tree.text.asked.get(), asked + 1 + 5);
 }
+
+/// Direct selection reveals a named block without changing its fold.
+#[test]
+fn go_selects_a_known_block_and_ignores_an_unknown_one() {
+    let mut tree = turn(3);
+
+    tree.outline.go(1);
+    tree.lay();
+    assert_eq!(tree.outline.cursor(), Some(1));
+    assert_eq!(tree.screen()[0], "list the files <");
+
+    tree.outline.go(5);
+    tree.lay();
+    assert_eq!(tree.outline.cursor(), Some(5));
+    assert!(tree.screen().iter().any(|line| line == "└ wc -l a <"));
+    assert!(!tree.screen().iter().any(|line| line.contains("/tmp")));
+
+    let before = tree.screen();
+    tree.outline.go(99);
+    tree.lay();
+    assert_eq!(tree.outline.cursor(), Some(5));
+    assert_eq!(tree.screen(), before);
+}

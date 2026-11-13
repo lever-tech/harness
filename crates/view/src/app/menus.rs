@@ -340,7 +340,8 @@ fn prompts(nodes: &[Node], items: &mut Vec<Item<Choice>>) {
     }
 }
 
-fn find(nodes: &[Node], id: Id) -> Option<&Node> {
+/// Find a history node by its stable identity.
+pub(super) fn find(nodes: &[Node], id: Id) -> Option<&Node> {
     nodes.iter().find_map(|node| match node.id == id {
         true => Some(node),
         false => find(&node.children, id),

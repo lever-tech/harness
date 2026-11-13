@@ -721,3 +721,6 @@ fn help_lists_every_key_by_where_it_is_one() {
 
 /// Stop means clear, cancel, or ask to leave, depending on what is here.
 mod stopping;
+
+/// History commands select prompts, not wrapped lines or call details.
+mod navigation;

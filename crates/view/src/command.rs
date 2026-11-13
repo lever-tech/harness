@@ -68,6 +68,8 @@ pub enum Action {
     // The history.
     Step(Step),
     Scroll(Scroll),
+    /// Move between the prompts the model received.
+    Prompt(Way),
     Open,
     /// Close what the cursor is on, or step out of the list it is in.
     Close,
@@ -241,6 +243,12 @@ pub static COMMANDS: &[Command] = &[
         "scroll a screen back",
         Action::Scroll(Scroll::Page(Way::Back)),
         &[(H, "pageup"), (C, "pageup")],
+    ),
+    key("the next prompt", Action::Prompt(Way::On), &[(H, "] ]")]),
+    key(
+        "the previous prompt",
+        Action::Prompt(Way::Back),
+        &[(H, "[ [")],
     ),
     key(
         "open",
