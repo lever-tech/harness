@@ -1,17 +1,18 @@
-//! One session as a person works in it.
+//! A person's sessions, and the one they work in.
 //!
 //! A surface hands in what happened and paints the screen that comes out.
 //! It never decides what a key means, what is asked of the owner, or when a
 //! question may be answered: a terminal and a page cannot differ in that.
 mod keys;
 mod menus;
+mod sessions;
+mod view;
 
 use crate::{
     command::{Action, COMMANDS, Focus, Way},
-    composer::Composer,
     composer_paint,
     keys::{Fault, Keymap, Pending},
-    outline::{Glyph, Outline},
+    outline::Glyph,
     page::{
         self,
         lines::{Env, Lines, live::Live},
@@ -22,14 +23,12 @@ use lh_core::{model::Effort, policy::Approval};
 use lh_front::keys::Key;
 use lh_front::{Line, line::Style};
 use lh_session::{
-    protocol::{Down, Event, Mirror, Up, Want},
-    record::{Outcome, Record},
+    protocol::{Down, Up},
+    record::Seq,
     roster::Brief,
 };
 use std::collections::BTreeMap;
-
-/// Records read back at a time: the most the owner gives in one page.
-const PAGE: usize = 4;
+use view::View;
 
 /// The most a count repeats a motion.
 const REPEAT: u32 = 10_000;
@@ -46,6 +45,11 @@ pub enum Occurrence {
         width: u16,
         height: u16,
     },
+    /// The surface is where the person looks, or no longer is: a terminal
+    /// that got or lost the focus, a page shown or hidden.
+    Focused(bool),
+    /// A time `due` named has come.
+    Due,
     /// A message from the owner of the sessions.
     Down(Down),
     /// The connection to the owner is gone.
@@ -70,50 +74,51 @@ pub struct Screen {
     pub caret: Option<(u16, u16)>,
 }
 
+/// Where and when a client began: what a session it makes starts with,
+/// and what its clock counts from.
+#[derive(Clone, Debug, Default)]
+pub struct Origin {
+    /// The directory a new session works from, on the owner's machine.
+    pub directory: String,
+    /// In a new session every call is allowed, and no rule is consulted.
+    pub auto: bool,
+    /// The time, in milliseconds since 1970, at which the clock `handle`
+    /// and `screen` are given read 0.
+    pub started_unix_ms: u64,
+}
+
 pub struct App {
-    session: String,
+    /// The session on screen.
+    view: View,
+    /// Those shown before, each as it was left, by id.
+    hidden: BTreeMap<String, View>,
+    /// The session shown before this one.
+    before: Option<String>,
+    /// Every session the owner has, by id.
+    briefs: BTreeMap<String, Brief>,
+    origin: Origin,
     /// Who this client's prompts are from, as it said in its `Hello`.
     client: String,
-    mirror: Mirror,
-    outline: Outline<page::Key, Line>,
-    composer: Composer,
     keymap: Keymap,
     pending: Pending,
-    /// Where the keys go when no menu and no question takes them: the
-    /// draft or the history.
-    base: Focus,
     /// The menu surface, a stage on top of the one it was opened from. The
     /// last is the one shown, and it has the keys.
     menus: Vec<menus::Stage>,
-    /// The call whose question the person put off.
-    deferred: Option<String>,
-    /// The call whose question the person answered, until the owner takes
-    /// the question away: it is not theirs to answer again.
-    answered: Option<String>,
-    /// A rewind asked for under this key, and the prompt that comes back
-    /// to the draft once the session has gone back.
-    rewinding: Option<(u64, String)>,
     env: Env,
     width: u16,
     height: u16,
-    /// The rows the history had on the last screen: what a page of
-    /// scrolling is.
-    rows: usize,
-    /// The key of the last prompt: the client's own, and only growing.
+    /// The key of what was last sent to a session: the client's own, one
+    /// count for all its sessions, and only growing.
     key: u64,
     tag: u64,
-    /// A subscription was asked for and has not begun.
-    subscribing: bool,
-    /// The page asked for and not answered yet.
-    reading: Option<u64>,
-    /// The person wants to see further back than the window goes.
-    further: bool,
-    /// The last prompt sent, to give back if the session refuses it.
-    sent: Option<(u64, String)>,
-    /// When the status last changed, on the clock `screen` is given.
-    status_ms: u64,
-    /// The sessions beneath this one, by id.
-    children: BTreeMap<String, Brief>,
+    /// When the last thing happened, on the clock `handle` is given.
+    now_ms: u64,
+    /// The session asked for under this tag, and not made yet.
+    creating: Option<u64>,
+    /// The person can see the surface.
+    focused: bool,
+    /// The end of a turn that is in sight, and since when.
+    regarded: Option<(Seq, u64)>,
     /// One line the person should read: a refusal, a lost connection.
     notice: Option<String>,
     /// When transient feedback leaves; a lost connection has no deadline.
@@ -129,35 +134,30 @@ impl App {
     pub fn new(
         session: String,
         client: String,
+        origin: Origin,
         env: Env,
         width: u16,
         height: u16,
     ) -> Result<Self, Fault> {
         Ok(Self {
-            session,
+            view: View::new(session),
+            hidden: BTreeMap::new(),
+            before: None,
+            briefs: BTreeMap::new(),
+            origin,
             client,
-            mirror: Mirror::new(PAGE),
-            outline: Outline::default(),
-            composer: Composer::new(),
             keymap: Keymap::new()?,
             pending: Pending::default(),
-            base: Focus::Composer,
             menus: Vec::new(),
-            deferred: None,
-            answered: None,
-            rewinding: None,
             env,
             width,
             height,
-            rows: 0,
             key: 0,
             tag: 0,
-            subscribing: false,
-            reading: None,
-            further: false,
-            sent: None,
-            status_ms: 0,
-            children: BTreeMap::new(),
+            now_ms: 0,
+            creating: None,
+            focused: true,
+            regarded: None,
             notice: None,
             notice_until: None,
             quit_armed: false,
@@ -176,6 +176,7 @@ impl App {
     /// Takes what happened at `now_ms`, on the clock `screen` is given.
     pub fn handle(&mut self, occurrence: Occurrence, now_ms: u64) -> Vec<Intent> {
         self.expire(now_ms);
+        self.now_ms = now_ms;
 
         let mut intents = Vec::new();
         let asked = self.asking().map(str::to_owned);
@@ -194,9 +195,9 @@ impl App {
                     (Focus::Question, _) => {}
                     (_, Some(stage)) => stage.menu.paste(&text),
                     _ => {
-                        self.base = Focus::Composer;
+                        self.view.base = Focus::Composer;
 
-                        if self.composer.paste(&text).is_err() {
+                        if self.view.composer.paste(&text).is_err() {
                             self.tell("that would put the draft over its size limit".into());
                         }
                     }
@@ -207,6 +208,10 @@ impl App {
                 self.width = width;
                 self.height = height;
             }
+
+            Occurrence::Focused(focused) => self.focused = focused,
+
+            Occurrence::Due => {}
 
             Occurrence::Down(down) => self.down(down, now_ms),
 
@@ -234,6 +239,7 @@ impl App {
             intents.push(Intent::DiscardInput);
         }
 
+        self.regard(now_ms, &mut intents);
         self.want(&mut intents);
         intents
     }
@@ -252,7 +258,7 @@ impl App {
 
         // The draft takes what it needs, up to a third of the screen.
         let most = (self.height / 3).max(1);
-        let laid = self.composer.lay(self.width, most);
+        let laid = self.view.composer.lay(self.width, most);
         let rows = u16::try_from(laid.total_rows)
             .unwrap_or(most)
             .clamp(1, most);
@@ -260,7 +266,7 @@ impl App {
         let draft = composer_paint::paint(&laid, self.width, rows, &left, &right);
 
         // What is always in sight, between the history and the draft.
-        let mut facts = Live::new(&self.mirror, self.status_ms).lines(now_ms, width);
+        let mut facts = Live::new(&self.view.mirror, self.view.status_ms).lines(now_ms, width);
         facts.extend(self.standing(width));
         if let Some(notice) = &self.notice {
             facts.push(Line::new(Style::Accent, notice).clip(width));
@@ -268,10 +274,10 @@ impl App {
         facts.truncate(height / 3);
 
         let history = height.saturating_sub(facts.len() + draft.lines.len());
-        let blocks = page::blocks(&self.mirror);
-        let content = Lines::new(&self.mirror, &self.env);
-        self.outline.lay(&blocks, &content, width, history);
-        self.rows = history;
+        let blocks = page::blocks(&self.view.mirror);
+        let content = Lines::new(&self.view.mirror, &self.env);
+        self.view.outline.lay(&blocks, &content, width, history);
+        self.view.rows = history;
 
         let above = u16::try_from(history + facts.len()).unwrap_or(u16::MAX);
         let caret = draft
@@ -279,7 +285,7 @@ impl App {
             .filter(|_| self.focus() == Focus::Composer)
             .map(|(row, column)| (row.saturating_add(above), column));
 
-        let mut lines = paint::paint(&self.outline, history);
+        let mut lines = paint::paint(&self.view.outline, history);
         lines.extend(facts);
         lines.extend(draft.lines);
         lines.truncate(height);
@@ -289,10 +295,11 @@ impl App {
 
     /// When the screen next changes with nothing happening, if it does.
     pub fn due(&self, now_ms: u64) -> Option<u64> {
-        Live::new(&self.mirror, self.status_ms)
+        Live::new(&self.view.mirror, self.view.status_ms)
             .due(now_ms)
             .into_iter()
             .chain(self.notice_until)
+            .chain(self.regarded_at())
             .min()
     }
 
@@ -318,14 +325,14 @@ impl App {
         match (self.menus.is_empty(), self.asking()) {
             (false, _) => Focus::Menu,
             (true, Some(_)) => Focus::Question,
-            (true, None) => self.base,
+            (true, None) => self.view.base,
         }
     }
 
     /// The call of the question that has the keys.
     fn asking(&self) -> Option<&str> {
-        let call = self.question()?;
-        let shown = self.menus.is_empty() && self.deferred.as_deref() != Some(call);
+        let call = self.view.question()?;
+        let shown = self.menus.is_empty() && self.view.deferred.as_deref() != Some(call);
 
         shown.then_some(call)
     }
@@ -333,11 +340,11 @@ impl App {
     /// Folds or unfolds what the cursor is on: always, or only when it
     /// shows `when`. Says whether it did.
     fn fold(&mut self, when: Option<Glyph>) -> bool {
-        let Some(cursor) = self.outline.cursor() else {
+        let Some(cursor) = self.view.outline.cursor() else {
             return false;
         };
         let shows = |glyph: Glyph| {
-            let rows = self.outline.rows().iter();
+            let rows = self.view.outline.rows().iter();
             rows.filter(|row| row.key == cursor)
                 .any(|row| row.glyph == glyph)
         };
@@ -346,13 +353,13 @@ impl App {
             return false;
         }
 
-        self.outline.toggle(cursor);
+        self.view.outline.toggle(cursor);
         true
     }
 
     /// Says so when the last key did not fit the draft.
     fn full(&mut self) {
-        if self.composer.refusal().is_some() {
+        if self.view.composer.refusal().is_some() {
             self.tell("the draft is at its size limit".into());
         }
     }
@@ -360,155 +367,103 @@ impl App {
     /// Answers the question that waits on this person. With a denial,
     /// `note` is what they tell the model instead.
     fn answer(&mut self, approval: Approval, note: Option<String>, intents: &mut Vec<Intent>) {
-        let Some(call) = self.question().map(str::to_owned) else {
+        let Some(call) = self.view.question().map(str::to_owned) else {
             return;
         };
 
         intents.push(Intent::Send(Up::Answer {
-            session: self.session.clone(),
+            session: self.view.session.clone(),
             call: call.clone(),
             approval,
             note,
         }));
-        self.answered = Some(call);
-    }
-
-    /// The call of the question that waits on this person: one they have
-    /// answered only waits on the owner.
-    fn question(&self) -> Option<&str> {
-        let call = self.mirror.question.as_ref()?.call.as_str();
-
-        (self.answered.as_deref() != Some(call)).then_some(call)
+        self.view.answered = Some(call);
     }
 
     fn down(&mut self, down: Down, now_ms: u64) {
         match down {
-            Down::Event { session, event } if session == self.session => self.event(event, now_ms),
+            Down::Event { session, event } => {
+                let shown = session == self.view.session;
+                let view = match self.hidden.get_mut(&session) {
+                    _ if shown => &mut self.view,
+                    Some(view) => view,
+                    None => return,
+                };
+                let told = view.event(event, &self.client, now_ms);
+
+                // Nothing more can be said to a question that is gone.
+                if shown && self.view.mirror.question.is_none() {
+                    self.menus
+                        .retain(|stage| stage.text != Some(Action::Explain));
+                }
+
+                match told {
+                    Some(told) if shown => self.tell(told),
+                    Some(told) => self.tell(format!("{}: {told}", self.label(&session))),
+                    None => {}
+                }
+            }
 
             Down::Page {
                 tag,
                 session,
                 from,
                 records,
-            } if session == self.session && self.reading == Some(tag) => {
-                self.reading = None;
-                self.further = false;
-                self.mirror.page(from, records);
+            } => {
+                if let Some(view) = self.views().find(|view| view.session == session) {
+                    view.page(tag, from, records);
+                }
+            }
+
+            Down::Created { tag, session } if self.creating == Some(tag) => {
+                self.creating = None;
+                self.show(&session);
+            }
+
+            Down::Failed { tag, error } if self.creating == Some(tag) => {
+                self.creating = None;
+                self.tell(format!("no new session: {error}"));
             }
 
             Down::Failed { tag, error } => {
-                if self.reading == Some(tag) {
-                    self.reading = None;
-                    self.further = false;
+                for view in self.views() {
+                    view.settle(tag);
                 }
                 self.tell(error);
             }
 
             Down::Briefs { briefs } => {
-                let beneath = format!("{}/", self.session);
-
                 for brief in briefs {
-                    if brief.id.starts_with(&beneath) {
-                        self.children.insert(brief.id.clone(), brief);
-                    }
+                    self.briefs.insert(brief.id.clone(), brief);
                 }
+                self.relist();
             }
 
             _ => {}
         }
     }
 
-    fn event(&mut self, event: Event, now_ms: u64) {
-        if let Event::Refused { client, key, error } = &event
-            && *client == self.client
-        {
-            self.refused(*key, error);
-        }
-
-        if matches!(event, Event::Head { .. }) {
-            self.subscribing = false;
-        }
-        if matches!(event, Event::Head { .. } | Event::Status(_)) {
-            self.status_ms = now_ms;
-        }
-
-        // The session went back: the prompt that stood there is the
-        // person's to send again, unless they have begun another.
-        let rewound = matches!(&event, Event::Record { record, .. }
-            if matches!(**record, Record::Rewind { .. }));
-        if rewound && let Some((_, draft)) = self.rewinding.take() {
-            self.restore(draft);
-        }
-
-        self.mirror.apply(event);
-
-        // A later call may bear the same name: only the question still
-        // standing is the one answered or put off, and nothing more can be
-        // said to one that is gone.
-        if self.mirror.question.is_none() {
-            self.answered = None;
-            self.deferred = None;
-            self.menus
-                .retain(|stage| stage.text != Some(Action::Explain));
-        }
+    /// Every session held, the one on screen first.
+    fn views(&mut self) -> impl Iterator<Item = &mut View> {
+        std::iter::once(&mut self.view).chain(self.hidden.values_mut())
     }
 
-    /// The session did not take what was sent under `key`. A prompt comes
-    /// back to the person.
-    fn refused(&mut self, key: u64, error: &str) {
-        self.rewinding.take_if(|(asked, _)| *asked == key);
-
-        match self.sent.take_if(|(sent, _)| *sent == key) {
-            Some((_, text)) => {
-                self.tell(format!("not sent: {error}"));
-                self.restore(text);
-            }
-            None => self.tell(format!("not done: {error}")),
-        }
-    }
-
-    /// Gives a prompt back to the draft, unless another was begun.
-    fn restore(&mut self, text: String) {
-        if self.composer.is_empty() && self.composer.set(text).is_ok() {
-            self.base = Focus::Composer;
-        }
-    }
-
-    /// Asks the owner for what the mirror lacks, one request at a time.
+    /// Asks the owner for what the mirrors lack.
     fn want(&mut self, intents: &mut Vec<Intent>) {
         if self.lost {
             return;
         }
 
-        match self.mirror.want(self.further) {
-            Some(Want::Subscribe) if !self.subscribing => {
-                self.subscribing = true;
-                intents.push(Intent::Send(Up::Subscribe {
-                    session: self.session.clone(),
-                }));
-            }
-
-            Some(Want::Read { from, limit }) if self.reading.is_none() => {
-                self.tag += 1;
-                self.reading = Some(self.tag);
-                intents.push(Intent::Send(Up::Read {
-                    tag: self.tag,
-                    session: self.session.clone(),
-                    from,
-                    limit,
-                }));
-            }
-
-            _ => {}
+        for view in std::iter::once(&mut self.view).chain(self.hidden.values_mut()) {
+            view.want(&mut self.tag, intents);
         }
     }
 
     /// What stands on the draft's border: the session at the left; at the
     /// right its model, or the keys that answer a question.
     fn badges(&self) -> (Line, Line) {
-        let glance = &self.mirror.glance;
-        let name = glance.name.as_deref().unwrap_or(&self.session);
-        let left = Line::new(Style::Secondary, &format!("─ {name} "));
+        let glance = &self.view.mirror.glance;
+        let left = self.place();
 
         let right = match self.focus() {
             Focus::Question => {
@@ -531,11 +486,11 @@ impl App {
             }
 
             // A question put off: how to come back to it.
-            _ if self.question().is_some() => {
+            _ if self.view.question().is_some() => {
                 let keys = COMMANDS
                     .iter()
                     .find(|command| command.action == Action::Waiting(Way::On))
-                    .map(|command| self.keymap.keys(command, self.base))
+                    .map(|command| self.keymap.keys(command, self.view.base))
                     .unwrap_or_default();
 
                 match keys.first() {
@@ -563,24 +518,11 @@ impl App {
 
     /// How the sessions beneath this one stand, in one line.
     fn standing(&self, width: usize) -> Option<Line> {
-        let beneath = self.session.len() + 1;
+        let beneath = format!("{}/", self.view.session);
 
-        let each: Vec<String> = (self.children.values())
-            .map(|brief| {
-                let state = match (&brief.fault, brief.phase, &brief.ended) {
-                    (Some(_), _, _) => "failed",
-                    (None, Some(phase), _) => phase.label(),
-                    (None, None, Some(ended)) => match ended.outcome {
-                        Outcome::Completed => "done",
-                        Outcome::ApprovalRequired => "needs approval",
-                        Outcome::Cancelled => "stopped",
-                        Outcome::Failed => "failed",
-                    },
-                    (None, None, None) => "idle",
-                };
-
-                format!("{} {state}", &brief.id[beneath..])
-            })
+        let each: Vec<String> = (self.briefs.values())
+            .filter(|brief| brief.id.starts_with(&beneath))
+            .map(|brief| format!("{} {}", &brief.id[beneath.len()..], sessions::state(brief)))
             .collect();
 
         if each.is_empty() {

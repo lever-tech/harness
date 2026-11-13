@@ -59,6 +59,12 @@ impl Brief {
         self.id.rsplit_once('/').map(|(parent, _)| parent)
     }
 
+    /// Where it stands in the list: by what needs the person, then by how
+    /// lately it was active.
+    pub fn rank(&self) -> (Attention, Reverse<u64>) {
+        (self.attention(), Reverse(self.active_ms))
+    }
+
     /// A child's turns end for its parent, which is told by its `wait`: of
     /// a child, only a question is the person's.
     pub fn attention(&self) -> Attention {
@@ -90,10 +96,7 @@ impl Brief {
 /// The order of the list: what needs the person, then what runs, then the
 /// rest; within each, the most recently active first.
 pub fn order(briefs: &mut [Brief]) {
-    briefs.sort_by(|a, b| {
-        let key = |brief: &Brief| (brief.attention(), Reverse(brief.active_ms));
-        key(a).cmp(&key(b)).then_with(|| a.id.cmp(&b.id))
-    });
+    briefs.sort_by(|a, b| a.rank().cmp(&b.rank()).then_with(|| a.id.cmp(&b.id)));
 }
 
 #[cfg(test)]

@@ -15,16 +15,25 @@ use lh_session::{
     roster::Brief,
 };
 use lh_view::{
-    app::{App, Intent, Occurrence},
+    app::{App, Intent, Occurrence, Origin},
     command::Focus,
     page::lines::Env,
 };
 use std::sync::Arc;
 
 const ME: &str = "00000000000000aa";
+const DAY_MS: u64 = 86_400_000;
+
+fn origin() -> Origin {
+    Origin {
+        directory: "/work".into(),
+        auto: false,
+        started_unix_ms: 10 * DAY_MS,
+    }
+}
 
 fn app() -> App {
-    App::new("root".into(), ME.into(), Env::default(), 60, 18).unwrap()
+    App::new("root".into(), ME.into(), origin(), Env::default(), 60, 18).unwrap()
 }
 
 fn event(event: Event) -> Occurrence {
@@ -730,3 +739,6 @@ mod folding;
 
 /// Feedback expires on the same clock the surface uses to paint.
 mod notices;
+
+/// One screen shows one session, and the others stay as they were left.
+mod sessions;

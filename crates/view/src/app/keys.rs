@@ -54,11 +54,13 @@ impl App {
             Press::Miss => match self.focus() {
                 // A command is typed as `/name`: on an empty draft the
                 // slash opens the palette.
-                Focus::Composer if key == Key::new(Code::Char('/')) && self.composer.is_empty() => {
+                Focus::Composer
+                    if key == Key::new(Code::Char('/')) && self.view.composer.is_empty() =>
+                {
                     self.menus.push(self.palette());
                 }
                 Focus::Composer => {
-                    self.composer.key(key);
+                    self.view.composer.key(key);
                     self.full();
                 }
                 Focus::Menu => self.typed(key, intents),
@@ -71,33 +73,33 @@ impl App {
     pub(super) fn act(&mut self, action: Action, intents: &mut Vec<Intent>) {
         match action {
             Action::Send => {
-                if self.composer.is_empty() {
+                if self.view.composer.is_empty() {
                     return;
                 }
 
-                let text = self.composer.take();
+                let text = self.view.composer.take();
                 self.key += 1;
-                self.sent = Some((self.key, text.clone()));
-                self.outline.follow();
+                self.view.sent = Some((self.key, text.clone()));
+                self.view.outline.follow();
 
                 intents.push(Intent::Send(Up::Prompt {
-                    session: self.session.clone(),
+                    session: self.view.session.clone(),
                     key: self.key,
                     text,
                 }));
             }
 
             Action::Newline => {
-                self.composer.key(Key::new(Code::Enter));
+                self.view.composer.key(Key::new(Code::Enter));
                 self.full();
             }
 
             Action::Stop => {
-                if self.focus() == Focus::Composer && !self.composer.is_empty() {
-                    self.composer.take();
-                } else if self.mirror.status.is_some() {
+                if self.focus() == Focus::Composer && !self.view.composer.is_empty() {
+                    self.view.composer.take();
+                } else if self.view.mirror.status.is_some() {
                     intents.push(Intent::Send(Up::Stop {
-                        session: self.session.clone(),
+                        session: self.view.session.clone(),
                     }));
                 } else {
                     self.tell("ctrl+c again leaves; the session goes on".into());
@@ -107,7 +109,7 @@ impl App {
 
             Action::Quit => intents.push(Intent::Quit),
 
-            Action::Focus(focus) => self.base = focus,
+            Action::Focus(focus) => self.view.base = focus,
 
             Action::Palette => self.menus.push(self.palette()),
             Action::Help => self.menus.push(self.help()),
@@ -125,34 +127,36 @@ impl App {
 
             Action::Step(step) => {
                 // Stepping back at the top asks for what is before it.
-                self.further |= matches!(step, Step::Up | Step::First) && self.outline.top() == 0;
+                self.view.further |=
+                    matches!(step, Step::Up | Step::First) && self.view.outline.top() == 0;
 
-                self.outline.step(step);
+                self.view.outline.step(step);
                 if step == Step::Last {
-                    self.outline.follow();
+                    self.view.outline.follow();
                 }
             }
 
             Action::Scroll(scroll) => {
                 let (lines, way) = match scroll {
                     Scroll::Line(way) => (1, way),
-                    Scroll::Half(way) => ((self.rows / 2).max(1), way),
-                    Scroll::Page(way) => (self.rows.max(1), way),
+                    Scroll::Half(way) => ((self.view.rows / 2).max(1), way),
+                    Scroll::Page(way) => (self.view.rows.max(1), way),
                 };
                 let lines = isize::try_from(lines).unwrap_or(isize::MAX);
 
                 match way {
-                    Way::On => self.outline.scroll(lines),
+                    Way::On => self.view.outline.scroll(lines),
                     Way::Back => {
-                        self.further |= self.outline.top() == 0;
-                        self.outline.scroll(-lines);
+                        self.view.further |= self.view.outline.top() == 0;
+                        self.view.outline.scroll(-lines);
                     }
                 }
             }
 
             Action::Prompt(way) => {
-                let nodes = self.mirror.history().nodes();
+                let nodes = self.view.mirror.history().nodes();
                 let blocks: Vec<_> = self
+                    .view
                     .outline
                     .rows()
                     .iter()
@@ -161,7 +165,7 @@ impl App {
                     .collect();
                 let at = blocks
                     .iter()
-                    .position(|key| Some(*key) == self.outline.cursor());
+                    .position(|key| Some(*key) == self.view.outline.cursor());
                 let prompt = |key: &&page::Key| match key {
                     page::Key::Node(id) => matches!(
                         menus::find(nodes, *id).map(|node| &node.kind),
@@ -178,9 +182,9 @@ impl App {
                 };
 
                 if let Some(key) = to {
-                    self.outline.go(*key);
+                    self.view.outline.go(*key);
                 } else if way == Way::Back {
-                    self.further = true;
+                    self.view.further = true;
                 }
             }
 
@@ -192,27 +196,29 @@ impl App {
             }
             Action::Close => {
                 if !self.fold(Some(Glyph::Open)) {
-                    self.outline.step(Step::Out);
+                    self.view.outline.step(Step::Out);
                 }
             }
 
             Action::FoldAll | Action::UnfoldAll => {
-                let blocks = page::blocks(&self.mirror);
-                self.outline.fold_all(&blocks, action == Action::UnfoldAll);
+                let blocks = page::blocks(&self.view.mirror);
+                self.view
+                    .outline
+                    .fold_all(&blocks, action == Action::UnfoldAll);
             }
 
             Action::Allow => self.answer(Approval::AllowOnce, None, intents),
             Action::Deny => self.answer(Approval::Deny, None, intents),
-            Action::Later => self.deferred = self.question().map(str::to_owned),
+            Action::Later => self.view.deferred = self.view.question().map(str::to_owned),
 
-            // This session is the first that needs the person: a question
-            // put off is come back to as any other session's would be.
-            Action::Waiting(_) => self.deferred = None,
+            Action::Sessions => self.menus.push(self.sessions()),
+            Action::Before => self.before(),
+            Action::Waiting(way) => self.waiting(way),
 
             // These say what they need in the menu, and run from there. A
             // rewind that is offered no menu has no point to go back to.
             Action::Rewind => self.tell("there is no prompt to go back to yet".into()),
-            Action::Compact | Action::Name | Action::Effort | Action::Explain => {}
+            Action::Compact | Action::Name | Action::Effort | Action::Explain | Action::New => {}
         }
     }
 }

@@ -90,6 +90,24 @@ impl<T> Menu<T> {
         }
     }
 
+    /// Lists `items` instead, under the query as it is typed. The cursor
+    /// stays on the item that is the `same` as the one it was on, if that
+    /// is still listed.
+    pub fn relist(&mut self, items: Vec<Item<T>>, same: impl Fn(&T, &T) -> bool) {
+        let old = std::mem::replace(&mut self.items, items);
+        let was = self.left.get(self.at).map(|item| &old[*item].value);
+        let (at, top) = (self.at, self.top);
+
+        self.filter();
+
+        let now = was.and_then(|was| {
+            let mut left = self.left.iter();
+            left.position(|item| same(&self.items[*item].value, was))
+        });
+        self.at = now.unwrap_or(at.min(self.left.len().saturating_sub(1)));
+        self.top = top;
+    }
+
     /// Moves the cursor by one, and stops at either end.
     pub fn step(&mut self, way: Way) {
         self.at = match way {

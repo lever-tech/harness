@@ -56,6 +56,12 @@ pub enum Action {
     Name,
     Effort,
 
+    // The sessions.
+    Sessions,
+    /// A new session, of the profile typed.
+    New,
+    /// The session shown before this one.
+    Before,
     /// The next or previous session that needs the person.
     Waiting(Way),
 
@@ -172,6 +178,28 @@ pub static COMMANDS: &[Command] = &[
         Action::Effort,
         Argument::Effort,
         &[],
+    ),
+    // The sessions.
+    named(
+        "sessions",
+        "every session, those that need you first",
+        Action::Sessions,
+        Argument::None,
+        &[(C, "ctrl+s"), (H, "ctrl+s"), (H, "g s")],
+    ),
+    named(
+        "new",
+        "a new session, of a profile if one is given",
+        Action::New,
+        Argument::Text,
+        &[],
+    ),
+    named(
+        "before",
+        "the session shown before this one",
+        Action::Before,
+        Argument::None,
+        &[(C, "ctrl+o"), (H, "ctrl+o")],
     ),
     key(
         "the next session that needs you",
