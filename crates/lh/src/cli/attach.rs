@@ -7,7 +7,7 @@
 use super::{Invocation, config_path};
 use lh_core::error::{Error, Fact, Result};
 use lh_daemon::client::{self, Connection, Launch};
-use lh_host::config;
+use lh_host::{clock::Clock, config};
 use lh_session::protocol::{Down, Up};
 use lh_terminal::{Input, Terminal};
 use lh_view::{
@@ -20,7 +20,7 @@ use std::{
     os::fd::AsRawFd,
     path::PathBuf,
     sync::mpsc::TryRecvError,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 /// The tag of the one request made before the view makes its own.
@@ -56,8 +56,9 @@ pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u
         .map_err(|fault| Error::new("Keymap").with(Fact::Reason(format!("{fault:?}"))))?;
 
     // The view's clock: only differences of it are ever shown.
-    let started = Instant::now();
-    let now = || u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let clock = Clock::from_env();
+    let started = clock.now();
+    let now = || u64::try_from(clock.since(started).as_millis()).unwrap_or(u64::MAX);
 
     let mut connection = Some(connection);
     let mut intents = VecDeque::from(app.open());
