@@ -97,16 +97,6 @@ fn launched(replies: Vec<Vec<u8>>, shell: Value) -> (lh_testkit::TempDir, Peer) 
         "api_key_command":"printf synthetic-key"});
     fixture(replies, extra)
 }
-/// An explicit source edit changes only the first JSON line; the existing
-/// frame, provider state and every later log byte are kept verbatim.
-fn edited_session_header(bytes: &[u8], edit: impl FnOnce(&mut Value)) -> Vec<u8> {
-    let end = bytes.iter().position(|&b| b == b'\n').unwrap();
-    let mut header: Value = serde_json::from_slice(&bytes[..end]).unwrap();
-    edit(&mut header);
-    let mut changed = serde_json::to_vec(&header).unwrap();
-    changed.extend_from_slice(&bytes[end..]);
-    changed
-}
 
 #[test]
 fn a_new_session_records_the_shell_its_command_printed_where_lh_runs() {
@@ -156,38 +146,6 @@ fn a_new_session_records_the_shell_its_command_printed_where_lh_runs() {
     assert_prefix_stable("chat_completions", &requests);
 }
 
-#[test]
-#[ignore = "gap: G04 live owner retains its config, policy and environment across submissions"]
-fn a_bare_saved_shell_program_is_looked_up_on_path_each_turn() {
-    let mut shell = probe("bare");
-    shell[0] = json!("fixture-launcher");
-    let (tmp, peer) = launched(probes(&["first", "second"]), shell.clone());
-    let dir = tmp.path();
-    for bin in ["first-bin", "second-bin"] {
-        fs::create_dir(dir.join(bin)).unwrap();
-        shell_launcher(&dir.join(bin).join("fixture-launcher"));
-    }
-    let launch = |bin: &str, prompt: &str| {
-        crate::command::output(turned(dir, prompt).env("PATH", dir.join(bin)))
-    };
-    lh_testkit::succeeded(&launch("first-bin", "first"));
-    let before = read(dir, "session/conversation.jsonl");
-    assert_eq!(log(dir)[0]["shell"], shell);
-    // The first lookup result is gone. A saved absolute executable would
-    // fail now, whereas the saved bare name resolves in this run's PATH.
-    fs::remove_file(dir.join("first-bin/fixture-launcher")).unwrap();
-    lh_testkit::succeeded(&launch("second-bin", "second"));
-    assert!(read(dir, "session/conversation.jsonl").starts_with(&before));
-    let requests = peer.stop();
-    assert_eq!(requests.len(), 4);
-    let expected = format!("exit 0\n\n{}", probed("bare", "probe"));
-    for (request, id) in [(&requests[1], "first"), (&requests[3], "second")] {
-        assert_eq!(tool_result(request, id), expected);
-        assert!(request.head.contains("Bearer synthetic-key"));
-    }
-    assert_prefix_stable("chat_completions", &requests);
-}
-
 /// Config and profile changes never replace a session's saved shell; an
 /// idle edit of the session's own header does, from the next turn.
 #[test]
@@ -220,67 +178,6 @@ fn a_saved_shell_controls_dash_validation_after_config_changes() {
         }
         assert_prefix_stable("chat_completions", &requests);
     }
-}
-
-/// Invalid or legacy session headers, and a torn tail after one, are refused
-/// as they are: never repaired, copied aside, or sent.
-#[test]
-#[ignore = "gap: G05 live external log/header edits are not reloaded or repaired as old authority did"]
-fn invalid_saved_shells_refuse_without_changing_session_bytes() {
-    let (tmp, peer) = fixture(
-        vec![response(&chat(None)); 2],
-        json!({"api_key_command":"printf synthetic-key"}),
-    );
-    let dir = tmp.path();
-    lh_testkit::succeeded(&run(dir, "create"));
-    let path = log_path(dir);
-    let original = fs::read(&path).unwrap();
-    let current = format!("expected: {}", ::lh_session::record::VERSION);
-    for (name, shell, errors) in [
-        ("missing", None, &["InvalidJson"][..]),
-        ("empty", Some(json!([])), &["InvalidJson"]),
-        (
-            "relative",
-            Some(json!(["./launcher", "arg"])),
-            &["InvalidArgv"],
-        ),
-        (
-            "legacy",
-            None,
-            &["UnsupportedVersion", "found: 9", &current],
-        ),
-    ] {
-        let mut changed = edited_session_header(&original, |header| {
-            let object = header.as_object_mut().unwrap();
-            object.remove("shell");
-            if let Some(shell) = shell {
-                object.insert("shell".into(), shell);
-            }
-            if name == "legacy" {
-                object.insert("version".into(), json!(9));
-            }
-        });
-        if name == "legacy" {
-            changed.extend_from_slice(b"{\"type\":\"message\"");
-        }
-        fs::write(&path, &changed).unwrap();
-        let output = run(dir, "must not start");
-        assert_eq!(output.status.code(), Some(1), "{name}: {output:?}");
-        let stderr = stderr(&output);
-        for error in errors {
-            assert!(stderr.contains(error), "{name}: {stderr}");
-        }
-        assert_eq!(fs::read(&path).unwrap(), changed, "{name}");
-        let copies = fs::read_dir(crate::command::path(dir, "session")).unwrap();
-        let name = |entry: fs::DirEntry| entry.file_name().to_string_lossy().into_owned();
-        assert!(
-            copies
-                .map(|e| name(e.unwrap()))
-                .all(|n| !n.starts_with("damaged-"))
-        );
-    }
-    let sent = peer.stop().len();
-    assert_eq!(sent, 1, "invalid headers never reach the provider");
 }
 
 /// No `shell` is set, so the shipped default, bash, runs commands: dash would

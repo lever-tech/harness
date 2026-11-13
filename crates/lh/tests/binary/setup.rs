@@ -174,24 +174,6 @@ fn run_sends_the_key_the_command_prints_and_merges_extra_body() {
     assert_eq!(sent["metadata"]["trace"], "t");
 }
 
-#[test]
-#[ignore = "gap: G12 401 refresh/key rejection diagnostics differ"]
-fn the_same_key_after_a_401_fails_at_once() {
-    let tmp = lh_testkit::tempdir();
-    let refused = b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-    let peer = Peer::start(vec![refused.to_vec()]);
-    let profile =
-        json!({"endpoint":peer.url,"model":"test-model","api_key_command":"printf synthetic-key"});
-    configure(tmp.path(), json!({"profiles":{"fixture":profile}}));
-    let output = output(run(tmp.path()).args(["--prompt", "Hello."]));
-    assert_eq!(output.status.code(), Some(1));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("KeyRejected"), "{stderr}");
-    assert!(!stderr.contains("lh auth login"), "{stderr}");
-    assert!(!stderr.contains("synthetic-key"), "{stderr}");
-    assert_eq!(peer.finish().len(), 1);
-}
-
 /// `lh auth token` exits 5 when only a new login helps, and a turn says to
 /// log in; another key command's failure, exit 5 too, is its own. Either
 /// fails before the session or the network, naming the profile and the

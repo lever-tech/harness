@@ -75,7 +75,7 @@ fn a_text_run_prints_only_the_final_reply() {
 }
 
 #[test]
-#[ignore = "gap: G13 credential failure occurs after session creation, without old local config hints"]
+#[ignore = "X38: missing configuration remediation"]
 fn a_run_without_config_uses_the_default_one_or_says_how_to_make_it() {
     let tmp = lh_testkit::tempdir();
     let dir = tmp.path();

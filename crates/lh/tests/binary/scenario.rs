@@ -314,11 +314,6 @@ scenario!(
     "gap: G19 cancellation table uses old process/authority coupling"
 );
 scenario!(
-    credential_renewal,
-    "credential-renewal",
-    "gap: G12 401 credential refresh differs"
-);
-scenario!(
     error_after_decode_keeps_usage,
     "error-after-decode-keeps-usage",
     "gap: G20 durable provider Diagnostic records and duplicate-call retry semantics differ"

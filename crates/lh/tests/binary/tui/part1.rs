@@ -7,7 +7,6 @@ use std::{
     os::unix::{ffi::OsStrExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Stdio},
-    time::Duration,
 };
 
 pub(super) struct Pty {
@@ -158,12 +157,7 @@ impl Pty {
             .map_or(0, |(at, _)| at);
         &self.output[at..]
     }
-    fn click_row(&mut self, text: &str) {
-        let shown = self.shown();
-        let row = shown.lines().position(|row| row.contains(text));
-        let row = row.unwrap_or_else(|| panic!("no row {text:?}: {shown:?}"));
-        self.send(format!("\x1b[<0;2;{}M", row + 1).as_bytes());
-    }
+
     pub(super) fn shown(&mut self) -> String {
         self.read();
         self.screen.text()

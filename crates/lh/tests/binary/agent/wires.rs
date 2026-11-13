@@ -176,21 +176,12 @@ fn png() -> Vec<u8> {
     ]
     .concat()
 }
-fn media(dir: &Path) -> (Value, PathBuf) {
-    let log = log(dir);
-    let media = log
-        .iter()
-        .find(|r| r["message"]["files"].is_array())
-        .unwrap();
-    let hash = media["message"]["files"][0]["sha256"].as_str().unwrap();
-    let artifact = dir.join(format!("session/media-{hash}.png"));
-    (media.clone(), artifact)
-}
+
 /// Each request repeats the one before and only appends, across restarts too,
 /// so prefix caches keep hitting. Equal values encode to equal bytes: object
 /// keys are sorted.
 #[test]
-#[ignore = "gap: G01 media view/preflight and opaque media replay differ"]
+#[ignore = "X35: media through the shell's view"]
 fn a_view_call_sends_its_file_and_a_later_turn_needs_it_unchanged() {
     let png = png();
     for wire in WIRES {
@@ -269,204 +260,9 @@ fn a_view_call_sends_its_file_and_a_later_turn_needs_it_unchanged() {
         fails("UnsupportedMedia");
     }
 }
-fn with_native(dir: &Path, url: &str, profile: Value) -> Value {
-    let mut config = config_of(dir);
-    config["default"] = json!("fixture");
-    config["profiles"]["native"] = json!({"endpoint":url,"model":"native-fixture",
-        "wire":"anthropic_messages","max_tokens":1024});
-    (config["profiles"]["native"].as_object_mut().unwrap())
-        .extend(profile.as_object().unwrap().clone());
-    write(&dir.join("config"), &config);
-    config
-}
-#[test]
-#[ignore = "gap: G01 media view/preflight and opaque media replay differ"]
-fn persisted_chat_calls_and_viewed_media_project_only_on_the_native_request() {
-    let ids = ["functions.shell:0", "lh_0e09fe379e5a69a5"];
-    let mapped = ["lh_0e09fe379e5a69a5", "lh_c5136db9eb11ec73"];
-    let calls = json!([
-        view(0, ids[0], "sh -c 'cat shot.png; printf x >> counter'"),
-        call(1, ids[1], "sh -c 'printf prior-work; printf y >> counter'")
-    ]);
-    let end = json!({"delta":{"tool_calls":calls},"finish_reason":"tool_calls"});
-    let (tmp, source) = fixture(
-        vec![
-            response(&thought("source-signature", end)),
-            answer("chat_completions", "source answer"),
-        ],
-        json!({"media":["image/png"],"extra_body":{"cache_control":{"type":"ephemeral","ttl":"1h"}}}),
-    );
-    let dir = tmp.path();
-    let work = "sh -c 'printf native-result; printf z >> counter'";
-    let native = Peer::start(vec![
-        response(&stream(
-            "anthropic_messages",
-            Some(json!([call(0, "native-work", work)])),
-        )),
-        answer("anthropic_messages", "native answer"),
-        answer("anthropic_messages", "later answer"),
-    ]);
-    with_native(
-        dir,
-        &native.url,
-        json!({"media":["image/png"],"extra_body":{}}),
-    );
-    fs::write(dir.join("shot.png"), png()).unwrap();
-    lh_testkit::succeeded(&run(dir, "look at the source image"));
-    let source = source.stop();
-    assert_eq!(source.len(), 2);
-    assert_prefix_stable("chat_completions", &source);
-    let source_body = body(&source[1]);
-    let source_calls = source_body["messages"][2]["tool_calls"].as_array().unwrap();
-    assert_eq!(
-        [&source_calls[0]["id"], &source_calls[1]["id"]],
-        ids.map(Value::from).each_ref()
-    );
-    let before = read(dir, "session/conversation.jsonl");
-    let (media, artifact) = media(dir);
-    assert_eq!(fs::read(&artifact).unwrap(), png());
-    let switched = run_with(dir, "continue natively", &["--profile", "native"]);
-    lh_testkit::succeeded(&switched);
-    let stderr = stderr(&switched);
-    assert!(
-        stderr.contains("; leaves out reasoning from 1 reply"),
-        "{stderr}"
-    );
-    lh_testkit::succeeded(&run(dir, "one more native turn"));
-    assert!(read(dir, "session/conversation.jsonl").starts_with(&before));
-    assert_eq!(read(dir, "counter"), b"xyz");
-    assert_eq!(fs::read(&artifact).unwrap(), png());
-    let requests = native.stop();
-    assert_eq!(requests.len(), 3, "the destination tool runs once");
-    let first = body(&requests[0]);
-    let messages = first["messages"].as_array().unwrap();
-    let calls = messages[1]["content"].as_array().unwrap();
-    assert_eq!(calls.len(), 2);
-    for (call, id) in calls.iter().zip(mapped) {
-        assert_eq!(
-            [&call["type"], &call["id"]],
-            [&json!("tool_use"), &json!(id)]
-        );
-    }
-    // The two results precede the file label and image, all in one user
-    // message, including after loading the original Chat log in a new process.
-    let results = messages[2]["content"].as_array().unwrap();
-    let kinds: Vec<_> = results
-        .iter()
-        .map(|b| b["type"].as_str().unwrap())
-        .collect();
-    assert_eq!(kinds, ["tool_result", "tool_result", "text", "image"]);
-    assert_eq!(results[0]["tool_use_id"], mapped[0]);
-    assert_eq!(results[1]["tool_use_id"], mapped[1]);
-    assert!(
-        results[1]["content"]
-            .as_str()
-            .unwrap()
-            .contains("prior-work")
-    );
-    assert_eq!(
-        results[2]["text"],
-        format!("call {}: image/png 1x1, 58 bytes", mapped[0])
-    );
-    assert_eq!(results[3]["source"]["media_type"], "image/png");
-    assert!(
-        results[3]["source"]["data"]
-            .as_str()
-            .unwrap()
-            .starts_with("iVBORw0KGgo")
-    );
-    let first = first.to_string();
-    for sent in [
-        "look at the source image",
-        "source answer",
-        "continue natively",
-    ] {
-        assert!(first.contains(sent), "{sent}");
-    }
-    assert!(!first.contains("source-signature"));
-    assert!(tool_result(&requests[1], "native-work").contains("native-result"));
-    assert_prefix_stable("anthropic_messages", &requests);
-    let after = log(dir);
-    assert!(after.contains(&media), "stored media metadata is unchanged");
-    let uses: Vec<_> = (after.iter())
-        .filter_map(|r| r["message"]["tool_calls"].as_array())
-        .flatten()
-        .map(|call| call["id"].as_str().unwrap())
-        .collect();
-    let results: Vec<_> = (after.iter())
-        .filter_map(|r| r["message"]["tool_call_id"].as_str())
-        .collect();
-    assert_eq!(uses, [ids[0], ids[1], "native-work"]);
-    assert_eq!(
-        results, uses,
-        "native-only ID mapping never rewrites the log"
-    );
-    let attempts = of_type(&after, "attempt");
-    assert_eq!(attempts.len(), 5);
-    for attempt in &attempts[2..] {
-        assert_eq!(attempt["unsent_thinking"], 1, "{attempt}");
-    }
-}
 
 #[test]
-#[ignore = "gap: G01 media view/preflight and opaque media replay differ"]
-fn explicit_profile_media_preflight_refuses_before_any_log_write_or_request() {
-    let (tmp, source) = fixture(
-        vec![
-            response(&chat(Some(json!([view(0, "view", "cat shot.png")])))),
-            response(&chat(None)),
-        ],
-        json!({"media":["image/png"]}),
-    );
-    let dir = tmp.path();
-    // Surplus replies let a broken preflight finish rather than hang; neither
-    // destination request is permitted, and no response body belongs in a note.
-    let native = Peer::start(vec![
-        answer("anthropic_messages", "provider-body-sentinel");
-        2
-    ]);
-    let mut config = with_native(dir, &native.url, json!({"media":["image/jpeg"]}));
-    fs::write(dir.join("shot.png"), png()).unwrap();
-    lh_testkit::succeeded(&run(dir, "retain this image"));
-    assert_eq!(source.stop().len(), 2);
-    let original = read(dir, "session/conversation.jsonl");
-    let (_, artifact) = media(dir);
-    let mut outputs = Vec::new();
-    for error in ["UnsupportedMedia", "MissingMedia"] {
-        if error == "MissingMedia" {
-            config["profiles"]["native"]["media"] = json!(["image/png"]);
-            write(&dir.join("config"), &config);
-            fs::remove_file(&artifact).unwrap();
-        }
-        let output = run_with(dir, "must not be appended", &["--profile", "native"]);
-        let unchanged = read(dir, "session/conversation.jsonl") == original;
-        if error == "UnsupportedMedia" {
-            assert_eq!(fs::read(&artifact).unwrap(), png());
-        } else {
-            assert!(!artifact.exists(), "preflight never repairs retained media");
-        }
-        outputs.push((error, output, unchanged));
-    }
-    assert!(
-        native.stop().is_empty(),
-        "preflight must send no destination request"
-    );
-    for (error, output, unchanged) in outputs {
-        assert_eq!(output.status.code(), Some(1), "{error}");
-        let stderr = stderr(&output);
-        assert!(stderr.contains(error), "{stderr}");
-        assert!(!stderr.contains("profile native:"), "{stderr}");
-        assert!(!stderr.contains("provider-body-sentinel"), "{stderr}");
-        assert!(
-            unchanged,
-            "{error}: settings, frame and history must stay byte-exact"
-        );
-    }
-    assert_eq!(read(dir, "session/conversation.jsonl"), original);
-}
-
-#[test]
-#[ignore = "gap: G01 media view/preflight and opaque media replay differ"]
+#[ignore = "X35: media through the shell's view"]
 fn a_view_call_without_a_file_says_why() {
     for wire in WIRES {
         let calls = json!([

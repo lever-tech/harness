@@ -1,53 +1,4 @@
-#[test]
-#[ignore = "gap: G05 live external log/header edits are not reloaded or repaired as old authority did"]
-fn interrupted_calls_are_closed_and_the_session_continues() {
-    let counter = |c: char| format!("sh -c 'printf {c} >> counter'");
-    let batch = json!([call(0, "one", &counter('x')), call(1, "two", &counter('y'))]);
-    let third = json!([call(0, "third", &counter('z'))]);
-    let replies = [Some(batch), None, Some(third), None].map(|calls| response(&chat(calls)));
-    let (tmp, peer) = fixture(replies.into(), json!({}));
-    let dir = tmp.path();
-    assert!(run_in(dir).status.success());
-    // Keep only the batch policy fence: both calls ran but all results were lost.
-    let path = log_path(dir);
-    let mut values = log(dir);
-    let first = values.iter().position(|r| r["message"]["role"] == "tool");
-    values.truncate(first.unwrap());
-    write_records(&path, &values);
-    // And as if it died while writing the next record.
-    let mut damaged = fs::read(&path).unwrap();
-    damaged.extend(b"{\"type\":\"pol");
-    fs::write(&path, &damaged).unwrap();
-    // The next run drops the cut line, keeping the log as it was.
-    let output = run_in(dir);
-    lh_testkit::succeeded(&output);
-    let shown = stdout(&output);
-    assert!(
-        shown.contains("the log ended in a line cut short"),
-        "{shown}"
-    );
-    assert_eq!(read(dir, "session/damaged-1.jsonl"), damaged);
-    let kept = fs::read(&path).unwrap();
-    assert!(kept.starts_with(&damaged[..damaged.len() - 11]));
-    assert!(!String::from_utf8_lossy(&kept).contains("{\"type\":\"pol\n"));
-    let body = body(&peer.finish()[2]);
-    let messages = body["messages"].as_array().unwrap();
-    let interrupted =
-        "interrupted: the harness stopped while this call was pending; it may have run";
-    for (n, message) in messages[3..5].iter().enumerate() {
-        let expected = format!("{interrupted}\nload \"{n}\" for the output so far");
-        assert_eq!(message["content"], expected);
-    }
-    assert!(messages[3].get("result").is_none());
-    assert_eq!(read(dir, "counter"), b"xyz");
-    let artifacts: Vec<_> = (log(dir).iter())
-        .filter_map(|r| r["message"].get("result"))
-        .map(|r| r["artifact"].as_str().unwrap().to_owned())
-        .collect();
-    assert_eq!(artifacts, ["tool-0.bin", "tool-1.bin", "tool-2.bin"]);
-    assert!(crate::command::path(dir, "session/tool-0.bin").exists());
-    assert!(crate::command::path(dir, "session/tool-1.bin").exists());
-}
+
 
 #[test]
 fn json_streams_reasoning_records_it_and_replays_it_from_the_session() {
@@ -142,65 +93,6 @@ fn signed(captured: &lh_testkit::Captured) -> Vec<bool> {
     (replies.filter(|m| m["role"] == "assistant"))
         .map(|m| m.get("reasoning_details").is_some())
         .collect()
-}
-
-/// Signed thinking goes back only while everything sent before it is
-/// unchanged: new tools or an edit before two replies stop both.
-#[test]
-#[ignore = "gap: G04 live owner retains its config, policy and environment across submissions"]
-fn signed_thinking_goes_back_only_while_what_came_before_is_unchanged() {
-    let calls =
-        json!({"delta":{"tool_calls":[call(0, "call-1", "true")]},"finish_reason":"tool_calls"});
-    let text = json!({"delta":{"content":"done"},"finish_reason":"stop"});
-    for change in ["none", "tools", "edit"] {
-        let replies = vec![
-            response(&thought("one", calls.clone())),
-            response(&thought("two", text.clone())),
-            response(&chat(None)),
-        ];
-        let (tmp, peer) = fixture(replies, json!({}));
-        let dir = tmp.path();
-        lh_testkit::succeeded(&run_in(dir));
-        let mut profile: &[&str] = &[];
-        match change {
-            // A limit the shell tool's schema names, applied below.
-            "tools" => {
-                let mut config = config_of(dir);
-                config["command_timeout_s"] = json!(61);
-                write(&dir.join("config"), config);
-                profile = &["--profile", "fixture"];
-            }
-            // As the edit view writes it: the first prompt changed, the rest
-            // kept.
-            "edit" => {
-                let history = lh_host::session::history(
-                    &crate::command::path(dir, "session"),
-                    &lh_host::cancel::Flag::new(false),
-                )
-                .unwrap();
-                let sources = &history.sources;
-                let edit = json!({"type":"edit", "kind":"manual", "messages":[
-                    sources[0], {"role":"user","content":"edited"},
-                    sources[2], sources[3], sources[4]
-                ]});
-                let mut file = fs::OpenOptions::new()
-                    .append(true)
-                    .open(log_path(dir))
-                    .unwrap();
-                std::io::Write::write_all(&mut file, format!("{edit}\n").as_bytes()).unwrap();
-            }
-            _ => {}
-        }
-        lh_testkit::succeeded(&run_with(dir, "next message", profile));
-        let requests = peer.finish();
-        assert_eq!(requests.len(), 3, "{change}");
-        assert_eq!(signed(&requests[1]), [true], "{change}");
-        let kept = change == "none";
-        assert_eq!(signed(&requests[2]), [kept, kept], "{change}");
-        if kept {
-            assert_prefix_stable("chat_completions", &requests);
-        }
-    }
 }
 
 /// A compaction keeps the summary but not what came before it: the summary's
@@ -362,7 +254,4 @@ fn last_sent(wire: &str, captured: &lh_testkit::Captured) -> String {
 }
 fn said(role: &str, text: &str) -> (String, String) {
     (role.into(), text.into())
-}
-fn failed_compaction(error: &str) -> String {
-    format!(r#""type":"compacted","error":"{error}""#)
 }

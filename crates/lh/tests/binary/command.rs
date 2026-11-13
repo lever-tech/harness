@@ -167,10 +167,6 @@ impl Command {
         self.native.spawn()
     }
 
-    pub(crate) fn output(&mut self) -> io::Result<Output> {
-        Ok(output(self))
-    }
-
     fn remember(&self, output: &Output) {
         let Some(label) = &self.label else {
             return;
@@ -323,12 +319,6 @@ pub(crate) fn stop(root: &Path) {
     ROOTS.with_borrow_mut(|roots| {
         roots.remove(root);
     });
-}
-
-pub(crate) fn stop_runtime(socket: &Path, signal: i32) {
-    let pid = lh_host::socket::runtime_pid(socket).expect("live test daemon");
-    // SAFETY: the same-user owned test socket identifies this process.
-    assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
 }
 
 pub(crate) fn printed(output: &Output) -> Vec<Value> {

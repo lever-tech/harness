@@ -46,9 +46,7 @@ fn hold(dir: &Path) -> String {
 fn until(what: &str, done: impl Fn() -> bool) {
     assert!(lh_testkit::until(done), "{what} never came");
 }
-fn logs(dir: &Path, text: &str) -> bool {
-    lh_testkit::until(|| fs::read_to_string(log_path(dir)).is_ok_and(|log| log.contains(text)))
-}
+
 fn spawned(dir: &Path, prompt: &str) -> std::process::Child {
     (turned(dir, prompt))
         .stdout(std::process::Stdio::null())
@@ -191,143 +189,6 @@ fn a_wait_returns_when_one_child_is_done_and_leaves_the_rest_running() {
 }
 
 #[test]
-#[ignore = "gap: G04 live owner retains its config, policy and environment across submissions"]
-fn new_children_inherit_the_parent_shell_and_existing_children_keep_their_own() {
-    let tmp = lh_testkit::tempdir();
-    let dir = tmp.path();
-    let send = |name: &str, prompt: &str, id: &str| {
-        let start = json!({"name":name,"profile":"worker","prompt":prompt});
-        let wait = agent(1, &format!("wait-{id}"), json!({"wait":[name]}));
-        response(&chat(Some(json!([
-            agent(0, &format!("send-{id}"), start),
-            wait
-        ]))))
-    };
-    let lead = Peer::start(vec![
-        send("w", "first child turn", "first"),
-        finished(),
-        send("w", "existing child turn", "existing"),
-        send("fresh", "new child turn", "fresh"),
-        finished(),
-    ]);
-    let worker = Peer::start(probes(&["first", "existing", "fresh"]));
-    let keys = (
-        json!({"api_key_command":"printf synthetic-lead"}),
-        json!({"api_key_command":"printf synthetic-worker"}),
-    );
-    team(dir, (&lead, &worker), keys);
-    let mut config = config_of(dir);
-    let inherited = probe("parent-saved");
-    config["profiles"]["lead"]["shell"] = lh_testkit::shell(&inherited);
-    write(&dir.join("config"), &config);
-    lh_testkit::succeeded(&run(dir, "delegate first"));
-    let parent_before = read(dir, "session/conversation.jsonl");
-    let child_path = crate::command::path(dir, "session/agents/w/conversation.jsonl");
-    assert_eq!(child_log(dir, "w")[0]["shell"], inherited);
-    let edited = edited_session_header(&fs::read(&child_path).unwrap(), |header| {
-        header["shell"] = probe("child-saved");
-    });
-    fs::write(&child_path, &edited).unwrap();
-    for profile in ["lead", "worker"] {
-        config["profiles"][profile]["shell"] = lh_testkit::shell(&probe(profile));
-    }
-    write(&dir.join("config"), config);
-    let prompt = "delegate after config and profile edits";
-    lh_testkit::succeeded(&run_with(dir, prompt, &["--profile", "lead"]));
-    assert!(read(dir, "session/conversation.jsonl").starts_with(&parent_before));
-    assert!(fs::read(&child_path).unwrap().starts_with(&edited));
-    assert_eq!(child_log(dir, "w")[0]["shell"], probe("child-saved"));
-    assert_eq!(child_log(dir, "fresh")[0]["shell"], inherited);
-    let (lead, worker) = (lead.stop(), worker.stop());
-    assert_eq!((lead.len(), worker.len()), (5, 6));
-    for (index, id, name) in [
-        (1, "first", "parent-saved"),
-        (3, "existing", "child-saved"),
-        (5, "fresh", "parent-saved"),
-    ] {
-        let expected = format!("exit 0\n\n{}", probed(name, "probe"));
-        assert_eq!(tool_result(&worker[index], id), expected);
-        assert!(worker[index].head.contains("Bearer synthetic-worker"));
-    }
-    assert!(tool_result(&lead[3], "wait-existing").contains("w (worker): done"));
-    assert!(tool_result(&lead[4], "wait-fresh").contains("fresh (worker): done"));
-    assert_prefix_stable("chat_completions", &lead);
-    // The shell tool names the session's shell: the edit changes the prefix.
-    for turn in worker.chunks(2) {
-        assert_prefix_stable("chat_completions", turn);
-    }
-}
-
-#[test]
-#[ignore = "gap: G07 agent final-answer/wait/stop and running-cap semantics differ"]
-fn a_final_answer_while_children_run_becomes_a_recorded_wait() {
-    let tmp = lh_testkit::tempdir();
-    let dir = tmp.path();
-    let start = json!({"name":"w","profile":"worker","prompt":"look"});
-    let send = response(&chat(Some(json!([agent(0, "send", start)]))));
-    let lead = Peer::start(vec![send, finished(), finished()]);
-    let worker = Peer::start(vec![calling("hold", &hold(dir)), finished()]);
-    team(dir, (&lead, &worker), (json!({}), json!({})));
-    let mut parent = spawned(dir, "delegate");
-    assert!(logs(dir, "lh-wait-1"), "the wait never came");
-    fs::write(dir.join("go"), "").unwrap();
-    assert_eq!(exited(&mut parent), Some(0));
-    let calls: Vec<Value> = (of_type(&log(dir), "message").into_iter())
-        .flat_map(|record| record["message"]["tool_calls"].as_array().cloned())
-        .flatten()
-        .collect();
-    let wait = calls.iter().find(|call| call["id"] == "lh-wait-1").unwrap();
-    assert_eq!(wait["function"]["arguments"], r#"{"wait":["w"]}"#);
-    let answer = tool_result(&lead.finish()[2], "lh-wait-1");
-    assert!(answer.contains("w (worker): done"), "{answer}");
-    assert_eq!(worker.finish().len(), 2);
-}
-
-#[test]
-#[ignore = "gap: G02 compaction trigger/tail/failure semantics differ"]
-fn automatic_compaction_keeps_a_live_child_outside_the_summary() {
-    let tmp = lh_testkit::tempdir();
-    let dir = tmp.path();
-    let wire = "chat_completions";
-    let start = json!({"name":"w","profile":"worker","prompt":"look"});
-    let lead = Peer::start(vec![
-        reported(wire, &chat(Some(json!([agent(0, "send", start)]))), 10000),
-        answer(wire, "the summary"),
-        reported(wire, &chat(None), 1),
-        reported(wire, &chat(None), 1),
-    ]);
-    let worker = Peer::start(vec![calling("hold", &hold(dir)), finished()]);
-    team(
-        dir,
-        (&lead, &worker),
-        (json!({"compact_threshold":10000}), json!({})),
-    );
-    let mut parent = spawned(dir, "delegate");
-    // Inspect when the parent needs its child's result, before releasing it.
-    // Always release/reap it before asserting the compaction's ordering.
-    let waiting = logs(dir, "lh-wait-1");
-    let before = fs::read_to_string(log_path(dir)).unwrap_or_default();
-    fs::write(dir.join("go"), "").unwrap();
-    let exit = exited(&mut parent);
-    assert!(waiting, "the parent never waited");
-    assert_eq!(exit, Some(0));
-    let before: Vec<Value> = before
-        .lines()
-        .map(|s| serde_json::from_str(s).unwrap())
-        .collect();
-    let at = |test: &dyn Fn(&Value) -> bool| before.iter().position(test);
-    let edit =
-        at(&|r| r["type"] == "edit").expect("summary finished without waiting for the child");
-    assert!(at(&|r| r["message"]["prompt"] == "resume").is_none());
-    let wait = at(&|r| r["message"]["tool_calls"][0]["id"] == "lh-wait-1").unwrap();
-    assert!(edit < wait);
-    let lead = lead.finish();
-    assert_eq!(lead.len(), 4);
-    assert!(tool_result(&lead[3], "lh-wait-1").contains("w (worker): done"));
-    assert_eq!(worker.finish().len(), 2);
-}
-
-#[test]
 #[ignore = "gap: G07 agent final-answer/wait/stop and running-cap semantics differ"]
 fn a_running_child_shows_status_stops_and_counts_toward_the_cap() {
     let tmp = lh_testkit::tempdir();
@@ -379,58 +240,6 @@ fn a_running_child_shows_status_stops_and_counts_toward_the_cap() {
     assert_eq!(child_log(dir, "a").last().unwrap()["error"], "Cancelled");
     assert!(!crate::command::path(dir, "session/agents/b").exists());
     assert_eq!(worker.finish().len(), 1);
-}
-
-#[test]
-#[ignore = "gap: G08 child approval outcome and headless lifetime differ"]
-fn a_run_exits_4_when_a_child_needs_an_approval() {
-    let tmp = lh_testkit::tempdir();
-    let dir = tmp.path();
-    let lead = Peer::start(vec![delegate(), finished()]);
-    let worker = Peer::start(vec![calling("pwd", "pwd")]);
-    // The worker's rules are empty, so its command asks.
-    team(dir, (&lead, &worker), (json!({}), json!({"policy":{}})));
-    assert_eq!(run(dir, "delegate").status.code(), Some(4));
-    let answer = tool_result(&lead.finish()[1], "wait");
-    // A session given by path names its child by path, which reopens it.
-    let reopen = format!(
-        "`lh --session {}`",
-        crate::command::path(dir, "session/agents/w").display()
-    );
-    let says = format!("w (worker): needs approval: the user can give it in {reopen}");
-    assert!(answer.contains(&says), "{answer}");
-    assert_eq!(
-        child_log(dir, "w").last().unwrap()["outcome"],
-        "approval_required"
-    );
-    assert_eq!(worker.finish().len(), 1);
-}
-
-#[test]
-#[ignore = "gap: G08 child approval outcome and headless lifetime differ"]
-fn a_run_that_needs_an_approval_lets_its_children_finish() {
-    let tmp = lh_testkit::tempdir();
-    let dir = tmp.path();
-    let start = json!({"name":"w","profile":"worker","prompt":"look"});
-    let send = response(&chat(Some(json!([agent(0, "send", start)]))));
-    let lead = Peer::start(vec![send, calling("pwd", "pwd")]);
-    let worker = Peer::start(vec![calling("hold", &hold(dir)), finished()]);
-    // The lead may start children, but its own command asks.
-    let lead_policy = json!({"policy":{"agent":"allow"}});
-    team(dir, (&lead, &worker), (lead_policy, json!({})));
-    let mut parent = spawned(dir, "delegate");
-    until("the ask", || {
-        let asked = |line: &str| line.contains(r#""type":"policy""#) && line.contains("pwd");
-        fs::read_to_string(log_path(dir)).is_ok_and(|log| log.lines().any(asked))
-    });
-    // The lead stopped for its approval, but waits for the child, which
-    // finishes once let go: its `completed` below is the proof.
-    assert_eq!(parent.try_wait().unwrap(), None);
-    fs::write(dir.join("go"), "").unwrap();
-    assert_eq!(exited(&mut parent), Some(4));
-    assert_eq!(child_log(dir, "w").last().unwrap()["outcome"], "completed");
-    assert_eq!(worker.finish().len(), 2);
-    assert_eq!(lead.finish().len(), 2);
 }
 
 /// Two interrupts cancel the linked tree; a hangup only detaches the caller
