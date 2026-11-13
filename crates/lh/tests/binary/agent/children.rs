@@ -289,10 +289,14 @@ fn stopped_by(signal: libc::c_int) {
         crate::attach::stop_tree(dir, &dir.join("daemon"), id);
     }
     assert!(gone(pid), "the grandchild's command outlived the tree");
+    // The command dies before its turn's last record is written: wait for it.
     for log in ["session", "session/agents/w"] {
-        let last = records(&crate::command::path(dir, log).join("log.jsonl"))
-            .pop()
-            .unwrap();
+        let mut last = Value::Null;
+        lh_testkit::until(|| {
+            let all = records(&crate::command::path(dir, log).join("log.jsonl"));
+            last = all.last().cloned().unwrap_or_default();
+            last["type"] == "done"
+        });
         let ended = [&last["type"], &last["outcome"]];
         assert_eq!(ended, ["done", "cancelled"], "{log}");
     }

@@ -1,5 +1,4 @@
 #[test]
-#[ignore = "bug: checkpoint framing is duplicated by session request and core wire request"]
 fn a_threshold_compaction_extends_the_cached_request_and_keeps_only_the_summary() {
     for wire in WIRES {
         let calls = json!([call(0, "call-1", "echo tool-output")]);
@@ -47,7 +46,7 @@ fn a_threshold_compaction_extends_the_cached_request_and_keeps_only_the_summary(
         assert!(kept.len() >= 3);
         assert_eq!(kept[0]["content"], "the summary");
         assert_eq!(kept[0]["prompt"], "checkpoint");
-        assert!(kept[1]["seq"].as_u64().is_some());
+        assert!(kept[1].is_u64(), "a kept message is named by its record: {}", kept[1]);
         assert!(
             log.iter()
                 .any(|r| r["type"] == "edit" && r["kind"] == "compaction")

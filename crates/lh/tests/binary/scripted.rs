@@ -349,8 +349,7 @@ pub(super) fn configure(root: &Path, endpoint: &str) {
                    // reaches, so no compaction runs; the compaction tests set
                    // their own.
                    "context_tokens":10000,"compact_threshold":8000,
-                   "cost":{"input_usd_per_million":1.0,"output_usd_per_million":2.0},
-                   "colors":{"background":"#000000"}}),
+                   "cost":{"input_usd_per_million":1.0,"output_usd_per_million":2.0}}),
         ),
     );
 }

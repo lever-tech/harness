@@ -2,7 +2,7 @@
 mod common;
 use common::*;
 use lh_core::{
-    compaction::{CHECKPOINT, Policy},
+    compaction::Policy,
     conversation::{Message, PROMPT_LIMIT, Prompt, Role, Status},
     error::Error,
     status::Phase,
@@ -93,13 +93,9 @@ fn a_summary_is_one_stable_edit_and_continues_through_step() {
     assert_eq!(reply.purpose, Purpose::Reply);
     assert_eq!(session.phase(), Some(Phase::Requested));
     assert_eq!(reply.frame.model, "m");
-    assert!(
-        reply.messages[0]
-            .content
-            .as_deref()
-            .unwrap()
-            .starts_with(CHECKPOINT)
-    );
+    // The wire frames a checkpoint for the provider; the request carries it as stored.
+    assert_eq!(reply.messages[0].content.as_deref(), Some("summary only"));
+    assert_eq!(reply.messages[0].prompt, Some(Prompt::Checkpoint));
     assert_eq!(reply.messages.len(), 2);
     send(&mut session, reply_id, answer("done"));
     assert_eq!(outcome(&session), Outcome::Completed);
