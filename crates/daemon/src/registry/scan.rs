@@ -42,6 +42,19 @@ pub fn scan(root: &Path, inbox: &Sender<Post>) -> Scan {
     scan
 }
 
+/// Reads the one session `id` that a person began, and all beneath it: what
+/// `scan` does for a session that came after it.
+pub fn session(root: &Path, id: &str, inbox: &Sender<Post>) -> Scan {
+    let mut scan = Scan::default();
+    let path = root.join(id);
+
+    read(&path, id, inbox, &mut scan);
+    if !scan.disconnected {
+        walk(&path.join("agents"), id, inbox, &mut scan);
+    }
+    scan
+}
+
 /// Streams each level; valid_id's 128-byte bound also bounds recursion depth.
 fn walk(directory: &Path, parent: &str, inbox: &Sender<Post>, scan: &mut Scan) {
     match fs::symlink_metadata(directory) {

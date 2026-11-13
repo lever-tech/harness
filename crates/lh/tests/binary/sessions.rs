@@ -169,3 +169,70 @@ fn watch_prints_one_changed_row_and_exits_quietly_on_a_closed_pipe_write() {
     watch.owner.stop(libc::SIGTERM);
     assert!(provider.finish().is_empty());
 }
+
+#[test]
+fn a_session_is_put_away_and_brought_back_from_the_command_line() {
+    let provider = Peer::start(vec![]);
+    let (root, owner, connection) = inventory(&provider, &["alpha001", "alpha002", "beta0001"]);
+    let lh = |words: &[&str]| {
+        let mut command = crate::lh(root.path());
+        command.args(words).args(["--state-dir", "daemon"]);
+
+        super::command::output(&mut command)
+    };
+    let said = |output: &Output| String::from_utf8(output.stderr.clone()).unwrap();
+
+    // Whoever follows the list is told which row to drop.
+    let mut command = crate::lh(root.path());
+    command.args(["sessions", "--state-dir", "daemon", "--watch", "--json"]);
+    let mut watch = Script::spawn(root.path(), &mut command, "watch", owner);
+    watch.until_text("\"id\":\"beta0001\"");
+
+    // A session is named as anywhere, and only one at a time.
+    let ambiguous = lh(&["archive", "alpha"]);
+    assert_eq!(ambiguous.status.code(), Some(1));
+    assert!(
+        said(&ambiguous).starts_with("lh: SessionAmbiguous"),
+        "{}",
+        said(&ambiguous)
+    );
+
+    let away = lh(&["archive", "bet"]);
+    lh_testkit::succeeded(&away);
+    assert!(away.stdout.is_empty());
+    watch.until_text("{\"gone\":true,\"id\":\"beta0001\"}\n");
+
+    let state = watch.owner.state.clone();
+    assert!(!state.join("sessions/beta0001").exists());
+    assert!(state.join("archive/beta0001/log.jsonl").is_file());
+
+    let listed = lh(&["sessions"]);
+    assert_eq!(
+        String::from_utf8(listed.stdout).unwrap(),
+        "alpha001  idle  now\nalpha002  idle  now\n"
+    );
+
+    // One put away has no name but its id.
+    let unknown = lh(&["restore", "bet"]);
+    assert_eq!(unknown.status.code(), Some(1));
+    assert!(
+        said(&unknown).starts_with("lh: SessionNotRestored: UnknownSession"),
+        "{}",
+        said(&unknown)
+    );
+
+    lh_testkit::succeeded(&lh(&["restore", "beta0001"]));
+    assert!(state.join("sessions/beta0001/log.jsonl").is_file());
+    assert!(!state.join("archive/beta0001").exists());
+
+    let listed = lh(&["sessions"]);
+    assert_eq!(
+        String::from_utf8(listed.stdout).unwrap(),
+        "alpha001  idle  now\nalpha002  idle  now\nbeta00    idle  now\n"
+    );
+
+    watch.lose();
+    drop(connection);
+    watch.owner.stop(libc::SIGTERM);
+    assert!(provider.finish().is_empty());
+}

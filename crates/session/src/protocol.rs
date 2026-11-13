@@ -22,7 +22,7 @@ use std::{collections::VecDeque, sync::Arc};
 
 /// The version of what goes over a connection: `Up`, `Down` and all they
 /// hold. Owner and client must agree on it.
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 
 /// What every version reads of a first message, up or down, whatever else
 /// the message holds: a `Hello` only ever gains fields. It is how two of
@@ -158,6 +158,20 @@ pub enum Up {
         session: String,
         seq: Seq,
     },
+    /// Put a session away, with every agent beneath it: out of the list,
+    /// kept on disk beside the sessions. Only one a person began, and only
+    /// while nothing runs in it. `Gone` tells every list, and `Done` or
+    /// `Failed` answers by `tag`.
+    Archive {
+        tag: u64,
+        session: String,
+    },
+    /// Bring back a session that was put away, by its whole id. Its brief
+    /// tells every list, and `Done` or `Failed` answers by `tag`.
+    Restore {
+        tag: u64,
+        session: String,
+    },
 }
 
 /// What comes down to a client.
@@ -172,6 +186,10 @@ pub enum Down {
     Briefs {
         briefs: Vec<Brief>,
     },
+    /// Sessions that left the list: they were put away.
+    Gone {
+        sessions: Vec<String>,
+    },
     Created {
         tag: u64,
         session: String,
@@ -182,6 +200,10 @@ pub enum Down {
     Profiles {
         tag: u64,
         profiles: Vec<String>,
+    },
+    /// What was asked with `tag` is done, where nothing more is to say.
+    Done {
+        tag: u64,
     },
     /// What was asked with `tag` could not be done.
     Failed {

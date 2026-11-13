@@ -88,6 +88,14 @@ fn every_message_up_reads_back_as_it_was() {
             effort: Some(Effort::Default),
         },
         Up::Profiles { tag: 10 },
+        Up::Archive {
+            tag: 11,
+            session: "abcd1234".into(),
+        },
+        Up::Restore {
+            tag: 12,
+            session: "abcd1234".into(),
+        },
     ];
 
     for up in &ups {
@@ -114,6 +122,15 @@ fn every_message_up_reads_back_as_it_was() {
     assert_eq!(
         to_value(&ups[14]).unwrap(),
         json!({"type": "profiles", "tag": 10})
+    );
+
+    assert_eq!(
+        to_value(&ups[15]).unwrap(),
+        json!({"type": "archive", "tag": 11, "session": "abcd1234"})
+    );
+    assert_eq!(
+        to_value(&ups[16]).unwrap(),
+        json!({"type": "restore", "tag": 12, "session": "abcd1234"})
     );
 
     // What a client leaves out is absent.
@@ -222,6 +239,10 @@ fn every_message_down_reads_back_as_it_was() {
         tag: 3,
         profiles: vec!["sol".into(), "luna".into()],
     });
+    downs.push(Down::Gone {
+        sessions: vec!["abcd1234".into(), "abcd1234/review".into()],
+    });
+    downs.push(Down::Done { tag: 4 });
 
     let written: Vec<Value> = downs.iter().map(written).collect();
 
@@ -262,6 +283,11 @@ fn every_message_down_reads_back_as_it_was() {
         written[16],
         json!({"type": "profiles", "tag": 3, "profiles": ["sol", "luna"]})
     );
+    assert_eq!(
+        written[17],
+        json!({"type": "gone", "sessions": ["abcd1234", "abcd1234/review"]})
+    );
+    assert_eq!(written[18], json!({"type": "done", "tag": 4}));
 }
 
 #[test]

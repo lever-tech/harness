@@ -242,6 +242,7 @@ impl App {
 
             Action::Sessions => self.menus.push(self.sessions()),
             Action::Before => self.before(),
+            Action::Archive { listed } => self.archive(listed, intents),
             Action::Waiting(way) => self.waiting(way),
 
             // These say what they need in the menu, and run from there. A

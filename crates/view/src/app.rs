@@ -123,6 +123,8 @@ pub struct App {
     hidden: BTreeMap<String, View>,
     /// The session shown before this one.
     before: Option<String>,
+    /// The session on screen was put away: it is left for good.
+    orphan: bool,
     /// Every session the owner has, by id.
     briefs: BTreeMap<String, Brief>,
     origin: Origin,
@@ -183,6 +185,7 @@ impl App {
             zoom: Zoom::default(),
             hidden: BTreeMap::new(),
             before: None,
+            orphan: false,
             briefs: BTreeMap::new(),
             origin,
             client,
@@ -313,7 +316,16 @@ impl App {
         }
 
         if let Some(stage) = self.menus.last_mut() {
-            let (lines, caret) = stage.menu.screen(self.width, self.height);
+            // What the person should read stays in sight under a menu.
+            let notice = self.notice.as_ref().or(self.lost.as_ref());
+            let notice =
+                notice.map(|notice| Line::new(Style::Notice, notice).clip(usize::from(self.width)));
+
+            let rows = self.height - u16::from(notice.is_some() && self.height > 1);
+            let (mut lines, caret) = stage.menu.screen(self.width, rows);
+
+            lines.extend(notice);
+            lines.truncate(usize::from(self.height));
 
             return Screen {
                 title,
@@ -545,6 +557,8 @@ impl App {
 
             Down::Profiles { profiles, .. } => self.offer(profiles),
 
+            Down::Gone { sessions } => self.gone(&sessions, intents),
+
             Down::Failed { tag, error } => {
                 for view in self.views() {
                     view.settle(tag);
@@ -612,10 +626,9 @@ impl App {
                 let keys: Vec<String> = answers
                     .iter()
                     .filter_map(|(action, word)| {
-                        let command = COMMANDS.iter().find(|command| command.action == *action)?;
-                        let keys = self.keymap.keys(command, Focus::Question);
+                        let key = self.chord(*action, Focus::Question)?;
 
-                        Some(format!("{} {word}", keys.first()?))
+                        Some(format!("{key} {word}"))
                     })
                     .collect();
 
@@ -625,13 +638,7 @@ impl App {
 
             // A question put off: how to come back to it.
             _ if self.view.question().is_some() => {
-                let keys = COMMANDS
-                    .iter()
-                    .find(|command| command.action == Action::Waiting(Way::On))
-                    .map(|command| self.keymap.keys(command, self.view.base))
-                    .unwrap_or_default();
-
-                match keys.first() {
+                match self.chord(Action::Waiting(Way::On), self.view.base) {
                     Some(key) => Line::new(Style::Ask, &format!(" {key} answer "))
                         .and(Style::Chrome, "─".into()),
                     None => Line(Vec::new()),
@@ -659,6 +666,13 @@ impl App {
         };
 
         (left, right)
+    }
+
+    /// The first key that does `action` from `focus`, as a person reads it.
+    pub(super) fn chord(&self, action: Action, focus: Focus) -> Option<String> {
+        let command = COMMANDS.iter().find(|command| command.action == action)?;
+
+        self.keymap.keys(command, focus).into_iter().next()
     }
 
     /// How the sessions beneath this one stand, in one line.

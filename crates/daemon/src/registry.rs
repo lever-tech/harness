@@ -30,7 +30,11 @@ use lh_host::{
     file::{self, Directory},
     session::id,
 };
-use lh_session::{protocol::Event, record::Seq, roster::Brief};
+use lh_session::{
+    protocol::{Down, Event},
+    record::Seq,
+    roster::Brief,
+};
 use std::{
     collections::BTreeMap,
     path::PathBuf,
@@ -42,6 +46,7 @@ use std::{
 };
 
 pub mod agents;
+mod archive;
 pub mod scan;
 
 /// The file beside a log that holds the last `done` record somebody saw.
@@ -140,8 +145,14 @@ pub enum Post {
         seq: Seq,
     },
     /// A client lists the sessions: all that are known at once, then each
-    /// one again when it changes.
-    Watch(Sink<Vec<Brief>>),
+    /// one again when it changes, and those that leave.
+    Watch(Sink<Down>),
+    /// Put the session `id` away, or bring it back: see `archive`.
+    Archive {
+        id: String,
+        back: bool,
+        reply: Sink<Result<()>>,
+    },
     /// A wait's time may be up.
     Tick,
     /// A client that would start another lh as the owner came, and nobody
@@ -189,7 +200,7 @@ pub struct Registry<H> {
     /// The parents whose turns rest for their agents, and the key each
     /// is answered under.
     rests: BTreeMap<String, u64>,
-    watchers: Vec<Sink<Vec<Brief>>>,
+    watchers: Vec<Sink<Down>>,
     lives: u64,
     used: u64,
     closing: bool,
@@ -321,10 +332,23 @@ impl<H: Host> Registry<H> {
 
             Post::Watch(mut watcher) => {
                 let briefs = self.known.values().map(|known| known.brief.clone());
+                let briefs = briefs.collect();
 
-                if watcher.send(briefs.collect()) {
+                if watcher.send(Down::Briefs { briefs }) {
                     self.watchers.push(watcher);
                 }
+            }
+
+            Post::Archive {
+                id,
+                back,
+                mut reply,
+            } => {
+                let done = match back {
+                    false => self.archive(&id),
+                    true => self.restore(&id),
+                };
+                let _ = reply.send(done);
             }
 
             Post::Tick => {}
@@ -632,8 +656,15 @@ impl<H: Host> Registry<H> {
     }
 
     fn publish(&mut self, brief: &Brief) {
+        let briefs = vec![brief.clone()];
+
+        self.tell(&Down::Briefs { briefs });
+    }
+
+    /// Tells every list, and forgets those nobody reads any more.
+    fn tell(&mut self, down: &Down) {
         self.watchers
-            .retain_mut(|watcher| watcher.send(vec![brief.clone()]));
+            .retain_mut(|watcher| watcher.send(down.clone()));
     }
 
     fn read_seen(&self, id: &str) -> Option<Seq> {

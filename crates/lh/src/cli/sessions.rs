@@ -1,14 +1,19 @@
-//! The owner's list, printed once or followed without taking a terminal.
+//! The owner's list, printed once or followed without taking a terminal,
+//! and the sessions put away from it or brought back.
 use super::{Invocation, config_path, resolve};
-use lh_core::error::{Error, Result};
-use lh_daemon::client::{self, Launch};
+use lh_core::error::{Error, Fact, Result};
+use lh_daemon::client::{self, Connection, Launch};
 use lh_front::{line::safe, width::columns};
 use lh_host::{clock::Clock, config, output};
 use lh_session::{
-    protocol::Down,
+    protocol::{Down, Up},
     roster::{self, Brief},
 };
+use serde_json::json;
 use std::{collections::BTreeMap, io::Write, path::PathBuf};
+
+/// The tag of the one request `archive` and `restore` make.
+const SHELVE: u64 = 1;
 
 pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     let result = list(invocation, out);
@@ -19,8 +24,56 @@ pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8
     }
 }
 
-/// Keeps one current brief per id; updates never accumulate a history.
-fn list(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
+/// `archive`: puts a session away, named as anywhere else.
+pub(super) fn archive(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u8> {
+    let mut connection = connect(invocation)?;
+    let session = resolve::session(&mut connection, invocation.values[0])?;
+
+    shelve(
+        &mut connection,
+        Up::Archive {
+            tag: SHELVE,
+            session,
+        },
+    )
+    .map_err(|told| Error::new("SessionNotArchived").with(Fact::Told(told)))
+}
+
+/// `restore`: brings back a session that was put away. No list holds it,
+/// so only its whole id names it.
+pub(super) fn restore(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u8> {
+    let mut connection = connect(invocation)?;
+    let session = invocation.values[0].to_owned();
+
+    shelve(
+        &mut connection,
+        Up::Restore {
+            tag: SHELVE,
+            session,
+        },
+    )
+    .map_err(|told| Error::new("SessionNotRestored").with(Fact::Told(told)))
+}
+
+/// Asks for `up`, and waits until the owner says it is done, or why not.
+fn shelve(connection: &mut Connection, up: Up) -> std::result::Result<u8, String> {
+    let closed = || Error::new("DaemonClosed").report(false);
+
+    connection.send(&up).map_err(|_| closed())?;
+
+    loop {
+        match connection.events.recv_timeout(client::WAIT) {
+            Ok(Down::Done { tag: SHELVE }) => return Ok(0),
+            Ok(Down::Failed { tag: SHELVE, error }) => return Err(error),
+            Ok(_) => {}
+            Err(_) => return Err(closed()),
+        }
+    }
+}
+
+/// A client nobody attends, of the owner `--state-dir` names; one is
+/// started if there is none.
+fn connect(invocation: &Invocation<'_>) -> Result<Connection> {
     let state = invocation
         .get("state-dir")
         .map(PathBuf::from)
@@ -30,7 +83,12 @@ fn list(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
         launch.config = Some(config_path(invocation)?);
     }
 
-    let mut connection = client::connect_or_start_with(&state, &launch)?;
+    client::connect_or_start_with(&state, &launch)
+}
+
+/// Keeps one current brief per id; updates never accumulate a history.
+fn list(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
+    let mut connection = connect(invocation)?;
     let mut briefs: BTreeMap<_, _> = resolve::watch(&mut connection)?
         .into_iter()
         .map(|brief| (brief.id.clone(), brief))
@@ -48,14 +106,40 @@ fn list(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
             .events
             .recv()
             .map_err(|_| Error::new("DaemonClosed"))?;
-        if let Down::Briefs { briefs: changed } = down {
-            for brief in changed {
-                let id = brief.id.clone();
-                briefs.insert(id.clone(), brief);
-                print(out, &briefs, Some(&briefs[&id]), json, clock.wall_ms())?;
+        match down {
+            Down::Briefs { briefs: changed } => {
+                for brief in changed {
+                    let id = brief.id.clone();
+                    briefs.insert(id.clone(), brief);
+                    print(out, &briefs, Some(&briefs[&id]), json, clock.wall_ms())?;
+                }
             }
+
+            Down::Gone { sessions } => {
+                for id in sessions {
+                    left(out, &briefs, &id, json)?;
+                    briefs.remove(&id);
+                }
+                out.flush()?;
+            }
+
+            _ => {}
         }
     }
+}
+
+/// Says that the session `id` left the list: whoever follows the list
+/// keeps one row a session, and this is the row to drop.
+fn left(out: &mut dyn Write, briefs: &BTreeMap<String, Brief>, id: &str, json: bool) -> Result<()> {
+    if json {
+        return output::json(out, &json!({"id": id, "gone": true}));
+    }
+
+    let depth = id.matches('/').count();
+    let name = lh_view::roster::label(briefs, id);
+
+    writeln!(out, "{}{}  archived", "  ".repeat(depth), safe(&name))?;
+    Ok(())
 }
 
 /// Prints shared rows, padding by display columns rather than UTF-8 bytes.

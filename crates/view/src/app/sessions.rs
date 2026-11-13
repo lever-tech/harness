@@ -10,7 +10,7 @@ use super::{
     view::View,
 };
 use crate::{
-    command::Way,
+    command::{Action, Focus, Way},
     menu::{Item, Menu},
     roster,
 };
@@ -32,16 +32,102 @@ impl App {
             return;
         }
 
+        self.turn(session);
+        self.menus.clear();
+    }
+
+    /// Puts `session` on screen, under whatever menu is open.
+    fn turn(&mut self, session: &str) {
         let held = self.hidden.remove(session);
         let next = held.unwrap_or_else(|| View::new(session.into()));
         let last = std::mem::replace(&mut self.view, next);
 
-        self.before = Some(last.session.clone());
-        self.hidden.insert(last.session.clone(), last);
+        // A session that was put away is not one to come back to.
+        if std::mem::take(&mut self.orphan) {
+            self.before = None;
+        } else {
+            self.before = Some(last.session.clone());
+            self.hidden.insert(last.session.clone(), last);
+        }
 
-        self.menus.clear();
         self.pending.clear();
         self.regarded = None;
+    }
+
+    /// Asks for a session to be put away: the one on screen, or the one
+    /// the cursor is on in the list, which stays open for the next. A
+    /// draft is the person's: a session that holds one is not put away
+    /// under it.
+    pub(super) fn archive(&mut self, listed: bool, intents: &mut Vec<Intent>) {
+        let session = match (listed, self.menus.last()) {
+            (false, _) => self.view.session.clone(),
+
+            (true, Some(stage)) if stage.sessions => match stage.menu.chosen() {
+                Some(Choice::Session(session)) => session.clone(),
+                _ => return,
+            },
+
+            // The key is the list's: in another menu it does nothing.
+            (true, _) => return,
+        };
+
+        let drafted = |view: &&mut View| view.session == session && !view.composer.is_empty();
+        if self.views().find(drafted).is_some() {
+            let label = self.label(&session);
+
+            self.tell(format!("{label} holds a draft: send it or clear it first"));
+            return;
+        }
+
+        self.tag += 1;
+        intents.push(Intent::Send(Up::Archive {
+            tag: self.tag,
+            session,
+        }));
+    }
+
+    /// Sessions were put away: nothing of them is kept here. When the one
+    /// on screen went, the person is where they were before it, or at the
+    /// first of the list, or in a new session when none is left.
+    pub(super) fn gone(&mut self, sessions: &[String], intents: &mut Vec<Intent>) {
+        // An agent goes with its session, which is the one to name, while
+        // its name is still known.
+        let told = sessions.iter().find(|id| !id.contains('/')).map(|id| {
+            let label = self.label(id);
+
+            format!("archived {label}: \"lh restore {id}\" brings it back")
+        });
+
+        for session in sessions {
+            self.briefs.remove(session);
+
+            let held = self.hidden.remove(session).is_some();
+            if held || *session == self.view.session {
+                intents.push(Intent::Send(Up::Leave {
+                    session: session.clone(),
+                }));
+            }
+        }
+        self.before.take_if(|before| sessions.contains(before));
+
+        if sessions.contains(&self.view.session) && !self.orphan {
+            self.orphan = true;
+            self.menus.retain(|stage| stage.sessions);
+
+            let listed = lh_session::roster::list(self.briefs.values(), None);
+            let first = listed.first().map(|(_, brief)| brief.id.clone());
+            let next = self.before.clone().or(first);
+
+            match next {
+                Some(next) => self.turn(&next),
+                None => self.create(String::new(), intents),
+            }
+        }
+
+        if let Some(told) = told {
+            self.tell(told);
+        }
+        self.relist();
     }
 
     /// Back to the session shown before this one.
@@ -100,10 +186,17 @@ impl App {
         }));
     }
 
-    /// The list of sessions, as a stage of the menu.
+    /// The list of sessions, as a stage of the menu. Its title says what
+    /// only this list can do.
     pub(super) fn sessions(&self) -> Stage {
+        let archive = Action::Archive { listed: true };
+        let title = match self.chord(archive, Focus::Menu) {
+            Some(key) => format!("sessions · {key} archives"),
+            None => "sessions".into(),
+        };
+
         Stage {
-            menu: Menu::new("sessions", self.listing()),
+            menu: Menu::new(&title, self.listing()),
             text: None,
             sessions: true,
             search: None,
