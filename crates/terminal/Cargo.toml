@@ -1,0 +1,14 @@
+[package]
+name = "lh-terminal"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "TTY lifecycle, bounded key decoding and row-diff painting"
+
+[dependencies]
+lh-core = { path = "../core" }
+lh-front = { path = "../front" }
+libc = "0.2"
+
+[lints]
+workspace = true

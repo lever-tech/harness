@@ -1,0 +1,431 @@
+use super::*;
+use lh_core::keys::Code;
+use lh_front::line::Style;
+use std::{
+    io::Write,
+    os::fd::{AsFd, FromRawFd},
+    panic::{AssertUnwindSafe, catch_unwind},
+};
+
+fn decode(bytes: &[u8]) -> Vec<Input> {
+    let mut decoder = Decoder::default();
+    decoder.push(bytes);
+    std::iter::from_fn(|| decoder.next(false)).collect()
+}
+
+#[test]
+fn utf8_split_at_every_byte() {
+    let bytes = "é界🙂".as_bytes();
+    for split in 0..=bytes.len() {
+        let mut decoder = Decoder::default();
+        decoder.push(&bytes[..split]);
+        let mut inputs: Vec<_> = std::iter::from_fn(|| decoder.next(false)).collect();
+        decoder.push(&bytes[split..]);
+        inputs.extend(std::iter::from_fn(|| decoder.next(false)));
+        assert_eq!(inputs, decode(bytes), "split {split}");
+    }
+}
+
+#[test]
+fn legacy_and_kitty_bound_keys() {
+    for (bytes, key) in [
+        (b"\r".as_slice(), Key::new(Code::Enter)),
+        (
+            b"\x1b[13;2u",
+            Key {
+                shift: true,
+                ..Key::new(Code::Enter)
+            },
+        ),
+        (
+            b"\x1b\r",
+            Key {
+                alt: true,
+                ..Key::new(Code::Enter)
+            },
+        ),
+        (b"\n", Key::control('j')),
+        (b"\x03", Key::control('c')),
+        (b"\x1b[99;5u", Key::control('c')),
+        (
+            b"\x1bx",
+            Key {
+                alt: true,
+                ..Key::new(Code::Char('x'))
+            },
+        ),
+        (
+            b"\x1b[Z",
+            Key {
+                shift: true,
+                ..Key::new(Code::Tab)
+            },
+        ),
+        (b"\x7f", Key::new(Code::Backspace)),
+        (b"\x1b[3~", Key::new(Code::Delete)),
+        (b"\x1bOH", Key::new(Code::Home)),
+        (b"\x1bOF", Key::new(Code::End)),
+        (b"\x1b[5~", Key::new(Code::PageUp)),
+        (b"\x1b[6~", Key::new(Code::PageDown)),
+        (b"\x1b[A", Key::new(Code::Up)),
+        (b"\x1b[B", Key::new(Code::Down)),
+        (b"\x1b[C", Key::new(Code::Right)),
+        (b"\x1b[D", Key::new(Code::Left)),
+        (
+            b"\x1b[1;5D",
+            Key {
+                control: true,
+                ..Key::new(Code::Left)
+            },
+        ),
+        (b"\x1b[57417u", Key::new(Code::Left)),
+    ] {
+        assert_eq!(decode(bytes), vec![Input::Key(key)], "{bytes:?}");
+    }
+    // Every legacy control binding has an equivalent kitty encoding.
+    for ch in 'a'..='z' {
+        let kitty = format!("\x1b[{};5u", ch as u32);
+        assert_eq!(decode(kitty.as_bytes()), vec![Input::Key(Key::control(ch))]);
+    }
+}
+
+#[test]
+fn escape_uses_injected_expiry() {
+    let mut decoder = Decoder::default();
+    decoder.push(b"\x1b");
+    assert!(decoder.next(false).is_none());
+    assert!(decoder.waiting());
+    assert_eq!(decoder.next(true), Some(Input::Key(Key::new(Code::Esc))));
+    assert!(decoder.next(true).is_none());
+}
+
+#[test]
+fn multiline_paste_is_atomic_and_limit_is_exact() {
+    assert_eq!(
+        decode(b"\x1b[200~yes\nno\x1b[201~"),
+        vec![Input::Paste("yes\nno".into())]
+    );
+    for length in [decoder::PASTE_LIMIT, decoder::PASTE_LIMIT + 1] {
+        let mut decoder = Decoder::default();
+        decoder.push(b"\x1b[200~");
+        assert!(decoder.next(false).is_none());
+        let chunk = [b'x'; 4096];
+        for _ in 0..length / chunk.len() {
+            decoder.push(&chunk);
+            assert!(decoder.next(false).is_none());
+        }
+        decoder.push(&chunk[..length % chunk.len()]);
+        assert!(decoder.next(false).is_none());
+        // The end marker may itself cross reads.
+        decoder.push(b"\x1b[20");
+        assert!(decoder.next(false).is_none());
+        decoder.push(b"1~");
+        if length == decoder::PASTE_LIMIT {
+            assert_eq!(decoder.next(false), Some(Input::Paste("x".repeat(length))));
+        } else {
+            assert!(decoder.next(false).is_none());
+        }
+        decoder.push(b"z");
+        assert_eq!(
+            decoder.next(false),
+            Some(Input::Key(Key::new(Code::Char('z'))))
+        );
+    }
+}
+
+#[test]
+fn overlong_sequence_drops_through_terminator() {
+    let mut decoder = Decoder::default();
+    decoder.push(b"\x1b[");
+    for _ in 0..128 {
+        decoder.push(b"12345678");
+        assert!(decoder.next(false).is_none());
+    }
+    decoder.push(b"uy");
+    assert_eq!(
+        decoder.next(false),
+        Some(Input::Key(Key::new(Code::Char('y'))))
+    );
+    assert!(decoder.next(false).is_none());
+    assert!(decode(format!("\x1b[{}u", "1".repeat(100)).as_bytes()).is_empty());
+}
+
+fn frame(size: (u16, u16), texts: &[&str]) -> Frame {
+    let lines: Vec<_> = texts
+        .iter()
+        .map(|text| Line::new(Style::Plain, text))
+        .collect();
+    Frame::new(size, &lines, None, &Drawn::default()).unwrap()
+}
+
+#[test]
+fn painter_minimizes_rows_and_invalidates_on_resize() {
+    let old = frame((10, 2), &["alpha", "beta"]);
+    assert!(
+        frame((10, 2), &["alpha", "beta"])
+            .diff(Some(&old))
+            .is_empty()
+    );
+    let bytes = frame((10, 2), &["alpha", "gamma"]).diff(Some(&old));
+    let text = String::from_utf8(bytes).unwrap();
+    assert!(!text.contains("\x1b[1;1H"));
+    assert!(text.contains("\x1b[2;1H"));
+    assert!(text.contains("gamma"));
+    assert_eq!(text.matches("\x1b[?2026h").count(), 1);
+    assert_eq!(text.matches("\x1b[?2026l").count(), 1);
+    let text = String::from_utf8(frame((11, 2), &["alpha", "beta"]).diff(Some(&old))).unwrap();
+    assert!(text.contains("\x1b[1;1H"));
+    assert!(text.contains("\x1b[2;1H"));
+}
+
+#[test]
+fn painter_sanitizes_even_raw_lines_and_preserves_columns() {
+    let lines = [Line::raw(Style::Plain, "a\x1b[2J\n\r\t\u{009b}b".into())];
+    let frame = Frame::new((80, 1), &lines, None, &Drawn::default()).unwrap();
+    let text = String::from_utf8(frame.diff(None)).unwrap();
+    assert!(!text.contains("\x1b[2J"));
+    assert!(!text.contains(['\n', '\r', '\t', '\u{009b}']));
+    let text = String::from_utf8(self::frame((4, 1), &["界e\u{301}xy"]).diff(None)).unwrap();
+    assert!(text.contains("界e\u{301}x"));
+    assert!(!text.contains('y'));
+    let text = String::from_utf8(self::frame((1, 1), &["界"]).diff(None)).unwrap();
+    assert!(!text.contains('界'));
+}
+
+#[test]
+fn painter_styles_use_palette_and_caret_is_column_row() {
+    let colors = Drawn {
+        foreground: lh_core::color::Color::Index(7),
+        background: lh_core::color::Color::Default,
+        accent: lh_core::color::Color::Rgb(1, 2, 3),
+        secondary: lh_core::color::Color::Index(8),
+    };
+    let lines = [Line(vec![
+        (Style::Secondary, "s".into()),
+        (Style::Accent, "a".into()),
+        (Style::BoldItalic, "b".into()),
+    ])];
+    let frame = Frame::new((8, 2), &lines, Some((3, 1)), &colors).unwrap();
+    let text = String::from_utf8(frame.diff(None)).unwrap();
+    assert!(text.contains("38;5;8"));
+    assert!(text.contains("38;2;1;2;3"));
+    assert!(text.contains(";1;3m"));
+    assert!(text.contains("\x1b[2;4H\x1b[?25h"));
+    let same = Frame::new((8, 2), &lines, None, &colors).unwrap();
+    let text = String::from_utf8(same.diff(Some(&frame))).unwrap();
+    assert!(!text.contains("\x1b[1;1H"));
+    assert!(text.contains("\x1b[?25l"));
+}
+
+struct Pty {
+    master: File,
+    slave: File,
+}
+
+impl Pty {
+    fn new() -> Self {
+        let mut master = -1;
+        let mut slave = -1;
+        let mut size = libc::winsize {
+            ws_row: 24,
+            ws_col: 80,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: descriptor pointers and winsize are valid; no name or termios requested.
+        assert_eq!(
+            // SAFETY: descriptor pointers and winsize are valid.
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut size,
+                )
+            },
+            0
+        );
+        // SAFETY: openpty returned two newly owned descriptors.
+        unsafe {
+            Self {
+                master: File::from_raw_fd(master),
+                slave: File::from_raw_fd(slave),
+            }
+        }
+    }
+
+    fn modes(&self) -> libc::termios {
+        // SAFETY: storage is filled by tcgetattr before use.
+        let mut modes = unsafe { std::mem::zeroed() };
+        // SAFETY: slave is live and modes points to writable storage.
+        assert_eq!(
+            // SAFETY: slave and modes are live.
+            unsafe { libc::tcgetattr(self.slave.as_raw_fd(), &mut modes) },
+            0
+        );
+        modes
+    }
+
+    fn terminal(&self) -> Terminal {
+        Terminal::on_tty(self.slave.try_clone().unwrap(), None, |terminal| {
+            terminal.write(ENTER)
+        })
+        .unwrap()
+    }
+}
+
+fn same_modes(a: libc::termios, b: libc::termios) {
+    // The driver sets PENDIN when canonical input needs reprocessing; it is not a mode.
+    assert_eq!(a.c_lflag & !libc::PENDIN, b.c_lflag & !libc::PENDIN);
+    assert_eq!(a.c_iflag, b.c_iflag);
+    assert_eq!(a.c_oflag, b.c_oflag);
+    assert_eq!(a.c_cflag, b.c_cflag);
+    assert_eq!(a.c_cc, b.c_cc);
+}
+
+#[test]
+fn drop_and_unwind_restore_pty_modes() {
+    let pty = Pty::new();
+    let before = pty.modes();
+    let terminal = pty.terminal();
+    assert_eq!(pty.modes().c_lflag & libc::ICANON, 0);
+    drop(terminal);
+    same_modes(before, pty.modes());
+    assert!(
+        catch_unwind(AssertUnwindSafe(|| {
+            let _terminal = pty.terminal();
+            panic!("test unwind");
+        }))
+        .is_err()
+    );
+    same_modes(before, pty.modes());
+}
+
+#[test]
+fn halfway_enter_failure_restores_pty_modes() {
+    let pty = Pty::new();
+    let before = pty.modes();
+    let result = Terminal::on_tty(pty.slave.try_clone().unwrap(), None, |terminal| {
+        assert_eq!(pty.modes().c_lflag & libc::ICANON, 0);
+        terminal.write(ENTER)?;
+        Err(Error::new("InjectedEnterFailure"))
+    });
+    assert!(matches!(result, Err(error) if error.name() == "InjectedEnterFailure"));
+    same_modes(before, pty.modes());
+}
+
+#[test]
+fn discard_drops_kernel_and_decoder_bytes_but_not_later_input() {
+    let mut pty = Pty::new();
+    let mut terminal = pty.terminal();
+    terminal.decoder.push(b"old");
+    pty.master.write_all(b"before").unwrap();
+    // Synchronize driver delivery before flushing, without a sleep or a clock.
+    let mut ready = pollfd(terminal.fd());
+    // SAFETY: initialized pollfd, wait for the already-written bytes.
+    assert_eq!(unsafe { libc::poll(&mut ready, 1, -1) }, 1);
+    terminal.discard_input().unwrap();
+    assert!(terminal.decoder.next(false).is_none());
+    let mut bytes = [0u8; 32];
+    // SAFETY: live nonblocking slave and writable buffer.
+    assert_eq!(
+        // SAFETY: live nonblocking slave and writable buffer.
+        unsafe { libc::read(terminal.fd(), bytes.as_mut_ptr().cast(), bytes.len()) },
+        -1
+    );
+    assert_eq!(io::Error::last_os_error().kind(), io::ErrorKind::WouldBlock);
+    pty.master.write_all(b"after").unwrap();
+    let (wake, _writer) = std::os::unix::net::UnixStream::pair().unwrap();
+    let inputs = terminal.wait(wake.as_fd(), None).unwrap();
+    assert_eq!(inputs, decode(b"after"));
+}
+
+#[test]
+fn wait_reports_wake_and_resize_and_keeps_batch_bounded() {
+    let mut pty = Pty::new();
+    let mut terminal = pty.terminal();
+    let (wake, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+    writer.write_all(b"!").unwrap();
+    assert_eq!(
+        terminal.wait(wake.as_fd(), None).unwrap(),
+        vec![Input::Woken]
+    );
+    let size = libc::winsize {
+        ws_row: 30,
+        ws_col: 100,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: live slave and initialized winsize, TIOCSWINSZ reads the value.
+    assert_eq!(
+        // SAFETY: live slave and initialized winsize.
+        unsafe { libc::ioctl(terminal.fd(), libc::TIOCSWINSZ, &size) },
+        0
+    );
+    assert_eq!(
+        terminal.wait(wake.as_fd(), None).unwrap(),
+        vec![Input::Resize {
+            width: 100,
+            height: 30
+        }]
+    );
+    pty.master.write_all(&[b'a'; 512]).unwrap();
+    // Decoder buffering can be tested independently of OS read chunking.
+    terminal.decoder.push(&[b'a'; 512]);
+    assert_eq!(terminal.wait(wake.as_fd(), None).unwrap().len(), MAX_BATCH);
+}
+
+#[test]
+fn handled_termination_restores_before_forwarding_to_process() {
+    use std::sync::atomic::{AtomicI32, Ordering};
+    static FORWARDED: AtomicI32 = AtomicI32::new(0);
+    extern "C" fn handled(signal: i32) {
+        FORWARDED.store(signal, Ordering::SeqCst);
+    }
+    struct Previous(i32, libc::sighandler_t);
+    impl Drop for Previous {
+        fn drop(&mut self) {
+            // SAFETY: put back the process disposition saved by this test.
+            unsafe {
+                libc::signal(self.0, self.1);
+            }
+        }
+    }
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        // SAFETY: this test alone installs signal handlers in this test binary.
+        let previous = Previous(signal, unsafe {
+            libc::signal(signal, handled as *const () as usize)
+        });
+        let pty = Pty::new();
+        let before = pty.modes();
+        let mut terminal = Terminal::on_tty(
+            pty.slave.try_clone().unwrap(),
+            Some(Signals::install().unwrap()),
+            |terminal| terminal.write(ENTER),
+        )
+        .unwrap();
+        FORWARDED.store(0, Ordering::SeqCst);
+        // SAFETY: our signal handler captures this signal for tty-loop dispatch.
+        assert_eq!(unsafe { libc::raise(signal) }, 0);
+        let (wake, _writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        assert!(
+            matches!(terminal.wait(wake.as_fd(), None), Err(error) if error.name() == "TerminalInterrupted")
+        );
+        assert_eq!(FORWARDED.load(Ordering::SeqCst), signal);
+        same_modes(before, pty.modes());
+        drop(terminal);
+        drop(previous);
+    }
+}
+
+#[test]
+fn painter_line_bound_is_explicit_not_silent_truncation() {
+    let limit = 16 * 4;
+    let lines = [Line::new(Style::Plain, &"x".repeat(limit))];
+    assert!(Frame::new((4, 1), &lines, None, &Drawn::default()).is_ok());
+    let lines = [Line::new(Style::Plain, &"x".repeat(limit + 1))];
+    assert!(
+        matches!(Frame::new((4, 1), &lines, None, &Drawn::default()), Err(error) if error.name() == "TerminalLineLimit")
+    );
+}

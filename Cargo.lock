@@ -239,6 +239,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lh-terminal"
+version = "0.0.0"
+dependencies = [
+ "lh-core",
+ "lh-front",
+ "libc",
+]
+
+[[package]]
 name = "lh-testkit"
 version = "0.0.0"
 dependencies = [
