@@ -56,20 +56,17 @@ fn greeting_version_is_checked_and_drop_interrupts_a_partial_frame() {
         BufReader::new(stream.try_clone().unwrap())
             .read_line(&mut line)
             .unwrap();
+        // A later version says more than this one knows of.
+        let version = VERSION + 1;
         writeln!(
             stream,
-            "{}",
-            serde_json::to_string(&Down::Hello {
-                version: VERSION + 1
-            })
-            .unwrap()
+            r#"{{"type":"hello","version":{version},"novel":true}}"#
         )
         .unwrap();
     });
-    assert_eq!(
-        client::open(&path, false).err().unwrap().name(),
-        "ProtocolVersion"
-    );
+    let error = client::open(&path, false).err().unwrap();
+    assert_eq!(error.name(), "ProtocolVersion");
+    assert!(error.report(false).contains("another version"));
     lh_testkit::joined(peer);
 }
 
@@ -254,6 +251,7 @@ fn a_zero_startup_budget_never_launches_a_process() {
         wait: std::time::Duration::ZERO,
         attended: false,
         client: None,
+        build: String::new(),
     };
     assert_eq!(
         client::connect_or_start_with(&state, &launch)

@@ -2,15 +2,18 @@
 //!
 //! Disable the default `server` feature to omit registry, actors and workers.
 use crate::transport::{LINE_LIMIT, RECORD_LIMIT, encode, read_line, read_line_checked};
-use lh_core::error::{Error, Result};
+use lh_core::error::{Error, Fact, Result};
 use lh_host::{file, socket};
-use lh_session::protocol::{Down, Up, VERSION};
+use lh_session::protocol::{Down, Greeting, Up, VERSION};
 use std::{
     io::{BufReader, Write},
     net::Shutdown,
     os::{
         fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
-        unix::{fs::PermissionsExt, net::UnixStream},
+        unix::{
+            fs::{MetadataExt, PermissionsExt},
+            net::UnixStream,
+        },
     },
     path::Path,
     sync::mpsc::{self, Receiver},
@@ -22,6 +25,9 @@ mod start;
 
 /// Maximum time spent connecting, greeting or writing one request.
 pub const WAIT: Duration = Duration::from_secs(3);
+/// Why an owner of another version answered at all.
+const OTHER: &str = "the sessions here are owned by an lh of another version that is in use: \
+    close its other clients and let its turns end, or end it, then come again";
 /// Buffered messages before the reader waits for the consumer to catch up.
 pub const QUEUE: usize = 64;
 
@@ -48,12 +54,32 @@ pub fn open(path: &Path, attended: bool) -> Result<Connection> {
     open_as(path, &lh_core::digest::hex(&bytes), attended)
 }
 
-/// Reuses a logical prompt identity, for reconciling previously submitted keys.
-pub fn open_as(path: &Path, client: &str, attended: bool) -> Result<Connection> {
-    attach(path, client, attended, WAIT)
+/// Which lh the file at `program` is, for `Up::Hello`: another file, or
+/// this one written anew, is another.
+pub fn build(program: &Path) -> Result<String> {
+    let file = std::fs::metadata(program)?;
+    let (changed, nanos) = (file.mtime(), file.mtime_nsec());
+
+    Ok(format!(
+        "{:x}.{:x}.{:x}.{changed:x}.{nanos:x}",
+        file.dev(),
+        file.ino(),
+        file.size()
+    ))
 }
 
-fn attach(path: &Path, client: &str, attended: bool, wait: Duration) -> Result<Connection> {
+/// Reuses a logical prompt identity, for reconciling previously submitted keys.
+pub fn open_as(path: &Path, client: &str, attended: bool) -> Result<Connection> {
+    attach(path, client, attended, "", WAIT)
+}
+
+fn attach(
+    path: &Path,
+    client: &str,
+    attended: bool,
+    build: &str,
+    wait: Duration,
+) -> Result<Connection> {
     let until = Instant::now()
         .checked_add(wait)
         .ok_or(Error::new("InvalidStartupWait"))?;
@@ -86,6 +112,7 @@ fn attach(path: &Path, client: &str, attended: bool, wait: Duration) -> Result<C
             attended,
             version: VERSION,
             client: client.into(),
+            build: build.into(),
         },
         RECORD_LIMIT,
     )?)?;
@@ -94,10 +121,10 @@ fn attach(path: &Path, client: &str, attended: bool, wait: Duration) -> Result<C
         Ok(())
     })?
     .ok_or(Error::new("DaemonClosed"))?;
-    match serde_json::from_slice::<Down>(&greeting)? {
-        Down::Hello { version: VERSION } => {}
-        Down::Hello { .. } => return Err(Error::new("ProtocolVersion")),
-        _ => return Err(Error::new("DaemonProtocol")),
+    match Greeting::read(&greeting) {
+        Some(owner) if owner.version == VERSION => {}
+        Some(_) => return Err(Error::new("ProtocolVersion").with(Fact::Reason(OTHER.into()))),
+        None => return Err(Error::new("DaemonProtocol")),
     }
     // Only the greeting has a read deadline. Partial frames remain in this
     // single blocking reader until newline or disconnection.
@@ -211,13 +238,20 @@ pub struct Launch {
     /// The name to connect under, for a client that comes back as the one
     /// it was. Without it a new one is made up.
     pub client: Option<String>,
+    /// Which lh `program` is, for `Up::Hello`: an owner that is another and
+    /// that nobody uses makes way for this one. Empty keeps whatever owner
+    /// there is.
+    pub build: String,
 }
 
 impl Launch {
     /// Uses this executable, the default config and a three-second readiness bound.
     pub fn current() -> Result<Self> {
+        let program = std::env::current_exe()?;
+
         Ok(Self {
-            program: std::env::current_exe()?,
+            build: build(&program)?,
+            program,
             config: None,
             wait: WAIT,
             attended: false,

@@ -1,7 +1,7 @@
 use lh_core::{model::Effort, policy::Approval, record::InputOrigin, time::Moment};
 use lh_daemon::{
     actor::{Mail, Sink},
-    connection::{Connection, PAGE_RECORDS, SUBSCRIPTIONS},
+    connection::{Connection, House, PAGE_RECORDS, SUBSCRIPTIONS},
     registry::{PARENT, Post, Registry},
 };
 use lh_session::{
@@ -21,30 +21,61 @@ struct Stage {
     _dir: Dir,
     registry: Registry<Played>,
     posts: Receiver<Post>,
+    house: Arc<House>,
     connection: Connection,
     down: Receiver<Down>,
+}
+
+/// Which lh the owner on a stage is.
+const BUILD: &str = "this";
+
+fn hello(build: &str) -> Up {
+    Up::Hello {
+        attended: false,
+        version: VERSION,
+        client: CLIENT.into(),
+        build: build.into(),
+    }
 }
 
 impl Stage {
     fn new() -> Self {
         let dir = Dir::new();
         let (registry, posts) = Registry::new(dir.0.path().to_owned(), Played::default(), 128);
+        let house = House::new(BUILD.into());
         let (send, down) = channel();
-        let connection = Connection::new(registry.inbox(), send.into());
+        let connection = Connection::new(registry.inbox(), house.clone(), send.into());
         Self {
             _dir: dir,
             registry,
             posts,
+            house,
             connection,
             down,
         }
     }
 
+    /// One more connection to the same owner.
+    fn another(&self) -> (Connection, Receiver<Down>) {
+        let (send, down) = channel();
+        let connection = Connection::new(self.registry.inbox(), self.house.clone(), send.into());
+
+        (connection, down)
+    }
+
+    /// Hands the registry what the connections posted. False once it is done.
+    fn deliver(&mut self) -> bool {
+        let mut goes_on = true;
+
+        while let Ok(post) = self.posts.try_recv() {
+            goes_on &= self.registry.deliver(post, Moment::from_millis(0));
+        }
+        goes_on
+    }
+
     fn take(&mut self, up: Up) {
         self.connection.take(up);
-        while let Ok(post) = self.posts.try_recv() {
-            assert!(self.registry.deliver(post, Moment::from_millis(0)));
-        }
+        assert!(self.deliver());
     }
 
     fn hello(&mut self) {
@@ -52,6 +83,7 @@ impl Stage {
             attended: false,
             version: VERSION,
             client: CLIENT.into(),
+            build: String::new(),
         });
         assert!(matches!(
             self.down.try_recv().unwrap(),
@@ -98,6 +130,7 @@ fn hello_is_first_and_agrees_on_version_and_client_identity() {
             attended: false,
             version: VERSION,
             client: client.into(),
+            build: String::new(),
         });
         assert!(matches!(
             stage.down.try_recv().unwrap(),
@@ -117,6 +150,7 @@ fn hello_is_first_and_agrees_on_version_and_client_identity() {
         attended: false,
         version: VERSION + 1,
         client: CLIENT.into(),
+        build: String::new(),
     });
     assert!(matches!(
         stage.down.try_recv().unwrap(),
@@ -135,8 +169,102 @@ fn hello_is_first_and_agrees_on_version_and_client_identity() {
         attended: false,
         version: VERSION,
         client: CLIENT.into(),
+        build: String::new(),
     });
     assert!(stage.connection.is_closed());
+}
+
+#[test]
+fn an_owner_nobody_uses_leaves_for_a_client_that_starts_another_lh() {
+    let greeted =
+        |down: &Receiver<Down>| matches!(down.try_recv(), Ok(Down::Hello { version: VERSION }));
+
+    // Nobody else is here and no turn runs: it leaves, and answers nothing.
+    let mut stage = Stage::new();
+    stage.connection.take(hello("another"));
+    assert!(!stage.deliver());
+    assert!(stage.down.try_recv().is_err());
+    assert!(stage.connection.is_closed());
+
+    // The lh it is, and a client that starts none, are answered unasked.
+    for build in [BUILD, ""] {
+        let mut stage = Stage::new();
+        stage.connection.take(hello(build));
+        assert!(stage.posts.try_recv().is_err());
+        assert!(greeted(&stage.down));
+        assert!(!stage.connection.is_closed());
+    }
+
+    // Somebody else is here: it stays, until they have gone.
+    let mut stage = Stage::new();
+    stage.hello();
+    let (mut second, down) = stage.another();
+    second.take(hello("another"));
+    assert!(stage.posts.try_recv().is_err());
+    assert!(greeted(&down));
+    assert!(!second.is_closed());
+
+    let (third, down) = stage.another();
+    drop(std::mem::replace(&mut stage.connection, third));
+    drop(second);
+    stage.connection.take(hello("another"));
+    assert!(!stage.deliver());
+    assert!(down.try_recv().is_err());
+
+    // A turn may run: it stays, and serves the client.
+    let mut stage = Stage::new();
+    stage.hello();
+    stage.create();
+    let (next, down) = stage.another();
+    drop(std::mem::replace(&mut stage.connection, next));
+    stage.take(hello("another"));
+    assert!(greeted(&down));
+    assert!(!stage.connection.is_closed());
+}
+
+#[test]
+fn a_hello_of_another_version_is_read_for_what_every_version_says() {
+    let other = |build: &str| {
+        let version = VERSION + 1;
+        format!(r#"{{"type":"hello","version":{version},"novel":[1],"build":"{build}"}}"#)
+    };
+
+    // It is told this version, and is not served.
+    let mut stage = Stage::new();
+    stage.connection.read(other("").as_bytes());
+    assert!(stage.deliver());
+    assert!(matches!(
+        stage.down.try_recv().unwrap(),
+        Down::Hello { version: VERSION }
+    ));
+    assert!(stage.connection.is_closed());
+
+    // It too is made way for by an owner nobody uses.
+    let mut stage = Stage::new();
+    stage.connection.read(other("another").as_bytes());
+    assert!(!stage.deliver());
+    assert!(stage.down.try_recv().is_err());
+
+    // One that is used answers, so the client can say why it cannot go on.
+    let mut stage = Stage::new();
+    stage.hello();
+    let (mut second, down) = stage.another();
+    second.read(other("another").as_bytes());
+    assert!(matches!(
+        down.try_recv().unwrap(),
+        Down::Hello { version: VERSION }
+    ));
+    assert!(second.is_closed());
+
+    // Only a first message is read so, and only a hello.
+    stage.connection.read(other("").as_bytes());
+    assert!(stage.connection.is_closed());
+    assert!(stage.down.try_recv().is_err());
+
+    let mut stage = Stage::new();
+    stage.connection.read(br#"{"type":"watch","version":9}"#);
+    assert!(stage.connection.is_closed());
+    assert!(stage.down.try_recv().is_err());
 }
 
 #[test]
@@ -176,12 +304,16 @@ fn one_down_refusal_closes_every_subscription_and_future_action() {
     let (registry, posts) = channel();
     let available = Arc::new(AtomicBool::new(true));
     let flag = available.clone();
-    let mut connection =
-        Connection::new(registry, Sink::new(move |_| flag.load(Ordering::Acquire)));
+    let mut connection = Connection::new(
+        registry,
+        House::new(String::new()),
+        Sink::new(move |_| flag.load(Ordering::Acquire)),
+    );
     connection.take(Up::Hello {
         attended: false,
         version: VERSION,
         client: CLIENT.into(),
+        build: String::new(),
     });
     let mut sinks = Vec::new();
     for session in ["first", "second"] {
@@ -347,11 +479,12 @@ fn reads_and_creation_reply_without_waiting_and_keep_their_tags() {
 
     let (registry, posts) = channel();
     let (send, down) = channel();
-    let mut connection = Connection::new(registry, send.into());
+    let mut connection = Connection::new(registry, House::new(String::new()), send.into());
     connection.take(Up::Hello {
         attended: false,
         version: VERSION,
         client: CLIENT.into(),
+        build: String::new(),
     });
     down.try_recv().unwrap();
     connection.take(Up::Create {
@@ -379,11 +512,12 @@ fn reads_and_creation_reply_without_waiting_and_keep_their_tags() {
 fn watch_replaces_its_sink_and_subscription_capacity_is_bounded() {
     let (registry, posts) = channel();
     let (send, down) = channel();
-    let mut connection = Connection::new(registry, send.into());
+    let mut connection = Connection::new(registry, House::new(String::new()), send.into());
     connection.take(Up::Hello {
         attended: false,
         version: VERSION,
         client: CLIENT.into(),
+        build: String::new(),
     });
     down.try_recv().unwrap();
     connection.take(Up::Watch);
@@ -421,11 +555,12 @@ fn a_connection_mirrors_a_turn_from_real_actors() {
     let dir = Dir::new();
     let registry = daemon(&dir, 8);
     let (send, down) = channel();
-    let mut connection = Connection::new(registry.clone(), send.into());
+    let mut connection = Connection::new(registry.clone(), House::new(String::new()), send.into());
     connection.take(Up::Hello {
         attended: false,
         version: VERSION,
         client: CLIENT.into(),
+        build: String::new(),
     });
     assert!(matches!(heard(&down), Down::Hello { .. }));
     connection.take(Up::Create {
@@ -499,11 +634,12 @@ fn hello_attendance_creates_and_promotes_roots() {
 fn attendance(attended: bool) {
     let (registry, posts) = channel();
     let (send, down) = channel();
-    let mut connection = Connection::new(registry, send.into());
+    let mut connection = Connection::new(registry, House::new(String::new()), send.into());
     connection.take(Up::Hello {
         version: VERSION,
         client: CLIENT.into(),
         attended,
+        build: String::new(),
     });
     down.try_recv().unwrap();
     connection.take(Up::Create {

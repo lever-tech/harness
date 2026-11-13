@@ -7,13 +7,13 @@ use crate::{
 use lh_core::record::InputOrigin;
 use lh_session::{
     machine::{Input, settings::SettingsChange},
-    protocol::{Down, Event, Up, VERSION},
+    protocol::{Down, Event, Greeting, Up, VERSION},
 };
 use std::{
     collections::BTreeMap,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::Sender,
     },
 };
@@ -49,8 +49,28 @@ impl Output {
     }
 }
 
+/// What the connections to one owner have in common.
+#[derive(Default)]
+pub struct House {
+    /// Which lh the owner is, as a client that starts one says it in its
+    /// `Hello`. Empty is an owner that leaves for nobody.
+    build: String,
+    /// The clients it has greeted and serves.
+    clients: AtomicUsize,
+}
+
+impl House {
+    pub fn new(build: String) -> Arc<Self> {
+        Arc::new(Self {
+            build,
+            clients: AtomicUsize::new(0),
+        })
+    }
+}
+
 pub struct Connection {
     registry: Sender<Post>,
+    house: Arc<House>,
     output: Arc<Output>,
     client: Option<String>,
     attended: bool,
@@ -60,9 +80,10 @@ pub struct Connection {
 
 impl Connection {
     /// `down` must return at once, refusing when its bounded queue is full.
-    pub fn new(registry: Sender<Post>, down: Sink<Down>) -> Self {
+    pub fn new(registry: Sender<Post>, house: Arc<House>, down: Sink<Down>) -> Self {
         Self {
             registry,
+            house,
             output: Arc::new(Output {
                 down: Mutex::new(down),
                 alive: AtomicBool::new(true),
@@ -78,30 +99,86 @@ impl Connection {
         !self.output.alive.load(Ordering::Acquire)
     }
 
+    /// Takes one line as it came. A first line that is a `Hello` of
+    /// another version is answered with this one; any other line that is
+    /// not a message closes the connection.
+    pub fn read(&mut self, line: &[u8]) {
+        if let Ok(up) = serde_json::from_slice(line) {
+            return self.take(up);
+        }
+
+        match Greeting::read(line) {
+            Some(other) if self.client.is_none() && other.version != VERSION => {
+                self.greet(&other.build, false);
+            }
+            _ => self.output.close(),
+        }
+    }
+
+    /// Answers a first message, and closes after the answer when this
+    /// client is not one to `serve`.
+    ///
+    /// A client that would start another lh as the owner is asking for that
+    /// one. If nobody else is here the registry decides: with no turn
+    /// running the owner leaves, which closes every connection unanswered,
+    /// and the client starts its own.
+    fn greet(&mut self, build: &str, serve: bool) {
+        let output = self.output.clone();
+        let stay = move |leaves: bool| {
+            if leaves {
+                output.close();
+                return false;
+            }
+
+            let greeted = output.send(Down::Hello { version: VERSION });
+            if !serve {
+                output.close();
+            }
+            greeted
+        };
+
+        let wanted = build.is_empty() || build == self.house.build;
+        let alone = self.house.clients.load(Ordering::Acquire) == 0;
+
+        if serve {
+            self.house.clients.fetch_add(1, Ordering::AcqRel);
+        }
+
+        if wanted || self.house.build.is_empty() || !alone {
+            stay(false);
+        } else {
+            self.post(Post::Yield(Sink::new(stay)));
+        }
+    }
+
     pub fn take(&mut self, up: Up) {
         if self.is_closed() {
             return;
         }
         let Some(client) = self.client.clone() else {
-            if let Up::Hello {
+            let Up::Hello {
                 version,
                 client,
                 attended,
+                build,
             } = up
-            {
-                self.output.send(Down::Hello { version: VERSION });
-                let valid = client.len() == 16
-                    && client
-                        .bytes()
-                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-                    && client != PARENT;
-                if version == VERSION && valid && !self.is_closed() {
-                    self.client = Some(client);
-                    self.attended = attended;
-                    return;
-                }
+            else {
+                self.output.close();
+                return;
+            };
+
+            let valid = client.len() == 16
+                && client
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                && client != PARENT;
+            let serve = version == VERSION && valid;
+
+            if serve {
+                self.client = Some(client);
+                self.attended = attended;
             }
-            self.output.close();
+            self.greet(&build, serve);
             return;
         };
 
@@ -313,5 +390,9 @@ impl Connection {
 impl Drop for Connection {
     fn drop(&mut self) {
         self.output.close();
+
+        if self.client.is_some() {
+            self.house.clients.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 }

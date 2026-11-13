@@ -22,7 +22,11 @@ pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u
         .map(PathBuf::from)
         .map_or_else(config::state_root, Ok)?;
     file::create_dir(&state)?;
-    let mut server = Server::bind(&state).map_err(|error| {
+    let build = match invocation.get("build") {
+        Some(build) => build.to_owned(),
+        None => lh_daemon::client::build(&std::env::current_exe()?)?,
+    };
+    let mut server = Server::bind(&state, build).map_err(|error| {
         if error.name() == "SocketInUse" {
             Error::new("DaemonAlreadyRunning").with(lh_core::error::Fact::Reason(
                 "a daemon is already running for this state directory".into(),
@@ -58,6 +62,9 @@ pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u
         .name("registry".into())
         .spawn(move || {
             registry.run(mailbox, || clock.moment());
+
+            // It ends by itself when the owner makes way for another lh.
+            cancel::CANCELLED.store(true, Ordering::SeqCst);
         })?;
     let stopped = cancel::CANCELLED.wake_fd()?;
     writeln!(std::io::stderr(), "daemon ready")?;
