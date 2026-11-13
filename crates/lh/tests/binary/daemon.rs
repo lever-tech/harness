@@ -705,3 +705,6 @@ fn a_run_hangup_detaches_but_interrupt_and_terminate_cancel() {
         assert_eq!(provider.finish().len(), 1);
     }
 }
+
+#[path = "daemon/commands.rs"]
+mod commands;
