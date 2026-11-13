@@ -174,7 +174,7 @@ impl fmt::Display for Verdict {
 
 /// The rule that decided, as approvals and `lh policy check` name it:
 /// `shell rule 3 "git push.*": ask`.
-pub fn describe(tool: &str, decided: Option<(usize, &Rule)>) -> String {
+pub(crate) fn describe(tool: &str, decided: Option<(usize, &Rule)>) -> String {
     match decided {
         None => format!("no {tool} rule matches: ask"),
         Some((
@@ -312,7 +312,7 @@ impl Serialize for Rules {
 }
 
 impl Rules {
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 

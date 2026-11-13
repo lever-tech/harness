@@ -385,33 +385,6 @@ fn thinking_goes_back_only_after_the_history_it_came_after() {
     assert_eq!(sent(&history).unsent, 1);
 }
 #[test]
-fn an_edited_reply_keeps_its_thinking_before_new_text() {
-    let user = Message::text(Role::User, "list".into());
-    let mut history = vec![user];
-    let reply = decoded(&calling()).unwrap().message;
-    let mut reply = after(&history, reply);
-    let state = Wire::AnthropicMessages.edited(reply.provider_state.as_ref().unwrap());
-    let state = state.unwrap();
-    assert_eq!(state.output.len(), 2);
-    assert_eq!(state.prefix, reply.provider_state.as_ref().unwrap().prefix);
-    reply.provider_state = Some(state);
-    reply.content = Some("Edited.".into());
-    reply.tool_calls.clear();
-    validate_replay(&reply).unwrap();
-    history.push(reply);
-    let body = sent(&history).body;
-    let content = &body["messages"][1]["content"];
-    assert_eq!(content[1]["type"], "redacted_thinking");
-    assert_eq!(content[2], json!({"type":"text","text":"Edited."}));
-    assert_eq!(content.as_array().unwrap().len(), 3);
-    // Without thinking, nothing is kept.
-    let text = Replay::new(
-        Wire::AnthropicMessages,
-        vec![json!({"type":"text","text":"x"})],
-    );
-    assert!(Wire::AnthropicMessages.edited(&text).is_none());
-}
-#[test]
 fn empty_assistant_projections_are_omitted_without_empty_result_batches() {
     for text in ["", " \n"] {
         let empty = Message::text(Role::Assistant, text.into());
@@ -436,32 +409,6 @@ fn empty_assistant_projections_are_omitted_without_empty_result_batches() {
     }
 }
 
-#[test]
-fn thinking_only_projection_is_kept_until_its_prefix_changes() {
-    let mut history = vec![Message::text(Role::User, "list".into())];
-    let mut reply = after(&history, decoded(&calling()).unwrap().message);
-    let state = reply.provider_state.as_ref().unwrap();
-    reply.provider_state = Wire::AnthropicMessages.edited(state);
-    reply.content = Some(String::new());
-    reply.tool_calls.clear();
-    history.push(reply);
-    history.push(Message::text(Role::User, "more".into()));
-    let kept = sent(&history);
-    assert_eq!(kept.unsent, 0);
-    assert_eq!(
-        kept.body["messages"][1]["content"]
-            .as_array()
-            .unwrap()
-            .len(),
-        2
-    );
-    history[0].content = Some("changed".into());
-    let omitted = sent(&history);
-    assert_eq!(omitted.unsent, 1);
-    let messages = omitted.body["messages"].as_array().unwrap();
-    assert_eq!(messages.len(), 2);
-    assert!(messages.iter().all(|m| m["role"] == "user"));
-}
 #[test]
 fn blank_text_is_not_sent_back() {
     let mut reply = decoded(&calling()).unwrap().message;

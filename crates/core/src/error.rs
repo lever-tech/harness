@@ -242,15 +242,9 @@ impl Error {
     pub(crate) const RUNTIME_DISCONNECTED: &'static str = "RuntimeDisconnected";
     pub(crate) const RUNTIME_PROTOCOL: &'static str = "RuntimeProtocol";
     pub const UNKNOWN_SESSION: &'static str = "UnknownSession";
-
-    /// What kind of failure this is, for an HTTP status or an exit code.
-    pub(crate) fn class(&self) -> Class {
-        Class::of(self.name)
-    }
 }
 
-/// What kind of failure a name is: the one table HTTP statuses and exit codes
-/// come from.
+/// What kind of failure a name is, including its command-line exit code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Class {
     /// The request or its arguments were wrong.
@@ -310,21 +304,6 @@ impl Class {
                 Self::Uncertain
             }
             _ => Self::Failed,
-        }
-    }
-    /// The HTTP status a failure is answered with: what the caller did wrong,
-    /// else that lh could not do it.
-    pub fn http_status(self) -> u16 {
-        match self {
-            Self::Invalid | Self::Invocation => 400,
-            Self::Unauthorized => 401,
-            Self::Forbidden => 403,
-            Self::NotFound => 404,
-            Self::MethodNotAllowed => 405,
-            Self::Conflict => 409,
-            Self::TooLarge => 413,
-            Self::Unavailable => 503,
-            Self::Cancelled | Self::Uncertain | Self::Failed => 500,
         }
     }
     /// The exit code `lh` ends with: 2 for a wrong command line, 130 when
@@ -505,34 +484,32 @@ mod tests {
     }
 
     #[test]
-    fn a_class_gives_one_status_and_one_exit_code() {
-        for (name, class, status, exit) in [
-            ("FileNotFound", Class::NotFound, 404, 1),
-            ("UnknownSession", Class::NotFound, 404, 1),
-            ("MethodNotAllowed", Class::MethodNotAllowed, 405, 1),
-            ("Unauthorized", Class::Unauthorized, 401, 1),
-            ("InvalidOrigin", Class::Forbidden, 403, 1),
-            ("SessionBusy", Class::Conflict, 409, 1),
-            ("RuntimeStopping", Class::Conflict, 409, 1),
+    fn a_class_gives_one_exit_code() {
+        for (name, class, exit) in [
+            ("FileNotFound", Class::NotFound, 1),
+            ("UnknownSession", Class::NotFound, 1),
+            ("MethodNotAllowed", Class::MethodNotAllowed, 1),
+            ("Unauthorized", Class::Unauthorized, 1),
+            ("InvalidOrigin", Class::Forbidden, 1),
+            ("SessionBusy", Class::Conflict, 1),
+            ("RuntimeStopping", Class::Conflict, 1),
             // Stale history is a conflict, not a malformed request.
-            ("SessionChanged", Class::Conflict, 409, 1),
-            ("RuntimeChanged", Class::Conflict, 409, 1),
-            ("InvalidArgument", Class::Invalid, 400, 1),
-            ("NothingToRewind", Class::Invalid, 400, 1),
-            ("ViewLimit", Class::Unavailable, 503, 1),
-            ("PromptLimit", Class::TooLarge, 413, 1),
-            ("InvalidPrompt", Class::Invalid, 400, 1),
-            ("InvalidInvocation", Class::Invocation, 400, 2),
-            ("Cancelled", Class::Cancelled, 500, 130),
-            ("RuntimeAmbiguous", Class::Uncertain, 500, 1),
-            ("RuntimeDisconnected", Class::Uncertain, 500, 1),
-            ("RuntimeProtocol", Class::Uncertain, 500, 1),
-            ("ConnectFailed", Class::Failed, 500, 1),
+            ("SessionChanged", Class::Conflict, 1),
+            ("RuntimeChanged", Class::Conflict, 1),
+            ("InvalidArgument", Class::Invalid, 1),
+            ("NothingToRewind", Class::Invalid, 1),
+            ("ViewLimit", Class::Unavailable, 1),
+            ("PromptLimit", Class::TooLarge, 1),
+            ("InvalidPrompt", Class::Invalid, 1),
+            ("InvalidInvocation", Class::Invocation, 2),
+            ("Cancelled", Class::Cancelled, 130),
+            ("RuntimeAmbiguous", Class::Uncertain, 1),
+            ("RuntimeDisconnected", Class::Uncertain, 1),
+            ("RuntimeProtocol", Class::Uncertain, 1),
+            ("ConnectFailed", Class::Failed, 1),
         ] {
-            let error = Error::new(name);
-            assert_eq!(error.class(), class, "{name}");
-            let codes = (class.http_status(), class.exit_code());
-            assert_eq!(codes, (status, exit), "{name}");
+            assert_eq!(Class::of(name), class, "{name}");
+            assert_eq!(class.exit_code(), exit, "{name}");
         }
     }
 

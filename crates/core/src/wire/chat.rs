@@ -352,7 +352,7 @@ fn accounting(value: &Value, finish: &str) -> Result<bool> {
 }
 /// The request body without `extra_body`, which the caller merges, and the
 /// hash of all it sends: the `Prefix` of its reply.
-pub fn request(
+pub(crate) fn request(
     to: &Target,
     tools: Vec<Value>,
     messages: &[Message],

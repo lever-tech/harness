@@ -35,14 +35,6 @@ pub fn prefix(text: &str, limit: usize) -> &str {
     }
     &text[..end]
 }
-/// The longest end of `text` within `limit` bytes.
-pub fn suffix(text: &str, limit: usize) -> &str {
-    let mut start = text.len().saturating_sub(limit);
-    while !text.is_char_boundary(start) {
-        start += 1;
-    }
-    &text[start..]
-}
 /// A control or bidi character: one that could move the cursor or reorder a
 /// line if printed.
 pub fn moves(ch: char) -> bool {
@@ -51,7 +43,7 @@ pub fn moves(ch: char) -> bool {
 }
 /// A control or bidi character as a space, which keeps the columns of a
 /// line that is shown with a caret under it.
-pub fn blank(ch: char) -> char {
+pub(crate) fn blank(ch: char) -> char {
     if moves(ch) { ' ' } else { ch }
 }
 /// Provider, user, path, and tool text crosses this before it is printed: no
@@ -85,11 +77,10 @@ pub struct Texts<T, const COUNT: usize, const BYTES: usize> {
     cursor: usize,
 }
 impl<T: AsRef<str>, const COUNT: usize, const BYTES: usize> Texts<T, COUNT, BYTES> {
+    // Consumers need the count; do not retain an unused emptiness API.
+    #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize {
         self.items.len()
-    }
-    pub fn is_empty(&self) -> bool {
-        self.items.is_empty()
     }
     pub fn get(&self, index: usize) -> Option<&T> {
         self.items.get(index)
@@ -99,10 +90,6 @@ impl<T: AsRef<str>, const COUNT: usize, const BYTES: usize> Texts<T, COUNT, BYTE
     }
     pub fn cursor(&self) -> usize {
         self.cursor
-    }
-    /// Whether a text of `bytes` more fits with none going.
-    pub fn fits(&self, bytes: usize) -> bool {
-        self.items.len() < COUNT && self.bytes + bytes <= BYTES
     }
     pub fn seek(&mut self, index: usize) {
         self.cursor = index.min(self.items.len());
@@ -121,15 +108,11 @@ impl<T: AsRef<str>, const COUNT: usize, const BYTES: usize> Texts<T, COUNT, BYTE
         self.cursor = self.items.len();
         self.trim();
     }
-    pub fn pop(&mut self) -> Option<T> {
+    pub(crate) fn pop(&mut self) -> Option<T> {
         let item = self.items.pop_front()?;
         self.bytes -= item.as_ref().len();
         self.cursor = self.cursor.saturating_sub(1);
         Some(item)
-    }
-    pub fn take(&mut self) -> Vec<T> {
-        (self.bytes, self.cursor) = (0, 0);
-        self.items.drain(..).collect()
     }
     /// The oldest texts before the cursor go until the bounds hold.
     fn trim(&mut self) {
@@ -186,11 +169,12 @@ mod tests {
         }
         assert_eq!((list.len(), list.cursor()), (3, 3), "the oldest went");
         assert_eq!(list.get(0).unwrap(), "b");
-        assert!(!list.fits(1), "full by count");
         // A push at the cursor drops what came after it.
         list.seek(1);
         list.push("e".into());
-        assert_eq!(list.take(), ["b", "e"]);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list.get(0).unwrap(), "b");
+        assert_eq!(list.get(1).unwrap(), "e");
         // The newest stays alone past the byte budget.
         list.push("toolong".into());
         assert_eq!((list.len(), list.last().unwrap().as_str()), (1, "toolong"));
@@ -203,10 +187,5 @@ mod tests {
         assert_eq!(prefix("abcdef", 3), "abc");
         assert_eq!(prefix("abc", 9), "abc");
         assert_eq!(prefix("aé", 2), "a", "é is two bytes");
-        assert_eq!(suffix("abcdef", 3), "def");
-        assert_eq!(suffix("abc", 9), "abc");
-        assert_eq!(suffix("aé", 2), "é");
-        assert_eq!(suffix("aé", 1), "", "é does not fit one byte");
-        assert_eq!(suffix("", 3), "");
     }
 }

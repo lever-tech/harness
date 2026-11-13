@@ -80,7 +80,7 @@ impl<R: BufRead> Events<R> {
         Ok(Some(line))
     }
     /// After a stream's end marker only whitespace may follow.
-    pub fn finish(mut self) -> Result<()> {
+    pub(crate) fn finish(mut self) -> Result<()> {
         loop {
             let bytes = self.input.fill_buf()?;
             if bytes.is_empty() {

@@ -365,7 +365,7 @@ fn assemble(items: &[Value]) -> Result<Message> {
     super::sealed(message, Replay::new(Wire::OpenaiResponses, items.to_vec()))
 }
 /// The request body without `extra_body`, which the caller merges.
-pub fn request(
+pub(crate) fn request(
     model: &str,
     mut tools: Vec<Value>,
     messages: &[Message],
@@ -462,7 +462,7 @@ fn only_reasoning(items: &[Value]) -> bool {
 /// The readable reasoning of a reply: `None` without reasoning items, empty
 /// when the provider hid all of it. An item's summary says it; without one,
 /// the item's `reasoning_text` content does.
-pub fn summary(replay: &Replay) -> Option<String> {
+pub(crate) fn summary(replay: &Replay) -> Option<String> {
     let items = replay.output.iter().filter(|i| i["type"] == "reasoning");
     let mut found = false;
     let mut parts = Vec::new();

@@ -3,7 +3,7 @@
 //! argv, key and colour values, provider observations,
 //! the provider wires (request bodies, stream decoding, the prefix hash
 //! over a host-supplied digest), SSE framing, policy
-//! rules and decisions, and persisted warming phases. No host I/O, no clock, no
+//! rules and decisions. No host I/O, no clock, no
 //! paths: every crate above it builds on these.
 #![deny(unreachable_pub, clippy::pub_use)]
 pub mod argv;
@@ -29,7 +29,6 @@ pub mod tool;
 pub mod url;
 pub mod usage;
 pub mod value;
-pub mod warming;
 pub mod wire;
 
 // The names every crate above uses most, at the root.

@@ -239,7 +239,6 @@ impl Glance {
                     self.measured = attempt.usage;
                 }
             }
-            Record::Warm(warm) => self.usage.count(&warm.exchange),
 
             Record::Edit(edit) => {
                 if let Some(frame) = &edit.frame {

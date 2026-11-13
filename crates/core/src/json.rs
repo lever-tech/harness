@@ -1,9 +1,6 @@
 //! Serde owns JSON syntax. Visitors reject duplicate keys, excessive depth,
 //! and out-of-range whole numbers; encoding is bounded.
-use crate::{
-    error::{Error, Fact, Result},
-    text,
-};
+use crate::error::{Error, Result};
 use serde::{
     Deserialize, Serialize,
     de::{self, DeserializeOwned, DeserializeSeed, MapAccess, SeqAccess, Unexpected, Visitor},
@@ -20,7 +17,7 @@ use std::{
 pub struct Int<const MIN: u32, const MAX: u32>(pub u32);
 impl<const MIN: u32, const MAX: u32> Int<MIN, MAX> {
     /// Also check values constructed in Rust before writing them to a log.
-    pub fn valid(self) -> bool {
+    pub(crate) fn valid(self) -> bool {
         (MIN..=MAX).contains(&self.0)
     }
 }
@@ -45,29 +42,6 @@ impl<const MIN: u32, const MAX: u32> Visitor<'_> for Int<MIN, MAX> {
 pub fn parse<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     Ok(serde_json::from_value(value(bytes)?)?)
 }
-
-/// A file the user writes, such as the configuration or a policy: strict
-/// JSON, then the typed value with its positions. Its error keeps the
-/// parser's reason, which may quote the file: the user's own, without secrets.
-pub fn document<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
-    let parse = || -> serde_json::Result<T> {
-        strict(bytes)?;
-        serde_json::from_slice(bytes)
-    };
-    parse().map_err(|error| {
-        let reason = error.to_string();
-        let position = format!(" at line {} column {}", error.line(), error.column());
-        let reason = reason.strip_suffix(&position).unwrap_or(&reason);
-        let mut cut = text::prefix(reason, REASON).to_owned();
-        if cut.len() < reason.len() {
-            cut.push('…');
-        }
-        Error::from(error).with(Fact::Reason(cut))
-    })
-}
-
-/// Bytes of a parser's reason: room for the fields it expected.
-const REASON: usize = 512;
 
 pub fn value(bytes: &[u8]) -> Result<Value> {
     Ok(strict(bytes)?)
@@ -165,18 +139,18 @@ pub fn encode(value: &impl Serialize, limit: usize) -> Result<Vec<u8>> {
     Ok(out.bytes)
 }
 
-pub fn field<'a>(value: &'a Value, name: &str) -> Result<&'a Value> {
+pub(crate) fn field<'a>(value: &'a Value, name: &str) -> Result<&'a Value> {
     value.get(name).ok_or(Error::new("InvalidResponse"))
 }
-pub fn text<'a>(value: &'a Value, name: &str) -> Result<&'a str> {
+pub(crate) fn text<'a>(value: &'a Value, name: &str) -> Result<&'a str> {
     field(value, name)?
         .as_str()
         .ok_or(Error::new("InvalidResponse"))
 }
-pub fn present<'a>(value: &'a Value, name: &str) -> Option<&'a Value> {
+pub(crate) fn present<'a>(value: &'a Value, name: &str) -> Option<&'a Value> {
     value.get(name).filter(|v| !v.is_null())
 }
-pub fn optional<'a>(value: &'a Value, name: &str) -> Result<Option<&'a str>> {
+pub(crate) fn optional<'a>(value: &'a Value, name: &str) -> Result<Option<&'a str>> {
     present(value, name)
         .map(|v| v.as_str().ok_or(Error::new("InvalidResponse")))
         .transpose()
@@ -188,17 +162,15 @@ mod tests {
     #[test]
     fn whole_numbers_reject_bad_parses_and_constructed_values() {
         for good in ["1", "2", "3"] {
-            let number: Int<1, 3> = document(good.as_bytes()).unwrap();
+            let number: Int<1, 3> = parse(good.as_bytes()).unwrap();
             assert!(number.valid());
             assert_eq!(serde_json::to_string(&number).unwrap(), good);
         }
         for bad in ["0", "4", "-1", "1.5", "4294967296", "\"2\"", "null"] {
-            assert!(document::<Int<1, 3>>(bad.as_bytes()).is_err(), "{bad}");
+            assert!(parse::<Int<1, 3>>(bad.as_bytes()).is_err(), "{bad}");
         }
         assert!(!Int::<1, 3>(0).valid());
         assert!(!Int::<1, 3>(4).valid());
-        let error = document::<Int<1, 3>>(b"4").unwrap_err().report(false);
-        assert!(error.contains("a whole number in 1..=3"), "{error}");
     }
 
     #[test]

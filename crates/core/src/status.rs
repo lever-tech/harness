@@ -60,14 +60,6 @@ pub struct Timing {
     pub by_phase: BTreeMap<Phase, u64>,
 }
 impl Timing {
-    pub fn queued(total_ms: u64) -> Self {
-        Self {
-            total_ms,
-            ended_unix_ms: 0,
-            by_phase: BTreeMap::from([(Phase::Queued, total_ms)]),
-        }
-    }
-
     pub fn valid(&self) -> bool {
         self.by_phase
             .values()

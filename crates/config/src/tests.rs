@@ -645,7 +645,6 @@ fn retry_budget_defaults_to_five_minutes_and_has_explicit_bounds() {
 fn unsupported_fields_are_refused_and_never_advertised() {
     let manual = manual();
     for name in [
-        "cache_warming",
         "prompt_cache",
         "notify",
         "tracing",

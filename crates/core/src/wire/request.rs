@@ -10,7 +10,6 @@ use crate::{
     url::Url,
     wire::{self, Reasoning, Wire},
 };
-use std::sync::Arc;
 
 /// A request body, built once for all attempts that send it.
 pub struct Body {
@@ -23,9 +22,6 @@ pub struct Body {
     pub prefix: Option<String>,
     /// Replies whose thinking it leaves out.
     pub unsent: usize,
-    /// The refresh that keeps its prompt cache warm, when warming is on:
-    /// the same bytes but the output cap, or why it cannot be replayed.
-    pub warm: Option<Result<Arc<[u8]>>>,
 }
 
 /// The request body `frame` makes for `messages`, with its extra fields.
@@ -35,7 +31,6 @@ pub fn body(
     urls: &mut Urls,
     cache_key: &str,
     digest: Digest,
-    warm: bool,
 ) -> Result<Body> {
     // These wires require paired, ordered calls and results. Refuse an
     // unsupported authored structure locally; never rewrite or seal it.
@@ -87,9 +82,7 @@ pub fn body(
         body.extend(extra.clone());
     }
     let bytes = json::encode(&request.body, wire::BODY_LIMIT)?;
-    let warm = warm.then(|| wire::warm_body(frame.wire, &mut request.body).map(Arc::from));
     Ok(Body {
-        warm,
         sha256: hex(&digest(&bytes)[..8]),
         bytes,
         prefix: request.prefix,
@@ -109,7 +102,7 @@ pub fn cache_key(digest: Digest, session: &[u8]) -> String {
 /// there the field is sent even empty, which keeps a reply that streamed no
 /// thinking from failing the next request. Every other endpoint takes
 /// `reasoning`, as OpenAI-compatible servers stream it.
-pub fn reasoning(host: Option<&str>) -> Reasoning {
+pub(crate) fn reasoning(host: Option<&str>) -> Reasoning {
     match host {
         Some("opencode.ai") => Reasoning::Content,
         _ => Reasoning::Text,
