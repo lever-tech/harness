@@ -117,7 +117,23 @@ impl RegistryHost for Host {
                 None => lh_host::view::shell(&config, &self.clock)?,
             }),
         };
-        let (mut opening, machine) = open::configured(&config, &self.clock)?;
+        let (mut opening, mut machine) = open::configured(&config, &self.clock)?;
+        let own = machine.grant.own().clone();
+        machine.grant = match saved.as_ref().and_then(State::grant) {
+            Some(saved) if start.id.contains('/') => {
+                // Keep logged ancestors/tree, refresh only own from today's config; the next parent prompt supplies its current grant.
+                let mut grant = saved.as_ref().clone();
+                grant.layers[0] = own;
+                grant
+            }
+            _ => match start.birth.and_then(|birth| birth.grant.as_deref()) {
+                Some(parent) => parent.carve(own).map_err(|why| {
+                    Error::new("NotStartable").with(lh_core::error::Fact::Reason(why))
+                })?,
+                None => machine.grant,
+            },
+        };
+
         if let Record::Settings(opened) = &mut opening[2] {
             opened.name = settings
                 .and_then(|settings| settings.name.clone())

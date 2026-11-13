@@ -200,15 +200,41 @@ impl Machine {
 
                 Ok(ToolRequest::Shell(call))
             }
-            Tool::Mcp(arguments) => Ok(ToolRequest::Mcp(McpCall {
-                tool_call_id: call.id.clone(),
-                arguments: Arc::new(arguments),
-            })),
+            Tool::Mcp(arguments) => {
+                let grant = self.grant();
+                let server = &arguments.server;
+
+                if !grant.shows(server, None) {
+                    let servers = match grant.servers().as_slice() {
+                        [] => "none is available now".into(),
+                        names => format!("the servers are {}", names.join(", ")),
+                    };
+                    return Err(format!("unknown server {server:?}; {servers}"));
+                }
+
+                if let Some(tool) = &arguments.tool
+                    && !grant.shows(server, Some(tool))
+                {
+                    return Err(format!(
+                        "server {server:?} has no tool {tool:?}; list them with \
+                         {{\"server\":{server:?}}}"
+                    ));
+                }
+
+                Ok(ToolRequest::Mcp(McpCall {
+                    tool_call_id: call.id.clone(),
+                    arguments: Arc::new(arguments),
+                }))
+            }
             Tool::Agent(mut arguments) => {
                 match &mut arguments.action {
                     AgentAction::Send { name, profile, .. } => {
                         let known = self.state.child(name);
                         let resolved = Self::child_profile(name, profile.as_deref(), known)?;
+
+                        if !self.grant().starts(&resolved) {
+                            return Err(self.grant().unstartable(&resolved));
+                        }
 
                         let mut names = self.state.children().keys();
                         let collision =

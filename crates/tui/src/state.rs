@@ -1167,6 +1167,7 @@ pub(crate) mod tests {
             rec(Role::User, "go"),
             msg(reply),
             Record::Policy(lh_core::record::PolicyRecord {
+                layer: 0,
                 tool_call_id: "one".into(),
                 command: Some("printf hi".into()),
                 mcp: None,

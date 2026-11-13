@@ -4,6 +4,7 @@ use crate::actor::Handle;
 use lh_core::{
     conversation::{Message, OUTPUT_LIMIT, SERVER_FAILED, Status, ToolResult},
     error::{Error, Fact, Result},
+    grant::Grant,
     value::Load,
 };
 use lh_host::{
@@ -32,6 +33,7 @@ pub(super) fn start(
     call: McpCall,
     number: usize,
     loads: Vec<Load>,
+    grant: Arc<Grant>,
     back: Handle,
 ) -> Option<Job<String>> {
     let cancel = Arc::new(Flag::new(false));
@@ -43,7 +45,7 @@ pub(super) fn start(
     let reply = back.clone();
     let spawned = thread::Builder::new().name("mcp".into()).spawn(move || {
         let ran = catch_unwind(AssertUnwindSafe(|| {
-            perform(&settings, &call, number, &loads, &flag)
+            perform(&settings, &call, number, &loads, &grant, &flag)
         }))
         .unwrap_or_else(|_| Err(Error::new("WorkerPanicked")))
         .map(Box::new)
@@ -94,14 +96,14 @@ fn arguments(
 
 /// Shares the catalog without cloning definitions; hidden tools look absent to the model.
 fn visible<'a>(
-    settings: &'a Settings,
+    grant: &'a Grant,
     server: &'a str,
     catalog: &'a mcp::Catalog,
 ) -> impl Iterator<Item = &'a mcp::Tool> {
     catalog
         .tools
         .iter()
-        .filter(move |tool| settings.config.profile.shows(server, &tool.name))
+        .filter(move |tool| grant.shows(server, Some(&tool.name)))
 }
 
 /// Executes within one timeout, including discovery, then publishes the same object envelope shell uses.
@@ -110,32 +112,21 @@ fn perform(
     call: &McpCall,
     number: usize,
     loads: &[Load],
+    grant: &Grant,
     flag: &Flag,
 ) -> Result<Message> {
     cancel::check(flag)?;
     let config = &settings.config;
     let args = &call.arguments;
     let server = args.server.as_str();
-    let servers = config.profile.servers();
-    let offered = servers.contains(&server);
-    let configured = config.file.mcp_servers.get(server).filter(|_| offered);
-    let Some(configured) = configured else {
-        let names = match servers.as_slice() {
-            [] => "none is available now".into(),
-            names => format!("the servers are {}", names.join(", ")),
-        };
-        return Err(refused(format!("unknown server {server:?}; {names}")));
-    };
+    let configured = config
+        .file
+        .mcp_servers
+        .get(server)
+        .ok_or_else(|| refused(format!("unknown server {server:?}")))?;
     let no_tool = |tool: &str| {
         format!("server {server:?} has no tool {tool:?}; list them with {{\"server\":{server:?}}}")
     };
-    if let Some(tool) = args
-        .tool
-        .as_deref()
-        .filter(|tool| !config.profile.shows(server, tool))
-    {
-        return Err(refused(no_tool(tool)));
-    }
     let arguments = arguments(settings, args, loads)?;
     let timeout = args
         .timeout
@@ -156,7 +147,7 @@ fn perform(
     if let Some(tool) = &args.tool
         && let Ok(catalog) = tools(false)
         && catalog.dropped == 0
-        && !visible(settings, server, &catalog).any(|listed| listed.name == *tool)
+        && !catalog.tools.iter().any(|listed| listed.name == *tool)
     {
         let result = ToolResult {
             error: Some("UnknownTool".into()),
@@ -179,9 +170,9 @@ fn perform(
         started,
     )?;
     let given = match (&args.tool, &arguments) {
-        (None, _) => tools(true).map(|catalog| (mcp::listing(visible(settings, server, &catalog), catalog.dropped), false)),
+        (None, _) => tools(true).map(|catalog| (mcp::listing(visible(grant, server, &catalog), catalog.dropped), false)),
         (Some(tool), None) => tools(false).map(|catalog| {
-            match visible(settings, server, &catalog).find(|listed| listed.name == *tool) {
+            match visible(grant, server, &catalog).find(|listed| listed.name == *tool) {
                 Some(tool) => (mcp::describe(tool), false),
                 None if catalog.dropped == 0 => (format!("server {server:?} no longer lists tool {tool:?}\n"), true),
                 None => (format!("server {server:?} lists more tools than lh keeps ({} left out), so tool {tool:?} has no description here; call it with arguments\n", catalog.dropped), true),

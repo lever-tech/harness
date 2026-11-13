@@ -192,6 +192,7 @@ impl Connection {
             Up::Prompt { session, key, text } => self.input(
                 session,
                 Input::Prompt {
+                    grant: None,
                     client,
                     key,
                     text,

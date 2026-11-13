@@ -233,7 +233,7 @@ fn every_input_and_seen_goes_by_session_to_the_registry() {
         })
         .collect();
     assert!(
-        matches!(&inputs[0], Input::Prompt { client, key: 7, text, origin: InputOrigin::View } if client == CLIENT && text == "hello")
+        matches!(&inputs[0], Input::Prompt { client, key: 7, text, origin: InputOrigin::View, grant: None } if client == CLIENT && text == "hello")
     );
     assert!(
         matches!(&inputs[1], Input::Compact { client, key: 8, focus: Some(focus) } if client == CLIENT && focus == "focus")

@@ -1,0 +1,388 @@
+//! Resolved profiles become durable carved grants at the daemon boundary.
+use lh_core::{argv::Argv, grant::Grant, record::InputOrigin};
+use lh_daemon::{
+    actor::Mail,
+    log, open,
+    registry::{Birth, Host as RegistryHost, Post, Registry, Start},
+    sessions::{Host, LIVE_BUDGET, Options},
+};
+use lh_host::{clock::Clock, config::Config, file::Directory};
+use lh_session::{
+    machine::Input,
+    protocol::Event,
+    record::{Outcome, Record},
+};
+use lh_testkit::{Peer, chat, response, sh, tempdir, write};
+use serde_json::{Value, json};
+use std::{
+    sync::{Arc, mpsc},
+    thread,
+};
+
+fn call(index: usize, id: &str, tool: &str, arguments: Value) -> Value {
+    json!({"index": index, "id": id, "type": "function", "function": {
+        "name": tool, "arguments": arguments.to_string()
+    }})
+}
+
+fn grant(records: &[Record]) -> &Grant {
+    records
+        .iter()
+        .find_map(|record| match record {
+            Record::Grant(grant) => Some(grant.as_ref()),
+            _ => None,
+        })
+        .unwrap()
+}
+
+/// A real parent delegates, the child's forbidden calls never reach leaves.
+#[test]
+fn child_authority() {
+    let root = tempdir();
+    let parent = Peer::start(vec![
+        response(&chat(Some(json!([call(
+            0,
+            "send",
+            "agent",
+            json!({"name":"child","profile":"child","prompt":"work"})
+        )])))),
+        response(&chat(Some(json!([call(
+            0,
+            "wait",
+            "agent",
+            json!({"wait":["child"]})
+        )])))),
+        response(&chat(None)),
+    ]);
+    let child = Peer::start(vec![
+        response(&chat(Some(json!([
+            call(
+                0,
+                "parent-denies",
+                "shell",
+                json!({"command":"parent-only"})
+            ),
+            call(1, "child-denies", "shell", json!({"command":"child-only"})),
+            call(
+                2,
+                "private-server",
+                "mcp",
+                json!({"server":"private","tool":"lookup","arguments":{}})
+            ),
+            call(
+                3,
+                "hidden-tool",
+                "mcp",
+                json!({"server":"shared","tool":"delete","arguments":{}})
+            ),
+        ])))),
+        response(&chat(None)),
+    ]);
+    let path = root.path().join("config.json");
+    write(
+        &path,
+        json!({
+            "mcp_servers": {"shared":{"command":["/bin/false"]}, "private":{"command":["/bin/false"]}},
+            "profiles": {
+                "parent": {"endpoint": parent.url, "wire":"chat_completions", "model":"p", "shell": sh(),
+                    "agents":["child"], "max_running_agents":2, "mcp":["shared get*"],
+                    "policy":{"agent":"allow", "shell":{"parent-only":"deny", "child-only":"allow"}, "mcp":"allow"}},
+                "child": {"endpoint": child.url, "wire":"chat_completions", "model":"c", "shell":"exit 99",
+                    "max_running_agents":64, "mcp":["shared", "private"],
+                    "policy":{"shell":{"parent-only":"allow", "child-only":"deny"}, "mcp":"allow"}}
+            }
+        }),
+    );
+    let clock = Clock::test(None);
+    let host = Host::new(&path, clock.clone());
+    let (registry, mailbox) = Registry::new(root.path().into(), host, LIVE_BUDGET);
+    let inbox = registry.inbox();
+    let running = thread::spawn(move || registry.run(mailbox, || clock.moment()));
+    let (reply, made) = mpsc::channel();
+    inbox
+        .send(Post::Create {
+            id: Some("parent".into()),
+            profile: "parent".into(),
+            reply: reply.into(),
+        })
+        .unwrap();
+    assert_eq!(
+        made.recv_timeout(lh_testkit::HANG).unwrap().unwrap(),
+        "parent"
+    );
+    let (view, events) = mpsc::sync_channel(256);
+    inbox
+        .send(Post::Mail {
+            id: "parent".into(),
+            mail: Mail::Subscribe(view.into()),
+        })
+        .unwrap();
+    inbox
+        .send(Post::Mail {
+            id: "parent".into(),
+            mail: Mail::Input(Input::Prompt {
+                client: "00000000000000aa".into(),
+                key: 1,
+                text: "delegate".into(),
+                origin: InputOrigin::View,
+                grant: None,
+            }),
+        })
+        .unwrap();
+    loop {
+        match events.recv_timeout(lh_testkit::HANG).unwrap() {
+            Event::Record { record, .. } => {
+                if let Record::Done(done) = record.as_ref() {
+                    assert_eq!(done.outcome, Outcome::Completed);
+                    break;
+                }
+            }
+            Event::Fault(error) => panic!("{error}"),
+            _ => {}
+        }
+    }
+    inbox.send(Post::Close).unwrap();
+    running.join().unwrap();
+
+    let parent_dir = Directory::open(&root.path().join("parent")).unwrap();
+    let child_dir = Directory::open(&parent_dir.path().join("agents/child")).unwrap();
+    let parent_log = log::read(&parent_dir).unwrap();
+    let child_log = log::read(&child_dir).unwrap();
+    let own = grant(&child_log);
+    assert_eq!(own.layers.len(), 2);
+    assert_eq!(own.tree, grant(&parent_log).tree);
+    assert_eq!(own.tree.running, 2);
+    assert!(!own.tree.auto);
+    assert!(own.own().servers.contains_key("private"));
+    assert!(!own.shows("private", None));
+    assert_eq!(
+        child_log
+            .iter()
+            .filter(|record| matches!(record, Record::Grant(_)))
+            .count(),
+        1
+    );
+
+    for (id, layer) in [("parent-denies", 1), ("child-denies", 0)] {
+        let policy = child_log
+            .iter()
+            .find_map(|record| match record {
+                Record::Policy(policy) if policy.tool_call_id == id => Some(policy),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(policy.layer, layer);
+        assert_eq!(policy.decision, Some(lh_core::policy::Action::Deny));
+    }
+    let refused = child_log
+        .iter()
+        .find_map(|record| match record {
+            Record::Message { message, .. }
+                if message.tool_call_id.as_deref() == Some("private-server") =>
+            {
+                Some(message)
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        refused.result.as_ref().unwrap().reason,
+        Some(lh_core::conversation::Skip::Invalid)
+    );
+    assert!(
+        refused
+            .content
+            .as_deref()
+            .unwrap()
+            .contains("unknown server")
+    );
+    assert!(!child_log.iter().any(
+        |record| matches!(record, Record::Policy(policy) if policy.tool_call_id == "private-server")
+    ));
+    assert!(!child_dir.path().join("mcp-private.log").exists());
+    assert!(!child_dir.path().join("mcp-shared.log").exists());
+    let hidden = child_log
+        .iter()
+        .find_map(|record| match record {
+            Record::Message { message, .. }
+                if message.tool_call_id.as_deref() == Some("hidden-tool") =>
+            {
+                Some(message)
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        hidden.result.as_ref().unwrap().reason,
+        Some(lh_core::conversation::Skip::Invalid)
+    );
+    assert!(hidden.content.as_deref().unwrap().contains("has no tool"));
+    assert_eq!(parent.finish().len(), 3);
+    assert_eq!(child.finish().len(), 2);
+}
+
+fn child_start(host: &mut Host, dir: &Directory, birth: Option<&Birth>) {
+    let (registry, _posts) = mpsc::channel();
+    let handle = host
+        .start(Start {
+            id: "parent/child",
+            dir,
+            birth,
+            registry,
+            watcher: Box::new(|report| assert!(report.fault.is_none())),
+        })
+        .unwrap();
+    handle
+        .mail(Mail::Close)
+        .unwrap_or_else(|_| panic!("actor closed early"));
+}
+
+#[test]
+fn reopened_child_keeps_tree() {
+    let root = tempdir();
+    let path = root.path().join("config.json");
+    let mut settings = json!({"profiles": {
+        "parent": {"endpoint":"http://127.0.0.1:1", "wire":"chat_completions", "model":"m", "shell":sh(),
+            "agents":["child"], "max_running_agents":2, "policy":{"agent":"allow"}},
+        "child": {"endpoint":"http://127.0.0.1:1", "wire":"chat_completions", "model":"m", "shell":"exit 99",
+            "max_running_agents":64, "policy":{"shell":"allow"}}
+    }});
+    write(&path, &settings);
+    let clock = Clock::test(None);
+    let mut config = Config::load(&path, Some("parent")).unwrap();
+    config.auto = true;
+    config.shell = Some(Argv::read("/bin/sh\n-c").unwrap());
+    let (_, machine) = open::configured(&config, &clock).unwrap();
+    let tree = machine.grant.tree;
+    let birth = Birth {
+        profile: "child".into(),
+        shell: config.shell.clone(),
+        grant: Some(Arc::new(machine.grant)),
+    };
+    let child_dir = Directory::create(&root.path().join("child")).unwrap();
+    let mut host = Host::new(&path, clock.clone());
+    child_start(&mut host, &child_dir, Some(&birth));
+    drop(host);
+    let first = log::read(&child_dir).unwrap();
+    assert_eq!(grant(&first).layers.len(), 2);
+    assert_eq!(grant(&first).tree, tree);
+
+    settings["profiles"]["parent"]["max_running_agents"] = json!(7);
+    settings["profiles"]["parent"]["policy"] = json!({"shell":"deny"});
+    settings["profiles"]["child"]["policy"] = json!({"shell":"deny"});
+    write(&path, &settings);
+    let mut host = Host::new(&path, clock).with_root(
+        "parent".into(),
+        Options {
+            auto: false,
+            ..Options::default()
+        },
+    );
+    child_start(&mut host, &child_dir, None);
+    drop(host);
+    let reopened = log::read(&child_dir).unwrap();
+    let last = reopened
+        .iter()
+        .rev()
+        .find_map(|record| match record {
+            Record::Grant(grant) => Some(grant),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(last.tree, tree);
+    assert_eq!(last.layers[1], grant(&first).layers[1]);
+    assert_ne!(last.own().policy, grant(&first).own().policy);
+    assert_eq!(reopened.len(), first.len() + 1);
+}
+
+mod common;
+
+#[test]
+fn unreadable_mount_never_freezes() {
+    use lh_core::conversation::{Call, Message, Role, Skip};
+    use lh_session::{
+        fold::State,
+        machine::{Effect, Machine},
+    };
+
+    let root = tempdir();
+    let path = root.path().join("config.json");
+    write(
+        &path,
+        json!({
+            "mounts": {
+                "readable": {"dir": root.path(), "model": "read"},
+                "hidden": {"dir": root.path(), "model": "none"}
+            },
+            "profiles": {"parent": {
+                "endpoint": "http://127.0.0.1:1", "wire": "chat_completions", "model": "m", "shell": sh()
+            }}
+        }),
+    );
+    let mut config = Config::load(&path, Some("parent")).unwrap();
+    config.auto = true;
+    config.shell = Some(Argv::read("/bin/sh\n-c").unwrap());
+    let (opening, config) = open::configured(&config, &Clock::test(None)).unwrap();
+    assert!(config.grant.own().mounts.contains("readable"));
+    assert!(!config.grant.own().mounts.contains("hidden"));
+
+    let (mut machine, mut effects) =
+        Machine::new(config, State::replay(&opening).unwrap()).unwrap();
+    effects.extend(machine.handle(
+        Input::Prompt {
+            client: common::CLIENT.into(),
+            key: 1,
+            text: "read".into(),
+            origin: InputOrigin::View,
+            grant: None,
+        },
+        common::now(0),
+    ));
+    let request = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Request { id, .. } => Some(*id),
+            _ => None,
+        })
+        .unwrap();
+    let mut message = Message::text(Role::Assistant, String::new());
+    message.tool_calls.push(Call::shell(
+        "read".into(),
+        json!({"load": "hidden/file"}).to_string(),
+    ));
+    effects.extend(machine.handle(
+        Input::Replied {
+            request,
+            exchange: Box::new(common::said(message)),
+        },
+        common::now(1),
+    ));
+
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Freeze { .. } | Effect::Run(_)))
+    );
+    let refused = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Append(record) => match record.as_ref() {
+                Record::Message { message, .. }
+                    if message.tool_call_id.as_deref() == Some("read") =>
+                {
+                    Some(message)
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(refused.result.as_ref().unwrap().reason, Some(Skip::Invalid));
+    assert!(
+        refused
+            .content
+            .as_deref()
+            .unwrap()
+            .contains("nothing is mounted as \"hidden\"")
+    );
+}

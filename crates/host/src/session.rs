@@ -974,6 +974,7 @@ mod tests {
     fn issued(session: &mut Session, id: &str, command: &str) {
         session
             .append(Record::Policy(PolicyRecord {
+                layer: 0,
                 tool_call_id: id.into(),
                 command: Some(command.into()),
                 mcp: None,

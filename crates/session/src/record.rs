@@ -4,6 +4,7 @@
 use lh_core::{
     argv::Argv,
     conversation::Message,
+    grant::Grant,
     record::{Attempt, Dispatch, Failure, Frame, InputOrigin, PolicyRecord, Settings, Warm},
     status::Timing,
 };
@@ -11,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 /// The log format. A change bumps it; there are no converters.
-pub const VERSION: u32 = 22;
+pub const VERSION: u32 = 23;
 
 /// A record's ordinal in its log. The `session` record is 0.
 pub type Seq = u64;
@@ -69,6 +70,9 @@ pub enum Record {
     Frame(Frame),
     /// The name, profile, effort and shell later turns run with.
     Settings(Settings),
+    /// What the session may do from here on, whole: every later decision
+    /// was made under it, until the next one.
+    Grant(Box<Grant>),
     /// A prompt taken from a client or a parent. It is durable before its
     /// sender hears of it, and waits in the queue for a turn.
     Input(Accepted),

@@ -2,6 +2,7 @@
 use lh_core::{
     conversation::{Call, Message, Role, Status, ToolResult},
     error::{Error, Fact},
+    grant::{Grant, Layer, Tree},
     record::InputOrigin,
     status::Phase,
     time::{Moment, Wall},
@@ -18,6 +19,10 @@ use serde_json::{Value, json};
 
 pub const CLIENT: &str = "00000000000000aa";
 
+/// The records a new session has before anything happens: the session, its
+/// frame, and the grant its machine writes first.
+pub const OPENING: usize = 3;
+
 pub fn opening() -> Vec<Record> {
     let records = json!([
         {"type": "session", "version": VERSION, "shell": ["sh", "-c"], "created_ms": 1},
@@ -30,12 +35,24 @@ pub fn opening() -> Vec<Record> {
     serde_json::from_value(records).unwrap()
 }
 
+/// One layer, of the profile `default`, with these rules and the mount
+/// `ROOT`.
+pub fn grant(policy: Value, auto: bool) -> Grant {
+    let own = Layer {
+        profile: "default".into(),
+        policy: serde_json::from_value(policy).unwrap(),
+        mounts: ["ROOT".to_owned()].into(),
+        ..Layer::default()
+    };
+    let tree = Tree { auto, running: 4 };
+
+    Grant::root(tree, own)
+}
+
 pub fn config(policy: Value) -> Config {
     Config {
-        profile: "default".into(),
-        auto: false,
+        grant: grant(policy, false),
         approver: true,
-        policy: serde_json::from_value(policy).unwrap(),
         command_timeout_s: 60,
         retry: Budget::default(),
         ..Config::default()
@@ -44,7 +61,7 @@ pub fn config(policy: Value) -> Config {
 
 pub fn auto() -> Config {
     Config {
-        auto: true,
+        grant: grant(json!({}), true),
         ..config(json!({}))
     }
 }
@@ -68,15 +85,21 @@ impl Session {
 
     pub fn resumed(config: Config, log: Vec<Record>) -> Self {
         let state = State::replay(&log).unwrap();
+        let (machine, first) = Machine::new(config, state).unwrap();
 
-        Self {
-            machine: Machine::new(config, state),
+        let mut session = Self {
+            machine,
             log,
             effects: Vec::new(),
             ms: 1_000,
             // Past every key a resumed log may hold.
             keys: 100,
-        }
+        };
+
+        // The grant, unless the log's last is the same: part of the opening.
+        session.take(first);
+        session.effects.clear();
+        session
     }
 
     pub fn now(&self) -> Now {
@@ -114,6 +137,7 @@ impl Session {
             key: self.keys,
             text: text.into(),
             origin: InputOrigin::View,
+            grant: None,
         });
     }
 
@@ -181,7 +205,7 @@ impl Session {
 
     /// The log after its opening, one word per record.
     pub fn kinds(&self) -> Vec<String> {
-        self.log[2..].iter().map(kind).collect()
+        self.log[OPENING..].iter().map(kind).collect()
     }
 }
 

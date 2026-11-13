@@ -199,7 +199,11 @@ pub struct PolicyRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
     pub decision: Option<Action>,
-    /// The number from 1 of the policy rule that decided, if one did.
+    /// The layer that decided, as the grant in force numbers it: 0 is the
+    /// session's own, and each one after it is nearer the root.
+    #[serde(default, skip_serializing_if = "is_own")]
+    pub layer: u32,
+    /// The number from 1 of that layer's rule that decided, if one did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule: Option<u32>,
     /// Which rule decided and how, as `policy::describe` says it, with a
@@ -324,6 +328,9 @@ pub struct Attempt {
     /// reported none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_usd_estimate: Option<f64>,
+}
+fn is_own(layer: &u32) -> bool {
+    *layer == 0
 }
 fn is_zero(count: &usize) -> bool {
     *count == 0

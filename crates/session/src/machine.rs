@@ -30,8 +30,9 @@ use lh_core::{
     conversation::{
         AgentArguments, McpArguments, Message, Role, Skip, Status as CallStatus, ToolResult,
     },
-    error::{Error, Result},
-    policy::{self, Action, Approval, Policy},
+    error::{Error, Fact, Result},
+    grant::Grant,
+    policy::{self, Action, Approval},
     record::{Dispatch, Failure, Frame, InputOrigin},
     status::{Ledger, Phase, Status, Timing},
     time::{Moment, Wall},
@@ -54,14 +55,13 @@ pub struct Now {
 /// What a session runs by. A change of settings makes a new one.
 #[derive(Clone, Debug, Default)]
 pub struct Config {
-    /// The profile's name, which a policy program reads.
-    pub profile: String,
-    /// Allow every call unasked.
-    pub auto: bool,
+    /// What the session may do, as its owner worked it out when it made the
+    /// machine. The grant in force is the log's last: the machine writes
+    /// this one first if the log holds another, or none.
+    pub grant: Grant,
     /// Somebody can answer an `ask`. Without one, a turn that needs an
     /// approval ends and says so.
     pub approver: bool,
-    pub policy: Policy,
     /// Seconds a command may take when its call names none.
     pub command_timeout_s: u32,
     pub retry: Budget,
@@ -98,6 +98,9 @@ pub enum Input {
         key: u64,
         text: String,
         origin: InputOrigin,
+        /// The sender's grant, which a parent's prompt must bring: the
+        /// session is carved out of it again before the prompt is taken.
+        grant: Option<Box<Grant>>,
     },
     /// A sender takes queued prompts back.
     Withdraw { inputs: Vec<u64> },
@@ -252,6 +255,9 @@ pub struct Job {
     pub ordinal: usize,
     /// Its inputs, frozen: what the gate saw.
     pub loads: Vec<Load>,
+    /// The grant the call was decided under: what a listing shows, and
+    /// what a child the call starts is carved out of.
+    pub grant: Arc<Grant>,
 }
 
 /// A parsed MCP call; endpoint configuration belongs to the worker, not the session.
@@ -320,8 +326,13 @@ pub struct Machine {
 
 impl Machine {
     /// The machine for a log folded to `state`.
-    pub fn new(config: Config, state: State) -> Self {
-        Self {
+    /// A machine over what a log says so far. The effects are its first:
+    /// the grant its owner gave becomes the one in force, as a line of the
+    /// log, unless the log's last grant is the same.
+    pub fn new(config: Config, state: State) -> Result<(Self, Vec<Effect>)> {
+        let grant = config.grant.clone();
+
+        let mut machine = Self {
             config,
             state,
             stage: Stage::Idle,
@@ -333,7 +344,26 @@ impl Machine {
             pending_settings: settings::SettingsChange::default(),
             effects: Vec::new(),
             fault: None,
+        };
+
+        machine.adopt(grant)?;
+        let effects = std::mem::take(&mut machine.effects);
+
+        Ok((machine, effects))
+    }
+
+    /// The grant in force.
+    fn grant(&self) -> &Arc<Grant> {
+        self.state.grant().expect("a machine adopted a grant")
+    }
+
+    /// Makes `grant` the one in force, as a line of the log, unless it is.
+    fn adopt(&mut self, grant: Grant) -> Result<()> {
+        if self.state.grant().is_some_and(|held| **held == grant) {
+            return Ok(());
         }
+
+        self.append(Record::Grant(Box::new(grant)))
     }
 
     pub fn state(&self) -> &State {
@@ -414,7 +444,8 @@ impl Machine {
                 key,
                 text,
                 origin,
-            } => self.prompt(client, key, text, origin, now),
+                grant,
+            } => self.prompt(client, key, text, origin, grant, now),
             Input::Withdraw { inputs } => self.withdraw(inputs),
             Input::Stop => self.stop(now),
             Input::Answer { call, approval } => self.answer(&call, approval, now),
@@ -452,10 +483,31 @@ impl Machine {
         key: u64,
         text: String,
         origin: InputOrigin,
+        grant: Option<Box<Grant>>,
         now: Now,
     ) -> Result<()> {
         if self.state.taken(&client, key) {
             return Ok(());
+        }
+
+        // A parent's prompt runs under the parent's grant as it is now.
+        let carved = match (&origin, grant) {
+            (InputOrigin::View, _) => Ok(None),
+            (InputOrigin::Parent { .. }, Some(parent)) => {
+                let own = self.grant().own().clone();
+                parent.carve(own).map(Some)
+            }
+            (InputOrigin::Parent { .. }, None) => Err("a parent's prompt brings its grant".into()),
+        };
+
+        match carved {
+            Ok(Some(carved)) => self.adopt(carved)?,
+            Ok(None) => {}
+            Err(why) => {
+                let error = Error::new("NotStartable").with(Fact::Detail("why", why));
+                self.effects.push(Effect::Refused { client, key, error });
+                return Ok(());
+            }
         }
 
         let record = Record::Input(Accepted {

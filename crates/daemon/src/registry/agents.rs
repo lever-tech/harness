@@ -9,24 +9,25 @@ use lh_core::{
     argv::Argv,
     conversation::PROMPT_LIMIT,
     error::Error,
+    grant::Grant,
     record::{Dispatch, InputOrigin},
     text,
     time::Moment,
 };
 use lh_session::{machine::Input, record::Outcome};
+use std::sync::Arc;
 
 /// An `agent` call, as far as its parent's worker could take it alone.
 pub enum Ask {
     /// Start the child `name`, or send it its next message. A new child
-    /// runs its commands through `shell`, the parent's. At most `limit` of
-    /// the parent's children may run.
+    /// runs its commands through `shell`, the parent's, under its grant.
     Send {
         name: String,
         profile: String,
         prompt: String,
         shell: Argv,
         dispatch: Dispatch,
-        limit: usize,
+        grant: Arc<Grant>,
     },
     /// Say how the children stand once one of those that run is idle, or
     /// after `timeout_s`. With 0, at once.
@@ -73,13 +74,14 @@ impl<H: Host> Registry<H> {
                 prompt,
                 shell,
                 dispatch,
-                limit,
+                grant,
             } => {
                 let birth = Birth {
                     profile,
                     shell: Some(shell),
+                    grant: Some(grant.clone()),
                 };
-                reply(self.send(&parent, &name, birth, prompt, dispatch, limit));
+                reply(self.send(&parent, &name, birth, prompt, dispatch, grant));
             }
 
             Ask::Wait { names, timeout_s } => {
@@ -123,9 +125,17 @@ impl<H: Host> Registry<H> {
         birth: Birth,
         prompt: String,
         dispatch: Dispatch,
-        limit: usize,
+        grant: Arc<Grant>,
     ) -> std::result::Result<String, String> {
         let id = child(parent, name);
+
+        if let Some((id, _)) = self.live.iter().find(|(id, entry)| {
+            entry.stopping && (parent == id.as_str() || parent.starts_with(&format!("{id}/")))
+        }) {
+            return Err(format!(
+                "{id} is stopping: no agent starts under it until it is idle"
+            ));
+        }
 
         // A session refuses such a prompt, and has no view to tell.
         if !text::valid(&prompt, PROMPT_LIMIT) {
@@ -141,18 +151,16 @@ impl<H: Host> Registry<H> {
             ));
         }
 
-        let siblings = format!("{parent}/");
-        let sibling = |id: &&String| {
-            let name = id.strip_prefix(&siblings);
-            name.is_some_and(|name| !name.contains('/'))
-        };
-        let running = self.live.keys().filter(sibling);
-        let running = running.filter(|id| self.busy(id)).count();
-
-        if running >= limit {
-            let noun = if limit == 1 { "child" } else { "children" };
+        let root = parent.split('/').next().expect("a session has an id");
+        let prefix = format!("{root}/");
+        let running = self
+            .live
+            .keys()
+            .filter(|id| id.starts_with(&prefix) && self.busy(id))
+            .count();
+        if running >= grant.tree.running as usize {
             return Err(format!(
-                "{limit} {noun} already running, the most this profile allows: wait for one first"
+                "{running} agents already running under {root}, the most its profile allows: wait for one first"
             ));
         }
 
@@ -163,6 +171,7 @@ impl<H: Host> Registry<H> {
             key: dispatch.parent_bytes,
             text: prompt,
             origin: InputOrigin::Parent { dispatch },
+            grant: Some(Box::new(grant.as_ref().clone())),
         });
 
         if let Err(error) = self.forward(&id, mail, Some(&birth)) {
@@ -178,7 +187,12 @@ impl<H: Host> Registry<H> {
     fn stop(&mut self, parent: &str, name: &str) -> String {
         let id = child(parent, name);
 
-        if !self.busy(&id) {
+        let prefix = format!("{id}/");
+        let descendants = self
+            .live
+            .keys()
+            .any(|child| child.starts_with(&prefix) && self.busy(child));
+        if !self.busy(&id) && !descendants {
             return format!("{name} is idle: nothing to stop\n");
         }
         let _ = self.forward(&id, Mail::Input(Input::Stop), None);

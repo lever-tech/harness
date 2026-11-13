@@ -16,7 +16,7 @@ use crate::{
     actor::{Handle, Workers},
     registry::Post,
 };
-use lh_core::{argv::Argv, error::Error};
+use lh_core::{argv::Argv, error::Error, grant::Grant};
 use lh_host::{cancel::Flag, clock::Clock, config::Config, mcp::Servers};
 use lh_session::machine::{Input, Job as CallJob, Outside, Request, ToolRequest};
 use serde_json::Value;
@@ -122,7 +122,7 @@ impl Workers for Host {
     }
 
     /// Snapshots outside files before a policy or target sees them.
-    fn freeze(&mut self, call: String, sources: Vec<Outside>, back: Handle) {
+    fn freeze(&mut self, call: String, sources: Vec<Outside>, grant: Arc<Grant>, back: Handle) {
         if !available(&mut self.effect) {
             back.send(Input::Frozen {
                 call,
@@ -130,7 +130,7 @@ impl Workers for Host {
             });
             return;
         }
-        self.effect = freeze::start(self.settings.clone(), call, sources, back);
+        self.effect = freeze::start(self.settings.clone(), call, sources, grant, back);
     }
 
     /// Starts shell/MCP in the ordered effect slot, or hands a child wait to the registry.
@@ -139,6 +139,7 @@ impl Workers for Host {
             request,
             ordinal,
             loads,
+            grant,
         } = job;
         let call = request.call().to_owned();
         if let ToolRequest::Agent(request) = request {
@@ -162,6 +163,7 @@ impl Workers for Host {
                 request,
                 ordinal,
                 loads,
+                grant,
                 back,
             );
             return;
@@ -178,7 +180,7 @@ impl Workers for Host {
                 self.effect = shell::start(self.settings.clone(), shell, ordinal, loads, back);
             }
             ToolRequest::Mcp(call) => {
-                self.effect = mcp::start(self.settings.clone(), call, ordinal, loads, back);
+                self.effect = mcp::start(self.settings.clone(), call, ordinal, loads, grant, back);
             }
             ToolRequest::Agent(_) => unreachable!("agent routed before the effect slot"),
         }

@@ -103,7 +103,7 @@ impl Machine {
 
         let mut settings = self.state.settings().cloned().unwrap_or_else(|| Settings {
             name: None,
-            profile: self.config.profile.clone(),
+            profile: self.config.grant.own().profile.clone(),
             effort: None,
             shell: None,
         });
@@ -120,7 +120,7 @@ impl Machine {
         if change
             .config
             .as_ref()
-            .is_some_and(|config| config.profile != settings.profile)
+            .is_some_and(|config| config.grant.own().profile != settings.profile)
         {
             return Err(Error::new("InvalidSettings"));
         }
@@ -188,6 +188,7 @@ impl Machine {
         }
 
         if let Some(config) = change.config {
+            self.adopt(config.grant.clone())?;
             self.config = config;
         }
 

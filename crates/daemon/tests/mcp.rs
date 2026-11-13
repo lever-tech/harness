@@ -90,6 +90,7 @@ impl Fixture {
         };
         let load_name = arguments.load.clone();
         let call = Job {
+            grant: self.actor.machine().state().grant().unwrap().clone(),
             request: ToolRequest::Mcp(McpCall {
                 tool_call_id: id.clone(),
                 arguments: Arc::new(arguments),
@@ -177,23 +178,17 @@ fn listing_description_calls_errors_and_process_reuse() {
     );
 }
 
-/// Hidden and unoffered names do not launch a process; an unknown catalog tool never runs.
+/// Configuration lookup and catalog existence are leaves; authority is checked by the machine.
 #[test]
-fn unavailable_hidden_and_unknown_tools_keep_the_old_model_facing_texts() {
+fn missing_servers_and_unknown_catalog_tools_are_clear_errors() {
     let mut fixture = Fixture::new(&["fake echo"], &[], true);
-    for (value, expected) in [
-        (
-            json!({"server":"other"}),
-            "unknown server \"other\"; the servers are fake",
-        ),
-        (
-            json!({"tool":"fail","arguments":{}}),
-            "server \"fake\" has no tool \"fail\"; list them with {\"server\":\"fake\"}",
-        ),
-    ] {
-        let id = fixture.start(value, None);
-        assert!(fixture.finish(&id).unwrap_err().contains(expected));
-    }
+    let id = fixture.start(json!({"server":"other"}), None);
+    assert!(
+        fixture
+            .finish(&id)
+            .unwrap_err()
+            .contains("unknown server \"other\"")
+    );
     assert!(fixture.received().is_empty());
     let mut all = Fixture::new(&["fake"], &[], true);
     let message = all.run(json!({"tool":"absent","arguments":{}}));

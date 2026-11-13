@@ -78,12 +78,23 @@ pub fn opening() -> Vec<Record> {
     serde_json::from_value(records).unwrap()
 }
 
+pub const OPENING: usize = 3;
+
+pub fn grant(auto: bool) -> lh_core::grant::Grant {
+    lh_core::grant::Grant::root(
+        lh_core::grant::Tree { auto, running: 4 },
+        lh_core::grant::Layer {
+            profile: "default".into(),
+            agents: [("reviewer".into(), lh_core::grant::Edge::Carved)].into(),
+            ..Default::default()
+        },
+    )
+}
+
 pub fn config() -> Config {
     Config {
-        profile: "default".into(),
-        auto: true,
+        grant: grant(true),
         approver: true,
-        policy: serde_json::from_value(json!({})).unwrap(),
         command_timeout_s: 60,
         retry: Budget::default(),
         ..Config::default()
@@ -131,6 +142,7 @@ pub fn answer(text: &str) -> Exchange {
 
 pub fn prompt(key: u64, text: &str) -> Mail {
     Mail::Input(Input::Prompt {
+        grant: None,
         client: CLIENT.into(),
         key,
         text: text.into(),
@@ -183,7 +195,13 @@ impl Workers for Echo {
 
     fn abort(&mut self, _id: u64) {}
     fn consult(&mut self, _call: String, _program: Argv, _input: Value, _back: Handle) {}
-    fn freeze(&mut self, _: String, _: Vec<lh_session::machine::Outside>, _: Handle) {
+    fn freeze(
+        &mut self,
+        _: String,
+        _: Vec<lh_session::machine::Outside>,
+        _: Arc<lh_core::grant::Grant>,
+        _: Handle,
+    ) {
         unreachable!("no outside input is configured");
     }
 
@@ -208,9 +226,20 @@ impl Host for Threads {
                     shell: None,
                 }));
 
-                Actor::create(dir, &records, config(), Echo)?
+                let mut config = config();
+                config.grant.layers[0].profile = birth.profile.clone();
+                if let Some(parent) = &birth.grant {
+                    config.grant = parent.carve(config.grant.own().clone()).unwrap();
+                }
+                Actor::create(dir, &records, config, Echo)?
             }
-            None => Actor::open(dir, config(), Echo, now(0))?,
+            None => {
+                let saved = lh_daemon::log::read(dir)?;
+                let state = lh_session::fold::State::replay(&saved)?;
+                let mut config = config();
+                config.grant = state.grant().unwrap().as_ref().clone();
+                Actor::open(dir, config, Echo, now(0))?
+            }
         };
 
         actor.watch(start.watcher, now(0));

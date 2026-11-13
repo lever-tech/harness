@@ -109,6 +109,7 @@ pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8
     let (subscriber, events) = mpsc::sync_channel(256);
     running.mail(Mail::Subscribe(subscriber.into()))?;
     running.mail(Mail::Input(Input::Prompt {
+        grant: None,
         client,
         key: 1,
         text,

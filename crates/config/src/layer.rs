@@ -393,6 +393,11 @@ impl TryFrom<String> for ToolPattern {
     }
 }
 impl ToolPattern {
+    /// The selection as configured, without compiling or merging patterns.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
     pub fn matches(&self, tool: &str) -> bool {
         match self.0.strip_suffix('*') {
             Some(start) => tool.starts_with(start),

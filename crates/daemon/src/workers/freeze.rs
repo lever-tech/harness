@@ -3,6 +3,7 @@ use super::{Job, Settings};
 use crate::actor::Handle;
 use lh_core::{
     error::{Error, Fact, Result},
+    grant::Grant,
     value::{Kind, Ref, VALUE_LIMIT},
 };
 use lh_host::{
@@ -25,6 +26,7 @@ pub(super) fn start(
     settings: Arc<Settings>,
     call: String,
     sources: Vec<Outside>,
+    grant: Arc<Grant>,
     back: Handle,
 ) -> Option<Job<String>> {
     let completed = Arc::new(AtomicBool::new(false));
@@ -32,7 +34,7 @@ pub(super) fn start(
     let id = call.clone();
     let reply = back.clone();
     let spawned = thread::Builder::new().name("freeze".into()).spawn(move || {
-        let frozen = catch_unwind(AssertUnwindSafe(|| snapshot(&settings, sources)))
+        let frozen = catch_unwind(AssertUnwindSafe(|| snapshot(&settings, sources, &grant)))
             .unwrap_or_else(|_| Err(Error::new("WorkerPanicked")))
             .map_err(|error| error.report(false));
 
@@ -57,7 +59,7 @@ pub(super) fn start(
     }
 }
 
-fn snapshot(settings: &Settings, sources: Vec<Outside>) -> Result<Vec<Ref>> {
+fn snapshot(settings: &Settings, sources: Vec<Outside>, grant: &Grant) -> Result<Vec<Ref>> {
     let dir = Directory::open(&settings.directory)?;
     let objects = Objects::open(&settings.directory)?;
 
@@ -70,17 +72,20 @@ fn snapshot(settings: &Settings, sources: Vec<Outside>) -> Result<Vec<Ref>> {
                     (name, input)
                 }
                 Outside::Mounted(name) => {
-                    let (mount, path) =
+                    let (mount_name, path) =
                         lh_core::conversation::mounted(&name).ok_or(Error::new("UnknownMount"))?;
                     let root = settings
                         .config
                         .file
                         .mounts
-                        .get(mount)
-                        .filter(|mount| mount.model == lh_config::layer::ModelAccess::Read)
+                        .get(mount_name)
+                        .filter(|mount| {
+                            mount.model == lh_config::layer::ModelAccess::Read
+                                && grant.reads(mount_name)
+                        })
                         .ok_or_else(|| {
                             Error::new("UnknownMount")
-                                .with(Fact::Reason(format!("no mount is named {mount:?}")))
+                                .with(Fact::Reason(format!("no mount is named {mount_name:?}")))
                         })?;
                     let input = file::regular(&root.dir.join(path));
                     (name, input)

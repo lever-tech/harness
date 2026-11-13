@@ -134,7 +134,13 @@ impl Workers for Notes {
         unreachable!("no policy program is configured");
     }
 
-    fn freeze(&mut self, _: String, _: Vec<lh_session::machine::Outside>, _: Handle) {
+    fn freeze(
+        &mut self,
+        _: String,
+        _: Vec<lh_session::machine::Outside>,
+        _: std::sync::Arc<lh_core::grant::Grant>,
+        _: Handle,
+    ) {
         unreachable!("no outside input is configured");
     }
 
@@ -224,16 +230,16 @@ fn nothing_leaves_before_it_is_written() {
         [Asked::Request {
             id: 1,
             messages: 1,
-            on_disk: 5
+            on_disk: 6
         }]
     );
     assert_eq!(
         seen(&events),
         [
-            "head:2:idle",
-            "2:input",
-            "3:started",
-            "4:message:user",
+            "head:3:idle",
+            "3:input",
+            "4:started",
+            "5:message:user",
             "status:requested"
         ]
     );
@@ -243,13 +249,13 @@ fn nothing_leaves_before_it_is_written() {
     assert_eq!(
         seen(&events),
         [
-            "5:attempt",
-            "6:message:assistant",
-            "7:done:completed",
+            "6:attempt",
+            "7:message:assistant",
+            "8:done:completed",
             "status:idle"
         ]
     );
-    assert_eq!(lines(&dir.log()), 8);
+    assert_eq!(lines(&dir.log()), 9);
 }
 
 #[test]
@@ -262,10 +268,10 @@ fn a_view_pages_the_history() {
 
     assert_eq!(read(&mut actor, 0, 2), ["session", "frame"]);
     assert_eq!(
-        read(&mut actor, 6, 100),
+        read(&mut actor, 7, 100),
         ["message:assistant", "done:completed"]
     );
-    assert_eq!(read(&mut actor, 8, 100), [] as [&str; 0]);
+    assert_eq!(read(&mut actor, 9, 100), [] as [&str; 0]);
     assert_eq!(read(&mut actor, 900, 100), [] as [&str; 0]);
 }
 
@@ -289,7 +295,7 @@ fn a_reopened_session_goes_on() {
         [Asked::Request {
             id: 1,
             messages: 3,
-            on_disk: 11
+            on_disk: 12
         }]
     );
 }
@@ -322,7 +328,7 @@ fn a_torn_last_line_is_cut_off() {
     // And the next record starts on a line of its own.
     actor.deliver(prompt(1, "hello"), now(1_000));
     drop(actor);
-    assert_eq!(Log::open(&dir.0).unwrap().1.len(), 5);
+    assert_eq!(Log::open(&dir.0).unwrap().1.len(), 6);
 }
 
 #[test]
@@ -340,7 +346,7 @@ fn a_broken_line_inside_fails_the_open() {
         "{}",
         error.report(false)
     );
-    assert_eq!(lines(&dir.log()), 3, "nothing was cut");
+    assert_eq!(lines(&dir.log()), 4, "nothing was cut");
 }
 
 #[test]
@@ -355,7 +361,7 @@ fn a_crash_inside_a_command_is_told_to_the_model() {
         actor.workers().asked[1..],
         [Asked::Run {
             call: "a".into(),
-            on_disk: 8
+            on_disk: 9
         }]
     );
     // The process dies here: the command's fate is unknown.
@@ -364,7 +370,7 @@ fn a_crash_inside_a_command_is_told_to_the_model() {
     let mut actor = open(&dir, 60_000);
     assert_eq!(actor.workers().asked, [], "a recovered turn runs nothing");
     assert_eq!(
-        read(&mut actor, 7, 100),
+        read(&mut actor, 8, 100),
         [
             "policy",
             "message:interrupted",
@@ -392,11 +398,11 @@ fn a_view_that_falls_behind_is_dropped() {
     actor.deliver(replied(1, answer("hi")), now(1_500));
 
     // The slow view holds its head and one record, and hears no more.
-    assert_eq!(seen(&slow), ["head:2:idle", "2:input"]);
+    assert_eq!(seen(&slow), ["head:3:idle", "3:input"]);
     assert_eq!(seen(&fast).len(), 9);
 
     // It comes back from the record after the last one it holds.
-    assert_eq!(read(&mut actor, 3, 2), ["started", "message:user"]);
+    assert_eq!(read(&mut actor, 4, 2), ["started", "message:user"]);
 }
 
 #[test]
@@ -420,7 +426,7 @@ fn a_thread_runs_the_session_until_it_is_closed() {
         Event::Record { seq, record } if matches!(*record, Record::Done(_)) => Some(seq),
         _ => None,
     });
-    assert_eq!(done, Some(7));
+    assert_eq!(done, Some(8));
 
     assert!(handle.mail(Mail::Close).is_ok());
     session.join().unwrap();
@@ -497,7 +503,7 @@ fn a_view_that_joins_late_holds_what_one_there_from_the_start_does() {
     catch_up(&mut actor, &late_events, &mut late, false);
 
     // A page of four was enough to show the turn that runs.
-    assert_eq!(late.history().first(), 8);
+    assert_eq!(late.history().first(), 9);
     assert_eq!(late.history().nodes().len(), 1);
     assert_eq!(late.stream.text, "hello");
 
@@ -519,7 +525,7 @@ fn a_view_that_joins_late_holds_what_one_there_from_the_start_does() {
     assert_eq!(&late.glance, actor.machine().state().glance());
     assert_eq!(
         early.history().first(),
-        2,
+        3,
         "it was there from the first turn on"
     );
     assert_eq!(late.history().first(), 0, "it read back all of it");

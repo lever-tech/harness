@@ -99,6 +99,7 @@ impl Session {
     /// Starts a machine turn, with no approver and all calls allowed.
     fn prompt(&mut self) {
         self.deliver(Mail::Input(Input::Prompt {
+            grant: None,
             client: "00000000000000aa".into(),
             key: 1,
             text: "work".into(),
@@ -440,7 +441,7 @@ fn shell_timeout_and_effect_slot_bound() {
 
 /// A direct worker call still cannot start a server the profile does not offer.
 #[test]
-fn unoffered_mcp_server_is_refused_without_starting() {
+fn missing_mcp_config_is_refused_without_starting() {
     use lh_core::conversation::McpArguments;
     use lh_session::machine::{McpCall, ToolRequest};
     use std::sync::Arc;
@@ -460,8 +461,10 @@ fn unoffered_mcp_server_is_refused_without_starting() {
     for request in requests {
         let id = request.call().to_owned();
         let back = session.actor.handle();
+        let grant = session.actor.machine().state().grant().unwrap().clone();
         session.actor.workers().run(
             lh_session::machine::Job {
+                grant,
                 request,
                 ordinal: 0,
                 loads: Vec::new(),
@@ -472,10 +475,7 @@ fn unoffered_mcp_server_is_refused_without_starting() {
             panic!()
         };
         assert_eq!(call, id);
-        assert!(
-            ran.unwrap_err()
-                .contains("unknown server \"server\"; none is available now")
-        );
+        assert!(ran.unwrap_err().contains("unknown server \"server\""));
         assert!(session.mailbox.try_recv().is_err());
     }
 }
@@ -495,12 +495,14 @@ fn outside_files_freeze_to_objects_or_fail_clearly() {
     );
     fs::write(session.root.path().join("attachment"), b"attached").unwrap();
     let back = session.actor.handle();
+    let grant = session.actor.machine().state().grant().unwrap().clone();
     session.actor.workers().freeze(
         "c".into(),
         vec![
             Outside::Attachment("attachment".into()),
             Outside::Mounted("docs/notes".into()),
         ],
+        grant.clone(),
         back,
     );
     let Mail::Input(Input::Frozen { call, frozen }) = session.receive() else {
@@ -528,7 +530,7 @@ fn outside_files_freeze_to_objects_or_fail_clearly() {
         session
             .actor
             .workers()
-            .freeze("bad".into(), vec![source], back);
+            .freeze("bad".into(), vec![source], grant.clone(), back);
         let Mail::Input(Input::Frozen {
             frozen: Err(why), ..
         }) = session.receive()
@@ -557,6 +559,7 @@ fn jobs_read_frozen_bytes_and_lost_objects_never_start_commands() {
     let marker = session.root.path().join("executed");
     let command = format!("printf ran > '{}'; cat", marker.display());
     let job = Job {
+        grant: session.actor.machine().state().grant().unwrap().clone(),
         request: ToolRequest::Shell(ShellCall {
             tool_call_id: "c".into(),
             command: Some(command),

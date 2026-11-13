@@ -39,7 +39,13 @@ pub trait Workers {
     fn request(&mut self, id: u64, request: Request, back: Handle);
     fn abort(&mut self, id: u64);
     fn consult(&mut self, call: String, program: Argv, input: Value, back: Handle);
-    fn freeze(&mut self, call: String, sources: Vec<Outside>, back: Handle);
+    fn freeze(
+        &mut self,
+        call: String,
+        sources: Vec<Outside>,
+        grant: Arc<lh_core::grant::Grant>,
+        back: Handle,
+    );
     fn run(&mut self, call: Job, back: Handle);
     fn kill(&mut self, call: &str);
 }
@@ -273,9 +279,11 @@ impl<W: Workers> Actor<W> {
         }
         log.sync()?;
 
-        let machine = Machine::new(config, state);
+        let (machine, first) = Machine::new(config, state)?;
+        let (mut actor, mailbox) = Self::around(machine, log, workers, standing);
+        actor.perform(first)?;
 
-        Ok(Self::around(machine, log, workers, standing))
+        Ok((actor, mailbox))
     }
 
     /// A session read back from disk, brought to a point it can go on from.
@@ -299,8 +307,10 @@ impl<W: Workers> Actor<W> {
     ) -> Result<(Self, Receiver<Mail>)> {
         let (state, standing) = Standing::replay(&records)?;
 
-        let machine = Machine::new(config, state);
+        let (machine, first) = Machine::new(config, state)?;
         let (mut actor, mailbox) = Self::around(machine, log, workers, standing);
+
+        actor.perform(first)?;
 
         let effects = actor.machine.recover(now);
         actor.perform(effects)?;
@@ -480,9 +490,16 @@ impl<W: Workers> Actor<W> {
                     self.workers.consult(call, program, input, back);
                 }
 
-                Effect::Freeze { call, sources } => {
-                    self.workers.freeze(call, sources, self.inbox.clone())
-                }
+                Effect::Freeze { call, sources } => self.workers.freeze(
+                    call,
+                    sources,
+                    self.machine
+                        .state()
+                        .grant()
+                        .expect("a machine has a grant")
+                        .clone(),
+                    self.inbox.clone(),
+                ),
                 Effect::Run(request) => self.workers.run(*request, self.inbox.clone()),
                 Effect::Kill { call } => self.workers.kill(&call),
 
