@@ -84,9 +84,7 @@ models:
 
 The input and output rates are required and the two cache rates optional.
 `above` prices a request whose prompt is longer than its `tokens` at its own
-rates, whole: no rate is taken from the base then. Rates name the configured
-model: a different `--model` does not borrow them. Provider-reported prices
-remain usable; no local estimate is invented for the override.
+rates, whole: no rate is taken from the base then.
 
 ## Shell
 
@@ -141,7 +139,6 @@ literal loopback HTTP, unless `allow_http: true` explicitly permits plaintext.
 Headers cannot override framing or protocol fields. HTTP never follows redirects,
 reconnects a stream, or replays a dispatched call. A lost response means the remote
 outcome is unknown. A 401 says `sign in`; it never opens a browser or replays the request.
-Remote servers run through the daemon or `lh mcp tools`, not the legacy runtime.
 
 ### MCP credentials
 
@@ -230,7 +227,8 @@ are followed. Directories cannot be loaded. On `shell`, `load` without
 `command` returns the file's content without a process or a policy check;
 with `command`, it supplies stdin. On `mcp`, it supplies the whole arguments
 as one JSON object of at most 16 MiB. On `agent`, it appends text to the prompt.
-A direct read keeps at most 16 MiB, or 384 MiB with `view`, as a command does.
+A direct `load` is bounded by 16 MiB, also with `view`. A command may produce
+up to 16 MiB of text or 384 MiB with `view`.
 `timeout` needs `command`.
 
 Tab on a `$word` in the prompt inserts a mount entry's text: a file, or a
@@ -285,7 +283,7 @@ policies:
 - A rule's value is `allow`, `ask`, `deny`, or a program as `[PROGRAM,
   ARG...]`. The program gets the call as JSON on its stdin (`tool`, `text`,
   `profile`, the session's `shell`, and per call `arguments`,
-  `load`, or a child's `name` and `prompt`);
+  `loads` (frozen value descriptors), or a child's `name` and `prompt`);
 
   exit 0 allows, exit 2 denies and the start of its stderr is the reason,
   anything else asks. It has 10 seconds.
