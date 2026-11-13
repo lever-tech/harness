@@ -1,5 +1,3 @@
-
-
 #[test]
 fn json_streams_reasoning_records_it_and_replays_it_from_the_session() {
     let stream = events(&[
@@ -98,7 +96,6 @@ fn signed(captured: &lh_testkit::Captured) -> Vec<bool> {
 /// A compaction keeps the summary but not what came before it: the summary's
 /// thinking stops, and a reply after it goes back.
 #[test]
-#[ignore = "gap: G02 compaction trigger/tail/failure semantics differ"]
 fn a_compacted_summary_does_not_send_its_thinking_back() {
     let text = |text: &str| json!({"delta":{"content":text},"finish_reason":"stop"});
     let replies = vec![
@@ -111,7 +108,13 @@ fn a_compacted_summary_does_not_send_its_thinking_back() {
     lh_testkit::succeeded(&run_in(tmp.path()));
     let output = run_in(tmp.path());
     lh_testkit::succeeded(&output);
-    assert_eq!(kinds(&output, "compacting"), 1);
+    assert_eq!(
+        crate::command::printed(&output)
+            .iter()
+            .filter(|r| r["type"] == "edit")
+            .count(),
+        1
+    );
     lh_testkit::succeeded(&run_in(tmp.path()));
     let requests = peer.finish();
     assert_eq!(requests.len(), 4);
