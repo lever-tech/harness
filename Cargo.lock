@@ -165,8 +165,6 @@ version = "0.0.0"
 dependencies = [
  "lh-core",
  "lh-testkit",
- "serde",
- "serde_json",
  "unicode-width",
 ]
 
