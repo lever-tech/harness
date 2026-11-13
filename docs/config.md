@@ -1,0 +1,86 @@
+# Configuration
+
+A person's configuration is one YAML file, `~/.config/lh/config.yaml`, and the files it includes.
+The whole idea: **a file is a closed unit with declared inputs, and `include` is the one
+operation.** It splits a person's file into several, shares a crew between people, and stamps a
+pattern out several times. Nothing merges two maps, nothing is inherited, and nothing is looked up
+outside the file a name is written in.
+
+```yaml
+default: home
+providers:
+  openai: {endpoint: https://api.openai.com/v1/responses, wire: openai_responses, api_key_command: pass show openai}
+models:
+  strong: {provider: providers/openai, id: gpt-6.1-sol, context_tokens: 272000}
+servers:
+  slack: {command: [mcp-slack]}
+profiles:
+  home:
+    model: models/strong
+    mcp: [servers/slack]
+    agents: [crew/lead]
+crew: {include: ../crew, with: {strong: models/strong, servers/slack: servers/slack}}
+```
+
+## Words
+
+- A **record** is a map lh reads by a closed list of fields: a profile, a model, a provider, a
+  server, a policy. What kind it is comes from the field that uses it, never from where it sits.
+- An **entry** is a record with a path: `models/strong`, `profiles/home`.
+- Every root key other than `default`, `profiles` and `inputs` is the person's own: an entry, or a
+  map on the way to entries, named as they like. A key on the way is a plain name: not empty, not
+  `.`, `..` or `include`, and without `/`.
+
+## Rules
+
+1. **The profile** is what a person or an agent starts. Its fields are a closed list; an unknown
+   field is an error at its line; a field left out has the schema's constant default, never a
+   value from another entry.
+2. **Names.** Where a field takes a record, the value is the record written in place, or a
+   string: the path of an entry, keys joined by `/`, counted from the root of the file the string
+   is written in. A name that is neither a key of that file nor one of its inputs is an error at
+   its line. Entries do not nest: a name may not point into a profile.
+3. **Include.** `KEY: {include: PATH, with: {...}, replace: {...}}` as the whole value of a root
+   key brings a file in under that key. Anywhere else `include` is an ordinary key. PATH is a
+   YAML file, or a directory holding `config.yaml`, relative to the including file. The included
+   file stays closed: its names count from its own root. Each include is its own copy: the same
+   file included twice is two independent trees. A file that includes itself, directly or
+   through others, is an error; so are more than 64 includes or 8 levels.
+4. **Inputs.** `inputs: [strong, servers/slack, effort]` declares what an included file needs
+   from whoever includes it: a record, a map of records, or a plain value. In that file, a name
+   that is an input or below one points into what was given, and a string that is exactly an
+   input's name stands for the given value wherever it is written. `with` gives every declared
+   input and nothing else; each value is an entry of the including file when it names one, else
+   the value as written. An input is not also a key of its file, and no input is inside another.
+   The person's root file declares none.
+5. **Replace.** `replace` maps the path of an entry the included file itself defines to a whole
+   value from the including side. The replaced entry is not consulted any more: no field falls
+   back to it. A field, an input, or anything inside a further include cannot be replaced.
+6. **Profiles a person starts** are the members of each file's `profiles` map, named by their
+   path without the `profiles` keys on the way: `profiles/home` is `home`, `crew/profiles/lead`
+   is `crew/lead`. An entry elsewhere is a profile only agents reach, by its path. Two listed
+   profiles with one name are an error. `default`, in the root file, names the profile a bare
+   `lh` starts; with one listed profile it may be left out.
+7. **An absent server.** A server with neither `command` nor `url` is no server: selecting it
+   grants nothing and starts nothing. It is how a receiver declines a server a crew asks for:
+   `with: {servers/slack: {}}`.
+8. **Scalars are text until a field asks.** A string field takes `no`, `1.0` and `true` as
+   written; a number field parses its digits; only a field that takes any JSON (`extra_body`)
+   reads an unquoted `true`, `false`, `null` or number as that. Maps keep their written order.
+9. **YAML.** Block and flow style, quoted and multi-line strings. An alias (`*name`) repeats a
+   whole value inside one file, as a copy. Merge keys (`<<`), tags, duplicate keys and several
+   documents are errors, and a file is bounded in bytes, values and depth.
+10. **Files.** A rule file, skill directory or script is a path relative to the file that names
+    it. The person's own files are those under the directory of their root file. A file included
+    from outside it is foreign, and confined to its own directory: its paths and its includes
+    stay inside. A value given through `with` or `replace` keeps the base and the reach of the
+    file it was written in: the receiver may give its own file, the crew may not reach out.
+11. **Nothing runs early.** Loading, checking and showing a configuration run no command. A
+    provider's key command runs at the first request to it; a server starts at the first list or
+    call by a session that holds it.
+
+## Not built yet
+
+- Approval of a foreign include by the digest of what it names, and the diff when it changes.
+  Until then an include is trusted as the person's own line that names it.
+- A repository's own `.lh/config.yaml`; flows; skills that need a server.
