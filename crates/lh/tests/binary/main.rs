@@ -26,6 +26,7 @@ mod scripted;
 mod setup;
 mod terminal_frames;
 
+mod rest;
 mod spine;
 
 mod daemon;
