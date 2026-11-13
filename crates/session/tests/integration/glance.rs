@@ -1,6 +1,5 @@
 //! Checked state and view state share one fold, including rejection boundaries.
-mod common;
-use common::*;
+use super::common::*;
 use lh_core::conversation::Status;
 use lh_session::{fold::State, protocol::Glance, record::Record};
 use serde_json::json;

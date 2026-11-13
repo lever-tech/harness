@@ -1,6 +1,5 @@
 //! Turns, driven by values: no thread, no sleep, no clock.
-mod common;
-use common::*;
+use super::common::*;
 use lh_core::{
     conversation::Status,
     policy::{Action, Approval},

@@ -1,7 +1,6 @@
 //! A turn stays open after the model's answer while agents the session
 //! started may have more to say.
-mod common;
-use common::*;
+use super::common::*;
 use lh_core::{conversation::Role, record::InputOrigin, status::Phase};
 use lh_session::{
     machine::{Config, Effect, Input},

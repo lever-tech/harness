@@ -1,6 +1,5 @@
 //! Going back to an earlier context, and forward again.
-mod common;
-use common::*;
+use super::common::*;
 use lh_core::conversation::Status;
 use lh_session::{
     fold::State,
