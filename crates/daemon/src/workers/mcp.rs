@@ -1,4 +1,6 @@
 //! MCP list, describe and call over the existing host transport and capture envelopes.
+mod values;
+
 use super::{Job, Settings, output};
 use crate::actor::Handle;
 use lh_core::{
@@ -178,7 +180,10 @@ fn perform(
                 None => (format!("server {server:?} lists more tools than lh keeps ({} left out), so tool {tool:?} has no description here; call it with arguments\n", catalog.dropped), true),
             }
         }),
-        (Some(tool), Some(arguments)) => settings.servers.call(server, &launch, (tool, arguments), until).map(|result| mcp::content(&result)),
+        (Some(tool), Some(arguments)) => match settings.servers.call_raw(server, &launch, (tool, arguments), until) {
+            Ok(raw) => return values::finish(settings, &objects, call, number, started, &raw),
+            Err(error) => Err(error),
+        },
     };
     let bytes = match &given {
         Ok((text, _)) => text.as_bytes(),

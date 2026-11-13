@@ -47,10 +47,58 @@ A **reference** to it is what records carry:
 ever upgraded by guessing. What the model reads is the message's `content`, written once with the
 result and never regenerated: it is a view of the value, and it is in the log verbatim.
 
-Shell: value is stdout; stderr is the part `stderr`; `2>&1` in the command merges them by the
-target's own means. MCP: value is `structuredContent` as given when present, else the text; every
-content block is a part (children's work). Agent: only a completed wait on one child has a value,
-the child's answer; send, stop and a wait on several have none and refuse `store`.
+### 3.1 What each target gives
+
+A value of zero bytes is a value. A result that has none says so by having none. A call that ends
+other than by exiting (timeout, cancel, signal, limit, failed, a process that left the group) keeps
+what was read, marked `partial`.
+
+**Shell.** The value is stdout, every byte up to the value limit, kind bytes. Stderr is the part
+`stderr`, kept up to the diagnostic limit and present only when the command wrote some. The two
+come through separate pipes, so their order against each other is not recorded; a command that
+wants one stream says so in its own language (`2>&1`). Past the value limit on stdout the command
+is stopped: status `limit`, the prefix a partial value. Past the diagnostic limit on stderr the
+rest is read and dropped, the command goes on, and the part is partial.
+
+**MCP.** A tool call keeps what the server returned.
+
+- The value is `structuredContent` when the result has one: the bytes of that member as the server
+  sent them, kind json. Otherwise it is the texts of the text blocks joined by one newline, kind
+  bytes. A result with neither has no value.
+- Every content block is a part, named by its position (`0`, `1`, ...): a text block is its text;
+  an image or audio block its decoded bytes, `media` from `mimeType`; an embedded resource its text
+  or its decoded blob, with its `media`; anything else (a resource link, an unknown type, base64
+  that does not decode) the block itself as sent, kind json. Blocks past the sixteenth are not kept,
+  and the text says how many.
+- `isError: true` is a call that exited 1. Its value and parts are kept all the same.
+- A listing or a description (no `tool`, or a `tool` without arguments) has the shown text as its
+  value.
+- Not kept: the result's `_meta`, the annotations of a block that was decoded, members the
+  protocol does not name.
+
+**Agent.** Only a wait that covers exactly one child and finds it idle with an answer has a value:
+that answer, byte for byte, kind bytes. A send, a stop, a wait that covers several children, and a
+wait that ends while the child still runs have none. `store` is refused when the call is planned
+unless it is a wait that names one child: only then is it known beforehand what would be stored.
+
+### 3.2 What the model reads
+
+The headline and notes, a blank line, a view of the value, then the parts. A line in square
+brackets is the harness speaking, never output.
+
+- Shell: stdout, whole if it fits the profile's `command_output_bytes`, else cut in the middle with
+  `[N lines omitted; load "7" for the whole output]`. When there is stderr: a line `[stderr]`, then
+  stderr by the same rule and the same budget, its cut saying `load "7/stderr"`; a partial one ends
+  with `[stderr past 64 KiB was dropped]`. With `store`, the line `stored as "x": B bytes, L lines`
+  stands for stdout; stderr is shown all the same.
+- MCP: the text blocks, joined, by the shell's rule, since a server writes text for a model and
+  structured content for a program. If the value is structured content: with no text block it is
+  shown pretty-printed; with text blocks one line says it exists,
+  `[structured content: B bytes; load "7"]`. Every block that is not text is one line:
+  `[1: image, image/png, B bytes; load "7/1"]`.
+  With `store`, the `stored as` line stands for the view and for the text blocks; the lines of the
+  other blocks follow.
+- Agent: as the registry words it; the value, when there is one, is the answer inside it.
 
 ## 4. Names
 

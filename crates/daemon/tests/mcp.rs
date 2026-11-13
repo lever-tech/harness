@@ -408,3 +408,6 @@ fn oversized_answer_keeps_prefix_and_server() {
         1
     );
 }
+
+#[path = "mcp/values.rs"]
+mod values;

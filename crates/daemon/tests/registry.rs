@@ -39,7 +39,7 @@ fn at(ms: u64) -> Moment {
 fn reply() -> (Reply, Receiver<std::result::Result<String, String>>) {
     let (sender, receiver) = channel();
     let reply: Reply = Box::new(move |text| {
-        let _ = sender.send(text);
+        let _ = sender.send(text.map(|answer| answer.text));
     });
 
     (reply, receiver)
@@ -691,3 +691,6 @@ fn a_start_that_fails_is_the_sends_answer() {
 
 #[path = "registry/trees.rs"]
 mod trees;
+
+#[path = "registry/values.rs"]
+mod values;

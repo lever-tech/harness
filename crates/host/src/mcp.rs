@@ -2,6 +2,8 @@
 //! own process group, started on first use and stopped with lh. lh only uses
 //! tools: it lists them and calls one. It answers a server's `ping` and
 //! refuses any other request, and answers a batch's requests in one batch.
+pub mod raw;
+
 use crate::{
     NAME,
     cancel::{self, Flag},
@@ -235,6 +237,7 @@ enum Incoming {
     Messages {
         messages: Vec<Map<String, Value>>,
         batch: bool,
+        raw: Vec<(Value, Box<serde_json::value::RawValue>)>,
     },
     /// A line that is not a JSON-RPC message: noted, skipped.
     Noise(String),
@@ -272,6 +275,7 @@ struct Server {
     written: Receiver<()>,
     incoming: Receiver<Incoming>,
     next: u64,
+    raw_reply: Option<Box<serde_json::value::RawValue>>,
     tools: Option<Arc<Catalog>>,
     /// Lines it sent that were not messages, for the next failure to name.
     noise: Vec<String>,
@@ -340,6 +344,7 @@ impl Server {
             written,
             incoming,
             next: 0,
+            raw_reply: None,
             tools: None,
             noise: Vec::new(),
             changed: false,
@@ -495,6 +500,7 @@ impl Server {
         if let Some(stop) = stopped(&self.clock, until) {
             return Err(stop);
         }
+        self.raw_reply = None;
         self.next += 1;
         let id = Value::from(self.next);
         let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
@@ -515,7 +521,15 @@ impl Server {
                 }
             }
             let answer = match self.incoming.recv_timeout(Duration::from_millis(5)) {
-                Ok(Incoming::Messages { messages, batch }) => {
+                Ok(Incoming::Messages {
+                    messages,
+                    batch,
+                    raw,
+                }) => {
+                    self.raw_reply = raw
+                        .into_iter()
+                        .find(|(asked, _)| asked == &id)
+                        .map(|(_, result)| result);
                     self.answer(messages, batch, Some(&id))
                 }
                 Ok(Incoming::Noise(why)) => {
@@ -614,7 +628,9 @@ impl Server {
     fn read(&mut self) {
         for _ in 0..QUEUE {
             match self.incoming.try_recv() {
-                Ok(Incoming::Messages { messages, batch }) => {
+                Ok(Incoming::Messages {
+                    messages, batch, ..
+                }) => {
                     self.answer(messages, batch, None);
                 }
                 Ok(Incoming::Noise(why)) => self.note_noise(why),
@@ -900,7 +916,14 @@ fn read(stdout: impl Read, sender: &SyncSender<Incoming>) {
         match parsed {
             Some((messages, batch)) => {
                 noise = 0;
-                if sender.send(Incoming::Messages { messages, batch }).is_err() {
+                if sender
+                    .send(Incoming::Messages {
+                        messages,
+                        batch,
+                        raw: raw::replies(message),
+                    })
+                    .is_err()
+                {
                     return;
                 }
             }
@@ -1803,7 +1826,9 @@ mod tests {
         thread::spawn(move || read(Cursor::new(bytes), &sender));
         (receiver.iter())
             .map(|incoming| match incoming {
-                Incoming::Messages { messages, batch } => {
+                Incoming::Messages {
+                    messages, batch, ..
+                } => {
                     let mut messages = messages.into_iter().map(Value::Object);
                     match batch {
                         true => Ok(Value::Array(messages.collect())),

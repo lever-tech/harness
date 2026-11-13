@@ -107,9 +107,12 @@ fn send_and_wait_put_child_answer_in_parent_context() {
     let parent = Peer::start(vec![
         agent(
             "send",
-            json!({"name":"review","profile":"reviewer","prompt":"review it","store":"sent"}),
+            json!({"name":"review","profile":"reviewer","prompt":"review it"}),
         ),
-        agent("wait", json!({"wait":["review"]})),
+        agent("wait", json!({"wait":["review"],"store":"answer"})),
+        response(&chat(Some(
+            json!([{"index":0,"id":"loaded","type":"function","function":{"name":"shell","arguments":json!({"command":"cat","load":"answer"}).to_string()}}]),
+        ))),
         response(&chat(None)),
     ]);
     let answer = events(&[
@@ -143,20 +146,13 @@ fn send_and_wait_put_child_answer_in_parent_context() {
     }
     drop(running);
     let requests = parent.finish();
-    let messages = body(&requests[2])["messages"].as_array().unwrap().clone();
+    let messages = body(&requests[3])["messages"].as_array().unwrap().clone();
     assert!(messages.iter().any(|message| {
         message["role"] == "tool"
             && message["content"]
                 .as_str()
                 .unwrap()
                 .contains("child answer")
-    }));
-    assert!(messages.iter().any(|message| {
-        message["role"] == "tool"
-            && message["content"]
-                .as_str()
-                .unwrap()
-                .contains("stored as \"sent\"")
     }));
     let parent_records = lh_testkit::records(&root.path().join("parent/log.jsonl"));
     let child_records = lh_testkit::records(&root.path().join("parent/agents/review/log.jsonl"));
@@ -179,14 +175,25 @@ fn send_and_wait_put_child_answer_in_parent_context() {
                 .then(|| record["message"]["result"]["value"].clone())
         })
         .unwrap();
+    let wait = parent_records
+        .iter()
+        .find(|record| record["message"]["tool_call_id"] == "wait")
+        .unwrap();
+    assert_eq!(wait["message"]["result"]["bound"], "answer");
+    let sent = parent_records
+        .iter()
+        .find(|record| record["message"]["tool_call_id"] == "send")
+        .unwrap();
+    assert!(sent["message"]["result"]["value"].is_null());
+    let loaded = parent_records
+        .iter()
+        .find(|record| record["message"]["tool_call_id"] == "loaded")
+        .unwrap();
+    assert_eq!(loaded["message"]["result"]["value"], value);
     let value: lh_core::value::Ref = serde_json::from_value(value).unwrap();
     let objects = lh_host::objects::Objects::open(&root.path().join("parent")).unwrap();
     objects.verify(&value).unwrap();
-    assert!(
-        std::fs::read_to_string(objects.path(&value.id))
-            .unwrap()
-            .contains("child answer")
-    );
+    assert!(std::fs::read_to_string(objects.path(&value.id)).unwrap() == "child answer");
     assert!(!root.path().join("parent/tool-1.bin").exists());
     assert_eq!(child.finish().len(), 1);
 }

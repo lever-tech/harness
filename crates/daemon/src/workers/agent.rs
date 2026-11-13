@@ -58,7 +58,7 @@ pub(super) fn start(
     settings: Arc<Settings>,
     registry: &Registry,
     mut call: AgentCall,
-    number: usize,
+    _number: usize,
     loads: Vec<Load>,
     grant: Arc<Grant>,
     back: Handle,
@@ -84,17 +84,9 @@ pub(super) fn start(
             let started = settings.clock.moment();
             let ask =
                 loaded(&settings, &mut call, &loads).and_then(|()| ask(&settings, &call, grant));
-            let store = call.arguments.store.clone();
             let reply: crate::registry::agents::Reply = Box::new(move |given| {
                 let result = catch_unwind(AssertUnwindSafe(|| {
-                    output::text(
-                        &settings,
-                        number,
-                        call.tool_call_id,
-                        store.as_deref(),
-                        started,
-                        given,
-                    )
+                    output::agent(&settings, call.tool_call_id, started, given)
                 }))
                 .unwrap_or_else(|_| Err(Error::new("WorkerPanicked")))
                 .map_err(|error| error.name().into());

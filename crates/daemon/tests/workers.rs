@@ -636,3 +636,6 @@ fn consultation_adds_an_existing_frozen_path() {
     assert_eq!(fs::read(path).unwrap(), b"frozen");
     assert_eq!(input["loads"][0]["value"], json!(value));
 }
+
+#[path = "workers/values.rs"]
+mod values;
