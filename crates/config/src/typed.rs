@@ -128,6 +128,20 @@ impl<'de> Deserializer<'de> for Typed<'_, '_> {
         }
     }
 
+    fn deserialize_u64<V: Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> std::result::Result<V::Value, Failure> {
+        let this = self.enter()?;
+        if let Value::Scalar { text, plain: true } = &this.at.node.value
+            && let Ok(value) = text.parse::<u64>()
+        {
+            return visitor.visit_u64(value);
+        }
+
+        this.deserialize_any(visitor)
+    }
+
     fn deserialize_string<V: Visitor<'de>>(
         self,
         visitor: V,
@@ -195,7 +209,7 @@ impl<'de> Deserializer<'de> for Typed<'_, '_> {
     }
 
     serde::forward_to_deserialize_any! {
-        bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char bytes byte_buf unit
+        bool i8 i16 i32 i64 u8 u16 u32 f32 f64 char bytes byte_buf unit
         unit_struct seq tuple tuple_struct map struct ignored_any
     }
 }

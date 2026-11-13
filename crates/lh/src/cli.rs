@@ -103,6 +103,12 @@ const SPECS: &[Spec] = &[
         init,
     ),
     (
+        "config check",
+        "[--config FILE]",
+        "check all profiles and report unused entries without running commands",
+        config_check,
+    ),
+    (
         "config show",
         "[--config FILE] [--profile NAME]",
         "print the config that applies",
@@ -427,6 +433,13 @@ fn init(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     out.flush()?;
     Ok(0)
 }
+fn config_check(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
+    let path = config_path(invocation)?;
+    output::text(out, &missing(Config::check(&path), &path, invocation)?)?;
+    out.flush()?;
+    Ok(0)
+}
+
 /// `config show`: the settings that apply, and where each comes from.
 fn show(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     let path = config_path(invocation)?;

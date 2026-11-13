@@ -11,70 +11,64 @@ a typo that passes silently.
 ```text
 lh config help      # this manual
 lh config default   # the built-in file `lh init` writes, comments and all
-lh config show      # the settings that apply, and the layer each comes from
-lh config show --profile NAME
+lh config show      # effective fields and their file:line origins
+lh config check     # every listed/reachable profile, prompt, and unused entry
 ```
 
-`lh config show` prints the selected profile as a config file lh loads: the
-file's fields and shared defaults, the expanded selected profile, and the
-other profiles with their own overrides. Keeping those profiles and their
-shared inheritance preserves delegation; unused placeholders need not validate
-or have their prompt files read. Each line ends in `# file`, `# profile`,
-`# default`, the include that set it, or `# derived` for what lh works out,
-such as `compact_threshold`. The shell command and every key's actions are included;
-paths, including MCP executables, retain their original file's resolved base.
-The output uses one read of the config and includes, never mixed generations.
-A field no layer sets and no default supplies is left out.
-
-## Layers
-
-Three layers stack: the one built in, the file, and the profile chosen from
-it. A field a layer sets replaces the whole field under it; lists and maps
-are never merged item by item.
-
-A profile is chosen by `--profile`, else the file's `default`, else the only
-profile not `hidden`, or the only one there is. A session keeps the
-model, rules, and tools it started with until `/profile` applies a changed
-file; policy rules and limits apply at once. It keeps its shell through any
-`/profile`; only `/shell` changes it.
-
-A file may take settings from others: `include: [shared.yaml]` applies each
-listed file beneath this one, later ones over earlier ones, every path
-relative to the file that names it. A field a later file sets replaces the
-earlier one's whole, maps such as `profiles` included. Only the
-named file includes, one level, so an included file that includes is refused.
-A setting an included file makes can be overridden, never removed.
-
-YAML's own `&name` marks a block, `*name` reuses it whole, and `<<: *name`
-adds fields to a copy of it, so a block written once is used twice:
+A file is a closed unit. Entries have names from that file's root, and fields
+that take records accept either a name or an inline record. An unknown field
+is refused at its key's line; required fields are refused at the record's line.
+Nothing is inherited or merged. Omitted fields use constants, not the starter.
 
 ```yaml
+providers:
+  local: {endpoint: http://127.0.0.1:8080/v1/chat/completions}
+models:
+  small: {provider: providers/local, id: local}
 profiles:
-  claude:
-    cost: &claude_cost
-      input_usd_per_million: 4.0
-      output_usd_per_million: 20.0
-  openrouter:
-    cost: *claude_cost
+  home: {model: models/small}
 ```
+
+Choose `--profile NAME`, else the root `default`, else the only listed profile.
+An explicit profile can also name an entry outside `profiles`. Listed names omit
+`profiles` components: `crew/profiles/lead` is `crew/lead`. Agent names are entry
+paths or listed short names, counted from the file writing them.
+
+Split files with `crew: {include: ../crew, with: {strong: models/small}}`.
+A directory include reads its `config.yaml`. The included file declares
+`inputs: [strong]` and uses `model: strong`; `with` supplies exactly its inputs.
+Includes are independent copies, at most 64 files and 8 levels, without cycles.
+`replace` replaces whole entries defined by the included file, never fields.
+A given value keeps the path base and confinement of the file that wrote it.
+Paths in a foreign include are confined lexically to its directory. Canonical
+include targets are checked too; file-valued fields can still follow symlinks
+outside it (a known confinement bug). Root-owned files may
+reach elsewhere in the root directory tree. Names never reach outside their file.
+YAML anchors copy whole values; merge keys, tags, duplicate keys and multiple
+documents are refused. Scalars stay text until a field asks for a number,
+boolean or JSON. Map order is preserved, including policy rule order.
+
+`lh config show` reads one tree and displays the effective selected profile.
+Each field names its writing file and line; constants use `<constant>:0`.
+Header values and credential-command arguments are redacted. It is an inspection
+view, not a credential backup or an export of the whole delegation graph.
+`lh config check` reads every listed profile and its reachable agents, including
+prompts and skills, reports independent failures together and warns about unused
+entries. Neither command runs a key command, shell launcher, policy program or server.
+
+A session keeps its model, prompts and tools until `/profile` applies a changed
+file. It keeps its shell; only `/shell` changes that.
 
 ## Fields
 
-Each field below says what it takes, in the words of its type, and which layer
-may set it: **file** is the file's own, **profile** is a profile's own, **both**
-is either. A profile that sets a field the file owns, or the file a field a
-profile owns, is refused. A `[X...]` takes a YAML sequence of X.
-
-A field a file leaves out takes the built-in value, which is the file
-`lh config default` prints. Every row below is generated from the loader: the
-field's doc comment is its text, its type says what it takes, and the layer that
-may set it is the same list the loader enforces.
+These tables are the same closed field lists used by the reader. `[X...]` is a
+YAML sequence. Optional fields not listed in a record use schema constants.
 
 {{fields}}
 ## Cost
 
 ```yaml
-profiles:
+models:
   claude:
     cost:
       input_usd_per_million: 4.0
@@ -117,7 +111,7 @@ in the prompt to edit.
 ## MCP servers
 
 ```yaml
-mcp_servers:
+servers:
   github:
     command: [npx, -y, "@modelcontextprotocol/server-github"]
   remote:
@@ -126,7 +120,7 @@ mcp_servers:
     headers: {Authorization: "Bearer YOUR_TOKEN"}
 profiles:
   claude:
-    mcp: [github, "files read_*"]
+    mcp: [servers/github, {server: servers/files, tools: [read_*]}]
 ```
 
 A server name is 1 to 64 of `A-Z a-z 0-9 _ -`. `command` is `[PROGRAM,
@@ -136,7 +130,8 @@ an `mcp` request that names no `timeout`, or of `lh mcp tools`' listing, in seco
 1 to 1800; without it, the profile's `command_timeout_s` decides. A server whose
 call times out is stopped and started again on the next call, so a tool may be
 interrupted.
-Use exactly one of `command` (stdio) or `url` (Streamable HTTP). HTTP uses
+Use `command` (stdio) or `url` (Streamable HTTP), never both. Neither means an
+absent server: selecting it grants nothing and starts nothing. HTTP uses
 2026-07-28 with `dialect: current`, or the initialize family with `dialect: legacy`.
 Without `dialect`, discovery tries current once, then legacy only on explicit
 incompatibility, before any tool. Static `headers` are private credentials or
@@ -156,7 +151,7 @@ Configuration views redact header values and credential-command argv; they are
 not credential backups. Config loading and dormant profiles run nothing.
 
 ```yaml
-mcp_servers:
+servers:
   vault:
     url: https://mcp.example/rpc
     credential_command: [my-vault, read, mcp-token]
@@ -215,9 +210,12 @@ ending in `*`.
 ## Mounts
 
 ```yaml
-mounts:
-  skills: skills                      # model: read, the default
-  mine: {dir: prompts, model: none}    # yours only
+profiles:
+  home:
+    model: models/small
+    mounts:
+      skills: skills                      # model: read, the default
+      mine: {dir: prompts, model: none}    # yours only
 ```
 
 A mount names a host directory, wherever the session's shell runs. A relative
@@ -262,13 +260,15 @@ the variables of the `lh` that starts it.
 ## Policy
 
 ```yaml
-policy:
-  shell:
-    "(git (status|diff)|ls|cat)( [^;&|<>$`()\n]*)?": allow
-    "git push.*": deny
-    "curl .*": [/srv/bin/check-curl]
-  mcp: {github: allow}
-  agent: allow
+policies:
+  careful:
+    shell:
+      "(git (status|diff)|ls|cat)( [^;&|<>$`()\n]*)?": allow
+      "git push.*": deny
+      "curl .*": [/srv/bin/check-curl]
+    mcp: {github: allow}
+    agent: allow
+# A profile selects it with policy: policies/careful.
 ```
 
 - Each key is a [regex-lite](https://docs.rs/regex-lite) regex that must match
@@ -298,6 +298,7 @@ policy:
 ## Checking a file
 
 ```text
+lh config check                    # all listed profiles, reachable agents, unused entries
 lh config show                     # what applies, and where it came from
 lh config show --profile srv       # the same for one profile
 lh policy check shell "ls -l"      # which rule decides one call

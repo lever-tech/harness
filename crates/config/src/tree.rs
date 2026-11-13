@@ -3,7 +3,7 @@
 //! file sees only its own root and its declared inputs; `include` is the one
 //! operation, and nothing merges two maps. No schema lives here: `read`
 //! types what a name finds. The rules are `docs/config.md`.
-use crate::document::resolve;
+use crate::path::resolve;
 use lh_core::error::{Error, Fact, Result};
 use lh_yaml::{Limits, Mark, Node, Value};
 use std::path::{Path, PathBuf};
@@ -110,6 +110,17 @@ impl Tree {
         let outer = outer.unwrap_or_else(|| label.clone());
         let refuse = |name, reason: &str| located(&outer, from, name, reason);
 
+        if let Some(dir) = includer
+            .as_ref()
+            .and_then(|includer| includer.confine.as_ref())
+            && !source.path.starts_with(dir)
+        {
+            return Err(refuse(
+                "PathEscapes",
+                "an included tree's files stay inside its directory",
+            ));
+        }
+
         if chain.contains(&source.path) {
             return Err(refuse("IncludeCycle", "a file includes itself"));
         }
@@ -128,7 +139,9 @@ impl Tree {
 
         let directory = source.path.parent().ok_or(Error::new("InvalidPath"))?;
         let confine = includer.as_ref().and_then(|includer| {
-            let own = includer.foreign.then(|| directory.to_owned());
+            let root = self.instances[0].path.parent().unwrap_or(Path::new("/"));
+            let foreign = includer.foreign || !source.path.starts_with(root);
+            let own = foreign.then(|| directory.to_owned());
             includer.confine.clone().or(own)
         });
         let index = self.instances.len();
@@ -276,6 +289,24 @@ impl Tree {
         })
     }
 
+    /// A profile named at `at`: an entry path, or a listed short name in
+    /// the writing file. Short names omit the `profiles` map component.
+    pub fn profile<'a>(&'a self, at: At<'a>) -> Result<Found<'a>> {
+        match self.name(at) {
+            Ok(found) => Ok(found),
+            Err(error) if error.name() == "UnknownName" => {
+                let path = scalar(at.node).unwrap_or_default();
+                if nested(path) {
+                    return Err(error);
+                }
+                let (prefix, name) = path.rsplit_once('/').unwrap_or(("", path));
+                let path = join(&join(prefix, "profiles"), name);
+                self.walk(at.scope, &path, 0)?.ok_or(error)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// What `path` points at, counted from the person's root.
     pub fn find(&self, path: &str) -> Result<Option<Found<'_>>> {
         self.walk(0, path, 0)
@@ -304,6 +335,19 @@ impl Tree {
             return Ok(descend(bound, below(path, input).flatten()));
         }
 
+        if let Some((key, node)) = instance
+            .replace
+            .iter()
+            .find(|(key, _)| below(path, key).is_some())
+        {
+            let at = At {
+                node,
+                scope: instance.parent,
+            };
+            let bound = self.given(at, join(&instance.prefix, key), hops)?;
+            return Ok(descend(bound, below(path, key).flatten()));
+        }
+
         let (head, rest) = split(path);
         let Some((.., slot)) = instance.slots.iter().find(|(key, ..)| key == head) else {
             return Ok(None);
@@ -322,14 +366,6 @@ impl Tree {
         let Some(rest) = rest else {
             return Ok(None);
         };
-        let inner = &self.instances[child];
-        let replaced = |(key, _): &&(String, Node)| below(rest, key).is_some();
-        if let Some((key, node)) = inner.replace.iter().find(replaced) {
-            let bound = self.given(At { node, scope }, join(&inner.prefix, key), hops)?;
-
-            return Ok(descend(bound, below(rest, key).flatten()));
-        }
-
         self.walk(child, rest, hops + 1)
     }
 
@@ -413,6 +449,33 @@ impl Tree {
         }
 
         Ok(())
+    }
+
+    /// Named values in each included file, for unused-entry diagnostics.
+    /// Only namespace maps are descended; the schema decides what is used.
+    pub fn entries(&self) -> Result<Vec<(String, At<'_>)>> {
+        let mut out = Vec::new();
+        for (scope, instance) in self.instances.iter().enumerate() {
+            let mut todo = Vec::new();
+            for (key, _, slot) in instance.slots.iter().rev() {
+                if let Slot::Value(node) = slot {
+                    todo.push((join(&instance.prefix, key), At { node, scope }));
+                }
+            }
+            while let Some((id, at)) = todo.pop() {
+                if let Value::Map(members) = &at.node.value {
+                    for (key, node) in members.iter().rev() {
+                        if let Some(key) = scalar(key) {
+                            todo.push((join(&id, key), at.inside(node)));
+                        }
+                    }
+                }
+                if let Some(found) = self.find(&id)? {
+                    out.push((id, found.at));
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// The file a path written at `at` names: relative to the file it was

@@ -75,18 +75,19 @@ fn a_text_run_prints_only_the_final_reply() {
 }
 
 #[test]
-#[ignore = "X38: missing configuration remediation"]
 fn a_run_without_config_uses_the_default_one_or_says_how_to_make_it() {
     let tmp = lh_testkit::tempdir();
     let dir = tmp.path();
-    let args = ["run", "--session", "./s", "--prompt", "go"];
-    let output = crate::command::output(lh(dir).args(args));
+    let args = ["run", "--session", "new", "--prompt", "go"];
+    // Exercise production autostart, not the fixture wrapper that deliberately
+    // starts an owner before invoking run.
+    let output = lh_testkit::output(lh_testkit::lh(env!("CARGO_BIN_EXE_lh"), dir).args(args));
     assert_eq!(output.status.code(), Some(1));
     let stderr = stderr(&output);
     let says =
         stderr.contains("create one with: lh init") && stderr.contains("MissingConfiguration");
     assert!(says, "{stderr}");
-    assert!(!dir.join("s").exists());
+    assert!(!dir.join("state/lh").exists());
     let peer = Peer::start(vec![response(&chat(None))]);
     let config = json!({"endpoint":peer.url,"model":"fixture","allow_http":true});
     fs::create_dir_all(dir.join("config/lh")).unwrap();

@@ -90,13 +90,26 @@ fn remote_credentials_choose_exactly_one_auth_source_and_pin_https_issuers() {
 #[test]
 fn credential_executable_paths_keep_the_declaring_files_base() {
     for (program, expected) in [("./vault", "/included/vault"), ("vault", "vault")] {
-        let mut layer: Layer = serde_json::from_value(json!({"mcp_servers":{"remote":{
+        let value = json!({"profiles":{"a":{"model":{"id":"m","provider":{"endpoint":"https://provider.invalid/x"}},"mcp":[{"name":"remote","server":{
             "url":"https://mcp.invalid/rpc", "credential_command":[program,"read"]
-        }}}))
+        }}]}}});
+        let path = std::path::Path::new("/included/config.yaml");
+        let tree = crate::tree::Tree::load(path, &mut |path| {
+            Ok(crate::tree::Source {
+                path: path.to_owned(),
+                label: "included".into(),
+                text: value.to_string(),
+            })
+        })
         .unwrap();
-        layer.resolve(std::path::Path::new("/included")).unwrap();
-        let McpTransport::Http(remote) = &layer.mcp_servers.as_ref().unwrap()["remote"].transport
-        else {
+        let cfg = crate::settings::Config::parse(path, &tree, None, |_| {
+            Ok(crate::prompts::Prompts {
+                compact: "Summarize.".into(),
+                ..Default::default()
+            })
+        })
+        .unwrap();
+        let McpTransport::Http(remote) = &cfg.file.mcp_servers["remote"].transport else {
             panic!("remote");
         };
         assert_eq!(

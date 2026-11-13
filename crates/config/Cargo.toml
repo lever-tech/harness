@@ -3,7 +3,7 @@ name = "lh-config"
 version = "0.0.0"
 edition = "2024"
 publish = false
-description = "lh's settings parsed from text: layers, profiles, strict YAML and the generated manual"
+description = "lh's settings parsed from text: closed files, resolved profiles and the generated manual"
 
 [lib]
 doctest = false
@@ -11,11 +11,9 @@ doctest = false
 [dependencies]
 lh-wire = { path = "../wire" }
 lh-core = { path = "../core" }
-lh-fields = { path = "../fields" }
 lh-yaml = { path = "../yaml" }
 serde = { workspace = true }
 serde_json = { workspace = true }
-serde_yaml = "0.9.34"
 
 [lints]
 workspace = true

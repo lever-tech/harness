@@ -203,7 +203,7 @@ pub fn directory(path: &Path) -> Result<()> {
     Err(Error::new("InvalidDirectory").with(Fact::Os(os)).path(path))
 }
 pub fn absolute(path: &Path) -> Result<PathBuf> {
-    lh_config::document::resolve(&std::env::current_dir()?, path)
+    lh_config::path::resolve(&std::env::current_dir()?, path)
 }
 
 /// How `Directory::file` opens a name.

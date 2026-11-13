@@ -1,0 +1,360 @@
+//! The schema consumes names and paths from closed file instances.
+use super::*;
+use crate::schema;
+
+fn files(files: &[(&str, &str)]) -> Result<Tree> {
+    Tree::load(Path::new(files[0].0), &mut |path| {
+        let path = if path.extension().is_none() {
+            path.join("config.yaml")
+        } else {
+            path.to_owned()
+        };
+        let (_, source) = files
+            .iter()
+            .find(|(name, _)| Path::new(name) == path)
+            .ok_or(Error::new("FileNotFound"))?;
+        Ok(Source {
+            label: path.display().to_string(),
+            path,
+            text: (*source).into(),
+        })
+    })
+}
+fn parse(tree: &Tree, requested: Option<&str>) -> Result<Config> {
+    Config::parse(Path::new("/home/config.yaml"), tree, requested, |_| {
+        Ok(Prompts {
+            compact: "Summarize.".into(),
+            ..Default::default()
+        })
+    })
+}
+const INLINE: &str = "{id: m, provider: {endpoint: https://provider.invalid/x}}";
+
+#[test]
+fn records_are_closed_and_missing_and_unknown_fields_keep_their_lines() {
+    for (body, line, reason) in [
+        (
+            "profiles:\n  a:\n    typo: true\n",
+            3,
+            "allowed fields: model, effort",
+        ),
+        ("profiles:\n  a: {}\n", 2, "missing required field `model`"),
+        (
+            "profiles:\n  a:\n    model:\n      id: m\n",
+            4,
+            "missing required field `provider`",
+        ),
+        (
+            "profiles:\n  a:\n    model:\n      provider: {}\n",
+            4,
+            "missing required field `id`",
+        ),
+        (
+            "profiles:\n  a:\n    model:\n      id: m\n      provider: {}\n",
+            5,
+            "missing required field `endpoint`",
+        ),
+        (
+            "profiles:\n  a:\n    model:\n      id: m\n      misspelled: m\n",
+            5,
+            "allowed fields: id, provider",
+        ),
+    ] {
+        let tree = files(&[("/home/config.yaml", body)]).unwrap();
+        let error = parse(&tree, None).err().unwrap();
+        assert_eq!(error.name(), "InvalidConfig", "{error}");
+        let report = error.report(false);
+        assert!(
+            report.contains(&format!("line: {line}")) && report.contains(reason),
+            "{report}"
+        );
+    }
+    for (field, value, reason) in [
+        (
+            "policy",
+            "{other: allow}",
+            "allowed fields: shell, mcp, agent",
+        ),
+        (
+            "tool_descriptions",
+            "{other: x}",
+            "allowed fields: shell, mcp, agent",
+        ),
+        (
+            "mcp",
+            "[{server: {url: https://mcp.invalid, other: x}, name: remote}]",
+            "allowed fields: command, url",
+        ),
+    ] {
+        let body = format!("profiles:\n  a:\n    model: {INLINE}\n    {field}: {value}\n");
+        let tree = files(&[("/home/config.yaml", &body)]).unwrap();
+        let report = parse(&tree, None).err().unwrap().report(false);
+        assert!(
+            report.contains("line: 4") && report.contains(reason),
+            "{report}"
+        );
+    }
+}
+
+#[test]
+fn inline_and_named_records_resolve_to_the_same_settings() {
+    let body = format!(
+        "providers: {{p: {{endpoint: https://provider.invalid/x}}}}\nmodels: {{m: {{id: m, provider: providers/p}}}}\npolicies: {{p: {{shell: allow}}}}\ntools: {{p: {{shell: text.md}}}}\nprofiles:\n  a: {{model: models/m, policy: policies/p, tool_descriptions: tools/p}}\n  b: {{model: {INLINE}, policy: {{shell: allow}}, tool_descriptions: {{shell: text.md}}}}\n"
+    );
+    let tree = files(&[("/home/config.yaml", &body)]).unwrap();
+    let a = parse(&tree, Some("a")).unwrap();
+    let b = parse(&tree, Some("b")).unwrap();
+    assert_eq!(a.profile.model, b.profile.model);
+    assert_eq!(a.profile.endpoint, b.profile.endpoint);
+    assert_eq!(a.file.policy, b.file.policy);
+    assert_eq!(
+        a.file.tool_descriptions.shell,
+        b.file.tool_descriptions.shell
+    );
+    assert_eq!(a.profile.max_running_agents.0, 4);
+    assert_eq!(a.file.command_timeout_s.0, 60);
+    assert_eq!(a.file.retry_budget_s, 300);
+    assert_eq!(a.profile.command_output_bytes.0, 32768);
+}
+
+#[test]
+fn server_selections_name_present_servers_once_and_absent_servers_grant_nothing() {
+    let body = format!(
+        "servers: {{off: {{}}, on: {{command: [cat]}}}}\nprofiles:\n  a:\n    model: {INLINE}\n    mcp: [servers/off, {{server: servers/on, tools: [get_*, put], name: visible}}]\n"
+    );
+    let tree = files(&[("/home/config.yaml", &body)]).unwrap();
+    let cfg = parse(&tree, None).unwrap();
+    assert_eq!(cfg.profile.servers(), ["visible"]);
+    assert_eq!(cfg.file.mcp_servers.len(), 1);
+    assert!(cfg.profile.shows("visible", "get_x"));
+    assert!(cfg.profile.shows("visible", "put"));
+    assert!(!cfg.profile.shows("visible", "delete"));
+    for selection in [
+        "[{server: {command: [cat]}}]",
+        "[servers/on, {server: servers/on, name: on}]",
+        "[{server: servers/on, name: 'bad name'}]",
+        "[{server: {command: [cat], url: https://mcp.invalid}, name: both}]",
+    ] {
+        let body = format!(
+            "servers: {{on: {{command: [cat]}}}}\nprofiles: {{a: {{model: {INLINE}, mcp: {selection}}}}}\n"
+        );
+        let tree = files(&[("/home/config.yaml", &body)]).unwrap();
+        assert!(parse(&tree, None).is_err(), "{selection}");
+    }
+}
+
+#[test]
+fn agents_use_the_writing_files_names_and_report_cycles_without_recursion() {
+    let root = format!(
+        "profiles: {{home: {{model: {INLINE}, agents: [crew/lead]}}}}\ncrew: {{include: crew.yaml, with: {{m: {INLINE}}}}}\n"
+    );
+    let crew = "inputs: [m]\nprofiles: {lead: {model: m, agents: [helper]}}\nhelper: {model: m}\n";
+    let tree = files(&[("/home/config.yaml", &root), ("/home/crew.yaml", crew)]).unwrap();
+    let cfg = parse(&tree, Some("home")).unwrap();
+    assert_eq!(cfg.profile.agents, ["crew/lead"]);
+    assert_eq!(
+        parse(&tree, Some("crew/lead")).unwrap().profile.agents,
+        ["crew/helper"]
+    );
+    assert_eq!(
+        parse(&tree, Some("crew/helper")).unwrap().profile.model,
+        "m"
+    );
+    let cycle = crew.replace("helper: {model: m}", "helper: {model: m, agents: [lead]}");
+    let tree = files(&[("/home/config.yaml", &root), ("/home/crew.yaml", &cycle)]).unwrap();
+    let error = parse(&tree, Some("home")).err().unwrap();
+    assert_eq!(error.name(), "AgentCycle");
+    assert!(error.report(false).contains("crew/helper"));
+}
+
+#[test]
+fn case_s_inputs_and_replace_keep_the_givers_paths_and_confine_the_crew() {
+    let root = format!(
+        "models: {{strong: {INLINE}}}\nprofiles: {{home: {{model: models/strong, agents: [crew/lead]}}}}\ncrew: {{include: ../crew, with: {{strong: models/strong, extra: mine.md, servers/slack: {{}}}}}}\n"
+    );
+    let crew = "inputs: [strong, extra, servers/slack]\nprofiles:\n  lead:\n    model: strong\n    rules: [rules/lead.md, extra]\n    mcp: [servers/slack]\n";
+    let tree = files(&[("/home/config.yaml", &root), ("/crew/config.yaml", crew)]).unwrap();
+    let cfg = parse(&tree, Some("crew/lead")).unwrap();
+    assert!(cfg.file.mcp_servers.is_empty() && cfg.profile.mcp.is_empty());
+    assert_eq!(
+        cfg.file.rules.unwrap(),
+        ["/crew/rules/lead.md", "/home/mine.md"].map(std::path::PathBuf::from)
+    );
+    let escaping = crew.replace("rules/lead.md", "../secret.md");
+    let tree = files(&[
+        ("/home/config.yaml", &root),
+        ("/crew/config.yaml", &escaping),
+    ])
+    .unwrap();
+    assert_eq!(
+        parse(&tree, Some("crew/lead")).err().unwrap().name(),
+        "PathEscapes"
+    );
+}
+
+#[test]
+fn profile_selection_uses_the_root_default_then_the_only_listed_profile() {
+    let body = format!(
+        "models: {{m: {INLINE}}}\nprofiles: {{a: {{model: models/m}}, b: {{model: models/m}}}}\nchild: {{model: models/m}}\n"
+    );
+    let tree = files(&[("/home/config.yaml", &body)]).unwrap();
+    let error = parse(&tree, None).err().unwrap();
+    assert_eq!(error.name(), "MissingProfile");
+    assert!(error.report(false).contains("a, b"));
+    assert_eq!(parse(&tree, Some("child")).unwrap().name, "child");
+    let body = format!("default: b\n{body}");
+    let tree = files(&[("/home/config.yaml", &body)]).unwrap();
+    assert_eq!(parse(&tree, None).unwrap().name, "b");
+    assert_eq!(parse(&tree, Some("a")).unwrap().name, "a");
+}
+
+#[test]
+fn unsigned_typed_fields_deliver_the_unsigned_visitor_and_enforce_the_bound() {
+    let tree = files(&[(
+        "/home/config.yaml",
+        "n: 42\nbad: -1\nbig: 18446744073709551615\n",
+    )])
+    .unwrap();
+    let at = |name| tree.find(name).unwrap().unwrap().at;
+    assert_eq!(tree.typed::<Int<1, 64>>(at("n")).unwrap(), Int(42));
+    assert!(tree.typed::<Int<1, 64>>(at("bad")).is_err());
+    assert_eq!(tree.typed::<u64>(at("big")).unwrap(), u64::MAX);
+}
+
+#[test]
+fn the_manual_uses_the_readers_complete_field_tables() {
+    let manual = manual();
+    let page = crate::manual::man();
+    for (_, fields) in schema::RECORDS {
+        for field in *fields {
+            assert!(manual.contains(&format!("| `{}` |", field.name)));
+            assert!(manual.contains(field.doc));
+            assert!(page.contains(&format!("\\fB{}\\fP", field.name)));
+        }
+    }
+    assert!(!manual.contains("{{fields}}"));
+}
+
+#[test]
+fn checking_aggregates_independent_failures_and_reads_unlisted_agents() {
+    let body = format!(
+        "models: {{unused: {INLINE}}}\nprofiles:\n  a: {{model: {INLINE}, agents: [helper]}}\n  b: {{model: {{id: MODEL, provider: {{endpoint: https://provider.invalid/x}}}}}}\nhelper: {{model: {INLINE}, shell: ''}}\n"
+    );
+    let tree = files(&[("/home/config.yaml", &body)]).unwrap();
+    let error = crate::show::check(Path::new("/home/config.yaml"), &tree, |_| {
+        Ok(Prompts {
+            compact: "Summarize.".into(),
+            ..Default::default()
+        })
+    })
+    .err()
+    .unwrap();
+    let report = error.report(false);
+    assert!(
+        report.contains("model id")
+            && report.contains("invalid shell")
+            && report.contains("unused entry models"),
+        "{report}"
+    );
+}
+
+#[test]
+fn checking_reports_unused_siblings_but_never_interprets_extra_json_as_names() {
+    let body = format!(
+        "models:\n  used: {{id: m, provider: {{endpoint: https://provider.invalid/x}}, extra_body: {{metadata: {{model: models/spare}}}}}}\n  spare: {INLINE}\nprofiles: {{a: {{model: models/used}}}}\n"
+    );
+    let tree = files(&[("/home/config.yaml", &body)]).unwrap();
+    let report = crate::show::check(Path::new("/home/config.yaml"), &tree, |_| {
+        Ok(Prompts {
+            compact: "Summarize.".into(),
+            ..Default::default()
+        })
+    })
+    .unwrap();
+    assert!(report.contains("unused entry models/spare"), "{report}");
+    assert!(!report.contains("unused entry models/used"), "{report}");
+}
+
+#[test]
+fn show_uses_effective_values_keeps_policy_order_and_redacts_remote_credentials() {
+    let body = format!(
+        "models: {{m: {INLINE}}}\nprofiles:\n  a:\n    model: models/m\n    policy: {{shell: {{'z.*': deny, 'a.*|z.*': allow}}}}\n    mcp: [{{name: remote, server: {{url: https://mcp.invalid, headers: {{Authorization: Bearer-private}}, credential_command: [vault]}}}}]\n"
+    );
+    // The credential modes deliberately conflict: first verify that validation
+    // survives the schema, then inspect a single valid credential mode.
+    let tree = files(&[("/home/config.yaml", &body)]).unwrap();
+    assert!(parse(&tree, None).is_err());
+    let body = body.replace(", credential_command: [vault]", "");
+    let tree = files(&[("/home/config.yaml", &body)]).unwrap();
+    let cfg = parse(&tree, None).unwrap();
+    let shown = crate::show::show(&cfg, &tree).unwrap();
+    assert!(
+        shown.contains("<redacted>") && !shown.contains("Bearer-private"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("/home/config.yaml:1") && shown.contains("<constant>:0"),
+        "{shown}"
+    );
+    assert!(
+        shown.find("z.*").unwrap() < shown.find("a.*|z.*").unwrap(),
+        "{shown}"
+    );
+}
+
+#[test]
+fn deep_agent_graphs_use_heap_and_name_the_exact_cycle() {
+    const COUNT: usize = 8192;
+    let mut body = format!("models: {{m: {INLINE}}}\nprofiles:\n");
+    for at in 0..COUNT {
+        let agents = if at + 1 == COUNT {
+            "[]".into()
+        } else {
+            format!("[p{:04}]", at + 1)
+        };
+        body += &format!("  p{at:04}: {{model: models/m, agents: {agents}}}\n");
+    }
+    let tree = files(&[("/home/config.yaml", &body)]).unwrap();
+    assert!(parse(&tree, Some("p0000")).is_ok());
+    let body = body.replace("agents: []", "agents: [p8189]");
+    let tree = files(&[("/home/config.yaml", &body)]).unwrap();
+    let error = parse(&tree, Some("p0000")).err().unwrap();
+    assert_eq!(error.name(), "AgentCycle");
+    assert!(
+        error
+            .report(false)
+            .contains("profiles/p8189 -> profiles/p8190 -> profiles/p8191 -> profiles/p8189"),
+        "{error}"
+    );
+}
+
+#[test]
+fn replacing_an_entry_has_no_field_fallback_and_uses_the_receivers_names() {
+    let root = format!(
+        "models: {{m: {INLINE}}}\ncrew: {{include: crew.yaml, replace: {{profiles/lead: {{model: models/m}}}}}}\n"
+    );
+    let crew = "profiles: {lead: {model: unknown, rules: [old.md], max_running_agents: 32}}\n";
+    let tree = files(&[("/home/config.yaml", &root), ("/home/crew.yaml", crew)]).unwrap();
+    let cfg = parse(&tree, None).unwrap();
+    assert_eq!(cfg.name, "crew/lead");
+    assert_eq!(cfg.profile.max_running_agents.0, 4);
+    assert!(cfg.file.rules.is_none());
+}
+
+#[test]
+fn unused_diagnostics_follow_whole_entry_replacements() {
+    let root = format!(
+        "models: {{mine: {INLINE}}}\ncrew: {{include: crew.yaml, replace: {{models/local: models/mine}}}}\n"
+    );
+    let crew =
+        "models: {local: {id: old, provider: missing}}\nprofiles: {lead: {model: models/local}}\n";
+    let tree = files(&[("/home/config.yaml", &root), ("/home/crew.yaml", crew)]).unwrap();
+    let report = crate::show::check(Path::new("/home/config.yaml"), &tree, |_| {
+        Ok(Prompts {
+            compact: "Summarize.".into(),
+            ..Default::default()
+        })
+    })
+    .unwrap();
+    assert!(!report.contains("unused"), "{report}");
+}

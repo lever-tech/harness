@@ -320,12 +320,12 @@ fn invalid_configuration_and_cli_do_not_create_sessions() {
         (
             "unknown",
             json!(true),
-            "lh: InvalidYaml: unknown field `unknown`",
+            "lh: InvalidConfig: unknown field `unknown`",
         ),
         (
             "environment",
             json!(["/bin/sh", "-c"]),
-            "lh: InvalidYaml: unknown field `environment`",
+            "lh: InvalidConfig: unknown field `environment`",
         ),
         ("shell", json!(" "), "lh: InvalidConfig"),
         // The command runs, but a session cannot start with what it prints.
@@ -363,7 +363,7 @@ fn invalid_configuration_and_cli_do_not_create_sessions() {
         assert!(detail.contains("path: ~/config"), "{detail}");
         assert!(detail.contains("line: 1, column "), "{detail}");
         assert!(
-            stderr.contains("\"unknown\":true") && stderr.contains("^"),
+            stderr.contains("unknown field `unknown`") && stderr.contains("allowed fields:"),
             "{stderr}"
         );
         assert!(
@@ -464,31 +464,20 @@ fn auto_allows_what_policy_denies_and_its_record_names_no_rule() {
     assert_eq!(last["decision"], json!("allow"), "{last}");
     assert!(last.get("rule").is_none(), "{last}");
 }
-/// A shell belongs to a profile: a file-level one is refused, naming the
-/// field and the file, in `lh run` and in a command that only reads the file.
+/// Unselected root keys are entries, not inherited settings.
 #[test]
-fn a_file_level_shell_is_refused_by_every_load_path() {
+fn unselected_root_entries_are_reported_unused_without_affecting_profiles() {
     let tmp = lh_testkit::tempdir();
-    // Written as text: the fixtures' helper would move it into the profile.
-    let config = r#"{"default": "fixture", "allow_http": true, "shell": "printf sh",
-            "policy": {"shell": "allow"},
-            "profiles": {"fixture": {"endpoint": "http://127.0.0.1:1", "model": "fixture"}}}"#;
+    let config = r#"{"shell":"printf sh","profiles":{"fixture":{
+        "model":{"id":"fixture","provider":{"endpoint":"http://127.0.0.1:1"}}
+    }}}"#;
     fs::write(tmp.path().join("config"), config).unwrap();
-    let run = turn("config", "./s", "one");
-    for args in [
-        &run[..7],
-        &["policy", "check", "--config", "config", "shell", "pwd"],
-    ] {
-        let output = crate::command::output(lh(tmp.path()).args(args));
-        assert_eq!(output.status.code(), Some(1), "{args:?}");
-        let stderr = stderr(&output);
-        let expected = if args[0] == "run" {
-            "lh: SessionNotCreated: InvalidConfig\\u{a}  in: field `shell` of ~/config\n"
-        } else {
-            "lh: InvalidConfig\n  in: field `shell` of ~/config\n"
-        };
-        assert_eq!(stderr, expected);
-    }
+    let checked = crate::command::output(lh(tmp.path()).args(["config","check","--config","config"]));
+    lh_testkit::succeeded(&checked);
+    assert!(stdout(&checked).contains("unused entry shell"), "{checked:?}");
+    let shown = crate::command::output(lh(tmp.path()).args(["config","show","--config","config"]));
+    lh_testkit::succeeded(&shown);
+    assert!(!stdout(&shown).contains("printf sh"));
     assert!(!tmp.path().join("s").exists());
 }
 
@@ -496,12 +485,12 @@ fn a_file_level_shell_is_refused_by_every_load_path() {
 fn policy_check_names_the_rule_that_decides() {
     let tmp = lh_testkit::tempdir();
     // As text: rules apply in the file's order, which a JSON map would sort.
-    let config = r#"{"default": "a", "allow_http": true,
+    let config = r#"{"default": "a",
         "profiles": {
-            "a": {"endpoint": "http://127.0.0.1:9", "model": "fixture"},
-            "b": {"endpoint": "http://127.0.0.1:9", "model": "fixture", "policy": {"shell": "allow"}}
+            "a": {"model": {"id":"fixture","provider":{"endpoint":"http://127.0.0.1:9"}}, "policy":"policies/careful"},
+            "b": {"model": {"id":"fixture","provider":{"endpoint":"http://127.0.0.1:9"}}, "policy":{"shell":"allow"}}
         },
-        "policy": {
+        "policies": {"careful": {
             "shell": {
                 "git.*": "ask",
                 "(pwd|git status)( [^;&|<>$`()\\n]*)?": "allow",
@@ -509,7 +498,7 @@ fn policy_check_names_the_rule_that_decides() {
                 "make( .*)?": ["./judge", "--strict"]
             },
             "mcp": {"files (read|list)": "allow"}
-        }}"#;
+        }}}"#;
     fs::write(tmp.path().join("config"), config).unwrap();
     let check = |args: &[&str]| {
         let mut command = lh(tmp.path());
