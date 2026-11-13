@@ -32,6 +32,10 @@ pub struct Menu<T> {
     at: usize,
     /// The first of `left` on screen.
     top: usize,
+    /// The first item row of the last screen.
+    first: usize,
+    /// The number of item rows on the last screen.
+    shown: usize,
 }
 
 impl<T> Menu<T> {
@@ -43,6 +47,8 @@ impl<T> Menu<T> {
             left: Vec::new(),
             at: 0,
             top: 0,
+            first: 0,
+            shown: 0,
         };
 
         menu.filter();
@@ -116,6 +122,28 @@ impl<T> Menu<T> {
         };
     }
 
+    /// Gives the first item row on the last screen, after the query and its border.
+    pub fn first_row(&self) -> usize {
+        self.first
+    }
+
+    /// Selects an item on a row of the last screen, ignoring query and empty rows.
+    pub fn hit(&mut self, row: usize) -> bool {
+        let Some(offset) = row
+            .checked_sub(self.first)
+            .filter(|offset| *offset < self.shown)
+        else {
+            return false;
+        };
+        let at = self.top + offset;
+        if at >= self.left.len() {
+            return false;
+        }
+
+        self.at = at;
+        true
+    }
+
     /// Makes the query the chosen item's name.
     pub fn complete(&mut self) {
         let Some(item) = self.left.get(self.at) else {
@@ -184,6 +212,9 @@ impl<T> Menu<T> {
             .map(|item| columns(&item.name))
             .max();
         let names = names.unwrap_or(0).min(NAMES);
+
+        self.first = typed.lines.len().min(height);
+        self.shown = self.left.len().saturating_sub(self.top).min(room);
 
         let mut lines = typed.lines;
         let shown = self.left.iter().enumerate().skip(self.top).take(room);

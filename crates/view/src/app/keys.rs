@@ -69,6 +69,18 @@ impl App {
         }
     }
 
+    /// Scrolls history without changing focus, asking for an earlier page at the top.
+    pub(super) fn scroll(&mut self, lines: usize, way: Way) {
+        let lines = isize::try_from(lines).unwrap_or(isize::MAX);
+        match way {
+            Way::On => self.view.outline.scroll(lines),
+            Way::Back => {
+                self.view.further |= self.view.outline.top() == 0;
+                self.view.outline.scroll(-lines);
+            }
+        }
+    }
+
     /// Runs a command after its arguments have been collected.
     pub(super) fn act(&mut self, action: Action, intents: &mut Vec<Intent>) {
         match action {
@@ -144,15 +156,7 @@ impl App {
                     Scroll::Half(way) => ((self.view.rows / 2).max(1), way),
                     Scroll::Page(way) => (self.view.rows.max(1), way),
                 };
-                let lines = isize::try_from(lines).unwrap_or(isize::MAX);
-
-                match way {
-                    Way::On => self.view.outline.scroll(lines),
-                    Way::Back => {
-                        self.view.further |= self.view.outline.top() == 0;
-                        self.view.outline.scroll(-lines);
-                    }
-                }
+                self.scroll(lines, way);
             }
 
             Action::Prompt(way) => {

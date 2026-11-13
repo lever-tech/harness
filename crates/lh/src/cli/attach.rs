@@ -159,6 +159,12 @@ fn open(invocation: &Invocation<'_>, connection: Connection, session: String) ->
 
                 Input::Paste(text) => happened.push_back(Occurrence::Paste(text)),
 
+                Input::Mouse(mouse) => happened.push_back(Occurrence::Mouse {
+                    kind: mouse.kind,
+                    column: mouse.column,
+                    row: mouse.row,
+                }),
+
                 Input::Focused(focused) => happened.push_back(Occurrence::Focused(focused)),
 
                 Input::Resize { width, height } => {

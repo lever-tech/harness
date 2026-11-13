@@ -5,6 +5,7 @@
 //! question may be answered: a terminal and a page cannot differ in that.
 mod keys;
 mod menus;
+mod mouse;
 mod sessions;
 mod view;
 
@@ -20,7 +21,7 @@ use crate::{
     paint, roster,
 };
 use lh_core::{model::Effort, policy::Approval};
-use lh_front::keys::Key;
+use lh_front::keys::{Key, MouseKind};
 use lh_front::{Line, line::Style};
 use lh_session::{
     protocol::{Down, Up},
@@ -41,6 +42,12 @@ pub enum Occurrence {
     Key(Key),
     /// Text put in at once: never a command, never a send.
     Paste(String),
+    /// A primary press or wheel step on a surface cell.
+    Mouse {
+        kind: MouseKind,
+        column: u16,
+        row: u16,
+    },
     Resize {
         width: u16,
         height: u16,
@@ -121,6 +128,8 @@ pub struct App {
     creating: Option<u64>,
     /// The person can see the surface.
     focused: bool,
+    /// The cell regions painted by the last screen.
+    places: mouse::Places,
     /// The end of a turn that is in sight, and since when.
     regarded: Option<(Seq, u64)>,
     /// One line the person should read: a refusal, a lost connection.
@@ -161,6 +170,7 @@ impl App {
             now_ms: 0,
             creating: None,
             focused: true,
+            places: mouse::Places::default(),
             regarded: None,
             notice: None,
             notice_until: None,
@@ -206,6 +216,10 @@ impl App {
                         }
                     }
                 }
+            }
+
+            Occurrence::Mouse { kind, column, row } => {
+                self.mouse(kind, column, row, &mut intents);
             }
 
             Occurrence::Resize { width, height } => {
@@ -269,6 +283,11 @@ impl App {
 
         if let Some(stage) = self.menus.last_mut() {
             let (lines, caret) = stage.menu.screen(self.width, self.height);
+            self.places = mouse::Places::Menu {
+                width: usize::from(self.width),
+                height: usize::from(self.height),
+                first: stage.menu.first_row(),
+            };
 
             return Screen {
                 title,
@@ -285,7 +304,7 @@ impl App {
         let rows = u16::try_from(laid.total_rows)
             .unwrap_or(most)
             .clamp(1, most);
-        let (left, right) = self.badges(waiting);
+        let ((left, mut parent), right) = self.badges(waiting);
         let draft = composer_paint::paint(&laid, self.width, rows, &left, &right);
 
         // What is always in sight, between the history and the draft.
@@ -301,6 +320,21 @@ impl App {
         let content = Lines::new(&self.view.mirror, &self.env);
         self.view.outline.lay(&blocks, &content, width, history);
         self.view.rows = history;
+
+        if let Some(parent) = &mut parent {
+            let truncated = lh_front::width::columns(&left.text()) > draft.badge;
+            parent.end = parent
+                .end
+                .min(draft.badge.saturating_sub(usize::from(truncated)));
+        }
+        self.places = mouse::Places::Page {
+            width,
+            height,
+            history,
+            border: history + facts.len(),
+            badge: draft.badge,
+            parent,
+        };
 
         let above = u16::try_from(history + facts.len()).unwrap_or(u16::MAX);
         let caret = draft
@@ -506,7 +540,7 @@ impl App {
 
     /// What stands on the draft's border: the session at the left; at the
     /// right its model, or the keys that answer a question.
-    fn badges(&self, waiting: usize) -> (Line, Line) {
+    fn badges(&self, waiting: usize) -> ((Line, Option<std::ops::Range<usize>>), Line) {
         let glance = &self.view.mirror.glance;
         let left = self.place(waiting);
 
