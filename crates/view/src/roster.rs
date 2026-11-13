@@ -1,0 +1,109 @@
+//! How the sessions are told to a person: one order and one set of words,
+//! for the list in the app and for the one a command prints.
+use lh_core::status::Phase;
+use lh_session::{
+    record::Outcome,
+    roster::{self, Attention, Brief},
+};
+use std::collections::BTreeMap;
+
+/// One session in the list, in words.
+pub struct Row {
+    pub id: String,
+    /// What it is called, set in by how far beneath its root it is.
+    pub name: String,
+    /// How it stands.
+    pub about: String,
+    /// How long it has run or rested, after its id when the name is not it.
+    pub aside: String,
+}
+
+/// The list at `now_unix_ms`, in the order of `roster::list`, as read from
+/// within the session `shown`.
+pub fn rows(briefs: &BTreeMap<String, Brief>, shown: Option<&str>, now_unix_ms: u64) -> Vec<Row> {
+    let row = |(depth, brief): (usize, &Brief)| {
+        let name = format!("{}{}", "  ".repeat(depth), label(briefs, &brief.id));
+
+        let unseen = matches!(brief.attention(), Attention::Failed | Attention::Unseen)
+            && brief.fault.is_none();
+        let here = (Some(brief.id.as_str()) == shown).then_some("here");
+        let about: Vec<&str> = [here, Some(state(brief)), unseen.then_some("unseen")]
+            .into_iter()
+            .flatten()
+            .collect();
+
+        let since = since(now_unix_ms.saturating_sub(brief.active_ms));
+        let aside = match brief.name {
+            Some(_) => format!("{} · {since}", short(briefs, &brief.id)),
+            None => since,
+        };
+
+        Row {
+            id: brief.id.clone(),
+            name,
+            about: about.join(" · "),
+            aside,
+        }
+    };
+
+    let listed = roster::list(briefs.values(), shown);
+    listed.into_iter().map(row).collect()
+}
+
+/// What a session is called: its name, or as much of its id as tells it
+/// from the others.
+pub fn label(briefs: &BTreeMap<String, Brief>, session: &str) -> String {
+    let name = briefs.get(session).and_then(|brief| brief.name.clone());
+
+    name.unwrap_or_else(|| short(briefs, session).to_owned())
+}
+
+/// A session's id as it is shown: an agent's own part of it, and of any
+/// other the first six symbols, or more where two begin alike.
+pub fn short<'a>(briefs: &BTreeMap<String, Brief>, session: &'a str) -> &'a str {
+    if let Some((_, own)) = session.rsplit_once('/') {
+        return own;
+    }
+
+    let alone = |begins: &str| {
+        let mut others = briefs.keys().filter(|id| *id != session);
+
+        !others.any(|id| id.starts_with(begins))
+    };
+    let ends = (6..session.len()).filter(|end| session.is_char_boundary(*end));
+
+    ends.map(|end| &session[..end])
+        .find(|begins| alone(begins))
+        .unwrap_or(session)
+}
+
+/// How a session stands, in a word or two.
+pub fn state(brief: &Brief) -> &'static str {
+    match (&brief.fault, brief.phase, &brief.ended) {
+        (Some(_), _, _) => "failed",
+
+        (None, Some(Phase::Approval), _) => "asks you",
+        (None, Some(phase), _) => phase.label(),
+
+        (None, None, Some(ended)) => match ended.outcome {
+            Outcome::Completed => "done",
+            Outcome::ApprovalRequired => "needs approval",
+            Outcome::Cancelled => "stopped",
+            Outcome::Failed => "failed",
+        },
+
+        (None, None, None) => "idle",
+    }
+}
+
+/// A length of time as the list says it: to the minute, the hour, the day.
+fn since(ms: u64) -> String {
+    let minutes = ms / 60_000;
+
+    match minutes {
+        0 => "now".into(),
+        1..60 => format!("{minutes}m"),
+        60..2_880 => format!("{}h", minutes / 60),
+        _ => format!("{}d", minutes / 1_440),
+    }
+}

@@ -19,3 +19,4 @@ pub mod menu;
 pub mod outline;
 pub mod page;
 pub mod paint;
+pub mod roster;

@@ -17,7 +17,7 @@ use crate::{
         self,
         lines::{Env, Lines, live::Live},
     },
-    paint,
+    paint, roster,
 };
 use lh_core::{model::Effort, policy::Approval};
 use lh_front::keys::Key;
@@ -522,7 +522,7 @@ impl App {
 
         let each: Vec<String> = (self.briefs.values())
             .filter(|brief| brief.id.starts_with(&beneath))
-            .map(|brief| format!("{} {}", &brief.id[beneath.len()..], sessions::state(brief)))
+            .map(|brief| format!("{} {}", &brief.id[beneath.len()..], roster::state(brief)))
             .collect();
 
         if each.is_empty() {
