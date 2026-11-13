@@ -71,8 +71,8 @@ fn phases_at_two_widths() {
         ),
         (
             Phase::Retrying,
-            "⠹ retrying 5s · retry in 2s (2/5) · turn\n18s",
-            "⠹ retrying\n5s · retry\nin 2s (2/5)\n· turn 18s",
+            "⠹ retrying 5s · retry 2 in 2s · turn 18s",
+            "⠹ retrying\n5s · retry 2\nin 2s · turn\n18s",
         ),
         (
             Phase::Compacting,
@@ -93,7 +93,6 @@ fn phases_at_two_widths() {
             owner.retry = Some(Retry {
                 in_ms: 3000,
                 attempt: 2,
-                of: 5,
             });
         }
         mirror.apply(Event::Status(Some(owner)));
@@ -183,15 +182,14 @@ fn timer_boundaries() {
     owner.retry = Some(Retry {
         in_ms: 2001,
         attempt: 2,
-        of: 5,
     });
     mirror.status = Some(owner.clone());
     let live = Live::new(&mirror, 1000);
 
-    assert!(text(live.lines(999, 80)).contains("retry in 3s (2/5)"));
-    assert!(text(live.lines(1001, 80)).contains("retry in 2s (2/5)"));
-    assert!(text(live.lines(9000, 80)).contains("retry in 0s (2/5)"));
-    assert!(text(live.lines(u64::MAX, 80)).contains("retry in 0s (2/5)"));
+    assert!(text(live.lines(999, 80)).contains("retry 2 in 3s"));
+    assert!(text(live.lines(1001, 80)).contains("retry 2 in 2s"));
+    assert!(text(live.lines(9000, 80)).contains("retry 2 in 0s"));
+    assert!(text(live.lines(u64::MAX, 80)).contains("retry 2 in 0s"));
 
     owner.phase_elapsed_ms = u64::MAX;
     owner.turn_elapsed_ms = u64::MAX;

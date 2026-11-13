@@ -255,7 +255,6 @@ impl Machine {
                     let retry = Retry {
                         in_ms: wait,
                         attempt,
-                        of: 0,
                     };
                     ledger.retrying(now.at, retry);
                 }
