@@ -690,9 +690,8 @@ fn a_run_hangup_detaches_but_interrupt_and_terminate_cancel() {
             Outcome::Cancelled
         };
         assert_eq!(done(&connection, &mut Mirror::new(8)), expected);
-        if signal != libc::SIGHUP {
-            assert_eq!(lh_testkit::exited(&mut child), Some(130));
-        }
+        assert_eq!(lh_testkit::exited(&mut child), Some(130));
+        child.wait().unwrap();
         let directory = Directory::open(&owner.state.join("sessions").join(session)).unwrap();
         let records = lh_daemon::log::read(&directory).unwrap();
         assert!(

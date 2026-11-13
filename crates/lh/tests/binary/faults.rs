@@ -443,9 +443,7 @@ fn random_provider_faults_end_as_the_retry_rules_say() {
             |bytes: &[u8], text: &str| bytes.windows(text.len()).any(|w| w == text.as_bytes());
         assert!(!outputs.iter().any(|bytes| has(bytes, KEY)), "{context}");
         for file in files(&crate::command::path(tmp.path(), "session")) {
-            for secret in [KEY] {
-                assert!(!has(&file, secret), "{secret}: {context}");
-            }
+            assert!(!has(&file, KEY), "{KEY}: {context}");
         }
     });
     if std::env::var("LH_SEED").is_err() {

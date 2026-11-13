@@ -337,8 +337,8 @@ fn a_played_scenario_reaps_its_owner_before_returning_to_the_runner() {
     let pid = lh_host::socket::runtime_pid(&socket).unwrap();
     drop(played);
 
-    // SAFETY: signal zero only probes the owner PID this fixture just reaped.
     assert_eq!(
+        // SAFETY: signal zero only probes the owner PID this fixture just reaped.
         unsafe { libc::kill(pid, 0) },
         -1,
         "the scenario left its daemon behind"
