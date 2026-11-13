@@ -51,7 +51,7 @@ task("loc", bin("python3")("scripts/loc-table.py", args()))
 -- The fast gate, `mk check`: offline, lockfile-pinned, every workspace crate.
 task("clippy", warmed(1, "clippy", "--offline", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"))
 -- One step per target, or per crate when its suite fits one window. Windows
--- sum to 28 s. `crates/lh/tests/worker.rs` is the spawn tests' child program, a module of
+-- sum to 32 s. `crates/lh/tests/worker.rs` is the spawn tests' child program, a module of
 -- their binary. `lh-testkit` has no test target: the tests that use it are its tests.
 task("test", seq(
   tests(2, "-p", "lh-session"),
@@ -59,9 +59,9 @@ task("test", seq(
   tests(2, "-p", "lh-view"),
   tests(2, "-p", "lh-terminal"),
   tests(1, "-p", "lh", "--bin", "lh"),
-  -- Stage A, unscaled: binary 5.77 s; bin <0.01 s; spawn 1.31 s
-  -- (the adapted inherited-fd case alone is 0.65 s). Keep bin/spawn windows.
-  tests(8, "-p", "lh", "--test", "binary"),
+  -- Cut ports, unscaled: binary 9.32 s (96 passed, 4 ignored).
+  -- Stage A: bin <0.01 s; spawn 1.31 s. Keep bin/spawn windows.
+  tests(12, "-p", "lh", "--test", "binary"),
   tests(4, "-p", "lh", "--test", "spawn"),
   tests(2, "-p", "lh-host", "--lib"),
   tests(1, "-p", "lh-core"),
