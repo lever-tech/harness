@@ -444,7 +444,7 @@ fn simultaneous_autostart_has_one_owner_and_two_live_connections() {
         })
         .collect();
     let mut clients: Vec<_> = clients.into_iter().map(lh_testkit::joined).collect();
-    let pid = lh_host::socket::runtime_pid(&state.join("daemon.sock")).unwrap();
+    let pid = lh_testkit::runtime_pid(&state.join("daemon.sock")).unwrap();
     // SAFETY: getsid only queries the same-user live peer's session ID.
     assert_eq!(unsafe { libc::getsid(pid) }, pid, "launcher must detach");
     for client in &mut clients {

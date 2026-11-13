@@ -12,6 +12,7 @@ doctest = false
 test = false
 
 [dependencies]
+libc = "0.2"
 serde_json = { workspace = true }
 
 [lints]
