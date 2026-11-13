@@ -30,8 +30,7 @@ A field no layer sets and no default supplies is left out.
 
 Three layers stack: the one built in, the file, and the profile chosen from
 it. A field a layer sets replaces the whole field under it; lists and maps
-are never merged item by item, and the one exception is `keys`, whose
-entries replace the built-in action list of the keys it names.
+are never merged item by item.
 
 A profile is chosen by `--profile`, else the file's `default`, else the only
 profile not `hidden`, or the only one there is. A session keeps the
@@ -42,7 +41,7 @@ file; policy rules and limits apply at once. It keeps its shell through any
 A file may take settings from others: `include: [shared.yaml]` applies each
 listed file beneath this one, later ones over earlier ones, every path
 relative to the file that names it. A field a later file sets replaces the
-earlier one's whole, maps such as `keys` and `profiles` included. Only the
+earlier one's whole, maps such as `profiles` included. Only the
 named file includes, one level, so an included file that includes is refused.
 A setting an included file makes can be overridden, never removed.
 
@@ -93,70 +92,6 @@ The input and output rates are required and the two cache rates optional.
 rates, whole: no rate is taken from the base then. Rates name the configured
 model: a different `--model` does not borrow them. Provider-reported prices
 remain usable; no local estimate is invented for the override.
-
-## Cache warming
-
-`cache_warming` is global and file-only: `streaming` (the default) keeps
-caches warm during active turns, `idle` also warms between turns, and `off`
-disables warming. These are **charged provider requests**, not free cache
-maintenance. Warming requires a known cache lifetime and usable prices. It is
-live-qualified only on `anthropic_messages`; Responses and Chat warming is
-unqualified, including requests to the ChatGPT host (`chatgpt.com`) with the
-login's token.
-
-For a provider with implicit caching and a documented 15-minute lifetime:
-
-```yaml
-cache_warming: streaming          # use off to disable, idle for between turns
-profiles:
-  hosted:
-    endpoint: https://provider.example/v1/chat/completions
-    model: example-model
-    api_key_command: printenv MODEL_API_KEY
-    prompt_cache: {short: 900}
-    cost:
-      input_usd_per_million: 3.0
-      output_usd_per_million: 15.0
-      cache_read_usd_per_million: 0.3
-```
-
-Replace the endpoint, model, lifetime, and prices with the provider's actual
-values. Enable caching separately if that provider requires request settings.
-`prompt_cache` is **metadata only**: it never adds request body parameters,
-enables a cache, changes `cache_ttl`, or rewrites a recorded frame or history.
-It may be set in the file or a profile; a profile replaces the whole block.
-
-The block accepts only `short` and `long`, each a whole number of seconds
-from 1 to 86400. `long` is selected only when the recorded frame has
-`cache_ttl: 1h`; every other frame, including one with no TTL, uses `short`.
-Thus an implicit cache lasting an hour uses `prompt_cache: {short: 3600}`.
-An omitted tier is unknown, even if the other tier is present; `{}` declares
-both unknown. Explicit metadata applies only when the recorded frame's model
-matches the profile's configured model, not a different `--model` override.
-
-Without any `prompt_cache` block, only recorded `anthropic_messages` frames
-going directly to HTTPS `api.anthropic.com` on port 443 have built-in
-lifetimes: 3600 seconds for `cache_ttl: 1h` (normally the default), otherwise
-300 seconds. A gateway, regional host, other wire, or plain HTTP has no
-inferred lifetime. These defaults use the recorded frame, not a newly edited
-profile's endpoint or TTL. Configure metadata for other providers.
-
-The estimate uses the price tier for the full prompt size, including its
-cached-read rate. A refresh costs the cached read plus one output token; a
-miss costs the extra cold-input price over a cached hit. Explicit cache
-writes require a known write rate: a missing rate is never replaced with
-base input. Implicit caches use a positive write rate when supplied, otherwise
-input. Unknown prices or an all-zero price block do not trigger warming.
-
-Warming proceeds only when expected savings after the refresh reach $0.05:
-a continuation is estimated at probability 1 during streaming and 0.15 while
-idle. The active window is at most one hour and the idle window at most
-30 minutes. Refreshes are scheduled at 90% of the lifetime or ten seconds
-before expiry, whichever is earlier; lifetimes of ten seconds or less cannot
-be warmed safely. So `idle` never fires with a one-hour lifetime, as on the
-built-in `claude` and `openrouter` profiles: the first refresh would fall at
-54 minutes, after the idle window closed. Prices are local estimates, never a promise of a cache hit
-or a bill.
 
 ## Shell
 
@@ -359,103 +294,6 @@ policy:
   longer one is written as `? REGEX` on one line and `: allow` on the next.
 - Rules see text only: allowing `find` allows `find -exec`, and `.*` after a
   command allows a second one. **Rules are not a sandbox.**
-
-## Keys
-
-A key is `esc`, `enter`, `tab`, `backspace`, `delete`, `left`, `right`, `up`,
-`down`, `home`, `end`, `pgup`, `pgdn`, or one character with `ctrl+` or `alt+`
-before it, such as `ctrl+g` or `alt+x`. Modifiers are written `ctrl+`, `alt+`,
-`shift+`, in any order, and none twice.
-
-What a terminal sends apart is accepted, and nothing else: `esc` takes no
-modifier, `enter` and `tab` no `ctrl`, `backspace` no `ctrl` or `shift`. Ctrl-I,
-Ctrl-M, and Ctrl-H are Tab, Enter, and Backspace. Ordinary character shortcuts
-need a modifier and refuse capitals. An approval-only chain may instead bind one
-bare character, including a capital: every action must be `approval.allow`,
-`approval.deny` or `approval.view` (optionally `twice:`). An empty chain may
-unbind that character. Case is significant, but Shift or Caps Lock producing
-that same character is not a different bare shortcut; Ctrl/Alt combinations and
-nontext keys keep their modifiers. Outside an applicable approval, typing stays
-typing. This does not turn pasted text or IME composition into consent.
-
-Each key holds actions, tried in the order written: the first whose condition
-holds runs, and a key none applies to keeps its text-editing meaning. The
-actions are:
-
-| Action | Runs when |
-| --- | --- |
-| `approval.allow` | An exact presented approval is active, with an empty draft and no picker or confirmation: allow once |
-| `approval.deny` | That same approval boundary: deny this call, not the whole turn |
-| `approval.view` | That same approval boundary: view the complete call |
-| `list.close` | A list is open: close it |
-| `list.up`, `list.down` | A list is open: move its choice |
-| `list.pick` | A list is open: put its choice in the prompt and send it, or run it |
-| `list.fill` | A list is open: put its choice in the prompt without sending it |
-| `list.fold`, `list.unfold` | The session list is open and unfiltered: hide the children of its choice, or of the parent its choice is under; show them |
-| `prompt.send` | Send the prompt, or queue it; an empty prompt interrupts and sends what is queued. Closes a list |
-| `prompt.complete` | Complete a `/` command or a `$` mount entry, or list them |
-| `prompt.clear` | The prompt holds text: clear it, so Up brings it back |
-| `app.quit` | The prompt is empty: exit |
-| `turn.cancel` | A turn runs: cancel it. Its running children go on, and it ends with them; cancel again to stop them too |
-| `editor.open` | Edit the whole conversation in `$VISUAL` or `$EDITOR` |
-| `palette.open` | Open the command palette over the draft; Enter runs the choice and restores the draft, Tab fills it instead |
-| `scroll.up`, `scroll.down` | Read the transcript further back, or nearer the newest row |
-| `scroll.latest` | Back to the newest row, from a scroll |
-| `input.up`, `input.down` | Read the prompt's rows the window hides |
-| `session.previous`, `session.next` | The session before or after this one among those that run, or finished unseen |
-
-`twice:ACTION` acts only on a second press of the key within a second, the
-first having done nothing.
-
-```yaml
-keys:
-  esc: [list.close, twice:turn.cancel, twice:prompt.clear]
-  ctrl+j: [prompt.send]
-  a: [approval.allow]
-  y: []
-  home: []
-```
-
-A key the file names replaces its built-in actions; a key it leaves out keeps
-theirs, and `[]` leaves a key unbound. Default approval shortcuts are `y`
-(allow once), `n` (deny) and `v` (view); they are configurable, not consent
-outside the exact flushed/painted question. Default Esc closes a list, then a
-second press cancels the turn or clears the draft through its configured chain;
-it is not a fixed single-Esc approval answer. Separate command confirmations
-keep their fixed y/n/Esc/Ctrl-C keys. `/help` shows the current surface's effective
-bindings and available actions; `lh --man` lists the built-in defaults without
-reading the user's config.
-
-## Slash commands
-
-`commands` gives the `/` commands other names:
-
-```yaml
-commands: {s: session, hide: archive}
-```
-
-An alias is 1 to 32 letters, digits, `-` and `_`, starting with a letter or a
-digit, and names a canonical command from `/help`, never another alias. An
-alias keeps that command's argument grammar and is grouped with its canonical
-row in help and the palette. Unsupported commands stay unavailable on that
-surface; an alias cannot grant a browser a host-only command.
-
-## Colors
-
-`background`, `foreground`, `secondary`, and `accent` each take `default` for
-the terminal's own, a palette index `0` to `255`, or `#rrggbb`.
-
-```yaml
-colors:
-  background: default
-  foreground: default
-  secondary: 8
-  accent: [9, 10, 11, 12, 13, 14]
-```
-
-`accent` also takes one color. With a list, each session picks one by its own
-id and keeps it, in every view and every rerun, so two sessions side by side
-read as two. `NO_COLOR` turns the four off.
 
 ## Checking a file
 

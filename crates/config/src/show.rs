@@ -2,7 +2,7 @@
 //! file lh loads, each line saying where its value comes from.
 use crate::{
     document::{Document, fold},
-    layer::{DEFAULT, FILE_ONLY, Layer, PROFILE_ONLY, builtin, keys_over_builtin},
+    layer::{DEFAULT, FILE_ONLY, Layer, PROFILE_ONLY, builtin},
     settings::Config,
     yaml,
 };
@@ -31,11 +31,10 @@ pub fn show(
     let default = yaml::value(DEFAULT.as_bytes())?;
     let mut shared = fold(documents);
     let profiles = shared.profiles.take().unwrap_or_default();
-    let mut selected = profiles[&cfg.name]
+    let selected = profiles[&cfg.name]
         .clone()
         .over(shared.clone())
         .over(builtin());
-    selected.keys = Some(keys_over_builtin(shared.keys.clone()));
     // Profiles replace the whole map, not each profile or its fields.
     let written_profiles = parsed
         .iter()
@@ -146,13 +145,6 @@ fn resolved(name: &str, layer: &Layer) -> Option<String> {
     match name {
         "policy" => layer.policy.as_ref().map(|policy| policy.json()),
         "shell" => layer.shell.as_ref().map(|shell| json!(shell).to_string()),
-        "keys" => layer.keys.as_ref().map(|keys| {
-            let keys: BTreeMap<String, Vec<String>> = keys
-                .iter()
-                .map(|(key, chain)| (key.clone(), chain.clone().names()))
-                .collect();
-            json!(keys).to_string()
-        }),
         "rules" => layer.rules.as_ref().map(paths),
         "compact" => layer.compact.as_ref().map(paths),
         "mounts" => layer

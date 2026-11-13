@@ -1,12 +1,5 @@
-
 use super::*;
-use lh_config::layer::PromptCache;
 use lh_config::settings::frame;
-use lh_core::{
-    json::Int,
-    warming,
-    wire::{CacheTtl, Wire},
-};
 use lh_testkit::{TempDir, tempdir};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -22,15 +15,6 @@ fn config(value: Value) -> Result<Config> {
         None,
         value.to_string().into(),
     )
-}
-/// A profile on Anthropic's wire with `fields`.
-fn claude(fields: Value) -> Value {
-    let mut profile = json!({"wire": "anthropic_messages", "max_tokens": 1000});
-    profile
-        .as_object_mut()
-        .unwrap()
-        .extend(fields.as_object().unwrap().clone());
-    profile
 }
 fn error(value: Value) -> &'static str {
     config(value).err().unwrap().name()
@@ -125,10 +109,9 @@ fn rules_are_a_profiles_own_and_never_the_files() {
 }
 
 #[test]
-fn launch_model_override_does_not_rebind_configured_rates_or_cache_lifetimes() {
+fn model_override_does_not_rebind_configured_rates() {
     let mut cfg = config(profile(json!({
-        "cost": {"input_usd_per_million": 1.0, "output_usd_per_million": 2.0},
-        "prompt_cache": {"short": 900}
+        "cost": {"input_usd_per_million": 1.0, "output_usd_per_million": 2.0}
     })))
     .unwrap();
     cfg.variables = Arc::new(Variables::new(Vec::new()));
@@ -137,27 +120,21 @@ fn launch_model_override_does_not_rebind_configured_rates_or_cache_lifetimes() {
     let requested = frame(&cfg, &[]);
     assert_eq!(requested.model, "different-model");
     assert!(cfg.profile.rates(&requested.model).is_none());
-    assert_eq!(cfg.profile.prompt_cache_lifetime(&requested), None);
     assert!(cfg.profile.cost.is_some(), "keep the UI's price preference");
-    for restored in [cfg.clone()] {
-        let profile = &restored.profile;
-        assert_eq!(profile.model, "different-model");
-        assert!(profile.rates(&requested.model).is_none());
-        assert_eq!(profile.prompt_cache_lifetime(&requested), None);
-        let rates = profile.rates(&configured.model).unwrap();
-        assert_eq!(rates.input_usd_per_million, 1.0);
-        assert_eq!(rates.output_usd_per_million, 2.0);
-        assert_eq!(profile.prompt_cache_lifetime(&configured), Some(900));
-        assert!(profile.cost.is_some());
-    }
+    let restored = cfg.clone();
+    let profile = &restored.profile;
+    assert_eq!(profile.model, "different-model");
+    assert!(profile.rates(&requested.model).is_none());
+    let rates = profile.rates(&configured.model).unwrap();
+    assert_eq!(rates.input_usd_per_million, 1.0);
+    assert_eq!(rates.output_usd_per_million, 2.0);
+    assert!(profile.cost.is_some());
 }
 
 #[test]
 fn show_is_a_config_that_loads_and_names_where_each_value_comes_from() {
     let mut file = profile(json!({"policy": {"shell": {"ls": "allow"}}, "cost": null}));
     file["policy"] = json!({"shell": "deny"});
-    file["notify"] = json!(false);
-    file["keys"] = json!({"ctrl+d": []});
     file["default"] = json!("a");
     let (tmp, path) = dir(&file);
     let shown = Config::show(&path, None).unwrap();
@@ -167,23 +144,12 @@ fn show_is_a_config_that_loads_and_names_where_each_value_comes_from() {
         "\nprofiles:\n  \"a\":\n",
         "\n    model: \"m\"  # profile\n",
         "\n    policy: {\"shell\": {\"ls\": \"allow\"}}  # profile\n",
-        "\n    notify: false  # file\n",
         // A null is unset, so the default applies and says so.
         "\n    command_timeout_s: 60  # default\n",
         "\n    shell: \"printf '%s\\\\n' env -C \\\"$PWD\\\" bash -c\"  # default\n",
     ] {
         assert!(shown.contains(line), "{line}{shown}");
     }
-    // Every key, the file's over the built-in ones.
-    let keys = shown
-        .lines()
-        .find(|line| line.starts_with("keys: "))
-        .unwrap();
-    assert!(
-        keys.contains("\"ctrl+d\":[]") && keys.contains("\"esc\":["),
-        "{keys}"
-    );
-    assert!(keys.ends_with("  # file"), "{keys}");
     assert!(!shown.contains("cost:"), "{shown}");
     assert!(!shown.contains("rules:"), "the built-in one: {shown}");
     // What it prints is a config that loads as the same settings.
@@ -193,7 +159,6 @@ fn show_is_a_config_that_loads_and_names_where_each_value_comes_from() {
     let again = Config::load(&copy, None).unwrap();
     assert!(frame(&again, &[]) == frame(&cfg, &[]));
     assert_eq!(again.file.policy.json(), cfg.file.policy.json());
-    assert!(!again.ui.notify);
     fails(
         Config::show(&path, Some("b")),
         "UnknownProfile",
@@ -222,7 +187,6 @@ fn show_keeps_delegated_profiles_shared_settings_and_original_path_bases() {
         json!({
             "endpoint": "https://provider.invalid/x",
             "command_timeout_s": 17,
-            "notify": false,
             "policy": {"shell": "deny"},
             "ca_file": "roots.pem",
             "mcp_servers": {"files": {
@@ -233,7 +197,7 @@ fn show_keeps_delegated_profiles_shared_settings_and_original_path_bases() {
             "profiles": {
                 "parent": {
                     "model": "parent-model", "agents": ["child"],
-                    "command_timeout_s": 11, "notify": true,
+                    "command_timeout_s": 11,
                     "policy": {"shell": {"ls": "allow", ".*": "ask"}}
                 },
                 "child": {
@@ -274,7 +238,6 @@ fn show_keeps_delegated_profiles_shared_settings_and_original_path_bases() {
         assert_eq!((&a.agents, &a.shell), (&o.agents, &o.shell), "{name}");
         let (a, o) = (&again.file, &original.file);
         assert_eq!(a.command_timeout_s, o.command_timeout_s, "{name}");
-        assert_eq!(again.ui.notify, original.ui.notify, "{name}");
         assert_eq!(a.policy.json(), o.policy.json(), "{name}");
         assert_eq!(a.ca_file, o.ca_file, "{name}");
         assert_eq!(again.prompts, original.prompts, "{name}");
@@ -289,7 +252,6 @@ fn show_keeps_delegated_profiles_shared_settings_and_original_path_bases() {
     }
     let child = Config::load(&path, Some("child")).unwrap();
     assert_eq!(child.file.command_timeout_s.0, 17);
-    assert!(!child.ui.notify);
     assert_eq!(child.profile.shell, "printf '%s\\n' ./child");
     assert_eq!(Config::load(&copy, None).unwrap().name, "parent");
 }
@@ -419,156 +381,4 @@ fn only_a_profile_is_hidden() {
     // Null is no value: the profile is offered.
     put(&path, profile(json!({"hidden": null})));
     assert_eq!(Config::names(&path).unwrap(), ["a"]);
-}
-
-#[test]
-fn cache_warming_file_reads_and_show_report_the_global_default_and_overrides() {
-    let (_tmp, path) = dir(&Value::Null);
-    for mode in [None, Some(warming::Mode::Off), Some(warming::Mode::Idle)] {
-        let mut file = profile(json!({}));
-        if let Some(mode) = mode {
-            file["cache_warming"] = json!(mode);
-        }
-        put(&path, &file);
-        let expected = mode.unwrap_or_default();
-        assert_eq!(Config::file(&path).unwrap().cache_warming, expected);
-        let source = if mode.is_some() { "file" } else { "default" };
-        let line = format!("\ncache_warming: {}  # {source}\n", json!(expected));
-        let shown = Config::show(&path, None).unwrap();
-        assert!(shown.contains(&line), "{line}{shown}");
-    }
-}
-
-#[test]
-fn explicit_cache_metadata_selects_only_the_recorded_tier_on_every_wire() {
-    for wire in Wire::ALL {
-        for (cache, short, long) in [
-            (json!({"short": 900, "long": 7200}), Some(900), Some(7200)),
-            (json!({"short": 900}), Some(900), None),
-            (json!({"long": 7200}), None, Some(7200)),
-            (json!({}), None, None),
-        ] {
-            let cfg = config(profile(json!({
-                "endpoint": "https://api.anthropic.com/v1/messages",
-                "wire": wire, "max_tokens": 10, "prompt_cache": cache,
-            })))
-            .unwrap();
-            let mut frame = frame(&cfg, &[]);
-            for (ttl, expected) in [
-                (None, short),
-                (Some(CacheTtl::FiveMinutes), short),
-                (Some(CacheTtl::OneHour), long),
-            ] {
-                frame.cache_ttl = ttl;
-                let before = frame.clone();
-                assert_eq!(cfg.profile.prompt_cache_lifetime(&frame), expected);
-                assert_eq!(frame, before);
-            }
-            frame.model = "another-model".into();
-            assert_eq!(cfg.profile.prompt_cache_lifetime(&frame), None);
-        }
-    }
-}
-
-#[test]
-fn built_in_cache_lifetimes_follow_the_frame_not_profile_edits() {
-    let endpoint = json!({"endpoint": "https://api.anthropic.com/v1/messages"});
-    let mut cfg = config(profile(claude(endpoint))).unwrap();
-    let mut frame = frame(&cfg, &[]);
-    assert_eq!(frame.cache_ttl, Some(CacheTtl::OneHour));
-    assert_eq!(cfg.profile.prompt_cache_lifetime(&frame), Some(3600));
-    cfg.profile.endpoint = "https://gateway.invalid/messages".into();
-    cfg.profile.wire = Wire::ChatCompletions;
-    cfg.profile.model = "a-new-model".into();
-    cfg.profile.cache_ttl = Some(CacheTtl::FiveMinutes);
-    assert_eq!(cfg.profile.prompt_cache_lifetime(&frame), Some(3600));
-    frame.cache_ttl = Some(CacheTtl::FiveMinutes);
-    assert_eq!(cfg.profile.prompt_cache_lifetime(&frame), Some(300));
-    frame.cache_ttl = None;
-    assert_eq!(cfg.profile.prompt_cache_lifetime(&frame), Some(300));
-    cfg.profile.prompt_cache = Some(PromptCache {
-        short: Some(Int(42)),
-        long: None,
-    });
-    // An effective-model override does not change the metadata's identity.
-    assert_eq!(cfg.profile.prompt_cache_lifetime(&frame), Some(42));
-    // Reconfiguring the source model really does name a different model,
-    // so its explicit block suppresses fallback for the original frame.
-    let fields = json!({"model": "a-new-model", "prompt_cache": {"short": 42}});
-    let reconfigured = config(profile(claude(fields))).unwrap();
-    assert_eq!(reconfigured.profile.prompt_cache_lifetime(&frame), None);
-}
-
-#[test]
-fn built_in_cache_lifetimes_require_direct_https_anthropic_messages() {
-    let cfg = config(profile(claude(json!({})))).unwrap();
-    let mut frame = frame(&cfg, &[]);
-    for (endpoint, expected) in [
-        ("https://api.anthropic.com/v1/messages", Some(3600)),
-        ("https://api.anthropic.com:443/v1/messages", Some(3600)),
-        ("https://API.ANTHROPIC.COM/v1/messages", Some(3600)),
-        ("http://api.anthropic.com/v1/messages", None),
-        ("https://api.anthropic.com:8443/v1/messages", None),
-        ("https://api.us.anthropic.com/v1/messages", None),
-        (
-            "https://api.anthropic.com.gateway.invalid/v1/messages",
-            None,
-        ),
-        ("https://api.anthropic.com./v1/messages", None),
-        ("https://openrouter.ai/api/v1/chat/completions", None),
-        ("https://api.anthropic.com@proxy.invalid/v1/messages", None),
-        ("https://api.anthropic.com/v1/messages?route=other", None),
-        ("https://api.anthropic.com/v1/messages#other", None),
-        ("not-a-url", None),
-    ] {
-        frame.endpoint = endpoint.into();
-        assert_eq!(
-            cfg.profile.prompt_cache_lifetime(&frame),
-            expected,
-            "{endpoint}"
-        );
-    }
-    frame.endpoint = "https://api.anthropic.com/v1/messages".into();
-    for wire in Wire::ALL {
-        frame.wire = wire;
-        let expected = (wire == Wire::AnthropicMessages).then_some(3600);
-        assert_eq!(cfg.profile.prompt_cache_lifetime(&frame), expected);
-    }
-}
-
-#[test]
-fn warming_config_and_metadata_never_change_generated_frames_or_history() {
-    use lh_core::conversation::{Message, Role};
-    let messages = vec![Message::text(Role::User, "unchanged history".into())];
-    let before = messages.clone();
-    for wire in Wire::ALL {
-        let mut cfg = config(profile(json!({
-            "wire": wire, "max_tokens": 10,
-            "extra_body": {"provider_option": "unchanged"},
-        })))
-        .unwrap();
-        let frame = frame(&cfg, &messages);
-        let bytes = serde_json::to_vec(&frame).unwrap();
-        cfg.file.cache_warming = warming::Mode::Idle;
-        cfg.profile.prompt_cache = Some(PromptCache {
-            short: Some(Int(900)),
-            long: Some(Int(7200)),
-        });
-        let expected = if wire == Wire::AnthropicMessages {
-            7200
-        } else {
-            900
-        };
-        assert_eq!(cfg.profile.prompt_cache_lifetime(&frame), Some(expected));
-        assert_eq!(lh_config::settings::frame(&cfg, &messages), frame);
-        assert_eq!(serde_json::to_vec(&frame).unwrap(), bytes);
-        assert_eq!(messages, before);
-        let fields = serde_json::to_value(&frame).unwrap();
-        assert!(fields.get("prompt_cache").is_none());
-        assert!(fields.get("cache_warming").is_none());
-        assert_eq!(
-            fields["extra_body"],
-            json!({"provider_option": "unchanged"})
-        );
-    }
 }

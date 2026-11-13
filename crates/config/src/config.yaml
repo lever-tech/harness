@@ -12,14 +12,6 @@
 # include: [shared.yaml]
 # With several profiles, "default" names the one used without --profile.
 default: claude
-# Charged provider requests keep prompt caches warm when estimated net
-# savings reach $0.05. Requires a known lifetime and cache prices.
-# Live-qualified only on anthropic_messages; Responses and Chat warming, the
-# ChatGPT host included, is unqualified. streaming: during active turns (up
-# to 1h); idle: also between turns (up to 30m), so it never fires with a 1h
-# lifetime, as on the claude and openrouter profiles below. off: never send
-# warming requests. Global, never per-profile.
-cache_warming: streaming
 # A profile is a provider and model. It may set fields the manual marks both
 # or profile, never file-only ones; a field replaces the file's whole value.
 # `rules` and `shell` are a profile's own.
@@ -32,11 +24,6 @@ profiles:
     model: claude-opus-5-5
     api_key_command: printenv ANTHROPIC_API_KEY
     max_tokens: 32000
-    # Direct HTTPS api.anthropic.com has known 5m/1h lifetimes. Other hosts
-    # need prompt_cache metadata, in seconds, e.g. {short: 300, long: 3600}.
-    # Metadata sends no parameters and does not enable provider caching.
-    # Missing tiers stay unknown. Only a recorded cache_ttl: 1h uses long;
-    # all other requests use short. Each lifetime is 1 to 86400 seconds.
     # A command that prints the shell a new session's commands run through,
     # one word per line, each command appended last. It runs once, where the
     # lh that starts the session runs; the session keeps what it printed,
@@ -67,9 +54,6 @@ profiles:
       cache_control:
         type: ephemeral
         ttl: 1h
-    # This chat wire has no cache_ttl, so its known 1h lifetime goes in short.
-    # The metadata describes the cache_control above; it sends nothing itself.
-    prompt_cache: {short: 3600}
     cost: *claude_cost
   # A local OpenAI-compatible server, such as llama.cpp; plain HTTP to a
   # loopback host needs no setting, any other host `allow_http: true`.
@@ -122,94 +106,3 @@ retry_budget_s: 300
 command_output_bytes: 32768
 # With context_tokens set, compact once fewer than this many tokens are left.
 compact_reserve: 32000
-# An approval that waits, and a turn that ends, ring the bell and post a
-# notification.
-notify: true
-# Record additional local execution metadata for later analysis.
-# Disabled by default. Nothing is uploaded.
-tracing: false
-# UI colors, each "default", a palette number 0-255, or "#rrggbb".
-# "accent" takes one color or a list of them: a session picks one from the
-# list by its own id and keeps it, so two sessions side by side read as two.
-colors:
-  background: default
-  foreground: default
-  secondary: 8
-  accent: [9, 10, 11, 12, 13, 14]
-# Keys, each with its actions in the order they are tried: the first whose
-# condition holds runs, and a key none applies to types as usual. A key
-# listed here replaces its actions; [] leaves it unbound. "twice:NAME" acts
-# only on a second press of the key within a second, the first having done
-# nothing. Editing keys, including shift+enter, alt+enter and ctrl+j, may
-# also be rebound. Keys: esc, enter, tab, up, ctrl+c, shift+tab, alt+x,
-# ctrl+g, ... (ctrl+i, ctrl+m and ctrl+h are refused). A bare character is
-# allowed only for approval actions or an empty chain: y: [] unbinds y.
-# Approval actions: approval.allow, approval.deny, approval.view; they apply
-# only to the exact presented question, with an empty draft and no picker
-# or confirmation. Other actions: list.close, list.up, list.down, list.pick,
-# list.fill, list.fold, list.unfold, prompt.send, prompt.complete, prompt.clear, app.quit,
-# turn.cancel, editor.open, palette.open, scroll.up, scroll.down,
-# scroll.latest, input.up, input.down, session.previous, session.next.
-# Approval bindings are configurable; separate command confirmations keep
-# fixed y/n/Esc/Ctrl-C keys. Esc below follows its chain, not a fixed answer.
-keys:
-  y: [approval.allow]
-  n: [approval.deny]
-  v: [approval.view]
-  esc:
-    - list.close
-    - twice:turn.cancel
-    - twice:prompt.clear
-  ctrl+c:
-    - list.close
-    - turn.cancel
-    - prompt.clear
-    - app.quit
-  ctrl+d:
-    - app.quit
-  ctrl+g:
-    - editor.open
-  enter:
-    - list.pick
-    - prompt.send
-  tab:
-    - list.fill
-    - prompt.complete
-  up:
-    - list.up
-  down:
-    - list.down
-  left:
-    - list.fold
-  right:
-    - list.unfold
-  ctrl+p:
-    - list.up
-    - palette.open
-  ctrl+n:
-    - list.down
-  pgup:
-    - scroll.up
-  pgdn:
-    - scroll.down
-  shift+up:
-    - scroll.up
-  shift+down:
-    - scroll.down
-  ctrl+down:
-    - scroll.latest
-  alt+up:
-    - input.up
-  alt+down:
-    - input.down
-  ctrl+left:
-    - session.previous
-  ctrl+right:
-    - session.next
-
-# Other names for the / commands, each an alias and the command it runs:
-# {"s": "session", "hide": "archive"} makes /s and /hide work as /session
-# and /archive. An alias is 1 to 32 letters, digits, - and _, starting with a
-# letter or a digit, and names a command the help lists, never another alias.
-# Help and the palette group aliases with their canonical command row.
-commands: {}
