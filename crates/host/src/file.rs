@@ -11,6 +11,7 @@ use std::{
     ffi::CString,
     fs::{self, File, OpenOptions},
     io::{self, BufRead, Read, Write},
+    ops::Deref,
     os::{
         fd::{AsRawFd, FromRawFd},
         unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
@@ -23,16 +24,21 @@ use std::{
 /// Each write replaces its file atomically; one cooperating writer at a time.
 pub struct Store {
     dir: Directory,
-    lock: File,
+    _lock: Locked,
 }
 impl Store {
     /// Waits for the lock while `flag` allows, up to a minute: longer than a
     /// token refresh holds it.
     pub fn open(path: &Path, create: bool, flag: &Flag, clock: &Clock) -> Result<Self> {
         cancel::check(flag)?;
-        let (dir, held) = Self::prepare(path, create)?;
+        let (dir, mut held) = Self::prepare(path, create)?;
         let deadline = clock.now() + Duration::from_secs(60);
-        while !lock(&held)? {
+        let lock = loop {
+            match Locked::take(held)? {
+                Ok(lock) => break lock,
+                Err(file) => held = file,
+            }
+
             if clock.now() >= deadline {
                 return Err(Error::new("StoreBusy").path(path));
             }
@@ -40,9 +46,10 @@ impl Store {
             store_wait::waiting(path);
             cancel::check(flag)?;
             std::thread::sleep(Duration::from_millis(5));
-        }
+        };
+
         cancel::check(flag)?;
-        Ok(Self { dir, lock: held })
+        Ok(Self { dir, _lock: lock })
     }
     /// The store's private directory, made if `create`, and its lock file,
     /// opened for writing but not locked: what a write needs, checked before
@@ -63,11 +70,6 @@ impl Store {
     }
     pub fn write(&self, name: &str, bytes: &[u8]) -> Result<()> {
         replace(&self.dir, name, bytes)
-    }
-}
-impl Drop for Store {
-    fn drop(&mut self) {
-        unlock(&self.lock);
     }
 }
 /// Replace `name` inside `dir` with `bytes` and a newline, atomically.
@@ -382,15 +384,37 @@ fn check(file: &File, directory: bool) -> Result<()> {
     }
     Ok(())
 }
-/// Lets go of `file`'s lock. A process forked meanwhile holds a copy of the
-/// descriptor until it execs, and with it the lock, unless it is let go here.
-pub fn unlock(file: &File) {
-    let _ = file.unlock();
+/// A file whose exclusive lock this process holds, let go when dropped.
+///
+/// Closing the descriptor is not enough: a process being spawned holds a
+/// copy of it until it execs, and with it the lock, so the drop unlocks.
+pub struct Locked(File);
+
+impl Locked {
+    /// Takes `file`'s exclusive lock, or gives the file back if another holds it.
+    pub fn take(file: File) -> Result<std::result::Result<Self, File>> {
+        if taken(file.try_lock())? {
+            Ok(Ok(Self(file)))
+        } else {
+            Ok(Err(file))
+        }
+    }
 }
-/// Takes `file`'s exclusive lock, or false if another holds it.
-pub fn lock(file: &File) -> Result<bool> {
-    taken(file.try_lock())
+
+impl Deref for Locked {
+    type Target = File;
+
+    fn deref(&self) -> &File {
+        &self.0
+    }
 }
+
+impl Drop for Locked {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 pub(crate) fn taken(tried: std::result::Result<(), std::fs::TryLockError>) -> Result<bool> {
     match tried {
         Ok(()) => Ok(true),
@@ -430,6 +454,21 @@ pub(crate) mod store_wait {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn dropping_a_lock_releases_it_while_a_descriptor_copy_lives() {
+        let root = lh_testkit::tempdir();
+        let path = root.path().join("lock");
+        let locked = Locked::take(File::create(&path).unwrap()).unwrap().unwrap();
+        let copy = locked.try_clone().unwrap();
+
+        drop(locked);
+
+        let reopened = File::open(&path).unwrap();
+        assert!(Locked::take(reopened).unwrap().is_ok());
+
+        drop(copy);
+    }
 
     /// A digest that reads in chunks must equal the one that holds the input,
     /// past the chunk it reads at a time.

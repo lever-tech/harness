@@ -9,12 +9,11 @@ pub use watch::{LockWatch, Watch};
 
 use crate::{
     clock::Clock,
-    file::{self, Directory, Open},
+    file::{Directory, Locked, Open},
 };
 use lh_core::error::{Error, Result};
 use std::{
-    fs::{self, File},
-    io,
+    fs, io,
     os::{
         fd::{AsRawFd, FromRawFd},
         unix::{
@@ -36,7 +35,7 @@ const PATH_LIMIT: usize = 104;
 pub struct PrivateSocket {
     pub listener: UnixListener,
     directory: Directory,
-    held: File,
+    _held: Locked,
     name: String,
     dev: u64,
     ino: u64,
@@ -58,9 +57,9 @@ impl PrivateSocket {
             Err(error) => return Err(error),
         }
         let held = directory.file(lock, Open::Either)?;
-        if !file::lock(&held)? {
+        let Ok(held) = Locked::take(held)? else {
             return Err(Error::new("SocketInUse"));
-        }
+        };
         match owned(&path) {
             Ok(before) => {
                 // Only ECONNREFUSED establishes a stale socket: a full or
@@ -82,7 +81,7 @@ impl PrivateSocket {
         let bound = Self {
             listener,
             directory,
-            held,
+            _held: held,
             name: name.into(),
             dev: meta.dev(),
             ino: meta.ino(),
@@ -118,7 +117,6 @@ impl PrivateSocket {
 impl Drop for PrivateSocket {
     fn drop(&mut self) {
         self.remove();
-        file::unlock(&self.held);
     }
 }
 
