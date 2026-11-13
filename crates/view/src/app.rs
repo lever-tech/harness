@@ -118,7 +118,8 @@ pub struct App {
     notice: Option<String>,
     /// When transient feedback leaves; a lost connection has no deadline.
     notice_until: Option<u64>,
-    /// An idle stop asks to leave only if the next key is another Ctrl+C.
+    /// The notice on screen says that another Ctrl+C leaves, so the next
+    /// one does: gone with that notice, whatever takes it away.
     quit_armed: bool,
     lost: bool,
 }
@@ -299,6 +300,7 @@ impl App {
     fn tell(&mut self, text: String) {
         self.notice = Some(text);
         self.notice_until = None;
+        self.quit_armed = false;
     }
 
     /// Drops feedback once its time is up, never a lost-connection notice.
@@ -306,6 +308,7 @@ impl App {
         if self.notice_until.is_some_and(|until| now_ms >= until) {
             self.notice = None;
             self.notice_until = None;
+            self.quit_armed = false;
         }
     }
 
