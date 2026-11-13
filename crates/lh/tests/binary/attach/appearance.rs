@@ -130,3 +130,39 @@ fn paging_up_shows_older_rows_and_keeps_the_input_live() {
     owner.stop(libc::SIGTERM);
     assert_eq!(provider.finish().len(), 3);
 }
+
+/// The editor gets the terminal as lh found it, and lh has it again after.
+#[test]
+fn the_draft_is_written_in_the_persons_editor_and_comes_back() {
+    let provider = Peer::start(vec![]);
+    let root = fixture(&provider);
+    let (mut owner, connection) = Owner::start(root.path());
+    drop(connection);
+
+    // An editor that shows what it was given, and writes its own.
+    let editor = root.path().join("editor.sh");
+    let script =
+        "#!/bin/sh\nprintf 'given: %s.' \"$(cat \"$1\")\"\nprintf 'from the editor\\n' > \"$1\"\n";
+    fs::write(&editor, script).unwrap();
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+    fs::set_permissions(&editor, mode).unwrap();
+    let editor = editor.to_str().unwrap();
+
+    let env = [("VISUAL", ""), ("EDITOR", editor)];
+    let mut tty = Pty::with_env(root.path(), &owner.state, None, &env);
+    tty.session(&owner.state);
+    tty.send(b"a first try");
+    tty.shown("a first try");
+
+    tty.send(b"\x07");
+    tty.shown("from the editor");
+    assert!(!tty.screen.text().contains("a first try"));
+
+    // The editor wrote on the screen lh had left, in a terminal set back.
+    let output = String::from_utf8_lossy(&tty.output);
+    assert!(output.contains("given: a first try."), "{output:?}");
+
+    tty.quit();
+    owner.stop(libc::SIGTERM);
+    assert!(provider.finish().is_empty());
+}

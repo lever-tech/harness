@@ -60,6 +60,8 @@ pub enum Action {
     // The session.
     Send,
     Newline,
+    /// Write the draft in the person's own editor.
+    Edit,
     Stop,
     Compact,
     Rewind,
@@ -153,6 +155,13 @@ pub static COMMANDS: &[Command] = &[
         "break the line",
         Action::Newline,
         &[(C, "shift+enter"), (C, "alt+enter"), (C, "ctrl+j")],
+    ),
+    named(
+        "edit",
+        "write the draft in your editor",
+        Action::Edit,
+        Argument::None,
+        &[(C, "ctrl+g")],
     ),
     named(
         "stop",

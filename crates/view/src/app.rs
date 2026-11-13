@@ -66,6 +66,9 @@ pub enum Occurrence {
     Lost(Option<String>),
     /// The surface is connected again, as the same client.
     Found,
+    /// The person's editor is closed: the draft as they left it there, or
+    /// why there is none.
+    Edited(Result<String, String>),
 }
 
 /// What the surface is to do.
@@ -79,6 +82,8 @@ pub enum Intent {
     Notify(String),
     /// Put the fully opened text of the selected block on the clipboard.
     Copy(String),
+    /// Give the draft to the person's own editor. `Edited` answers.
+    Edit(String),
     /// Connect to the owner again as the same client. `Found` answers, or
     /// `Lost` with the reason.
     Connect,
@@ -257,6 +262,8 @@ impl App {
             Occurrence::Lost(why) => self.lose(why, now_ms),
 
             Occurrence::Found => self.find(&mut intents),
+
+            Occurrence::Edited(edited) => self.edited(edited),
         }
 
         // New feedback gets this occurrence's clock, even if its words repeat.
@@ -443,6 +450,22 @@ impl App {
         self.view.outline.toggle(cursor);
         self.lay();
         true
+    }
+
+    /// Takes the draft back from the person's editor. An editor ends a
+    /// file with a line break, which is no part of what was written.
+    fn edited(&mut self, edited: Result<String, String>) {
+        let set = edited.map(|text| {
+            let text = text.trim_end_matches(['\n', '\r']);
+
+            self.view.composer.set(text.into())
+        });
+
+        match set {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => self.tell("too long for a draft: it is as it was".into()),
+            Err(why) => self.tell(format!("not edited: {why}")),
+        }
     }
 
     /// Says so when the last key did not fit the draft.

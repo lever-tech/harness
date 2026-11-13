@@ -815,3 +815,6 @@ mod mouse;
 
 /// Copying opens only a temporary layout and bounds the resulting clipboard text.
 mod copying;
+
+/// The draft leaves for the person's editor and comes back whole or not at all.
+mod editing;

@@ -112,6 +112,12 @@ impl App {
                 self.full();
             }
 
+            Action::Edit => {
+                let draft = self.view.composer.text().to_owned();
+
+                intents.push(Intent::Edit(draft));
+            }
+
             Action::Stop => {
                 if self.focus() == Focus::Composer && !self.view.composer.is_empty() {
                     self.view.composer.take();

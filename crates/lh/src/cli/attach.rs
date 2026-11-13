@@ -168,6 +168,14 @@ fn open(
 
                     Intent::Copy(text) => terminal.copy(&text)?,
 
+                    Intent::Edit(draft) => {
+                        let edited = super::editor::edit(&mut terminal, &draft);
+                        let edited = edited.map_err(|error| error.report(false));
+
+                        happened.push_back(Occurrence::Edited(edited));
+                        happened.push_back(resized(&terminal));
+                    }
+
                     Intent::Quit => return Ok(0),
                 }
             }
@@ -226,11 +234,19 @@ fn open(
                 }
 
                 // The terminal paints anew after a stop; nothing was missed
-                // that the connection does not still hold.
-                Input::Resumed => {}
+                // that the connection does not still hold. Its size may be
+                // another by now.
+                Input::Resumed => happened.push_back(resized(&terminal)),
             }
         }
     }
+}
+
+/// The size of a terminal that was away, which may have changed unseen.
+fn resized(terminal: &Terminal) -> Occurrence {
+    let (width, height) = terminal.size();
+
+    Occurrence::Resize { width, height }
 }
 
 /// Makes the session this client is for, attended: a person is here to answer.
