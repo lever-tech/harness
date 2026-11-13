@@ -1,6 +1,6 @@
 //! Files a model looks at: their type and size. The values only: the native
 //! side reads a file's bytes, hashes them, and recognises their structure.
-use crate::{base64, text};
+use crate::text;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -38,18 +38,18 @@ impl Kind {
     pub(crate) fn pixels(self) -> bool {
         self != Kind::Pdf
     }
-    pub fn mime(self) -> &'static str {
+    pub(crate) fn mime(self) -> &'static str {
         self.info().0
     }
-    pub fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         self.info().1
     }
-    pub fn extension(self) -> &'static str {
+    pub(crate) fn extension(self) -> &'static str {
         self.info().2
     }
 }
 /// Names in a list for a sentence: `PNG, JPEG, or WebP`.
-pub fn names(kinds: &[Kind]) -> String {
+pub(crate) fn names(kinds: &[Kind]) -> String {
     let names: Vec<_> = kinds.iter().map(|k| k.name()).collect();
     match names.as_slice() {
         [] => String::new(),
@@ -59,27 +59,17 @@ pub fn names(kinds: &[Kind]) -> String {
     }
 }
 
-/// Data URLs of a conversation's files, by SHA-256, each with the number of
-/// places that still send it. The last place takes the URL itself, so a
-/// request body holds each copy once.
+/// Data URLs of a conversation's files, by SHA-256.
 #[derive(Default)]
-pub struct Urls(HashMap<String, (String, usize)>);
+pub struct Urls(HashMap<String, String>);
 impl Urls {
-    /// Count one more place that sends `sha256`; false if it has no URL yet.
-    pub fn again(&mut self, sha256: &str) -> bool {
-        self.0.get_mut(sha256).map(|(_, uses)| *uses += 1).is_some()
-    }
-    pub fn insert(&mut self, sha256: String, url: String) {
-        self.0.insert(sha256, (url, 1));
+    #[cfg(test)]
+    pub(crate) fn insert(&mut self, sha256: String, url: String) {
+        self.0.insert(sha256, url);
     }
     /// The URL for one place that sends `sha256`.
-    pub fn take(&mut self, sha256: &str) -> String {
-        let (url, uses) = self.0.get_mut(sha256).expect("each place was counted");
-        *uses -= 1;
-        if *uses > 0 {
-            return url.clone();
-        }
-        self.0.remove(sha256).expect("present").0
+    pub(crate) fn take(&mut self, sha256: &str) -> String {
+        self.0.remove(sha256).expect("each place has a URL")
     }
 }
 
@@ -113,17 +103,9 @@ impl Media {
     pub(crate) fn filename(&self) -> String {
         self.name.clone().unwrap_or_else(|| self.file())
     }
-    /// `bytes`, its stored file, as a data URL. Pure: the caller read them.
-    pub fn url(&self, bytes: &[u8]) -> String {
-        format!(
-            "data:{};base64,{}",
-            self.kind.mime(),
-            base64::standard(bytes)
-        )
-    }
     /// What it is, in a few words: `image/png 1600x900, 812 KiB`, or
     /// `application/pdf, 40 KiB`.
-    pub fn label(&self) -> String {
+    pub(crate) fn label(&self) -> String {
         let size = match self.bytes {
             0..1024 => format!("{} bytes", self.bytes),
             1024..0xa0_0000 => format!("{} KiB", self.bytes.div_ceil(1024)),
@@ -141,7 +123,7 @@ impl Media {
         format!("{name}{kind}, {size}")
     }
     /// Whether a record's fields could describe a stored file.
-    pub fn valid(&self) -> bool {
+    pub(crate) fn valid(&self) -> bool {
         let hex = |c: char| c.is_ascii_digit() || ('a'..='f').contains(&c);
         (1..=FILE_LIMIT).contains(&self.bytes)
             && (self.width > 0 && self.height > 0) == self.kind.pixels()
@@ -152,7 +134,7 @@ impl Media {
     }
 }
 /// A base name fit to show on one line.
-pub fn name(name: &str) -> bool {
+pub(crate) fn name(name: &str) -> bool {
     text::valid(name, 255) && !name.contains('/') && !name.chars().any(text::moves)
 }
 
@@ -220,8 +202,6 @@ mod tests {
         let mut tiny = image();
         (tiny.bytes, tiny.width, tiny.height) = (1, 1, 1);
         assert_eq!(tiny.label(), "image/png 1x1, 1 bytes");
-        // Its URL is its stored bytes as a data URL.
-        assert_eq!(image().url(b"hi"), "data:image/png;base64,aGk=");
     }
 
     #[test]
@@ -273,17 +253,5 @@ mod tests {
         for bad in ["a/b.png", "a\u{1b}b.png", &"a".repeat(256), "a\u{202e}b"] {
             assert!(!name(bad), "{bad:?}");
         }
-    }
-
-    #[test]
-    fn urls_count_each_place_that_sends_one() {
-        let mut urls = Urls::default();
-        assert!(!urls.again("a"));
-        urls.insert("a".into(), "data:a".into());
-        assert!(urls.again("a"));
-        assert_eq!(urls.take("a"), "data:a");
-        assert_eq!(urls.take("a"), "data:a");
-        // The last place takes the URL, so the next one has none.
-        assert!(!urls.again("a"));
     }
 }

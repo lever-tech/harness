@@ -225,7 +225,7 @@ fn a_seal_stays_with_its_wire_and_model() {
 }
 
 #[test]
-fn interleaved_claude_thinking_goes_back_only_while_unedited() {
+fn interleaved_claude_thinking_goes_back_verbatim() {
     let mut history = opening();
     let first = send_a(Wire::AnthropicMessages, &history);
     // A Claude reply whose thinking comes before its text and after it.
@@ -240,23 +240,12 @@ fn interleaved_claude_thinking_goes_back_only_while_unedited() {
     reply.reasoning = Some("A\n\nB".into());
     record(&mut reply, &first);
     let output = reply.provider_state.as_ref().unwrap().output.clone();
-    let at = history.len();
     history.push(reply);
     history.push(Message::text(Role::User, "more".into()));
     // Unedited, the whole reply goes back, thinking on both sides of its text.
     let sent = send_a(Wire::AnthropicMessages, &history);
     assert_eq!(sent.body["messages"][1]["content"], json!(output));
     assert_eq!(sent.unsent, 0);
-    // Edited, only its leading thinking is kept. Its reasoning still says
-    // both, so that seal does not go: the text goes with no thinking.
-    let edited = (history[at].provider_state.as_ref())
-        .and_then(|state| Wire::AnthropicMessages.edited(state));
-    history[at].content = Some("better".into());
-    history[at].provider_state = edited;
-    let sent = send_a(Wire::AnthropicMessages, &history);
-    let better = json!([{"type":"text","text":"better"}]);
-    assert_eq!(sent.body["messages"][1]["content"], better);
-    assert_eq!(sent.unsent, 1);
 }
 #[test]
 fn a_seal_that_no_longer_matches_its_reply_is_left_out() {

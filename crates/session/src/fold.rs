@@ -423,10 +423,6 @@ impl State {
                 self.children.insert(name.clone(), profile.clone());
             }
 
-            Record::Warm(warm) => {
-                require(self.frame.is_some() && warm.valid())?;
-            }
-
             Record::Done(done) => {
                 self.done(done)?;
             }

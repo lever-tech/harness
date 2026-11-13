@@ -322,26 +322,9 @@ fn assemble(blocks: &[Value]) -> Result<Message> {
     )
 }
 
-/// A background replay may change only the output cap. Budget-based thinking
-/// couples that cap to its budget and cache identity, so never adjust or turn
-/// it off to make a one-token request fit. Unknown thinking shapes also skip.
-pub(crate) fn check_warming(body: &Value) -> Result<()> {
-    let Some(thinking) = body.get("thinking") else {
-        return Ok(());
-    };
-    if matches!(
-        thinking.get("type").and_then(Value::as_str),
-        Some("adaptive" | "disabled")
-    ) && thinking.get("budget_tokens").is_none()
-    {
-        return Ok(());
-    }
-    Err(Error::new("UnsafeWarmThinking"))
-}
-
 /// The request body without `extra_body`, which the caller merges, the hash
 /// of all it sends, and how many replies' thinking it leaves out.
-pub fn request(
+pub(crate) fn request(
     to: &Target,
     tools: Vec<Value>,
     messages: &[Message],
@@ -534,7 +517,7 @@ fn only_thinking(blocks: &[Value]) -> bool {
 }
 /// The readable thinking of a reply: `None` without thinking blocks, empty
 /// when the model showed none of it.
-pub fn summary(replay: &Replay) -> Option<String> {
+pub(crate) fn summary(replay: &Replay) -> Option<String> {
     let blocks = replay.output.iter().filter(|block| thinking(block));
     let mut found = false;
     let mut parts = Vec::new();

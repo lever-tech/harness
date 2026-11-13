@@ -35,7 +35,7 @@ pub struct Usage {
 impl Usage {
     /// Usage as either wire reports it: chat's `prompt_tokens` or Responses'
     /// `input_tokens`, with cache counts as a breakdown of the prompt.
-    pub fn parse(usage: &Value) -> Result<Self> {
+    pub(crate) fn parse(usage: &Value) -> Result<Self> {
         let get = |chat, responses| usage.get(chat).or(usage.get(responses));
         let count = |chat, responses| {
             let count = get(chat, responses).and_then(Value::as_u64);
@@ -59,7 +59,7 @@ impl Usage {
     }
     /// Claude's usage, whose `input_tokens` leaves out the cached part: the
     /// prompt is it plus the reads and writes.
-    pub fn anthropic(usage: &Value) -> Result<Self> {
+    pub(crate) fn anthropic(usage: &Value) -> Result<Self> {
         let count = |name| usage.get(name).and_then(Value::as_u64);
         let input = count("input_tokens").ok_or(Error::new("InvalidUsage"))?;
         let read = count("cache_read_input_tokens");
@@ -182,14 +182,14 @@ impl Rate {
     /// A rate measured over a span of streaming. Under a second the span is a
     /// burst, not a measurement: it times buffering, not the model, so there
     /// is no rate. No countable token is no interval to time either.
-    pub fn measured(tokens: u64, ms: u64) -> Option<Self> {
+    pub(crate) fn measured(tokens: u64, ms: u64) -> Option<Self> {
         (tokens > 0 && ms >= MEASURED_MIN_MS).then_some(Self {
             tokens,
             ms,
             measured: true,
         })
     }
-    pub fn add(&mut self, other: Rate) {
+    pub(crate) fn add(&mut self, other: Rate) {
         self.tokens = self.tokens.saturating_add(other.tokens);
         self.ms = self.ms.saturating_add(other.ms);
         self.measured |= other.measured;
@@ -206,7 +206,7 @@ pub struct Speed {
 impl Speed {
     /// llama.cpp's `timings`. Its prompt count leaves out tokens reused from
     /// its cache. Malformed timings are ignored, as they only inform.
-    pub fn timings(timings: &Value) -> Self {
+    pub(crate) fn timings(timings: &Value) -> Self {
         let rate = |tokens, ms| {
             let tokens = timings.get(tokens)?.as_u64()?;
             let ms = timings.get(ms)?.as_f64().filter(|ms| *ms >= 0.0)?;
@@ -300,7 +300,7 @@ impl UsageTotal {
     /// Adds one response's usage, and the cost estimated for it when it was
     /// recorded. Recorded usage gets the same checks as usage fresh from the
     /// wire.
-    pub fn add(&mut self, usage: Option<Usage>, estimate: Option<f64>) {
+    pub(crate) fn add(&mut self, usage: Option<Usage>, estimate: Option<f64>) {
         let usage = usage.map(Usage::sanitize);
         self.last = usage;
         let Some(usage) = usage else {
@@ -360,18 +360,9 @@ impl UsageTotal {
             _ => self.complete = false,
         }
     }
-    pub fn timed(&mut self, speed: Speed) {
+    pub(crate) fn timed(&mut self, speed: Speed) {
         self.encode.add(speed.encode.unwrap_or_default());
         self.decode.add(speed.decode.unwrap_or_default());
-    }
-    /// Adds the cost of another session's responses, priced as they were.
-    pub fn spent(&mut self, other: &UsageTotal) {
-        self.cost_usd += other.cost_usd;
-        self.priced |= other.priced;
-        self.estimated |= other.estimated;
-        self.unpriced |= other.unpriced;
-        self.unpriced_tokens = self.unpriced_tokens.saturating_add(other.unpriced_tokens);
-        self.unmetered |= other.unmetered;
     }
     /// The cost so far: `$X` when every price is known and no failure may
     /// have left spend unmeasured; `≥ $X` when some response had no price or
@@ -447,7 +438,7 @@ pub struct Above {
     pub cache_write_usd_per_million: Option<f64>,
 }
 impl Cost {
-    pub fn rates(&self, prompt_tokens: u64) -> Self {
+    pub(crate) fn rates(&self, prompt_tokens: u64) -> Self {
         match self.above {
             Some(above) if prompt_tokens > u64::from(above.tokens.0) => Self {
                 input_usd_per_million: above.input_usd_per_million,
@@ -765,16 +756,5 @@ mod tests {
             assert_eq!(total.cost().as_deref(), Some(cost));
             assert_eq!(total.estimated, !free);
         }
-    }
-
-    #[test]
-    fn a_child_without_a_price_makes_the_session_total_a_floor() {
-        let mut session = UsageTotal::default();
-        session.spent(&total(&[(priced(Some(0.25)), None)]));
-        assert_eq!(session.cost().as_deref(), Some("$0.25"));
-        session.spent(&total(&[(priced(None), None)]));
-        assert_eq!(session.unpriced_tokens, 11);
-        assert!(!session.unmetered);
-        assert_eq!(session.cost().as_deref(), Some("≥ $0.25"));
     }
 }

@@ -206,26 +206,11 @@ fn reasoning_summary_deltas_are_streamed_but_not_replayed() {
     let body = sent(std::slice::from_ref(&result.message)).unwrap();
     assert_eq!(body["input"], json!([reasoning, message]));
 
-    // An edited reply keeps its reasoning items; the rest follows the edit.
-    let mut edited = result.message;
-    edited.content = Some("hi".into());
-    edited.tool_calls = vec![Call::shell("c".into(), r#"{"command":"pwd"}"#.into())];
-    assert!(sent(std::slice::from_ref(&edited)).is_err());
-    edited.provider_state = Wire::OpenaiResponses.edited(&state);
-    let body = sent(std::slice::from_ref(&edited)).unwrap();
-    let input = json!([reasoning,
-            {"type":"message","role":"assistant","content":"hi"},
-            {"type":"function_call","call_id":"c","name":"shell","arguments":r#"{"command":"pwd"}"#}]);
-    assert_eq!(body["input"], input);
     // Hidden reasoning is still reasoning; a reply without any has none.
     let hidden = json!({"id":"r","type":"reasoning","summary":[],"encrypted_content":"x"});
     let replay = |output| Replay::new(Wire::OpenaiResponses, output);
     assert_eq!(summary(&replay(vec![hidden])).as_deref(), Some(""));
     assert_eq!(summary(&replay(vec![message.clone()])), None);
-    let plain = replay(vec![message]);
-    assert!(Wire::OpenaiResponses.edited(&plain).is_none());
-    edited.provider_state = None;
-    assert!(sent(&[edited]).is_ok());
 }
 #[test]
 fn summary_parts_stream_apart_as_they_replay() {

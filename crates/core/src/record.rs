@@ -10,7 +10,6 @@ use crate::{
     text,
     url::Url,
     usage::{Rate, Speed, Usage, UsageTotal},
-    warming::Phase,
     wire::{CacheTtl, Effort, Wire},
 };
 use serde::{Deserialize, Serialize};
@@ -54,7 +53,7 @@ impl InputOrigin {
     }
 }
 impl Dispatch {
-    pub fn valid(&self) -> bool {
+    pub(crate) fn valid(&self) -> bool {
         self.turn > 0 && self.parent_bytes > 0 && text::valid(&self.tool_call_id, 256)
     }
 }
@@ -117,12 +116,6 @@ pub struct Settings {
     pub shell: Option<Argv>,
 }
 impl Settings {
-    /// Whether this is news against what a host last read or wrote. One
-    /// predicate serves the terminal and the HTTP adapter, so neither can
-    /// adopt a setting the other would call settled.
-    pub fn differs(&self, settled: Option<&Settings>) -> bool {
-        settled != Some(self)
-    }
     pub fn valid(&self) -> bool {
         let applies = self.shell.as_ref().is_none_or(|argv| argv.shell().is_ok());
         applies
@@ -232,7 +225,7 @@ impl Attempt {
     /// counted apart may be hidden, generated before the answer streams, so
     /// only the answer and its tokens are timed. A span under a second is
     /// a burst, not a measurement, and yields no rate.
-    pub fn speed(&self) -> Speed {
+    pub(crate) fn speed(&self) -> Speed {
         let server = self.timings.unwrap_or_default();
         let measured = self.usage.and_then(|usage| {
             let (tokens, [first, last]) = match usage.reasoning_tokens {
@@ -250,19 +243,10 @@ impl Attempt {
             ..server
         }
     }
-    /// How long the attempt reasoned before its answer began, when the
-    /// provider counted reasoning and timed both spans. Thinking that took
-    /// under a second is a burst, not a section of a turn, and yields none.
-    pub fn thinking(&self) -> Option<u64> {
-        self.usage?.reasoning_tokens.filter(|count| *count > 0)?;
-        let [output, _] = self.output_ms?;
-        let [answer, _] = self.answer_ms?;
-        answer.checked_sub(output).filter(|ms| *ms >= 1_000)
-    }
     /// What it adds to `total`: the tokens and speed of a reply, or of one
     /// that failed after its usage arrived; or, for one that failed after
     /// output began without it, tokens spent but never counted.
-    pub fn count(&self, total: &mut UsageTotal) {
+    pub(crate) fn count(&self, total: &mut UsageTotal) {
         // A cancel that carries usage reports what it spent; one without usage
         // is unknown, and a broken or refused response may have metered only
         // part of its output. Both mark the total incomplete.
@@ -281,28 +265,6 @@ impl Attempt {
         if self.summary {
             total.last = last;
         }
-    }
-}
-/// One cache refresh against the request snapshot at the log boundary
-/// `source`. Only exchange metadata is kept: no generated message or provider
-/// state may enter the conversation. `at_ms` is the request's wall-clock time.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct Warm {
-    pub at_ms: u64,
-    pub phase: Phase,
-    pub source: u64,
-    pub exchange: Attempt,
-}
-impl Warm {
-    /// An unusable answer can still have trustworthy provider metering.
-    pub fn valid(&self) -> bool {
-        self.exchange.valid()
-    }
-    /// Count the exchange even when its discarded answer was empty, capped,
-    /// or failed. Missing metering remains unknown, never a free refresh.
-    pub fn count(&self, total: &mut UsageTotal) {
-        self.exchange.count(total);
     }
 }
 /// How a record or event names a failure: `error`, the name scripts match;
@@ -349,101 +311,35 @@ pub(crate) fn valid_failure(
 }
 
 #[cfg(test)]
-mod warming_tests {
+mod tests {
     use super::*;
-    use serde_json::{Value, json};
-
-    /// A refresh of `phase` whose exchange failed with `error`, after `usage`.
-    fn refresh(phase: &str, error: &str, usage: Value, estimate: f64) -> Warm {
-        serde_json::from_value(json!({"at_ms":12,"phase":phase,"source":10,"exchange":{
-            "attempt":1,"http_status":200,"error":error,"bytes":0,"ms":0,"retry_ms":null,
-            "output_ms":null,"answer_ms":null,"usage":usage,"timings":null,
-            "cost_usd_estimate":estimate,"body_sha256":"0123456789abcdef"}}))
-        .unwrap()
-    }
-    fn warm() -> Warm {
-        let usage = json!({"prompt_tokens": 100, "completion_tokens": 1, "cost": 0.25});
-        refresh("idle", "IncompleteResponse", usage, 0.5)
-    }
+    use serde_json::json;
 
     #[test]
-    fn failed_exchanges_keep_their_metering() {
-        let mut warm = warm();
-        assert!(warm.valid());
-        // A model attempt that failed after its usage arrived keeps it too.
-        assert!(warm.exchange.valid());
-        let mut attempt = UsageTotal::default();
-        warm.exchange.count(&mut attempt);
-        assert_eq!((attempt.prompt, attempt.completion), (100, 1));
-        assert_eq!(attempt.cost_usd, 0.25);
-        assert!(!attempt.complete && attempt.priced && attempt.unpriced && !attempt.estimated);
-        assert_eq!(attempt.cost().as_deref(), Some("≥ $0.25"));
-        let mut total = UsageTotal::default();
-        warm.count(&mut total);
-        assert_eq!((total.prompt, total.completion), (100, 1));
-        assert_eq!(total.cost_usd, 0.25);
-        assert!(!total.complete && total.priced && total.unpriced && !total.estimated);
-        warm.exchange.usage.as_mut().unwrap().cost_usd = None;
-        let mut estimated = UsageTotal::default();
-        warm.count(&mut estimated);
-        assert_eq!(estimated.cost_usd, 0.5);
-        assert!(estimated.estimated);
-        warm.exchange.usage = None;
-        let mut unknown = UsageTotal::default();
-        warm.count(&mut unknown);
-        assert!(!unknown.complete && unknown.unpriced);
-
-        let usage = json!({"prompt_tokens": 100, "completion_tokens": 1, "cost": 0.25});
-        let mut cancelled = UsageTotal::default();
-        let metered = refresh("idle", "Cancelled", usage.clone(), 0.5);
-        metered.count(&mut cancelled);
-        assert!(cancelled.complete && cancelled.priced && !cancelled.unpriced);
-
-        let mut cancelled = UsageTotal::default();
-        let unmetered = refresh("idle", "Cancelled", json!(null), 0.5);
-        unmetered.exchange.count(&mut cancelled);
-        assert!(!cancelled.complete && cancelled.unpriced);
-
-        let mut refused = UsageTotal::default();
-        let connect = refresh("idle", "ConnectFailed", json!(null), 0.5);
-        connect.exchange.count(&mut refused);
-        assert!(!refused.complete && refused.unpriced);
-    }
-
-    #[test]
-    fn warming_shares_metadata_checks_and_has_a_strict_round_trip() {
-        let warm = warm();
-        let value = serde_json::to_value(warm.clone()).unwrap();
-        assert_eq!(value["phase"], "idle");
-        let decoded: Warm = serde_json::from_value(value.clone()).unwrap();
-        assert_eq!(decoded, warm);
-        let mut invalid = value;
-        invalid["extra"] = json!(true);
-        assert!(serde_json::from_value::<Warm>(invalid).is_err());
-        for mutation in 0..5 {
-            let mut invalid = warm.clone();
-            match mutation {
-                0 => invalid.exchange.attempt = 0,
-                1 => invalid.exchange.body_sha256.clear(),
-                2 => invalid.exchange.output_ms = Some([2, 1]),
-                3 => invalid.exchange.cost_usd_estimate = Some(f64::NAN),
-                4 => invalid.exchange.error = Some("not an error name".into()),
-                _ => unreachable!(),
-            }
-            assert!(!invalid.valid());
+    fn real_attempts_keep_metering_even_when_the_reply_fails() {
+        let usage: Usage = serde_json::from_value(json!({
+            "prompt_tokens": 100, "completion_tokens": 1, "cost": 0.25
+        }))
+        .unwrap();
+        for (error, metered, complete, cost) in [
+            (None, true, true, Some("$0.25")),
+            (Some("Cancelled"), true, true, Some("$0.25")),
+            (Some("IncompleteResponse"), true, false, Some("≥ $0.25")),
+            (Some("IncompleteStream"), true, false, Some("≥ $0.25")),
+            (Some("Cancelled"), false, false, None),
+            (Some("ConnectFailed"), false, false, None),
+        ] {
+            let attempt = Attempt {
+                error: error.map(Into::into),
+                usage: metered.then_some(usage),
+                ..Attempt::default()
+            };
+            let mut total = UsageTotal::default();
+            total.count(&attempt);
+            assert_eq!(total.complete, complete, "{error:?}");
+            assert_eq!(total.cost().as_deref(), cost, "{error:?}");
+            assert_eq!(total.prompt, if metered { 100 } else { 0 });
+            assert_eq!(total.completion, u64::from(metered));
         }
-    }
-
-    #[test]
-    fn partial_refresh_keeps_observed_billing_without_claiming_a_final_bill() {
-        let usage = json!({"prompt_tokens": 1000, "completion_tokens": 0});
-        let warm = refresh("streaming", "IncompleteStream", usage, 0.01);
-        assert!(warm.valid());
-        let mut total = UsageTotal::default();
-        warm.count(&mut total);
-        assert_eq!(total.prompt, 1000);
-        assert_eq!(total.cost_usd, 0.01);
-        assert!(total.priced && total.estimated && total.unpriced);
-        assert!(!total.complete);
     }
 }

@@ -5,7 +5,7 @@ use lh_core::{
     argv::Argv,
     conversation::Message,
     grant::Grant,
-    record::{Attempt, Dispatch, Failure, Frame, InputOrigin, PolicyRecord, Settings, Warm},
+    record::{Attempt, Dispatch, Failure, Frame, InputOrigin, PolicyRecord, Settings},
     status::Timing,
 };
 use serde::{Deserialize, Serialize};
@@ -104,8 +104,6 @@ pub enum Record {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         dispatch: Option<Dispatch>,
     },
-    /// A billed cache refresh. Never part of the context.
-    Warm(Warm),
     /// A turn ended.
     Done(Done),
 }

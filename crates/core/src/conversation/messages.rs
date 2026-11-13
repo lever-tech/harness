@@ -16,7 +16,7 @@ pub struct Replay {
 }
 impl Replay {
     /// `output` as `wire` decoded it, before it is recorded.
-    pub fn new(wire: Wire, output: Vec<Value>) -> Self {
+    pub(crate) fn new(wire: Wire, output: Vec<Value>) -> Self {
         Self {
             output,
             endpoint: String::new(),
@@ -386,35 +386,10 @@ pub struct Transcript {
     ids: HashSet<String>,
 }
 impl Transcript {
-    pub fn new<'a>(messages: impl IntoIterator<Item = &'a Message>) -> Result<Self> {
+    pub(crate) fn new<'a>(messages: impl IntoIterator<Item = &'a Message>) -> Result<Self> {
         let mut transcript = Self::default();
         for message in messages {
             transcript.push(message)?;
-        }
-        Ok(transcript)
-    }
-    /// Authored context retains IDs and values, but does not schedule calls.
-    /// Provider-specific sequencing is checked at projection, not by an edit.
-    pub fn authored<'a>(messages: impl IntoIterator<Item = &'a Message>) -> Result<Self> {
-        let mut transcript = Self::default();
-        for message in messages {
-            if message
-                .content
-                .as_ref()
-                .is_some_and(|s| s.len() > TEXT_LIMIT)
-                || message.tool_calls.len() > CALL_LIMIT
-                || (message.role == Role::User
-                    && message.content.as_ref().is_none_or(|s| {
-                        s.len() > PROMPT_LIMIT || (s.is_empty() && message.files.is_empty())
-                    }))
-            {
-                return Err(Error::new("InvalidRecord"));
-            }
-            Self::value(message)?;
-            for call in &message.tool_calls {
-                call.validate()?;
-                transcript.ids.insert(call.id.clone());
-            }
         }
         Ok(transcript)
     }
@@ -432,7 +407,7 @@ impl Transcript {
     pub fn pending(&self) -> &VecDeque<String> {
         &self.pending
     }
-    pub fn push(&mut self, message: &Message) -> Result<()> {
+    pub(crate) fn push(&mut self, message: &Message) -> Result<()> {
         self.check(message)?;
         self.commit(message);
         Ok(())

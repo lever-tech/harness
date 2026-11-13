@@ -140,7 +140,6 @@ fn perform(
         &mut Urls::default(),
         &key,
         file::sha256,
-        false,
     )?;
     evidence.sent = Sent {
         body_sha256: encoded.sha256,

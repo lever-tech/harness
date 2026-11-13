@@ -156,7 +156,7 @@ impl Grant {
     }
 
     /// The profiles that may be started.
-    pub fn profiles(&self) -> Vec<&str> {
+    pub(crate) fn profiles(&self) -> Vec<&str> {
         self.named(|layer| layer.agents.keys())
     }
 
@@ -289,7 +289,7 @@ pub struct Finding {
 
 impl Finding {
     /// Allowed with no rule consulted.
-    pub fn allowed(layer: u32) -> Self {
+    pub(crate) fn allowed(layer: u32) -> Self {
         Self {
             layer,
             rule: None,

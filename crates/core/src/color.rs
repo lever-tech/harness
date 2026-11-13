@@ -32,7 +32,7 @@ impl Serialize for Color {
 impl Color {
     /// The colour as `#rrggbb`, when it is RGB: what a page can draw, since
     /// the rest belong to the terminal.
-    pub fn hex(self) -> Option<String> {
+    pub(crate) fn hex(self) -> Option<String> {
         match self {
             Self::Rgb(r, g, b) => Some(format!("#{r:02x}{g:02x}{b:02x}")),
             _ => None,

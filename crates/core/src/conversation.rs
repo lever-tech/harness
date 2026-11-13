@@ -13,7 +13,7 @@ use std::collections::{HashSet, VecDeque};
 
 /// Calls a reply may hold; a reply with more is not answered.
 pub(crate) const CALL_LIMIT: usize = 16;
-pub const ARGUMENT_LIMIT: usize = 64 * 1024;
+pub(crate) const ARGUMENT_LIMIT: usize = 64 * 1024;
 /// Bytes of one command: room for a whole file in a heredoc.
 pub(crate) const COMMAND_LIMIT: usize = 60 * 1024;
 /// The longest time limit a call may ask for, in seconds.
@@ -69,7 +69,7 @@ impl Call {
     /// A call any provider takes back: an ID, a plain name, and arguments
     /// that are a JSON object (`repair` makes them so). It may still be
     /// unable to run; `arguments` says why.
-    pub fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         let Function { name, arguments } = &self.function;
         let plain = |c: char| c.is_ascii_alphanumeric() || "_-.".contains(c);
         if !text::valid(&self.id, 256)
@@ -106,7 +106,7 @@ impl Call {
     }
     /// The shell arguments, or why the call cannot run, in words for the
     /// model. `view` is an argument only where the model was offered it.
-    pub fn arguments(&self, view: bool) -> std::result::Result<Arguments, String> {
+    pub(crate) fn arguments(&self, view: bool) -> std::result::Result<Arguments, String> {
         let name = &self.function.name;
         if name != "shell" {
             return Err(format!("unknown tool {name:?}; the only tool is shell"));
@@ -360,7 +360,7 @@ pub fn store_named(name: &str) -> bool {
 /// The longest name of a stored output.
 pub(crate) const NAME_LIMIT: usize = 64;
 /// The longest `MOUNT/PATH` that `load` takes.
-pub const PATH_LIMIT: usize = 1024;
+pub(crate) const PATH_LIMIT: usize = 1024;
 /// A stored output's name or number: 1 to `NAME_LIMIT` of A-Z a-z 0-9 _ . -.
 fn named(name: &str) -> bool {
     let plain = |b: u8| b.is_ascii_alphanumeric() || b"_.-".contains(&b);

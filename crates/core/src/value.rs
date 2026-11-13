@@ -31,7 +31,7 @@ impl Id {
         Self(crate::digest::hex(digest))
     }
 
-    pub fn parse(text: &str) -> Option<Self> {
+    pub(crate) fn parse(text: &str) -> Option<Self> {
         let digit = |byte: u8| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte);
         let valid = text.len() == 64 && text.bytes().all(digit);
 
@@ -116,7 +116,7 @@ fn media_type(text: &str) -> bool {
 
 /// The name of a slot or a part: short, plain, and safe as a path component
 /// sequence. No empty component, no `.` or `..`.
-pub fn label(text: &str) -> bool {
+pub(crate) fn label(text: &str) -> bool {
     let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"_-.".contains(&byte);
     let component = |part: &str| {
         let dots = part == "." || part == "..";

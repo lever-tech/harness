@@ -50,22 +50,13 @@ impl Argv {
         }
         Ok(())
     }
-    pub fn bytes(&self) -> usize {
+    pub(crate) fn bytes(&self) -> usize {
         self.program.as_os_str().len() + (self.args.iter()).map(String::len).sum::<usize>()
     }
     pub fn words(&self) -> Vec<String> {
         let program = self.program.to_string_lossy().into_owned();
         std::iter::once(program)
             .chain(self.args.iter().cloned())
-            .collect()
-    }
-    /// A shell as text: one word per line, the program first. One word per
-    /// line is the only grammar a shell has, since a word may hold spaces and
-    /// quotes and nothing else would say where it ends. `read` takes it back.
-    pub fn text(&self) -> String {
-        self.words()
-            .iter()
-            .map(|word| format!("{word}\n"))
             .collect()
     }
     /// The shell `text` names: one word per line, empty lines dropped, one a
@@ -98,7 +89,7 @@ impl Argv {
         Ok(())
     }
     /// The shell as one row shows it: its words, shell-quoted, in order.
-    pub fn line(&self) -> String {
+    pub(crate) fn line(&self) -> String {
         (self.words().iter())
             .map(|word| crate::text::shell_word(word))
             .collect::<Vec<_>>()
@@ -137,7 +128,7 @@ mod tests {
     }
 
     #[test]
-    fn a_shell_is_one_word_per_line_and_reads_back_as_it_was_written() {
+    fn a_shell_reads_one_word_per_line() {
         let argv = |words: &[&str]| {
             Argv::try_from(words.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>()).unwrap()
         };
@@ -147,13 +138,10 @@ mod tests {
             &["ssh", "-T", "box 1"][..],
             &["sh", "-c", "cd /srv && exec \"$@\"", "sh", "bash", "-c"][..],
         ] {
-            let text = argv(words).text();
+            let text = words.join("\n");
             assert_eq!(text.lines().collect::<Vec<_>>(), words);
             assert_eq!(Argv::read(&text).unwrap(), argv(words));
         }
-        // A word holding a line break cannot round-trip: it reads as two.
-        let split = argv(&["/bin/sh", "a\nb"]);
-        assert_ne!(Argv::read(&split.text()).unwrap(), split);
         // Empty lines are dropped, as a trailing newline leaves one.
         let read = Argv::read("env\n\n-C\n/srv\n").unwrap();
         assert_eq!(read, argv(&["env", "-C", "/srv"]));

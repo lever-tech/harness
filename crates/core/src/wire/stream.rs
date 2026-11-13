@@ -26,7 +26,7 @@ pub struct Head {
 pub struct Exchange {
     pub result: Result<ModelResult>,
     /// Completely framed accounting survives semantic reply errors. The same
-    /// fact feeds warming and the durable attempt, never guessed from output.
+    /// fact feeds the durable attempt, never guessed from output.
     pub usage: Option<Usage>,
     pub content: String,
     pub reasoning: String,

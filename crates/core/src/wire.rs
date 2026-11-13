@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{borrow::Cow, io::BufRead};
 
-/// Bytes one request body may take: a model request, or a refresh of one.
+/// Bytes one model request body may take.
 pub const BODY_LIMIT: usize = 512 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -50,35 +50,9 @@ impl Wire {
             _ => &Effort::ALL,
         }
     }
-    /// The seal an edited reply keeps: its reasoning items, which go back
-    /// while the reasoning still says what they do. Chat keeps none.
-    pub fn edited(self, replay: &Replay) -> Option<Replay> {
-        match self {
-            Self::ChatCompletions => None,
-            Self::OpenaiResponses => {
-                let output = (replay.output.iter()).filter(|item| item["type"] == "reasoning");
-                kept(replay, output.cloned().collect(), None)
-            }
-            Self::AnthropicMessages => {
-                let output = (replay.output.iter()).take_while(|block| thinking(block));
-                kept(replay, output.cloned().collect(), replay.prefix.clone())
-            }
-        }
-    }
-}
-/// What an edited reply keeps of `replay`: `output`, its reasoning, after
-/// `prefix`; none when that is empty.
-fn kept(replay: &Replay, output: Vec<Value>, prefix: Option<String>) -> Option<Replay> {
-    (!output.is_empty()).then(|| Replay {
-        output,
-        endpoint: replay.endpoint.clone(),
-        wire: replay.wire,
-        model: replay.model.clone(),
-        prefix,
-    })
 }
 /// A Claude content block that is thinking, whole or redacted.
-pub fn thinking(block: &Value) -> bool {
+pub(crate) fn thinking(block: &Value) -> bool {
     matches!(
         block["type"].as_str(),
         Some("thinking" | "redacted_thinking")
@@ -96,7 +70,7 @@ pub enum Reasoning {
     Content,
 }
 impl Reasoning {
-    pub fn field(self) -> &'static str {
+    pub(crate) fn field(self) -> &'static str {
         match self {
             Self::Text => "reasoning",
             Self::Content => "reasoning_content",
@@ -168,7 +142,7 @@ impl Effort {
             Self::Max => "max",
         }
     }
-    pub fn wire(self) -> Option<&'static str> {
+    pub(crate) fn wire(self) -> Option<&'static str> {
         match self {
             Self::Default => None,
             other => Some(other.label()),
@@ -297,7 +271,7 @@ pub struct Request {
 /// Checks a recorded message's provider state, if it has one: Responses'
 /// output items, chat's `reasoning_details`, or Claude's content blocks, by
 /// the wire that wrote it.
-pub fn check(message: &Message) -> Result<()> {
+pub(crate) fn check(message: &Message) -> Result<()> {
     let Some(replay) = &message.provider_state else {
         return Ok(());
     };
@@ -310,7 +284,7 @@ pub fn check(message: &Message) -> Result<()> {
 impl Wire {
     /// The request body to `to`. `digest` hashes the prefix and the call IDs
     /// Claude cannot take as they are.
-    pub fn request(
+    pub(crate) fn request(
         self,
         to: &Target,
         tools: Vec<Value>,
@@ -420,7 +394,7 @@ fn drops(wire: Wire, message: &Message) -> bool {
 }
 /// The readable reasoning a reply's state holds: `None` without any, empty
 /// when the provider hid all of it.
-pub fn summary(replay: &Replay) -> Option<String> {
+pub(crate) fn summary(replay: &Replay) -> Option<String> {
     match replay.wire {
         Wire::OpenaiResponses => responses::summary(replay),
         Wire::AnthropicMessages => anthropic::summary(replay),
@@ -485,7 +459,7 @@ pub struct Streamed {
 }
 /// Feeds `input`'s events to `decoder` up to its end marker, calling `each`
 /// after every event.
-pub fn decode<D: Decode, R: BufRead>(
+pub(crate) fn decode<D: Decode, R: BufRead>(
     decoder: &mut D,
     input: R,
     each: &mut dyn FnMut(&D, &mut R) -> Result<()>,
@@ -499,49 +473,6 @@ pub fn decode<D: Decode, R: BufRead>(
         }
     }
     Ok(())
-}
-
-/// Bytes one refresh body may take: replay material is kept up to an hour
-/// per session, so not inference's whole limit.
-pub(crate) const WARM_LIMIT: usize = 16 * 1024 * 1024;
-
-/// The refresh that keeps `body`'s prompt cache warm: the same request with
-/// only its output cap at one token. A cap alias or budget thinking it
-/// cannot replay safely refuses the refresh, never the request. `body` is
-/// left as it was.
-pub(crate) fn warm_body(wire: Wire, body: &mut Value) -> Result<Vec<u8>> {
-    let cap = match wire {
-        Wire::ChatCompletions | Wire::AnthropicMessages => "max_tokens",
-        Wire::OpenaiResponses => "max_output_tokens",
-    };
-    let aliases = [
-        "max_tokens",
-        "max_completion_tokens",
-        "max_output_tokens",
-        "max_new_tokens",
-    ];
-    if aliases
-        .iter()
-        .any(|key| *key != cap && body.get(*key).is_some())
-    {
-        return Err(Error::new("UnsafeWarmCap"));
-    }
-    if wire == Wire::AnthropicMessages {
-        anthropic::check_warming(body)?;
-    }
-    let Some(fields) = body.as_object_mut() else {
-        return Err(Error::new("InvalidWarmRequest"));
-    };
-    if fields.get("stream").and_then(Value::as_bool) != Some(true) {
-        return Err(Error::new("InvalidWarmRequest"));
-    }
-    let old = fields.insert(cap.into(), 1.into());
-    let bytes = crate::json::encode(&*fields, WARM_LIMIT);
-    match old {
-        Some(old) => fields.insert(cap.into(), old),
-        None => fields.remove(cap),
-    };
-    bytes.map_err(|_| Error::new("WarmRequestLimit"))
 }
 
 #[cfg(test)]
