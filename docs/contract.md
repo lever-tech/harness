@@ -236,16 +236,18 @@ statement of what its tree can do.
 not bind the sessions of that profile started beneath it. Every other layer still does. No agent
 can write this, and nothing else widens a grant.
 
-**The tree's values** come from the root, across wide edges too: `auto` (every call is allowed
-and no rule of any layer is consulted),
-`running` (how many sessions beneath the root may be in a turn at once) and `attended` (a person
-answers what the tree asks: a call that asks waits for the answer, in whichever session it is;
-without one it ends its turn and says so). A stop of a session stops every session beneath it.
+**The tree's values** come from the root and reach every session beneath it, across wide edges
+too: `auto` (every call is allowed and no rule of any layer is consulted), `running` (how many
+sessions beneath the root may be in a turn at once) and `attended` (a person answers what the tree
+asks: a call that asks waits for the answer, in whichever session it is; without one it ends its
+turn and says so). A stop of a session stops every session beneath it.
 
-A client's `Hello` says whether a person is at it. That attendance sets new roots; an accepted
-prompt from that client promotes the session's current grant before its input is logged. Attendance
-never goes back to false. Children learn it on the next parent prompt's re-carve, not while running;
-a child still running unattended may end with `ApprovalRequired`. Other requests do not promote.
+**Attended.** A client says once, in its `Hello`, whether a person is at it. A root it makes is
+attended if so. A prompt it sends to a session that is not makes that session attended, before the
+prompt is in the log: the person is here now. Nothing else a client sends does that, and looking at
+a session does not. It never goes back: a question waits for a person who has left. The sessions
+beneath learn of it as they learn of anything in a grant, with the next prompt their parent sends
+them; one that is at work meanwhile and asks still ends its turn.
 
 **In the log.** The grant in force is the last `grant` line. A machine writes its grant first; it
 writes again only when the grant changed:
