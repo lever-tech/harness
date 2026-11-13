@@ -177,7 +177,7 @@ impl App {
         let news = matches!(brief.attention(), Attention::Failed | Attention::Unseen)
             && self.view.seen < Some(seq);
         let shown = self.view.mirror.history().next() > seq && self.view.outline.follows();
-        let looking = self.focused && !self.lost && self.menus.is_empty();
+        let looking = self.focused && self.lost.is_none() && self.menus.is_empty();
 
         (news && shown && looking).then_some(seq)
     }

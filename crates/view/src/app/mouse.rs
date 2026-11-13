@@ -15,7 +15,7 @@ impl App {
         row: u16,
         intents: &mut Vec<Intent>,
     ) {
-        if self.lost || kind == MouseKind::Press && self.focus() == Focus::Question {
+        if kind == MouseKind::Press && self.focus() == Focus::Question {
             return;
         }
         let (column, row) = (usize::from(column), usize::from(row));

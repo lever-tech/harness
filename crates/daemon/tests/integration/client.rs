@@ -253,6 +253,7 @@ fn a_zero_startup_budget_never_launches_a_process() {
         config: None,
         wait: std::time::Duration::ZERO,
         attended: false,
+        client: None,
     };
     assert_eq!(
         client::connect_or_start_with(&state, &launch)

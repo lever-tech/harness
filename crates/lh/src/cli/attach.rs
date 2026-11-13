@@ -58,12 +58,19 @@ pub(super) fn next(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u
 
 /// Connects each terminal entry with the same launch options.
 fn connect(invocation: &Invocation<'_>) -> Result<Connection> {
+    connect_as(invocation, None)
+}
+
+/// Connects under `client`, the name of a client that comes back; under a
+/// new name without one. The daemon is started if there is none.
+fn connect_as(invocation: &Invocation<'_>, client: Option<String>) -> Result<Connection> {
     let state = invocation
         .get("state-dir")
         .map(PathBuf::from)
         .map_or_else(config::state_root, Ok)?;
     let mut launch = Launch::current()?;
     launch.attended = true;
+    launch.client = client;
     if invocation.has("config") {
         launch.config = Some(config_path(invocation)?);
     }
@@ -96,8 +103,8 @@ fn open(invocation: &Invocation<'_>, connection: Connection, session: String) ->
         auto: invocation.has("auto"),
         started_unix_ms: clock.wall_ms(),
     };
-    let client = connection.identity().into();
-    let mut app = App::new(session, client, origin, env, width, height)
+    let client: String = connection.identity().into();
+    let mut app = App::new(session, client.clone(), origin, env, width, height)
         .map_err(|fault| Error::new("Keymap").with(Fact::Reason(format!("{fault:?}"))))?;
     let now = || u64::try_from(clock.since(started).as_millis()).unwrap_or(u64::MAX);
 
@@ -116,9 +123,21 @@ fn open(invocation: &Invocation<'_>, connection: Connection, session: String) ->
                             .is_some_and(|connection| connection.send(&up).is_ok());
 
                         if !sent && connection.take().is_some() {
-                            happened.push_back(Occurrence::Lost);
+                            happened.push_back(Occurrence::Lost(None));
                         }
                     }
+
+                    Intent::Connect => match connect_as(invocation, Some(client.clone())) {
+                        Ok(found) => {
+                            connection = Some(found);
+                            happened.push_back(Occurrence::Found);
+                        }
+
+                        Err(error) => {
+                            let why = error.name().to_owned();
+                            happened.push_back(Occurrence::Lost(Some(why)));
+                        }
+                    },
 
                     Intent::DiscardInput => terminal.discard_input()?,
 
@@ -179,7 +198,7 @@ fn open(invocation: &Invocation<'_>, connection: Connection, session: String) ->
                     {
                         // A closed connection stays readable: stop waiting on it.
                         connection = None;
-                        happened.push_back(Occurrence::Lost);
+                        happened.push_back(Occurrence::Lost(None));
                     }
                 }
 
