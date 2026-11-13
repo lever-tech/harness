@@ -39,7 +39,6 @@ lh-terminal = { path = "../terminal" }
 lh-view = { path = "../view" }
 
 [dev-dependencies]
-lh-host = { path = "../host", features = ["testing"] }
 lh-testkit = { path = "../testkit" }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
