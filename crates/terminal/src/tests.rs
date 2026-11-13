@@ -193,7 +193,7 @@ fn painter_sanitizes_even_raw_lines_and_preserves_columns() {
 }
 
 #[test]
-fn painter_styles_use_palette_and_caret_is_column_row() {
+fn painter_styles_use_palette_and_caret_is_row_column() {
     let colors = Drawn {
         foreground: lh_core::color::Color::Index(7),
         background: lh_core::color::Color::Default,
@@ -205,7 +205,7 @@ fn painter_styles_use_palette_and_caret_is_column_row() {
         (Style::Accent, "a".into()),
         (Style::BoldItalic, "b".into()),
     ])];
-    let frame = Frame::new((8, 2), &lines, Some((3, 1)), &colors).unwrap();
+    let frame = Frame::new((8, 2), &lines, Some((1, 3)), &colors).unwrap();
     let text = String::from_utf8(frame.diff(None)).unwrap();
     assert!(text.contains("38;5;8"));
     assert!(text.contains("38;2;1;2;3"));
@@ -337,7 +337,7 @@ fn discard_drops_kernel_and_decoder_bytes_but_not_later_input() {
     assert_eq!(io::Error::last_os_error().kind(), io::ErrorKind::WouldBlock);
     pty.master.write_all(b"after").unwrap();
     let (wake, _writer) = std::os::unix::net::UnixStream::pair().unwrap();
-    let inputs = terminal.wait(wake.as_fd(), None).unwrap();
+    let inputs = terminal.wait(Some(wake.as_fd()), None).unwrap();
     assert_eq!(inputs, decode(b"after"));
 }
 
@@ -348,7 +348,7 @@ fn wait_reports_wake_and_resize_and_keeps_batch_bounded() {
     let (wake, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
     writer.write_all(b"!").unwrap();
     assert_eq!(
-        terminal.wait(wake.as_fd(), None).unwrap(),
+        terminal.wait(Some(wake.as_fd()), None).unwrap(),
         vec![Input::Woken]
     );
     let size = libc::winsize {
@@ -364,7 +364,7 @@ fn wait_reports_wake_and_resize_and_keeps_batch_bounded() {
         0
     );
     assert_eq!(
-        terminal.wait(wake.as_fd(), None).unwrap(),
+        terminal.wait(Some(wake.as_fd()), None).unwrap(),
         vec![Input::Resize {
             width: 100,
             height: 30
@@ -373,7 +373,10 @@ fn wait_reports_wake_and_resize_and_keeps_batch_bounded() {
     pty.master.write_all(&[b'a'; 512]).unwrap();
     // Decoder buffering can be tested independently of OS read chunking.
     terminal.decoder.push(&[b'a'; 512]);
-    assert_eq!(terminal.wait(wake.as_fd(), None).unwrap().len(), MAX_BATCH);
+    assert_eq!(
+        terminal.wait(Some(wake.as_fd()), None).unwrap().len(),
+        MAX_BATCH
+    );
 }
 
 #[test]
@@ -410,7 +413,7 @@ fn handled_termination_restores_before_forwarding_to_process() {
         assert_eq!(unsafe { libc::raise(signal) }, 0);
         let (wake, _writer) = std::os::unix::net::UnixStream::pair().unwrap();
         assert!(
-            matches!(terminal.wait(wake.as_fd(), None), Err(error) if error.name() == "TerminalInterrupted")
+            matches!(terminal.wait(Some(wake.as_fd()), None), Err(error) if error.name() == "TerminalInterrupted")
         );
         assert_eq!(FORWARDED.load(Ordering::SeqCst), signal);
         same_modes(before, pty.modes());
