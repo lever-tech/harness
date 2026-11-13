@@ -100,8 +100,8 @@ impl App {
                         session: self.session.clone(),
                     }));
                 } else {
-                    self.quit_armed = true;
                     self.tell("ctrl+c again leaves; the session goes on".into());
+                    self.quit_armed = true;
                 }
             }
 
