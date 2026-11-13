@@ -91,15 +91,26 @@ impl Screen {
                 if rest.len() < 2 {
                     break;
                 }
-                assert_eq!(rest[1], b'[', "unexpected escape: {rest:?}");
-                let Some(end) = rest[2..]
-                    .iter()
-                    .position(|byte| (0x40..=0x7e).contains(byte))
-                else {
-                    assert!(rest.len() < 128, "unterminated escape: {rest:?}");
+                assert!(
+                    matches!(rest[1], b'[' | b']'),
+                    "unexpected escape: {rest:?}"
+                );
+                let Some(length) = crate::terminal_frames::sequence(rest) else {
+                    assert!(rest.len() < 1024, "unterminated escape: {rest:?}");
                     break;
                 };
-                let length = end + 3;
+
+                // Titles and notifications are terminal metadata, never cells in the history.
+                if rest[1] == b']' {
+                    let body = &rest[2..length];
+                    assert!(
+                        body.starts_with(b"2;") || body.starts_with(b"9;"),
+                        "unexpected OSC: {rest:?}"
+                    );
+                    used += length;
+                    continue;
+                }
+
                 let command = rest[length - 1];
                 let parameters = String::from_utf8(rest[2..length - 1].to_vec()).unwrap();
                 self.control(command, &parameters);
@@ -141,7 +152,7 @@ impl Screen {
             used += length;
         }
         self.pending.drain(..used);
-        assert!(self.pending.len() < 128);
+        assert!(self.pending.len() < 1024);
     }
 
     fn control(&mut self, command: u8, parameters: &str) {
@@ -160,6 +171,7 @@ impl Screen {
             b'h' if parameters == "?2026" => self.updating = true,
             b'l' if parameters == "?2026" => self.updating = false,
             b'h' if parameters == "?1049" => self.rows.clear(),
+            b't' if matches!(parameters, "22;0" | "23;0") => {}
             b'm' | b'h' | b'l' | b'u' => {}
             _ => panic!("unexpected CSI: {parameters}{command}"),
         }
