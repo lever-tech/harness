@@ -4,10 +4,10 @@ use crate::record::{Record, Seq};
 use lh_core::error::{Error, Result};
 
 impl Machine {
-    /// Restores the context as it was after record `to`. No request can
-    /// send a context from inside a batch of calls, so a point there means
-    /// the start of its batch. The log keeps everything: a later rewind
-    /// can go forward again.
+    /// Restores the context as it was after record `to`: everything up to
+    /// `to` is kept. No request can send a context from inside a batch of
+    /// calls, so a batch `to` is in is kept whole. The log keeps
+    /// everything: a later rewind can go forward again.
     ///
     /// A session at work, a point the log does not hold and a point whose
     /// context is the one in force are the sender's to hear of: nothing is
@@ -28,16 +28,11 @@ impl Machine {
         Ok(())
     }
 
-    /// The last record at or before `to` whose context a request could
-    /// send, unless that context is the one in force.
+    /// The first record from `to` on whose context a request could send,
+    /// unless that context is the one in force.
     fn rewind_point(&self, to: Seq) -> Option<Seq> {
-        if to >= self.state.next() {
-            return None;
-        }
-
-        let (to, slots) = (0..=to)
-            .rev()
-            .find_map(|to| Some((to, self.state.context_at(to)?)))?;
+        let (to, slots) =
+            (to..self.state.next()).find_map(|to| Some((to, self.state.context_at(to)?)))?;
 
         let sources = |slots: &[crate::fold::Slot]| -> Vec<_> {
             slots.iter().map(|slot| slot.source).collect()

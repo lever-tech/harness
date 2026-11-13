@@ -102,7 +102,7 @@ fn a_rewind_restores_an_earlier_context_and_a_later_one_goes_forward_again() {
 }
 
 #[test]
-fn a_point_inside_a_batch_of_calls_is_the_start_of_its_batch() {
+fn a_batch_of_calls_the_point_is_in_is_kept_whole() {
     let mut session = Session::new(auto());
 
     session.prompt("go");
@@ -111,14 +111,21 @@ fn a_point_inside_a_batch_of_calls_is_the_start_of_its_batch() {
     session.ran("b", Status::Exited);
     session.reply(answer("done"));
 
-    let (prompt, inside) = (at(&session, "go"), at(&session, "a"));
-    rewind(&mut session, inside);
+    let (prompt, last) = (at(&session, "go"), at(&session, "b"));
+    let called = session.log.iter().position(|record| {
+        matches!(record, Record::Message { message, .. } if !message.tool_calls.is_empty())
+    });
 
-    let Some(Record::Rewind { to }) = session.log.last() else {
-        panic!("it went back");
-    };
-    assert!((prompt..inside).contains(to));
-    assert_eq!(context(&session), ["go"]);
+    // From the reply that made the calls, and from the first result.
+    for inside in [called.unwrap() as Seq, at(&session, "a")] {
+        rewind(&mut session, inside);
+
+        assert!(matches!(session.log.last(), Some(Record::Rewind { to }) if *to == last));
+        assert_eq!(session.machine.state().context().len(), 4);
+
+        rewind(&mut session, prompt);
+        assert_eq!(context(&session), ["go"]);
+    }
 }
 
 #[test]
