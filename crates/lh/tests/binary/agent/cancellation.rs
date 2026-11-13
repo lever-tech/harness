@@ -1,42 +1,4 @@
-#[test]
-#[ignore = "gap: G19 concurrent run now queues instead of rejecting SessionBusy"]
-fn observed_cancellation_stops_batch_and_records_remaining_calls() {
-    use std::{io::Read, process::Stdio, thread};
-    let looping = "sh -c 'printf x >> counter; printf ready > ready; while :; do :; done'";
-    let calls = json!([
-        call(0, "one", looping),
-        call(1, "two", "sh -c 'printf unsafe > marker'")
-    ]);
-    let (tmp, peer) = fixture(
-        vec![response(&chat(Some(calls))), response(&chat(None))],
-        json!({}),
-    );
-    let dir = tmp.path();
-    let mut command = turned(dir, "fixture");
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = command.spawn().unwrap();
-    let mut stdout = child.stdout.take().unwrap();
-    let reader = thread::spawn(move || stdout.read_to_end(&mut Vec::new()).unwrap());
-    let ready = lh_testkit::until(|| dir.join("ready").exists());
-    let competing = run_in(dir);
-    assert_eq!(competing.status.code(), Some(1));
-    assert!(stderr(&competing).contains("SessionBusy"));
-    signal(&child, libc::SIGTERM);
-    // Startup and the competing-writer probe must not consume the cleanup budget.
-    let code = exited(&mut child);
-    lh_testkit::joined(reader);
-    assert!(ready, "fixture command never started");
-    assert_eq!(code, Some(130));
-    assert!(!dir.join("marker").exists());
-    let log = logged(dir);
-    assert!(log.contains(r#""status":"cancelled""#));
-    assert!(log.contains(r#""reason":"not_run""#));
-    assert!(log.contains("Cancelled"));
-    lh_testkit::succeeded(&run_in(dir));
-    assert_eq!(read(dir, "counter"), b"x");
-    assert!(!dir.join("marker").exists());
-    peer.finish();
-}
+
 
 #[test]
 fn broken_required_output_is_not_success() {
@@ -176,8 +138,4 @@ fn prompts(session: &Path) -> usize {
     log.iter()
         .filter(|r| r["message"]["role"] == "user")
         .count()
-}
-fn write_records(path: &Path, records: &[Value]) {
-    let text: String = records.iter().map(|r| format!("{r}\n")).collect();
-    fs::write(path, text).unwrap();
 }

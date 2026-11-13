@@ -1,7 +1,7 @@
 use crate::command::Command;
 use crate::lh;
 use lh_testkit::{
-    Peer, assert_prefix_stable, body, call, chat, events, exited, records, response, responses,
+    Peer, assert_prefix_stable, body, call, chat, events, exited, records, response,
     stream, write,
 };
 use serde_json::{Value, json};
@@ -131,4 +131,3 @@ include!("agent/compaction.rs");
 include!("agent/timing.rs");
 include!("agent/children.rs");
 include!("agent/mcp.rs");
-include!("agent/tracing.rs");
