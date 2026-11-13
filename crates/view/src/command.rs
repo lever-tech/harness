@@ -1,9 +1,10 @@
 //! Everything a person can do, in one table.
 //!
-//! The palette lists it, `/name` runs it, help prints it, and the keymap is
-//! built from it: a command exists in all four or in none. A row says what
-//! the command is called, what it needs, which keys reach it from where,
-//! and what it does as a value the app acts on.
+//! The palette lists it and runs it by name, help lists its keys, and the
+//! keymap is built from it: a command exists in all three or in none, and
+//! only once the app does it. A row says what the command is called, what
+//! it needs, which keys reach it from where, and what it does as a value
+//! the app acts on.
 use crate::outline::Step;
 
 /// What the keys go to.
@@ -25,8 +26,6 @@ pub enum Argument {
     None,
     /// Free text, which may be empty.
     Text,
-    Session,
-    Profile,
     Effort,
     /// A point of the history a rewind can go back to.
     Point,
@@ -54,16 +53,9 @@ pub enum Action {
     Stop,
     Compact,
     Rewind,
-    Edit,
     Name,
-    Profile,
     Effort,
 
-    // Sessions.
-    New,
-    Sessions,
-    /// The session the person was in before this one.
-    Before,
     /// The next or previous session that needs the person.
     Waiting(Way),
 
@@ -76,20 +68,10 @@ pub enum Action {
     // The history.
     Step(Step),
     Scroll(Scroll),
-    /// To the previous or next prompt.
-    Prompt(Way),
     Open,
     /// Close what the cursor is on, or step out of the list it is in.
     Close,
     Toggle,
-    FoldAll,
-    UnfoldAll,
-    Search,
-    Again(Way),
-    Copy,
-    CopySource,
-    /// Open the block in the pager or the editor.
-    View,
 
     // The menu.
     Move(Way),
@@ -99,22 +81,19 @@ pub enum Action {
 
     // A question.
     Allow,
-    Always,
     Deny,
     Explain,
     Later,
 }
 
 pub struct Command {
-    /// What the palette lists and `/name` runs. Empty for what only keys
-    /// reach: a motion, an answer.
+    /// What the palette lists and runs. Empty for what only keys reach: a
+    /// motion, an answer.
     pub name: &'static str,
     pub about: &'static str,
     pub action: Action,
+    /// What the menu asks for before the command runs.
     pub argument: Argument,
-    /// It passes through a confirming stage: nothing that loses work is
-    /// one key away.
-    pub confirm: bool,
     /// Key sequences as `keys::parse` reads them, by focus.
     pub keys: &'static [(Focus, &'static str)],
 }
@@ -131,7 +110,6 @@ const fn named(
         about,
         action,
         argument,
-        confirm: false,
         keys,
     }
 }
@@ -142,13 +120,6 @@ const fn key(
     keys: &'static [(Focus, &'static str)],
 ) -> Command {
     named("", about, action, Argument::None, keys)
-}
-
-const fn confirmed(command: Command) -> Command {
-    Command {
-        confirm: true,
-        ..command
-    }
 }
 
 use Focus::{Composer as C, History as H, Menu as M, Question as Q};
@@ -175,20 +146,13 @@ pub static COMMANDS: &[Command] = &[
         Argument::Text,
         &[],
     ),
-    confirmed(named(
+    named(
         "rewind",
         "take the context back to a point",
         Action::Rewind,
         Argument::Point,
         &[(H, "r")],
-    )),
-    confirmed(named(
-        "edit",
-        "rewrite the context",
-        Action::Edit,
-        Argument::None,
-        &[(H, "e")],
-    )),
+    ),
     named(
         "name",
         "name the session",
@@ -197,32 +161,11 @@ pub static COMMANDS: &[Command] = &[
         &[],
     ),
     named(
-        "profile",
-        "change the profile",
-        Action::Profile,
-        Argument::Profile,
-        &[],
-    ),
-    named(
         "effort",
         "change the effort",
         Action::Effort,
         Argument::Effort,
         &[],
-    ),
-    // Sessions.
-    named("new", "start a session", Action::New, Argument::None, &[]),
-    named(
-        "sessions",
-        "go to a session",
-        Action::Sessions,
-        Argument::Session,
-        &[(H, "g s")],
-    ),
-    key(
-        "the session before",
-        Action::Before,
-        &[(C, "ctrl+o"), (H, "ctrl+o")],
     ),
     key(
         "the next session that needs you",
@@ -299,12 +242,6 @@ pub static COMMANDS: &[Command] = &[
         Action::Scroll(Scroll::Page(Way::Back)),
         &[(H, "pageup"), (C, "pageup")],
     ),
-    key("the next prompt", Action::Prompt(Way::On), &[(H, "] ]")]),
-    key(
-        "the previous prompt",
-        Action::Prompt(Way::Back),
-        &[(H, "[ [")],
-    ),
     key(
         "open",
         Action::Open,
@@ -316,14 +253,6 @@ pub static COMMANDS: &[Command] = &[
         &[(H, "h"), (H, "left")],
     ),
     key("open or close", Action::Toggle, &[(H, "z a")]),
-    key("close everything", Action::FoldAll, &[(H, "z M")]),
-    key("open everything", Action::UnfoldAll, &[(H, "z R")]),
-    key("search", Action::Search, &[(H, "/")]),
-    key("the next match", Action::Again(Way::On), &[(H, "n")]),
-    key("the previous match", Action::Again(Way::Back), &[(H, "N")]),
-    key("copy", Action::Copy, &[(H, "y")]),
-    key("copy the source", Action::CopySource, &[(H, "Y")]),
-    key("view in the pager", Action::View, &[(H, "o")]),
     // The menu.
     key(
         "down",
@@ -340,15 +269,13 @@ pub static COMMANDS: &[Command] = &[
     key("back", Action::Back, &[(M, "esc")]),
     // A question.
     key("allow once", Action::Allow, &[(Q, "y")]),
-    key("allow always", Action::Always, &[(Q, "a")]),
     key("deny", Action::Deny, &[(Q, "n")]),
-    key("deny, and say why", Action::Explain, &[(Q, "e")]),
+    named(
+        "",
+        "deny, and say what to do instead",
+        Action::Explain,
+        Argument::Text,
+        &[(Q, "e")],
+    ),
     key("answer later", Action::Later, &[(Q, "esc")]),
 ];
-
-/// The command `/name` runs.
-pub fn named_command(name: &str) -> Option<&'static Command> {
-    COMMANDS
-        .iter()
-        .find(|command| !command.name.is_empty() && command.name == name)
-}

@@ -1,0 +1,355 @@
+//! What the app lists in the menu, and what it does with the choice.
+//!
+//! A chosen command that needs something opens the next stage on top of the
+//! one it was chosen in, so going back is one stage at a time. One that
+//! needs nothing more runs, and the menu is gone.
+use super::{App, Intent};
+use crate::{
+    command::{Action, Argument, COMMANDS, Command, Focus},
+    menu::{Item, Menu},
+    page,
+};
+use lh_core::{model::Effort, policy::Approval};
+use lh_front::keys::{Code, Key};
+use lh_session::{
+    history::{Id, Kind, Node},
+    protocol::Up,
+    record::Seq,
+};
+
+pub(super) struct Stage {
+    pub(super) menu: Menu<Choice>,
+    /// The command that what is typed is for, when the text is the choice.
+    pub(super) text: Option<Action>,
+}
+
+#[derive(Clone)]
+pub(super) enum Choice {
+    Run(&'static Command),
+    Effort(Effort),
+    /// Go back to the context after record `to`. `draft` is the prompt that
+    /// stood right after it, which comes back to be sent again. Nothing
+    /// that loses work is one key away: only a point the person is `sure`
+    /// of is gone back to.
+    Point {
+        to: Seq,
+        draft: Option<String>,
+        sure: bool,
+    },
+}
+
+fn item(name: &str, about: &str, aside: String, value: Choice) -> Item<Choice> {
+    Item {
+        name: name.into(),
+        about: about.into(),
+        aside,
+        value,
+    }
+}
+
+fn listed(title: &str, items: Vec<Item<Choice>>) -> Stage {
+    Stage {
+        menu: Menu::new(title, items),
+        text: None,
+    }
+}
+
+impl App {
+    /// Every command with a name, and the keys that reach it from where the
+    /// person is.
+    pub(super) fn palette(&self) -> Stage {
+        let named = COMMANDS.iter().filter(|command| !command.name.is_empty());
+
+        let items = named.map(|command| {
+            let keys = self.keymap.keys(command, self.base).join(" · ");
+
+            item(command.name, command.about, keys, Choice::Run(command))
+        });
+
+        listed("commands", items.collect())
+    }
+
+    /// Every key, by where it is one.
+    pub(super) fn help(&self) -> Stage {
+        let places = [
+            (Focus::Composer, "in the draft"),
+            (Focus::History, "in the history"),
+            (Focus::Menu, "in a menu"),
+            (Focus::Question, "at a question"),
+        ];
+        let mut items = Vec::new();
+
+        for (focus, place) in places {
+            for command in COMMANDS {
+                let keys = self.keymap.keys(command, focus);
+
+                if !keys.is_empty() {
+                    let keys = keys.join(" · ");
+                    items.push(item(command.about, place, keys, Choice::Run(command)));
+                }
+            }
+        }
+
+        listed("keys", items)
+    }
+
+    /// The stage that asks for what `command` needs, if it needs anything.
+    pub(super) fn argument(&self, command: &Command) -> Option<Stage> {
+        let typed = |title: &str, text: &str| Stage {
+            menu: Menu::new(title, Vec::new()).typed(text),
+            text: Some(command.action),
+        };
+        let glance = &self.mirror.glance;
+
+        Some(match (command.argument, command.action) {
+            (Argument::None, _) => return None,
+
+            // There is nobody to tell.
+            (_, Action::Explain) if self.question().is_none() => return None,
+
+            (Argument::Text, Action::Name) => typed("name", glance.name.as_deref().unwrap_or("")),
+            (Argument::Text, Action::Explain) => typed("deny · what to do instead", ""),
+            (Argument::Text, _) => typed(&format!("{} · {}", command.name, command.about), ""),
+
+            (Argument::Effort, _) => {
+                let now = glance.effort.unwrap_or(Effort::Default);
+                let items = Effort::ALL.map(|effort| {
+                    let aside = if effort == now { "now" } else { "" };
+
+                    item(effort.label(), "", aside.into(), Choice::Effort(effort))
+                });
+
+                listed("effort", items.into())
+            }
+
+            // From the history, the block the cursor is on is the point.
+            (Argument::Point, _) => match self.point().filter(|_| self.menus.is_empty()) {
+                Some((to, draft)) => confirm(to, draft),
+                None => {
+                    let mut items = Vec::new();
+                    prompts(self.mirror.history().nodes(), &mut items);
+                    items.reverse();
+
+                    if items.is_empty() {
+                        return None;
+                    }
+                    listed("rewind · to before a prompt", items)
+                }
+            },
+        })
+    }
+
+    /// The point the history's cursor stands for: before a prompt, which
+    /// comes back to the draft, and after anything else.
+    fn point(&self) -> Option<(Seq, Option<String>)> {
+        if self.base != Focus::History {
+            return None;
+        }
+
+        let id = match self.outline.cursor()? {
+            page::Key::Node(id) | page::Key::Footer(id) => id,
+            _ => return None,
+        };
+        let node = find(self.mirror.history().nodes(), id)?;
+
+        let to = match &node.kind {
+            Kind::User(said) => return Some((id.seq.checked_sub(1)?, said.content.clone())),
+
+            // Forward again: to the last of what the rewind left behind.
+            Kind::Rewind { .. } => node.children.iter().map(last).max()?,
+
+            _ => last(node),
+        };
+
+        Some((to, None))
+    }
+
+    /// A key no binding took, in the menu: it is typed.
+    pub(super) fn typed(&mut self, key: Key, intents: &mut Vec<Intent>) {
+        let Some(stage) = self.menus.last_mut() else {
+            return;
+        };
+
+        // A command's name and a space, as one types a command: what
+        // follows is its argument.
+        let named = matches!(
+            stage.menu.chosen(),
+            Some(Choice::Run(command))
+                if command.argument != Argument::None && command.name == stage.menu.query()
+        );
+        if named && key == Key::new(Code::Char(' ')) {
+            return self.choose(intents);
+        }
+
+        stage.menu.key(key);
+    }
+
+    /// Tab: on to the argument of a command that takes one, and otherwise
+    /// the name of what the cursor is on.
+    pub(super) fn complete(&mut self, intents: &mut Vec<Intent>) {
+        let Some(stage) = self.menus.last_mut() else {
+            return;
+        };
+
+        match stage.menu.chosen() {
+            Some(Choice::Run(command)) if command.argument != Argument::None => {
+                self.choose(intents);
+            }
+            _ => stage.menu.complete(),
+        }
+    }
+
+    pub(super) fn choose(&mut self, intents: &mut Vec<Intent>) {
+        let Some(stage) = self.menus.last() else {
+            return;
+        };
+
+        if let Some(action) = stage.text {
+            let text = stage.menu.query().trim().to_owned();
+
+            self.menus.clear();
+            return self.say(action, text, intents);
+        }
+
+        match stage.menu.chosen().cloned() {
+            Some(Choice::Run(command)) => self.run(command, intents),
+
+            Some(Choice::Effort(effort)) => {
+                self.menus.clear();
+
+                let set = |session, key| Up::Set {
+                    session,
+                    key,
+                    name: None,
+                    effort: Some(effort),
+                };
+                self.keyed(set, intents);
+            }
+
+            Some(Choice::Point {
+                to,
+                draft,
+                sure: false,
+            }) => self.menus.push(confirm(to, draft)),
+
+            Some(Choice::Point {
+                to,
+                draft,
+                sure: true,
+            }) => {
+                self.menus.clear();
+
+                let key = self.keyed(|session, key| Up::Rewind { session, key, to }, intents);
+                self.rewinding = draft.map(|draft| (key, draft));
+            }
+
+            // The query leaves nothing to choose.
+            None => {}
+        }
+    }
+
+    /// Runs a command chosen in the menu. One that opens no further stage
+    /// closes the menu.
+    fn run(&mut self, command: &'static Command, intents: &mut Vec<Intent>) {
+        let open = self.menus.len();
+
+        match self.argument(command) {
+            Some(stage) => self.menus.push(stage),
+            None => self.act(command.action, intents),
+        }
+
+        if self.menus.len() <= open {
+            self.menus.clear();
+        }
+    }
+
+    /// What was typed for `action`.
+    fn say(&mut self, action: Action, text: String, intents: &mut Vec<Intent>) {
+        let text = Some(text).filter(|text| !text.is_empty());
+
+        match action {
+            Action::Compact => {
+                let compact = |session, key| Up::Compact {
+                    session,
+                    key,
+                    focus: text,
+                };
+                self.keyed(compact, intents);
+            }
+
+            // No name is the name taken away.
+            Action::Name => {
+                let set = |session, key| Up::Set {
+                    session,
+                    key,
+                    name: Some(text.unwrap_or_default()),
+                    effort: None,
+                };
+                self.keyed(set, intents);
+            }
+
+            Action::Explain => self.answer(Approval::Deny, text, intents),
+
+            _ => {}
+        }
+    }
+
+    /// Sends what `up` makes under the next key, and says which it was.
+    fn keyed(&mut self, up: impl FnOnce(String, u64) -> Up, intents: &mut Vec<Intent>) -> u64 {
+        self.key += 1;
+        intents.push(Intent::Send(up(self.session.clone(), self.key)));
+
+        self.key
+    }
+}
+
+/// The one stage between a point and going back to it.
+fn confirm(to: Seq, draft: Option<String>) -> Stage {
+    let (name, about) = match draft {
+        Some(_) => (
+            "back to before this prompt",
+            "it returns to the draft, and what came after leaves the context",
+        ),
+        None => ("back to here", "what came after leaves the context"),
+    };
+    let sure = Choice::Point {
+        to,
+        draft,
+        sure: true,
+    };
+
+    listed("rewind", vec![item(name, about, String::new(), sure)])
+}
+
+/// Every prompt the model got, in the order of the history.
+fn prompts(nodes: &[Node], items: &mut Vec<Item<Choice>>) {
+    for node in nodes {
+        if let Kind::User(said) = &node.kind
+            && let Some(text) = &said.content
+            && let Some(to) = node.id.seq.checked_sub(1)
+        {
+            let point = Choice::Point {
+                to,
+                draft: Some(text.clone()),
+                sure: false,
+            };
+            items.push(item(text, "", String::new(), point));
+        }
+
+        prompts(&node.children, items);
+    }
+}
+
+fn find(nodes: &[Node], id: Id) -> Option<&Node> {
+    nodes.iter().find_map(|node| match node.id == id {
+        true => Some(node),
+        false => find(&node.children, id),
+    })
+}
+
+/// The last record a node or anything under it was made from.
+fn last(node: &Node) -> Seq {
+    let under = node.children.iter().map(last);
+
+    under.fold(node.id.seq, Seq::max)
+}
