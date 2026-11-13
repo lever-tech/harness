@@ -2,13 +2,13 @@
 use super::{Effect, Machine, Now, Stage};
 use crate::record::{Edit, EditKind, Entry, Outcome, Record};
 use lh_core::{
-    compaction::{CHECKPOINT, Policy, estimate, overhead},
+    compaction::{Policy, estimate, overhead},
     conversation::{Message, PROMPT_LIMIT, Prompt, Role, TEXT_LIMIT},
     error::{Error, Fact, Result},
     record::Frame,
     text,
 };
-use std::{slice, sync::Arc};
+use std::slice;
 
 const INSTRUCTION: &str = concat!(
     "Summarize the conversation for continuation. Preserve the user's goal, ",
@@ -303,20 +303,6 @@ impl Machine {
             self.step(now)
         }
     }
-}
-
-/// Adds continuation intent only to outgoing checkpoints, leaving stored text
-/// and all ordinary messages untouched.
-pub(super) fn frame_checkpoint(message: Arc<Message>) -> Arc<Message> {
-    if message.prompt != Some(Prompt::Checkpoint) {
-        return message;
-    }
-
-    let mut framed = (*message).clone();
-    let summary = framed.content.as_deref().unwrap_or_default();
-    framed.content = Some(format!("{CHECKPOINT}\n\n{summary}"));
-
-    Arc::new(framed)
 }
 
 /// Tells the caller how to make progress without sending oversized context.

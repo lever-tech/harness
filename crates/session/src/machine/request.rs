@@ -1,8 +1,7 @@
 //! One model call: a request, the reply that streams back, and the retries
 //! of a transient failure inside the budget.
 use super::{
-    Delta, Effect, Exchange, Live, Machine, Now, Purpose, Request, Sent, Stage,
-    compact::{frame_checkpoint, paused},
+    Delta, Effect, Exchange, Live, Machine, Now, Purpose, Request, Sent, Stage, compact::paused,
 };
 use crate::{
     record::{Outcome, Record},
@@ -70,9 +69,6 @@ impl Machine {
                 (frame, messages)
             }
         };
-
-        let framed = messages.into_iter().map(frame_checkpoint);
-        let messages = framed.collect();
 
         self.requests += 1;
         let id = self.requests;
