@@ -18,39 +18,16 @@ use crate::{
     digest::{Digest, hex},
     error::{Error, Result},
     media::Urls,
+    model::{CacheTtl, Effort, ModelResult, Replaced, Wire},
     sse::Event,
-    usage::{Speed, Usage},
+    usage::Usage,
 };
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{borrow::Cow, io::BufRead};
 
 /// Bytes one model request body may take.
 pub const BODY_LIMIT: usize = 512 * 1024 * 1024;
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum Wire {
-    #[default]
-    ChatCompletions,
-    OpenaiResponses,
-    AnthropicMessages,
-}
-impl Wire {
-    /// Every wire, in the order a picker offers them.
-    pub const ALL: [Self; 3] = [
-        Self::ChatCompletions,
-        Self::OpenaiResponses,
-        Self::AnthropicMessages,
-    ];
-    /// Efforts the wire takes: Claude has no `none` or `minimal`.
-    pub fn efforts(self) -> &'static [Effort] {
-        match self {
-            Self::AnthropicMessages => &Effort::ANTHROPIC,
-            _ => &Effort::ALL,
-        }
-    }
-}
 /// A Claude content block that is thinking, whole or redacted.
 pub(crate) fn thinking(block: &Value) -> bool {
     matches!(
@@ -74,78 +51,6 @@ impl Reasoning {
         match self {
             Self::Text => "reasoning",
             Self::Content => "reasoning_content",
-        }
-    }
-}
-
-/// How long Claude keeps a cached prefix.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-pub enum CacheTtl {
-    #[serde(rename = "5m")]
-    FiveMinutes,
-    #[default]
-    #[serde(rename = "1h")]
-    OneHour,
-}
-
-/// Reasoning effort sent to the provider. `Default` is explicit: the parameter
-/// is omitted, as an absent profile default does. `Disabled` is the wire's
-/// explicit `none`; models with mandatory reasoning reject it.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum Effort {
-    #[serde(rename = "default")]
-    Default,
-    #[serde(rename = "none")]
-    Disabled,
-    Minimal,
-    Low,
-    Medium,
-    High,
-    #[serde(rename = "xhigh")]
-    XHigh,
-    Max,
-}
-impl Effort {
-    /// The OpenAI-compatible vocabulary, in picker order.
-    pub const ALL: [Self; 8] = [
-        Self::Default,
-        Self::Disabled,
-        Self::Minimal,
-        Self::Low,
-        Self::Medium,
-        Self::High,
-        Self::XHigh,
-        Self::Max,
-    ];
-    /// Claude's vocabulary, in picker order.
-    pub(crate) const ANTHROPIC: [Self; 6] = [
-        Self::Default,
-        Self::Low,
-        Self::Medium,
-        Self::High,
-        Self::XHigh,
-        Self::Max,
-    ];
-    pub fn parse(value: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|effort| effort.label() == value)
-    }
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Default => "default",
-            Self::Disabled => "none",
-            Self::Minimal => "minimal",
-            Self::Low => "low",
-            Self::Medium => "medium",
-            Self::High => "high",
-            Self::XHigh => "xhigh",
-            Self::Max => "max",
-        }
-    }
-    pub(crate) fn wire(self) -> Option<&'static str> {
-        match self {
-            Self::Default => None,
-            other => Some(other.label()),
         }
     }
 }
@@ -402,17 +307,6 @@ pub(crate) fn summary(replay: &Replay) -> Option<String> {
     }
 }
 
-#[derive(Debug)]
-pub struct ModelResult {
-    pub message: Message,
-    pub usage: Option<Usage>,
-    /// What the server timed; the turn adds what it measured.
-    pub speed: Speed,
-    pub replaced: Replaced,
-}
-/// Calls whose arguments `conversation::repair` replaced: ID, and why.
-pub(crate) type Replaced = Vec<(String, String)>;
-
 /// What a model stream means, one event at a time.
 pub trait Decode {
     /// Bytes in the largest event.
@@ -483,7 +377,14 @@ pub(crate) fn feed<D: Decode>(decoder: &mut D, input: &[u8], width: usize) -> Re
 
 #[cfg(test)]
 mod tests {
-    include!("wire/tests_0.rs");
+    use super::*;
+
+    #[test]
+    fn a_replys_reasoning_goes_in_the_field_its_backend_reads() {
+        assert_eq!(Reasoning::default(), Reasoning::Text);
+        assert_eq!(Reasoning::Text.field(), "reasoning");
+        assert_eq!(Reasoning::Content.field(), "reasoning_content");
+    }
 }
 
 #[cfg(test)]

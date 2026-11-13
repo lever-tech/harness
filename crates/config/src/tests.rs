@@ -9,8 +9,8 @@ use crate::{
 use lh_core::{
     error::{Error, Result},
     json::Int,
+    model::{CacheTtl, Effort, Wire},
     policy::{Action, Rules, Verdict},
-    wire::{CacheTtl, Effort, Wire},
 };
 use serde_json::{Value, json};
 use std::path::Path;

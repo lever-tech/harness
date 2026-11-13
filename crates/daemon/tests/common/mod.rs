@@ -6,10 +6,10 @@ use lh_core::{
     argv::Argv,
     conversation::{Message, Role},
     error::Result,
+    model::ModelResult,
     record::{InputOrigin, Settings},
     time::{Moment, Wall},
     usage::Speed,
-    wire::ModelResult,
 };
 use lh_daemon::{
     actor::{self, Actor, Handle, Mail, Watcher, Workers},

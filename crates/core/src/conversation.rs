@@ -4,8 +4,8 @@ use crate::{
     error::{Error, Result},
     json,
     media::{self, Kind, Media},
+    model::Wire,
     text,
-    wire::Wire,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};

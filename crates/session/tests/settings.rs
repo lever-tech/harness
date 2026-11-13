@@ -4,8 +4,8 @@ use common::*;
 use lh_core::{
     argv::{Argv, LAUNCHER_LIMIT},
     conversation::PROMPT_LIMIT,
+    model::{Effort, Wire},
     record::Settings,
-    wire::{Effort, Wire},
 };
 use lh_session::{
     fold::State,

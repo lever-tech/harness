@@ -13,11 +13,11 @@ use lh_core::{
     error::{Error, Fact, Result},
     json::{self, Int},
     media::Kind,
+    model::{CacheTtl, Effort, Wire},
     policy::Policy,
     text,
     url::Url,
     usage::Cost,
-    wire::{CacheTtl, Effort, Wire},
 };
 use serde_json::{Map, Value};
 use std::{

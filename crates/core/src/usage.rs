@@ -2,8 +2,8 @@
 //! estimate. Never a bill.
 use crate::error::{Error, Result};
 use crate::json::Int;
+use crate::model::CacheTtl;
 use crate::record::Attempt;
-use crate::wire::CacheTtl;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 

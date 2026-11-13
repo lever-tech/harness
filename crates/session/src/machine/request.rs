@@ -10,11 +10,11 @@ use crate::{
 use lh_core::{
     conversation::{Message, Role},
     error::{Error, Fact, Result},
+    model::{ModelResult, Wire},
     record::{Attempt, Failure},
     status::{Phase, Retry},
     time::Moment,
     usage::Speed,
-    wire::{ModelResult, Wire},
 };
 use std::sync::Arc;
 
