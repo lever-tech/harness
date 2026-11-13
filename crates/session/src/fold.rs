@@ -6,6 +6,7 @@
 //! A record it refuses changes nothing, so the same function guards the
 //! writer and validates a log read back from disk.
 mod addresses;
+mod names;
 
 use crate::{
     protocol::Glance,
@@ -13,13 +14,17 @@ use crate::{
 };
 use lh_core::{
     argv::Argv,
-    conversation::{Call, Message, PROMPT_LIMIT, Transcript, child_named},
+    conversation::{Call, Message, PROMPT_LIMIT, ToolResult, Transcript, child_named},
     error::{Error, Result},
     input::{PENDING_LIMIT, valid_client},
     record::{Frame, PolicyRecord, Settings, WHY_LIMIT},
     usage::{Usage, UsageTotal},
+    value::Ref,
 };
 use std::{collections::BTreeMap, sync::Arc};
+
+#[allow(clippy::useless_attribute, clippy::pub_use)]
+pub use names::Meaning;
 
 /// The recorded execution addresses a worker needs without reading the log.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -81,6 +86,7 @@ pub struct State {
 
     measured_len: usize,
     addresses: addresses::Index,
+    names: names::Names,
 }
 
 impl Default for State {
@@ -104,6 +110,7 @@ impl Default for State {
             children: BTreeMap::new(),
             measured_len: 0,
             addresses: addresses::Index::default(),
+            names: names::Names::default(),
         }
     }
 }
@@ -161,6 +168,22 @@ impl State {
     /// Execution addresses from this fold, including earlier results in the batch.
     pub fn addresses(&self, call: &str) -> Option<Addresses> {
         self.addresses.get(call)
+    }
+
+    /// What a name a call gives means now (`docs/contract.md`, section 4).
+    pub fn meaning(&self, name: &str) -> Option<Meaning> {
+        self.names.meaning(name)
+    }
+
+    /// The ordinal of a call of the current context: its place among every
+    /// call the session ever made.
+    pub fn ordinal(&self, call: &str) -> Option<usize> {
+        self.names.ordinal(call)
+    }
+
+    /// Every stored name's value as it was after record `seq`.
+    pub fn bindings_at(&self, seq: Seq) -> BTreeMap<String, Ref> {
+        self.names.bindings_at(seq)
     }
 
     pub fn queue(&self) -> &[Accepted] {
@@ -307,7 +330,8 @@ impl State {
             Record::Message { message, input } => {
                 require(self.turn.is_some())?;
                 self.transcript.check(message)?;
-                require(self.addresses.fits(message))?;
+                require(self.addresses.fits(message) && self.names.fits(message))?;
+                require(message.result.as_ref().is_none_or(ToolResult::values_valid))?;
 
                 if let Some(id) = input {
                     let queued = self.queue().iter().any(|input| input.id == *id);
@@ -317,6 +341,10 @@ impl State {
                 self.transcript.commit(message);
                 if let Some(call) = &message.tool_call_id {
                     self.decided.remove(call);
+
+                    if let Some(result) = &message.result {
+                        self.names.result(seq, call, result);
+                    }
                 }
                 self.place(Source::record(seq), seq, Arc::new((**message).clone()));
             }
@@ -347,6 +375,7 @@ impl State {
                 require(self.turn.is_none())?;
                 let slots = self.context_at(*to).ok_or_else(invalid)?;
 
+                self.names.rewound(seq, *to, &slots);
                 self.begin(seq, slots);
             }
 
@@ -378,6 +407,7 @@ impl State {
 
     fn place(&mut self, source: Source, placed: Seq, message: Arc<Message>) {
         self.addresses.message(source, &message);
+        self.names.message(source, &message);
         self.messages.insert(source, message.clone());
 
         let context = self.contexts.last_mut().expect("a context");
@@ -441,6 +471,7 @@ impl State {
         if let Some(frame) = &edit.frame {
             self.frame = Some(frame.clone());
         }
+        self.names.edited(&slots);
         self.begin(seq, slots);
 
         Ok(())

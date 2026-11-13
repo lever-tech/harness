@@ -34,6 +34,7 @@ pub mod tool;
 pub mod trace;
 pub mod url;
 pub mod usage;
+pub mod value;
 pub mod warming;
 pub mod wire;
 

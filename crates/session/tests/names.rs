@@ -1,0 +1,325 @@
+//! What a name means at every point of the log: ordinals, bindings and
+//! attachments, through results, edits and rewinds (`docs/contract.md`, 4).
+use lh_core::{
+    conversation::{Message, Role},
+    media::{Kind as MediaKind, Media},
+    value::Ref,
+};
+use lh_session::{
+    fold::{Meaning, State},
+    record::{Record, VERSION},
+};
+use serde_json::{Value, json};
+
+fn record(value: Value) -> Record {
+    serde_json::from_value(value).unwrap()
+}
+
+fn take(state: &mut State, values: Value) {
+    for value in values.as_array().unwrap() {
+        state.apply(&record(value.clone())).unwrap();
+    }
+}
+
+/// A reference whose digest is `byte` repeated: enough to tell values apart.
+fn value(byte: u8) -> Value {
+    json!({"id": format!("{byte:02x}").repeat(32), "kind": "bytes", "bytes": byte})
+}
+
+fn held(byte: u8) -> Meaning {
+    Meaning::Value(serde_json::from_value::<Ref>(value(byte)).unwrap())
+}
+
+fn started(turn: u64) -> Value {
+    json!({"type": "started", "turn": turn, "at_ms": turn})
+}
+
+fn done(turn: u64) -> Value {
+    json!({"type": "done", "turn": turn, "outcome": "completed",
+           "timing": {"total_ms": 0, "ended_unix_ms": 9, "by_phase": {}}})
+}
+
+fn user(text: &str) -> Value {
+    json!({"type": "message", "message": {"role": "user", "content": text}})
+}
+
+/// A reply whose calls are shell commands named like their IDs.
+fn reply(calls: &[(&str, Option<&str>)]) -> Value {
+    let calls: Vec<Value> = (calls.iter())
+        .map(|(id, store)| {
+            let mut arguments = json!({"command": id});
+            if let Some(store) = store {
+                arguments["store"] = json!(store);
+            }
+
+            json!({"id": id, "type": "function",
+                   "function": {"name": "shell", "arguments": arguments.to_string()}})
+        })
+        .collect();
+
+    json!({"type": "message",
+           "message": {"role": "assistant", "content": "", "tool_calls": calls}})
+}
+
+fn result(call: &str, result: Value) -> Value {
+    json!({"type": "message",
+           "message": {"role": "tool", "tool_call_id": call, "content": "shown", "result": result}})
+}
+
+/// Records 0..=8: one turn whose reply makes three calls.
+fn one_turn() -> State {
+    let mut state = State::default();
+
+    take(
+        &mut state,
+        json!([
+            {"type": "session", "version": VERSION, "shell": ["sh", "-c"], "created_ms": 1},
+            {"type": "frame", "endpoint": "https://example.test/v1", "wire": "chat_completions",
+             "model": "m", "effort": null, "max_tokens": null, "instructions": "be brief",
+             "tools": [], "extra_body": null, "cache_ttl": null},
+            started(1),
+            user("go"),
+            reply(&[("a", Some("x")), ("b", Some("y")), ("c", None)]),
+            result("a", json!({"status": "exited", "exit_code": 0, "value": value(1), "bound": "x",
+                               "parts": [{"name": "stderr", "value": value(2)}]})),
+            result("b", json!({"status": "failed", "error": "SpawnFailed"})),
+            result("c", json!({"status": "exited", "exit_code": 1, "value": value(3)})),
+            done(1),
+        ]),
+    );
+
+    state
+}
+
+#[test]
+fn a_number_is_a_calls_value_and_a_stored_name_is_what_a_result_bound() {
+    let state = one_turn();
+
+    assert_eq!(state.ordinal("a"), Some(0));
+    assert_eq!(state.ordinal("c"), Some(2));
+    assert_eq!(state.ordinal("z"), None);
+
+    assert_eq!(state.meaning("0"), Some(held(1)));
+    assert_eq!(state.meaning("0/stderr"), Some(held(2)));
+    assert_eq!(state.meaning("2"), Some(held(3)));
+    assert_eq!(state.meaning("x"), Some(held(1)));
+
+    // A call that produced nothing means nothing, and binds nothing.
+    assert_eq!(state.meaning("1"), None);
+    assert_eq!(state.meaning("y"), None);
+
+    // Nor does a number written another way, a part a result lacks, or a
+    // call that was never made.
+    assert_eq!(state.meaning("00"), None);
+    assert_eq!(state.meaning("0/stdout"), None);
+    assert_eq!(state.meaning("1/stderr"), None);
+    assert_eq!(state.meaning("3"), None);
+    assert_eq!(state.meaning("never"), None);
+
+    // A mount is recognised by its spelling; the host says what it holds.
+    assert_eq!(state.meaning("docs/a.md"), Some(Meaning::Mounted));
+}
+
+#[test]
+fn a_binding_outlives_the_context_and_a_rewind_restores_its_destinations() {
+    let mut state = one_turn();
+
+    // Records 9..=13: a second turn stores `x` again.
+    take(
+        &mut state,
+        json!([
+            started(2),
+            user("again"),
+            reply(&[("d", Some("x"))]),
+            result(
+                "d",
+                json!({"status": "exited", "exit_code": 0, "value": value(4), "bound": "x"})
+            ),
+            done(2),
+        ]),
+    );
+    assert_eq!(state.meaning("x"), Some(held(4)));
+    assert_eq!(state.bindings_at(4).len(), 0);
+    assert_eq!(
+        state.bindings_at(8)["x"],
+        serde_json::from_value(value(1)).unwrap()
+    );
+    assert_eq!(
+        state.bindings_at(12)["x"],
+        serde_json::from_value(value(4)).unwrap()
+    );
+
+    // Record 14: a compaction drops every call from the context. The names
+    // mean what they meant.
+    take(
+        &mut state,
+        json!([{"type": "edit", "kind": "compaction",
+                "entries": [{"role": "user", "content": "summary"}]}]),
+    );
+    assert_eq!(state.ordinal("a"), None);
+    assert_eq!(state.meaning("x"), Some(held(4)));
+    assert_eq!(state.meaning("0"), Some(held(1)));
+    assert_eq!(state.meaning("0/stderr"), Some(held(2)));
+
+    // Record 15: back to the end of the first turn. `x` is the first turn's;
+    // the abandoned call keeps its number and its value.
+    take(&mut state, json!([{"type": "rewind", "to": 8}]));
+    assert_eq!(state.meaning("x"), Some(held(1)));
+    assert_eq!(state.meaning("3"), Some(held(4)));
+    assert_eq!(state.ordinal("a"), Some(0));
+
+    // Records 16..=20: a new line of work. Its call takes the next ordinal,
+    // never the abandoned one's.
+    take(
+        &mut state,
+        json!([
+            started(3),
+            user("another way"),
+            reply(&[("e", Some("x"))]),
+            result(
+                "e",
+                json!({"status": "exited", "exit_code": 0, "value": value(5), "bound": "x"})
+            ),
+            done(3),
+        ]),
+    );
+    assert_eq!(state.ordinal("e"), Some(4));
+    assert_eq!(state.meaning("x"), Some(held(5)));
+
+    // Record 21: forward to the abandoned line, then record 22: back again.
+    take(&mut state, json!([{"type": "rewind", "to": 13}]));
+    assert_eq!(state.meaning("x"), Some(held(4)));
+
+    take(&mut state, json!([{"type": "rewind", "to": 20}]));
+    assert_eq!(state.meaning("x"), Some(held(5)));
+
+    // The history answers for any record, across every rewind.
+    let at = |seq| state.bindings_at(seq).get("x").cloned().map(Meaning::Value);
+    assert_eq!(at(3), None);
+    assert_eq!(at(5), Some(held(1)));
+    assert_eq!(at(13), Some(held(4)));
+    assert_eq!(at(15), Some(held(1)));
+    assert_eq!(at(18), Some(held(1)));
+    assert_eq!(at(19), Some(held(5)));
+    assert_eq!(at(21), Some(held(4)));
+    assert_eq!(at(22), Some(held(5)));
+}
+
+#[test]
+fn a_replayed_log_means_what_the_live_one_did() {
+    let mut live = State::default();
+    let mut log = Vec::new();
+
+    let lines = json!([
+        {"type": "session", "version": VERSION, "shell": ["sh", "-c"], "created_ms": 1},
+        {"type": "frame", "endpoint": "https://example.test/v1", "wire": "chat_completions",
+         "model": "m", "effort": null, "max_tokens": null, "instructions": "be brief",
+         "tools": [], "extra_body": null, "cache_ttl": null},
+        started(1),
+        user("go"),
+        reply(&[("a", Some("x"))]),
+        result("a", json!({"status": "exited", "exit_code": 0, "value": value(1), "bound": "x"})),
+        done(1),
+        started(2),
+        user("again"),
+        reply(&[("b", Some("x"))]),
+        result("b", json!({"status": "exited", "exit_code": 0, "value": value(2), "bound": "x"})),
+        done(2),
+        {"type": "rewind", "to": 6},
+    ]);
+
+    for line in lines.as_array().unwrap() {
+        let record = record(line.clone());
+        live.apply(&record).unwrap();
+        log.push(record);
+    }
+
+    let replayed = State::replay(&log).unwrap();
+
+    for name in ["0", "1", "x"] {
+        assert_eq!(replayed.meaning(name), live.meaning(name));
+    }
+    assert_eq!(replayed.meaning("x"), Some(held(1)));
+    assert_eq!(replayed.bindings_at(11), live.bindings_at(11));
+}
+
+#[test]
+fn a_result_that_names_values_wrongly_is_refused_and_changes_nothing() {
+    let mut state = State::default();
+
+    take(
+        &mut state,
+        json!([
+            {"type": "session", "version": VERSION, "shell": ["sh", "-c"], "created_ms": 1},
+            {"type": "frame", "endpoint": "https://example.test/v1", "wire": "chat_completions",
+             "model": "m", "effort": null, "max_tokens": null, "instructions": "be brief",
+             "tools": [], "extra_body": null, "cache_ttl": null},
+            started(1),
+            user("go"),
+            reply(&[("a", Some("x"))]),
+        ]),
+    );
+
+    let refused = |state: &mut State, wrong: Value| {
+        assert!(state.apply(&record(result("a", wrong))).is_err());
+        assert_eq!(state.meaning("0"), None);
+        assert_eq!(state.meaning("x"), None);
+    };
+
+    // A name without a value to bind.
+    refused(&mut state, json!({"status": "failed", "bound": "x"}));
+
+    // A name `store` could not have given.
+    refused(
+        &mut state,
+        json!({"status": "exited", "value": value(1), "bound": "7"}),
+    );
+
+    // A value larger than a value may be.
+    let mut large = value(1);
+    large["bytes"] = json!(16 * 1024 * 1024 + 1);
+    refused(&mut state, json!({"status": "exited", "value": large}));
+
+    // The same part twice.
+    let part = json!({"name": "stderr", "value": value(2)});
+    refused(
+        &mut state,
+        json!({"status": "exited", "value": value(1), "parts": [part, part]}),
+    );
+
+    let right = json!({"status": "exited", "value": value(1), "bound": "x"});
+    state.apply(&record(result("a", right))).unwrap();
+    assert_eq!(state.meaning("x"), Some(held(1)));
+}
+
+#[test]
+fn an_attachment_is_named_by_the_context_and_a_stored_name_comes_first() {
+    let mut state = one_turn();
+
+    let mut message = Message::text(Role::User, "look".into());
+    message.files.push(Media {
+        kind: MediaKind::Png,
+        bytes: 9,
+        width: 1,
+        height: 1,
+        sha256: "ab".repeat(32),
+        name: Some("x".into()),
+    });
+    message.files.push(Media {
+        name: Some("shot.png".into()),
+        sha256: "cd".repeat(32),
+        ..message.files[0].clone()
+    });
+
+    state.apply(&record(started(2))).unwrap();
+    state
+        .apply(&Record::Message {
+            message: Box::new(message),
+            input: None,
+        })
+        .unwrap();
+
+    let file = format!("media-{}.png", "cd".repeat(32));
+    assert_eq!(state.meaning("shot.png"), Some(Meaning::Attachment(file)));
+    assert_eq!(state.meaning("x"), Some(held(1)));
+}
