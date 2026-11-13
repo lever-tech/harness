@@ -492,6 +492,8 @@ impl App {
                 self.tell(format!("no new session: {error}"));
             }
 
+            Down::Profiles { profiles, .. } => self.offer(profiles),
+
             Down::Failed { tag, error } => {
                 for view in self.views() {
                     view.settle(tag);

@@ -57,6 +57,12 @@ pub const CHILDREN: &str = "0000000000000001";
 pub trait Host {
     /// Starts a session on a thread of its own.
     fn start(&mut self, start: Start<'_>) -> Result<Handle>;
+
+    /// The profiles a person can start a session of, the default first.
+    /// A host that knows one kind of session names none.
+    fn profiles(&self) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
 }
 
 /// A session to start.
@@ -100,6 +106,8 @@ pub enum Post {
         directory: Option<PathBuf>,
         reply: Sink<Result<String>>,
     },
+    /// Which profiles a new session can be of.
+    Profiles(Sink<Result<Vec<String>>>),
     /// A session's actor says how it stands. `life` is which start of the
     /// session speaks; 0 is a session nobody owns, read from its log.
     Report {
@@ -284,6 +292,10 @@ impl<H: Host> Registry<H> {
                 mut reply,
             } => {
                 let _ = reply.send(self.create(id, profile, tree, directory));
+            }
+
+            Post::Profiles(mut reply) => {
+                let _ = reply.send(self.host.profiles());
             }
 
             Post::Report { id, life, report } => self.report(&id, life, *report),

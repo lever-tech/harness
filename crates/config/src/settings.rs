@@ -218,6 +218,20 @@ impl Config {
         Ok(tree.profiles()?.into_iter().map(|(name, _)| name).collect())
     }
 
+    /// The listed names as a person is offered them: the profile taken
+    /// when none is named comes first, if the file has such a one.
+    pub fn offered(tree: &Tree) -> Result<Vec<String>> {
+        let mut names = Self::names(tree)?;
+        let default = crate::read::select(tree, None).ok().map(|(name, _)| name);
+
+        if let Some(at) = default.and_then(|default| names.iter().position(|name| *name == default))
+        {
+            names[..=at].rotate_right(1);
+        }
+
+        Ok(names)
+    }
+
     pub fn validate(&self) -> Result<()> {
         let profile = &self.profile;
         profile.validate()?;

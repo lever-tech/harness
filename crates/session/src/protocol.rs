@@ -22,7 +22,7 @@ use std::{collections::VecDeque, sync::Arc};
 
 /// The version of what goes over a connection: `Up`, `Down` and all they
 /// hold. Owner and client must agree on it.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 /// What a client sends up to the owner of the sessions, over one
 /// connection. Nothing is answered unless it says so: what a client asked
@@ -56,6 +56,11 @@ pub enum Up {
         /// Every call is allowed and no rule is consulted in the whole tree.
         #[serde(default)]
         auto: bool,
+    },
+    /// Which profiles a new session can be of. `Profiles` or `Failed`
+    /// answers by `tag`.
+    Profiles {
+        tag: u64,
     },
     /// Follow a session from its head on.
     Subscribe {
@@ -142,6 +147,13 @@ pub enum Down {
     Created {
         tag: u64,
         session: String,
+    },
+    /// The profiles the owner's configuration lists, as it is now. The
+    /// first is the one a session without a named profile gets, if there
+    /// is such a one; the rest are in the order they are written in.
+    Profiles {
+        tag: u64,
+        profiles: Vec<String>,
     },
     /// What was asked with `tag` could not be done.
     Failed {

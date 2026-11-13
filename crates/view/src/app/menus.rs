@@ -30,6 +30,8 @@ pub(super) enum Choice {
     Run(&'static Command),
     Effort(Effort),
     Session(String),
+    /// A new session of this profile.
+    Profile(String),
     /// Go back to the context after record `to`. `draft` is the prompt that
     /// stood right after it, which comes back to be sent again. Nothing
     /// that loses work is one key away: only a point the person is `sure`
@@ -209,14 +211,18 @@ impl App {
             return;
         };
 
-        if let Some(action) = stage.text {
+        // Where text is asked for, what is listed and chosen goes first:
+        // the text is the choice only when it names nothing listed.
+        let chosen = stage.menu.chosen().cloned();
+
+        if let (Some(action), None) = (stage.text, &chosen) {
             let text = stage.menu.query().trim().to_owned();
 
             self.menus.clear();
             return self.say(action, text, intents);
         }
 
-        match stage.menu.chosen().cloned() {
+        match chosen {
             Some(Choice::Run(command)) => self.run(command, intents),
 
             Some(Choice::Effort(effort)) => {
@@ -232,6 +238,11 @@ impl App {
             }
 
             Some(Choice::Session(session)) => self.show(&session),
+
+            Some(Choice::Profile(profile)) => {
+                self.menus.clear();
+                self.create(profile, intents);
+            }
 
             Some(Choice::Point {
                 to,
@@ -265,9 +276,35 @@ impl App {
             None => self.act(command.action, intents),
         }
 
+        // The owner knows which profiles there are. Until it has said, and
+        // for one it does not list, the profile is what is typed.
+        if command.action == Action::New {
+            self.tag += 1;
+            intents.push(Intent::Send(Up::Profiles { tag: self.tag }));
+        }
+
         if self.menus.len() <= open {
             self.menus.clear();
         }
+    }
+
+    /// The owner's profiles have come: the stage that asks for one lists
+    /// them, under what was typed meanwhile.
+    pub(super) fn offer(&mut self, profiles: Vec<String>) {
+        let asks = |stage: &&mut Stage| stage.text == Some(Action::New);
+        let Some(stage) = self.menus.iter_mut().find(asks) else {
+            return;
+        };
+
+        let items = profiles
+            .into_iter()
+            .map(|name| item(&name, "", String::new(), Choice::Profile(name.clone())))
+            .collect();
+
+        stage.menu.relist(
+            items,
+            |a, b| matches!((a, b), (Choice::Profile(a), Choice::Profile(b)) if a == b),
+        );
     }
 
     /// What was typed for `action`.

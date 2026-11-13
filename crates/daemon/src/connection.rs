@@ -140,6 +140,19 @@ impl Connection {
                     reply,
                 });
             }
+            Up::Profiles { tag } => {
+                let output = self.output.clone();
+                let reply = Sink::new(move |result: lh_core::error::Result<Vec<String>>| {
+                    output.send(match result {
+                        Ok(profiles) => Down::Profiles { tag, profiles },
+                        Err(error) => Down::Failed {
+                            tag,
+                            error: error.report(false),
+                        },
+                    })
+                });
+                self.post(Post::Profiles(reply));
+            }
             Up::Subscribe { session } => {
                 if let Some(previous) = self.subscriptions.remove(&session) {
                     previous.store(false, Ordering::Release);
