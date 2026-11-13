@@ -661,6 +661,4 @@ fn clipboard_output_is_base64_wrapped_in_one_osc_52_sequence() {
     assert_eq!(pty.output(), "\x1b]52;c;Zm9vChsH\x1b\\");
     terminal.copy("界").unwrap();
     assert_eq!(pty.output(), "\x1b]52;c;55WM\x1b\\");
-    assert!(terminal.copy(&"x".repeat(COPY_LIMIT + 1)).is_err());
-    assert!(pty.output().is_empty());
 }

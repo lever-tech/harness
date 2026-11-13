@@ -33,9 +33,6 @@ const ESC_WAIT: Duration = Duration::from_millis(30);
 const WRITE_WAIT: Duration = Duration::from_secs(1);
 const MAX_BATCH: usize = 256;
 
-/// The largest clipboard payload accepted from a surface.
-const COPY_LIMIT: usize = 100_000;
-
 /// An occurrence at the tty boundary, never an application action.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Input {
@@ -262,13 +259,10 @@ impl Terminal {
         Ok(())
     }
 
-    /// Sends bounded UTF-8 text to the clipboard with OSC 52 and base64 encoding.
+    /// Sends UTF-8 text to the clipboard with OSC 52 and base64 encoding.
     pub fn copy(&mut self, text: &str) -> Result<()> {
         if !self.active {
             return Err(Error::new("TerminalClosed"));
-        }
-        if text.len() > COPY_LIMIT {
-            return Err(Error::new("TerminalCopyLimit"));
         }
         let encoded = base64::encode(text.as_bytes());
 

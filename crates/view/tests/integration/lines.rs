@@ -525,3 +525,6 @@ fn session_screen() {
         ]
     );
 }
+
+/// Clipboard sources stay independent of display formatting.
+mod source;
