@@ -1,5 +1,6 @@
-//! Per-tool planning supplies the shared batch, policy and execution paths.
-use super::{AddressedCall, AgentCall, Machine, McpCall, ToolRequest};
+//! The planners: what each tool's call asks for, in the terms the shared
+//! steps of `call.rs` need. Nothing here reads a file or runs anything.
+use super::{AgentCall, Machine, McpCall, ToolRequest};
 use crate::record::Record;
 use lh_core::{
     argv::Argv,
@@ -7,19 +8,26 @@ use lh_core::{
     error::Result,
     record::{Dispatch, McpRecord},
     tool::ShellCall,
+    value::Load,
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, sync::Arc};
+use std::sync::Arc;
 
 impl ToolRequest {
-    /// Freezes the fold's addresses for any tool, without paging the log.
-    pub fn addressed(self, state: &crate::fold::State) -> Option<AddressedCall> {
-        let addresses = state.addresses(self.call())?;
+    /// Every input the call names, as the slot of its target it fills and
+    /// the name to resolve: a command's stdin, an MCP tool's arguments, what
+    /// is added to a child's prompt.
+    pub(super) fn loads(&self) -> Vec<(&'static str, &str)> {
+        let load = match self {
+            Self::Shell(call) => call.load.as_deref().map(|name| ("stdin", name)),
+            Self::Mcp(call) => (call.arguments.load.as_deref()).map(|name| ("arguments", name)),
+            Self::Agent(call) => match &call.arguments.action {
+                AgentAction::Send { load, .. } => load.as_deref().map(|name| ("prompt", name)),
+                AgentAction::Wait { .. } | AgentAction::Stop { .. } => None,
+            },
+        };
 
-        Some(AddressedCall {
-            request: self,
-            addresses,
-        })
+        load.into_iter().collect()
     }
 
     /// Correlates a worker result with its outstanding call.
@@ -89,13 +97,16 @@ impl ToolRequest {
         }
     }
 
-    /// Carries the tool-specific facts a policy program saw in the old spine.
+    /// What a policy program reads about the call. Each load is there as it
+    /// was frozen: slot, name, and the value's id, kind and size. The host
+    /// adds the path of each value's object file.
     pub(super) fn policy_input(
         &self,
         tool: &str,
         text: &str,
         profile: &str,
         shell: &Argv,
+        loads: &[Load],
     ) -> Value {
         let mut input = json!({
             "tool": tool,
@@ -104,21 +115,18 @@ impl ToolRequest {
             "shell": shell.words(),
         });
 
+        if !loads.is_empty() {
+            input["loads"] = json!(loads);
+        }
+
         match self {
-            Self::Shell(call) => {
-                if let Some(load) = &call.load {
-                    input["load"] = json!(load);
-                }
-            }
+            Self::Shell(_) => {}
             Self::Mcp(call) => {
                 let args = &call.arguments;
 
-                match &args.load {
-                    Some(load) => input["load"] = json!(load),
-                    None => {
-                        let arguments = args.arguments.clone().unwrap_or_default();
-                        input["arguments"] = json!(arguments);
-                    }
+                if args.load.is_none() {
+                    let arguments = args.arguments.clone().unwrap_or_default();
+                    input["arguments"] = json!(arguments);
                 }
             }
             Self::Agent(call) => {
@@ -160,13 +168,10 @@ impl ToolRequest {
 }
 
 impl Machine {
-    /// Parses only offered tools and resolves profiles from history or earlier
-    /// sends in this batch, before any policy program or worker can act.
-    pub(super) fn prepare(
-        &self,
-        call: &Call,
-        children: &mut BTreeMap<String, String>,
-    ) -> std::result::Result<ToolRequest, String> {
+    /// Plans a call against the log as it stands when the call is taken:
+    /// only offered tools parse, and a child is known from its first send,
+    /// also one made earlier in the same reply.
+    pub(super) fn prepare(&self, call: &Call) -> std::result::Result<ToolRequest, String> {
         let tool = call.tool(self.config.view, self.config.mcp, self.config.agents)?;
 
         match tool {
@@ -200,24 +205,41 @@ impl Machine {
                 arguments: Arc::new(arguments),
             })),
             Tool::Agent(mut arguments) => {
-                if let AgentAction::Send { name, profile, .. } = &mut arguments.action {
-                    let recorded = self.state.child(name);
-                    let established = recorded.or_else(|| children.get(name).map(String::as_str));
-                    let resolved = Self::child_profile(name, profile.as_deref(), established)?;
+                match &mut arguments.action {
+                    AgentAction::Send { name, profile, .. } => {
+                        let known = self.state.child(name);
+                        let resolved = Self::child_profile(name, profile.as_deref(), known)?;
 
-                    let mut known = self.state.children().keys().chain(children.keys());
-                    let collision =
-                        known.find(|known| *known != name && known.eq_ignore_ascii_case(name));
+                        let mut names = self.state.children().keys();
+                        let collision =
+                            names.find(|known| *known != name && known.eq_ignore_ascii_case(name));
 
-                    if let Some(known) = collision {
-                        return Err(format!(
-                            "{name} differs only in case from {known}: use {known}, or another name"
-                        ));
+                        if let Some(known) = collision {
+                            return Err(format!(
+                                "{name} differs only in case from {known}: use {known}, \
+                                 or another name"
+                            ));
+                        }
+
+                        *profile = Some(resolved);
                     }
+                    AgentAction::Wait { names, .. } => {
+                        if self.state.children().is_empty() {
+                            return Err(
+                                "no child has been started: there is nothing to wait for".into()
+                            );
+                        }
 
-                    let planned = children.entry(name.clone());
-                    planned.or_insert_with(|| resolved.clone());
-                    *profile = Some(resolved);
+                        for name in names.iter() {
+                            self.known_child(name)?;
+                        }
+
+                        if names.is_empty() {
+                            let known = self.state.children().keys();
+                            *names = known.cloned().collect();
+                        }
+                    }
+                    AgentAction::Stop { name } => self.known_child(name)?,
                 }
 
                 Ok(ToolRequest::Agent(AgentCall {
@@ -244,68 +266,32 @@ impl Machine {
         }
     }
 
-    /// Resolves child names against earlier effects and makes every send durable
-    /// before it leaves the machine; invalid readiness is a tool result, not a fault.
-    pub(super) fn ready(
-        &mut self,
-        request: &mut ToolRequest,
-    ) -> Result<std::result::Result<(), String>> {
+    /// Makes a send a fact of the log before it leaves the machine: the
+    /// child and its profile, and the identity the child's prompt carries.
+    pub(super) fn send(&mut self, request: &mut ToolRequest) -> Result<()> {
         let ToolRequest::Agent(call) = request else {
-            return Ok(Ok(()));
+            return Ok(());
+        };
+        let AgentAction::Send { name, profile, .. } = &call.arguments.action else {
+            return Ok(());
         };
 
-        match &mut call.arguments.action {
-            AgentAction::Send { name, profile, .. } => {
-                let given = profile.as_deref();
-                let known = self.state.child(name);
-                let resolved = Self::child_profile(name, given, known);
-                let profile = match resolved {
-                    Ok(profile) => profile,
-                    Err(why) => return Ok(Err(why)),
-                };
+        let turn = self.state.turn().expect("a call has a turn");
+        let dispatch = Dispatch {
+            turn: turn.number,
+            tool_call_id: call.tool_call_id.clone(),
+            // This is a record ordinal now; the field is renamed at cutover.
+            parent_bytes: self.state.next(),
+        };
 
-                let turn = self.state.turn().expect("a call has a turn");
-                let dispatch = Dispatch {
-                    turn: turn.number,
-                    tool_call_id: call.tool_call_id.clone(),
-                    // This is a record ordinal now; the field is renamed at cutover.
-                    parent_bytes: self.state.next(),
-                };
+        self.append(Record::Child {
+            name: name.clone(),
+            profile: profile.clone().expect("a planned send has a profile"),
+            dispatch: Some(dispatch.clone()),
+        })?;
 
-                self.append(Record::Child {
-                    name: name.clone(),
-                    profile,
-                    dispatch: Some(dispatch.clone()),
-                })?;
-
-                call.dispatch = Some(dispatch);
-            }
-            AgentAction::Wait { names, .. } => {
-                if self.state.children().is_empty() {
-                    return Ok(Err(
-                        "no child has been started: there is nothing to wait for".into(),
-                    ));
-                }
-
-                for name in names.iter() {
-                    if let Err(why) = self.known_child(name) {
-                        return Ok(Err(why));
-                    }
-                }
-
-                if names.is_empty() {
-                    let known = self.state.children().keys();
-                    *names = known.cloned().collect();
-                }
-            }
-            AgentAction::Stop { name } => {
-                if let Err(why) = self.known_child(name) {
-                    return Ok(Err(why));
-                }
-            }
-        }
-
-        Ok(Ok(()))
+        call.dispatch = Some(dispatch);
+        Ok(())
     }
 
     /// Explains an unknown child using the names the parent actually knows.

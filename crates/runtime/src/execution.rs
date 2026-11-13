@@ -1206,6 +1206,7 @@ mod tests {
                 rule: Some(1),
                 why: None,
                 approval: None,
+                loads: Vec::new(),
             }),
             Record::Edit {
                 kind: lh_core::record::EditKind::Manual,

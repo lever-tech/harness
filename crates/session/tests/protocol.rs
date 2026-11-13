@@ -125,6 +125,7 @@ fn every_message_down_reads_back_as_it_was() {
         Event::Live(Live::Asked {
             call: "call-1".into(),
             why: "rm".into(),
+            loads: Vec::new(),
         }),
         Event::Status(None),
         Event::Status(Some(status)),
@@ -203,6 +204,10 @@ fn every_message_down_reads_back_as_it_was() {
         json!({"type": "live", "data": {"type": "dropped"}})
     );
     assert_eq!(
+        written[11]["event"],
+        json!({"type": "live", "data": {"type": "asked", "data": {"call": "call-1", "why": "rm"}}})
+    );
+    assert_eq!(
         written[12]["event"],
         json!({"type": "status", "data": null})
     );
@@ -210,4 +215,28 @@ fn every_message_down_reads_back_as_it_was() {
         written[15]["event"],
         json!({"type": "fault", "data": "IoError"})
     );
+}
+
+#[test]
+fn a_live_question_keeps_its_frozen_loads() {
+    let loads = vec![
+        serde_json::from_value(json!({
+            "slot": "stdin", "name": "notes",
+            "value": {"id": "ab".repeat(32), "kind": "bytes", "bytes": 1}
+        }))
+        .unwrap(),
+    ];
+    let mut mirror = lh_session::protocol::Mirror::new(4);
+    mirror.apply(Event::Head {
+        next: 0,
+        glance: Box::default(),
+        status: None,
+    });
+    mirror.apply(Event::Live(Live::Asked {
+        call: "c".into(),
+        why: "ask".into(),
+        loads: loads.clone(),
+    }));
+
+    assert_eq!(mirror.question.unwrap().loads, loads);
 }

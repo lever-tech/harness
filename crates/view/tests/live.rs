@@ -114,6 +114,7 @@ fn faults_and_questions() {
     mirror.status = Some(owner);
     mirror.question = Some(Question {
         call: "call-1".into(),
+        loads: Vec::new(),
         why: "outside workspace".into(),
     });
     mirror.fault = Some("DiskFull: cannot write".into());

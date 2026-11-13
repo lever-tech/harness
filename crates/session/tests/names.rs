@@ -17,7 +17,11 @@ fn record(value: Value) -> Record {
 
 fn take(state: &mut State, values: Value) {
     for value in values.as_array().unwrap() {
-        state.apply(&record(value.clone())).unwrap();
+        if let Some(values) = value.as_array() {
+            take(state, json!(values));
+        } else {
+            state.apply(&record(value.clone())).unwrap();
+        }
     }
 }
 
@@ -61,12 +65,20 @@ fn reply(calls: &[(&str, Option<&str>)]) -> Value {
            "message": {"role": "assistant", "content": "", "tool_calls": calls}})
 }
 
+fn allowed(call: &str, outcome: Value) -> Value {
+    json!([allow(call), result(call, outcome)])
+}
+
+fn allow(call: &str) -> Value {
+    json!({"type": "policy", "tool_call_id": call, "decision": "allow", "approval": null})
+}
+
 fn result(call: &str, result: Value) -> Value {
     json!({"type": "message",
            "message": {"role": "tool", "tool_call_id": call, "content": "shown", "result": result}})
 }
 
-/// Records 0..=8: one turn whose reply makes three calls.
+/// Records 0..=11: one turn whose reply makes three calls.
 fn one_turn() -> State {
     let mut state = State::default();
 
@@ -80,10 +92,10 @@ fn one_turn() -> State {
             started(1),
             user("go"),
             reply(&[("a", Some("x")), ("b", Some("y")), ("c", None)]),
-            result("a", json!({"status": "exited", "exit_code": 0, "value": value(1), "bound": "x",
+            allowed("a", json!({"status": "exited", "exit_code": 0, "value": value(1), "bound": "x",
                                "parts": [{"name": "stderr", "value": value(2)}]})),
-            result("b", json!({"status": "failed", "error": "SpawnFailed"})),
-            result("c", json!({"status": "exited", "exit_code": 1, "value": value(3)})),
+            allowed("b", json!({"status": "failed", "error": "SpawnFailed"})),
+            allowed("c", json!({"status": "exited", "exit_code": 1, "value": value(3)})),
             done(1),
         ]),
     );
@@ -124,14 +136,14 @@ fn a_number_is_a_calls_value_and_a_stored_name_is_what_a_result_bound() {
 fn a_binding_outlives_the_context_and_a_rewind_restores_its_destinations() {
     let mut state = one_turn();
 
-    // Records 9..=13: a second turn stores `x` again.
+    // Records 12..=17: a second turn stores `x` again.
     take(
         &mut state,
         json!([
             started(2),
             user("again"),
             reply(&[("d", Some("x"))]),
-            result(
+            allowed(
                 "d",
                 json!({"status": "exited", "exit_code": 0, "value": value(4), "bound": "x"})
             ),
@@ -141,15 +153,15 @@ fn a_binding_outlives_the_context_and_a_rewind_restores_its_destinations() {
     assert_eq!(state.meaning("x"), Some(held(4)));
     assert_eq!(state.bindings_at(4).len(), 0);
     assert_eq!(
-        state.bindings_at(8)["x"],
+        state.bindings_at(11)["x"],
         serde_json::from_value(value(1)).unwrap()
     );
     assert_eq!(
-        state.bindings_at(12)["x"],
+        state.bindings_at(16)["x"],
         serde_json::from_value(value(4)).unwrap()
     );
 
-    // Record 14: a compaction drops every call from the context. The names
+    // Record 18: a compaction drops every call from the context. The names
     // mean what they meant.
     take(
         &mut state,
@@ -161,14 +173,14 @@ fn a_binding_outlives_the_context_and_a_rewind_restores_its_destinations() {
     assert_eq!(state.meaning("0"), Some(held(1)));
     assert_eq!(state.meaning("0/stderr"), Some(held(2)));
 
-    // Record 15: back to the end of the first turn. `x` is the first turn's;
+    // Record 19: back to the end of the first turn. `x` is the first turn's;
     // the abandoned call keeps its number and its value.
-    take(&mut state, json!([{"type": "rewind", "to": 8}]));
+    take(&mut state, json!([{"type": "rewind", "to": 11}]));
     assert_eq!(state.meaning("x"), Some(held(1)));
     assert_eq!(state.meaning("3"), Some(held(4)));
     assert_eq!(state.ordinal("a"), Some(0));
 
-    // Records 16..=20: a new line of work. Its call takes the next ordinal,
+    // Records 20..=25: a new line of work. Its call takes the next ordinal,
     // never the abandoned one's.
     take(
         &mut state,
@@ -176,7 +188,7 @@ fn a_binding_outlives_the_context_and_a_rewind_restores_its_destinations() {
             started(3),
             user("another way"),
             reply(&[("e", Some("x"))]),
-            result(
+            allowed(
                 "e",
                 json!({"status": "exited", "exit_code": 0, "value": value(5), "bound": "x"})
             ),
@@ -186,23 +198,23 @@ fn a_binding_outlives_the_context_and_a_rewind_restores_its_destinations() {
     assert_eq!(state.ordinal("e"), Some(4));
     assert_eq!(state.meaning("x"), Some(held(5)));
 
-    // Record 21: forward to the abandoned line, then record 22: back again.
-    take(&mut state, json!([{"type": "rewind", "to": 13}]));
+    // Record 26: forward to the abandoned line, then record 27: back again.
+    take(&mut state, json!([{"type": "rewind", "to": 17}]));
     assert_eq!(state.meaning("x"), Some(held(4)));
 
-    take(&mut state, json!([{"type": "rewind", "to": 20}]));
+    take(&mut state, json!([{"type": "rewind", "to": 25}]));
     assert_eq!(state.meaning("x"), Some(held(5)));
 
     // The history answers for any record, across every rewind.
     let at = |seq| state.bindings_at(seq).get("x").cloned().map(Meaning::Value);
     assert_eq!(at(3), None);
-    assert_eq!(at(5), Some(held(1)));
-    assert_eq!(at(13), Some(held(4)));
-    assert_eq!(at(15), Some(held(1)));
-    assert_eq!(at(18), Some(held(1)));
-    assert_eq!(at(19), Some(held(5)));
-    assert_eq!(at(21), Some(held(4)));
-    assert_eq!(at(22), Some(held(5)));
+    assert_eq!(at(6), Some(held(1)));
+    assert_eq!(at(17), Some(held(4)));
+    assert_eq!(at(19), Some(held(1)));
+    assert_eq!(at(22), Some(held(1)));
+    assert_eq!(at(24), Some(held(5)));
+    assert_eq!(at(26), Some(held(4)));
+    assert_eq!(at(27), Some(held(5)));
 }
 
 #[test]
@@ -218,20 +230,26 @@ fn a_replayed_log_means_what_the_live_one_did() {
         started(1),
         user("go"),
         reply(&[("a", Some("x"))]),
-        result("a", json!({"status": "exited", "exit_code": 0, "value": value(1), "bound": "x"})),
+        allowed("a", json!({"status": "exited", "exit_code": 0, "value": value(1), "bound": "x"})),
         done(1),
         started(2),
         user("again"),
         reply(&[("b", Some("x"))]),
-        result("b", json!({"status": "exited", "exit_code": 0, "value": value(2), "bound": "x"})),
+        allowed("b", json!({"status": "exited", "exit_code": 0, "value": value(2), "bound": "x"})),
         done(2),
-        {"type": "rewind", "to": 6},
+        {"type": "rewind", "to": 7},
     ]);
 
     for line in lines.as_array().unwrap() {
-        let record = record(line.clone());
-        live.apply(&record).unwrap();
-        log.push(record);
+        let values = line
+            .as_array()
+            .cloned()
+            .unwrap_or_else(|| vec![line.clone()]);
+        for value in values {
+            let record = record(value);
+            live.apply(&record).unwrap();
+            log.push(record);
+        }
     }
 
     let replayed = State::replay(&log).unwrap();
@@ -240,7 +258,7 @@ fn a_replayed_log_means_what_the_live_one_did() {
         assert_eq!(replayed.meaning(name), live.meaning(name));
     }
     assert_eq!(replayed.meaning("x"), Some(held(1)));
-    assert_eq!(replayed.bindings_at(11), live.bindings_at(11));
+    assert_eq!(replayed.bindings_at(13), live.bindings_at(13));
 }
 
 #[test]
@@ -257,6 +275,7 @@ fn a_result_that_names_values_wrongly_is_refused_and_changes_nothing() {
             started(1),
             user("go"),
             reply(&[("a", Some("x"))]),
+            allow("a"),
         ]),
     );
 

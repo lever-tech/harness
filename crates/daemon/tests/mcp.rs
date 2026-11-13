@@ -14,10 +14,7 @@ use lh_host::{
     executor::Variables,
     file::{self, Directory},
 };
-use lh_session::{
-    fold::Addresses,
-    machine::{AddressedCall, Input, McpCall, ToolRequest},
-};
+use lh_session::machine::{Input, Job, McpCall, ToolRequest};
 use lh_testkit::{TempDir, config, mcp_command, tempdir, write};
 use serde_json::{Value, json};
 use std::{
@@ -91,15 +88,31 @@ impl Fixture {
             store: value["store"].as_str().map(str::to_owned),
             timeout: value["timeout"].as_u64().map(|n| n as u32),
         };
-        let call = AddressedCall {
+        let load_name = arguments.load.clone();
+        let call = Job {
             request: ToolRequest::Mcp(McpCall {
                 tool_call_id: id.clone(),
                 arguments: Arc::new(arguments),
             }),
-            addresses: Addresses {
-                number,
-                load: load.map(str::to_owned),
-            },
+            ordinal: number,
+            loads: load
+                .map(|file| {
+                    let objects = lh_host::objects::Objects::open(self.root.path()).unwrap();
+                    let value = objects
+                        .snapshot(
+                            fs::File::open(self.root.path().join(file)).unwrap(),
+                            lh_core::value::VALUE_LIMIT,
+                            lh_core::value::Kind::Bytes,
+                        )
+                        .unwrap();
+                    lh_core::value::Load {
+                        slot: "arguments".into(),
+                        name: load_name.clone().unwrap(),
+                        value,
+                    }
+                })
+                .into_iter()
+                .collect(),
         };
         let back = self.actor.handle();
         self.actor.workers().run(call, back);
@@ -204,7 +217,7 @@ fn unavailable_hidden_and_unknown_tools_keep_the_old_model_facing_texts() {
 
 /// Loaded JSON is strict, store saves whole output, and long text uses the shell's truncation envelope.
 #[test]
-fn addressed_load_store_and_capture_limits() {
+fn frozen_load_store_and_capture_limits() {
     let mut fixture = Fixture::new(&["fake"], &[], true);
     file::create_file(
         &fixture.root.path().join("tool-90.bin"),
@@ -224,7 +237,12 @@ fn addressed_load_store_and_capture_limits() {
             .contains("stored as \"saved\"")
     );
     assert_eq!(
-        fs::read_to_string(fixture.root.path().join("tool-0.bin")).unwrap(),
+        fs::read_to_string(
+            lh_host::objects::Objects::open(fixture.root.path())
+                .unwrap()
+                .path(&message.result.as_ref().unwrap().value.as_ref().unwrap().id)
+        )
+        .unwrap(),
         r#"{"loaded":[1]}"#
     );
     file::create_file(&fixture.root.path().join("bad.bin"), br#"{"a":1,"a":2}"#).unwrap();
@@ -246,9 +264,13 @@ fn addressed_load_store_and_capture_limits() {
     );
     assert!(message.content.as_deref().unwrap().len() < 2048);
     assert!(
-        fs::metadata(fixture.root.path().join("tool-2.bin"))
-            .unwrap()
-            .len()
+        fs::metadata(
+            lh_host::objects::Objects::open(fixture.root.path())
+                .unwrap()
+                .path(&message.result.as_ref().unwrap().value.as_ref().unwrap().id)
+        )
+        .unwrap()
+        .len()
             > 4096
     );
 }
@@ -287,6 +309,16 @@ fn kill_cancels_mcp_and_the_server_can_answer_the_next_call() {
     fixture.actor.workers().kill(&id);
     let message = fixture.finish(&id).unwrap();
     assert_eq!(message.result.as_ref().unwrap().status, Status::Cancelled);
+    assert!(
+        message
+            .result
+            .as_ref()
+            .unwrap()
+            .value
+            .as_ref()
+            .unwrap()
+            .partial
+    );
     let message = fixture.run(json!({"tool":"echo","arguments":{}}));
     assert_eq!(message.result.as_ref().unwrap().exit_code, Some(0));
     assert_eq!(
@@ -305,6 +337,16 @@ fn mcp_timeout_stops_the_server_and_restarts_on_next_use() {
     let mut fixture = Fixture::new(&["fake"], &[], true);
     let message = fixture.run(json!({"tool":"slow","arguments":{},"timeout":1}));
     assert_eq!(message.result.as_ref().unwrap().status, Status::Timeout);
+    assert!(
+        message
+            .result
+            .as_ref()
+            .unwrap()
+            .value
+            .as_ref()
+            .unwrap()
+            .partial
+    );
     let message = fixture.run(json!({"tool":"echo","arguments":{}}));
     assert_eq!(message.result.as_ref().unwrap().exit_code, Some(0));
     assert_eq!(
@@ -340,6 +382,8 @@ fn oversized_answer_keeps_prefix_and_server() {
     let message = fixture.run(json!({"tool":"huge","arguments":{}}));
     let result = message.result.as_ref().unwrap();
     assert_eq!(result.status, Status::Limit);
+    assert!(result.value.as_ref().unwrap().partial);
+    assert_eq!(result.artifact, None);
     assert_eq!(result.error.as_deref(), Some("OutputLimit"));
     assert!(
         message
@@ -349,9 +393,13 @@ fn oversized_answer_keeps_prefix_and_server() {
             .contains("the server is still running")
     );
     assert_eq!(
-        fs::metadata(fixture.root.path().join("tool-0.bin"))
-            .unwrap()
-            .len(),
+        fs::metadata(
+            lh_host::objects::Objects::open(fixture.root.path())
+                .unwrap()
+                .path(&result.value.as_ref().unwrap().id)
+        )
+        .unwrap()
+        .len(),
         lh_core::conversation::OUTPUT_LIMIT as u64
     );
     let message = fixture.run(json!({"tool":"echo","arguments":{}}));

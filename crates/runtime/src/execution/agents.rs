@@ -838,6 +838,7 @@ mod tests {
                 rule: None,
                 why: None,
                 approval: None,
+                loads: Vec::new(),
             }))
             .unwrap();
             Host::sync_decisions(&mut turn).unwrap();

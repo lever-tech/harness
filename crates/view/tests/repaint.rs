@@ -116,6 +116,7 @@ fn critical_status_survives_history_scrolling() {
     ]);
     mirror.question = Some(Question {
         call: "call-1".into(),
+        loads: Vec::new(),
         why: "approval reason".into(),
     });
     mirror.fault = Some("LogWriteFailed".into());

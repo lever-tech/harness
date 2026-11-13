@@ -1,13 +1,14 @@
 //! Resolved input files and the executor's common non-streaming result envelope.
 use super::Settings;
 use lh_core::{
-    conversation::{self, Message, Status},
-    error::{Error, Fact, Result},
+    conversation::{Message, Status},
+    error::Result,
     time::Moment,
+    value::{Kind, Load, VALUE_LIMIT},
 };
 use lh_host::{
     executor,
-    file::{self, Directory, Open},
+    objects::{Objects, Writer},
 };
 use std::{os::unix::process::ExitStatusExt, process::ExitStatus};
 
@@ -20,8 +21,10 @@ pub(super) fn text(
     started: Moment,
     given: std::result::Result<String, String>,
 ) -> Result<Message> {
+    let objects = Objects::open(&settings.directory)?;
     let capture = Capture::new(
         settings,
+        &objects,
         number,
         id,
         store,
@@ -39,8 +42,7 @@ pub(super) fn text(
 /// A non-streaming effect's output, opened before the effect and synced before publication.
 pub(super) struct Capture<'a> {
     settings: &'a Settings,
-    dir: Directory,
-    file: std::fs::File,
+    writer: Writer<'a>,
     number: usize,
     id: String,
     store: Option<String>,
@@ -49,21 +51,20 @@ pub(super) struct Capture<'a> {
 }
 
 impl<'a> Capture<'a> {
-    /// Reserves this call's one artifact before issuing its effect.
+    /// Reserves this call's one object before issuing its effect.
     pub(super) fn new(
         settings: &'a Settings,
+        objects: &'a Objects,
         number: usize,
         id: String,
         store: Option<&str>,
         timeout: u32,
         started: Moment,
     ) -> Result<Self> {
-        let dir = Directory::open(&settings.directory)?;
-        let file = dir.file(&conversation::artifact(number), Open::New)?;
+        let writer = objects.writer(VALUE_LIMIT)?;
         Ok(Self {
             settings,
-            dir,
-            file,
+            writer,
             number,
             id,
             store: store.map(str::to_owned),
@@ -80,44 +81,53 @@ impl<'a> Capture<'a> {
         note: Option<&str>,
     ) -> Result<Message> {
         let keep = self.settings.config.profile.command_output_bytes.0 as usize;
-        let mut run = executor::capture(&mut self.file, end, bytes, keep)?;
-        run.elapsed_ms = self.settings.clock.since_moment(self.started);
-        file::sync(&self.file)?;
-        self.dir.sync()?;
-        let (result, text) = run.report((self.store.as_deref(), self.timeout), self.number, note);
+        let run = executor::capture(&mut self.writer, end, bytes, keep)?;
+        let (result, text) = report(
+            self.settings,
+            run,
+            self.writer,
+            (self.started, self.number),
+            (self.store.as_deref(), self.timeout),
+            note,
+        )?;
         Ok(Message::tool(self.id, result, text))
     }
 }
 
-/// Opens only a fold-resolved output/attachment or a readable mounted file.
+/// Opens only the immutable values the machine gave this job.
 pub(super) fn input(
     settings: &Settings,
-    dir: &Directory,
-    name: Option<&str>,
-    artifact: Option<&str>,
+    loads: &[Load],
+    slot: &str,
 ) -> Result<Option<std::fs::File>> {
-    let Some(name) = name else {
+    let Some(load) = loads.iter().find(|load| load.slot == slot) else {
         return Ok(None);
     };
-    let unreadable =
-        |error: Error| error.with(Fact::Reason(format!("load {name:?} cannot be read")));
-    if let Some((mount, path)) = conversation::mounted(name) {
-        let root = settings
-            .config
-            .file
-            .mounts
-            .get(mount)
-            .filter(|mount| mount.model == lh_config::layer::ModelAccess::Read)
-            .ok_or_else(|| {
-                Error::new("UnknownMount")
-                    .with(Fact::Reason(format!("no mount is named {mount:?}")))
-            })?;
-        return file::regular(&root.dir.join(path))
-            .map(Some)
-            .map_err(unreadable);
-    }
-    let artifact = artifact.ok_or_else(|| {
-        Error::new("UnknownLoad").with(Fact::Reason(format!("nothing to load is named {name:?}")))
-    })?;
-    dir.file(artifact, Open::Read).map(Some).map_err(unreadable)
+    let objects = Objects::open(&settings.directory)?;
+    objects.verify(&load.value)?;
+    objects.read(&load.value).map(Some)
+}
+
+/// Publishes the object before returning any result that names it.
+pub(super) fn report(
+    settings: &Settings,
+    mut run: executor::Run,
+    writer: Writer<'_>,
+    (started, number): (Moment, usize),
+    store: (Option<&str>, u32),
+    note: Option<&str>,
+) -> Result<(lh_core::conversation::ToolResult, String)> {
+    run.elapsed_ms = settings.clock.since_moment(started);
+    let partial = matches!(
+        run.status,
+        Status::Limit | Status::Timeout | Status::Cancelled | Status::Signaled | Status::Failed
+    ) || run.escaped;
+    let started_ms = settings.clock.wall_ms().saturating_sub(run.elapsed_ms);
+    let value = writer.finish(Kind::Bytes, None, partial)?;
+    let (mut result, text) = run.report(store, number, note);
+    result.artifact = None;
+    result.value = Some(value);
+    result.started_ms = Some(started_ms);
+
+    Ok((result, text))
 }

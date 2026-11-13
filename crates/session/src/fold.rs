@@ -5,7 +5,6 @@
 //! `apply` checks a record against everything before it and then takes it.
 //! A record it refuses changes nothing, so the same function guards the
 //! writer and validates a log read back from disk.
-mod addresses;
 mod names;
 
 use crate::{
@@ -14,26 +13,20 @@ use crate::{
 };
 use lh_core::{
     argv::Argv,
-    conversation::{Call, Message, PROMPT_LIMIT, ToolResult, Transcript, child_named},
+    conversation::{
+        Call, Message, PROMPT_LIMIT, Skip, Status, ToolResult, Transcript, child_named,
+    },
     error::{Error, Result},
     input::{PENDING_LIMIT, valid_client},
+    policy,
     record::{Frame, PolicyRecord, Settings, WHY_LIMIT},
     usage::{Usage, UsageTotal},
-    value::Ref,
+    value::{Ref, valid_loads},
 };
 use std::{collections::BTreeMap, sync::Arc};
 
 #[allow(clippy::useless_attribute, clippy::pub_use)]
 pub use names::Meaning;
-
-/// The recorded execution addresses a worker needs without reading the log.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Addresses {
-    /// Zero-based ordinal among original message calls, never reused by edits.
-    pub number: usize,
-    /// A recorded output or attachment file; mounts keep the parsed load name.
-    pub load: Option<String>,
-}
 
 /// One message of a context.
 #[derive(Clone, Debug)]
@@ -80,12 +73,12 @@ pub struct State {
     keys: BTreeMap<String, u64>,
 
     turn: Option<Turn>,
-    /// Decisions for calls that have no result yet.
-    decided: BTreeMap<String, PolicyRecord>,
+    /// The decision whose call has no result yet. Calls are decided one at
+    /// a time, so there is at most one: the only call that may be running.
+    decided: Option<PolicyRecord>,
     children: BTreeMap<String, String>,
 
     measured_len: usize,
-    addresses: addresses::Index,
     names: names::Names,
 }
 
@@ -106,10 +99,9 @@ impl Default for State {
             inputs: 0,
             keys: BTreeMap::new(),
             turn: None,
-            decided: BTreeMap::new(),
+            decided: None,
             children: BTreeMap::new(),
             measured_len: 0,
-            addresses: addresses::Index::default(),
             names: names::Names::default(),
         }
     }
@@ -165,11 +157,6 @@ impl State {
         &self.current().slots
     }
 
-    /// Execution addresses from this fold, including earlier results in the batch.
-    pub fn addresses(&self, call: &str) -> Option<Addresses> {
-        self.addresses.get(call)
-    }
-
     /// What a name a call gives means now (`docs/contract.md`, section 4).
     pub fn meaning(&self, name: &str) -> Option<Meaning> {
         self.names.meaning(name)
@@ -222,8 +209,29 @@ impl State {
             .collect()
     }
 
+    /// The decision about `call`, while it has no result.
     pub fn decision(&self, call: &str) -> Option<&PolicyRecord> {
-        self.decided.get(call)
+        (self.decided.as_ref()).filter(|policy| policy.tool_call_id == call)
+    }
+
+    /// Whether `result` may follow what was decided about `call`. Nothing
+    /// runs, or may have run, without a decision that let it; a call skipped
+    /// for a reason has the decision that gives that reason. A call that
+    /// cannot run at all needs none.
+    fn follows(&self, call: &str, result: &ToolResult) -> bool {
+        let decided = self.decision(call);
+        let action = decided.and_then(|policy| policy.decision);
+        let approval = decided.and_then(|policy| policy.approval);
+
+        let Ok(expected) = policy::skip_reason(action, approval) else {
+            return false;
+        };
+
+        match (result.status, result.reason) {
+            (Status::Skipped, Some(Skip::Invalid)) => true,
+            (Status::Skipped, reason) => reason.is_some() && reason == expected,
+            _ => expected.is_none(),
+        }
     }
 
     /// Child names and their established profiles, for resolving a call before it runs.
@@ -330,8 +338,12 @@ impl State {
             Record::Message { message, input } => {
                 require(self.turn.is_some())?;
                 self.transcript.check(message)?;
-                require(self.addresses.fits(message) && self.names.fits(message))?;
-                require(message.result.as_ref().is_none_or(ToolResult::values_valid))?;
+                require(self.names.fits(message))?;
+
+                if let Some(result) = &message.result {
+                    let call = message.tool_call_id.as_deref().ok_or_else(invalid)?;
+                    require(result.values_valid() && self.follows(call, result))?;
+                }
 
                 if let Some(id) = input {
                     let queued = self.queue().iter().any(|input| input.id == *id);
@@ -340,7 +352,9 @@ impl State {
 
                 self.transcript.commit(message);
                 if let Some(call) = &message.tool_call_id {
-                    self.decided.remove(call);
+                    if self.decision(call).is_some() {
+                        self.decided = None;
+                    }
 
                     if let Some(result) = &message.result {
                         self.names.result(seq, call, result);
@@ -361,12 +375,17 @@ impl State {
 
             Record::Policy(policy) => {
                 let open = self.transcript.pending().contains(&policy.tool_call_id);
-                let fresh = !self.decided.contains_key(&policy.tool_call_id);
                 let bounded = policy.why.as_ref().is_none_or(|why| why.len() <= WHY_LIMIT);
-                require(open && fresh && bounded)?;
+                let decides = policy.decision.is_some()
+                    && policy::skip_reason(policy.decision, policy.approval).is_ok();
 
-                self.decided
-                    .insert(policy.tool_call_id.clone(), policy.clone());
+                // One call at a time: the decision before this one has its result.
+                require(open && self.decided.is_none() && bounded && decides)?;
+
+                let given = |load| self.names.gives(load);
+                require(valid_loads(&policy.loads) && policy.loads.iter().all(given))?;
+
+                self.decided = Some(policy.clone());
             }
 
             Record::Edit(edit) => self.edit(seq, edit)?,
@@ -406,7 +425,6 @@ impl State {
     }
 
     fn place(&mut self, source: Source, placed: Seq, message: Arc<Message>) {
-        self.addresses.message(source, &message);
         self.names.message(source, &message);
         self.messages.insert(source, message.clone());
 
@@ -429,9 +447,8 @@ impl State {
 
         self.transcript = Transcript::sendable(slots.iter().map(|slot| &*slot.message))
             .expect("the caller checked that the context is sendable");
-        self.addresses.replace(&slots);
         self.contexts.push(Context { from: seq, slots });
-        self.decided.clear();
+        self.decided = None;
         self.measured_len = 0;
     }
 
@@ -485,7 +502,7 @@ impl State {
         require((done.outcome == Outcome::Failed) == done.failure.is_some())?;
 
         self.turn = None;
-        self.decided.clear();
+        self.decided = None;
         Ok(())
     }
 }
@@ -614,6 +631,7 @@ mod tests {
                 {"id": "c1", "type": "function",
                  "function": {"name": "shell", "arguments": "{\"command\":\"true\"}"}}
             ]}}),
+            json!({"type": "policy", "tool_call_id": "c1", "decision": "allow", "approval": null}),
             json!({"type": "message", "message": {
                 "role": "tool", "tool_call_id": "c1", "content": "exit 0",
                 "result": {"status": "exited", "exit_code": 0}
@@ -626,8 +644,8 @@ mod tests {
 
         assert!(state.context_at(3).is_some(), "after the prompt");
         assert!(state.context_at(4).is_none(), "the call has no result yet");
-        assert!(state.context_at(5).is_some(), "after its result");
-        assert!(state.context_at(8).is_none(), "not written yet");
+        assert!(state.context_at(6).is_some(), "after its result");
+        assert!(state.context_at(9).is_none(), "not written yet");
     }
 
     #[test]

@@ -644,6 +644,7 @@ mod tests {
                     rule: None,
                     why: None,
                     approval: None,
+                    loads: Vec::new(),
                 }))
                 .unwrap();
                 turn.session.sync_decisions().unwrap();

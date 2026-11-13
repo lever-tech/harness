@@ -4,16 +4,15 @@ use crate::actor::Handle;
 use lh_core::{
     conversation::{Message, OUTPUT_LIMIT, SERVER_FAILED, Status, ToolResult},
     error::{Error, Fact, Result},
+    value::Load,
 };
 use lh_host::{
     cancel::{self, Flag},
     file::Directory,
     mcp::{self, Failure, Launch},
+    objects::Objects,
 };
-use lh_session::{
-    fold::Addresses,
-    machine::{Input, McpCall},
-};
+use lh_session::machine::{Input, McpCall};
 use serde_json::{Map, Value};
 use std::{
     os::unix::process::ExitStatusExt,
@@ -31,7 +30,8 @@ use std::{
 pub(super) fn start(
     settings: Arc<Settings>,
     call: McpCall,
-    addresses: Addresses,
+    number: usize,
+    loads: Vec<Load>,
     back: Handle,
 ) -> Option<Job<String>> {
     let cancel = Arc::new(Flag::new(false));
@@ -43,7 +43,7 @@ pub(super) fn start(
     let reply = back.clone();
     let spawned = thread::Builder::new().name("mcp".into()).spawn(move || {
         let ran = catch_unwind(AssertUnwindSafe(|| {
-            perform(&settings, &call, &addresses, &flag)
+            perform(&settings, &call, number, &loads, &flag)
         }))
         .unwrap_or_else(|_| Err(Error::new("WorkerPanicked")))
         .map(Box::new)
@@ -77,14 +77,12 @@ fn refused(why: String) -> Error {
 fn arguments(
     settings: &Settings,
     args: &lh_core::conversation::McpArguments,
-    addresses: &Addresses,
+    loads: &[Load],
 ) -> Result<Option<Map<String, Value>>> {
     let Some(name) = args.load.as_deref() else {
         return Ok(args.arguments.clone());
     };
-    let dir = Directory::open(&settings.directory)?;
-    let input = output::input(settings, &dir, Some(name), addresses.load.as_deref())?
-        .expect("load requested");
+    let input = output::input(settings, loads, "arguments")?.ok_or(Error::new("MissingLoad"))?;
     let bytes = lh_host::file::read_all(input, OUTPUT_LIMIT)?;
     match lh_core::json::strict(&bytes) {
         Ok(Value::Object(arguments)) => Ok(Some(arguments)),
@@ -106,11 +104,12 @@ fn visible<'a>(
         .filter(move |tool| settings.config.profile.shows(server, &tool.name))
 }
 
-/// Executes within one timeout, including discovery, then syncs the same artifact shell uses.
+/// Executes within one timeout, including discovery, then publishes the same object envelope shell uses.
 fn perform(
     settings: &Settings,
     call: &McpCall,
-    addresses: &Addresses,
+    number: usize,
+    loads: &[Load],
     flag: &Flag,
 ) -> Result<Message> {
     cancel::check(flag)?;
@@ -137,7 +136,7 @@ fn perform(
     {
         return Err(refused(no_tool(tool)));
     }
-    let arguments = arguments(settings, args, addresses)?;
+    let arguments = arguments(settings, args, loads)?;
     let timeout = args
         .timeout
         .or(configured.timeout_s.map(|seconds| seconds.0))
@@ -169,9 +168,11 @@ fn perform(
             format!("not run: {}", no_tool(tool)),
         ));
     }
+    let objects = Objects::open(&settings.directory)?;
     let capture = output::Capture::new(
         settings,
-        addresses.number,
+        &objects,
+        number,
         call.tool_call_id.clone(),
         args.store.as_deref(),
         timeout,

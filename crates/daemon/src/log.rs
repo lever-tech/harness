@@ -43,6 +43,7 @@ impl Log {
     pub fn open(dir: &Directory) -> Result<(Self, Vec<Record>)> {
         let file = dir.file(NAME, Open::Write)?;
         lock(&file)?;
+        lh_host::objects::Objects::open(dir.path())?.sweep()?;
 
         let mut records = Vec::new();
         let mut offsets = vec![0];

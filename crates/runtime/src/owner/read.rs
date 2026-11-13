@@ -984,6 +984,7 @@ mod tests {
             rule: None,
             why: None,
             approval: None,
+            loads: Vec::new(),
         }))
         .unwrap();
         log.journal

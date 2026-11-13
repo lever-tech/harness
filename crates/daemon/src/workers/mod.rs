@@ -1,11 +1,12 @@
 //! Stateless effect runners. One request and one ordered batch effect may run
 //! per host. A child call has one short preparation thread, then only a registry
-//! callback; its wait holds neither a thread nor an artifact descriptor. Completed workers release all I/O before posting their terminal input.
+//! callback; its wait holds neither a thread nor an object descriptor. Completed workers release all I/O before posting their terminal input.
 //! A request owns one HTTP exchange (plus bounded HTTP lookup helpers); a shell
-//! owns an artifact, optional input, process pipes and the executor's bounded
+//! owns an object writer, frozen input, process pipes and the executor's bounded
 //! supervisor; a consultation owns its temporary stdin and stderr pipes.
 mod agent;
 mod consult;
+mod freeze;
 mod mcp;
 mod output;
 mod request;
@@ -17,7 +18,7 @@ use crate::{
 };
 use lh_core::{argv::Argv, error::Error};
 use lh_host::{cancel::Flag, clock::Clock, config::Config, mcp::Servers};
-use lh_session::machine::{AddressedCall, Input, Request, ToolRequest};
+use lh_session::machine::{Input, Job as CallJob, Outside, Request, ToolRequest};
 use serde_json::Value;
 use std::{
     path::{Path, PathBuf},
@@ -120,9 +121,25 @@ impl Workers for Host {
         self.effect = consult::start(self.settings.clone(), call, program, input, back);
     }
 
+    /// Snapshots outside files before a policy or target sees them.
+    fn freeze(&mut self, call: String, sources: Vec<Outside>, back: Handle) {
+        if !available(&mut self.effect) {
+            back.send(Input::Frozen {
+                call,
+                frozen: Err("WorkerLimit".into()),
+            });
+            return;
+        }
+        self.effect = freeze::start(self.settings.clone(), call, sources, back);
+    }
+
     /// Starts shell/MCP in the ordered effect slot, or hands a child wait to the registry.
-    fn run(&mut self, addressed: AddressedCall, back: Handle) {
-        let AddressedCall { request, addresses } = addressed;
+    fn run(&mut self, job: CallJob, back: Handle) {
+        let CallJob {
+            request,
+            ordinal,
+            loads,
+        } = job;
         let call = request.call().to_owned();
         if let ToolRequest::Agent(request) = request {
             if !available(&mut self.agent) {
@@ -139,7 +156,14 @@ impl Workers for Host {
                 });
                 return;
             };
-            self.agent = agent::start(self.settings.clone(), registry, request, addresses, back);
+            self.agent = agent::start(
+                self.settings.clone(),
+                registry,
+                request,
+                ordinal,
+                loads,
+                back,
+            );
             return;
         }
         if !available(&mut self.effect) {
@@ -151,10 +175,10 @@ impl Workers for Host {
         }
         match request {
             ToolRequest::Shell(shell) => {
-                self.effect = shell::start(self.settings.clone(), shell, addresses, back);
+                self.effect = shell::start(self.settings.clone(), shell, ordinal, loads, back);
             }
             ToolRequest::Mcp(call) => {
-                self.effect = mcp::start(self.settings.clone(), call, addresses, back);
+                self.effect = mcp::start(self.settings.clone(), call, ordinal, loads, back);
             }
             ToolRequest::Agent(_) => unreachable!("agent routed before the effect slot"),
         }

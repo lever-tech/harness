@@ -207,6 +207,10 @@ pub struct PolicyRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
     pub approval: Option<Approval>,
+    /// Every input the call was given, frozen before the decision: the
+    /// name it gave and the value that name meant (`docs/contract.md`, 5).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loads: Vec<crate::value::Load>,
 }
 /// What an `mcp` call asks of which server: a list without a tool, a
 /// description without arguments, else a call, with `arguments` or the

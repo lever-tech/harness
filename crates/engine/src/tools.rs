@@ -296,6 +296,7 @@ impl Engine {
             rule: decided.rule,
             why: decided.why.clone(),
             approval: decided.approval,
+            loads: Vec::new(),
         })
     }
     /// Execute against the call's original durable decision. An earlier

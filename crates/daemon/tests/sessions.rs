@@ -160,11 +160,22 @@ fn send_and_wait_put_child_answer_in_parent_context() {
     let parent_records = lh_testkit::records(&root.path().join("parent/log.jsonl"));
     let child_records = lh_testkit::records(&root.path().join("parent/agents/review/log.jsonl"));
     assert_eq!(parent_records[0]["shell"], child_records[0]["shell"]);
+    let value = parent_records
+        .iter()
+        .find_map(|record| {
+            (record["message"]["tool_call_id"] == "wait")
+                .then(|| record["message"]["result"]["value"].clone())
+        })
+        .unwrap();
+    let value: lh_core::value::Ref = serde_json::from_value(value).unwrap();
+    let objects = lh_host::objects::Objects::open(&root.path().join("parent")).unwrap();
+    objects.verify(&value).unwrap();
     assert!(
-        std::fs::read_to_string(root.path().join("parent/tool-1.bin"))
+        std::fs::read_to_string(objects.path(&value.id))
             .unwrap()
             .contains("child answer")
     );
+    assert!(!root.path().join("parent/tool-1.bin").exists());
     assert_eq!(child.finish().len(), 1);
 }
 
