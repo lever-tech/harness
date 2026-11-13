@@ -17,7 +17,7 @@ use std::{
     path::Path,
     process::{Child, Stdio},
     sync::mpsc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 const LEAVE: &[u8] = b"\x1b[?1049l";
@@ -427,9 +427,17 @@ impl Pty {
 }
 
 impl Drop for Pty {
+    /// A killed client leaves only once what it wrote to its terminal is
+    /// taken: waiting for it without reading would wait for ever.
     fn drop(&mut self) {
         let _ = self.child.kill();
-        let _ = self.child.wait();
+        let mut bytes = [0u8; 8192];
+
+        while let Ok(None) = self.child.try_wait() {
+            if self.master.read(&mut bytes).is_err() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
     }
 }
 

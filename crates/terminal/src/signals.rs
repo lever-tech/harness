@@ -67,7 +67,19 @@ impl Signals {
         PIPE.get().expect("installed signal pipe").0.as_raw_fd()
     }
 
+    /// The signals that came since they were last taken.
     pub(crate) fn take(&self) -> u64 {
+        self.drain();
+        FLAGS.swap(0, Ordering::SeqCst)
+    }
+
+    /// The signals that came, left to be taken: only their wake is used up.
+    pub(crate) fn peek(&self) -> u64 {
+        self.drain();
+        FLAGS.load(Ordering::SeqCst)
+    }
+
+    fn drain(&self) {
         let mut bytes = [0u8; 64];
         for _ in 0..8 {
             // SAFETY: pipe is live, nonblocking, and bytes is writable.
@@ -75,7 +87,6 @@ impl Signals {
                 break;
             }
         }
-        FLAGS.swap(0, Ordering::SeqCst)
     }
 
     pub(crate) fn continued(&self) {

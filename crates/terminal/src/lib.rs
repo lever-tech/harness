@@ -30,7 +30,8 @@ const ENTER: &[u8] = b"\x1b[22;0t\x1b[?1049h\x1b[?2004h\x1b[?1004h\x1b[?1000h\x1
 const LEAVE: &[u8] =
     b"\x1b[0m\x1b[?25h\x1b[?7h\x1b[?2026l\x1b[?2004l\x1b[?1004l\x1b[?1000l\x1b[?1006l\x1b[<1u\x1b[23;0t\x1b[?1049l";
 const ESC_WAIT: Duration = Duration::from_millis(30);
-const WRITE_WAIT: Duration = Duration::from_secs(1);
+/// How long leaving waits for the terminal to take what restores it.
+const LEAVE_WAIT: Duration = Duration::from_secs(1);
 const MAX_BATCH: usize = 256;
 
 /// An occurrence at the tty boundary, never an application action.
@@ -150,19 +151,9 @@ impl Terminal {
         }
         let mut batch = Vec::new();
         loop {
-            if let Some(signals) = &self.signals {
-                let flags = signals.take();
-                for signal in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
-                    if signals::has(flags, signal) {
-                        self.restore();
-                        self.signals.as_mut().expect("installed signals").restore();
-                        // SAFETY: forwards to the process's saved signal disposition, after restore.
-                        unsafe {
-                            libc::raise(signal);
-                        }
-                        return Err(Error::new("TerminalInterrupted"));
-                    }
-                }
+            if let Some(flags) = self.signals.as_ref().map(Signals::take) {
+                self.ended(flags)?;
+
                 if signals::has(flags, libc::SIGTSTP) {
                     self.suspend()?;
                     batch.push(Input::Resumed);
@@ -172,6 +163,7 @@ impl Terminal {
                     batch.push(Input::Resumed);
                 }
             }
+
             let size = self.dimensions()?;
             if size != self.size {
                 self.size = size;
@@ -344,21 +336,65 @@ impl Terminal {
         Ok(size)
     }
 
-    fn write(&self, mut bytes: &[u8]) -> Result<()> {
-        let deadline = Instant::now() + WRITE_WAIT;
+    /// A signal to end among `flags`: the terminal is given back, and the
+    /// signal goes on to what the process had for it.
+    fn ended(&mut self, flags: u64) -> Result<()> {
+        for signal in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
+            if signals::has(flags, signal) {
+                self.restore();
+                self.signals.as_mut().expect("installed signals").restore();
+                // SAFETY: forwards to the process's saved signal disposition, after restore.
+                unsafe {
+                    libc::raise(signal);
+                }
+                return Err(Error::new("TerminalInterrupted"));
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Writes all of `bytes`. A terminal that takes nothing for a while (a
+    /// stalled link, a stopped emulator) is waited for, as every terminal
+    /// program waits for its terminal: leaving would cost the person their
+    /// place. A signal to end ends the wait.
+    fn write(&mut self, bytes: &[u8]) -> Result<()> {
+        self.send(bytes, None)
+    }
+
+    /// Writes all of `bytes`, by `deadline` if there is one. Only a write
+    /// without one looks at signals: the one with is the answer to them.
+    fn send(&mut self, mut bytes: &[u8], deadline: Option<Instant>) -> Result<()> {
         while !bytes.is_empty() {
-            if Instant::now() >= deadline {
+            if deadline.is_some_and(|at| at <= Instant::now()) {
                 return Err(Error::new("TerminalWriteTimeout"));
             }
-            let mut fds = [libc::pollfd {
-                fd: self.fd(),
-                events: libc::POLLOUT,
-                revents: 0,
-            }];
-            poll(&mut fds, Some(deadline))?;
+
+            let signals = match (deadline, &self.signals) {
+                (None, Some(signals)) => signals.fd(),
+                _ => -1,
+            };
+            let mut fds = [
+                libc::pollfd {
+                    fd: self.fd(),
+                    events: libc::POLLOUT,
+                    revents: 0,
+                },
+                pollfd(signals),
+            ];
+            poll(&mut fds, deadline)?;
+
+            if fds[1].revents & libc::POLLIN != 0 {
+                let flags = self.signals.as_ref().expect("its descriptor").peek();
+                self.ended(flags)?;
+            }
+            if fds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+                return Err(Error::new("TerminalClosed"));
+            }
             if fds[0].revents & libc::POLLOUT == 0 {
-                return Err(Error::new("TerminalWriteTimeout"));
+                continue;
             }
+
             // SAFETY: bytes remains readable for its length and tty is live/nonblocking.
             let written = unsafe { libc::write(self.fd(), bytes.as_ptr().cast(), bytes.len()) };
             if written < 0 {
@@ -376,6 +412,7 @@ impl Terminal {
             }
             bytes = &bytes[written as usize..];
         }
+
         Ok(())
     }
 
@@ -391,7 +428,7 @@ impl Terminal {
             libc::tcsetattr(self.fd(), libc::TCSANOW, &self.cooked);
         }
         if std::mem::take(&mut self.screen) {
-            let _ = self.write(LEAVE);
+            let _ = self.send(LEAVE, Some(Instant::now() + LEAVE_WAIT));
         }
         // SAFETY: restore the descriptor's original file status flags.
         unsafe {
