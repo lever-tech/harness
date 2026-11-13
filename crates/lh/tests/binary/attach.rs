@@ -37,6 +37,20 @@ fn fixture(provider: &Peer) -> TempDir {
 }
 
 /// Only complete physical records: a concurrent append may end halfway through its last line.
+/// The session the border means: it shows as much of an id as tells it
+/// from the others, six symbols at the least.
+fn whole(state: &Path, shown: &str) -> Option<String> {
+    let sessions = state.join("sessions");
+    let mut begin_so = std::fs::read_dir(&sessions)
+        .ok()?
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter(|id| shown.len() >= 6 && id.starts_with(shown))
+        .filter(|id| sessions.join(id).join("log.jsonl").is_file());
+
+    let id = begin_so.next()?;
+    begin_so.next().is_none().then_some(id)
+}
+
 fn journal(state: &Path, session: &str) -> Vec<Record> {
     let mut parts = session.split('/');
     let mut path = state.join("sessions").join(parts.next().unwrap());
@@ -326,8 +340,7 @@ impl Pty {
                 .iter()
                 .filter_map(|line| line.strip_prefix("─ "))
                 .filter_map(|line| line.split_whitespace().next())
-                .find(|id| state.join("sessions").join(id).join("log.jsonl").is_file())
-                .map(str::to_owned);
+                .find_map(|shown| whole(state, shown));
             session.is_some()
         });
         session.unwrap()

@@ -138,6 +138,12 @@ impl View {
         }
     }
 
+    /// Whether the mirror is told what happens in the session: not before
+    /// its subscription begins, nor after a record was missed.
+    pub(super) fn follows(&self) -> bool {
+        !matches!(self.mirror.want(false), Some(Want::Subscribe))
+    }
+
     /// Takes the records asked for with `tag`.
     pub(super) fn page(&mut self, tag: u64, from: Seq, records: Vec<Arc<Record>>) {
         if self.settle(tag) {

@@ -97,7 +97,9 @@ impl App {
             Action::Stop => {
                 if self.focus() == Focus::Composer && !self.view.composer.is_empty() {
                     self.view.composer.take();
-                } else if self.view.mirror.status.is_some() {
+                } else if self.view.mirror.status.is_some() || !self.view.follows() {
+                    // Whether a turn runs is not known before the session
+                    // is followed: a stop with nothing to stop does no harm.
                     intents.push(Intent::Send(Up::Stop {
                         session: self.view.session.clone(),
                     }));

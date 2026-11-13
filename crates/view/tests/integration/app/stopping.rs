@@ -48,6 +48,21 @@ fn ctrl_c_with_an_empty_draft_stops_the_running_turn_each_time() {
     assert!(!text(&mut app).contains("ctrl+c again leaves"));
 }
 
+/// A client that has just attached does not know yet whether a turn runs.
+#[test]
+fn ctrl_c_before_the_session_is_followed_stops_whatever_runs() {
+    let mut app = app();
+    app.open();
+
+    assert_eq!(
+        press(&mut app, control('c')),
+        [Intent::Send(Up::Stop {
+            session: "root".into()
+        })]
+    );
+    assert!(!text(&mut app).contains("ctrl+c again leaves"));
+}
+
 /// History never clears the draft left below it.
 #[test]
 fn ctrl_c_in_history_stops_work_without_touching_the_draft() {
