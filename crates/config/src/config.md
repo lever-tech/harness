@@ -63,6 +63,10 @@ file. It keeps its shell; only `/shell` changes that.
 A command's `--session` accepts an id or any unique beginning with the same
 number of `/` parts. An exact id wins over longer ids that begin alike.
 
+`lh sessions` prints the daemon's list. `--json` prints one session per JSON
+line; `--watch` keeps printing changes. `--state-dir DIR` selects the daemon;
+`--config FILE` applies only if this command starts it.
+
 ## Fields
 
 These tables are the same closed field lists used by the reader. `[X...]` is a

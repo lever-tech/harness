@@ -5,6 +5,7 @@ mod help;
 mod mcp;
 mod resolve;
 mod run;
+mod sessions;
 mod setup;
 use help::*;
 use lh_config::roff;
@@ -60,6 +61,12 @@ const SPECS: &[Spec] = &[
         "[--config FILE] [--state-dir DIR] [--session ID] [--profile NAME] [--auto]",
         "open the terminal on a session the daemon holds, a new one unless --session names it",
         attach::run,
+    ),
+    (
+        "sessions",
+        "[--state-dir DIR] [--config FILE] [--json] [--watch]",
+        "print the sessions; --watch prints each later change",
+        sessions::run,
     ),
     (
         "policy check",
