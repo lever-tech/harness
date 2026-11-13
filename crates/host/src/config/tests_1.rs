@@ -1,36 +1,4 @@
-#[test]
-fn an_included_file_applies_beneath_the_one_that_names_it() {
-    let (tmp, path) = dir(&Value::Null);
-    put(&tmp.path().join("shared.yaml"), "command_timeout_s: 7\nproxy_env: true\n");
-    let file = "\
-include: [shared.yaml]
-default: a
-command_timeout_s: 90
-profiles:
-  a:
-    endpoint: https://provider.invalid/x
-    model: m
-";
-    put(&path, file);
-    let cfg = Config::load(&path, None).unwrap();
-    assert_eq!(
-        cfg.file.command_timeout_s.0, 90,
-        "the file wins over its include"
-    );
-    assert!(cfg.file.proxy_env, "the include applies");
-    // A file it includes may not include: one level, so no cycle.
-    put(&tmp.path().join("deep.yaml"), "include: [shared.yaml]\n");
-    put(&path, "include: [deep.yaml]\n");
-    fails(Config::load(&path, None), "NestedInclude", "deep.yaml");
-}
 
-#[test]
-fn transport_needs_no_profile() {
-    let (tmp, path) = dir(&json!({"ca_file": "ca.pem", "proxy_env": true, "profiles": {}}));
-    let file = Config::file(&path).unwrap();
-    assert_eq!(file.ca_file, Some(tmp.path().join("ca.pem")));
-    assert!(file.proxy_env);
-}
 
 #[test]
 fn a_profiles_shell_is_a_command_kept_as_written() {
@@ -60,26 +28,15 @@ fn a_profiles_shell_is_a_command_kept_as_written() {
             "field `shell`",
         );
     }
-    // A file-level shell is refused, since a session starts through one
-    // profile's: in `run`'s load path and in a command's alike.
-    let mut file = profile(json!({}));
-    file["shell"] = json!("printf '%s\\n' ssh -T box");
-    let field = "field `shell`";
-    fails(config(file.clone()), "InvalidConfig", field);
-    let (tmp, path) = dir(&file);
-    fails(Config::load(&path, None), "InvalidConfig", field);
-    fails(Config::file(&path), "InvalidConfig", field);
-    // `config show` names the profile as where the shell came from.
-    let own = tmp.path().join("own.yaml");
-    put(&own, profile(ssh));
-    let shown = Config::show(&own, None).unwrap();
-    let line = shown.lines().find(|line| line.contains("shell: "));
-    assert!(line.unwrap_or_default().ends_with("# profile"), "{shown}");
+    // The shown value names the writing file and line.
+    let (_tmp, path) = dir(&profile(ssh));
+    let shown = Config::show(&path, None).unwrap();
+    assert!(shown.contains("config.yaml:1"), "{shown}");
     // The old launcher field is unknown.
     put(&path, profile(json!({"environment": ["/bin/sh", "-c"]})));
     fails(
         Config::load(&path, None),
-        "InvalidYaml",
+        "InvalidConfig",
         "unknown field `environment`",
     );
 }
@@ -120,140 +77,7 @@ fn xdg_paths_win_over_home_relative_values_are_ignored_and_state_needs_no_config
     );
 }
 
-#[test]
-fn a_mistake_names_the_file_and_quotes_its_line() {
-    let (_tmp, path) = dir(&Value::Null);
-    let shown = crate::error::home(&path);
-    for (body, reason, line) in [
-        ("\"version\": 1", "unknown field `version`", 3),
-        (
-            "\"command_output_bytes\": 17",
-            "integer `17`, expected a whole number in 1024..=1048576",
-            3,
-        ),
-        // A duplicate is the map's mistake, not the line's.
-        ("\"profiles\": {}, \"profiles\": {}", "duplicate entry", 2),
-        // An unknown nested policy field still quotes the source.
-        (
-            "\"profiles\": {\"a\": {\"compaction\": {\"unknown\": 8}}}",
-            "unknown field `unknown`",
-            3,
-        ),
-    ] {
-        put(&path, format!("# the old format\n{{\n  {body}\n}}\n"));
-        let place = format!("\n  path: {shown}\n  line: {line}, column ");
-        let report = fails(Config::load(&path, None), "InvalidYaml", &place).report(false);
-        let head = report.lines().next().unwrap();
-        assert!(head.starts_with("InvalidYaml: ") && head.contains(reason));
-        assert!(report.contains(&format!("\n  {line} | ")), "{report}");
-    }
-}
 
-#[test]
-fn mcp_servers_are_checked_as_the_file_loads() {
-    let (tmp, path) = dir(&Value::Null);
-    let load = |servers: &Value, mcp: Value| {
-        let mut file = profile(json!({"mcp": mcp}));
-        file["mcp_servers"] = servers.clone();
-        put(&path, &file);
-        Config::load(&path, None)
-    };
-    let head = |result: Result<Config>, reason: &str| {
-        let report = fails(result, "InvalidYaml", "").report(false);
-        assert!(report.lines().next().unwrap().contains(reason), "{report}");
-        report
-    };
-    // A program with a slash is the config's; one without, `PATH`'s.
-    let servers = json!({
-
-        "files": {"command": ["./bin/files", "--root", "."]},
-        "git_2": {"command": ["git-mcp"]},
-    });
-    let cfg = load(&servers, json!(["files"])).unwrap();
-    let lh_config::layer::McpTransport::Stdio(files) = &cfg.file.mcp_servers["files"].transport
-    else {
-        panic!("stdio fixture");
-    };
-    assert_eq!(files.program, tmp.path().join("bin/files"));
-    assert_eq!(files.args, ["--root", "."]);
-    assert_eq!(
-        match &cfg.file.mcp_servers["git_2"].transport {
-            lh_config::layer::McpTransport::Stdio(command) => &command.program,
-            _ => panic!("stdio fixture"),
-        },
-        Path::new("git-mcp")
-    );
-    assert_eq!(cfg.profile.mcp.len(), 1);
-    // Without `mcp`, a profile has no server.
-    let mut file = profile(json!({}));
-    file["mcp_servers"] = servers.clone();
-    put(&path, &file);
-    assert!(Config::load(&path, None).unwrap().profile.mcp.is_empty());
-    // A bad name, command, or field quotes its line.
-    for (servers, reason) in [
-        (json!({"a b": {"command": ["x"]}}), "InvalidServerName"),
-        (
-            json!({&"a".repeat(65): {"command": ["x"]}}),
-            "InvalidServerName",
-        ),
-        (json!({"a": {"command": []}}), "InvalidArgv"),
-        (json!({"a": {"command": [""]}}), "InvalidArgv"),
-        (json!({"a": {"command": "x"}}), "expected a sequence"),
-        (
-            json!({"a": {"command": ["x"], "deny": []}}),
-            "unknown field `deny`",
-        ),
-        (
-            json!({"a": {"command": ["x"], "env": ["A"]}}),
-            "unknown field `env`",
-        ),
-    ] {
-        let report = head(load(&servers, json!([])), reason);
-        assert!(report.contains("\n  1 | {"), "{report}");
-    }
-    // A profile names only servers the file has, each once.
-    fails(
-        load(&servers, json!(["files", "nope"])),
-        "UnknownServer",
-        "server: nope",
-    );
-    fails(
-        load(&servers, json!(["files", "files"])),
-        "InvalidConfig",
-        "",
-    );
-    // `SERVER` is `SERVER *`.
-    fails(
-        load(&servers, json!(["files *", "files"])),
-        "InvalidConfig",
-        "",
-    );
-    // A bad entry quotes its line.
-    for (entry, reason) in [
-        ("files  x", "InvalidToolPattern"),
-        ("files x y", "InvalidToolPattern"),
-        ("a,b x", "InvalidServerName"),
-        ("", "InvalidServerName"),
-    ] {
-        head(load(&servers, json!([entry])), reason);
-    }
-    // Entries for one server add up.
-    let cfg = load(&servers, json!(["files get_*", "git_2", "files put"])).unwrap();
-    let profile = &cfg.profile;
-    assert_eq!(profile.servers(), ["files", "git_2"]);
-    let shown = [("files", "get_x"), ("files", "put"), ("git_2", "any")];
-    assert!(
-        shown
-            .iter()
-            .all(|(server, tool)| profile.shows(server, tool))
-    );
-    let hidden = [("files", "put_x"), ("files", "ge"), ("other", "get_x")];
-    assert!(
-        !hidden
-            .iter()
-            .any(|(server, tool)| profile.shows(server, tool))
-    );
-}
 
 #[test]
 fn invocation_variables_start_as_host_bytes_and_clones_share_the_snapshot() {
@@ -462,8 +286,8 @@ fn a_bad_rule_or_missing_file_names_where() {
     put(&path, &file);
     let gone = crate::error::home(&tmp.path().join("gone.md"));
     let error = fails(Config::load(&path, None), "FileNotFound", &gone);
-    let field = format!("in: field `rules` of {shown}");
-    assert!(error.report(false).contains(&field), "{error}");
+    assert!(error.report(false).contains("field `rules`"), "{error}");
+    assert!(error.report(false).contains(&shown), "{error}");
     assert!(
         error
             .facts()
@@ -477,10 +301,10 @@ fn shell_words_use_the_requested_directory_and_failures_name_the_field() {
     let write = |command: &str| {
         lh_testkit::write(
             &path,
-            json!({"profiles": {"a": {
+            lh_testkit::config(json!({"profiles": {"a": {
                 "endpoint": "http://127.0.0.1:1/model", "model": "m", "shell": command,
                 "command_timeout_s": 5
-            }}}),
+            }}})),
         );
     };
     let clock = Clock::test(None);

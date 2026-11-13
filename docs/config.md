@@ -84,3 +84,7 @@ crew: {include: ../crew, with: {strong: models/strong, servers/slack: servers/sl
 - Approval of a foreign include by the digest of what it names, and the diff when it changes.
   Until then an include is trusted as the person's own line that names it.
 - A repository's own `.lh/config.yaml`; flows; skills that need a server.
+
+- Canonical-target confinement for rule files and other file-valued fields.
+  Paths are currently confined lexically; a symlink inside a foreign directory can
+  still name a file outside it. Includes themselves check canonical targets.

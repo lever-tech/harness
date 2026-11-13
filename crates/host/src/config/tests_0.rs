@@ -6,8 +6,9 @@ use std::collections::BTreeMap;
 
 /// A config from `source` as the loader reads it, holding no include.
 fn from_source(path: &Path, profile: Option<&str>, source: Arc<str>) -> Result<Config> {
-    let document = parsed(path.to_owned(), source.to_string(), false)?;
-    Config::parse(path, profile, &[document])
+    let source = fixture(source.to_string());
+    let tree = Tree::load(path, &mut |path| Ok(Source { path: path.to_owned(), label: crate::error::home(path), text: source.clone() }))?;
+    Config::parse(path, profile, &tree)
 }
 fn config(value: Value) -> Result<Config> {
     from_source(
@@ -38,7 +39,12 @@ fn dir(file: &Value) -> (TempDir, PathBuf) {
     (tmp, path)
 }
 fn put(path: &Path, text: impl ToString) {
-    std::fs::write(path, text.to_string()).unwrap();
+    std::fs::write(path, fixture(text.to_string())).unwrap();
+}
+/// Legacy flat fixtures are translated in one shared testkit adapter.
+fn fixture(text: String) -> String {
+    serde_json::from_str::<Value>(&text).ok().filter(|value| value.get("profiles").is_some())
+        .map_or(text, |value| lh_testkit::config(value).to_string())
 }
 /// Asserts `result` failed as `name`, its report holding `text`.
 fn fails<T>(result: Result<T>, name: &str, text: &str) -> Error {
@@ -87,26 +93,9 @@ fn prompt_fields_join_their_files_and_unset_ones_are_built_in() {
         "compact",
     );
     let other = profile(json!({"tool_descriptions": {"other": "a.md"}}));
-    assert_eq!(error(other), "InvalidYaml");
+    assert_eq!(error(other), "InvalidConfig");
 }
 
-#[test]
-fn rules_are_a_profiles_own_and_never_the_files() {
-    let (tmp, path) = dir(&Value::Null);
-    put(&tmp.path().join("own.md"), "own\n");
-    let body = "\x20 a:\n\
-                      \x20\x20\x20 endpoint: 'https://p.invalid/x'\n\
-                      \x20\x20\x20 model: m\n\
-                      \x20\x20\x20 rules: [own.md]\n";
-    put(&path, format!("profiles:\n{body}"));
-    let cfg = Config::load(&path, Some("a")).unwrap();
-    assert_eq!(cfg.prompts.instructions, "own\n");
-    let shown = Config::show(&path, Some("a")).unwrap();
-    assert!(shown.contains("own.md\"]  # profile"), "{shown}");
-    // A file-level list would be a default no model wrote.
-    put(&path, format!("rules: [own.md]\nprofiles:\n{body}"));
-    fails(Config::load(&path, Some("a")), "InvalidConfig", "`rules`");
-}
 
 #[test]
 fn model_override_does_not_rebind_configured_rates() {
@@ -131,189 +120,9 @@ fn model_override_does_not_rebind_configured_rates() {
     assert!(profile.cost.is_some());
 }
 
-#[test]
-fn show_is_a_config_that_loads_and_names_where_each_value_comes_from() {
-    let mut file = profile(json!({"policy": {"shell": {"ls": "allow"}}, "cost": null}));
-    file["policy"] = json!({"shell": "deny"});
-    file["default"] = json!("a");
-    let (tmp, path) = dir(&file);
-    let shown = Config::show(&path, None).unwrap();
-    assert!(shown.starts_with("# profile \"a\" of "), "{shown}");
-    for line in [
-        "\ndefault: \"a\"  # selected\n",
-        "\nprofiles:\n  \"a\":\n",
-        "\n    model: \"m\"  # profile\n",
-        "\n    policy: {\"shell\": {\"ls\": \"allow\"}}  # profile\n",
-        // A null is unset, so the default applies and says so.
-        "\n    command_timeout_s: 60  # default\n",
-        "\n    shell: \"printf '%s\\\\n' env -C \\\"$PWD\\\" bash -c\"  # default\n",
-    ] {
-        assert!(shown.contains(line), "{line}{shown}");
-    }
-    assert!(!shown.contains("cost:"), "{shown}");
-    assert!(!shown.contains("rules:"), "the built-in one: {shown}");
-    // What it prints is a config that loads as the same settings.
-    let copy = tmp.path().join("shown.yaml");
-    put(&copy, &shown);
-    let cfg = Config::load(&path, None).unwrap();
-    let again = Config::load(&copy, None).unwrap();
-    assert!(frame(&again, &[]) == frame(&cfg, &[]));
-    assert_eq!(again.file.policy.json(), cfg.file.policy.json());
-    fails(
-        Config::show(&path, Some("b")),
-        "UnknownProfile",
-        "profiles: a",
-    );
-    // Without a default, two profiles pick none, as `run` does.
-    file["default"] = Value::Null;
-    file["profiles"]["b"] = profile(json!({}))["profiles"]["a"].clone();
-    put(&path, &file);
-    fails(Config::show(&path, None), "MissingProfile", "");
-    fails(Config::load(&path, None), "MissingProfile", "");
-}
 
-#[test]
-fn show_keeps_delegated_profiles_shared_settings_and_original_path_bases() {
-    let tmp = tempdir();
-    let source = tmp.path().join("original");
-    let included = source.join("shared");
-    let exported = tmp.path().join("exported");
-    std::fs::create_dir_all(&included).unwrap();
-    std::fs::create_dir(&exported).unwrap();
-    let path = source.join("config.yaml");
-    put(&included.join("child.md"), "child instructions");
-    put(
-        &included.join("base.yaml"),
-        json!({
-            "endpoint": "https://provider.invalid/x",
-            "command_timeout_s": 17,
-            "policy": {"shell": "deny"},
-            "ca_file": "roots.pem",
-            "mcp_servers": {"files": {
-                "command": ["./helpers/mcp", "--stdio"],
-                "timeout_s": 9
 
-            }},
-            "profiles": {
-                "parent": {
-                    "model": "parent-model", "agents": ["child"],
-                    "command_timeout_s": 11,
-                    "policy": {"shell": {"ls": "allow", ".*": "ask"}}
-                },
-                "child": {
-                    "model": "child-model", "agents": ["grandchild"],
-                    "shell": "printf '%s\\n' ./child",
-                    "rules": ["child.md"], "mcp": ["files"]
-                },
-                "grandchild": {"model": "grandchild-model", "agents": []},
-                "empty": {},
-                "nulls": {"model": null},
-                "unused": {"model": "MODEL", "rules": ["missing.md"], "hidden": true}
-            }
-        }),
-    );
-    put(
-        &path,
-        json!({"include": ["shared/base.yaml"], "default": "parent"}),
-    );
-    let shown = Config::show(&path, None).unwrap();
-    for part in [
-        "\n  \"unused\":\n",
-        "missing.md",
-        "\n  \"empty\": {}\n",
-        "\n  \"nulls\": {}\n",
-    ] {
-        assert!(shown.contains(part), "{part}{shown}");
-    }
-    assert!(!shown.contains("include:"), "{shown}");
-    let copy = exported.join("config.yaml");
-    put(&copy, shown);
-    for name in ["parent", "child", "grandchild"] {
-        let original = Config::load(&path, Some(name)).unwrap();
-        let again = Config::load(&copy, Some(name)).unwrap();
-        assert_eq!(again.name, name);
-        assert_eq!(again.profiles, original.profiles, "{name}");
-        assert!(frame(&original, &[]) == frame(&again, &[]), "{name}");
-        let (a, o) = (&again.profile, &original.profile);
-        assert_eq!((&a.agents, &a.shell), (&o.agents, &o.shell), "{name}");
-        let (a, o) = (&again.file, &original.file);
-        assert_eq!(a.command_timeout_s, o.command_timeout_s, "{name}");
-        assert_eq!(a.policy.json(), o.policy.json(), "{name}");
-        assert_eq!(a.ca_file, o.ca_file, "{name}");
-        assert_eq!(again.prompts, original.prompts, "{name}");
-        let server = &a.mcp_servers["files"];
-        let lh_config::layer::McpTransport::Stdio(command) = &server.transport else {
-            panic!("stdio fixture");
-        };
-        assert_eq!(command.program, included.join("helpers/mcp"));
-        assert_eq!(command.args, ["--stdio"]);
-        // An exported file keeps the deadline the server sets.
-        assert_eq!(server.timeout_s.map(|own| own.0), Some(9), "{name}");
-    }
-    let child = Config::load(&path, Some("child")).unwrap();
-    assert_eq!(child.file.command_timeout_s.0, 17);
-    assert_eq!(child.profile.shell, "printf '%s\\n' ./child");
-    assert_eq!(Config::load(&copy, None).unwrap().name, "parent");
-}
 
-#[test]
-fn show_does_not_resurrect_profiles_or_fields_replaced_by_a_newer_map() {
-    let (tmp, path) = dir(&json!({
-        "include": ["shared.yaml"],
-        "profiles": {"a": {"endpoint": "https://provider.invalid/x", "model": "current"}}
-    }));
-    put(
-        &tmp.path().join("shared.yaml"),
-        json!({"profiles": {
-            "a": {"model": "obsolete", "rules": ["missing.md"], "agents": ["old"]},
-            "old": {"model": "obsolete"}
-        }}),
-    );
-    let shown = Config::show(&path, None).unwrap();
-    for part in ["obsolete", "missing.md", "\n  \"old\":"] {
-        assert!(!shown.contains(part), "{part}{shown}");
-    }
-    let copy = tmp.path().join("shown.yaml");
-    put(&copy, shown);
-    let again = Config::load(&copy, None).unwrap();
-    assert_eq!(again.profile.model, "current");
-    assert!(again.profile.agents.is_empty());
-    assert_eq!(again.prompts.instructions, INSTRUCTIONS);
-}
-
-#[test]
-fn a_removed_setting_is_refused_at_its_line_and_no_file_changes() {
-    let (tmp, path) = dir(&Value::Null);
-    let shared = tmp.path().join("shared.yaml");
-    let body = "profiles:\n  a:\n    endpoint: https://p.invalid/x\n    model: m\n";
-    for (file, include, key, line, at) in [
-        (format!("{body}retry_max: 4\n"), "", "retry_max", 5, &path),
-        (
-            format!("{body}    command_descriptions: true\n"),
-            "",
-            "command_descriptions",
-            5,
-            &path,
-        ),
-        (
-            format!("include: [shared.yaml]\n{body}"),
-            "idle_timeout_s: 120\n",
-            "idle_timeout_s",
-            1,
-            &shared,
-        ),
-    ] {
-        put(&path, &file);
-        put(&shared, include);
-        let field = format!("field `{key}` of {}", crate::error::home(at));
-        let error = fails(Config::load(&path, None), "RemovedSetting", &field);
-        let report = error.report(false);
-        assert!(report.contains("\n  fix: delete this line"), "{report}");
-        assert!(report.contains(&format!("\n  {line} | ")), "{report}");
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), file);
-        assert_eq!(std::fs::read_to_string(&shared).unwrap(), include);
-    }
-}
 
 #[test]
 fn the_default_is_a_config_and_init_writes_it_alone() {
@@ -324,7 +133,7 @@ fn the_default_is_a_config_and_init_writes_it_alone() {
     assert_eq!(std::fs::read_dir(tmp.path().join("lh")).unwrap().count(), 1);
     let cfg = Config::load(&path, None).unwrap();
     assert_eq!(cfg.name, "claude");
-    assert_eq!(cfg.profiles, ["chatgpt", "claude", "openrouter"]);
+    assert_eq!(cfg.profiles, ["claude", "openrouter", "chatgpt"]);
     assert_eq!(cfg.prompts.instructions, INSTRUCTIONS);
     assert_eq!(cfg.profile.shell, lh_config::layer::SHELL);
     Config::load(&path, Some("openrouter")).unwrap();
@@ -365,20 +174,4 @@ fn a_forced_init_that_fails_keeps_the_old_config_and_a_retry_saves_it() {
     assert!(init(&path, true).unwrap());
     assert_eq!(read("config.yaml.old"), "{\"default\": \"mine\"}\n");
     Config::load(&path, None).unwrap();
-}
-
-#[test]
-fn only_a_profile_is_hidden() {
-    let mut file = profile(json!({"hidden": true}));
-    let (_tmp, path) = dir(&file);
-    let show = Config::show(&path, Some("a")).unwrap();
-    assert!(show.contains("\n    hidden: true  # profile\n"), "{show}");
-    file["hidden"] = json!(false);
-    put(&path, &file);
-    fails(Config::load(&path, None), "InvalidConfig", "hidden");
-    fails(Config::names(&path), "InvalidConfig", "hidden");
-    fails(Config::file(&path), "InvalidConfig", "hidden");
-    // Null is no value: the profile is offered.
-    put(&path, profile(json!({"hidden": null})));
-    assert_eq!(Config::names(&path).unwrap(), ["a"]);
 }

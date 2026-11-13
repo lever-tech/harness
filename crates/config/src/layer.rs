@@ -1,151 +1,20 @@
-//! One layer of settings as a file writes it, the value types of its fields,
-//! and the default built in under every file.
-use crate::{document::resolve, manual::Field, yaml};
+//! Resolved configuration value types and their bounded validators.
 use lh_core::{
     argv::Argv,
     conversation::{server_named, tool_named},
     error::{Error, Result},
     json::Int,
-    media::{KINDS, Kind},
-    model::{CacheTtl, Effort, Wire},
-    policy::Policy,
-    usage::Cost,
 };
-use lh_fields::Fields;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::{Path, PathBuf},
+    path::PathBuf,
 };
 
-/// The configuration built in: every field a file leaves out comes from it,
-/// and `lh init` writes it.
+/// The starter written by `lh init`; never a layer of defaults.
 pub const DEFAULT: &str = include_str!("config.yaml");
-/// One layer of settings as a file writes it: the built-in default, the file,
-/// or one of its profiles. Each field it sets replaces the whole field of the
-/// layer under it; `over` stacks them. Every field is optional, so a layer
-/// names only what it sets, and each field's doc comment is its row in
-/// `lh config help`, with what its type takes.
-#[derive(Clone, Default, Deserialize, Fields)]
-#[serde(deny_unknown_fields)]
-pub struct Layer {
-    /// The profile used when no `--profile` is given; required once more than
-    /// one is offered. The file's own.
-    pub default: Option<String>,
-    /// Each profile is a provider and a model, and may set any field the
-    /// reference marks both or profile, never one marked file. The file's
-    /// own; a profile holds no profiles.
-    pub profiles: Option<BTreeMap<String, Layer>>,
-    /// Files applied beneath this one, later over earlier, each path relative
-    /// to the file that names it. One level: an included file cannot include.
-    /// A setting an included file makes can be overridden, never removed.
-    pub include: Option<Vec<PathBuf>>,
-    /// Left out of what lh lists and picks on its own; naming it still works.
-    pub hidden: Option<bool>,
-    /// A URL: where requests go, required. Plain http reaches only a loopback
-    /// host unless `allow_http`, and a URL with a character to escape is
-    /// refused.
-    pub endpoint: Option<String>,
-    /// The model's id at the provider; required, 1 to 256 bytes.
-    pub model: Option<String>,
-    /// The request and reply format; default `chat_completions`.
-    pub wire: Option<Wire>,
-    /// A shell command that prints the key, at most 4096 bytes. It runs once
-    /// per turn, in the config's directory, outside the session's shell.
-    /// Left out for a server that wants no key.
-    pub api_key_command: Option<String>,
-    /// Output cap; required on `anthropic_messages`. The provider's own
-    /// ceiling may be smaller, and its 400 names it.
-    pub max_tokens: Option<Int<1, { u32::MAX }>>,
-    /// How long Claude keeps the cached prompt; default `1h`. Only on
-    /// `anthropic_messages`, and refused on any other wire.
-    pub cache_ttl: Option<CacheTtl>,
-    /// The effort sent to the provider; `default` leaves the parameter out.
-    /// Claude takes no `none` or `minimal`.
-    pub reasoning_effort: Option<Effort>,
-    /// The efforts this model accepts, in picker order: at most eight, no
-    /// repeats, and it must hold `reasoning_effort`. Unset offers every effort
-    /// the wire takes; `[]` offers none.
-    pub reasoning_efforts: Option<Vec<Effort>>,
-    /// Fields merged into each request body, at most 4096 bytes of JSON. A key
-    /// that names a field the wire owns is refused.
-    pub extra_body: Option<Map<String, Value>>,
-    /// USD per million tokens, for the price a turn shows. Without the rates
-    /// there is no price, and it is never a bill; see Cost below.
-    pub cost: Option<Cost>,
-    /// The model's window. The source of the default `compact_threshold`,
-    /// which the status line measures the last response's tokens against.
-    pub context_tokens: Option<Int<1, 1_000_000_000>>,
-    /// Compact mid-turn, after a batch, once the last response's tokens reach
-    /// this; default `context_tokens` less `compact_reserve`.
-    pub compact_threshold: Option<Int<1, 1_000_000_000>>,
-    /// Tokens the window keeps free when compaction starts, so the turn that
-    /// crosses the threshold still fits; default 32000.
-    pub compact_reserve: Option<Int<1, 1_000_000_000>>,
-    /// Compaction policy: whole-atom tail tokens (20000), extra user tokens
-    /// (0), output masking (false), and an optional same-endpoint summary model.
-    pub compaction: Option<lh_core::compaction::Policy>,
-    /// Bytes of each command's output the model reads, from its start and its
-    /// end; default 32768. The output file keeps all of it.
-    pub command_output_bytes: Option<Int<1024, 1_048_576>>,
-    /// Types of file the model takes with `view`; no repeats. With any, the
-    /// `shell` tool offers `view`.
-    pub media: Option<Vec<Kind>>,
-    /// The MCP tools the model may use. `SERVER` alone is every tool of it;
-    /// `PATTERN` is a tool name or a start ending in `*`, and `*` alone is
-    /// every tool.
-    pub mcp: Option<Vec<McpEntry>>,
-    /// The servers `mcp` may name, and how to start each. The file's own; see
-    /// MCP servers below.
-    pub mcp_servers: Option<BTreeMap<ServerName, McpServer>>,
-    /// The profiles this one may start as children with the `agent` tool.
-    pub agents: Option<Vec<String>>,
-    /// Children that may run at once; default 4.
-    pub max_running_agents: Option<Int<1, 64>>,
-    /// The system message: these files, joined byte for byte, in place of the
-    /// one built in. A model writes its own, so a file cannot set this.
-    pub rules: Option<Vec<PathBuf>>,
-    /// The compaction prompt, and the prompt after a mid-turn compaction.
-    pub compact: Option<Vec<PathBuf>>,
-    /// Each tool's description, in place of the one built in; lh adds the
-    /// facts it knows, such as limits.
-    pub tool_descriptions: Option<ToolDescriptions>,
-    /// Directories the model reads with `load` as `NAME/PATH`, wherever the
-    /// shell runs; each directory in one that holds a `SKILL.md` is a skill.
-    /// See Mounts below.
-    pub mounts: Option<BTreeMap<String, Mount>>,
-    /// For each tool, regexes that match a call's whole text and what each
-    /// does; see Policy below. A profile's replaces the file's whole, and the
-    /// file's replaces the default's, which allows every `agent` call.
-    pub policy: Option<Policy>,
-    /// A shell command that prints the shell a new session's commands run
-    /// through, one word per line: the program, then its arguments, each
-    /// command appended last. It runs once, in `/bin/sh` where the `lh` that
-    /// starts the session runs, at most 4096 bytes; the session keeps what it
-    /// printed, and `/shell` edits it. By default, commands run in `bash`
-    /// where the session started; see Shell below.
-    pub shell: Option<String>,
-    /// Allow plain HTTP to any host, keys included; a loopback host needs no
-    /// setting.
-    pub allow_http: Option<bool>,
-    /// CA roots to trust, in place of the system's.
-    pub ca_file: Option<PathBuf>,
-    /// Take `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY` from the
-    /// environment; off by default.
-    pub proxy_env: Option<bool>,
-    /// The default time limit for a shell call, in seconds; default 60.
-    pub command_timeout_s: Option<Int<1, { lh_core::conversation::TIMEOUT_LIMIT }>>,
-    /// Elapsed seconds available for starting model retries; default 300, at most 1800.
-    /// Zero disables retries. Backoff and Retry-After count against it.
-    pub retry_budget_s: Option<Int<0, 1800>>,
-}
-
-/// What a field of this type takes, in the manual's words: the type says it,
-/// so no field says it twice.
-pub trait Accepts {
-    fn accepts() -> String;
-}
+/// The shell command used when a profile names none.
+pub const SHELL: &str = "printf '%s\\n' env -C \"$PWD\" bash -c";
 /// A host directory, available to the user and, with `read`, to the model.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(from = "MountValue")]
@@ -181,92 +50,6 @@ impl From<MountValue> for Mount {
         }
     }
 }
-/// The types whose phrase is fixed: one literal each, in the order the manual
-/// prints them.
-macro_rules! takes {
-    ($($type:ty => $words:literal),* $(,)?) => {$(
-        impl Accepts for $type {
-            fn accepts() -> String {
-                $words.to_owned()
-            }
-        }
-    )*};
-}
-takes! {
-    bool => "true or false",
-    String => "text",
-    PathBuf => "PATH",
-    Vec<Effort> => "[EFFORT...]",
-    Vec<PathBuf> => "[PATH...]",
-    Vec<String> => "[NAME...]",
-    Vec<McpEntry> => "[SERVER or SERVER PATTERN...]",
-    Map<String, Value> => "a map of JSON",
-    BTreeMap<String, Layer> => "NAME to a profile",
-    BTreeMap<String, String> => "ALIAS to COMMAND",
-    BTreeMap<ServerName, McpServer> => "NAME to a server",
-    BTreeMap<String, Mount> => "NAME to DIRECTORY or {dir: DIRECTORY, model: read | none}",
-    Cost => "a [cost block](#cost)",
-    lh_core::compaction::Policy => "{tail_tokens, keep_user_tokens, mask_outputs, summary_model}",
-    Policy => "a map of `shell`, `mcp`, `agent` to [rules](#policy)",
-    ToolDescriptions => "a map of `shell`, `mcp`, `agent` to FILE",
-    Argv => "[PROGRAM, ARG...]",
-}
-/// An optional field takes what its type takes: left out is no value.
-impl<T: Accepts> Accepts for Option<T> {
-    fn accepts() -> String {
-        T::accepts()
-    }
-}
-/// A number's own bounds, which the type carries.
-impl<const MIN: u32, const MAX: u32> Accepts for Int<MIN, MAX> {
-    fn accepts() -> String {
-        format!("{MIN} to {MAX}")
-    }
-}
-/// A closed set names itself, so a rename reaches the manual.
-impl Accepts for Wire {
-    fn accepts() -> String {
-        either(&spelled(&Wire::ALL))
-    }
-}
-impl Accepts for Effort {
-    fn accepts() -> String {
-        either(&spelled(&Effort::ALL))
-    }
-}
-impl Accepts for CacheTtl {
-    fn accepts() -> String {
-        either(&spelled(&[CacheTtl::FiveMinutes, CacheTtl::OneHour]))
-    }
-}
-impl Accepts for Vec<Kind> {
-    fn accepts() -> String {
-        format!("[{}]", either(&spelled(&KINDS)))
-    }
-}
-/// A closed set's names, in the order given, spelled as the file writes them:
-/// the serde name each type answers to.
-fn spelled<T: Serialize>(all: &[T]) -> Vec<String> {
-    (all.iter())
-        .filter_map(|value| match serde_json::to_value(value) {
-            Ok(Value::String(name)) => Some(name),
-            _ => None,
-        })
-        .collect()
-}
-/// A choice as the manual lists it: `a or b`.
-fn either(names: &[String]) -> String {
-    (names.iter())
-        .map(|name| format!("`{name}`"))
-        .collect::<Vec<_>>()
-        .join(" or ")
-}
-
-/// Fields only the file itself may set, never a profile.
-pub(crate) const FILE_ONLY: [&str; 4] = ["default", "profiles", "include", "mcp_servers"];
-/// Fields only a profile may set, never the file: `hidden` where a document is
-/// read, the other two in the merge.
-pub(crate) const PROFILE_ONLY: [&str; 3] = ["hidden", "rules", "shell"];
 /// The files that replace tools' own descriptions, each optional; lh adds
 /// the facts it knows, such as limits.
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -351,7 +134,7 @@ impl std::fmt::Debug for RemoteMcp {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct McpWire {
+pub(crate) struct McpWire {
     command: Option<Argv>,
     url: Option<String>,
     allow_http: Option<bool>,
@@ -377,9 +160,9 @@ impl TryFrom<McpWire> for McpServer {
             }
             (None, Some(url)) => {
                 let allow_http = wire.allow_http.unwrap_or(false);
-                mcp_url(&url, allow_http)?;
+                mcp_url(&url, allow_http).map_err(|error| error.field("url"))?;
                 let headers = wire.headers.unwrap_or_default();
-                mcp_headers(&headers)?;
+                mcp_headers(&headers).map_err(|error| error.field("headers"))?;
                 if wire.credential_command.is_some() && wire.oauth.is_some()
                     || (wire.credential_command.is_some() || wire.oauth.is_some())
                         && headers
@@ -389,7 +172,7 @@ impl TryFrom<McpWire> for McpServer {
                     return Err(Error::new("InvalidMcpServer"));
                 }
                 if let Some(oauth) = &wire.oauth {
-                    mcp_oauth_url(&oauth.issuer)?;
+                    mcp_oauth_url(&oauth.issuer).map_err(|error| error.field("oauth"))?;
                     if oauth.client_id.as_ref().is_some_and(|id| {
                         id.is_empty()
                             || id.len() > 4096
@@ -550,7 +333,7 @@ impl ToolPattern {
         }
     }
 }
-/// One entry of a profile's `mcp`: `SERVER`, every tool, or `SERVER PATTERN`.
+/// One resolved server and tool pattern selected by a profile.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "String")]
 pub struct McpEntry {
@@ -568,89 +351,25 @@ impl TryFrom<String> for McpEntry {
     }
 }
 
-impl Layer {
-    /// This layer's paths against `base`, the directory of the file that
-    /// names them. A program without a slash, of an MCP server or a policy
-    /// program, is left for `PATH`.
-    pub(crate) fn resolve(&mut self, base: &Path) -> Result<()> {
-        let at = |field: &'static str| {
-            move |path: &mut PathBuf| -> Result<()> {
-                *path = resolve(base, path).map_err(|error| error.field(field))?;
-                Ok(())
-            }
-        };
-        if let Some(path) = self.ca_file.as_mut() {
-            at("ca_file")(path)?;
-        }
-        for (field, paths) in [
-            ("rules", self.rules.as_mut()),
-            ("compact", self.compact.as_mut()),
-        ] {
-            paths.into_iter().flatten().try_for_each(at(field))?;
-        }
-        for path in self.mounts.iter_mut().flat_map(BTreeMap::values_mut) {
-            at("mounts")(&mut path.dir)?;
-        }
-        if let Some(tools) = &mut self.tool_descriptions {
-            let paths = [&mut tools.shell, &mut tools.mcp, &mut tools.agent];
-            paths
-                .into_iter()
-                .flatten()
-                .try_for_each(at("tool_descriptions"))?;
-        }
-        for server in self.mcp_servers.iter_mut().flat_map(BTreeMap::values_mut) {
-            let command = match &mut server.transport {
-                McpTransport::Stdio(command) => Some(command),
-                McpTransport::Http(remote) => remote.credential_command.as_mut(),
-            };
-            let Some(command) = command else {
-                continue;
-            };
-            let program = &mut command.program;
-            if program.to_string_lossy().contains('/') {
-                at("mcp_servers")(program)?;
-            }
-        }
-        for argv in self.policy.iter_mut().flat_map(Policy::programs) {
-            if argv.program.to_string_lossy().contains('/') {
-                at("policy")(&mut argv.program)?;
-            }
-        }
-        // A profile's own paths, against the file that holds it. Parsing
-        // refuses a profile inside a profile, so this recurses once.
-        for profile in self.profiles.iter_mut().flat_map(BTreeMap::values_mut) {
-            profile.resolve(base)?;
-        }
-        Ok(())
-    }
-}
-/// The shell command a profile that names none runs: commands run in the
-/// directory the session started in.
-pub const SHELL: &str = "printf '%s\\n' env -C \"$PWD\" bash -c";
-/// The default's layer, without its example profiles.
-pub(crate) fn builtin() -> Layer {
-    let layer = yaml::document::<Layer>(DEFAULT.as_bytes());
-    let mut layer = layer.expect("the default configuration parses");
-    // The shell is a profile's, so the shipped default cannot set it at the
-    // file's level: a profile that names none runs this.
-    layer.shell = layer.shell.or_else(|| Some(SHELL.into()));
-    Layer {
-        default: None,
-        profiles: None,
-        ..layer
-    }
-}
-/// The profile the default configuration selects, and the command that
-/// prints its key: what a new user checks first.
+/// The starter's default profile and key command, read through the schema.
 pub fn starter() -> (String, Option<String>) {
-    let layer = yaml::document::<Layer>(DEFAULT.as_bytes());
-    let mut layer = layer.expect("the default configuration parses");
-    let name = layer.default.take().expect("the default names a profile");
-    let profile = layer
-        .profiles
-        .as_mut()
-        .and_then(|profiles| profiles.remove(&name));
-    (name, profile.and_then(|profile| profile.api_key_command))
+    let path = std::path::Path::new("/config.yaml");
+    let tree = crate::tree::Tree::load(path, &mut |path| {
+        Ok(crate::tree::Source {
+            path: path.to_owned(),
+            label: "starter".into(),
+            text: DEFAULT.into(),
+        })
+    })
+    .expect("the starter tree loads");
+    let config = crate::settings::Config::parse(path, &tree, None, |_| {
+        Ok(crate::prompts::Prompts {
+            compact: "Summarize.".into(),
+            ..Default::default()
+        })
+    })
+    .expect("the starter default reads");
+    (config.name, config.profile.api_key_command)
 }
 
 #[cfg(test)]

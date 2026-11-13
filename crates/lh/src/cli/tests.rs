@@ -166,8 +166,12 @@ fn man_holds_every_kept_command_flag_note_and_config_field() {
     for note in NOTES {
         assert!(page.contains(&roff::inline(note)));
     }
-    for field in lh_config::layer::Layer::FIELDS {
-        assert!(page.contains(&format!(".IP \"\\fB{}\\fP\" 2\n", field.name)));
+    for row in lh_config::manual::manual()
+        .lines()
+        .filter(|line| line.starts_with("| `"))
+    {
+        let name = row.split('`').nth(1).unwrap();
+        assert!(page.contains(&format!(".IP \"\\fB{name}\\fP\" 2\n")));
     }
     assert!(!page.contains(".SH KEYS AND COMMANDS"));
     assert!(!page.contains("{{fields}}"));

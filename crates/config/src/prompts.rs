@@ -1,11 +1,11 @@
 //! The prompts a configuration gives: the system message and the tools'
 //! descriptions built in, and the checks every prompt passes.
-use crate::yaml;
 use lh_core::{
     conversation::PROMPT_LIMIT,
     error::{Error, Fact, Result},
     text,
 };
+use lh_yaml::{Limits, Value};
 use serde::{Deserialize, Serialize};
 
 /// The built-in prompts, each of which a field may replace: unset, the one
@@ -88,13 +88,24 @@ pub fn description(head: &[u8]) -> Result<Option<String>> {
     if end == rest.len() {
         return Ok(None);
     }
-    let Ok(front) = yaml::value(&rest.as_bytes()[..end]) else {
+    let Ok(front) = lh_yaml::read(&rest[..end], &Limits::default()) else {
         return Ok(None);
     };
-    let Some(description) = front.get("description") else {
+    let Value::Map(members) = &front.value else {
         return Ok(None);
     };
-    let description = description.as_str().ok_or_else(invalid)?;
+    let Some((_, description)) = members
+        .iter()
+        .find(|(key, _)| crate::tree::scalar(key) == Some("description"))
+    else {
+        return Ok(None);
+    };
+    if let Value::Scalar { text, plain: true } = &description.value
+        && (matches!(text.as_str(), "null" | "~" | "true" | "false") || text.parse::<f64>().is_ok())
+    {
+        return Err(invalid());
+    }
+    let description = crate::tree::scalar(description).ok_or_else(invalid)?;
     let line = description.split_whitespace().collect::<Vec<_>>().join(" ");
     if line.is_empty() || line.chars().count() > DESCRIPTION_LIMIT || line.chars().any(text::moves)
     {

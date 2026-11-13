@@ -69,11 +69,18 @@ fn init_writes_the_default_starter_and_keeps_what_it_replaces() {
     let show = output(lh(tmp.path()).args(["config", "show", "--profile", "openrouter"]));
     lh_testkit::succeeded(&show);
     let shown = String::from_utf8_lossy(&show.stdout);
-    assert!(shown.starts_with("# profile \"openrouter\" of "), "{shown}");
-    let model = r#"    model: "anthropic/claude-opus-5.5"  # profile"#;
-    for row in [model, r#"    policy: {"agent": "allow"}  # file"#] {
-        assert!(shown.contains(&format!("\n{row}\n")), "{shown}");
-    }
+    assert!(
+        shown.starts_with("# effective profile \"openrouter\""),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("id: \"anthropic/claude-opus-5.5\"  # ~/config/lh/config.yaml:"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains(r#"policy: {"agent": "allow"}  # <constant>:0"#),
+        "{shown}"
+    );
 
     let again = init(false);
     lh_testkit::succeeded(&again);
@@ -131,7 +138,9 @@ fn auth_finds_its_login_and_config_without_paths() {
     fs::create_dir_all(&config).unwrap();
     write(
         &config.join("config.yaml"),
-        json!({"ca_file":"ca.pem","profiles":{}}),
+        lh_testkit::config(
+            json!({"endpoint":"https://provider.invalid/x","model":"fixture","ca_file":"ca.pem"}),
+        ),
     );
     fs::write(config.join("ca.pem"), "not a certificate").unwrap();
     let ca = config.join("ca.pem");

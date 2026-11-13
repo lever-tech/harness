@@ -1,0 +1,186 @@
+//! Closed records. These tables are both the reader's vocabulary and the manual.
+use crate::tree::{At, Tree, scalar};
+use lh_core::error::{Error, Fact, Result};
+use serde::de::DeserializeOwned;
+use std::collections::BTreeMap;
+
+pub(crate) struct Field {
+    pub(crate) name: &'static str,
+    pub(crate) takes: &'static str,
+    pub(crate) doc: &'static str,
+}
+
+macro_rules! fields {
+    ($name:ident { $($field:ident: $takes:literal => $doc:literal),* $(,)? }) => {
+        pub(crate) const $name: &[Field] = &[$(Field {
+            name: stringify!($field), takes: $takes, doc: $doc,
+        }),*];
+    };
+}
+
+fields!(PROFILE {
+    model: "MODEL name or record" => "Required model, with its provider.",
+    effort: "EFFORT" => "Default effort; must be offered by the model and wire.",
+    rules: "[PATH...]" => "System prompt files joined byte for byte; unset uses the built-in prompt.",
+    compact: "[PATH...]" => "Compaction prompt files; unset uses the built-in prompt.",
+    tool_descriptions: "name or {shell, mcp, agent}" => "Files replacing the tools' descriptions.",
+    mcp: "[SERVER or {server, tools, name}...]" => "Selected servers and optional tool patterns; absent servers grant nothing.",
+    agents: "[PROFILE...]" => "Profiles this model may start; cycles are refused.",
+    policy: "POLICY name or record" => "Ordered whole-call rules per tool; default allows agent calls.",
+    shell: "text" => "Command printing a shell launcher, at most 4096 bytes, without NUL.",
+    mounts: "NAME to PATH or {dir: PATH, model: read | none}" => "Named host directories; read is the default model access.",
+    compact_threshold: "1 to 1000000000" => "Compact after a batch at this many tokens; default window less reserve.",
+    compact_reserve: "1 to 1000000000" => "Tokens kept free at compaction; default 32000.",
+    compaction: "{tail_tokens, keep_user_tokens, mask_outputs, summary_model}" => "Whole-atom compaction policy; summaries run no tools.",
+    command_output_bytes: "1024 to 1048576" => "Command output the model reads; default 32768 bytes.",
+    command_timeout_s: "1 to 1800" => "Default shell call time limit; default 60 seconds.",
+    max_running_agents: "1 to 64" => "Concurrent children; default 4.",
+    retry_budget_s: "0 to 1800" => "Elapsed retry budget; default 300 seconds; zero disables retries.",
+});
+fields!(MODEL {
+    id: "text" => "Required provider model id, 1 to 256 bytes; MODEL must be replaced.",
+    provider: "PROVIDER name or record" => "Required provider connection settings.",
+    context_tokens: "1 to 1000000000" => "Model window used to derive the compaction threshold.",
+    max_tokens: "1 to 4294967295" => "Reply cap, smaller than the window; required for Claude.",
+    cost: "rates record" => "Nonnegative USD per million tokens, for displayed estimates only.",
+    media: "[MIME...]" => "Supported media types, without repeats.",
+    cache_ttl: "5m | 1h" => "Claude-only prompt cache lifetime; default 1h on Claude.",
+    extra_body: "JSON map" => "Extra request fields, at most 4096 bytes, excluding wire-owned keys.",
+    efforts: "[EFFORT...]" => "Allowed efforts in picker order, no repeats; unset offers the wire's set.",
+});
+fields!(PROVIDER {
+    endpoint: "URL" => "Required endpoint; plain HTTP requires loopback or allow_http.",
+    wire: "chat_completions | openai_responses | anthropic_messages" => "Request format; default chat_completions.",
+    api_key_command: "text" => "Command printing a key, at most 4096 bytes; runs only at a request.",
+    ca_file: "PATH" => "CA roots replacing the system roots.",
+    allow_http: "boolean" => "Allow plaintext to non-loopback hosts; default false.",
+    proxy_env: "boolean" => "Use proxy environment variables; default false.",
+});
+fields!(SERVER {
+    command: "[PROGRAM, ARG...]" => "Stdio transport, exclusive with url; starts only when used.",
+    url: "URL" => "HTTP transport; neither transport means an absent server.",
+    allow_http: "boolean" => "Allow non-loopback plaintext MCP; default false.",
+    headers: "text map" => "Bounded static HTTP headers; values are redacted in show.",
+    dialect: "current | legacy" => "Protocol dialect; unset discovers it.",
+    credential_command: "[PROGRAM, ARG...]" => "Lazy HTTP credential command, redacted in show.",
+    oauth: "{issuer, client_id, scopes, callback_port}" => "Pinned HTTPS public-client OAuth settings.",
+    timeout_s: "1 to 1800" => "Server operation deadline.",
+});
+fields!(POLICY {
+    shell: "rules or action" => "Shell whole-call regex rules in written order; last match wins.",
+    mcp: "rules or action" => "MCP whole-call regex rules in written order; last match wins.",
+    agent: "rules or action" => "Agent whole-call regex rules in written order; last match wins.",
+});
+fields!(TOOLS {
+    shell: "PATH" => "Shell tool description file.",
+    mcp: "PATH" => "MCP tool description file.",
+    agent: "PATH" => "Agent tool description file.",
+});
+fields!(SELECTION {
+    server: "SERVER name or record" => "Required server selection.",
+    tools: "[PATTERN...]" => "Tool name or prefix ending in *, default every tool.",
+    name: "NAME" => "Visible name; required for an inline server.",
+});
+fields!(MOUNT {
+    dir: "PATH" => "Required host directory.",
+    model: "read | none" => "Model access; default read.",
+});
+
+pub(crate) const RECORDS: &[(&str, &[Field])] = &[
+    ("Profile", PROFILE),
+    ("Model", MODEL),
+    ("Provider", PROVIDER),
+    ("Server", SERVER),
+    ("Policy", POLICY),
+    ("Tool descriptions", TOOLS),
+    ("MCP selection", SELECTION),
+    ("Mount", MOUNT),
+];
+
+pub(crate) struct Record<'a> {
+    pub(crate) tree: &'a Tree,
+    pub(crate) at: At<'a>,
+    fields: BTreeMap<&'a str, At<'a>>,
+}
+impl<'a> Record<'a> {
+    pub(crate) fn read(tree: &'a Tree, at: At<'a>, fields: &[Field]) -> Result<Self> {
+        let at = tree.input(at)?;
+        let at = if scalar(at.node).is_some() {
+            tree.name(at)?.at
+        } else {
+            at
+        };
+        let mut values = BTreeMap::new();
+        for (key, value) in tree.members(at)? {
+            let name = scalar(key).unwrap_or_default();
+            if !fields.iter().any(|field| field.name == name) {
+                let allowed = fields
+                    .iter()
+                    .map(|field| field.name)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let reason = format!("unknown field `{name}`; allowed fields: {allowed}");
+                return Err(tree.fail(at.inside(key), "InvalidConfig", &reason));
+            }
+            values.insert(name, value);
+        }
+        Ok(Self {
+            tree,
+            at,
+            fields: values,
+        })
+    }
+    pub(crate) fn get(&self, name: &str) -> Option<At<'a>> {
+        self.fields.get(name).copied()
+    }
+    pub(crate) fn need(&self, name: &str) -> Result<At<'a>> {
+        self.get(name).ok_or_else(|| {
+            self.tree.fail(
+                self.at,
+                "InvalidConfig",
+                &format!("missing required field `{name}`"),
+            )
+        })
+    }
+    pub(crate) fn typed<T: DeserializeOwned>(&self, name: &'static str) -> Result<Option<T>> {
+        self.get(name)
+            .map(|at| self.tree.typed(at).map_err(|error| error.field(name)))
+            .transpose()
+    }
+    pub(crate) fn path(&self, name: &str) -> Result<Option<std::path::PathBuf>> {
+        self.get(name)
+            .map(|at| self.tree.path(self.tree.input(at)?))
+            .transpose()
+    }
+    pub(crate) fn paths(&self, name: &str) -> Result<Option<Vec<std::path::PathBuf>>> {
+        self.get(name)
+            .map(|at| {
+                self.tree
+                    .items(at)?
+                    .into_iter()
+                    .map(|at| self.tree.path(at))
+                    .collect()
+            })
+            .transpose()
+    }
+    pub(crate) fn locate(&self, error: Error) -> Error {
+        let field = error.facts().iter().find_map(|fact| match fact {
+            Fact::Field(name) => Some(*name),
+            _ => None,
+        });
+        let name = match field {
+            Some("reasoning_effort") => "effort",
+            Some("reasoning_efforts") => "efforts",
+            Some("model") => "id",
+            Some(name) => name,
+            None if error.name() == "InvalidExtraBody" => "extra_body",
+            None => "",
+        };
+        let at = self.get(name).unwrap_or(self.at);
+        let mut located = self.tree.fail(at, error.name(), &error.report(false));
+        for fact in error.facts() {
+            located = located.with(fact.clone());
+        }
+        located
+    }
+}

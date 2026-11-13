@@ -68,12 +68,20 @@ pub(super) fn tools(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<
     let cfgs = (names.iter())
         .map(|name| Config::load(&path, Some(name)))
         .collect::<Result<Vec<_>>>()?;
-    let first = cfgs.first().ok_or(Error::new("MissingProfile"))?;
+    if cfgs.is_empty() {
+        return Err(Error::new("MissingProfile"));
+    }
     let offering = |name: &str| {
         cfgs.iter()
             .find(|cfg| cfg.profile.servers().contains(&name))
     };
-    let offered = (first.file.mcp_servers.iter()).filter(|(name, _)| offering(name).is_some());
+    let mut offered = std::collections::BTreeMap::new();
+    for cfg in &cfgs {
+        for (name, server) in &cfg.file.mcp_servers {
+            offered.entry(name).or_insert(server);
+        }
+    }
+    let offered = offered.into_iter();
     let wanted = invocation.values.first();
     if let Some(name) = wanted
         && offering(name).is_none()

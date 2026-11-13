@@ -64,6 +64,13 @@ pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8
         .get("state-dir")
         .map(PathBuf::from)
         .map_or_else(config::state_root, Ok)?;
+    if named == "new" && !state.join(lh_daemon::socket::NAME).try_exists()? {
+        let path = config_path(invocation)?;
+        if !path.try_exists()? {
+            return super::missing(Err(Error::new(Error::FILE_NOT_FOUND)), &path, invocation);
+        }
+    }
+
     let mut launch = Launch::current()?;
     if invocation.has("config") {
         launch.config = Some(config_path(invocation)?);

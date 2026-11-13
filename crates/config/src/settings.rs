@@ -1,12 +1,8 @@
-//! The settings a configuration gives once merged: the selected profile
-//! over the file over the default, checked, and split into the shared
-//! settings, the profile's, and the views'.
+//! Consumer-facing resolved settings; no inheritance, merging, or host I/O.
 use crate::{
-    document::{Document, fold},
-    layer::{
-        FILE_ONLY, Layer, McpEntry, McpServer, PROFILE_ONLY, ServerName, ToolDescriptions, builtin,
-    },
+    layer::{McpEntry, McpServer, ServerName, ToolDescriptions},
     prompts::Prompts,
+    tree::Tree,
 };
 use lh_core::{conversation::Message, record::Frame};
 use lh_core::{
@@ -30,23 +26,14 @@ pub const LIMIT: usize = 1024 * 1024;
 /// The longest silence allowed while waiting for a response or its next
 /// chunk, in seconds.
 pub const IDLE_TIMEOUT_S: u32 = 120;
-/// Refuse a file-level field only a profile may set: a file-level `rules`
-/// would be a default no model wrote, and a file-level shell a program no
-/// profile named.
-fn profile_only(file: &Layer) -> Result<()> {
-    match PROFILE_ONLY.into_iter().find(|field| file.sets(field)) {
-        Some(field) => Err(Error::new("InvalidConfig").field(field)),
-        None => Ok(()),
-    }
-}
-/// Provider and model fields of the selected profile, merged.
+/// Provider and model fields of the selected profile, resolved.
 #[derive(Clone)]
 pub struct Profile {
     pub endpoint: String,
     pub model: String,
     /// Model-specific metadata names the configured model, not a later
     /// `--model` override of the effective request model.
-    configured_model: String,
+    pub(crate) configured_model: String,
     pub wire: Wire,
     pub api_key_command: Option<String>,
     pub max_tokens: Option<Int<1, { u32::MAX }>>,
@@ -66,8 +53,7 @@ pub struct Profile {
     pub shell: String,
 }
 
-/// The rest of the settings, merged: the file's, the profile's over them,
-/// and the default's under both.
+/// The profile's prompts, selected servers, host paths, policy and limits.
 #[derive(Clone)]
 pub struct File {
     /// Each prompt's files; unset, the built-in prompt.
@@ -85,102 +71,20 @@ pub struct File {
     pub command_timeout_s: Int<1, { lh_core::conversation::TIMEOUT_LIMIT }>,
     pub retry_budget_s: u32,
 }
-/// The mounts, each named as a server is: a name `load` can spell.
-fn mounts(
-    mounts: Option<BTreeMap<String, crate::layer::Mount>>,
-) -> Result<BTreeMap<String, crate::layer::Mount>> {
-    let mounts = mounts.unwrap_or_default();
-    match mounts
-        .keys()
-        .all(|name| lh_core::conversation::server_named(name))
-    {
-        true => Ok(mounts),
-        false => Err(Error::new("InvalidMountName").field("mounts")),
-    }
-}
-/// A field the merged layers must set: the default sets all but the
-/// endpoint and model.
-fn need<T>(value: Option<T>, field: &'static str) -> Result<T> {
-    value.ok_or_else(|| Error::new("InvalidConfig").field(field))
-}
-/// A shell command: some text, at most 4096 bytes, without a NUL.
-fn shell(command: Option<String>) -> Result<String> {
-    let command = need(command, "shell")?;
-    match command.trim().is_empty() || command.len() > 4096 || command.contains('\0') {
-        true => Err(Error::new("InvalidConfig").field("shell")),
-        false => Ok(command),
-    }
-}
 impl File {
-    fn take(layer: &mut Layer) -> Result<Self> {
-        Ok(Self {
-            rules: layer.rules.take(),
-            compact: layer.compact.take(),
-            tool_descriptions: layer.tool_descriptions.take().unwrap_or_default(),
-            mcp_servers: layer.mcp_servers.take().unwrap_or_default(),
-            mounts: mounts(layer.mounts.take())?,
-            policy: layer.policy.take().unwrap_or_default(),
-            ca_file: layer.ca_file.take(),
-            allow_http: layer.allow_http.unwrap_or_default(),
-            proxy_env: layer.proxy_env.unwrap_or_default(),
-            command_timeout_s: need(layer.command_timeout_s, "command_timeout_s")?,
-            retry_budget_s: need(layer.retry_budget_s, "retry_budget_s")?.0,
-        })
-    }
-    /// The shared settings of the documents without a profile, for a command
-    /// that needs none: refused as `parse` refuses them, views' fields
-    /// included.
-    pub fn shared(documents: &[Document]) -> Result<Self> {
-        let mut layer = fold(documents);
-        layer.profiles = None;
-        profile_only(&layer)?;
-        let mut merged = layer.over(builtin());
-        let file = Self::take(&mut merged)?;
-        Ok(file)
+    /// The default profile's host settings, without reading prompts or requiring
+    /// a usable model id. Authentication must work before MODEL is filled in.
+    pub fn read(tree: &Tree) -> Result<Self> {
+        crate::read::shared(tree)
     }
 }
+
 impl Profile {
     /// Rates belong to the model actually requested, never a profile edited since.
     pub fn rates(&self, model: &str) -> Option<Cost> {
         self.cost.filter(|_| self.configured_model == model)
     }
 
-    fn take(layer: &mut Layer) -> Result<Self> {
-        let endpoint = need(layer.endpoint.take(), "endpoint")?;
-        let model = need(layer.model.take(), "model")?;
-        let max_tokens = layer.max_tokens;
-        let context_tokens = layer.context_tokens;
-        // The window less its reserve; `validate` refuses a reply that
-        // fills the window.
-        let reserve = need(layer.compact_reserve, "compact_reserve")?.0;
-        let room = context_tokens.map(|window| Int(window.0.saturating_sub(reserve).max(1)));
-        let compaction = layer.compaction.take().unwrap_or_default();
-        compaction
-            .check()
-            .map_err(|error| error.field("compaction"))?;
-        Ok(Self {
-            compaction,
-            endpoint,
-            configured_model: model.clone(),
-            model,
-            wire: layer.wire.unwrap_or_default(),
-            api_key_command: layer.api_key_command.take(),
-            max_tokens,
-            cache_ttl: layer.cache_ttl,
-            reasoning_effort: layer.reasoning_effort,
-            reasoning_efforts: layer.reasoning_efforts.take(),
-            cost: layer.cost,
-            context_tokens,
-            compact_threshold: layer.compact_threshold.or(room),
-            command_output_bytes: need(layer.command_output_bytes, "command_output_bytes")?,
-            media: layer.media.take().unwrap_or_default(),
-            mcp: layer.mcp.take().unwrap_or_default(),
-            agents: layer.agents.take().unwrap_or_default(),
-            max_running_agents: need(layer.max_running_agents, "max_running_agents")?,
-            extra_body: layer.extra_body.take(),
-            shell: shell(layer.shell.take())?,
-        })
-    }
     /// The MCP servers this profile shows, each once, in order.
     pub fn servers(&self) -> Vec<&str> {
         let mut servers: Vec<&str> = Vec::new();
@@ -285,7 +189,7 @@ fn valid_efforts(efforts: &[Effort], default: Option<Effort>) -> bool {
 #[derive(Clone)]
 pub struct Config {
     pub name: String,
-    /// The profiles lh offers: all but the hidden ones, and the current one.
+    /// Listed profile short names, in written order.
     pub profiles: Vec<String>,
     pub profile: Profile,
     /// The effort chosen over the profile's, if any: `/effort`, `--effort`,
@@ -301,58 +205,20 @@ pub struct Config {
     pub auto: bool,
 }
 impl Config {
-    /// The documents the host read for the file at `path`, what it includes
-    /// first and the file itself last, merged with `profile` or else the one
-    /// the file picks. `prompts` gives the prompts the shared settings name,
-    /// which only the host can read. An error does not name the file.
+    /// Read the selected profile and its reachable agents from the closed tree.
+    /// The host supplies prompt reading; no command runs here.
     pub fn parse(
         path: &Path,
-        documents: &[Document],
+        tree: &Tree,
         profile: Option<&str>,
-        prompts: impl FnOnce(&File) -> Result<Prompts>,
+        prompts: impl Fn(&File) -> Result<Prompts>,
     ) -> Result<Self> {
-        let (root, _) = documents.split_last().ok_or(Error::new("InvalidConfig"))?;
-        if root.source.len() > LIMIT {
-            return Err(Error::new("InputLimit"));
-        }
-        let mut file = fold(documents);
-        let mut profiles = file.profiles.take().unwrap_or_default();
-        let name = select(&profiles, file.default.as_deref(), profile)?;
-        let names = shown(&profiles, &name);
-        acyclic(&profiles, &file)?;
-        let selected = profiles
-            .remove(&name)
-            .ok_or_else(|| unknown_profile(&profiles))?;
-        if let Some(field) = FILE_ONLY.into_iter().find(|field| selected.sets(field)) {
-            return Err(Error::new("InvalidConfig").field(field));
-        }
-        profile_only(&file)?;
-        let mut merged = selected.over(file).over(builtin());
-        let file = File::take(&mut merged)?;
-        let profile = Profile::take(&mut merged)?;
-        let prompts = prompts(&file)?;
-        prompts.check()?;
-        let config = Self {
-            profile,
-            profiles: names,
-            prompts,
-            name,
-            effort: None,
-            auto: false,
-            file,
-            path: path.to_owned(),
-        };
-        config.validate()?;
-        Ok(config)
+        crate::read::parse(path, tree, profile, prompts)
     }
 
-    /// The names of the profiles the documents give.
-    pub fn names(documents: &[Document]) -> Vec<String> {
-        fold(documents)
-            .profiles
-            .unwrap_or_default()
-            .into_keys()
-            .collect()
+    /// Listed profile short names, in written order.
+    pub fn names(tree: &Tree) -> Result<Vec<String>> {
+        Ok(tree.profiles()?.into_iter().map(|(name, _)| name).collect())
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -410,109 +276,9 @@ impl Config {
         self.effort.or(self.profile.reasoning_effort)
     }
 }
-/// Every name in a profile's `agents`, its own or the file's, is a profile,
-/// and no profile can start itself through them, however deep: so a tree of
-/// children is never deeper than the profiles.
-fn acyclic(profiles: &BTreeMap<String, Layer>, file: &Layer) -> Result<()> {
-    let agents = |name: &str| {
-        let profile = profiles.get(name).and_then(|layer| layer.agents.as_ref());
-        profile
-            .or(file.agents.as_ref())
-            .map_or(&[][..], Vec::as_slice)
-    };
-    for name in profiles.keys() {
-        if let Some(unknown) = agents(name).iter().find(|a| !profiles.contains_key(*a)) {
-            let error = Error::new("UnknownProfile").with(Fact::Detail("profile", unknown.into()));
-            return Err(error.field("agents"));
-        }
-    }
-    // A shallow config may describe a deep graph. Keep its DFS on the heap,
-    // and visit each edge once without rescanning the completed names or path.
-    enum Visit {
-        Active(usize),
-        Done,
-    }
-    let mut visited = BTreeMap::new();
-    let mut stack = Vec::new();
-    for name in profiles.keys().map(String::as_str) {
-        if visited.contains_key(name) {
-            continue;
-        }
-        visited.insert(name, Visit::Active(0));
-        stack.push((name, agents(name).iter()));
-        while let Some((name, children)) = stack.last_mut() {
-            let Some(child) = children.next() else {
-                visited.insert(*name, Visit::Done);
-                stack.pop();
-                continue;
-            };
-            let child = child.as_str();
-            match visited.get(child) {
-                Some(Visit::Done) => {}
-                Some(Visit::Active(at)) => {
-                    let cycle = stack[*at..].iter().map(|(name, _)| *name).chain([child]);
-                    let cycle = cycle.collect::<Vec<_>>().join(" -> ");
-                    let error = Error::new("AgentCycle").with(Fact::Detail("profiles", cycle));
-                    return Err(error.field("agents"));
-                }
-                None => {
-                    visited.insert(child, Visit::Active(stack.len()));
-                    stack.push((child, agents(child).iter()));
-                }
-            }
-        }
-    }
-    Ok(())
-}
-/// The names of `profiles` lh offers, `current` always.
-fn shown(profiles: &BTreeMap<String, Layer>, current: &str) -> Vec<String> {
-    (profiles.iter())
-        .filter(|(name, profile)| name.as_str() == current || profile.hidden != Some(true))
-        .map(|(name, _)| name.clone())
-        .collect()
-}
 fn loopback(url: &Url) -> bool {
     matches!(url.host.as_str(), "127.0.0.1" | "[::1]" | "localhost")
 }
-/// The profile named by `--profile`, else the file default, else the only
-/// profile that is not hidden. Several leave the choice to the user.
-fn select(
-    profiles: &BTreeMap<String, Layer>,
-    default: Option<&str>,
-    requested: Option<&str>,
-) -> Result<String> {
-    if profiles.keys().any(|name| !text::valid_label(name)) {
-        return Err(Error::new("InvalidProfile"));
-    }
-    if let Some(name) = requested.or(default) {
-        if !text::valid_label(name) {
-            return Err(Error::new("InvalidProfile"));
-        }
-        return match profiles.contains_key(name) {
-            true => Ok(name.to_owned()),
-            false => Err(unknown_profile(profiles)),
-        };
-    }
-    let mut offered = (profiles.iter()).filter(|(_, profile)| profile.hidden != Some(true));
-    match (offered.next(), offered.next(), profiles.len()) {
-        (Some((name, _)), None, _) => Ok(name.clone()),
-        (None, _, 1) => Ok(profiles.keys().next().expect("one profile").clone()),
-        _ => Err(listed(Error::new("MissingProfile"), profiles)),
-    }
-}
-/// A profile the file does not have, naming the ones it does.
-fn unknown_profile(profiles: &BTreeMap<String, Layer>) -> Error {
-    listed(Error::new("UnknownProfile"), profiles)
-}
-/// `error` with the names of `profiles`, when there are any.
-fn listed(error: Error, profiles: &BTreeMap<String, Layer>) -> Error {
-    let names = profiles.keys().cloned().collect::<Vec<_>>().join(", ");
-    match names.is_empty() {
-        true => error,
-        false => error.with(Fact::Detail("profiles", names)),
-    }
-}
-
 /// The portable provider frame. Previously used MCP and agent tools stay
 /// declared even when a profile no longer offers new calls to them.
 pub fn frame(cfg: &Config, messages: &[Message]) -> Frame {
@@ -559,73 +325,5 @@ pub(crate) fn frame_with_tools(cfg: &Config, used_mcp: bool, used_agent: bool) -
         tools,
         extra_body: profile.extra_body.clone(),
         cache_ttl: profile.effective_cache_ttl(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn deep_agent_graph_uses_heap_and_reports_the_exact_cycle() {
-        // Each YAML profile needs less than 40 bytes: this graph fits the
-        // unchanged file limit without deep YAML nesting.
-        const COUNT: usize = 16_384;
-        let name = |at| format!("p{at:05}");
-        let mut profiles: BTreeMap<_, _> = (0..COUNT)
-            .map(|at| {
-                let agents = (at + 1 < COUNT).then(|| vec![name(at + 1)]);
-                (
-                    name(at),
-                    Layer {
-                        agents,
-                        ..Layer::default()
-                    },
-                )
-            })
-            .collect();
-        let source_bytes = profiles
-            .iter()
-            .map(|(name, profile)| {
-                let child = profile
-                    .agents
-                    .as_ref()
-                    .map_or("", |agents| agents[0].as_str());
-                format!("  {name}: {{agents: [{child}]}}\n").len()
-            })
-            .sum::<usize>();
-        assert!(source_bytes + 128 < LIMIT);
-        assert!(acyclic(&profiles, &Layer::default()).is_ok());
-        profiles.get_mut(&name(COUNT - 1)).unwrap().agents = Some(vec![name(COUNT - 3)]);
-        let error = acyclic(&profiles, &Layer::default()).unwrap_err();
-        assert_eq!(error.name(), "AgentCycle");
-        assert!(error.facts().iter().any(|fact| matches!(
-            fact,
-            Fact::Detail("profiles", cycle)
-                if cycle == "p16381 -> p16382 -> p16383 -> p16381"
-        )));
-    }
-
-    #[test]
-    fn shared_agent_graph_keeps_inheritance_and_unknown_target_precedence() {
-        let layer = |agents: Option<&[&str]>| Layer {
-            agents: agents.map(|names| names.iter().map(|name| (*name).to_owned()).collect()),
-            ..Layer::default()
-        };
-        let mut profiles = BTreeMap::from([
-            ("a".into(), layer(Some(&["b", "c"]))),
-            ("b".into(), layer(None)),
-            ("c".into(), layer(Some(&["d"]))),
-            ("d".into(), layer(Some(&[]))),
-        ]);
-        let file = layer(Some(&["d"]));
-        assert!(acyclic(&profiles, &file).is_ok());
-        profiles.get_mut("b").unwrap().agents = Some(vec!["a".into()]);
-        profiles.get_mut("d").unwrap().agents = Some(vec!["missing".into()]);
-        let error = acyclic(&profiles, &file).unwrap_err();
-        assert_eq!(error.name(), "UnknownProfile");
-        assert!(error.facts().iter().any(|fact| matches!(
-            fact, Fact::Detail("profile", name) if name == "missing"
-        )));
     }
 }

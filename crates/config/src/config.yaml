@@ -1,108 +1,52 @@
-# lh configuration: YAML, where # starts a comment. `lh config help` is the
-# manual: every field, what it accepts, and where it may be set. A field this
-# file leaves out takes the value lh has built in, which is this file as
-# `lh init` wrote it; `lh config show` prints what applies, as a file lh
-# loads, and where each value comes from.
-# A file may take settings from others: include: [shared.yaml] applies each
-# listed file beneath this one, later ones over earlier ones, every path
-# relative to the file that names it; a field a later file sets replaces the
-# earlier one's whole, maps included. Only this file includes, one level, so
-# an included file that includes is refused. Copy a block once instead with
-# `&name` and `*name`, and add fields to a copy with `<<: *name`.
-# include: [shared.yaml]
-# With several profiles, "default" names the one used without --profile.
+# Closed records: names count from the file where they are written.
+# lh config help lists the fields; lh config show gives their file:line origins.
+# Split a file with crew: {include: crew.yaml, with: {model: models/claude}}.
+# Aliases repeat a whole value; fields are never merged or inherited.
 default: claude
-# A profile is a provider and model. It may set fields the manual marks both
-# or profile, never file-only ones; a field replaces the file's whole value.
-# `rules` and `shell` are a profile's own.
-# hidden: true keeps a child-only profile out of the /profile list.
-profiles:
-  # Claude, with the prompt cached; check current prices.
-  claude:
+providers:
+  anthropic:
     endpoint: https://api.anthropic.com/v1/messages
     wire: anthropic_messages
-    model: claude-opus-5-5
     api_key_command: printenv ANTHROPIC_API_KEY
+  openrouter:
+    endpoint: https://openrouter.ai/api/v1/chat/completions
+    api_key_command: printenv OPENROUTER_API_KEY
+  chatgpt:
+    endpoint: https://chatgpt.com/backend-api/codex/responses
+    wire: openai_responses
+    api_key_command: lh auth token
+models:
+  claude:
+    provider: providers/anthropic
+    id: claude-opus-5-5
     max_tokens: 32000
-    # A command that prints the shell a new session's commands run through,
-    # one word per line, each command appended last. It runs once, where the
-    # lh that starts the session runs; the session keeps what it printed,
-    # which /shell edits. Unset, commands run where the session started:
-    # shell: printf '%s\n' env -C "$PWD" bash -c
-    # Elsewhere: printf '%s\n' ssh -T host, or any program of yours.
-    extra_body:
-      thinking:
-        type: adaptive
-        display: summarized
-    # `&name` defines a value and `*name` reuses it; `<<: *name` merges a
-    # whole map into the one written under the key. So the cost block below
-    # is written once, and the next profile reuses it as a whole.
+    extra_body: {thinking: {type: adaptive, display: summarized}}
+    # USD per million tokens; check current prices.
     cost: &claude_cost
       input_usd_per_million: 4.0
       output_usd_per_million: 20.0
       cache_read_usd_per_million: 0.2
       cache_write_usd_per_million: 8.0
-  # Claude through OpenRouter, which caches only when asked. Any
-  # OpenAI-compatible chat completions URL works the same way.
   openrouter:
-    endpoint: https://openrouter.ai/api/v1/chat/completions
-    model: anthropic/claude-opus-5.5
-    # Prints the key; e.g. "pass show openrouter" or, on macOS,
-    # "security find-generic-password -s openrouter -w".
-    api_key_command: printenv OPENROUTER_API_KEY
-    extra_body:
-      cache_control:
-        type: ephemeral
-        ttl: 1h
+    provider: providers/openrouter
+    id: anthropic/claude-opus-5.5
+    extra_body: {cache_control: {type: ephemeral, ttl: 1h}}
     cost: *claude_cost
-  # A local OpenAI-compatible server, such as llama.cpp; plain HTTP to a
-  # loopback host needs no setting, any other host `allow_http: true`.
-  # local:
-  #   endpoint: http://127.0.0.1:8080/v1/chat/completions
-  #   model: local
-  # ChatGPT subscription: run lh auth login, then set the model.
   chatgpt:
-    endpoint: https://chatgpt.com/backend-api/codex/responses
-    wire: openai_responses
-    model: MODEL
-    api_key_command: lh auth token
+    provider: providers/chatgpt
+    # Run lh auth login, then replace MODEL with the provider's model id.
+    id: MODEL
     media: [image/png, image/jpeg, image/webp, image/gif, application/pdf]
-# Prompts, each in place of the one built in; unset, the built-in one
-# applies, and changes with lh. Files are joined byte for byte; relative
-# paths resolve against the file that names them. `rules` is a profile's,
-# never the file's: it is the system message, so each model names its own.
+profiles:
+  claude: {model: models/claude}
+  openrouter: {model: models/openrouter}
+  chatgpt: {model: models/chatgpt}
+# Optional profile fields, each replacing only a constant default:
 # rules: [instructions.md]
-# Summaries never run tools; an unusable summary leaves earlier messages unchanged.
-# /compact stops unless more work is queued; automatic compaction continues.
-# The base checkpoint instruction; /compact TEXT adds focus to it.
 # compact: [compact.md]
-# compaction: {tail_tokens: 20000, keep_user_tokens: 0, mask_outputs: false}
-# Each tool's description; lh adds the facts it knows, such as limits:
 # tool_descriptions: {shell: shell.md, mcp: mcp.md, agent: agent.md}
-# Mounts are host directories: `read` (the default) lets the model load them;
-# `none` keeps one yours only. Both offer their files and DIR/SKILL.md to $word
-# Tab completion. Bare $ lists; a partial name completes before Tab inserts text.
-# $./FILE, $~/FILE, and $/FILE insert a file's text too. Nothing is executed.
-# A read mount's DIR/SKILL.md and .md files with a front-matter description
-# are listed as skills in the shell tool's description.
 # mounts: {skills: skills, mine: {dir: prompts, model: none}}
-
-# A profile may list the profiles its model may start as children with
-# the agent tool, e.g. agents: [claude]; at most this many run at once.
-max_running_agents: 4
-# Per tool, "shell", "mcp" or "agent" (a child's profile name): regexes
-# that match a call's whole text, each with "allow", "ask", "deny", or a
-# program that decides. The last match wins; a call none matches asks.
-# Agent calls are allowed here. A child's own tool calls still follow its
-# profile's policy, and waiting for or stopping a child asks nothing. A
-# policy the file or a profile sets replaces this one whole.
-policy: {agent: allow}
-# A command's time limit, in seconds.
-command_timeout_s: 60
-
-# Five minutes rides out short provider outages without retrying forever.
-retry_budget_s: 300
-# Bytes of each command's output the model reads.
-command_output_bytes: 32768
-# With context_tokens set, compact once fewer than this many tokens are left.
-compact_reserve: 32000
+# shell: printf '%s\n' ssh -T host
+# policy: {agent: allow}
+# mcp: [servers/slack, {server: servers/git, tools: [read*], name: git}]
+# agents: [crew/lead]

@@ -174,7 +174,7 @@ pub(crate) fn play(name: &str, table: &Value) -> Played {
     for (field, value) in table["config"].as_object().into_iter().flatten() {
         config[field] = value.clone();
     }
-    let mut config = lh_testkit::config(config);
+    let mut config = json!({"profiles":{"fixture":config}});
     for (field, value) in table["profile"].as_object().into_iter().flatten() {
         config["profiles"]["fixture"][field] = value.clone();
     }
@@ -195,7 +195,7 @@ pub(crate) fn play(name: &str, table: &Value) -> Played {
         config["mcp_servers"] = json!({"fake":{"command":command}});
         config["profiles"]["fixture"]["mcp"] = json!(["fake echo"]);
     }
-    lh_testkit::write(&dir.join("config"), config);
+    lh_testkit::write(&dir.join("config"), lh_testkit::config(config));
 
     let mut seen = 0;
     let mut outputs = Vec::new();

@@ -9,10 +9,11 @@ use crate::{
     file::{self, absolute, read},
 };
 use lh_config::{
-    document::{Document, base, resolve},
     layer::DEFAULT,
+    path::base,
     prompts::{self, AGENT, INSTRUCTIONS, MCP, Prompts, SHELL},
     settings::{self, File, LIMIT},
+    tree::{Source, Tree},
 };
 use lh_core::argv::Argv;
 use lh_core::conversation::PROMPT_LIMIT;
@@ -29,7 +30,7 @@ use std::{
 /// which a field may replace: the engine's, not the configuration's.
 pub const COMPACT: &str = include_str!("prompts/compact.md");
 
-/// One selected profile and the shared settings, as `lh-config` merged them
+/// One selected profile and the shared settings, as `lh-config` resolved them
 /// from the files read here, with the host's variables beside them.
 #[derive(Clone)]
 pub struct Config {
@@ -52,17 +53,17 @@ impl DerefMut for Config {
     }
 }
 impl Config {
-    /// The file at `path`, merged, with `profile` or else the one the file
+    /// The tree at `path`, with `profile` or else the one the file
     /// picks; any error names the file.
     pub fn load(path: &Path, profile: Option<&str>) -> Result<Self> {
         let path = absolute(path)?;
-        let documents = documents(&path)?;
-        Self::parse(&path, profile, &documents)
+        let tree = tree(&path)?;
+        Self::parse(&path, profile, &tree)
     }
 
-    /// Merge the documents with their resolved prompts and the host environment.
-    fn parse(path: &Path, profile: Option<&str>, documents: &[Document]) -> Result<Self> {
-        let settings = settings::Config::parse(path, documents, profile, read_prompts)
+    /// Resolve settings and prompts, retaining the host environment.
+    fn parse(path: &Path, profile: Option<&str>, tree: &Tree) -> Result<Self> {
+        let settings = settings::Config::parse(path, tree, profile, read_prompts)
             .map_err(|error| error.path(path))?;
         Ok(Self {
             settings,
@@ -71,27 +72,33 @@ impl Config {
         })
     }
 
-    /// The settings without a profile, with `ca_file` resolved, for a
-    /// command that needs none.
+    /// The default profile's host settings, without reading prompts or requiring
+    /// its model to be usable yet; authentication can precede model setup.
     pub fn file(path: &Path) -> Result<File> {
         let path = absolute(path)?;
-        let file = documents(&path).and_then(|documents| File::shared(&documents));
-        file.map_err(|error| error.path(&path))
+        File::read(&tree(&path)?)
     }
 
     pub fn names(path: &Path) -> Result<Vec<String>> {
         let path = absolute(path)?;
-        let names = documents(&path).map(|documents| settings::Config::names(&documents));
-        names.map_err(|error| error.path(&path))
+        settings::Config::names(&tree(&path)?)
+    }
+
+    /// Read all listed and reachable profiles and prompts, aggregating failures.
+    /// Loading and checking never run a shell, key command or server.
+    pub fn check(path: &Path) -> Result<String> {
+        let path = absolute(path)?;
+        let tree = tree(&path)?;
+        lh_config::show::check(&path, &tree, read_prompts)
     }
 
     /// The settings that apply with `profile`, else as `run` picks them, as
-    /// a config file lh loads, each line saying where its value comes from.
+    /// an inspection view, each field saying where its value comes from.
     pub fn show(path: &Path, profile: Option<&str>) -> Result<String> {
         let path = absolute(path)?;
-        let documents = documents(&path)?;
-        let cfg = Self::parse(&path, profile, &documents)?;
-        lh_config::show::show(&cfg, &documents, crate::error::home)
+        let tree = tree(&path)?;
+        let cfg = Self::parse(&path, profile, &tree)?;
+        lh_config::show::show(&cfg, &tree)
     }
 }
 
@@ -330,34 +337,29 @@ fn sync(dir: &Path) -> Result<()> {
     synced.map_err(|error| Error::from(error).path(dir))
 }
 
-/// The document in `source`, read from `path`, its errors naming the file.
-fn parsed(path: PathBuf, source: String, recorded: bool) -> Result<Document> {
-    Document::new(path.clone(), source, recorded).map_err(|error| error.path(&path))
+/// The host reader follows links and reports the canonical file identity.
+fn tree(path: &Path) -> Result<Tree> {
+    Tree::load(path, &mut |path| {
+        let path = if path.is_dir() {
+            path.join("config.yaml")
+        } else {
+            path.to_owned()
+        };
+        let path = std::fs::canonicalize(&path).map_err(|error| Error::from(error).path(&path))?;
+        Ok(Source {
+            label: crate::error::home(&path),
+            text: read(&path, LIMIT)?,
+            path,
+        })
+    })
 }
-fn document(path: &Path) -> Result<Document> {
-    parsed(path.to_owned(), read(path, LIMIT)?, false)
-}
-/// The files a configuration applies, the one named last: what it includes
-/// apply beneath it, a later file over an earlier one. Only the command-line
-/// file includes, so there is no cycle to find.
-fn documents(path: &Path) -> Result<Vec<Document>> {
-    let root = document(path)?;
-    let mut out = Vec::new();
-    for name in root.includes().unwrap_or_default().to_vec() {
-        let at = |error: Error| error.field("include");
-        let path = resolve(base(&root.path)?, &name).map_err(at)?;
-        let included = document(&path).map_err(at)?;
-        if included.includes().is_some() {
-            let error = Error::new("NestedInclude").path(&included.path);
-            return Err(at(error));
-        }
-        out.push(included);
-    }
-    out.push(root);
-    Ok(out)
-}
+
 #[cfg(test)]
 mod tests {
     include!("config/tests_0.rs");
     include!("config/tests_1.rs");
 }
+
+#[cfg(test)]
+#[path = "config/closed_tests.rs"]
+mod closed_tests;

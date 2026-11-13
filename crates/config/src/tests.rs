@@ -1,16 +1,15 @@
 //! The settings as `lh-config` parses them from text, with no file read.
 use crate::{
-    document::Document,
     layer::*,
     manual::*,
     prompts::{AGENT, INSTRUCTIONS, MCP, Prompts, SHELL},
     settings::Config,
+    tree::{Source, Tree},
 };
 use lh_core::{
     error::{Error, Result},
     json::Int,
-    model::{CacheTtl, Effort, Wire},
-    policy::{Action, Rules, Verdict},
+    model::{CacheTtl, Effort},
 };
 use serde_json::{Value, json};
 use std::path::Path;
@@ -25,7 +24,13 @@ fn load(profile: Option<&str>, source: impl ToString) -> Result<Config> {
     from_source(Path::new("/tmp/config.yaml"), profile, &source.to_string())
 }
 fn from_source(path: &Path, profile: Option<&str>, source: &str) -> Result<Config> {
-    let document = Document::new(path.to_owned(), source.to_owned(), false)?;
+    let tree = Tree::load(path, &mut |path| {
+        Ok(Source {
+            path: path.to_owned(),
+            label: path.display().to_string(),
+            text: source.into(),
+        })
+    })?;
     let prompts = Prompts {
         instructions: INSTRUCTIONS.to_owned(),
         compact: "Summarize.".to_owned(),
@@ -34,7 +39,7 @@ fn from_source(path: &Path, profile: Option<&str>, source: &str) -> Result<Confi
         agent: AGENT.to_owned(),
         mounts: String::new(),
     };
-    Config::parse(path, &[document], profile, |_| Ok(prompts))
+    Config::parse(path, &tree, profile, |_| Ok(prompts.clone()))
 }
 fn failure(value: Value) -> Error {
     config(value).err().unwrap()
@@ -55,8 +60,24 @@ fn merged(mut base: Value, fields: Value) -> Value {
 }
 /// A file with one profile `a`: a valid endpoint and model plus `fields`.
 fn profile(fields: Value) -> Value {
-    let base = json!({"endpoint": "https://provider.invalid/x", "model": "m"});
-    json!({"profiles": {"a": merged(base, fields)}})
+    let mut p = fields.as_object().unwrap().clone();
+    let mut provider = json!({"endpoint":"https://provider.invalid/x"});
+    for field in crate::schema::PROVIDER {
+        if let Some(value) = p.remove(field.name) {
+            provider[field.name] = value;
+        }
+    }
+    let mut model = json!({"id":"m", "provider":provider});
+    if let Some(id) = p.remove("model") {
+        model["id"] = id;
+    }
+    for field in crate::schema::MODEL {
+        if let Some(value) = p.remove(field.name) {
+            model[field.name] = value;
+        }
+    }
+    p.insert("model".into(), model);
+    json!({"profiles":{"a":p}})
 }
 /// The settings of a one-profile file with `fields` in the profile.
 fn ok(fields: Value) -> Config {
@@ -64,7 +85,7 @@ fn ok(fields: Value) -> Config {
 }
 /// The settings of a one-profile file with `fields` at the file's top.
 fn top(fields: Value) -> Result<Config> {
-    config(merged(profile(json!({})), fields))
+    config(profile(fields))
 }
 /// The values of the JSON array `values`.
 fn each(values: Value) -> Vec<Value> {
@@ -74,26 +95,6 @@ fn each(values: Value) -> Vec<Value> {
 fn claude(fields: Value) -> Value {
     let base = json!({"wire": "anthropic_messages", "max_tokens": 1000});
     merged(base, fields)
-}
-
-#[test]
-fn a_profile_starts_only_known_profiles_and_never_itself() {
-    let mut file = profile(json!({"agents": ["b"]}));
-    file["profiles"]["b"] = json!({"endpoint": "https://provider.invalid/x", "model": "m"});
-    file["default"] = json!("a");
-    let cfg = config(file.clone()).unwrap();
-    assert_eq!(cfg.profile.agents, ["b"]);
-    assert_eq!(cfg.profile.max_running_agents.0, 4);
-    // `b` has none of its own, so it takes the file's: `b` starts `b`.
-    file["agents"] = json!(["b"]);
-    let cycle = failure(file.clone());
-    assert_eq!(cycle.name(), "AgentCycle");
-    assert!(cycle.to_string().contains("b -> b"), "{cycle}");
-    file["profiles"]["b"]["agents"] = json!(["a"]);
-    let cycle = failure(file.clone()).to_string();
-    assert!(cycle.contains("a -> b -> a"), "{cycle}");
-    file["profiles"]["b"]["agents"] = json!(["c"]);
-    assert_eq!(error(file), "UnknownProfile");
 }
 
 #[test]
@@ -138,22 +139,6 @@ fn the_model_placeholder_is_refused_with_what_to_set() {
 }
 
 #[test]
-fn only_the_file_sets_its_default_its_profiles_and_its_servers() {
-    for field in FILE_ONLY {
-        let mut file = profile(json!({}));
-        file["profiles"]["a"][field] = match field {
-            "default" => json!("a"),
-            "include" => json!([]),
-            _ => json!({}),
-        };
-        refused(file, "InvalidConfig", field);
-    }
-    // The built-in example profiles never apply.
-    assert_eq!(error(json!({})), "MissingProfile");
-    refused(json!({"profiles": {"a": {}}}), "InvalidConfig", "endpoint");
-}
-
-#[test]
 fn a_claude_profile_caches_for_an_hour_and_offers_its_efforts() {
     let thinking = json!({"thinking": {"type": "adaptive", "display": "summarized"}});
     let cfg = ok(claude(json!({"extra_body": thinking})));
@@ -191,8 +176,8 @@ fn invalid_profile_fields_name_their_error() {
             claude(extra(json!({"system": []}))), claude(extra(json!({"output_config": {}}))),
             claude(extra(json!({"cache_control": {}}))),
         ],
-        "InvalidYaml": [
-            {"reasoning_effort": "extreme"}, cost(json!({"unknown": 1})),
+        "InvalidConfig": [
+            {"effort": "extreme"}, cost(json!({"unknown": 1})),
             cost(above(json!({"tokens": 0}))), cost(above(json!({"tokens": 1_000_000_001}))),
             cost(above(json!({"tokens": -1}))), cost(above(json!({"tokens": 1.5}))),
             cost(above(json!({"above": {"tokens": 1}}))),
@@ -204,15 +189,15 @@ fn invalid_profile_fields_name_their_error() {
             {"media": ["audio/wav"]}, {"cache_ttl": "2h"},
         ],
         "InvalidConfig": [
-            {"reasoning_efforts": ["low", "low"]},
-            {"reasoning_effort": "max", "reasoning_efforts": ["low"]},
-            {"reasoning_effort": "low", "reasoning_efforts": []},
+            {"efforts": ["low", "low"]},
+            {"effort": "max", "efforts": ["low"]},
+            {"effort": "low", "efforts": []},
             cost(json!({"input_usd_per_million": -1.0})),
             cost(json!({"cache_read_usd_per_million": -0.1})),
             cost(above(json!({"input_usd_per_million": -1.0}))),
             {"model": ""}, {"media": ["image/png", "image/png"]}, {"cache_ttl": "1h"},
-            claude(json!({"max_tokens": null})), claude(json!({"reasoning_effort": "none"})),
-            claude(json!({"reasoning_efforts": ["minimal"]})),
+            claude(json!({"max_tokens": null})), claude(json!({"effort": "none"})),
+            claude(json!({"efforts": ["minimal"]})),
         ],
         "InvalidCredentialSource": [{"api_key_command": ""}, {"api_key_command": "a\0b"}],
         "InvalidEndpoint": [
@@ -229,14 +214,8 @@ fn invalid_profile_fields_name_their_error() {
     // Each names its field.
     for (field, fields) in [
         ("model", json!({"model": ""})),
-        (
-            "reasoning_efforts",
-            json!({"reasoning_efforts": ["low", "low"]}),
-        ),
-        (
-            "reasoning_efforts",
-            json!({"reasoning_effort": "low", "reasoning_efforts": ["high"]}),
-        ),
+        ("efforts", json!({"efforts": ["low", "low"]})),
+        ("efforts", json!({"effort": "low", "efforts": ["high"]})),
     ] {
         refused(profile(fields), "InvalidConfig", field);
     }
@@ -261,7 +240,7 @@ fn reasoning_effort_is_typed_and_optional() {
         ("max", Effort::Max),
     ] {
         assert_eq!(Effort::parse(text), Some(effort));
-        let cfg = ok(json!({"reasoning_effort": text}));
+        let cfg = ok(json!({"effort": text}));
         assert_eq!(cfg.profile.reasoning_effort, Some(effort));
     }
     assert_eq!(Effort::parse("extreme"), None);
@@ -303,7 +282,6 @@ fn mounts_resolve_and_modes_are_strict() {
     assert_eq!(cfg.file.mounts["z"].model, ModelAccess::Read);
     assert!(ok(json!({})).file.mounts.is_empty());
     for value in [
-        json!(42),
         json!(["dir"]),
         json!({}),
         json!({"dir": "x", "model": "write"}),
@@ -332,265 +310,6 @@ fn a_tool_pattern_is_a_name_or_a_start_and_a_star() {
     assert!(!start.matches("get") && !start.matches("forget_x"));
     let exact = pattern("get").unwrap();
     assert!(exact.matches("get") && !exact.matches("get_x"));
-}
-
-#[test]
-fn a_profile_over_the_file_over_the_default_each_field_whole() {
-    let file = json!({
-        "default": "b",
-        "endpoint": "https://file.invalid/x",
-        "model": "file",
-        "profiles": {
-            "a": {},
-            "b": {"model": "b", "policy": {"mcp": "allow"}},
-        },
-    });
-    // Read from text: a `json!` object sorts its keys, which would hide
-    // the file's order. `rm.*` comes first, as the file gives it.
-    let policy = r#"{"shell": {"rm.*": "deny", "git status": "allow"}}"#;
-    let head = format!("{{\"policy\":{policy},");
-    let source = file.to_string().replacen('{', &head, 1);
-    let load = |name| from_source(Path::new("/tmp/c.json"), Some(name), &source).unwrap();
-    let a = load("a");
-    assert_eq!(a.profile.endpoint, "https://file.invalid/x");
-    assert_eq!(a.profile.model, "file");
-    assert_eq!(a.file.policy.json(), policy);
-    let b = load("b");
-    assert_eq!(b.profile.model, "b");
-    // A policy a profile sets replaces the file's whole: its shell asks.
-    assert_eq!(b.file.policy.json(), r#"{"mcp": "allow"}"#);
-    // The default fills the rest.
-    assert_eq!(b.file.command_timeout_s, Int(60));
-    assert_eq!(b.profile.command_output_bytes, Int(32_768));
-}
-
-#[test]
-fn a_single_profile_needs_no_default_and_a_selected_profile_overrides_it() {
-    let file = json!({
-        "default": "second",
-        "profiles": {
-            "first": {"endpoint": "https://first.invalid/v1/chat/completions", "model": "one"},
-            "second": {"endpoint": "https://second.invalid/v1/chat/completions", "model": "two"},
-        },
-    });
-    let selected = load(Some("first"), &file).unwrap();
-    assert_eq!(selected.name, "first");
-    assert_eq!(selected.profiles, vec!["first", "second"]);
-    assert_eq!(selected.profile.model, "one");
-    let fallback = config(file).unwrap();
-    assert_eq!(fallback.name, "second");
-    assert_eq!(fallback.profile.model, "two");
-    assert_eq!(ok(json!({})).name, "a");
-}
-
-#[test]
-fn without_a_default_the_one_profile_not_hidden_is_picked() {
-    let file = |hidden: &[&str]| {
-        let mut file = json!({"profiles": {}});
-        for name in ["a", "b", "c"] {
-            file["profiles"][name] = json!({"endpoint": "https://x.invalid/v1/chat/completions",
-                "model": name, "hidden": hidden.contains(&name)});
-        }
-        file
-    };
-    let one = load(None, file(&["a", "c"])).unwrap();
-    assert_eq!((one.name, one.profiles), ("b".into(), vec!["b".into()]));
-    // Several to choose from, or none, leave it to the user: the error
-    // names them.
-    for hidden in [&["a"][..], &["a", "b", "c"]] {
-        let error = load(None, file(hidden)).err().unwrap();
-        assert_eq!(error.name(), "MissingProfile");
-        assert!(error.to_string().contains("a, b, c"), "{error}");
-    }
-    // Naming one always works: `--profile`, and a default.
-    assert_eq!(load(Some("c"), file(&["a", "b", "c"])).unwrap().name, "c");
-    let mut named = file(&["a", "b", "c"]);
-    named["default"] = json!("b");
-    assert_eq!(config(named).unwrap().name, "b");
-}
-
-#[test]
-fn profile_selection_is_strict() {
-    let file = json!({
-        "profiles": {
-            "one": {"endpoint": "https://one.invalid/v1/chat/completions", "model": "m"},
-            "two": {"endpoint": "https://two.invalid/v1/chat/completions", "model": "m"},
-        },
-    });
-    let choose = |profile| load(Some(profile), &file).err().unwrap().name();
-    assert_eq!(choose("three"), "UnknownProfile");
-    let unknown = from_source(Path::new("/c"), Some("three"), &file.to_string());
-    let unknown = unknown.err().unwrap().report(false);
-    assert!(unknown.contains("profiles: one, two"), "{unknown}");
-    assert_eq!(choose("bad name"), "UnknownProfile");
-    assert_eq!(choose("bad\tname"), "InvalidProfile");
-    assert_eq!(choose(" name"), "InvalidProfile");
-    let one = json!({"endpoint": "https://x.invalid/a", "model": "m"});
-    let files = json!([
-        ["InvalidProfile", {"profiles": {"bad\tname": one}}],
-        ["UnknownProfile", {"default": "gone", "profiles": {"one": one}}],
-        ["MissingProfile", {"profiles": {}}],
-        ["InvalidYaml", {"profiles": {"one": one}, "endpoints": "https://x.invalid/a"}],
-    ]);
-    for case in each(files) {
-        assert_eq!(error(case[1].clone()), case[0], "{case}");
-    }
-}
-
-#[test]
-fn profile_names_are_readable_labels() {
-    let one = json!({"endpoint": "https://x.invalid/a", "model": "m"});
-    let load = |name: &str| config(json!({"profiles": {name: one}})).map(|config| config.name);
-    for name in [
-        "GLM 5.3 Flash",
-        "MiMo V2.6 Pro [EXPENSIVE]",
-        "Muse Spark 1.3 Contributor",
-    ] {
-        assert_eq!(load(name).unwrap(), name);
-    }
-    let long = "x".repeat(65);
-    for name in [".hidden", " lead", "trail ", "two\nlines", long.as_str()] {
-        let error = load(name).err().unwrap();
-        assert_eq!(error.name(), "InvalidProfile", "{name:?}");
-    }
-}
-
-#[test]
-fn shared_settings_apply_to_every_profile() {
-    let cfg = config(json!({
-        "default": "https",
-        "profiles": {
-            "https": {"endpoint": "https://provider.invalid/v1/chat/completions", "model": "m", "api_key_command": "printenv KEY"},
-            "plain": {"endpoint": "http://127.0.0.1:8080/v1/chat/completions", "model": "m"},
-        },
-        "allow_http": true,
-        "policy": {"shell": {"git status": "allow", "'my tool'": "ask"}},
-    }))
-    .unwrap();
-    assert_eq!(cfg.name, "https");
-    assert!(cfg.file.allow_http);
-    let verdict = Rules::verdict(cfg.file.policy.shell.decide("git status"));
-    assert_eq!(verdict, &Verdict::Action(Action::Allow));
-    let file = json!({
-        "profiles": {
-            "a": {"endpoint": "https://provider.invalid/v1/chat/completions", "model": "m", "api_key_command": "printenv KEY"},
-            "b": {"endpoint": "https://provider.invalid/v1/chat/completions", "model": "m"},
-        },
-    });
-    let cfg = load(Some("a"), file).unwrap();
-    assert_eq!(cfg.profile.api_key_command.as_deref(), Some("printenv KEY"));
-}
-
-#[test]
-fn a_merge_key_reuses_a_block() {
-    // `&name` marks a block, `*name` reuses it whole, `<<` adds fields
-    // to a copy: the same rates twice, written once.
-    let text = "\
-default: b
-profiles:
-  b: &base
-    endpoint: https://provider.invalid/x
-    model: m
-    cost: &rates
-      input_usd_per_million: 1.0
-      output_usd_per_million: 2.0
-  c:
-    <<: *base
-    model: n
-    cost: *rates
-";
-    let c = load(Some("c"), text).unwrap();
-    assert_eq!(load(Some("b"), text).unwrap().profile.model, "m");
-    assert_eq!(c.profile.model, "n");
-    assert!(c.profile.cost.is_some(), "{:?}", c.profile.cost);
-}
-
-#[test]
-fn a_duplicate_key_and_a_deep_document_fail() {
-    let error = load(None, "default: a\ndefault: b\n").err().unwrap();
-    assert_eq!(error.name(), "InvalidYaml");
-    let deep = format!("default: {}", "[".repeat(70)) + &"]".repeat(70);
-    let error = load(None, deep).err().unwrap();
-    assert_eq!(error.name(), "InvalidYaml");
-    assert!(error.report(false).contains("depth: 64"), "{error}");
-}
-
-/// The page says each field as an entry of its own: its name, what its type
-/// takes, the layer that may set it, and its doc comment.
-#[test]
-fn the_page_says_every_field_and_what_it_takes() {
-    let page = man();
-    assert!(!page.contains("{{fields}}"), "the marker is not replaced");
-    assert!(page.contains(".SH \"FIELDS\"\n"), "the manual's heading");
-    for field in Layer::FIELDS {
-        let (name, accepts) = (field.name, crate::roff::inline(&(field.accepts)()));
-        let scope = scope(name);
-        let entry = format!(".IP \"\\fB{name}\\fP\" 2\n.I {accepts} \\(en {scope}\n.br\n");
-        assert!(page.contains(&entry), "{name}: {entry}");
-        // Two columns is one fewer than the shortest name, so no name ever
-        // shares its line with the phrase under it.
-        assert!(name.len() > 2, "{name} is too narrow for the indent");
-    }
-    assert!(!page.contains("| ---"), "a table is not a page");
-}
-
-/// The manual is built from the fields: each row is a field's own doc
-/// comment, and what it takes is its type's, so a field added to `Layer`
-/// reaches the manual without a second text to edit.
-#[test]
-fn the_manual_is_built_from_the_fields_themselves() {
-    let manual = manual();
-    assert_eq!(MANUAL.matches("{{fields}}").count(), 1);
-    assert!(!manual.contains("{{fields}}"), "the marker is not replaced");
-    let mut files: Vec<&str> = Vec::new();
-    for field in Layer::FIELDS {
-        let (text, takes, name) = (field.doc(), (field.accepts)(), field.name);
-        let row = format!("| `{name}` | {takes} | {} | {text} |", scope(name));
-        assert!(manual.contains(&row), "{row}");
-        assert!(!takes.is_empty(), "{name} takes nothing");
-        assert!(!text.is_empty(), "{name} has no doc comment");
-        assert!(!text.contains(['|', '"', '\\', '\n']), "{name}: {text}");
-        if scope(name) == "file" {
-            files.push(name);
-        }
-    }
-    // The layer the reference names is the one the loader enforces.
-    assert_eq!(files, FILE_ONLY.to_vec(), "the file's own fields agree");
-    // Every name a field takes comes from the type that reads it.
-    let mut values: Vec<Value> = Wire::ALL.iter().map(|wire| json!(wire)).collect();
-    values.extend(Effort::ALL.iter().map(|effort| json!(effort)));
-    values.extend([json!(CacheTtl::FiveMinutes), json!(CacheTtl::OneHour)]);
-    values.extend(lh_core::media::KINDS.iter().map(|kind| json!(kind)));
-    for value in values {
-        let quoted = format!("`{}`", value.as_str().expect("a name a file writes"));
-        assert!(manual.contains(&quoted), "{quoted} is not in the manual");
-    }
-}
-
-/// A server may set the deadline a call that names no `timeout` gets, and an
-/// old file without one still parses.
-#[test]
-fn a_server_may_set_the_deadline_a_call_that_names_none_gets() {
-    let server = |fields: Value| {
-        let mut server = json!({"command": ["/bin/cat"]});
-        server
-            .as_object_mut()
-            .unwrap()
-            .extend(fields.as_object().unwrap().clone());
-        json!({"mcp_servers": {"fake": server}})
-    };
-    let cfg = top(server(json!({"timeout_s": 5}))).unwrap();
-    assert_eq!(
-        cfg.file.mcp_servers["fake"]
-            .timeout_s
-            .map(|timeout| timeout.0),
-        Some(5)
-    );
-    // Without one, the file's own deadline decides, and an old file parses.
-    let cfg = top(server(json!({}))).unwrap();
-    assert_eq!(cfg.file.mcp_servers["fake"].timeout_s, None);
-    // A deadline of zero is not a deadline.
-    assert!(top(server(json!({"timeout_s": 0}))).is_err());
 }
 
 #[test]
@@ -634,8 +353,8 @@ fn retry_budget_defaults_to_five_minutes_and_has_explicit_bounds() {
     }
     for seconds in [-1, 1801] {
         refused(
-            merged(profile(json!({})), json!({"retry_budget_s": seconds})),
-            "InvalidYaml",
+            profile(json!({"retry_budget_s": seconds})),
+            "InvalidConfig",
             "retry_budget_s",
         );
     }
@@ -656,7 +375,7 @@ fn unsupported_fields_are_refused_and_never_advertised() {
         fields.insert(name.into(), json!(null));
         assert_eq!(
             error(profile(Value::Object(fields))),
-            "InvalidYaml",
+            "InvalidConfig",
             "{name}"
         );
         assert!(!manual.contains(&format!("`{name}`")), "{name}");
@@ -671,8 +390,8 @@ fn unsupported_fields_are_refused_and_never_advertised() {
 #[test]
 fn effort_allowlist_bounds_the_picker_and_overrides() {
     let mut cfg = ok(json!({
-        "reasoning_effort": "low",
-        "reasoning_efforts": ["default", "low", "high"],
+        "effort": "low",
+        "efforts": ["default", "low", "high"],
     }));
     assert_eq!(cfg.efforts(), &[Effort::Default, Effort::Low, Effort::High]);
     cfg.set_effort(Effort::High).unwrap();
@@ -685,8 +404,11 @@ fn effort_allowlist_bounds_the_picker_and_overrides() {
     assert!(report.contains("efforts: default, low, high"), "{report}");
     assert_eq!(ok(json!({})).efforts(), &Effort::ALL);
     // An empty allowlist offers nothing.
-    let mut cfg = ok(json!({"reasoning_efforts": []}));
+    let mut cfg = ok(json!({"efforts": []}));
     assert!(cfg.efforts().is_empty());
     let refused = cfg.set_effort(Effort::High).unwrap_err();
     assert_eq!(refused.name(), "InvalidEffort");
 }
+
+#[path = "tests/closed.rs"]
+mod closed;
