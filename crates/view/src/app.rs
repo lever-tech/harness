@@ -8,6 +8,7 @@ mod copying;
 mod keys;
 mod menus;
 mod mouse;
+mod search;
 mod sessions;
 mod view;
 
@@ -522,8 +523,13 @@ impl App {
                 from,
                 records,
             } => {
+                let shown = session == self.view.session;
+
                 if let Some(view) = self.views().find(|view| view.session == session) {
                     view.page(tag, from, records);
+                }
+                if shown {
+                    self.searched();
                 }
             }
 

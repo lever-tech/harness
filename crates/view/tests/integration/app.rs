@@ -818,3 +818,6 @@ mod copying;
 
 /// The draft leaves for the person's editor and comes back whole or not at all.
 mod editing;
+
+/// The session's lines in the one menu, read back in full, and the way to one.
+mod searching;

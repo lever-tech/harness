@@ -106,6 +106,7 @@ impl App {
             menu: Menu::new("sessions", self.listing()),
             text: None,
             sessions: true,
+            search: None,
         }
     }
 
