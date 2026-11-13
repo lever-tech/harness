@@ -685,3 +685,45 @@ pub(crate) fn stop_tree(root: &Path, state: &Path, session: &str) {
     });
     tty.quit();
 }
+
+#[test]
+fn an_unknown_session_on_a_pty_fails_before_changing_terminal_modes() {
+    let provider = Peer::start(vec![]);
+    let root = fixture(&provider);
+    let (mut owner, connection) = Owner::start(root.path());
+    drop(connection);
+    let mut tty = Pty::attach(root.path(), &owner.state, Some("nosuch"));
+    let mut status = None;
+    tty.until("unknown-session exit", |tty| {
+        status = tty.child.try_wait().unwrap();
+        status.is_some()
+    });
+    tty.read();
+
+    assert!(!status.unwrap().success());
+    let output = String::from_utf8_lossy(&tty.output);
+    assert!(
+        output.contains("UnknownSession") && output.contains("nosuch"),
+        "{output:?}"
+    );
+    assert!(
+        !output.contains("\x1b[?1049h"),
+        "must not enter the alternate screen: {output:?}"
+    );
+    assert!(
+        !tty.output.contains(&0x1b),
+        "no terminal/keyboard mode sequences: {output:?}"
+    );
+    let after = modes(&tty.master);
+    assert_eq!(
+        after.c_lflag & !libc::PENDIN,
+        tty.before.c_lflag & !libc::PENDIN
+    );
+    assert_eq!(after.c_iflag, tty.before.c_iflag);
+    assert_eq!(after.c_oflag, tty.before.c_oflag);
+    assert_eq!(after.c_cflag, tty.before.c_cflag);
+    assert_eq!(after.c_cc, tty.before.c_cc);
+    assert!(owner.alive());
+    owner.stop(libc::SIGTERM);
+    assert!(provider.finish().is_empty());
+}
