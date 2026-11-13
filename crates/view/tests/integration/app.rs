@@ -724,3 +724,6 @@ mod stopping;
 
 /// History commands select prompts, not wrapped lines or call details.
 mod navigation;
+
+/// All-fold commands keep a usable selection while details change.
+mod folding;

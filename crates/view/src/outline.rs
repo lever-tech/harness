@@ -424,6 +424,60 @@ impl<K: Copy + Ord, L> Outline<K, L> {
         }
     }
 
+    /// Sets every fold, keeping the selection or its visible replacement on screen.
+    pub fn fold_all(&mut self, blocks: &[Block<K>], open: bool) {
+        let at = self
+            .screen()
+            .iter()
+            .position(|row| {
+                Some(row.key) == self.cursor || row.folds.is_some() && row.folds == self.cursor
+            })
+            .unwrap_or(0);
+        let mut target = self.cursor;
+        let mut parents = Vec::new();
+
+        for (index, block) in blocks.iter().enumerate() {
+            parents.truncate(block.depth);
+
+            if Some(block.key) == self.cursor {
+                if !open && !parents.is_empty() {
+                    target = parents.first().copied();
+                } else if open && matches!(block.shape, Shape::Group { .. }) {
+                    target = blocks[index + 1..]
+                        .iter()
+                        .take_while(|child| child.depth > block.depth)
+                        .find(|child| !matches!(child.shape, Shape::Group { .. }))
+                        .map(|child| child.key)
+                        .or(target);
+                }
+            }
+
+            let default = match block.shape {
+                Shape::Plain => continue,
+                Shape::Leaf { open } => open,
+                Shape::Group { open } => {
+                    parents.resize(block.depth + 1, block.key);
+                    open
+                }
+            };
+
+            if default == open {
+                self.toggled.remove(&block.key);
+            } else {
+                self.toggled.insert(block.key);
+            }
+        }
+
+        if let Some(key) = target {
+            self.cursor = Some(key);
+            self.scroll = Scroll::Pin {
+                key,
+                part: Part::Head(0),
+                at,
+            };
+        }
+    }
+
     /// What a click on screen row `y`, column `x` means.
     pub fn hit(&self, x: usize, y: usize) -> Option<Hit<K>> {
         let row = self.screen().get(y)?;
