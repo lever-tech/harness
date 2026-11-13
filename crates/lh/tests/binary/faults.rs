@@ -8,9 +8,9 @@ use lh_testkit::{Captured, Rng, body, call, events, fuzz_parallel, named, respon
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, fs, path::Path, sync::Mutex};
 
-/// The provider's own words: shown as a warning, never recorded.
+/// The provider's own words, retained in bounded Attempt detail.
 const SAID: &str = "fault said\nthis";
-/// Text in a reply that fails for good: never recorded.
+/// Text in a broken reply, which a retry may retain for continuation.
 const LOST: &str = "never kept";
 
 #[derive(Clone, Copy, Debug)]
@@ -22,7 +22,7 @@ enum Fault {
     /// An HTTP status, with the provider's message or without, and the
     /// seconds it asks to wait or not: 408, 425, 429, 500, 503, and Claude's
     /// 529 are retried; 400 is not, nor is a 200 that is JSON, not a stream;
-    /// 401 runs the key command again once per model call. The wait counts after 429 and 5xx: a retry waits at least that
+    /// 401 is final. Every attempt fetches a key. The wait counts after 429 and 5xx: a retry waits at least that
     /// long, and a wait longer than the longest retry delay is not retried.
     Status(u16, bool, Option<u64>),
     /// The connection closes before a reply, or after one that is not HTTP.
@@ -215,12 +215,12 @@ struct Expected<'a> {
     key: usize,
 }
 
-/// A one-second budget permits one 500..999 ms retry, or an immediate
-/// credential renewal. A stalled request spends that budget itself.
+/// A one-second elapsed budget permits one backoff (with jitter), including
+/// an exact one-second provider wait. A later stalled attempt exhausts it.
 fn predict(faults: &[Fault], _: u64) -> (Vec<Expected<'static>>, i32) {
-    let (mut attempt, mut renewed, mut key) = (0, false, 0);
+    let mut attempt = 0;
     let mut attempts = Vec::new();
-    for fault in faults {
+    for (key, fault) in faults.iter().enumerate() {
         let wait = match *fault {
             Status(429 | 500..=599, _, Some(wait)) => wait * 1000,
             _ => 0,
@@ -237,18 +237,16 @@ fn predict(faults: &[Fault], _: u64) -> (Vec<Expected<'static>>, i32) {
                 matches!(status, 408 | 425 | 429 | 500..=599),
             ),
             Drop | Cut => (None, None, true),
-            Stall => (None, None, false),
+            Stall => (None, None, true),
             Empty => (Some(200), Some(Some("EmptyResponse")), true),
-            BadCalls | Garbage => (Some(200), None, false),
-            Streamed => (Some(200), Some(Some("ProviderError")), false),
+            BadCalls => (Some(200), None, true),
+            Garbage => (Some(200), None, false),
+            Streamed => (Some(200), Some(Some("ProviderError")), true),
             Capped => (Some(200), Some(Some("IncompleteResponse")), false),
             Refused => (Some(200), Some(Some("ProviderRefusal")), false),
         };
-        let renew = matches!(fault, Status(401, ..)) && !renewed;
-        let retry_ms = if renew {
-            Some(0)
-        } else if retryable && attempt == 0 && wait == 0 {
-            Some(500)
+        let retry_ms = if retryable && attempt == 0 && wait <= 1000 {
+            Some(wait.max(500))
         } else {
             None
         };
@@ -262,12 +260,6 @@ fn predict(faults: &[Fault], _: u64) -> (Vec<Expected<'static>>, i32) {
             Answer => return (attempts, 0),
             Call => {
                 attempt = 0;
-                renewed = false;
-            }
-            _ if renew => {
-                renewed = true;
-                key += 1;
-                attempt += 1;
             }
             _ if retry_ms.is_some() => attempt += 1,
             _ => return (attempts, 1),
@@ -303,7 +295,6 @@ fn files(dir: &Path) -> Vec<Vec<u8>> {
 }
 
 #[test]
-#[ignore = "gap: G20 durable provider Diagnostic records and legacy retry/credential-renewal rules differ"]
 fn random_provider_faults_end_as_the_retry_rules_say() {
     let seen = Mutex::new(BTreeSet::new());
     fuzz_parallel!(28, |rng| {
@@ -398,8 +389,8 @@ fn random_provider_faults_end_as_the_retry_rules_say() {
                 error: expected.error.and(Some(error)),
                 retry_ms: attempt["retry_ms"].as_u64().map(|ms| {
                     if ms != 0 {
-                        assert!((500..1000).contains(&ms), "{context}");
-                        500
+                        assert!((500..=1000).contains(&ms), "{context}");
+                        if ms == 1000 { 1000 } else { 500 }
                     } else {
                         0
                     }
@@ -417,11 +408,6 @@ fn random_provider_faults_end_as_the_retry_rules_say() {
             // stream cut. The detail's parts are whole, so req-1 is not req-10.
             if let Status(..) | Cut = faults[n] {
                 let detail = attempt["detail"].as_str().unwrap();
-                let diagnostic = kind("diagnostic")
-                    .into_iter()
-                    .find(|record| record["provider"]["request_id"] == format!("req-{n}"))
-                    .expect("durable request identity");
-                assert_eq!(diagnostic["provider"]["status"], attempt["http_status"]);
                 assert!(detail.contains(&format!("request req-{n}")), "{detail}");
             }
             if let Status(status, _, wait) = faults[n] {
@@ -440,21 +426,11 @@ fn random_provider_faults_end_as_the_retry_rules_say() {
                 assert_eq!(x.body == y.body, a["body_sha256"] == b["body_sha256"]);
             }
         }
-        let explained = faults[..count]
-            .iter()
-            .filter(|fault| matches!(fault, Status(_, true, _) | Streamed))
-            .count();
-        let diagnostics = kind("diagnostic");
-        assert_eq!(
-            diagnostics
-                .iter()
-                .filter(|record| { record["provider"]["message"] == "fault said this" })
-                .count(),
-            explained,
-            "{context}"
+        assert!(
+            kind("diagnostic").is_empty(),
+            "Attempt owns failure details"
         );
-        // Attempts and bounded explanations are durable, but keys and discarded
-        // response payloads never are.
+        // Attempts and bounded explanations are durable, but keys never are.
         let log = &played.log;
         let logged: Vec<_> = log
             .iter()
@@ -467,7 +443,7 @@ fn random_provider_faults_end_as_the_retry_rules_say() {
             |bytes: &[u8], text: &str| bytes.windows(text.len()).any(|w| w == text.as_bytes());
         assert!(!outputs.iter().any(|bytes| has(bytes, KEY)), "{context}");
         for file in files(&crate::command::path(tmp.path(), "session")) {
-            for secret in [KEY, LOST] {
+            for secret in [KEY] {
                 assert!(!has(&file, secret), "{secret}: {context}");
             }
         }

@@ -13,10 +13,6 @@
     }
   ],
   "requests": 2,
-  "keys": [
-    0,
-    0
-  ],
   "records": [
     "session",
     "frame",
@@ -25,7 +21,6 @@
     "input",
     "started",
     "message:user",
-    "diagnostic",
     "attempt:HttpStatus",
     "attempt:200",
     "message:assistant",
