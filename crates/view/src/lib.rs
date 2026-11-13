@@ -10,6 +10,7 @@
 //! [`keys::Keymap`] is how keys reach it.
 #![deny(unreachable_pub, clippy::pub_use)]
 
+pub mod app;
 pub mod command;
 pub mod composer;
 pub mod composer_paint;

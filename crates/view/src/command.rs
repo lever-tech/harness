@@ -166,7 +166,7 @@ pub static COMMANDS: &[Command] = &[
         "stop the turn",
         Action::Stop,
         Argument::None,
-        &[(H, "ctrl+c")],
+        &[(H, "ctrl+c"), (C, "ctrl+c")],
     ),
     named(
         "compact",
@@ -253,7 +253,13 @@ pub static COMMANDS: &[Command] = &[
         Action::Focus(C),
         &[(H, "i"), (H, "a"), (H, "esc")],
     ),
-    confirmed(named("quit", "leave lh", Action::Quit, Argument::None, &[])),
+    named(
+        "quit",
+        "leave lh; the session goes on",
+        Action::Quit,
+        Argument::None,
+        &[(H, "q"), (H, "ctrl+q"), (C, "ctrl+q")],
+    ),
     // The history.
     key("down", Action::Step(Step::Down), &[(H, "j"), (H, "down")]),
     key("up", Action::Step(Step::Up), &[(H, "k"), (H, "up")]),
