@@ -189,16 +189,19 @@ impl<K: Copy + Ord, L> Outline<K, L> {
         let mut kept = BTreeMap::new();
         let mut rows = Vec::new();
 
-        // The group each depth is under, and whether a closed one hides
+        // The group each depth is under, and the closed one that hides
         // everything deeper than it.
         let mut groups: Vec<K> = Vec::new();
-        let mut hidden: Option<usize> = None;
+        let mut hidden: Option<(usize, K)> = None;
         // An empty row is due before the next row: it begins something at
         // the left edge, be it a block or an open group's first child.
         let mut apart = false;
 
         for (index, block) in blocks.iter().enumerate() {
-            if hidden.is_some_and(|depth| block.depth > depth) {
+            if let Some((depth, group)) = hidden
+                && block.depth > depth
+            {
+                self.stand_in(block.key, group);
                 continue;
             }
             hidden = None;
@@ -293,7 +296,7 @@ impl<K: Copy + Ord, L> Outline<K, L> {
             }
 
             if let Shape::Group { .. } = block.shape {
-                hidden = Some(block.depth);
+                hidden = Some((block.depth, block.key));
             }
             kept.insert(block.key, lines);
         }
@@ -313,13 +316,33 @@ impl<K: Copy + Ord, L> Outline<K, L> {
         default != self.toggled.contains(&block.key)
     }
 
-    /// After a layout: a cursor or a pin whose block no longer shows moves
-    /// to the nearest thing that does.
-    fn settle(&mut self) {
-        let shown = |key: &K| self.index(*key, Part::Head(0)).is_some();
+    /// A closed group hides `key`: a cursor or a pin on it is on the group
+    /// from now on, so closing never loses the place.
+    fn stand_in(&mut self, key: K, group: K) {
+        if self.cursor == Some(key) {
+            self.cursor = Some(group);
+        }
+        if let Scroll::Pin {
+            key: pinned, at, ..
+        } = self.scroll
+            && pinned == key
+        {
+            self.scroll = Scroll::Pin {
+                key: group,
+                part: Part::Head(0),
+                at,
+            };
+        }
+    }
 
-        if self.cursor.is_some_and(|key| !shown(&key)) {
-            self.cursor = None;
+    /// After a layout: a cursor on a group that opened is on the first
+    /// thing the group shows; a cursor or a pin on what is gone is dropped.
+    fn settle(&mut self) {
+        if let Some(key) = self.cursor
+            && self.index(key, Part::Head(0)).is_none()
+        {
+            let within = self.place(key, Part::Head(0));
+            self.cursor = within.map(|row| self.rows[row].key);
         }
         if let Scroll::Pin { key, part, .. } = self.scroll
             && self.place(key, part).is_none()
@@ -425,54 +448,23 @@ impl<K: Copy + Ord, L> Outline<K, L> {
         }
     }
 
-    /// Sets every fold, keeping the selection or its visible replacement on screen.
-    pub fn fold_all(&mut self, blocks: &[Block<K>], open: bool) {
-        let at = self
-            .screen()
-            .iter()
-            .position(|row| {
-                Some(row.key) == self.cursor || row.folds.is_some() && row.folds == self.cursor
-            })
-            .unwrap_or(0);
-        let mut target = self.cursor;
-        let mut parents = Vec::new();
+    /// Forgets every fold the person made: each block is as its shape
+    /// says again. Lay out again afterwards. While following, the end
+    /// stays in sight; otherwise the cursor's block, or what stands in for
+    /// it, stays on its screen row.
+    pub fn unfold(&mut self) {
+        self.toggled.clear();
 
-        for (index, block) in blocks.iter().enumerate() {
-            parents.truncate(block.depth);
+        let Some(cursor) = self.cursor.filter(|_| !self.follows()) else {
+            return;
+        };
+        let of_it = |row: &Row<K, L>| {
+            row.part != Part::Gap && (row.key == cursor || row.folds == Some(cursor))
+        };
 
-            if Some(block.key) == self.cursor {
-                if !open && !parents.is_empty() {
-                    target = parents.first().copied();
-                } else if open && matches!(block.shape, Shape::Group { .. }) {
-                    target = blocks[index + 1..]
-                        .iter()
-                        .take_while(|child| child.depth > block.depth)
-                        .find(|child| !matches!(child.shape, Shape::Group { .. }))
-                        .map(|child| child.key)
-                        .or(target);
-                }
-            }
-
-            let default = match block.shape {
-                Shape::Plain => continue,
-                Shape::Leaf { open } => open,
-                Shape::Group { open } => {
-                    parents.resize(block.depth + 1, block.key);
-                    open
-                }
-            };
-
-            if default == open {
-                self.toggled.remove(&block.key);
-            } else {
-                self.toggled.insert(block.key);
-            }
-        }
-
-        if let Some(key) = target {
-            self.cursor = Some(key);
+        if let Some(at) = self.screen().iter().position(of_it) {
             self.scroll = Scroll::Pin {
-                key,
+                key: cursor,
                 part: Part::Head(0),
                 at,
             };

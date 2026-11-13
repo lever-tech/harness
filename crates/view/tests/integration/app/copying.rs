@@ -73,7 +73,7 @@ fn the_source_limit_is_independent_of_screen_wrapping() {
             assert!(text(&mut app).contains("too large to copy: 100001 bytes"));
         } else {
             assert_eq!(copied, [Intent::Copy(source)]);
-            assert!(text(&mut app).contains("copied 1 lines"));
+            assert!(text(&mut app).contains("copied 1 line"));
         }
     }
 }

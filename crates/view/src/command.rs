@@ -5,7 +5,7 @@
 //! only once the app does it. A row says what the command is called, what
 //! it needs, which keys reach it from where, and what it does as a value
 //! the app acts on.
-use crate::outline::Step;
+use crate::{outline::Step, page::Zoom};
 
 /// What the keys go to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -42,6 +42,16 @@ pub enum Scroll {
     Line(Way),
     Half(Way),
     Page(Way),
+}
+
+/// A change of how much shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Zooming {
+    /// The next level, around.
+    Next,
+    /// One level, towards the story or towards everything.
+    Step(Way),
+    To(Zoom),
 }
 
 /// What a command does.
@@ -82,10 +92,8 @@ pub enum Action {
     /// Close what the cursor is on, or step out of the list it is in.
     Close,
     Toggle,
-    /// Close every fold in the loaded history.
-    FoldAll,
-    /// Open every fold in the loaded history.
-    UnfoldAll,
+    /// Show less or more of every session.
+    Zoom(Zooming),
 
     // The menu.
     Move(Way),
@@ -296,8 +304,33 @@ pub static COMMANDS: &[Command] = &[
     ),
     key("copy", Action::Copy, &[(H, "y")]),
     key("open or close", Action::Toggle, &[(H, "z a")]),
-    key("close everything", Action::FoldAll, &[(H, "z M")]),
-    key("open everything", Action::UnfoldAll, &[(H, "z R")]),
+    named(
+        "zoom",
+        "show more or less: the story, the steps, everything",
+        Action::Zoom(Zooming::Next),
+        Argument::None,
+        &[(C, "ctrl+t"), (H, "ctrl+t")],
+    ),
+    key(
+        "show less",
+        Action::Zoom(Zooming::Step(Way::Back)),
+        &[(H, "z m")],
+    ),
+    key(
+        "show more",
+        Action::Zoom(Zooming::Step(Way::On)),
+        &[(H, "z r")],
+    ),
+    key(
+        "show the story: prompts and answers",
+        Action::Zoom(Zooming::To(Zoom::Story)),
+        &[(H, "z M")],
+    ),
+    key(
+        "show everything",
+        Action::Zoom(Zooming::To(Zoom::All)),
+        &[(H, "z R")],
+    ),
     // The menu.
     key(
         "down",

@@ -17,7 +17,7 @@ use crate::{
     keys::{Fault, Keymap, Pending},
     outline::{Glyph, Shape},
     page::{
-        self,
+        self, Zoom,
         lines::{Env, Lines, live::Live},
     },
     paint, roster,
@@ -111,6 +111,8 @@ pub struct Origin {
 pub struct App {
     /// The session on screen.
     view: View,
+    /// How much of every session shows.
+    zoom: Zoom,
     /// Those shown before, each as it was left, by id.
     hidden: BTreeMap<String, View>,
     /// The session shown before this one.
@@ -172,6 +174,7 @@ impl App {
     ) -> Result<Self, Fault> {
         Ok(Self {
             view: View::new(session),
+            zoom: Zoom::default(),
             hidden: BTreeMap::new(),
             before: None,
             briefs: BTreeMap::new(),
@@ -331,10 +334,8 @@ impl App {
         facts.truncate(height / 3);
 
         let history = height.saturating_sub(facts.len() + draft.lines.len());
-        let blocks = page::blocks(&self.view.mirror);
-        let content = Lines::new(&self.view.mirror, &self.env);
-        self.view.outline.lay(&blocks, &content, width, history);
         self.view.rows = history;
+        self.lay();
 
         self.border = history + facts.len();
         self.badge = draft.badge;
@@ -355,6 +356,26 @@ impl App {
             lines,
             caret,
         }
+    }
+
+    /// Lays the history out in the rows it had on the last screen. A key
+    /// that folds does this at once: the next key, which may come before
+    /// any screen is shown, finds the cursor where the fold left it.
+    fn lay(&mut self) {
+        // The folds a person made were made at a zoom: at another, every
+        // block is as that one shows it.
+        if self.view.zoom != self.zoom {
+            self.view.zoom = self.zoom;
+            self.view.outline.unfold();
+        }
+
+        let blocks = page::blocks(&self.view.mirror, self.zoom);
+        let content = Lines::new(&self.view.mirror, &self.env);
+        let width = usize::from(self.width);
+
+        self.view
+            .outline
+            .lay(&blocks, &content, width, self.view.rows);
     }
 
     /// When the screen next changes with nothing happening, if it does.
@@ -408,7 +429,7 @@ impl App {
         let Some(cursor) = self.view.outline.cursor() else {
             return false;
         };
-        let blocks = page::blocks(&self.view.mirror);
+        let blocks = page::blocks(&self.view.mirror, self.zoom);
         let Some(block) = blocks.iter().find(|block| block.key == cursor) else {
             return false;
         };
@@ -420,6 +441,7 @@ impl App {
         }
 
         self.view.outline.toggle(cursor);
+        self.lay();
         true
     }
 
@@ -594,7 +616,14 @@ impl App {
                 let effort = effort.map(|effort| format!(" · {}", effort.label()));
                 let effort = effort.unwrap_or_default();
 
-                let badge = format!(" {} · {}{effort} ", glance.profile, glance.model);
+                // A zoom that hides or opens more than usual is said: it
+                // is why the history looks as it does.
+                let zoom = match self.zoom {
+                    Zoom::Steps => String::new(),
+                    zoom => format!("{} · ", zoom.name()),
+                };
+
+                let badge = format!(" {zoom}{} · {}{effort} ", glance.profile, glance.model);
 
                 Line::new(Style::Muted, &badge).and(Style::Chrome, "─".into())
             }
