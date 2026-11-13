@@ -43,6 +43,10 @@ pub struct Tree {
     pub auto: bool,
     /// How many sessions beneath the root may be in a turn at once.
     pub running: u32,
+    /// A person answers what this tree asks. Without one, a call that asks
+    /// ends its turn and says so.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub attended: bool,
 }
 
 /// What one profile asks for. Empty, it asks about every call and offers
@@ -371,6 +375,7 @@ mod tests {
         Tree {
             auto: false,
             running: 4,
+            attended: false,
         }
     }
 

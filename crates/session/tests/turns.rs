@@ -199,9 +199,10 @@ fn the_user_is_asked_and_may_decline() {
 #[test]
 fn without_an_approver_the_turn_ends_at_the_first_call_that_asks() {
     let rules = json!({"shell": {"ls": "allow"}});
-    let unattended = Config {
-        approver: false,
-        ..config(rules)
+    let unattended = {
+        let mut config = config(rules);
+        config.grant.tree.attended = false;
+        config
     };
     let mut session = Session::new(unattended);
 

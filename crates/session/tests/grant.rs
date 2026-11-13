@@ -25,6 +25,7 @@ fn lead() -> Grant {
     let tree = Tree {
         auto: false,
         running: 4,
+        attended: true,
     };
     let own = layer(json!({
         "profile": "lead",

@@ -44,7 +44,11 @@ pub fn grant(policy: Value, auto: bool) -> Grant {
         mounts: ["ROOT".to_owned()].into(),
         ..Layer::default()
     };
-    let tree = Tree { auto, running: 4 };
+    let tree = Tree {
+        auto,
+        running: 4,
+        attended: true,
+    };
 
     Grant::root(tree, own)
 }
@@ -52,7 +56,6 @@ pub fn grant(policy: Value, auto: bool) -> Grant {
 pub fn config(policy: Value) -> Config {
     Config {
         grant: grant(policy, false),
-        approver: true,
         command_timeout_s: 60,
         retry: Budget::default(),
         ..Config::default()

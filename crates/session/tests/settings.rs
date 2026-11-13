@@ -293,7 +293,7 @@ fn an_idle_profile_installs_resolved_frame_and_policy_together() {
     frame.model = "other-model".into();
     let mut config = config(serde_json::json!({}));
     config.grant.layers[0].profile = "other".into();
-    config.approver = false;
+    config.grant.tree.attended = false;
     change(
         &mut session,
         SettingsChange {

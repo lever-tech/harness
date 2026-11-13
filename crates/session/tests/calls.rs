@@ -433,9 +433,10 @@ fn a_stop_while_a_file_freezes_leaves_the_call_undecided() {
 #[test]
 fn a_halt_leaves_the_calls_after_it_without_a_policy_line() {
     // Nobody can answer the ask.
-    let mut unattended = Session::new(Config {
-        approver: false,
-        ..config(json!({}))
+    let mut unattended = Session::new({
+        let mut config = config(json!({}));
+        config.grant.tree.attended = false;
+        config
     });
     unattended.prompt("go");
     reply(

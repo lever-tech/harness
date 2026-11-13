@@ -65,6 +65,7 @@ fn send(parent: &str, name: &str, prompt: &str, record: u64, limit: usize, reply
                 tree: lh_core::grant::Tree {
                     auto: true,
                     running: limit as u32,
+                    attended: false,
                 },
                 ..grant(true)
             }),

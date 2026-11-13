@@ -215,7 +215,7 @@ to start. That request is a **layer**. A session's authority is its **grant**: t
 it, its own first, and two values of its tree.
 
 ```
-grant {tree: {auto?, running}, layers: [{profile, policy?, servers?, mounts?, agents?}, ...]}
+grant {tree: {auto?, running, attended?}, layers: [{profile, policy?, servers?, mounts?, agents?}, ...]}
 ```
 
 **One rule.** A session can do what every layer of its grant lets it. Nothing is merged and no two
@@ -237,9 +237,10 @@ not bind the sessions of that profile started beneath it. Every other layer stil
 can write this, and nothing else widens a grant.
 
 **The tree's values** are set by the person at the root and are the same in every session of the
-tree, across wide edges too: `auto` (every call is allowed and no rule of any layer is consulted)
-and `running` (how many sessions beneath the root may be in a turn at once). A stop of a session
-stops every session beneath it.
+tree, across wide edges too: `auto` (every call is allowed and no rule of any layer is consulted),
+`running` (how many sessions beneath the root may be in a turn at once) and `attended` (a person
+answers what the tree asks: a call that asks waits for the answer, in whichever session it is;
+without one it ends its turn and says so). A stop of a session stops every session beneath it.
 
 **In the log.** The grant in force is the last `grant` line. A machine writes its grant first; it
 writes again only when the grant changed:
