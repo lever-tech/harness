@@ -296,6 +296,38 @@ policies:
 - Rules see text only: allowing `find` allows `find -exec`, and `.*` after a
   command allows a second one. **Rules are not a sandbox.**
 
+## Theme
+
+`theme` is how the terminal client looks: a look for each role it draws.
+The client reads it from its own file when it starts.
+
+```yaml
+theme:
+  text: {fg: '#d5d1c8', bg: '#15161b'}
+  muted: bright-black
+  code: 6
+  ask: {fg: yellow, bold: true}
+```
+
+- A file with no `theme` uses the terminal's own colors: its foreground and
+  background, and of its palette the first sixteen, which follow the
+  terminal's theme.
+- A look is stated whole and nothing is derived: a role the theme names
+  looks as written there, and one it leaves out as in a file with no theme.
+  Only the colors a look does not name are taken from `text`.
+- A color is `default` (the terminal's own), one of `black`, `red`,
+  `green`, `yellow`, `blue`, `magenta`, `cyan`, `white` or the same after
+  `bright-`, a palette index from 0 to 255, or six hex digits, bare or as
+  `'#rrggbb'`. YAML reads an unquoted `#` as a comment.
+- A look that is only a color is the color of its text.
+- `theme` may name a record elsewhere, as `theme: themes/night`. With
+  `themes: {include: themes.yaml}` that record is in a file of its own, so
+  a color scheme your dotfiles generate stays apart from the rest.
+- A terminal without truecolor (`COLORTERM` is not `truecolor` or `24bit`)
+  shows each hex color as its nearest of the 256. With `NO_COLOR` set no
+  color is used; attributes stay, and a role with a background of its own
+  is shown reversed.
+
 ## Checking a file
 
 ```text

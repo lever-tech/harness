@@ -216,12 +216,14 @@ impl App {
             .filter(|brief| brief.parent().is_none() && brief.attention() == Attention::Running)
             .count();
 
-        let mut line = Line::new(Style::Secondary, &format!("─ {crumbs} "));
+        let mut line = Line::new(Style::Chrome, "─ ");
+        line.0
+            .extend(Line::new(Style::Muted, &format!("{crumbs} ")).0);
         if waiting > 0 {
-            line = line.and(Style::Accent, format!("· {waiting} waiting "));
+            line = line.and(Style::Ask, format!("· {waiting} waiting "));
         }
         if running > 0 {
-            line = line.and(Style::Secondary, format!("· {running} running "));
+            line = line.and(Style::Muted, format!("· {running} running "));
         }
         line
     }

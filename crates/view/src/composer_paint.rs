@@ -46,12 +46,12 @@ fn border(width: usize, left: &Line, right: &Line) -> (Line, usize) {
     if columns(&left.text()) > left_room {
         left = left.clip(left_room.saturating_sub(1));
         if left_room > 0 {
-            left = left.and(Style::Secondary, "…".into());
+            left = left.and(Style::Muted, "…".into());
         }
     }
     let badge = columns(&left.text());
     let gap = width.saturating_sub(badge + right_width);
-    left = left.and(Style::Secondary, "─".repeat(gap));
+    left = left.and(Style::Chrome, "─".repeat(gap));
     left.0.extend(right.0);
     (left, badge)
 }

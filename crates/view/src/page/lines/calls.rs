@@ -49,27 +49,27 @@ pub(super) fn head(called: &Called, width: usize) -> Vec<Line> {
         .map(label)
         .unwrap_or_else(|_| called.call().function.name.clone());
     if agent {
-        return format::text(&label, Style::Plain, width);
+        return format::text(&label, Style::Text, width);
     }
     let first = label.split('\n').next().unwrap_or_default();
     let facts = facts(called);
-    let fact_line = Line::new(Style::Secondary, &facts);
+    let fact_line = Line::new(Style::Muted, &facts);
     let fact_width = columns(&fact_line.text());
     if fact_width > width {
-        let mut lines = vec![Line::new(Style::Plain, first).clip(width)];
-        lines.extend(format::text(&facts, Style::Secondary, width));
+        let mut lines = vec![Line::new(Style::Text, first).clip(width)];
+        lines.extend(format::text(&facts, Style::Muted, width));
         return lines;
     }
 
     let facts = fact_line;
     let room = width.saturating_sub(fact_width + usize::from(fact_width > 0));
-    let mut line = Line::new(Style::Plain, first).clip(if fact_width == 0 { width } else { room });
+    let mut line = Line::new(Style::Text, first).clip(if fact_width == 0 { width } else { room });
 
     if fact_width > 0 {
         let gap = width.saturating_sub(columns(&line.text()) + fact_width);
         line = line
-            .and(Style::Secondary, " ".repeat(gap))
-            .and(Style::Secondary, facts.text());
+            .and(Style::Muted, " ".repeat(gap))
+            .and(Style::Muted, facts.text());
     }
     vec![line]
 }
@@ -125,12 +125,12 @@ pub(super) fn body(called: &Called, width: usize) -> Vec<Line> {
         && matches!(decision.decision, Some(Action::Ask | Action::Deny))
         && let Some(why) = &decision.why
     {
-        lines.extend(format::text(why, Style::Secondary, width));
+        lines.extend(format::text(why, Style::Muted, width));
     }
     if let Some(said) = &called.result {
         lines.extend(format::text(
             said.content.as_deref().unwrap_or_default(),
-            Style::Secondary,
+            Style::Muted,
             width,
         ));
     }

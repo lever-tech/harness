@@ -52,7 +52,7 @@ impl Row {
 
 /// Escape source controls and bidi; an unrepresentable wide cluster uses one replacement cell.
 fn shown(cluster: &str, width: usize) -> String {
-    let text = Line::new(Style::User, cluster).text();
+    let text = Line::new(Style::Prompt, cluster).text();
     if columns(&text) > width {
         "�".into()
     } else {
@@ -121,7 +121,7 @@ pub(super) fn rows(text: &str, width: usize) -> Vec<Row> {
         }
         row.marks.push((at, used, cells));
         row.end = index;
-        row.line.0.push((Style::User, cell));
+        row.line.0.push((Style::Prompt, cell));
         used += cells;
     }
     rows.push(row);

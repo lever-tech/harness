@@ -11,7 +11,7 @@ pub(super) fn selected(app: &mut App) -> Vec<String> {
             let text: String = line
                 .0
                 .into_iter()
-                .filter(|(style, _)| *style == Style::Badge)
+                .filter(|(style, _)| *style == Style::Selection)
                 .map(|(_, text)| text)
                 .collect();
             (!text.is_empty()).then_some(text)

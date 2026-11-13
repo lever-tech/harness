@@ -326,7 +326,7 @@ impl App {
         let mut facts = Live::new(&self.view.mirror, self.view.status_ms).lines(now_ms, width);
         facts.extend(self.standing(width));
         if let Some(notice) = self.notice.as_ref().or(self.lost.as_ref()) {
-            facts.push(Line::new(Style::Accent, notice).clip(width));
+            facts.push(Line::new(Style::Notice, notice).clip(width));
         }
         facts.truncate(height / 3);
 
@@ -568,7 +568,8 @@ impl App {
                     })
                     .collect();
 
-                Line::new(Style::Accent, &format!(" {} ─", keys.join(" · ")))
+                Line::new(Style::Ask, &format!(" {} ", keys.join(" · ")))
+                    .and(Style::Chrome, "─".into())
             }
 
             // A question put off: how to come back to it.
@@ -580,7 +581,8 @@ impl App {
                     .unwrap_or_default();
 
                 match keys.first() {
-                    Some(key) => Line::new(Style::Accent, &format!(" {key} answer ─")),
+                    Some(key) => Line::new(Style::Ask, &format!(" {key} answer "))
+                        .and(Style::Chrome, "─".into()),
                     None => Line(Vec::new()),
                 }
             }
@@ -592,10 +594,9 @@ impl App {
                 let effort = effort.map(|effort| format!(" · {}", effort.label()));
                 let effort = effort.unwrap_or_default();
 
-                Line::new(
-                    Style::Secondary,
-                    &format!(" {} · {}{effort} ─", glance.profile, glance.model),
-                )
+                let badge = format!(" {} · {}{effort} ", glance.profile, glance.model);
+
+                Line::new(Style::Muted, &badge).and(Style::Chrome, "─".into())
             }
         };
 
@@ -615,6 +616,6 @@ impl App {
             return None;
         }
 
-        Some(Line::new(Style::Secondary, &format!("agents: {}", each.join(" · "))).clip(width))
+        Some(Line::new(Style::Muted, &format!("agents: {}", each.join(" · "))).clip(width))
     }
 }

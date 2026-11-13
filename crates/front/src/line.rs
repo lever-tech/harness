@@ -3,27 +3,58 @@
 use super::width::columns;
 use lh_core::text;
 
-/// What a span is, which picks its color: the terminal and the page each map a
-/// style to their own face.
+/// What a span is for. It says nothing of how it looks: a theme gives each
+/// role its look, and the terminal and a page each draw that their own way.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Style {
+    /// What the model says, and anything with no other role.
     #[default]
-    Plain,
-    User,
-    Secondary,
-    Accent,
-    Name,
-    Bold,
-    Italic,
-    BoldItalic,
-    Link,
-    /// Inline code: the terminal inks it as the accent, and a page sets it in
-    /// its code face.
+    Text,
+    /// What the person wrote: a prompt in the history, the draft.
+    Prompt,
+    /// What stands around the conversation: output, facts, times, hints.
+    Muted,
+    /// What only holds the screen together: tree marks, borders, rules.
+    Chrome,
+    Heading,
+    /// The mark that opens a list item.
+    Marker,
+    /// Inline code.
     Code,
-    /// A floating piece of its own, such as the way back from a scroll: the
-    /// secondary color behind the foreground's text, only as wide as the
-    /// words it holds.
-    Badge,
+    Link,
+    Strong,
+    Emphasis,
+    /// Both at once. A theme does not name it: it is the two laid together.
+    StrongEmphasis,
+    /// What waits for the person's answer.
+    Ask,
+    /// What the client tells the person in passing.
+    Notice,
+    /// What went wrong.
+    Fault,
+    /// Where the person is: the block or the menu row under the cursor, and
+    /// a floating piece such as the way back from a scroll.
+    Selection,
+}
+
+impl Style {
+    /// The roles a theme names, each with its name there.
+    pub const ROLES: [(Self, &'static str); 14] = [
+        (Self::Text, "text"),
+        (Self::Prompt, "prompt"),
+        (Self::Muted, "muted"),
+        (Self::Chrome, "chrome"),
+        (Self::Heading, "heading"),
+        (Self::Marker, "marker"),
+        (Self::Code, "code"),
+        (Self::Link, "link"),
+        (Self::Strong, "strong"),
+        (Self::Emphasis, "emphasis"),
+        (Self::Ask, "ask"),
+        (Self::Notice, "notice"),
+        (Self::Fault, "fault"),
+        (Self::Selection, "selection"),
+    ];
 }
 
 /// One link a row's text holds: the byte range of `Line::text()` that covers
@@ -106,7 +137,7 @@ impl Line {
         let mut line = Self(Vec::new());
         for (index, part) in parts.into_iter().enumerate() {
             if index > 0 {
-                line.0.push((Style::Secondary, " · ".into()));
+                line.0.push((Style::Muted, " · ".into()));
             }
             line.0.push(part);
         }
@@ -177,7 +208,7 @@ impl Line {
             None if leading < width => leading,
             None => 0,
         };
-        let style = self.0.first().map_or(Style::Plain, |(style, _)| *style);
+        let style = self.0.first().map_or(Style::Text, |(style, _)| *style);
         let spans: Vec<usize> = if requested.is_empty() {
             Vec::new()
         } else {

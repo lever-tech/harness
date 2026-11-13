@@ -127,7 +127,7 @@ fn faults_and_questions() {
         text(narrow.clone()),
         "fault ·\nDiskFull:\ncannot write\napproval\nrequired ·\nrm report\noutside\nworkspace\napproval 5s\n· turn 18s"
     );
-    assert_eq!(narrow[0].0[0].0, Style::Accent);
+    assert_eq!(narrow[0].0[0].0, Style::Fault);
 
     mirror.status = None;
     let live = Live::new(&mirror, 2000);

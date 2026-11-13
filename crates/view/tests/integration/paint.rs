@@ -13,14 +13,14 @@ impl Content<u8> for Words {
     /// Give every block two head rows so continuation gutters are visible.
     fn head(&self, key: &u8, _: usize) -> Vec<Line> {
         vec![
-            Line::new(Style::Plain, &format!("item {key}")),
+            Line::new(Style::Text, &format!("item {key}")),
             Line::new(Style::Code, "continued"),
         ]
     }
 
     /// Open leaves expose one more continuation row.
     fn body(&self, _: &u8, _: usize) -> Vec<Line> {
-        vec![Line::new(Style::Secondary, "detail")]
+        vec![Line::new(Style::Muted, "detail")]
     }
 }
 
@@ -72,15 +72,15 @@ fn gutters_and_cursor() {
         ]
     );
     assert!(words[14..].iter().all(String::is_empty));
-    assert_eq!(screen[12].0[0], (Style::Secondary, "▸ ".into()));
-    assert_eq!(screen[12].0[1].0, Style::Badge);
-    assert_eq!(screen[13].0[1].0, Style::Badge);
+    assert_eq!(screen[12].0[0], (Style::Chrome, "▸ ".into()));
+    assert_eq!(screen[12].0[1].0, Style::Selection);
+    assert_eq!(screen[13].0[1].0, Style::Selection);
     assert_eq!(screen[1].0[1].0, Style::Code);
     assert!(
         screen[..12]
             .iter()
             .flat_map(|line| &line.0)
-            .all(|(style, _)| *style != Style::Badge)
+            .all(|(style, _)| *style != Style::Selection)
     );
 }
 

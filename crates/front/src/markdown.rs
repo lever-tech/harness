@@ -91,7 +91,7 @@ impl Blocks {
                     self.block = Block::Text;
                     (RowKind::FenceClose, fence_row(text))
                 }
-                None => (RowKind::FenceBody, Line::raw(Style::Plain, text.to_owned())),
+                None => (RowKind::FenceBody, Line::raw(Style::Text, text.to_owned())),
             };
             rows.push(row(kind, line));
             return Ok(rows);
@@ -132,7 +132,7 @@ impl Blocks {
             let held = held.row();
             let mut heading = row(
                 RowKind::Heading { level: 1 },
-                Line::raw(Style::Accent, held.line.text()),
+                Line::raw(Style::Heading, held.line.text()),
             );
             heading.links = held.links;
             self.pending = None;
@@ -142,10 +142,7 @@ impl Blocks {
         }
         if rule(text) {
             rows.extend(self.pending.take().map(|held| held.row()));
-            rows.push(row(
-                RowKind::Rule,
-                Line::raw(Style::Secondary, String::new()),
-            ));
+            rows.push(row(RowKind::Rule, Line::raw(Style::Muted, String::new())));
             self.block = Block::Text;
             self.blank = false;
             return Ok(rows);
@@ -172,7 +169,7 @@ impl Blocks {
         }
         if let Some(content) = quote(text) {
             rows.extend(self.pending.take().map(|held| held.row()));
-            let (shown, links) = spans_with(content, Style::Secondary);
+            let (shown, links) = spans_with(content, Style::Muted);
             let mut held = row(RowKind::Quote, shown);
             held.links = links;
             rows.push(held);
@@ -185,7 +182,7 @@ impl Blocks {
         if self.blank && !matches!(self.block, Block::List) && text.starts_with("    ") {
             rows.push(row(
                 RowKind::FenceBody,
-                Line::raw(Style::Secondary, text.to_owned()),
+                Line::raw(Style::Muted, text.to_owned()),
             ));
             self.block = Block::Text;
             self.blank = false;
@@ -201,7 +198,7 @@ impl Blocks {
             }
             // The whole row is the heading, not only its `#`s: its own
             // markup is parsed over the accent.
-            let (line, links) = spans_with(text, Style::Accent);
+            let (line, links) = spans_with(text, Style::Heading);
             let mut held = row(
                 RowKind::Heading {
                     level: hashes as u8,
@@ -271,9 +268,9 @@ fn fence_row(text: &str) -> Line {
     let indent = text.len() - text.trim_start_matches(' ').len();
     let rest = &text[indent..];
     let size = rest.bytes().take_while(|byte| *byte == b'`').count();
-    let mut line = Line::raw(Style::Plain, text[..indent].to_owned());
-    line.0.push((Style::Secondary, rest[..size].to_owned()));
-    line.0.push((Style::Plain, rest[size..].to_owned()));
+    let mut line = Line::raw(Style::Text, text[..indent].to_owned());
+    line.0.push((Style::Muted, rest[..size].to_owned()));
+    line.0.push((Style::Text, rest[size..].to_owned()));
     line.0.retain(|(_, text)| !text.is_empty());
     line
 }
@@ -355,7 +352,7 @@ fn quote(text: &str) -> Option<&str> {
 /// duplicate.
 fn table_row(raw: &str, header: bool) -> Row {
     let shown = safe_borrowed(raw);
-    let style = if header { Style::Bold } else { Style::Plain };
+    let style = if header { Style::Strong } else { Style::Text };
     let parsed = cells(&shown)
         .map(|cell| {
             let (line, links) = spans(cell, style);
@@ -577,12 +574,12 @@ fn escaped(chars: &[char], at: usize) -> bool {
 /// The style `size` markers pick over `base`: one is italic, two bold, three
 /// both, and a marker inside emphasis carries the one around it too.
 fn emphasis(base: Style, size: usize) -> Style {
-    let bold = size >= 2 || matches!(base, Style::Bold | Style::BoldItalic);
-    let italic = size % 2 == 1 || matches!(base, Style::Italic | Style::BoldItalic);
+    let bold = size >= 2 || matches!(base, Style::Strong | Style::StrongEmphasis);
+    let italic = size % 2 == 1 || matches!(base, Style::Emphasis | Style::StrongEmphasis);
     match (bold, italic) {
-        (true, true) => Style::BoldItalic,
-        (true, false) => Style::Bold,
-        (false, true) => Style::Italic,
+        (true, true) => Style::StrongEmphasis,
+        (true, false) => Style::Strong,
+        (false, true) => Style::Emphasis,
         (false, false) => base,
     }
 }

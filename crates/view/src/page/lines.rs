@@ -92,7 +92,7 @@ impl<'a> Lines<'a> {
             Kind::User(said) => {
                 return format::text(
                     said.content.as_deref().unwrap_or_default(),
-                    Style::User,
+                    Style::Prompt,
                     width,
                 );
             }
@@ -127,7 +127,7 @@ impl<'a> Lines<'a> {
             Kind::Turn(_) => return Vec::new(),
         };
 
-        format::text(&text, Style::Secondary, width)
+        format::text(&text, Style::Muted, width)
     }
 }
 
@@ -147,10 +147,10 @@ impl Content<Key> for Lines<'_> {
                 };
                 format::footer(turn, self.env, width)
             }
-            Key::Thinking => format::text("thinking", Style::Secondary, width),
+            Key::Thinking => format::text("thinking", Style::Muted, width),
             Key::Saying => format::markdown(&self.mirror.stream.text, width),
             Key::Queued(id) => self.queued.get(id).map_or_else(Vec::new, |text| {
-                format::text(&format!("queued · {text}"), Style::Secondary, width)
+                format::text(&format!("queued · {text}"), Style::Muted, width)
             }),
         }
     }
@@ -158,7 +158,7 @@ impl Content<Key> for Lines<'_> {
     /// An unfolded block's detail, retaining the same source and width bound.
     fn body(&self, key: &Key, width: usize) -> Vec<Line> {
         if *key == Key::Thinking {
-            return format::text(&self.mirror.stream.reasoning, Style::Secondary, width);
+            return format::text(&self.mirror.stream.reasoning, Style::Muted, width);
         }
 
         let id = match key {
@@ -172,13 +172,13 @@ impl Content<Key> for Lines<'_> {
         match &entry.node.kind {
             Kind::Thought(said) => format::text(
                 said.reasoning.as_deref().unwrap_or_default(),
-                Style::Secondary,
+                Style::Muted,
                 width,
             ),
             Kind::Call(called) => calls::body(called, width),
             Kind::Failure(tried) => format::text(
                 tried.detail.as_deref().unwrap_or_default(),
-                Style::Secondary,
+                Style::Muted,
                 width,
             ),
             Kind::Edit(edited) => format::markdown(edited.summary().unwrap_or_default(), width),

@@ -189,7 +189,10 @@ impl<T> Menu<T> {
             .unwrap_or(most)
             .clamp(1, most);
 
-        let title = Line::new(Style::Secondary, &format!("─ {} ", self.title));
+        let mut title = Line::new(Style::Chrome, "─ ");
+        title
+            .0
+            .extend(Line::new(Style::Muted, &format!("{} ", self.title)).0);
         let typed = composer_paint::paint(&laid, width, rows, &title, &Line(Vec::new()));
 
         let (width, height) = (usize::from(width), usize::from(height));
@@ -224,20 +227,20 @@ impl<T> Menu<T> {
 /// One item on one line: its name, what it is, and at the right edge its
 /// aside, which gives way first when the line is too narrow.
 fn row<T>(item: &Item<T>, chosen: bool, names: usize, width: usize) -> Line {
-    let style = |style| if chosen { Style::Badge } else { style };
+    let style = |style| if chosen { Style::Selection } else { style };
 
     // A name is one line, whatever it was taken from.
     let name = item.name.lines().next().unwrap_or_default();
-    let mut line = Line::new(style(Style::Plain), name);
+    let mut line = Line::new(style(Style::Text), name);
 
     if !item.about.is_empty() {
         let gap = names.saturating_sub(columns(name)) + 2;
         let about = format!("{}{}", " ".repeat(gap), item.about);
 
-        line.0.extend(Line::new(style(Style::Secondary), &about).0);
+        line.0.extend(Line::new(style(Style::Muted), &about).0);
     }
 
-    let aside = Line::new(style(Style::Secondary), &item.aside);
+    let aside = Line::new(style(Style::Muted), &item.aside);
     let (taken, wanted) = (columns(&line.text()), columns(&aside.text()));
 
     if wanted == 0 || taken + 2 + wanted > width {
@@ -245,7 +248,7 @@ fn row<T>(item: &Item<T>, chosen: bool, names: usize, width: usize) -> Line {
     }
 
     let gap = " ".repeat(width - taken - wanted);
-    line = line.and(style(Style::Secondary), gap);
+    line = line.and(style(Style::Muted), gap);
     line.0.extend(aside.0);
     line
 }

@@ -2,7 +2,7 @@
 use super::*;
 use crate::schema;
 
-fn files(files: &[(&str, &str)]) -> Result<Tree> {
+pub(super) fn files(files: &[(&str, &str)]) -> Result<Tree> {
     Tree::load(Path::new(files[0].0), &mut |path| {
         let path = if path.extension().is_none() {
             path.join("config.yaml")

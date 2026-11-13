@@ -309,8 +309,22 @@ impl Tree {
         }
     }
 
-    /// What `path` points at, counted from the person's root.
+    /// What `path` points at, counted from the person's root. An include
+    /// there is refused: a file is a namespace, and what is asked for is a
+    /// value.
     pub fn find(&self, path: &str) -> Result<Option<Found<'_>>> {
+        let root = &self.instances[0];
+        let include = |(key, _, slot): &&(String, Mark, Slot)| {
+            key == path && matches!(slot, Slot::Include(_))
+        };
+
+        if let Some((_, mark, _)) = root.slots.iter().find(include) {
+            let reason = format!(
+                "`{path}` is a value, and an included file is a namespace: include the file under a key of yours and name an entry of it, as `{path}: KEY/ENTRY`"
+            );
+            return Err(located(&root.label, *mark, "InvalidInclude", &reason));
+        }
+
         self.walk(0, path, 0)
     }
 

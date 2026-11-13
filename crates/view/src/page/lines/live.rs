@@ -30,7 +30,7 @@ impl Live {
         if let Some(fault) = &self.fault {
             lines.extend(format::text(
                 &format!("fault · {fault}"),
-                Style::Accent,
+                Style::Fault,
                 width,
             ));
         }
@@ -41,8 +41,8 @@ impl Live {
                 .and_then(|status| status.call.as_deref());
             let label = label.unwrap_or(&question.call);
             let head = format!("approval required · {label}");
-            lines.extend(format::text(&head, Style::Accent, width));
-            lines.extend(format::text(&question.why, Style::Secondary, width));
+            lines.extend(format::text(&head, Style::Ask, width));
+            lines.extend(format::text(&question.why, Style::Muted, width));
         }
         if let Some(status) = &self.status {
             let delta = now_ms.saturating_sub(self.at_ms);
@@ -50,7 +50,7 @@ impl Live {
             if self.question.is_none()
                 && let Some(call) = &status.call
             {
-                lines.extend(format::text(call, Style::Secondary, width));
+                lines.extend(format::text(call, Style::Muted, width));
             }
         }
 
@@ -108,5 +108,5 @@ fn status_lines(status: &Status, delta: u64, width: usize) -> Vec<Line> {
         format::duration(turn_ms / 1000 * 1000, false)
     ));
 
-    format::text(&facts.join(" · "), Style::Secondary, width)
+    format::text(&facts.join(" · "), Style::Muted, width)
 }

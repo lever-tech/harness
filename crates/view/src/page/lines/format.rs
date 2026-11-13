@@ -41,7 +41,7 @@ pub(super) fn markdown(text: &str, width: usize) -> Vec<Line> {
 
     for raw in text.split('\n') {
         let blank = raw.trim().is_empty() && !parser.fenced();
-        match parser.push(raw, Style::Plain) {
+        match parser.push(raw, Style::Text) {
             Ok(rows) => lines.extend(rows.into_iter().flat_map(|row| markdown_row(row, width))),
             Err(_) => {
                 lines.extend(
@@ -50,7 +50,7 @@ pub(super) fn markdown(text: &str, width: usize) -> Vec<Line> {
                         .into_iter()
                         .flat_map(|row| markdown_row(row, width)),
                 );
-                lines.extend(self::text(raw, Style::Plain, width));
+                lines.extend(self::text(raw, Style::Text, width));
             }
         }
         if blank {
@@ -72,21 +72,21 @@ fn markdown_row(row: Row, width: usize) -> Vec<Line> {
     let line = match row.kind {
         RowKind::List { depth, marker, .. } => {
             let prefix = format!("{}{marker} ", "  ".repeat(usize::from(depth)));
-            let mut line = Line::new(Style::Accent, &prefix);
+            let mut line = Line::new(Style::Marker, &prefix);
             line.0.extend(row.line.0);
             line
         }
         RowKind::Quote => {
-            let mut line = Line::new(Style::Secondary, "  ");
+            let mut line = Line::new(Style::Muted, "  ");
             line.0.extend(row.line.0);
             line
         }
-        RowKind::Rule => Line::new(Style::Secondary, &"─".repeat(width)),
+        RowKind::Rule => Line::new(Style::Chrome, &"─".repeat(width)),
         RowKind::Table { cells, .. } => {
             let mut line = Line(Vec::new());
             for (index, cell) in cells.into_iter().enumerate() {
                 if index > 0 {
-                    line = line.and(Style::Secondary, " │ ".into());
+                    line = line.and(Style::Chrome, " │ ".into());
                 }
                 line.0.extend(cell.line.0);
             }
@@ -171,16 +171,23 @@ pub(super) fn footer(turn: &Turn, env: &Env, width: usize) -> Vec<Line> {
         ));
     }
 
-    text(&parts.join(" · "), Style::Secondary, width)
+    // A turn that failed says so where the eye lands when it looks for how
+    // the turn went.
+    let style = match done.outcome {
+        Outcome::Failed => Style::Fault,
+        _ => Style::Muted,
+    };
+
+    text(&parts.join(" · "), style, width)
 }
 
 /// Show each recorded phase in phase order, usage counts, then failure detail.
 pub(super) fn ledger(turn: &Turn, done: &Done, env: &Env, width: usize) -> Vec<Line> {
     let ended = calendar::datetime(done.timing.ended_unix_ms, env.utc_offset_seconds);
-    let mut lines = text(&format!("ended · {ended}"), Style::Secondary, width);
+    let mut lines = text(&format!("ended · {ended}"), Style::Muted, width);
     for (phase, ms) in &done.timing.by_phase {
         let fact = format!("{} · {}", phase.label(), duration(*ms, true));
-        lines.extend(text(&fact, Style::Secondary, width));
+        lines.extend(text(&fact, Style::Muted, width));
     }
 
     let usage = &turn.usage;
@@ -190,14 +197,14 @@ pub(super) fn ledger(turn: &Turn, done: &Done, env: &Env, width: usize) -> Vec<L
         tokens(usage.completion),
         tokens(usage.cached),
     );
-    lines.extend(text(&counts, Style::Secondary, width));
+    lines.extend(text(&counts, Style::Muted, width));
 
     if let Some(detail) = done
         .failure
         .as_ref()
         .and_then(|failure| failure.detail.as_deref())
     {
-        lines.extend(text(detail, Style::Secondary, width));
+        lines.extend(text(detail, Style::Fault, width));
     }
     lines
 }

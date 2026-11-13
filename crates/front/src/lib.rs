@@ -3,6 +3,7 @@
 pub mod keys;
 pub mod line;
 pub mod markdown;
+pub mod theme;
 pub mod width;
 
 #[allow(clippy::useless_attribute, clippy::pub_use)]
