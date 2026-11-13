@@ -64,7 +64,7 @@ impl Config {
     /// Resolve settings and prompts, retaining the host environment.
     fn parse(path: &Path, profile: Option<&str>, tree: &Tree) -> Result<Self> {
         let settings = settings::Config::parse(path, tree, profile, read_prompts)
-            .map_err(|error| error.path(path))?;
+            .map_err(|error| root_place(error, path))?;
         Ok(Self {
             settings,
             variables: Arc::new(Variables::new(std::env::vars_os().collect())),
@@ -100,7 +100,7 @@ impl Config {
             Err(error) => lh_config::check::Check::failed(error),
         };
         for error in &mut checked.errors {
-            *error = error.clone().path(&path);
+            *error = root_place(error.clone(), &path);
         }
         Ok(checked)
     }
@@ -137,6 +137,19 @@ pub fn shell(cfg: &Config, directory: &Path, clock: &Clock) -> Result<Argv> {
     .map_err(located)?;
     let text = String::from_utf8(bytes).map_err(|_| located(Error::new("ShellFailed")))?;
     Argv::read(&text).map_err(located)
+}
+
+/// A located error already names its writing file, not necessarily the root.
+fn root_place(error: Error, path: &Path) -> Error {
+    if error
+        .facts()
+        .iter()
+        .any(|fact| matches!(fact, lh_core::error::Fact::Line { .. }))
+    {
+        error
+    } else {
+        error.path(path)
+    }
 }
 
 /// Check every confined target before any prompt or mount is read. The stored

@@ -204,6 +204,14 @@ pub(crate) fn inspect(
     resolved(path, tree, name, &profile, listed, prompts)
 }
 
+fn model_name(error: Error) -> Error {
+    if error.name() == "UnknownName" {
+        error.with(Fact::Reason("a model's id belongs under `id`".into()))
+    } else {
+        error
+    }
+}
+
 fn resolved(
     path: &Path,
     tree: &Tree,
@@ -212,7 +220,7 @@ fn resolved(
     listed: &BTreeMap<String, String>,
     prompts: &impl Fn(&File) -> Result<Prompts>,
 ) -> Result<Config> {
-    let m = Record::read(tree, p.need("model")?, schema::MODEL)?;
+    let m = Record::read(tree, p.need("model")?, schema::MODEL).map_err(model_name)?;
     let provider = Record::read(tree, m.need("provider")?, schema::PROVIDER)?;
     let context_tokens: Option<Int<1, 1_000_000_000>> = m.typed("context_tokens")?;
     let reserve: Int<1, 1_000_000_000> = p.typed("compact_reserve")?.unwrap_or(Int(32000));
@@ -305,7 +313,7 @@ fn resolved(
 pub(crate) fn shared(tree: &Tree) -> Result<File> {
     let (_, selected) = select(tree, None)?;
     let profile = Record::read(tree, selected.at, schema::PROFILE)?;
-    let model = Record::read(tree, profile.need("model")?, schema::MODEL)?;
+    let model = Record::read(tree, profile.need("model")?, schema::MODEL).map_err(model_name)?;
     let _: String = tree.typed(model.need("id")?)?;
     let provider = Record::read(tree, model.need("provider")?, schema::PROVIDER)?;
     let _: String = tree.typed(provider.need("endpoint")?)?;

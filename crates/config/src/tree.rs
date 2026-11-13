@@ -287,10 +287,7 @@ impl Tree {
             .map_err(|error| error.with(self.place(at)))?;
 
         found.map(|found| self.remember(found)).ok_or_else(|| {
-            let reason = format!(
-                "`{path}` is neither a key of this file nor one of its inputs; \
-                 a model's id belongs under `id`"
-            );
+            let reason = format!("`{path}` is neither a key of this file nor one of its inputs");
             unknown(&reason)
         })
     }

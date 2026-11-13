@@ -51,19 +51,25 @@ pub fn show(cfg: &Config, tree: &Tree, home: impl Fn(&Path) -> String) -> Result
     }).collect();
     values["mcp"] = json!(selections);
     // Policy must retain rule order, unlike an ordinary JSON map.
-    let mut out = format!(
-        "# effective profile {}\nprofiles:\n  {}:\n",
-        json!(cfg.name),
-        json!(cfg.name)
-    );
-    out += "    model:\n";
+    let root = home(&cfg.path);
+    let prefix = root.rfind('/').map_or("", |end| &root[..=end]);
+    let mut out = format!("# profile {} of {root}\n", cfg.name);
+    out += "model:\n";
     let model_values = json!({
         "id":profile.model,"context_tokens":profile.context_tokens,"max_tokens":profile.max_tokens,
         "cost":profile.cost,"media":profile.media,"cache_ttl":profile.cache_ttl,
         "extra_body":profile.extra_body,"efforts":profile.reasoning_efforts,
     });
-    rows(&mut out, &m, schema::MODEL, &model_values, 6, &["provider"]);
-    out += "      provider:\n";
+    rows(
+        &mut out,
+        &m,
+        schema::MODEL,
+        &model_values,
+        2,
+        &["provider"],
+        prefix,
+    );
+    out += "  provider:\n";
     let provider_values = json!({
         "endpoint":profile.endpoint,"wire":profile.wire,"api_key_command":profile.api_key_command,
         "ca_file":file.ca_file.as_ref().map(|path| home(path)),"allow_http":file.allow_http,"proxy_env":file.proxy_env,
@@ -73,19 +79,21 @@ pub fn show(cfg: &Config, tree: &Tree, home: impl Fn(&Path) -> String) -> Result
         &provider,
         schema::PROVIDER,
         &provider_values,
-        8,
+        4,
         &[],
+        prefix,
     );
     rows(
         &mut out,
         &p,
         schema::PROFILE,
         &values,
-        4,
+        0,
         &["model", "policy"],
+        prefix,
     );
     for server in &file.absent_servers {
-        out += &format!("    # {server}: absent\n");
+        out += &format!("# {server}: absent\n");
     }
     let mut policy = file.policy.clone();
     for argv in policy.programs() {
@@ -93,18 +101,22 @@ pub fn show(cfg: &Config, tree: &Tree, home: impl Fn(&Path) -> String) -> Result
             argv.program = home(&argv.program).into();
         }
     }
-    let origin = origin(&p, "policy");
-    out += &format!("    policy: {}  # {origin}\n", policy.json());
+    let origin = origin(&p, "policy", prefix);
+    out += &format!("policy: {}  # {origin}\n", policy.json());
     Ok(out)
 }
 
-fn origin(record: &Record<'_>, name: &str) -> String {
+fn origin(record: &Record<'_>, name: &str, prefix: &str) -> String {
     record
         .get(name)
         .map(|at| {
             let at = record.tree.input(at).unwrap_or(at);
             let (file, mark) = record.tree.origin(at);
-            format!("{file}:{}", mark.line)
+            format!(
+                "{}:{}",
+                file.strip_prefix(prefix).unwrap_or(file),
+                mark.line
+            )
         })
         .unwrap_or_else(|| "default".into())
 }
@@ -116,6 +128,7 @@ fn rows(
     values: &Value,
     indent: usize,
     skip: &[&str],
+    prefix: &str,
 ) {
     for field in fields {
         if skip.contains(&field.name) {
@@ -131,7 +144,7 @@ fn rows(
             "{:indent$}{}: {value}  # {}\n",
             "",
             field.name,
-            origin(record, field.name)
+            origin(record, field.name, prefix)
         );
     }
 }

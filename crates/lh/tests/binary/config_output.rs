@@ -27,7 +27,7 @@ fn error(output: &Output) -> String {
 }
 
 #[test]
-fn check_prints_separate_ordinary_errors_then_warnings_then_summary() {
+fn check_prints_separate_ordinary_errors_without_unused_warnings() {
     let root = config(
         "profiles:\n  first:\n    model: {}\n  second:\n    model: {id: m, provider: {}}\nunused: {}\n",
     );
@@ -54,9 +54,7 @@ fn check_prints_separate_ordinary_errors_then_warnings_then_summary() {
     assert_eq!(error(&checked), "");
     assert_eq!(
         text(&checked),
-        format!(
-            "{first}\n{second}\nunused entry unused (~/config.yaml:6)\nChecked 2 profiles (2 listed): 2 errors, 1 warning.\n"
-        )
+        format!("{first}\n{second}\nChecked 2 profiles (2 listed): 2 errors.\n")
     );
 }
 
@@ -74,13 +72,13 @@ fn unused_warnings_are_shallow_and_a_reached_worker_is_a_record() {
     );
 }
 
-const DEFAULTS: &str = r#"    shell: "printf '%s\\n' env -C \"$PWD\" bash -c"  # default
-    compact_reserve: 32000  # default
-    compaction: {"keep_user_tokens":0,"mask_outputs":false,"summary_model":null,"tail_tokens":20000}  # default
-    command_output_bytes: 32768  # default
-    command_timeout_s: 60  # default
-    max_running_agents: 4  # default
-    retry_budget_s: 300  # default
+const DEFAULTS: &str = r#"shell: "printf '%s\\n' env -C \"$PWD\" bash -c"  # default
+compact_reserve: 32000  # default
+compaction: {"keep_user_tokens":0,"mask_outputs":false,"summary_model":null,"tail_tokens":20000}  # default
+command_output_bytes: 32768  # default
+command_timeout_s: 60  # default
+max_running_agents: 4  # default
+retry_budget_s: 300  # default
 "#;
 
 #[test]
@@ -107,23 +105,21 @@ fn show_reads_only_reachable_profiles_and_shows_absence_home_paths_and_defaults(
     );
     assert_eq!(shown.status.code(), Some(0), "{shown:?}");
     assert_eq!(error(&shown), "");
-    let expected = r#"# effective profile "crew/lead"
-profiles:
-  "crew/lead":
-    model:
-      id: "m"  # ~/config.yaml:1
-      provider:
-        endpoint: "https://provider.invalid"  # ~/config.yaml:1
-        wire: "chat_completions"  # default
-        allow_http: false  # default
-        proxy_env: false  # default
-    rules: ["~/crew/rules.md"]  # ~/crew/config.yaml:3
-    agents: ["crew/worker"]  # ~/crew/config.yaml:3
+    let expected = r#"# profile crew/lead of ~/config.yaml
+model:
+  id: "m"  # config.yaml:1
+  provider:
+    endpoint: "https://provider.invalid"  # config.yaml:1
+    wire: "chat_completions"  # default
+    allow_http: false  # default
+    proxy_env: false  # default
+rules: ["~/crew/rules.md"]  # crew/config.yaml:3
+agents: ["crew/worker"]  # crew/config.yaml:3
 "#;
     assert_eq!(
         text(&shown),
         format!(
-            "{expected}{DEFAULTS}    # servers/slack: absent\n    policy: {{\"agent\": \"allow\"}}  # default\n"
+            "{expected}{DEFAULTS}# servers/slack: absent\npolicy: {{\"agent\": \"allow\"}}  # default\n"
         )
     );
 }
@@ -141,7 +137,7 @@ fn a_missing_default_configuration_has_one_message_once() {
         assert_eq!(text(&missing), "");
         assert_eq!(
             error(&missing),
-            "lh: no configuration at ~/config/lh/config.yaml: run \"lh init\" to write a starter\n"
+            "lh: MissingConfiguration: no configuration at ~/config/lh/config.yaml: run \"lh init\" to write a starter\n"
         );
     }
 }
@@ -165,9 +161,54 @@ fn one_record_reports_every_unknown_field_with_its_position() {
     assert_eq!(
         text(&checked),
         format!(
-            "{}\nChecked 1 profile (1 listed): 1 error, 0 warnings.\n",
+            "{}\nChecked 1 profile (1 listed): 1 error.\n",
             error(&shown)
         )
     );
     assert_eq!(error(&checked), "");
+}
+
+#[test]
+fn included_errors_name_only_the_file_that_wrote_the_field() {
+    let root = config("crew: {include: crew}\n");
+    let model = "{id: m, provider: {endpoint: https://provider.invalid}}";
+    let typed = concat!(
+        "lh: InvalidConfig: unknown variant `lowest`, expected one of `default`, `none`, ",
+        "`minimal`, `low`, `medium`, `high`, `xhigh`, `max`\n",
+        "  path: ~/crew/config.yaml\n  line: 4, column 13\n"
+    )
+    .to_owned();
+    let missing = format!(
+        "lh: FileNotFound: {}\n  path: ~/crew/missing.md\n  in: field `rules` of ~/crew/config.yaml\n  line: 4, column 12\n",
+        std::io::Error::from_raw_os_error(2)
+    );
+    for (field, expected) in [("effort: lowest", typed), ("rules: [missing.md]", missing)] {
+        put(
+            root.path(),
+            "crew/config.yaml",
+            &format!("profiles:\n  lead:\n    model: {model}\n    {field}\n"),
+        );
+        let shown = run(
+            root.path(),
+            &[
+                "config",
+                "show",
+                "--config",
+                "config.yaml",
+                "--profile",
+                "crew/lead",
+            ],
+        );
+        assert_eq!(shown.status.code(), Some(1));
+        assert_eq!(text(&shown), "");
+        assert_eq!(error(&shown), expected);
+
+        let checked = run(root.path(), &["config", "check", "--config", "config.yaml"]);
+        assert_eq!(checked.status.code(), Some(1));
+        assert_eq!(error(&checked), "");
+        assert_eq!(
+            text(&checked),
+            format!("{expected}\nChecked 1 profile (1 listed): 1 error.\n")
+        );
+    }
 }

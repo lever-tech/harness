@@ -84,7 +84,7 @@ fn a_run_without_config_uses_the_default_one_or_says_how_to_make_it() {
     let output = lh_testkit::output(lh_testkit::lh(env!("CARGO_BIN_EXE_lh"), dir).args(args));
     assert_eq!(output.status.code(), Some(1));
     let stderr = stderr(&output);
-    assert_eq!(stderr, "lh: no configuration at ~/config/lh/config.yaml: run \"lh init\" to write a starter\n");
+    assert_eq!(stderr, "lh: MissingConfiguration: no configuration at ~/config/lh/config.yaml: run \"lh init\" to write a starter\n");
     assert!(!dir.join("state/lh").exists());
     let peer = Peer::start(vec![response(&chat(None))]);
     let config = json!({"endpoint":peer.url,"model":"fixture","allow_http":true});
