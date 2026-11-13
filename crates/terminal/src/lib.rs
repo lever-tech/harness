@@ -16,11 +16,12 @@ use painter::Frame;
 use palette::{Drawn, Env};
 use signals::Signals;
 use std::{
+    ffi::{CStr, OsStr},
     fs::{File, OpenOptions},
     io,
     os::{
         fd::{AsRawFd, BorrowedFd, RawFd},
-        unix::fs::OpenOptionsExt,
+        unix::{ffi::OsStrExt, fs::OpenOptionsExt},
     },
     time::{Duration, Instant},
 };
@@ -44,7 +45,7 @@ pub enum Input {
 /// Owns one tty; dropping it restores modes before closing its descriptor.
 /// The process must continue calling wait to dispatch handled signals.
 /// Install process signal handlers before enter; their dispositions are saved and forwarded.
-/// A caret is (zero-based column, zero-based row).
+/// A caret is (row, column), each from 0.
 pub struct Terminal {
     tty: File,
     cooked: libc::termios,
@@ -70,11 +71,22 @@ impl Terminal {
             return Err(Error::new("TerminalRequiresTty"));
         }
         let signals = Signals::install()?;
+        // Opened by its own name, never as `/dev/tty`, which macOS cannot
+        // poll. A second open, so nonblocking mode is not put on the
+        // descriptors the parent shares.
+        let mut name = [0u8; 256];
+        // SAFETY: the buffer is writable for the length given; a name that fits ends in NUL.
+        let named = unsafe { libc::ttyname_r(0, name.as_mut_ptr().cast(), name.len()) };
+        if named != 0 {
+            return Err(io::Error::from_raw_os_error(named).into());
+        }
+        let name =
+            CStr::from_bytes_until_nul(&name).map_err(|_| Error::new("TerminalRequiresTty"))?;
         let tty = OpenOptions::new()
             .read(true)
             .write(true)
-            .custom_flags(libc::O_CLOEXEC | libc::O_NONBLOCK)
-            .open("/dev/tty")?;
+            .custom_flags(libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open(OsStr::from_bytes(name.to_bytes()))?;
         Self::on_tty(tty, Some(signals), |terminal| terminal.write(ENTER))
     }
 
@@ -114,10 +126,14 @@ impl Terminal {
         self.size
     }
 
-    /// Waits for input, a readable wake descriptor, or an absolute deadline.
+    /// Waits for input, a readable wake descriptor if one is given, or an absolute deadline.
     /// Returns at most 256 occurrences, feeding bounded 4 KiB chunks to the decoder.
     /// The caller owns and drains the wake descriptor.
-    pub fn wait(&mut self, wake: BorrowedFd<'_>, deadline: Option<Instant>) -> Result<Vec<Input>> {
+    pub fn wait(
+        &mut self,
+        wake: Option<BorrowedFd<'_>>,
+        deadline: Option<Instant>,
+    ) -> Result<Vec<Input>> {
         if !self.active {
             return Err(Error::new("TerminalClosed"));
         }
@@ -181,7 +197,7 @@ impl Terminal {
             };
             let mut fds = [
                 pollfd(self.fd()),
-                pollfd(wake.as_raw_fd()),
+                pollfd(wake.map_or(-1, |wake| wake.as_raw_fd())),
                 pollfd(self.signals.as_ref().map_or(-1, Signals::fd)),
             ];
             poll(&mut fds, until)?;

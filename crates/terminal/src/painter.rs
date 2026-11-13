@@ -86,7 +86,7 @@ impl Frame {
         Ok(Self {
             size,
             rows,
-            caret: caret.filter(|&(column, row)| column < size.0 && row < size.1),
+            caret: caret.filter(|&(row, column)| column < size.0 && row < size.1),
         })
     }
 
@@ -130,7 +130,7 @@ impl Frame {
         if body.is_empty() && old.is_some_and(|old| old.caret == self.caret) {
             return Vec::new();
         }
-        if let Some((column, row)) = self.caret {
+        if let Some((row, column)) = self.caret {
             body.push_str(&format!("\x1b[{};{}H\x1b[?25h", row + 1, column + 1));
         }
         format!("\x1b[?2026h\x1b[?25l\x1b[?7l{body}\x1b[?7h\x1b[?2026l").into_bytes()
