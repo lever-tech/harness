@@ -49,13 +49,17 @@ task("loc", bin("python3")("scripts/loc-table.py", args()))
 
 -- The fast gate, `mk check`: offline, lockfile-pinned, every workspace crate.
 task("clippy", warmed(45, "clippy", "--offline", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"))
--- One step per test target, so an overrun names its target. The windows sum
--- to 40 s. `crates/lh/tests/worker.rs` is the spawn tests' child program, a module of
+-- One step per target, or per crate when its suite fits one window. Windows
+-- sum to 50 s. `crates/lh/tests/worker.rs` is the spawn tests' child program, a module of
 -- their binary. `lh-testkit` has no test target: the tests that use it are its tests.
 task("test", seq(
   tests(2, "-p", "lh-tui", "--lib"),
   tests(1, "-p", "lh-serve", "--lib"),
   tests(3, "-p", "lh-runtime", "--lib"),
+  tests(2, "-p", "lh-session"),
+  tests(2, "-p", "lh-daemon"),
+  tests(2, "-p", "lh-view"),
+  tests(2, "-p", "lh-terminal"),
   tests(1, "-p", "lh", "--bin", "lh"),
   tests(13, "-p", "lh", "--test", "binary"),
   tests(4, "-p", "lh", "--test", "spawn"),
