@@ -202,6 +202,20 @@ impl Workers for Host {
             job.cancel.store(true, Ordering::Release);
         }
     }
+
+    /// Only the registry knows how the agents stand. Without one there
+    /// are none to rest for.
+    fn rest(&mut self, key: u64, back: Handle) {
+        let asked = self.registry.as_ref().is_some_and(|registry| {
+            let parent = registry.parent.clone();
+
+            registry.inbox.send(Post::Rest { parent, key }).is_ok()
+        });
+
+        if !asked {
+            back.send(Input::Rested { key });
+        }
+    }
 }
 
 impl Drop for Host {

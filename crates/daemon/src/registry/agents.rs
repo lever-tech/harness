@@ -3,7 +3,7 @@
 //! The parent's worker brings a call here as an [`Ask`], with what only it
 //! knows already settled: the profile is one the parent may start, the
 //! prompt holds what it loads. The answer is the text of the call's result.
-use super::{Birth, Host, PARENT, Registry};
+use super::{Birth, CHILDREN, Host, PARENT, Registry};
 use crate::actor::{Mail, Report};
 use lh_core::{
     argv::Argv,
@@ -236,6 +236,89 @@ impl<H: Host> Registry<H> {
             let text = self.standing(&wait.parent, &wait.names, finished.as_deref());
             (wait.reply)(Ok(text));
         }
+
+        self.rest();
+    }
+
+    /// Answers the parents whose turns rest for their agents. One that
+    /// ended a turn its parent was not told of is named to it, in the
+    /// owner's words only: what an agent said is a call's result, never a
+    /// prompt. When none is left running, the parent's turn may end.
+    fn rest(&mut self) {
+        let resting: Vec<_> = self
+            .rests
+            .iter()
+            .map(|(id, key)| (id.clone(), *key))
+            .collect();
+
+        for (parent, key) in resting {
+            // Its turn ended some other way.
+            if !self.busy(&parent) {
+                self.rests.remove(&parent);
+                continue;
+            }
+
+            let prefix = format!("{parent}/");
+            let name = |id: &String| {
+                let name = id.strip_prefix(&prefix)?;
+                (!name.contains('/')).then(|| name.to_owned())
+            };
+            let mut names: Vec<_> = self.known.keys().filter_map(name).collect();
+            names.extend(self.live.keys().filter_map(name));
+            names.sort();
+            names.dedup();
+
+            let news: Vec<_> = (names.iter())
+                .filter(|name| self.news(&child(&parent, name)))
+                .cloned()
+                .collect();
+            let runs = names.iter().any(|name| self.busy(&child(&parent, name)));
+
+            let input = match news.is_empty() {
+                true if runs => continue,
+                true => Input::Rested { key },
+                false => Input::Prompt {
+                    client: CHILDREN.into(),
+                    key,
+                    text: self.notice(&parent, &news),
+                    origin: InputOrigin::Children,
+                    grant: None,
+                },
+            };
+
+            self.rests.remove(&parent);
+            let _ = self.forward_one(&parent, Mail::Input(input), None);
+        }
+    }
+
+    /// Whether `id` ended a turn by itself that its parent was not told of.
+    fn news(&self, id: &str) -> bool {
+        let Some(known) = self.known.get(id).filter(|_| !self.busy(id)) else {
+            return false;
+        };
+        let ended = known.brief.ended.as_ref();
+
+        ended.is_some_and(|ended| {
+            // Whoever stopped it knows.
+            ended.outcome != Outcome::Cancelled && known.told < Some(ended.seq)
+        })
+    }
+
+    /// How the agents `names` stand, a line each, and how to hear them.
+    fn notice(&mut self, parent: &str, names: &[String]) -> String {
+        let mut text = String::from("Agents you started ended a turn you did not wait for:\n\n");
+
+        for name in names {
+            text.push_str(&self.line(parent, name));
+            text.push('\n');
+        }
+
+        let quoted: Vec<_> = names.iter().map(|name| format!("\"{name}\"")).collect();
+        text.push_str(&format!(
+            "\n{{\"wait\": [{}]}} gives what they said\n",
+            quoted.join(", ")
+        ));
+        text
     }
 
     /// How the children `names` stand: a section each. A wait that ended on
@@ -277,6 +360,22 @@ impl<H: Host> Registry<H> {
     /// How one child stands, in a line; then its last answer when it is
     /// idle.
     fn section(&mut self, parent: &str, name: &str) -> String {
+        let mut section = self.line(parent, name);
+        let id = child(parent, name);
+
+        let idle = !self.busy(&id);
+        let answer = self.known.get(&id).and_then(|known| known.answer.as_ref());
+
+        if let Some(answer) = answer.filter(|_| idle) {
+            section.push('\n');
+            section.push_str(answer);
+        }
+        section
+    }
+
+    /// How one child stands, in a line. Its parent is told by it how the
+    /// child's last turn ended.
+    fn line(&mut self, parent: &str, name: &str) -> String {
         let id = child(parent, name);
 
         // A child this process has not run is read from its log.
@@ -297,9 +396,12 @@ impl<H: Host> Registry<H> {
         }
 
         let busy = self.busy(&id);
-        let Some(known) = self.known.get(&id) else {
+        let Some(known) = self.known.get_mut(&id) else {
             return format!("{name}: running");
         };
+        if !busy {
+            known.told = known.brief.ended.as_ref().map(|ended| ended.seq);
+        }
         let brief = &known.brief;
 
         let state = match (&brief.ended, &brief.fault) {
@@ -329,12 +431,6 @@ impl<H: Host> Registry<H> {
         let mut parts = vec![state, turns];
         parts.extend(brief.usage.cost());
 
-        let mut section = format!("{name} ({}): {}", brief.profile, parts.join(" · "));
-
-        if let Some(answer) = known.answer.as_ref().filter(|_| !busy) {
-            section.push('\n');
-            section.push_str(answer);
-        }
-        section
+        format!("{name} ({}): {}", brief.profile, parts.join(" · "))
     }
 }

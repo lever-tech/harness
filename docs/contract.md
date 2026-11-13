@@ -255,3 +255,24 @@ the profile says now. So no session's authority depends on a file that changed s
 through a line that says when.
 
 Up to 16 layers: a child that would have more cannot be started.
+
+## 10. A turn and the agents it started
+
+A turn is the work one prompt asked for, and that includes what its agents were sent to do. So a
+turn does not end on the model's answer while an agent the session started may have more to say:
+it **rests**.
+
+- The answer is in the log and shown as any other. The turn's phase is `agents`.
+- An agent that ended a turn by itself, of which the session was not told by a wait, is named to
+  it in a prompt from the owner (`origin: children`): one line of how it stands, and the wait that
+  gives what it said. The words of an agent reach the model only as a call's result, never as a
+  prompt. Then the model is asked again.
+- An agent that was stopped is no news: whoever stopped it knows.
+- When no agent of the session runs and none is left to name, the turn ends as completed.
+- A prompt from the user while the turn rests goes on with it, as during any turn. A stop ends it.
+- A prompt with `origin: children` starts no turn: nobody asked for one.
+
+Each agent is told of once, so a model that ignores the notice ends its turn at the next answer.
+After a crash a resting turn is closed as any open turn is (section 6); what its agents said is
+still theirs to give to a wait.
+

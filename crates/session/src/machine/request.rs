@@ -310,12 +310,16 @@ impl Machine {
             return self.calls(calls, replaced, now);
         }
 
-        // An answer ends the turn, unless the user said more meanwhile.
+        // An answer ends the turn, unless the user said more meanwhile, or
+        // an agent this session started may have more to say.
         if !self.state.queue().is_empty() {
             return self.step(now);
         }
+        if self.state.children().is_empty() {
+            return self.finish(Outcome::Completed, None, now);
+        }
 
-        self.finish(Outcome::Completed, None, now)
+        self.rest(now)
     }
 
     /// Records a broken reply's text without calls. Anthropic keeps that text

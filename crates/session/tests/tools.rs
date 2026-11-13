@@ -92,6 +92,7 @@ fn stored(config: Config, name: &str) -> Session {
         ran: Ok(Box::new(message)),
     });
     session.reply(answer("ready"));
+    session.rested();
 
     let mut resumed = Session::resumed(config, session.log);
     resumed.keys = session.keys;

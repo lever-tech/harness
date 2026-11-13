@@ -210,6 +210,10 @@ impl Workers for Echo {
 
     fn run(&mut self, _request: Job, _back: Handle) {}
     fn kill(&mut self, _call: &str) {}
+
+    fn rest(&mut self, key: u64, back: Handle) {
+        back.send(Input::Rested { key });
+    }
 }
 
 /// A host of real actors, each on its thread.

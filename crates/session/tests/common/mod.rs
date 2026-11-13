@@ -193,6 +193,29 @@ impl Session {
         });
     }
 
+    /// The key of the rest asked for since the last look, which must be
+    /// the only one.
+    pub fn rest(&mut self) -> u64 {
+        let mut keys = Vec::new();
+
+        self.effects.retain(|effect| match effect {
+            Effect::Rest { key } => {
+                keys.push(*key);
+                false
+            }
+            _ => true,
+        });
+
+        assert_eq!(keys.len(), 1, "one rest is asked");
+        keys[0]
+    }
+
+    /// No agent runs, and none has anything to say.
+    pub fn rested(&mut self) {
+        let key = self.rest();
+        self.feed(Input::Rested { key });
+    }
+
     pub fn phase(&self) -> Option<Phase> {
         let status = self.machine.status(self.now().at);
         status.map(|status| status.phase)
