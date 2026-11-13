@@ -96,7 +96,11 @@ impl Screen {
                     "unexpected escape: {rest:?}"
                 );
                 let Some(length) = crate::terminal_frames::sequence(rest) else {
-                    let limit = if rest.get(1) == Some(&b']') { 140_000 } else { 128 };
+                    let limit = if rest.get(1) == Some(&b']') {
+                        140_000
+                    } else {
+                        128
+                    };
                     assert!(rest.len() < limit, "unterminated escape: {rest:?}");
                     break;
                 };
