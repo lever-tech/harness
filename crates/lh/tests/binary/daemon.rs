@@ -201,6 +201,21 @@ pub(super) fn done(connection: &Connection, mirror: &mut Mirror) -> Outcome {
     }
 }
 
+/// Waits for a roster state published by the owner, including its initial snapshot.
+pub(super) fn brief(
+    connection: &mut Connection,
+    ready: impl Fn(&lh_session::roster::Brief) -> bool,
+) -> lh_session::roster::Brief {
+    connection.send(&Up::Watch).unwrap();
+    loop {
+        if let Down::Briefs { briefs } = next(connection)
+            && let Some(brief) = briefs.into_iter().find(&ready)
+        {
+            return brief;
+        }
+    }
+}
+
 pub(super) fn settings(root: &Path, provider: &Peer) {
     write(
         &root.join("config.json"),
