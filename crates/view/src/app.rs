@@ -112,6 +112,8 @@ pub struct App {
     children: BTreeMap<String, Brief>,
     /// One line the person should read: a refusal, a lost connection.
     notice: Option<String>,
+    /// An idle stop asks to leave only if the next key is another Ctrl+C.
+    quit_armed: bool,
     lost: bool,
 }
 
@@ -150,6 +152,7 @@ impl App {
             status_ms: 0,
             children: BTreeMap::new(),
             notice: None,
+            quit_armed: false,
             lost: false,
         })
     }
@@ -175,6 +178,7 @@ impl App {
 
             Occurrence::Paste(text) => {
                 self.notice = None;
+                self.quit_armed = false;
 
                 match (self.focus(), self.menus.last_mut()) {
                     (Focus::Question, _) => {}
@@ -289,8 +293,18 @@ impl App {
 
     fn key(&mut self, key: Key, intents: &mut Vec<Intent>) {
         self.notice = None;
+        let armed = std::mem::take(&mut self.quit_armed);
+
+        if armed && key == Key::control('c') {
+            intents.push(Intent::Quit);
+            return;
+        }
 
         let focus = self.focus();
+
+        if key == Key::control('c') && matches!(focus, Focus::Composer | Focus::History) {
+            self.pending.clear();
+        }
 
         match self.keymap.press(&mut self.pending, focus, key) {
             Press::Run { command, count } => {
@@ -353,9 +367,18 @@ impl App {
                 self.full();
             }
 
-            Action::Stop => intents.push(Intent::Send(Up::Stop {
-                session: self.session.clone(),
-            })),
+            Action::Stop => {
+                if self.focus() == Focus::Composer && !self.composer.is_empty() {
+                    self.composer.take();
+                } else if self.mirror.status.is_some() {
+                    intents.push(Intent::Send(Up::Stop {
+                        session: self.session.clone(),
+                    }));
+                } else {
+                    self.quit_armed = true;
+                    self.notice = Some("ctrl+c again leaves; the session goes on".into());
+                }
+            }
 
             Action::Quit => intents.push(Intent::Quit),
 
