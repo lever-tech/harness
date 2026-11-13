@@ -21,8 +21,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub mod terminal;
-
 /// A new private directory, removed with everything in it on drop. On macOS
 /// it is under `/tmp`, not the per-user temporary directory: a runtime socket
 /// under `/var/folders/…` passes the 104 bytes a socket path may take.
