@@ -78,7 +78,7 @@ fn init_writes_the_default_starter_and_keeps_what_it_replaces() {
         "{shown}"
     );
     assert!(
-        shown.contains(r#"policy: {"agent": "allow"}  # <constant>:0"#),
+        shown.contains(r#"policy: {"agent": "allow"}  # default"#),
         "{shown}"
     );
 

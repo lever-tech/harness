@@ -76,7 +76,9 @@ impl Config {
     /// its model to be usable yet; authentication can precede model setup.
     pub fn file(path: &Path) -> Result<File> {
         let path = absolute(path)?;
-        File::read(&tree(&path)?)
+        let file = File::read(&tree(&path)?)?;
+        confined(&file)?;
+        Ok(file)
     }
 
     pub fn names(path: &Path) -> Result<Vec<String>> {
@@ -86,10 +88,21 @@ impl Config {
 
     /// Read all listed and reachable profiles and prompts, aggregating failures.
     /// Loading and checking never run a shell, key command or server.
-    pub fn check(path: &Path) -> Result<String> {
+    pub fn check(path: &Path) -> Result<lh_config::check::Check> {
         let path = absolute(path)?;
-        let tree = tree(&path)?;
-        lh_config::show::check(&path, &tree, read_prompts)
+        let checked =
+            tree(&path).and_then(|tree| lh_config::check::check(&path, &tree, read_prompts));
+        let mut checked = match checked {
+            Ok(checked) => checked,
+            Err(error) if error.name() == Error::FILE_NOT_FOUND && !path.exists() => {
+                return Err(error);
+            }
+            Err(error) => lh_config::check::Check::failed(error),
+        };
+        for error in &mut checked.errors {
+            *error = error.clone().path(&path);
+        }
+        Ok(checked)
     }
 
     /// The settings that apply with `profile`, else as `run` picks them, as
@@ -98,7 +111,7 @@ impl Config {
         let path = absolute(path)?;
         let tree = tree(&path)?;
         let cfg = Self::parse(&path, profile, &tree)?;
-        lh_config::show::show(&cfg, &tree)
+        lh_config::show::show(&cfg, &tree, crate::error::home)
     }
 }
 
@@ -126,8 +139,27 @@ pub fn shell(cfg: &Config, directory: &Path, clock: &Clock) -> Result<Argv> {
     Argv::read(&text).map_err(located)
 }
 
+/// Check every confined target before any prompt or mount is read. The stored
+/// paths keep the giver's reach through inputs and replacements.
+fn confined(file: &File) -> Result<()> {
+    for (path, reach) in &file.confined {
+        let real = std::fs::canonicalize(path).map_err(|error| Error::from(error).path(path))?;
+        if !real.starts_with(reach) {
+            return Err(Error::new("PathEscapes")
+                .path(path)
+                .with(lh_core::error::Fact::Detail(
+                    "directory",
+                    crate::error::home(reach),
+                )));
+        }
+    }
+    Ok(())
+}
+
 /// The prompts the shared settings name, each from its files, else built in.
 fn read_prompts(file: &File) -> Result<Prompts> {
+    confined(file)?;
+
     let joined = |paths: &Option<Vec<PathBuf>>, field, built: &str| match paths {
         Some(paths) => prompt(paths, field),
         None => Ok(built.to_owned()),

@@ -61,6 +61,9 @@ pub struct File {
     pub compact: Option<Vec<PathBuf>>,
     pub tool_descriptions: ToolDescriptions,
     pub mcp_servers: BTreeMap<ServerName, McpServer>,
+    pub absent_servers: Vec<String>,
+    /// File-valued paths and the foreign directories confining them.
+    pub confined: Vec<(PathBuf, PathBuf)>,
     /// The directories `load` reads as `NAME/PATH`, each name 1 to 64 of
     /// A-Z a-z 0-9 _ -.
     pub mounts: BTreeMap<String, crate::layer::Mount>,

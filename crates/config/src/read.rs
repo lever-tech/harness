@@ -16,7 +16,7 @@ use lh_core::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 pub(crate) fn select<'a>(tree: &'a Tree, requested: Option<&str>) -> Result<(String, Found<'a>)> {
@@ -88,12 +88,12 @@ pub(crate) fn graph<'a>(
     tree: &'a Tree,
     selected: &Found<'a>,
     listed: &BTreeMap<String, String>,
+    all: bool,
 ) -> Result<BTreeMap<String, Found<'a>>> {
-    let mut todo: Vec<_> = tree
-        .profiles()?
-        .into_iter()
-        .map(|(_, found)| found)
-        .collect();
+    let mut todo = Vec::new();
+    if all {
+        todo.extend(tree.profiles()?.into_iter().map(|(_, found)| found));
+    }
     todo.push(Found {
         at: selected.at,
         id: selected.id.clone(),
@@ -104,6 +104,7 @@ pub(crate) fn graph<'a>(
         if nodes.contains_key(&found.id) {
             continue;
         }
+        let found = tree.remember(found);
         let profile = Record::read(tree, found.at, schema::PROFILE)?;
         let mut children = Vec::new();
         if let Some(at) = profile.get("agents") {
@@ -163,7 +164,7 @@ pub(crate) fn parse(
         .into_iter()
         .map(|(name, found)| (found.id, name))
         .collect();
-    let nodes = graph(tree, &selected, &listed)?;
+    let nodes = graph(tree, &selected, &listed, false)?;
     let mut todo = vec![selected];
     let mut read = BTreeSet::new();
     let mut result = None;
@@ -171,6 +172,7 @@ pub(crate) fn parse(
         if !read.insert(found.id.clone()) {
             continue;
         }
+        let found = tree.remember(found);
         let profile = Record::read(tree, found.at, schema::PROFILE)?;
         if let Some(at) = profile.get("agents") {
             for at in named_items(tree, at)? {
@@ -226,7 +228,8 @@ fn resolved(
             )
             .field("shell"));
     }
-    let (mcp, mcp_servers) = servers(p)?;
+    let mut paths = Paths::default();
+    let selected = servers(p, &mut paths)?;
     let agents = p
         .get("agents")
         .map(|at| {
@@ -256,14 +259,20 @@ fn resolved(
         command_output_bytes: p.typed("command_output_bytes")?.unwrap_or(Int(32768)),
         max_running_agents: p.typed("max_running_agents")?.unwrap_or(Int(4)),
         shell: std::mem::take(&mut shell),
-        mcp,
+        mcp: selected.entries,
         agents,
     };
     profile
         .compaction
         .check()
         .map_err(|error| p.locate(error.field("compaction")))?;
-    let file = file(p, &provider, mcp_servers)?;
+    let file = file(
+        p,
+        &provider,
+        selected.definitions,
+        selected.absent,
+        &mut paths,
+    )?;
     let prompts = prompts(&file).map_err(|error| p.locate(error))?;
     prompts.check().map_err(|error| p.locate(error))?;
     let cfg = Config {
@@ -300,22 +309,31 @@ pub(crate) fn shared(tree: &Tree) -> Result<File> {
     let _: String = tree.typed(model.need("id")?)?;
     let provider = Record::read(tree, model.need("provider")?, schema::PROVIDER)?;
     let _: String = tree.typed(provider.need("endpoint")?)?;
-    let (_, servers) = servers(&profile)?;
-    file(&profile, &provider, servers)
+    let mut paths = Paths::default();
+    let selected = servers(&profile, &mut paths)?;
+    file(
+        &profile,
+        &provider,
+        selected.definitions,
+        selected.absent,
+        &mut paths,
+    )
 }
 
 fn file(
     p: &Record<'_>,
     provider: &Record<'_>,
     mcp_servers: BTreeMap<ServerName, McpServer>,
+    absent_servers: Vec<String>,
+    paths: &mut Paths,
 ) -> Result<File> {
     Ok(File {
-        rules: p.paths("rules")?,
-        compact: p.paths("compact")?,
-        tool_descriptions: tools(p)?,
-        mounts: mounts(p)?,
-        policy: policy(p)?,
-        ca_file: provider.path("ca_file")?,
+        rules: paths.list(p, "rules")?,
+        compact: paths.list(p, "compact")?,
+        tool_descriptions: tools(p, paths)?,
+        mounts: mounts(p, paths)?,
+        policy: policy(p, paths)?,
+        ca_file: paths.optional(provider, "ca_file")?,
         allow_http: provider.typed("allow_http")?.unwrap_or(false),
         proxy_env: provider.typed("proxy_env")?.unwrap_or(false),
         command_timeout_s: p.typed("command_timeout_s")?.unwrap_or(Int(60)),
@@ -324,22 +342,24 @@ fn file(
             .unwrap_or(Int(300))
             .0,
         mcp_servers,
+        absent_servers,
+        confined: std::mem::take(&mut paths.confined),
     })
 }
 
-fn tools(p: &Record<'_>) -> Result<ToolDescriptions> {
+fn tools(p: &Record<'_>, paths: &mut Paths) -> Result<ToolDescriptions> {
     let Some(at) = p.get("tool_descriptions") else {
         return Ok(ToolDescriptions::default());
     };
     let tools = Record::read(p.tree, at, schema::TOOLS)?;
     Ok(ToolDescriptions {
-        shell: tools.path("shell")?,
-        mcp: tools.path("mcp")?,
-        agent: tools.path("agent")?,
+        shell: paths.optional(&tools, "shell")?,
+        mcp: paths.optional(&tools, "mcp")?,
+        agent: paths.optional(&tools, "agent")?,
     })
 }
 
-fn mounts(p: &Record<'_>) -> Result<BTreeMap<String, Mount>> {
+fn mounts(p: &Record<'_>, paths: &mut Paths) -> Result<BTreeMap<String, Mount>> {
     let mut mounts = BTreeMap::new();
     if let Some(at) = p.get("mounts") {
         for (key, at) in p.tree.members(at)? {
@@ -357,13 +377,13 @@ fn mounts(p: &Record<'_>) -> Result<BTreeMap<String, Mount>> {
             let at = p.tree.input(at)?;
             let mount = if scalar(at.node).is_some() {
                 Mount {
-                    dir: p.tree.path(at)?,
+                    dir: paths.at(p.tree, at)?,
                     model: ModelAccess::Read,
                 }
             } else {
                 let record = Record::read(p.tree, at, schema::MOUNT)?;
                 Mount {
-                    dir: p.tree.path(p.tree.input(record.need("dir")?)?)?,
+                    dir: paths.at(p.tree, record.need("dir")?)?,
                     model: record.typed("model")?.unwrap_or_default(),
                 }
             };
@@ -374,19 +394,19 @@ fn mounts(p: &Record<'_>) -> Result<BTreeMap<String, Mount>> {
 }
 
 /// Resolve each program's first word through its own giver, not the record's.
-fn command(tree: &Tree, at: At<'_>, argv: &mut Argv) -> Result<()> {
+fn command(tree: &Tree, at: At<'_>, argv: &mut Argv, paths: &mut Paths) -> Result<()> {
     if argv.program.to_string_lossy().contains('/') {
         let first = tree
             .items(at)?
             .into_iter()
             .next()
             .expect("typed nonempty argv");
-        argv.program = tree.path(first)?;
+        argv.program = paths.at(tree, first)?;
     }
     Ok(())
 }
 
-fn policy(p: &Record<'_>) -> Result<Policy> {
+fn policy(p: &Record<'_>, paths: &mut Paths) -> Result<Policy> {
     let Some(at) = p.get("policy") else {
         return Ok(serde_json::from_str(r#"{"agent":"allow"}"#).expect("constant policy"));
     };
@@ -420,17 +440,24 @@ fn policy(p: &Record<'_>) -> Result<Policy> {
         let mut one = Policy::default();
         std::mem::swap(&mut one.shell, programs);
         for (argv, at) in one.programs().zip(nodes) {
-            command(p.tree, at, argv)?;
+            command(p.tree, at, argv, paths)?;
         }
         std::mem::swap(&mut one.shell, programs);
     }
     Ok(policy)
 }
 
-fn servers(p: &Record<'_>) -> Result<(Vec<McpEntry>, BTreeMap<ServerName, McpServer>)> {
+struct Servers {
+    entries: Vec<McpEntry>,
+    definitions: BTreeMap<ServerName, McpServer>,
+    absent: Vec<String>,
+}
+
+fn servers(p: &Record<'_>, paths: &mut Paths) -> Result<Servers> {
     let mut entries = Vec::new();
     let mut servers = BTreeMap::new();
     let mut names = BTreeSet::new();
+    let mut absent = Vec::new();
     if let Some(at) = p.get("mcp") {
         for at in named_items(p.tree, at)? {
             let (server, tools, name) = if scalar(at.node).is_some() {
@@ -474,15 +501,18 @@ fn servers(p: &Record<'_>) -> Result<(Vec<McpEntry>, BTreeMap<ServerName, McpSer
             // Still type-check an absent server's non-transport fields.
             if record.get("command").is_none() && record.get("url").is_none() {
                 let _: crate::layer::McpWire = p.tree.typed(record.at)?;
+                absent.push(scalar(server.node).unwrap_or(&name).to_owned());
                 continue;
             }
             let wire: layer::McpWire = p.tree.typed(record.at)?;
             let mut selected = McpServer::try_from(wire).map_err(|error| record.locate(error))?;
             match &mut selected.transport {
-                layer::McpTransport::Stdio(argv) => command(p.tree, record.need("command")?, argv)?,
+                layer::McpTransport::Stdio(argv) => {
+                    command(p.tree, record.need("command")?, argv, paths)?
+                }
                 layer::McpTransport::Http(remote) => {
                     if let Some(argv) = &mut remote.credential_command {
-                        command(p.tree, record.need("credential_command")?, argv)?;
+                        command(p.tree, record.need("credential_command")?, argv, paths)?;
                     }
                 }
             }
@@ -497,5 +527,46 @@ fn servers(p: &Record<'_>) -> Result<(Vec<McpEntry>, BTreeMap<ServerName, McpSer
             servers.insert(name, selected);
         }
     }
-    Ok((entries, servers))
+    Ok(Servers {
+        entries,
+        definitions: servers,
+        absent,
+    })
+}
+
+#[derive(Default)]
+struct Paths {
+    confined: Vec<(PathBuf, PathBuf)>,
+}
+
+impl Paths {
+    fn at(&mut self, tree: &Tree, at: At<'_>) -> Result<PathBuf> {
+        let at = tree.input(at)?;
+        let path = tree.path(at)?;
+        if let Some(reach) = tree.reach(at) {
+            self.confined.push((path.clone(), reach.to_owned()));
+        }
+        Ok(path)
+    }
+
+    fn optional(&mut self, record: &Record<'_>, name: &str) -> Result<Option<PathBuf>> {
+        record
+            .get(name)
+            .map(|at| self.at(record.tree, at))
+            .transpose()
+    }
+
+    fn list(&mut self, record: &Record<'_>, name: &str) -> Result<Option<Vec<PathBuf>>> {
+        record
+            .get(name)
+            .map(|at| {
+                record
+                    .tree
+                    .items(at)?
+                    .into_iter()
+                    .map(|at| self.at(record.tree, at))
+                    .collect()
+            })
+            .transpose()
+    }
 }

@@ -435,9 +435,10 @@ fn init(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
 }
 fn config_check(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     let path = config_path(invocation)?;
-    output::text(out, &missing(Config::check(&path), &path, invocation)?)?;
+    let checked = missing(Config::check(&path), &path, invocation)?;
+    output::text(out, &checked.report(std::env::var_os("LH_DEBUG").is_some()))?;
     out.flush()?;
-    Ok(0)
+    Ok(u8::from(!checked.errors.is_empty()))
 }
 
 /// `config show`: the settings that apply, and where each comes from.

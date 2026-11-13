@@ -73,7 +73,7 @@ crew: {include: ../crew, with: {strong: models/strong, servers/slack: servers/sl
 10. **Files.** A rule file, skill directory or script is a path relative to the file that names
     it. The person's own files are those under the directory of their root file. A file included
     from outside it is foreign, and confined to its own directory: its paths and its includes
-    stay inside. A value given through `with` or `replace` keeps the base and the reach of the
+    stay inside. A link out of a foreign tree is refused. A value given through `with` or `replace` keeps the base and the reach of the
     file it was written in: the receiver may give its own file, the crew may not reach out.
 11. **Nothing runs early.** Loading, checking and showing a configuration run no command. A
     provider's key command runs at the first request to it; a server starts at the first list or
@@ -84,7 +84,3 @@ crew: {include: ../crew, with: {strong: models/strong, servers/slack: servers/sl
 - Approval of a foreign include by the digest of what it names, and the diff when it changes.
   Until then an include is trusted as the person's own line that names it.
 - A repository's own `.lh/config.yaml`; flows; skills that need a server.
-
-- Canonical-target confinement for rule files and other file-valued fields.
-  Paths are currently confined lexically; a symlink inside a foreign directory can
-  still name a file outside it. Includes themselves check canonical targets.

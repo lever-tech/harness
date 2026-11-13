@@ -40,16 +40,14 @@ A directory include reads its `config.yaml`. The included file declares
 Includes are independent copies, at most 64 files and 8 levels, without cycles.
 `replace` replaces whole entries defined by the included file, never fields.
 A given value keeps the path base and confinement of the file that wrote it.
-Paths in a foreign include are confined lexically to its directory. Canonical
-include targets are checked too; file-valued fields can still follow symlinks
-outside it (a known confinement bug). Root-owned files may
+Paths in a foreign include stay inside its directory, including symlink targets. Root-owned files may
 reach elsewhere in the root directory tree. Names never reach outside their file.
 YAML anchors copy whole values; merge keys, tags, duplicate keys and multiple
 documents are refused. Scalars stay text until a field asks for a number,
 boolean or JSON. Map order is preserved, including policy rule order.
 
 `lh config show` reads one tree and displays the effective selected profile.
-Each field names its writing file and line; constants use `<constant>:0`.
+Each field names its writing file and line; constants use `# default`.
 Header values and credential-command arguments are redacted. It is an inspection
 view, not a credential backup or an export of the whole delegation graph.
 `lh config check` reads every listed profile and its reachable agents, including
