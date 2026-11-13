@@ -48,6 +48,27 @@ impl<'a> Lines<'a> {
         }
     }
 
+    /// What a block is, in a word: who said it, or what was done.
+    pub fn kind(&self, key: &Key) -> &'static str {
+        let id = match key {
+            Key::Thinking => return "thought",
+            Key::Saying => return "answer",
+            Key::Queued(_) => return "queued",
+            Key::Between(_) | Key::Footer(_) => return "",
+            Key::Node(id) => id,
+        };
+
+        match self.nodes.get(id).map(|entry| &entry.node.kind) {
+            Some(Kind::User(_)) => "you",
+            Some(Kind::Text(_)) => "answer",
+            Some(Kind::Thought(_)) => "thought",
+            Some(Kind::Call(_)) => "call",
+            Some(Kind::Failure(_)) => "failed",
+            Some(Kind::Edit(_)) => "note",
+            Some(Kind::Work | Kind::Rewind { .. } | Kind::Turn(_)) | None => "",
+        }
+    }
+
     /// Returns recorded text without wrapping, clipping, markdown rendering or display facts.
     pub fn source(&self, key: &Key) -> String {
         let id = match key {

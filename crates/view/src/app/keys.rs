@@ -208,6 +208,11 @@ impl App {
 
             Action::Copy => self.copy(intents),
 
+            Action::Search => {
+                let stage = self.search();
+                self.menus.push(stage);
+            }
+
             Action::Toggle => {
                 self.fold(None);
             }

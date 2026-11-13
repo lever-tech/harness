@@ -23,6 +23,8 @@ pub(super) struct Stage {
     pub(super) text: Option<Action>,
     /// It lists the sessions, and is kept up to what is known of them.
     pub(super) sessions: bool,
+    /// It lists the session's lines, from this record on: see `search`.
+    pub(super) search: Option<Seq>,
 }
 
 #[derive(Clone)]
@@ -30,6 +32,11 @@ pub(super) enum Choice {
     Run(&'static Command),
     Effort(Effort),
     Session(String),
+    /// Line `line` of what the block `key` holds.
+    Line {
+        key: page::Key,
+        line: usize,
+    },
     /// A new session of this profile.
     Profile(String),
     /// Go back to the context after record `to`. `draft` is the prompt that
@@ -57,6 +64,7 @@ fn listed(title: &str, items: Vec<Item<Choice>>) -> Stage {
         menu: Menu::new(title, items),
         text: None,
         sessions: false,
+        search: None,
     }
 }
 
@@ -105,6 +113,7 @@ impl App {
             menu: Menu::new(title, Vec::new()).typed(text),
             text: Some(command.action),
             sessions: false,
+            search: None,
         };
         let glance = &self.view.mirror.glance;
 
@@ -238,6 +247,15 @@ impl App {
             }
 
             Some(Choice::Session(session)) => self.show(&session),
+
+            Some(Choice::Line { key, .. }) => {
+                // The longest word typed is the likeliest to be the one meant.
+                let query = stage.menu.query().to_owned();
+                let word = query.split_whitespace().max_by_key(|word| word.len());
+
+                self.menus.clear();
+                self.reveal(key, word.unwrap_or_default());
+            }
 
             Some(Choice::Profile(profile)) => {
                 self.menus.clear();

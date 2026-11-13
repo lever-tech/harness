@@ -71,6 +71,11 @@ impl<T> Menu<T> {
         &self.title
     }
 
+    /// Calls the menu something else: what it lists has changed.
+    pub fn retitle(&mut self, title: &str) {
+        self.title = title.into();
+    }
+
     /// What was typed.
     pub fn query(&self) -> &str {
         self.query.text()

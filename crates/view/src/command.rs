@@ -86,6 +86,8 @@ pub enum Action {
     // The history.
     /// Copy the selected block with all of its details open.
     Copy,
+    /// Find a line of the session.
+    Search,
     Step(Step),
     Scroll(Scroll),
     /// Move between the prompts the model received.
@@ -312,6 +314,13 @@ pub static COMMANDS: &[Command] = &[
         &[(H, "h"), (H, "left")],
     ),
     key("copy", Action::Copy, &[(H, "y")]),
+    named(
+        "search",
+        "find a line of the session, and go to it",
+        Action::Search,
+        Argument::None,
+        &[(H, "/"), (H, "ctrl+r"), (C, "ctrl+r")],
+    ),
     key("open or close", Action::Toggle, &[(H, "z a")]),
     named(
         "zoom",
