@@ -235,7 +235,7 @@ impl Client {
         if options.deadline.is_some_and(|end| self.clock.now() >= end) {
             return Err(Error::new("RequestTimeout"));
         }
-        if options.body.len() > lh_core::wire::BODY_LIMIT || options.timeout_ms == 0 {
+        if options.body.len() > lh_wire::BODY_LIMIT || options.timeout_ms == 0 {
             return Err(Error::new("RequestLimit"));
         }
         let url = Url::parse(url)?;

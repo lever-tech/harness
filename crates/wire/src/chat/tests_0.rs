@@ -1,6 +1,6 @@
 use super::*;
 use crate::conversation::{Status, ToolResult};
-use crate::wire::feed;
+use crate::feed;
 /// A test request, which sends reasoning as most backends read it.
 fn request(to: &Target, tools: Vec<Value>, messages: &[Message]) -> Result<Request> {
     super::request(
@@ -24,7 +24,7 @@ fn body(messages: &[Message]) -> Value {
     send(messages).body
 }
 fn shell(timeout: u32) -> Vec<Value> {
-    let prompt = include_str!("../../../../config/src/prompts/shell.md");
+    let prompt = include_str!("../../../config/src/prompts/shell.md");
     vec![conversation::shell_schema(prompt, timeout, &[], "")]
 }
 fn tool() -> Vec<Value> {
@@ -655,7 +655,7 @@ fn a_streamed_error_keeps_its_words_nested_or_alone() {
     for error in [json!({"message": "overloaded"}), json!("overloaded")] {
         let body = format!("data: {}\n\n", json!({"error": error}));
         let mut decoder = Decoder::default();
-        let result = crate::wire::decode(&mut decoder, body.as_bytes(), &mut |_, _| Ok(()));
+        let result = crate::decode(&mut decoder, body.as_bytes(), &mut |_, _| Ok(()));
         assert_eq!(result.unwrap_err().name(), "ProviderError");
         assert_eq!(
             decoder

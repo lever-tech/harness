@@ -16,7 +16,7 @@ pub struct Provider {
     pub message: Option<String>,
 }
 impl Provider {
-    pub(crate) fn parse(value: &Value) -> Self {
+    pub fn parse(value: &Value) -> Self {
         let error = value.get("error").filter(|v| !v.is_null()).unwrap_or(value);
         let string = |name| error.get(name).and_then(Value::as_str).map(str::to_owned);
         Self {

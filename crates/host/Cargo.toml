@@ -9,6 +9,7 @@ description = "lh's native host: files, clock, cancellation, processes, MCP, HTT
 doctest = false
 
 [dependencies]
+lh-wire = { path = "../wire" }
 httparse = { version = "1.10.1", default-features = false, features = ["std"] }
 libc = "0.2"
 lh-config = { path = "../config" }

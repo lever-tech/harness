@@ -35,10 +35,10 @@ impl Kind {
         }
     }
     /// Whether it is an image, with a width and a height.
-    pub(crate) fn pixels(self) -> bool {
+    pub fn pixels(self) -> bool {
         self != Kind::Pdf
     }
-    pub(crate) fn mime(self) -> &'static str {
+    pub fn mime(self) -> &'static str {
         self.info().0
     }
     pub(crate) fn name(self) -> &'static str {
@@ -63,12 +63,11 @@ pub(crate) fn names(kinds: &[Kind]) -> String {
 #[derive(Default)]
 pub struct Urls(HashMap<String, String>);
 impl Urls {
-    #[cfg(test)]
-    pub(crate) fn insert(&mut self, sha256: String, url: String) {
+    pub fn insert(&mut self, sha256: String, url: String) {
         self.0.insert(sha256, url);
     }
     /// The URL for one place that sends `sha256`.
-    pub(crate) fn take(&mut self, sha256: &str) -> String {
+    pub fn take(&mut self, sha256: &str) -> String {
         self.0.remove(sha256).expect("each place has a URL")
     }
 }
@@ -100,12 +99,12 @@ impl Media {
         format!("media-{}.{}", self.sha256, self.kind.extension())
     }
     /// The name a provider gets with a document: the user's, else its file's.
-    pub(crate) fn filename(&self) -> String {
+    pub fn filename(&self) -> String {
         self.name.clone().unwrap_or_else(|| self.file())
     }
     /// What it is, in a few words: `image/png 1600x900, 812 KiB`, or
     /// `application/pdf, 40 KiB`.
-    pub(crate) fn label(&self) -> String {
+    pub fn label(&self) -> String {
         let size = match self.bytes {
             0..1024 => format!("{} bytes", self.bytes),
             1024..0xa0_0000 => format!("{} KiB", self.bytes.div_ceil(1024)),

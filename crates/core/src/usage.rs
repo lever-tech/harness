@@ -35,7 +35,7 @@ pub struct Usage {
 impl Usage {
     /// Usage as either wire reports it: chat's `prompt_tokens` or Responses'
     /// `input_tokens`, with cache counts as a breakdown of the prompt.
-    pub(crate) fn parse(usage: &Value) -> Result<Self> {
+    pub fn parse(usage: &Value) -> Result<Self> {
         let get = |chat, responses| usage.get(chat).or(usage.get(responses));
         let count = |chat, responses| {
             let count = get(chat, responses).and_then(Value::as_u64);
@@ -59,7 +59,7 @@ impl Usage {
     }
     /// Claude's usage, whose `input_tokens` leaves out the cached part: the
     /// prompt is it plus the reads and writes.
-    pub(crate) fn anthropic(usage: &Value) -> Result<Self> {
+    pub fn anthropic(usage: &Value) -> Result<Self> {
         let count = |name| usage.get(name).and_then(Value::as_u64);
         let input = count("input_tokens").ok_or(Error::new("InvalidUsage"))?;
         let read = count("cache_read_input_tokens");
@@ -140,7 +140,7 @@ impl Usage {
     /// exactly, or fill in a breakdown the first frame left out (OpenCode Go
     /// reports the cache counts only on the trailing frame). A repeat may add
     /// detail, never change a count already reported, which is a fault.
-    pub(crate) fn refine(self, other: Self) -> Option<Self> {
+    pub fn refine(self, other: Self) -> Option<Self> {
         if self.prompt_tokens != other.prompt_tokens
             || self.completion_tokens != other.completion_tokens
         {
@@ -206,7 +206,7 @@ pub struct Speed {
 impl Speed {
     /// llama.cpp's `timings`. Its prompt count leaves out tokens reused from
     /// its cache. Malformed timings are ignored, as they only inform.
-    pub(crate) fn timings(timings: &Value) -> Self {
+    pub fn timings(timings: &Value) -> Self {
         let rate = |tokens, ms| {
             let tokens = timings.get(tokens)?.as_u64()?;
             let ms = timings.get(ms)?.as_f64().filter(|ms| *ms >= 0.0)?;

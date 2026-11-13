@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::ops::Range;
 
 /// Provider-only checkpoint framing, never part of the stored summary.
-pub(crate) const CHECKPOINT: &str = "Checkpoint from earlier work. Continue the user's task using this summary and the verbatim messages that follow; do not summarize again.";
+pub const CHECKPOINT: &str = "Checkpoint from earlier work. Continue the user's task using this summary and the verbatim messages that follow; do not summarize again.";
 
 /// Definitions are sent beside messages and must count even before a provider
 /// has measured this projection.

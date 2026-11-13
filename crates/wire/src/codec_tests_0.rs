@@ -17,8 +17,7 @@ pub(crate) fn target<'a>(endpoint: &'a str, model: &'a str) -> Target<'a> {
     }
 }
 fn send_with(wire: Wire, to: &Target, messages: &[Message], urls: &mut Urls) -> Request {
-    wire.request(to, Vec::new(), messages, urls, lh_testkit::sha256)
-        .unwrap()
+    request(wire, to, Vec::new(), messages, urls, lh_testkit::sha256).unwrap()
 }
 fn send(wire: Wire, endpoint: &str, model: &str, messages: &[Message]) -> Request {
     send_with(
@@ -63,16 +62,16 @@ fn the_reserved_fields_are_those_the_harness_writes() {
         (Wire::AnthropicMessages, anthropic),
     ] {
         for field in fields.split(' ').chain(["model", "stream", "tools"]) {
-            assert!(wire.reserved(field), "{field}");
+            assert!(reserved(wire, field), "{field}");
         }
         for field in ["provider", "metadata", "temperature", ""] {
-            assert!(!wire.reserved(field), "{field}");
+            assert!(!reserved(wire, field), "{field}");
         }
     }
-    assert!(!Wire::ChatCompletions.reserved("input"));
-    assert!(!Wire::OpenaiResponses.reserved("messages"));
+    assert!(!reserved(Wire::ChatCompletions, "input"));
+    assert!(!reserved(Wire::OpenaiResponses, "messages"));
     // A Claude profile turns thinking on itself.
-    assert!(!Wire::AnthropicMessages.reserved("thinking"));
+    assert!(!reserved(Wire::AnthropicMessages, "thinking"));
 }
 
 #[test]

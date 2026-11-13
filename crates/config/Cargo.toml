@@ -9,6 +9,7 @@ description = "lh's settings parsed from text: layers, profiles, strict YAML and
 doctest = false
 
 [dependencies]
+lh-wire = { path = "../wire" }
 lh-core = { path = "../core" }
 lh-fields = { path = "../fields" }
 serde = { workspace = true }

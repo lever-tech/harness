@@ -1,10 +1,15 @@
-//! The provider protocols. A profile speaks one wire: it turns the
-//! conversation into a request body, and the reply stream back into a message.
-//! Here are the wire values (wire, the seal an edited reply keeps, the name a
-//! backend reads a reply's reasoning back under, how long Claude keeps a cached
-//! prefix, the reasoning effort), the request bodies, the stream decoding, and
-//! the prefix hash, with its digest from the host.
-//!
+//! Provider request codecs and reply stream decoders.
+//! This crate frames SSE and checks provider replay state.
+//! It takes portable model values and a digest supplied by the host.
+#![deny(unreachable_pub, clippy::pub_use)]
+pub mod event;
+pub mod sse;
+
+use lh_core::{
+    base64, compaction, conversation, diagnostic, digest, error, json, media, model, record, text,
+    time, url, usage,
+};
+
 pub mod anthropic;
 pub mod chat;
 pub mod responses;
@@ -176,7 +181,7 @@ pub struct Request {
 /// Checks a recorded message's provider state, if it has one: Responses'
 /// output items, chat's `reasoning_details`, or Claude's content blocks, by
 /// the wire that wrote it.
-pub(crate) fn check(message: &Message) -> Result<()> {
+fn check(message: &Message) -> Result<()> {
     let Some(replay) = &message.provider_state else {
         return Ok(());
     };
@@ -186,84 +191,82 @@ pub(crate) fn check(message: &Message) -> Result<()> {
         Wire::AnthropicMessages => anthropic::validate_replay(message),
     }
 }
-impl Wire {
-    /// The request body to `to`. `digest` hashes the prefix and the call IDs
-    /// Claude cannot take as they are.
-    pub(crate) fn request(
-        self,
-        to: &Target,
-        tools: Vec<Value>,
-        messages: &[Message],
-        urls: &mut Urls,
-        digest: Digest,
-    ) -> Result<Request> {
-        let &Target {
-            endpoint,
-            model,
-            max_tokens,
-            effort,
-            cache_key,
-            ..
-        } = to;
-        // Whether each message's seal goes, worked out once. One that does
-        // not is left out: the reply goes as its text, reasoning, and calls.
-        let seals: Vec<bool> = (messages.iter())
-            .map(|m| seals(self, endpoint, model, m))
-            .collect();
-        let unsent = (messages.iter().zip(&seals))
-            .filter(|(m, sealed)| !**sealed && drops(self, m))
-            .count();
-        let left = |(m, sealed): (&Message, &bool)| m.provider_state.is_some() && !sealed;
-        let messages: Cow<[Message]> = match messages.iter().zip(&seals).any(left) {
-            false => Cow::Borrowed(messages),
-            true => (messages.iter().zip(&seals))
-                .map(|(m, sealed)| {
-                    let mut m = m.clone();
-                    if !sealed {
-                        m.provider_state = None;
-                    }
-                    m
-                })
-                .collect(),
-        };
-        let mut request = match self {
-            Self::ChatCompletions => chat::request(to, tools, &messages, urls, digest)?,
-            Self::OpenaiResponses => {
-                let mut body =
-                    responses::request(model, tools, &messages, urls, max_tokens, effort)?;
-                body["prompt_cache_key"] = cache_key.into();
-                Request {
-                    body,
-                    prefix: None,
-                    unsent: 0,
+/// The request body to `to`. `digest` hashes the prefix and the call IDs
+/// Claude cannot take as they are.
+pub(crate) fn request(
+    wire: Wire,
+    to: &Target,
+    tools: Vec<Value>,
+    messages: &[Message],
+    urls: &mut Urls,
+    digest: Digest,
+) -> Result<Request> {
+    let &Target {
+        endpoint,
+        model,
+        max_tokens,
+        effort,
+        cache_key,
+        ..
+    } = to;
+    // Whether each message's seal goes, worked out once. One that does
+    // not is left out: the reply goes as its text, reasoning, and calls.
+    let seals: Vec<bool> = (messages.iter())
+        .map(|m| seals(wire, endpoint, model, m))
+        .collect();
+    let unsent = (messages.iter().zip(&seals))
+        .filter(|(m, sealed)| !**sealed && drops(wire, m))
+        .count();
+    let left = |(m, sealed): (&Message, &bool)| m.provider_state.is_some() && !sealed;
+    let messages: Cow<[Message]> = match messages.iter().zip(&seals).any(left) {
+        false => Cow::Borrowed(messages),
+        true => (messages.iter().zip(&seals))
+            .map(|(m, sealed)| {
+                let mut m = m.clone();
+                if !sealed {
+                    m.provider_state = None;
                 }
+                m
+            })
+            .collect(),
+    };
+    let mut request = match wire {
+        Wire::ChatCompletions => chat::request(to, tools, &messages, urls, digest)?,
+        Wire::OpenaiResponses => {
+            let mut body = responses::request(model, tools, &messages, urls, max_tokens, effort)?;
+            body["prompt_cache_key"] = cache_key.into();
+            Request {
+                body,
+                prefix: None,
+                unsent: 0,
             }
-            Self::AnthropicMessages => anthropic::request(to, tools, &messages, urls, digest)?,
-        };
-        request.unsent += unsent;
-        Ok(request)
-    }
-    /// Body fields the harness writes itself: those of a request with every
-    /// option set. `extra_body` may not replace them.
-    pub fn reserved(self, key: &str) -> bool {
-        let effort = Some(Effort::High);
-        let system = Message::text(Role::System, "-".into());
-        let to = Target {
-            max_tokens: Some(1),
-            effort,
-            ..Target::default()
-        };
-        // Only the keys matter here, not what the prefix hashes to.
-        let digest: Digest = |_| [0; 32];
-        let body = self.request(
-            &to,
-            vec![json!({})],
-            &[system],
-            &mut Urls::default(),
-            digest,
-        );
-        body.is_ok_and(|request| request.body.get(key).is_some())
-    }
+        }
+        Wire::AnthropicMessages => anthropic::request(to, tools, &messages, urls, digest)?,
+    };
+    request.unsent += unsent;
+    Ok(request)
+}
+/// Body fields the harness writes itself: those of a request with every
+/// option set. `extra_body` may not replace them.
+pub fn reserved(wire: Wire, key: &str) -> bool {
+    let effort = Some(Effort::High);
+    let system = Message::text(Role::System, "-".into());
+    let to = Target {
+        max_tokens: Some(1),
+        effort,
+        ..Target::default()
+    };
+    // Only the keys matter here, not what the prefix hashes to.
+    let digest: Digest = |_| [0; 32];
+    let body = request(
+        wire,
+        &to,
+        vec![json!({})],
+        &[system],
+        &mut Urls::default(),
+        digest,
+    );
+    body.is_ok_and(|request| request.body.get(key).is_some())
 }
 
 /// Whether `message`'s seal, the provider's own copy, goes in a request to
@@ -299,7 +302,7 @@ fn drops(wire: Wire, message: &Message) -> bool {
 }
 /// The readable reasoning a reply's state holds: `None` without any, empty
 /// when the provider hid all of it.
-pub(crate) fn summary(replay: &Replay) -> Option<String> {
+fn summary(replay: &Replay) -> Option<String> {
     match replay.wire {
         Wire::OpenaiResponses => responses::summary(replay),
         Wire::AnthropicMessages => anthropic::summary(replay),
@@ -389,6 +392,6 @@ mod tests {
 
 #[cfg(test)]
 pub(crate) mod codec_tests {
-    include!("wire/codec_tests_0.rs");
-    include!("wire/codec_tests_1.rs");
+    include!("codec_tests_0.rs");
+    include!("codec_tests_1.rs");
 }

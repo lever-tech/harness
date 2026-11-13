@@ -10,13 +10,13 @@ pub struct Replay {
     pub wire: Wire,
     pub model: String,
     /// The hash of all the request sent before this reply, where the wire
-    /// checks signed thinking against it (`wire::Prefix`).
+    /// checks signed thinking against it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefix: Option<String>,
 }
 impl Replay {
     /// `output` as `wire` decoded it, before it is recorded.
-    pub(crate) fn new(wire: Wire, output: Vec<Value>) -> Self {
+    pub fn new(wire: Wire, output: Vec<Value>) -> Self {
         Self {
             output,
             endpoint: String::new(),
@@ -365,7 +365,7 @@ pub enum Tool {
 /// `view` last: it is offered only to models that take files.
 const ARGUMENTS: [&str; 5] = ["command", "timeout", "load", "store", "view"];
 
-pub(crate) fn validate_calls(calls: &[Call]) -> Result<()> {
+pub fn validate_calls(calls: &[Call]) -> Result<()> {
     if calls.len() > CALL_LIMIT {
         return Err(Error::new("ToolLimit"));
     }
