@@ -8,7 +8,7 @@ use crate::{
 };
 use lh_core::{
     error::{Error, Result},
-    wire::Effort,
+    model::Effort,
 };
 use lh_host::{clock::Clock, config::Config};
 use lh_session::{fold::State, machine::Now, record::Record};

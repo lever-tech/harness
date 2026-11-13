@@ -4,9 +4,9 @@ use crate::record::Record;
 use lh_core::{
     argv::Argv,
     error::{Error, Fact, Result},
+    model::Effort,
     record::{Frame, Settings},
     text,
-    wire::Effort,
 };
 
 /// `None` leaves a field alone; `Some(None)` clears a nullable field.

@@ -1,6 +1,6 @@
 //! Provider authentication and backend-specific routing headers.
 use crate::auth;
-use lh_core::wire::Wire;
+use lh_core::model::Wire;
 
 /// What a request of `wire` to the backend at HTTPS host `backend` carries besides its
 /// body: the stream it accepts, `key`, and that backend's own headers for `session` and the

@@ -193,11 +193,13 @@ fn perform(
         shown: evidence,
     };
     let decoded = match request.frame.wire {
-        wire::Wire::ChatCompletions => stream::decode::<wire::chat::Decoder>(&mut reply, started),
-        wire::Wire::OpenaiResponses => {
+        lh_core::model::Wire::ChatCompletions => {
+            stream::decode::<wire::chat::Decoder>(&mut reply, started)
+        }
+        lh_core::model::Wire::OpenaiResponses => {
             stream::decode::<wire::responses::Decoder>(&mut reply, started)
         }
-        wire::Wire::AnthropicMessages => {
+        lh_core::model::Wire::AnthropicMessages => {
             stream::decode::<wire::anthropic::Decoder>(&mut reply, started)
         }
     };

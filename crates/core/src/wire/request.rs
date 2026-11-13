@@ -6,9 +6,10 @@ use crate::{
     error::{Error, Result},
     json,
     media::Urls,
+    model::Wire,
     record::Frame,
     url::Url,
-    wire::{self, Reasoning, Wire},
+    wire::{self, Reasoning},
 };
 
 /// A request body, built once for all attempts that send it.

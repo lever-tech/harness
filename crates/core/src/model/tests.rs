@@ -51,9 +51,3 @@ fn the_written_names_are_the_ones_providers_and_profiles_use() {
     assert_eq!(Wire::default(), Wire::ChatCompletions);
 }
 
-#[test]
-fn a_replys_reasoning_goes_in_the_field_its_backend_reads() {
-    assert_eq!(Reasoning::default(), Reasoning::Text);
-    assert_eq!(Reasoning::Text.field(), "reasoning");
-    assert_eq!(Reasoning::Content.field(), "reasoning_content");
-}

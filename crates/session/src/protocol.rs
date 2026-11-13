@@ -12,10 +12,10 @@ use crate::{
 };
 use lh_core::{
     conversation::Role,
+    model::Effort,
     policy::Approval,
     status::{Phase, Status},
     usage::{Usage, UsageTotal},
-    wire::Effort,
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::VecDeque, sync::Arc};

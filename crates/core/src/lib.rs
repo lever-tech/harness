@@ -16,6 +16,7 @@ pub mod event;
 pub mod grant;
 pub mod json;
 pub mod media;
+pub mod model;
 pub mod policy;
 pub mod record;
 pub mod sse;
@@ -34,11 +35,11 @@ pub use error::{Error, Fact, Result};
 #[allow(clippy::useless_attribute, clippy::pub_use)]
 pub use media::{KINDS, Kind, Media, Urls};
 #[allow(clippy::useless_attribute, clippy::pub_use)]
+pub use model::{CacheTtl, Effort, Wire};
+#[allow(clippy::useless_attribute, clippy::pub_use)]
 pub use time::{Moment, Wall};
 #[allow(clippy::useless_attribute, clippy::pub_use)]
 pub use url::Url;
-#[allow(clippy::useless_attribute, clippy::pub_use)]
-pub use wire::{CacheTtl, Effort, Reasoning, Wire};
 
 /// The guard of `mutex`. A panic while another holder had it leaves the data
 /// as that holder left it, which every lock here accepts.

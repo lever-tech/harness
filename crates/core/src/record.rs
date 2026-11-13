@@ -6,11 +6,11 @@ use crate::{
     argv::Argv,
     conversation::{Message, PROMPT_LIMIT, Role},
     error::{Error, Result},
+    model::{CacheTtl, Effort, Wire},
     policy::{Action, Approval},
     text,
     url::Url,
     usage::{Rate, Speed, Usage, UsageTotal},
-    wire::{CacheTtl, Effort, Wire},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};

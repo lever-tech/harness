@@ -32,6 +32,7 @@ use lh_core::{
     },
     error::{Error, Fact, Result},
     grant::Grant,
+    model::ModelResult,
     policy::{self, Action, Approval},
     record::{Dispatch, Failure, Frame, InputOrigin},
     status::{Ledger, Phase, Status, Timing},
@@ -39,7 +40,6 @@ use lh_core::{
     tool::ShellCall,
     usage::Usage,
     value::{Load, Ref},
-    wire::ModelResult,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

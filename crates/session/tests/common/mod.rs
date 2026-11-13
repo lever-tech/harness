@@ -3,11 +3,11 @@ use lh_core::{
     conversation::{Call, Message, Role, Status, ToolResult},
     error::{Error, Fact},
     grant::{Grant, Layer, Tree},
+    model::ModelResult,
     record::InputOrigin,
     status::Phase,
     time::{Moment, Wall},
     usage::Speed,
-    wire::ModelResult,
 };
 use lh_session::{
     fold::State,
