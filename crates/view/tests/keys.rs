@@ -1,7 +1,7 @@
 //! Keys reach commands through the one table.
 use lh_front::keys::{Code, Key};
 use lh_view::{
-    command::{Action, COMMANDS, Focus, Scroll, Way, named_command},
+    command::{Action, COMMANDS, Focus, Scroll, Way},
     keys::{Keymap, Pending, Press, parse},
     outline::Step,
 };
@@ -40,9 +40,6 @@ fn the_table_is_a_keymap() {
     names.sort_unstable();
     names.dedup();
     assert_eq!(names.len(), all, "a name runs one command");
-
-    assert_eq!(named_command("compact").unwrap().action, Action::Compact);
-    assert!(named_command("").is_none());
 }
 
 #[test]
@@ -70,10 +67,10 @@ fn a_sequence_runs_when_it_is_whole() {
     // A capital is itself, however the terminal reports the shift.
     let shifted = Key {
         shift: true,
-        ..ch('M')
+        ..ch('G')
     };
-    let fold_all = Some((Action::FoldAll, None));
-    assert_eq!(run(Focus::History, &[ch('z'), shifted]), [fold_all]);
+    let last = Some((Action::Step(Step::Last), None));
+    assert_eq!(run(Focus::History, &[shifted]), [last]);
 
     // A sequence that goes nowhere is dropped whole, and the next key
     // starts afresh.
@@ -105,10 +102,12 @@ fn a_count_comes_first() {
 #[test]
 fn the_palette_can_say_which_keys_reach_a_command() {
     let map = Keymap::new().unwrap();
-    let sessions = named_command("sessions").unwrap();
+    let rewind = (COMMANDS.iter())
+        .find(|command| command.name == "rewind")
+        .unwrap();
 
-    assert_eq!(map.keys(sessions, Focus::History), ["g s"]);
-    assert!(map.keys(sessions, Focus::Composer).is_empty());
+    assert_eq!(map.keys(rewind, Focus::History), ["r"]);
+    assert!(map.keys(rewind, Focus::Composer).is_empty());
 
     let palette = (COMMANDS.iter())
         .find(|command| command.action == Action::Palette)

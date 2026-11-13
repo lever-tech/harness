@@ -3,6 +3,8 @@
 //! A surface hands in what happened and paints the screen that comes out.
 //! It never decides what a key means, what is asked of the owner, or when a
 //! question may be answered: a terminal and a page cannot differ in that.
+mod menus;
+
 use crate::{
     command::{Action, COMMANDS, Focus, Scroll, Way},
     composer::Composer,
@@ -15,12 +17,12 @@ use crate::{
     },
     paint,
 };
-use lh_core::policy::Approval;
+use lh_core::{model::Effort, policy::Approval};
 use lh_front::keys::{Code, Key};
 use lh_front::{Line, line::Style};
 use lh_session::{
     protocol::{Down, Event, Mirror, Up, Want},
-    record::Outcome,
+    record::{Outcome, Record},
     roster::Brief,
 };
 use std::collections::BTreeMap;
@@ -73,12 +75,20 @@ pub struct App {
     composer: Composer,
     keymap: Keymap,
     pending: Pending,
-    focus: Focus,
-    /// Where the keys went before a question took them.
-    before: Focus,
+    /// Where the keys go when no menu and no question takes them: the
+    /// draft or the history.
+    base: Focus,
+    /// The menu surface, a stage on top of the one it was opened from. The
+    /// last is the one shown, and it has the keys.
+    menus: Vec<menus::Stage>,
+    /// The call whose question the person put off.
+    deferred: Option<String>,
     /// The call whose question the person answered, until the owner takes
     /// the question away: it is not theirs to answer again.
     answered: Option<String>,
+    /// A rewind asked for under this key, and the prompt that comes back
+    /// to the draft once the session has gone back.
+    rewinding: Option<(u64, String)>,
     env: Env,
     width: u16,
     height: u16,
@@ -122,9 +132,11 @@ impl App {
             composer: Composer::new(),
             keymap: Keymap::new()?,
             pending: Pending::default(),
-            focus: Focus::Composer,
-            before: Focus::Composer,
+            base: Focus::Composer,
+            menus: Vec::new(),
+            deferred: None,
             answered: None,
+            rewinding: None,
             env,
             width,
             height,
@@ -153,6 +165,7 @@ impl App {
     /// Takes what happened at `now_ms`, on the clock `screen` is given.
     pub fn handle(&mut self, occurrence: Occurrence, now_ms: u64) -> Vec<Intent> {
         let mut intents = Vec::new();
+        let asked = self.asking().map(str::to_owned);
 
         match occurrence {
             // Nothing can be done here any more but leave.
@@ -163,13 +176,17 @@ impl App {
             Occurrence::Paste(text) => {
                 self.notice = None;
 
-                if self.focus == Focus::Question {
-                    return intents;
-                }
-                self.focus = Focus::Composer;
+                match (self.focus(), self.menus.last_mut()) {
+                    (Focus::Question, _) => {}
+                    (_, Some(stage)) => stage.menu.paste(&text),
+                    _ => {
+                        self.base = Focus::Composer;
 
-                if self.composer.paste(&text).is_err() {
-                    self.notice = Some("that would put the draft over its size limit".into());
+                        if self.composer.paste(&text).is_err() {
+                            self.notice =
+                                Some("that would put the draft over its size limit".into());
+                        }
+                    }
                 }
             }
 
@@ -178,7 +195,7 @@ impl App {
                 self.height = height;
             }
 
-            Occurrence::Down(down) => self.down(down, now_ms, &mut intents),
+            Occurrence::Down(down) => self.down(down, now_ms),
 
             Occurrence::Lost => {
                 self.lost = true;
@@ -188,12 +205,26 @@ impl App {
             }
         }
 
+        // A question that has just taken the keys takes none of those
+        // typed before it was shown.
+        let asking = self.asking();
+        if asking.is_some() && asking != asked.as_deref() {
+            self.pending.clear();
+            intents.push(Intent::DiscardInput);
+        }
+
         self.want(&mut intents);
         intents
     }
 
     /// The screen at `now_ms`.
     pub fn screen(&mut self, now_ms: u64) -> Screen {
+        if let Some(stage) = self.menus.last_mut() {
+            let (lines, caret) = stage.menu.screen(self.width, self.height);
+
+            return Screen { lines, caret };
+        }
+
         let (width, height) = (usize::from(self.width), usize::from(self.height));
 
         // The draft takes what it needs, up to a third of the screen.
@@ -222,7 +253,7 @@ impl App {
         let above = u16::try_from(history + facts.len()).unwrap_or(u16::MAX);
         let caret = draft
             .cursor
-            .filter(|_| self.focus == Focus::Composer)
+            .filter(|_| self.focus() == Focus::Composer)
             .map(|(row, column)| (row.saturating_add(above), column));
 
         let mut lines = paint::paint(&self.outline, history);
@@ -238,16 +269,36 @@ impl App {
         Live::new(&self.mirror, self.status_ms).due(now_ms)
     }
 
-    /// Where the keys go now.
+    /// Where the keys go now: to the menu while one is open, then to a
+    /// question that waits and was not put off, then where they were.
     pub fn focus(&self) -> Focus {
-        self.focus
+        match (self.menus.is_empty(), self.asking()) {
+            (false, _) => Focus::Menu,
+            (true, Some(_)) => Focus::Question,
+            (true, None) => self.base,
+        }
+    }
+
+    /// The call of the question that has the keys.
+    fn asking(&self) -> Option<&str> {
+        let call = self.question()?;
+        let shown = self.menus.is_empty() && self.deferred.as_deref() != Some(call);
+
+        shown.then_some(call)
     }
 
     fn key(&mut self, key: Key, intents: &mut Vec<Intent>) {
         self.notice = None;
 
-        match self.keymap.press(&mut self.pending, self.focus, key) {
+        let focus = self.focus();
+
+        match self.keymap.press(&mut self.pending, focus, key) {
             Press::Run { command, count } => {
+                // What a command needs first, the menu asks for.
+                if let Some(stage) = self.argument(command) {
+                    return self.menus.push(stage);
+                }
+
                 let moves = matches!(command.action, Action::Step(_) | Action::Scroll(_));
                 let times = if moves {
                     count.unwrap_or(1).min(REPEAT)
@@ -262,12 +313,19 @@ impl App {
 
             Press::More => {}
 
-            Press::Miss if self.focus == Focus::Composer => {
-                self.composer.key(key);
-                self.full();
-            }
-
-            Press::Miss => {}
+            Press::Miss => match self.focus() {
+                // A command is typed as `/name`: on an empty draft the
+                // slash opens the palette.
+                Focus::Composer if key == Key::new(Code::Char('/')) && self.composer.is_empty() => {
+                    self.menus.push(self.palette());
+                }
+                Focus::Composer => {
+                    self.composer.key(key);
+                    self.full();
+                }
+                Focus::Menu => self.typed(key, intents),
+                Focus::History | Focus::Question => {}
+            },
         }
     }
 
@@ -301,8 +359,21 @@ impl App {
 
             Action::Quit => intents.push(Intent::Quit),
 
-            Action::Focus(Focus::Question) if !self.asks() => {}
-            Action::Focus(focus) => self.focus = focus,
+            Action::Focus(focus) => self.base = focus,
+
+            Action::Palette => self.menus.push(self.palette()),
+            Action::Help => self.menus.push(self.help()),
+
+            Action::Move(way) => {
+                if let Some(stage) = self.menus.last_mut() {
+                    stage.menu.step(way);
+                }
+            }
+            Action::Choose => self.choose(intents),
+            Action::Complete => self.complete(intents),
+            Action::Back => {
+                self.menus.pop();
+            }
 
             Action::Step(step) => {
                 // Stepping back at the top asks for what is before it.
@@ -343,18 +414,18 @@ impl App {
                 }
             }
 
-            Action::Allow => self.answer(Approval::AllowOnce, intents),
-            Action::Deny => self.answer(Approval::Deny, intents),
-            Action::Later => self.focus = self.before,
+            Action::Allow => self.answer(Approval::AllowOnce, None, intents),
+            Action::Deny => self.answer(Approval::Deny, None, intents),
+            Action::Later => self.deferred = self.question().map(str::to_owned),
 
             // This session is the first that needs the person: a question
             // put off is come back to as any other session's would be.
-            Action::Waiting(_) if self.asks() => {
-                self.before = self.focus;
-                self.focus = Focus::Question;
-            }
+            Action::Waiting(_) => self.deferred = None,
 
-            _ => self.notice = Some("this client cannot do that yet".into()),
+            // These say what they need in the menu, and run from there. A
+            // rewind that is offered no menu has no point to go back to.
+            Action::Rewind => self.notice = Some("there is no prompt to go back to yet".into()),
+            Action::Compact | Action::Name | Action::Effort | Action::Explain => {}
         }
     }
 
@@ -385,33 +456,33 @@ impl App {
         }
     }
 
-    fn answer(&mut self, approval: Approval, intents: &mut Vec<Intent>) {
-        if let Some(question) = &self.mirror.question {
-            intents.push(Intent::Send(Up::Answer {
-                session: self.session.clone(),
-                call: question.call.clone(),
-                approval,
-                note: None,
-            }));
-            self.answered = Some(question.call.clone());
-        }
+    /// Answers the question that waits on this person. With a denial,
+    /// `note` is what they tell the model instead.
+    fn answer(&mut self, approval: Approval, note: Option<String>, intents: &mut Vec<Intent>) {
+        let Some(call) = self.question().map(str::to_owned) else {
+            return;
+        };
 
-        self.focus = self.before;
+        intents.push(Intent::Send(Up::Answer {
+            session: self.session.clone(),
+            call: call.clone(),
+            approval,
+            note,
+        }));
+        self.answered = Some(call);
     }
 
-    /// Whether a question waits on this person: one they have answered
-    /// only waits on the owner.
-    fn asks(&self) -> bool {
-        let question = self.mirror.question.as_ref();
+    /// The call of the question that waits on this person: one they have
+    /// answered only waits on the owner.
+    fn question(&self) -> Option<&str> {
+        let call = self.mirror.question.as_ref()?.call.as_str();
 
-        question.is_some_and(|question| self.answered.as_ref() != Some(&question.call))
+        (self.answered.as_deref() != Some(call)).then_some(call)
     }
 
-    fn down(&mut self, down: Down, now_ms: u64, intents: &mut Vec<Intent>) {
+    fn down(&mut self, down: Down, now_ms: u64) {
         match down {
-            Down::Event { session, event } if session == self.session => {
-                self.event(event, now_ms, intents)
-            }
+            Down::Event { session, event } if session == self.session => self.event(event, now_ms),
 
             Down::Page {
                 tag,
@@ -446,7 +517,7 @@ impl App {
         }
     }
 
-    fn event(&mut self, event: Event, now_ms: u64, intents: &mut Vec<Intent>) {
+    fn event(&mut self, event: Event, now_ms: u64) {
         if let Event::Refused { client, key, error } = &event
             && *client == self.client
         {
@@ -460,48 +531,45 @@ impl App {
             self.status_ms = now_ms;
         }
 
-        let asked = self
-            .mirror
-            .question
-            .as_ref()
-            .map(|question| question.call.clone());
-        self.mirror.apply(event);
-        let asks = self.mirror.question.as_ref().map(|question| &question.call);
-
-        match asks {
-            // A question the person has not seen: the keys go to it, and
-            // none of those already typed.
-            Some(call) if asked.as_ref() != Some(call) => {
-                if self.focus != Focus::Question {
-                    self.before = self.focus;
-                }
-                self.focus = Focus::Question;
-                self.pending.clear();
-                intents.push(Intent::DiscardInput);
-            }
-
-            None if self.focus == Focus::Question => self.focus = self.before,
-
-            _ => {}
+        // The session went back: the prompt that stood there is the
+        // person's to send again, unless they have begun another.
+        let rewound = matches!(&event, Event::Record { record, .. }
+            if matches!(**record, Record::Rewind { .. }));
+        if rewound && let Some((_, draft)) = self.rewinding.take() {
+            self.restore(draft);
         }
 
+        self.mirror.apply(event);
+
         // A later call may bear the same name: only the question still
-        // standing is the one answered.
+        // standing is the one answered or put off, and nothing more can be
+        // said to one that is gone.
         if self.mirror.question.is_none() {
             self.answered = None;
+            self.deferred = None;
+            self.menus
+                .retain(|stage| stage.text != Some(Action::Explain));
         }
     }
 
-    /// The session did not take the prompt `key`: the person gets the text
-    /// back unless they have begun another.
+    /// The session did not take what was sent under `key`. A prompt comes
+    /// back to the person.
     fn refused(&mut self, key: u64, error: &str) {
-        self.notice = Some(format!("not sent: {error}"));
+        self.rewinding.take_if(|(asked, _)| *asked == key);
 
-        let Some((_, text)) = self.sent.take_if(|(sent, _)| *sent == key) else {
-            return;
-        };
-        if self.composer.is_empty() {
-            let _ = self.composer.set(text);
+        match self.sent.take_if(|(sent, _)| *sent == key) {
+            Some((_, text)) => {
+                self.notice = Some(format!("not sent: {error}"));
+                self.restore(text);
+            }
+            None => self.notice = Some(format!("not done: {error}")),
+        }
+    }
+
+    /// Gives a prompt back to the draft, unless another was begun.
+    fn restore(&mut self, text: String) {
+        if self.composer.is_empty() && self.composer.set(text).is_ok() {
+            self.base = Focus::Composer;
         }
     }
 
@@ -541,7 +609,7 @@ impl App {
         let name = glance.name.as_deref().unwrap_or(&self.session);
         let left = Line::new(Style::Secondary, &format!("─ {name} "));
 
-        let right = match self.focus {
+        let right = match self.focus() {
             Focus::Question => {
                 let answers = [
                     (Action::Allow, "allow"),
@@ -562,11 +630,11 @@ impl App {
             }
 
             // A question put off: how to come back to it.
-            _ if self.asks() => {
+            _ if self.question().is_some() => {
                 let keys = COMMANDS
                     .iter()
                     .find(|command| command.action == Action::Waiting(Way::On))
-                    .map(|command| self.keymap.keys(command, self.focus))
+                    .map(|command| self.keymap.keys(command, self.base))
                     .unwrap_or_default();
 
                 match keys.first() {
@@ -576,10 +644,17 @@ impl App {
             }
 
             _ if glance.model.is_empty() => Line(Vec::new()),
-            _ => Line::new(
-                Style::Secondary,
-                &format!(" {} · {} ─", glance.profile, glance.model),
-            ),
+            _ => {
+                // The effort, when the person or the profile chose one.
+                let effort = glance.effort.filter(|effort| *effort != Effort::Default);
+                let effort = effort.map(|effort| format!(" · {}", effort.label()));
+                let effort = effort.unwrap_or_default();
+
+                Line::new(
+                    Style::Secondary,
+                    &format!(" {} · {}{effort} ─", glance.profile, glance.model),
+                )
+            }
         };
 
         (left, right)
