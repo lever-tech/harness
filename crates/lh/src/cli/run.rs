@@ -99,7 +99,10 @@ pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8
             Ok(down) => down,
 
             Err(RecvTimeoutError::Timeout) => {
-                if !mine.stopping && cancel::CANCELLED.load(Ordering::Acquire) {
+                if cancel::CANCELLED.load(Ordering::Acquire) && !cancel::requested() {
+                    return Ok(130);
+                }
+                if !mine.stopping && cancel::requested() {
                     mine.stopping = true;
 
                     if !stop(&mut connection, &session, &mine)? {
@@ -112,9 +115,12 @@ pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8
             Err(RecvTimeoutError::Disconnected) => return Err(Error::new("DaemonClosed")),
         };
 
-        // A busy stream must not starve signals. A cancelled stdout write
-        // still has to withdraw/stop our work, not merely detach its client.
-        if !mine.stopping && cancel::CANCELLED.load(Ordering::Acquire) {
+        // A busy stream must not starve signals. Hangup only detaches; an
+        // explicit cancellation must still withdraw/stop our work.
+        if cancel::CANCELLED.load(Ordering::Acquire) && !cancel::requested() {
+            return Ok(130);
+        }
+        if !mine.stopping && cancel::requested() {
             mine.stopping = true;
             printing = false;
             if !stop(&mut connection, &session, &mine)? {
@@ -128,6 +134,9 @@ pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8
         {
             if !cancel::CANCELLED.load(Ordering::Acquire) {
                 return Err(error);
+            }
+            if !cancel::requested() {
+                return Ok(130);
             }
             printing = false;
             if !mine.stopping {
