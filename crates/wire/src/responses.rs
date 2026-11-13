@@ -438,7 +438,7 @@ fn parts(text: Option<&str>, files: &[Media], urls: &mut Urls, labeled: bool) ->
         if labeled {
             parts.push(part(&file.label()));
         }
-        let url = urls.take(&file.sha256);
+        let url = urls.url(&file.sha256);
         parts.push(match file.kind.pixels() {
             true => json!({"type":"input_image","image_url":url}),
             false => json!({"type":"input_file","filename":file.filename(),"file_data":url}),

@@ -87,16 +87,6 @@ pub(super) fn urls(settings: &Settings, messages: &[Message]) -> Result<Urls> {
         if !settings.config.profile.media.contains(&media.kind) {
             return Err(Error::new("UnsupportedMedia").with(Fact::Path(path.display().to_string())));
         }
-        // Core Urls::take consumes its entry. Repeated hashes need a core fix,
-        // not a panic or a changed content hash in the host.
-        if !seen.insert(&media.sha256) {
-            return Err(Error::new("UnsupportedMedia")
-                .with(Fact::Path(path.display().to_string()))
-                .with(Fact::Detail(
-                    "while",
-                    "encoding a repeated media hash; repeat-safe Urls is not implemented".into(),
-                )));
-        }
         let file = file::missing(directory.file(&media.file(), Open::Read))?.ok_or_else(|| {
             Error::new("MissingMedia").with(Fact::Path(path.display().to_string()))
         })?;
@@ -104,12 +94,16 @@ pub(super) fn urls(settings: &Settings, messages: &[Message]) -> Result<Urls> {
         if size > FILE_LIMIT as u64 {
             return Err(Error::new("FileLimit").with(Fact::Path(path.display().to_string())));
         }
+        // Each place that sends the file adds its bytes to the body; the
+        // file is read once.
         encoded_size =
             encoded_size.saturating_add(size.max(media.bytes as u64).div_ceil(3) * 4 + 64);
         if encoded_size > lh_wire::BODY_LIMIT as u64 {
             return Err(Error::new("RequestLimit"));
         }
-        opened.push((media, file, path));
+        if seen.insert(&media.sha256) {
+            opened.push((media, file, path));
+        }
     }
     for (media, file, path) in opened {
         let bytes = file::read_all(file, FILE_LIMIT)?;
@@ -255,7 +249,7 @@ mod tests {
             lh_core::base64::standard(bytes)
         );
         assert_eq!(
-            urls(&settings, &messages).unwrap().take(&media.sha256),
+            urls(&settings, &messages).unwrap().url(&media.sha256),
             expected
         );
         // Same length, different hash: no metadata-only or request-global cache.
@@ -297,7 +291,7 @@ mod tests {
     }
 
     #[test]
-    fn repeated_hashes_are_refused_instead_of_panicking_in_core_urls_take() {
+    fn a_file_sent_in_two_places_is_read_once_and_given_to_each() {
         let tmp = lh_testkit::tempdir();
         let settings = settings(tmp.path());
         let bytes = b"%PDF-1.7\nbody\n%%EOF";
@@ -305,10 +299,12 @@ mod tests {
         media
             .store(&Directory::open(tmp.path()).unwrap(), bytes)
             .unwrap();
-        refused(
-            &settings,
-            &[message(media.clone()), message(media)],
-            "UnsupportedMedia",
+
+        let urls = urls(&settings, &[message(media.clone()), message(media.clone())]).unwrap();
+        assert_eq!(urls.url(&media.sha256), urls.url(&media.sha256));
+        assert!(
+            urls.url(&media.sha256)
+                .starts_with("data:application/pdf;base64,")
         );
     }
 

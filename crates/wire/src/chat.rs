@@ -475,7 +475,7 @@ fn parts<'a>(
     let mut parts: Vec<_> = (!text.is_empty()).then(|| part(text)).into_iter().collect();
     for (prefix, file) in files {
         parts.push(part(&(prefix + &file.label())));
-        let url = urls.take(&file.sha256);
+        let url = urls.url(&file.sha256);
         parts.push(match file.kind.pixels() {
             true => json!({"type":"image_url","image_url":{"url":url}}),
             false => json!({"type":"file","file":{"filename":file.filename(),"file_data":url}}),
