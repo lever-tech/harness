@@ -695,6 +695,7 @@ fn tools(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
                 McpFailure::Timeout => format!("no list within {}s", timeout.as_secs()),
                 McpFailure::Oversized(_) => "its answer was past the size lh keeps".into(),
                 McpFailure::Failed(why) => why,
+                McpFailure::Incompatible(kind) => kind.message(),
             };
             let server = Fact::Detail("server", name.to_string());
             Error::new("ServerFailed")

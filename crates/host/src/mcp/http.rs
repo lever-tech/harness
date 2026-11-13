@@ -195,6 +195,9 @@ impl Http {
             }
             return Err(Failure::Failed("sign in".into()));
         }
+        if matches!(reply.status, 400 | 404 | 406 | 415) {
+            return Err(Failure::Incompatible(Incompatibility::Http(reply.status)));
+        }
         if !matches!(reply.status, 200 | 202 | 204) {
             return Err(protocol(&format!(
                 "HTTP status {}; not replayed",
@@ -300,6 +303,9 @@ impl Http {
             let code = error["code"]
                 .as_i64()
                 .ok_or_else(|| protocol("invalid RPC error"))?;
+            if code == -32601 {
+                return Err(Failure::Incompatible(Incompatibility::UnknownMethod));
+            }
             return Err(protocol(&format!("RPC error {code}")));
         }
         let result = &message["result"];
@@ -316,7 +322,7 @@ impl Http {
             let version = result["protocolVersion"]
                 .as_str()
                 .filter(|v| VERSIONS.contains(v))
-                .ok_or_else(|| protocol("no supported dialect"))?;
+                .ok_or_else(|| Failure::Incompatible(Incompatibility::Version))?;
             self.version = version.into();
         }
         if request["method"] == "tools/list" {
@@ -457,6 +463,9 @@ fn after_dispatch(error: Failure, message: &Value) -> Failure {
         return error;
     }
     match error {
+        Failure::Incompatible(Incompatibility::UnknownMethod) => {
+            Failure::Failed(Incompatibility::UnknownMethod.message())
+        }
         Failure::Failed(reason) if reason == "sign in" || reason.starts_with("MCP: RPC error ") => {
             Failure::Failed(reason)
         }

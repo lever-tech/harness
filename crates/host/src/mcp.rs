@@ -155,6 +155,24 @@ pub enum Failure {
     Oversized(Vec<u8>),
     /// The server did not start, broke the protocol, or exited; in words.
     Failed(String),
+    /// Explicit pre-tool dialect mismatch, not inferred from its presentation.
+    Incompatible(Incompatibility),
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Incompatibility {
+    UnknownMethod,
+    Http(u16),
+    Version,
+}
+impl Incompatibility {
+    pub fn message(&self) -> String {
+        match self {
+            Self::UnknownMethod => "MCP: RPC error -32601".into(),
+            Self::Http(status) => format!("MCP: HTTP status {status}; not replayed"),
+            Self::Version => "MCP: no supported dialect".into(),
+        }
+    }
 }
 
 /// A deadline and cancellation flag for one operation.

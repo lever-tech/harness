@@ -259,9 +259,9 @@ impl Server {
                 self.stop();
                 error
             }
-            Failure::Failed(why) => {
+            error @ (Failure::Failed(_) | Failure::Incompatible(_)) => {
                 self.healthy = false;
-                Failure::Failed(why)
+                error
             }
             other => other,
         }
