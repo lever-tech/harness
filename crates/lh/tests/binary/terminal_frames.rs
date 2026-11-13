@@ -163,10 +163,9 @@ impl Screen {
     }
 }
 
-/// How many bytes the sequence at the start of `bytes` takes, or none when it
-/// is not all there yet: a control sequence ends at its final byte, an operating
-/// sequence at the bell, a character at its length.
-fn sequence(bytes: &[u8]) -> Option<usize> {
+/// Returns the length of a complete control sequence, OSC message or UTF-8 character.
+/// Incomplete sequences wait for more bytes; OSC ends at BEL or the string terminator.
+pub(crate) fn sequence(bytes: &[u8]) -> Option<usize> {
     match *bytes.first()? {
         0x1b => match bytes.get(1)? {
             b'[' => (2..bytes.len())

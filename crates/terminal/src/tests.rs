@@ -582,5 +582,5 @@ fn resume_rewrites_the_title_after_restoring_the_terminals_own_title() {
     assert!(after_push.ends_with("\x1b]2;fix-login\x1b\\"));
 
     drop(terminal);
-    assert!(pty.output().ends_with("\x1b[23;0t"));
+    assert!(pty.output().ends_with("\x1b[23;0t\x1b[?1049l"));
 }

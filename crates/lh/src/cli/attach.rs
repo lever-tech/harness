@@ -101,6 +101,7 @@ pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u
 
         let at = now();
         let screen = app.screen(at);
+        terminal.title(&screen.title)?;
         terminal.paint(&screen.lines, screen.caret)?;
 
         // On a clock that stands, a time due never comes: waiting for it
