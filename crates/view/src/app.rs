@@ -78,6 +78,9 @@ pub struct App {
     focus: Focus,
     /// Where the keys went before a question took them.
     before: Focus,
+    /// The call whose question the person answered, until the owner takes
+    /// the question away: it is not theirs to answer again.
+    answered: Option<String>,
     env: Env,
     width: u16,
     height: u16,
@@ -123,6 +126,7 @@ impl App {
             pending: Pending::default(),
             focus: Focus::Composer,
             before: Focus::Composer,
+            answered: None,
             env,
             width,
             height,
@@ -299,7 +303,7 @@ impl App {
 
             Action::Quit => intents.push(Intent::Quit),
 
-            Action::Focus(Focus::Question) if self.mirror.question.is_none() => {}
+            Action::Focus(Focus::Question) if !self.asks() => {}
             Action::Focus(focus) => self.focus = focus,
 
             Action::Step(step) => {
@@ -347,7 +351,7 @@ impl App {
 
             // This session is the first that needs the person: a question
             // put off is come back to as any other session's would be.
-            Action::Waiting(_) if self.mirror.question.is_some() => {
+            Action::Waiting(_) if self.asks() => {
                 self.before = self.focus;
                 self.focus = Focus::Question;
             }
@@ -390,9 +394,18 @@ impl App {
                 call: question.call.clone(),
                 approval,
             }));
+            self.answered = Some(question.call.clone());
         }
 
         self.focus = self.before;
+    }
+
+    /// Whether a question waits on this person: one they have answered
+    /// only waits on the owner.
+    fn asks(&self) -> bool {
+        let question = self.mirror.question.as_ref();
+
+        question.is_some_and(|question| self.answered.as_ref() != Some(&question.call))
     }
 
     fn down(&mut self, down: Down, now_ms: u64, intents: &mut Vec<Intent>) {
@@ -472,6 +485,12 @@ impl App {
 
             _ => {}
         }
+
+        // A later call may bear the same name: only the question still
+        // standing is the one answered.
+        if self.mirror.question.is_none() {
+            self.answered = None;
+        }
     }
 
     /// The session did not take the prompt `key`: the person gets the text
@@ -544,7 +563,7 @@ impl App {
             }
 
             // A question put off: how to come back to it.
-            _ if self.mirror.question.is_some() => {
+            _ if self.asks() => {
                 let keys = COMMANDS
                     .iter()
                     .find(|command| command.action == Action::Waiting(Way::On))

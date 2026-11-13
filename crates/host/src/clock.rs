@@ -74,6 +74,11 @@ impl Clock {
             })),
         }
     }
+    /// Whether time passes by itself. A test clock stands until it is
+    /// moved, so nothing comes due on it for a loop to wait for.
+    pub fn runs(&self) -> bool {
+        self.test.is_none()
+    }
     pub fn now(&self) -> Instant {
         match &self.test {
             Some(test) => test.start + Duration::from_millis(test.elapsed_ms()),
