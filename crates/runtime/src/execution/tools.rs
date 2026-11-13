@@ -660,11 +660,14 @@ mod tests {
                 );
 
                 let server = cfg.file.mcp_servers.get("fake").unwrap();
+                let lh_config::layer::McpTransport::Stdio(command) = &server.transport else {
+                    panic!("stdio fixture");
+                };
                 let call = McpCall {
                     tool_call_id: "mcp".into(),
                     server: "fake".into(),
-                    program: server.command.program.clone(),
-                    args: server.command.args.clone(),
+                    program: command.program.clone(),
+                    args: command.args.clone(),
                     tool: Some("env".into()),
                     arguments: Some(serde_json::Map::new()),
                     load: None,

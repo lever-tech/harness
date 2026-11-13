@@ -17,7 +17,7 @@ use lh_fields::Fields;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
@@ -365,16 +365,169 @@ impl std::borrow::Borrow<str> for ServerName {
         &self.0
     }
 }
-/// How lh starts an MCP server over stdio. Which calls run is the policy's
-/// to say.
+/// Exactly one transport, created only when a granted operation runs.
 #[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "McpWire")]
 pub struct McpServer {
-    pub command: Argv,
-    /// How long a call that names no `timeout` may run: the file's
-    /// `command_timeout_s` when it says nothing.
-    #[serde(default)]
+    pub transport: McpTransport,
     pub timeout_s: Option<Int<1, { lh_core::conversation::TIMEOUT_LIMIT }>>,
+}
+#[derive(Clone, Debug)]
+pub enum McpTransport {
+    Stdio(Argv),
+    Http(RemoteMcp),
+}
+/// Explicit protocol selection, or one discovery attempt per dialect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpDialect {
+    Current,
+    Legacy,
+}
+/// Static request credentials stay private, including in configuration views.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RemoteMcp {
+    pub url: String,
+    pub allow_http: bool,
+    pub headers: BTreeMap<String, String>,
+    pub dialect: Option<McpDialect>,
+}
+impl std::fmt::Debug for RemoteMcp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteMcp")
+            .field("dialect", &self.dialect)
+            .finish_non_exhaustive()
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpWire {
+    command: Option<Argv>,
+    url: Option<String>,
+    allow_http: Option<bool>,
+    headers: Option<BTreeMap<String, String>>,
+    dialect: Option<McpDialect>,
+    timeout_s: Option<Int<1, { lh_core::conversation::TIMEOUT_LIMIT }>>,
+}
+impl TryFrom<McpWire> for McpServer {
+    type Error = Error;
+
+    fn try_from(wire: McpWire) -> Result<Self> {
+        let transport = match (wire.command, wire.url) {
+            (Some(command), None)
+                if wire.allow_http.is_none()
+                    && wire.headers.is_none()
+                    && wire.dialect.is_none() =>
+            {
+                McpTransport::Stdio(command)
+            }
+            (None, Some(url)) => {
+                let allow_http = wire.allow_http.unwrap_or(false);
+                mcp_url(&url, allow_http)?;
+                let headers = wire.headers.unwrap_or_default();
+                mcp_headers(&headers)?;
+                McpTransport::Http(RemoteMcp {
+                    url,
+                    allow_http,
+                    headers,
+                    dialect: wire.dialect,
+                })
+            }
+            _ => return Err(Error::new("InvalidMcpServer")),
+        };
+
+        Ok(Self {
+            transport,
+            timeout_s: wire.timeout_s,
+        })
+    }
+}
+/// An HTTP token, bounded equally for static metadata and MCP annotations.
+pub fn mcp_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+/// Static headers cannot override HTTP framing or MCP routing.
+/// The byte budget includes each header's colon, space and CRLF.
+pub fn mcp_headers(headers: &BTreeMap<String, String>) -> Result<()> {
+    let invalid = || Error::new("InvalidMcpHeaders");
+    if headers.len() > 32 {
+        return Err(invalid());
+    }
+    let mut names = BTreeSet::new();
+    let mut bytes = 0;
+    for (name, value) in headers {
+        if !mcp_header_name(name)
+            || value.len() > 8192
+            || !value.bytes().all(|b| (32..127).contains(&b))
+        {
+            return Err(invalid());
+        }
+        let lower = name.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "proxy-authorization"
+                | "www-authenticate"
+                | "proxy-authenticate"
+                | "authentication-info"
+                | "proxy-authentication-info"
+                | "cookie"
+                | "set-cookie"
+                | "host"
+                | "content-type"
+                | "content-length"
+                | "content-encoding"
+                | "accept"
+                | "user-agent"
+                | "accept-encoding"
+                | "connection"
+                | "proxy-connection"
+                | "keep-alive"
+                | "transfer-encoding"
+                | "te"
+                | "trailer"
+                | "upgrade"
+                | "expect"
+                | "forwarded"
+                | "via"
+                | "max-forwards"
+                | "x-real-ip"
+                | "x-original-url"
+                | "x-rewrite-url"
+                | "x-http-method-override"
+                | "x-http-method"
+                | "x-method-override"
+                | "mcp-protocol-version"
+                | "mcp-method"
+                | "mcp-name"
+                | "mcp-session-id"
+        ) || lower.starts_with("x-forwarded-")
+            || !names.insert(lower)
+        {
+            return Err(invalid());
+        }
+        bytes += name.len() + value.len() + 4;
+        if bytes > 32 * 1024 {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+/// HTTPS, or literal loopback HTTP, unless explicitly allowed. No query,
+/// userinfo or fragment can hide a configured credential.
+pub fn mcp_url(text: &str, allow_http: bool) -> Result<lh_core::url::Url> {
+    let url = lh_core::url::Url::endpoint(text)?;
+    let loopback = url
+        .name()
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback());
+    if url.scheme != "https" && !loopback && !allow_http {
+        return Err(Error::new("InsecureMcpEndpoint"));
+    }
+    Ok(url)
 }
 /// MCP tool names: a name, or a start ending in `*`; `*` alone is every
 /// tool.
@@ -454,7 +607,10 @@ impl Layer {
                 .try_for_each(at("tool_descriptions"))?;
         }
         for server in self.mcp_servers.iter_mut().flat_map(BTreeMap::values_mut) {
-            let program = &mut server.command.program;
+            let McpTransport::Stdio(command) = &mut server.transport else {
+                continue;
+            };
+            let program = &mut command.program;
             if program.to_string_lossy().contains('/') {
                 at("mcp_servers")(program)?;
             }
@@ -507,3 +663,7 @@ pub fn starter() -> (String, Option<String>) {
         .and_then(|profiles| profiles.remove(&name));
     (name, profile.and_then(|profile| profile.api_key_command))
 }
+
+#[cfg(test)]
+#[path = "tests/mcp.rs"]
+mod mcp_tests;

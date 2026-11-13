@@ -94,6 +94,36 @@ impl Head {
             value.trim_start().starts_with("text/event-stream")
         })
     }
+    pub(super) fn content_type(&self) -> Option<String> {
+        let mut values = self.values("content-type");
+        let first = std::str::from_utf8(values.next()?).ok()?;
+        if values.next().is_some() {
+            return None;
+        }
+        Some(first.split(';').next()?.trim().to_ascii_lowercase())
+    }
+    pub(super) fn www_authenticate(&self) -> Vec<String> {
+        self.values("www-authenticate")
+            .filter_map(|v| std::str::from_utf8(v).ok().map(str::to_owned))
+            .collect()
+    }
+    /// Private routing state for an external MCP adapter: one nonempty,
+    /// visible-ASCII value within the line budget. Reject even identical
+    /// duplicates; never include the value in an error.
+    pub(super) fn mcp_session_id(&self) -> Result<Option<String>> {
+        let mut values = self.values("mcp-session-id");
+        let Some(value) = values.next() else {
+            return Ok(None);
+        };
+        if values.next().is_some()
+            || value.is_empty()
+            || value.len() > LINE_LIMIT as usize
+            || !value.iter().all(u8::is_ascii_graphic)
+        {
+            return Err(Error::new("InvalidResponse"));
+        }
+        Ok(Some(String::from_utf8_lossy(value).into_owned()))
+    }
     /// `request-id`, the provider's name for the request, if it is a plain
     /// token of at most 128 bytes.
     pub(super) fn request_id(&self) -> Option<String> {

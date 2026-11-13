@@ -1,0 +1,471 @@
+//! One bounded HTTP exchange per send. No redirects, retries or stream resume.
+use super::*;
+use crate::http::{Client, Request};
+use lh_config::layer::{McpDialect, RemoteMcp, mcp_headers, mcp_url};
+use lh_core::{error::Error, sse::Events};
+use std::collections::VecDeque;
+
+pub(super) struct Http {
+    client: Arc<Client>,
+    url: String,
+    dialect: McpDialect,
+    version: String,
+    session: Option<String>,
+    credentials: Box<dyn Credentials>,
+    routing: BTreeMap<String, Result<Vec<routing::Annotation>, Failure>>,
+    incoming: VecDeque<Vec<u8>>,
+    routing_bytes: usize,
+    #[cfg(test)]
+    transcript: Option<Transcript>,
+    closed: bool,
+}
+
+struct Reply {
+    status: u16,
+    media: Option<String>,
+    challenges: Vec<String>,
+    session: Option<String>,
+}
+
+impl Http {
+    pub(super) fn new(
+        remote: &RemoteMcp,
+        dialect: McpDialect,
+        clock: &Clock,
+    ) -> Result<Self, Failure> {
+        mcp_url(&remote.url, remote.allow_http).map_err(|_| protocol("invalid destination"))?;
+        mcp_headers(&remote.headers).map_err(|_| protocol("invalid static headers"))?;
+        let credentials = credentials::Static(
+            remote
+                .headers
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        );
+        Ok(Self {
+            client: Arc::new(
+                Client::with_environment(None, false, &[], clock.clone())
+                    .map_err(|_| protocol("HTTP setup failed"))?,
+            ),
+            url: remote.url.clone(),
+            dialect,
+            version: match dialect {
+                McpDialect::Current => dialect::CURRENT,
+                McpDialect::Legacy => VERSIONS[0],
+            }
+            .into(),
+            session: None,
+            credentials: Box::new(credentials),
+            routing: BTreeMap::new(),
+            incoming: VecDeque::new(),
+            routing_bytes: 0,
+            #[cfg(test)]
+            transcript: None,
+            closed: false,
+        })
+    }
+
+    fn prepare(
+        &mut self,
+        bytes: &[u8],
+        until: Until<'_>,
+    ) -> Result<(Value, Vec<(String, String)>), Failure> {
+        if let Some(stop) = stopped(self.client.clock(), until) {
+            return Err(stop);
+        }
+        if self.closed {
+            return Err(protocol("transport closed"));
+        }
+        if bytes.len() > OUTPUT_LIMIT {
+            return Err(protocol("request limit"));
+        }
+        let mut message: Value =
+            serde_json::from_slice(bytes).map_err(|_| protocol("invalid request"))?;
+        let method = message["method"].as_str().unwrap_or("").to_owned();
+        if method.starts_with("tasks/") || message["params"].get("task").is_some() {
+            return Err(protocol("tasks and input workflows unsupported"));
+        }
+        if self.dialect == McpDialect::Current && message.get("method").is_some() {
+            if message.get("params").is_none() {
+                message["params"] = json!({});
+            }
+            dialect::metadata(&mut message["params"]);
+        }
+        let headers = self.request_headers(&message, &method, until)?;
+        if let Some(stop) = stopped(self.client.clock(), until) {
+            return Err(stop);
+        }
+        Ok((message, headers))
+    }
+
+    fn request_headers(
+        &mut self,
+        message: &Value,
+        method: &str,
+        until: Until<'_>,
+    ) -> Result<Vec<(String, String)>, Failure> {
+        let mut headers = self.credentials.headers(until)?;
+        let static_headers = headers.iter().cloned().collect();
+        mcp_headers(&static_headers).map_err(|_| protocol("invalid credential headers"))?;
+        // A custom implementation must not hide case-folded or exact duplicates.
+        if headers.len() != static_headers.len() {
+            return Err(protocol("duplicate credential headers"));
+        }
+        if method == "tools/call" {
+            let name = message["params"]["name"]
+                .as_str()
+                .ok_or_else(|| protocol("missing tool name"))?;
+            let annotations = self
+                .routing
+                .get(name)
+                .ok_or_else(|| protocol("tool needs a catalog before dispatch"))?;
+            let annotations = annotations
+                .as_ref()
+                .map_err(|_| protocol("tool has unusable routing schema"))?;
+            routing::validate(annotations, &headers)?;
+            let arguments = message["params"]["arguments"]
+                .as_object()
+                .ok_or_else(|| protocol("invalid arguments"))?;
+            headers.extend(routing::parameter_headers(annotations, arguments)?);
+        }
+        headers.push((
+            "accept".into(),
+            "application/json, text/event-stream".into(),
+        ));
+        // The initialize POST has not negotiated a legacy version yet.
+        if method != "initialize" {
+            headers.push(("mcp-protocol-version".into(), self.version.clone()));
+        }
+        if self.dialect == McpDialect::Current {
+            headers.push(("mcp-method".into(), routing::header_value(method)));
+            if let Some(name) = message["params"]["name"].as_str() {
+                headers.push(("mcp-name".into(), routing::header_value(name)));
+            }
+        }
+        if let Some(session) = &self.session {
+            headers.push(("mcp-session-id".into(), session.clone()));
+        }
+        if headers
+            .iter()
+            .map(|(k, v)| k.len() + v.len() + 4)
+            .sum::<usize>()
+            > 64 * 1024
+        {
+            return Err(protocol("request header limit"));
+        }
+        Ok(headers)
+    }
+
+    fn accept(
+        &mut self,
+        request: &Value,
+        reply: Reply,
+        body: &mut impl Read,
+        until: Until<'_>,
+    ) -> Result<(), Failure> {
+        self.accepted(request, &reply)?;
+        if request.get("id").is_none() {
+            let mut byte = [0];
+            if body
+                .read(&mut byte)
+                .map_err(|_| protocol("notification response failed"))?
+                != 0
+            {
+                return Err(protocol("notification response was not empty"));
+            }
+            return Ok(());
+        }
+        if reply.status != 200 {
+            return Err(protocol("empty response to request"));
+        }
+        match reply.media.as_deref() {
+            Some("application/json") => self.read_json(request, body, until),
+            Some("text/event-stream") => self.read_sse(request, body, until),
+            _ => Err(protocol("expected explicit JSON or SSE media type")),
+        }
+    }
+
+    fn accepted(&mut self, request: &Value, reply: &Reply) -> Result<(), Failure> {
+        if reply.status == 401 {
+            if reply.challenges.is_empty() {
+                self.credentials.refused("");
+            }
+            for challenge in &reply.challenges {
+                self.credentials.refused(challenge);
+            }
+            return Err(Failure::Failed("sign in".into()));
+        }
+        if !matches!(reply.status, 200 | 202 | 204) {
+            return Err(protocol(&format!(
+                "HTTP status {}; not replayed",
+                reply.status
+            )));
+        }
+        let method = request["method"].as_str().unwrap_or("");
+        if self.dialect == McpDialect::Current && reply.session.is_some() {
+            return Err(protocol("session header on current dialect"));
+        }
+        if let Some(session) = &reply.session {
+            match (&self.session, method) {
+                (None, "initialize") => self.session = Some(session.clone()),
+                (Some(held), _) if held == session => {}
+                _ => return Err(protocol("session changed; not replayed")),
+            }
+        }
+        Ok(())
+    }
+
+    fn read_json(
+        &mut self,
+        request: &Value,
+        body: &mut impl Read,
+        until: Until<'_>,
+    ) -> Result<(), Failure> {
+        let mut bytes = Vec::new();
+        body.take((OUTPUT_LIMIT + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|_| protocol("response interrupted; remote outcome unknown"))?;
+        if bytes.len() > OUTPUT_LIMIT {
+            return Err(protocol("response limit; remote outcome unknown"));
+        }
+        if let Some(stop) = stopped(self.client.clock(), until) {
+            return Err(stop);
+        }
+        if !self.publish(request, bytes)? {
+            return Err(protocol("JSON response was only a notification"));
+        }
+        Ok(())
+    }
+
+    fn read_sse(
+        &mut self,
+        request: &Value,
+        body: &mut impl Read,
+        until: Until<'_>,
+    ) -> Result<(), Failure> {
+        let mut events = Events::new(
+            BufReader::new(Limited {
+                body,
+                left: OUTPUT_LIMIT,
+            }),
+            OUTPUT_LIMIT,
+        );
+        for _ in 0..1024 {
+            let Some(event) = events
+                .event()
+                .map_err(|_| protocol("invalid or oversized SSE event"))?
+            else {
+                break;
+            };
+            if !event.name.is_empty() && event.name != "message" {
+                return Err(protocol("unsupported SSE event"));
+            }
+            if event.data.is_empty() {
+                continue;
+            }
+            if let Some(stop) = stopped(self.client.clock(), until) {
+                return Err(stop);
+            }
+            if self.publish(request, event.data)? {
+                return Ok(());
+            }
+        }
+        Err(protocol(
+            "SSE ended without response or passed event limit; remote outcome unknown",
+        ))
+    }
+
+    fn publish(&mut self, request: &Value, bytes: Vec<u8>) -> Result<bool, Failure> {
+        let message: Value =
+            serde_json::from_slice(&bytes).map_err(|_| protocol("invalid JSON response"))?;
+        let object = message
+            .as_object()
+            .ok_or_else(|| protocol("invalid response envelope"))?;
+        if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+            return Err(protocol("invalid response envelope"));
+        }
+        if object.contains_key("method") {
+            if object.contains_key("id") {
+                return Err(protocol("server requests and input workflows unsupported"));
+            }
+            self.incoming.push_back(bytes);
+            return Ok(false);
+        }
+        if object.get("id") != request.get("id")
+            || object.contains_key("error") == object.contains_key("result")
+        {
+            return Err(protocol("response ID or envelope mismatch"));
+        }
+        if let Some(error) = object.get("error") {
+            let code = error["code"]
+                .as_i64()
+                .ok_or_else(|| protocol("invalid RPC error"))?;
+            return Err(protocol(&format!("RPC error {code}")));
+        }
+        let result = &message["result"];
+        if result
+            .get("resultType")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| kind != "complete")
+            || result.get("inputRequests").is_some()
+            || result.get("task").is_some()
+        {
+            return Err(protocol("tasks and input workflows unsupported"));
+        }
+        if request["method"] == "initialize" {
+            let version = result["protocolVersion"]
+                .as_str()
+                .filter(|v| VERSIONS.contains(v))
+                .ok_or_else(|| protocol("no supported dialect"))?;
+            self.version = version.into();
+        }
+        if request["method"] == "tools/list" {
+            if request["params"].get("cursor").is_none() {
+                self.routing.clear();
+                self.routing_bytes = 0;
+            }
+            if let Some(tools) = result["tools"].as_array() {
+                for tool in tools {
+                    if self.routing.len() >= catalog::TOOL_LIMIT {
+                        return Err(protocol("routing tool limit"));
+                    }
+                    if let Some(name) = tool["name"].as_str() {
+                        let schema = &tool["inputSchema"];
+                        let annotations = if catalog::size(schema) > catalog::SCHEMA_LIMIT {
+                            Err(protocol("routing schema limit"))
+                        } else {
+                            routing::annotations(schema)
+                        };
+                        let bytes =
+                            name.len() + annotations.as_ref().map_or(0, |a| routing::bytes(a));
+                        if self.routing_bytes + bytes > catalog::CATALOG_LIMIT {
+                            return Err(protocol("routing catalog limit"));
+                        }
+                        if self.routing.contains_key(name) {
+                            return Err(protocol("duplicate tool name"));
+                        }
+                        self.routing_bytes += bytes;
+                        self.routing.insert(name.into(), annotations);
+                    }
+                }
+            }
+        }
+        self.incoming.push_back(bytes);
+        Ok(true)
+    }
+}
+
+impl Transport for Http {
+    fn send(&mut self, bytes: &[u8], until: Until<'_>) -> Result<(), Failure> {
+        self.exchange(bytes, until)
+            .inspect_err(|_| self.incoming.clear())
+    }
+
+    fn receive(&mut self, until: Until<'_>) -> Result<Vec<u8>, Failure> {
+        if self.closed {
+            return Err(protocol("transport closed"));
+        }
+        if let Some(bytes) = self.incoming.pop_front() {
+            return Ok(bytes);
+        }
+        Err(stopped(self.client.clock(), until).unwrap_or(Failure::Timeout))
+    }
+
+    fn close(&mut self) {
+        self.closed = true;
+        self.incoming.clear();
+    }
+}
+
+impl Http {
+    fn exchange(&mut self, bytes: &[u8], until: Until<'_>) -> Result<(), Failure> {
+        let (message, headers) = self.prepare(bytes, until)?;
+        let body = serde_json::to_vec(&message).map_err(|_| protocol("request encoding failed"))?;
+        if body.len() > OUTPUT_LIMIT {
+            return Err(protocol("request limit"));
+        }
+        let remaining = until.0.saturating_duration_since(self.client.clock().now());
+        let options = Request {
+            body: &body,
+            headers: &headers,
+            timeout_ms: remaining.as_millis().clamp(1, u128::from(u32::MAX)) as u32,
+            deadline: Some(until.0),
+            response_limit: OUTPUT_LIMIT,
+            ..Request::default()
+        };
+        #[cfg(test)]
+        if self.transcript.is_some() {
+            return self
+                .scripted(&message, &headers, until)
+                .map_err(|error| after_dispatch(error, &message));
+        }
+        let client = self.client.clone();
+        let unsent = client
+            .connect(&self.url, options, until.1)
+            .map_err(before_dispatch)?;
+        let mut response = unsent
+            .send()
+            .map_err(|_| protocol("disconnected after dispatch; remote outcome unknown"))?;
+        let reply = Reply {
+            status: response.status,
+            media: response.content_type.clone(),
+            challenges: std::mem::take(&mut response.www_authenticate),
+            session: if response.status == 401 {
+                None
+            } else {
+                response
+                    .take_mcp_session_id()
+                    .map_err(|_| protocol("invalid session header"))?
+            },
+        };
+        self.accept(&message, reply, &mut response, until)
+            .map_err(|error| after_dispatch(error, &message))
+    }
+}
+
+fn before_dispatch(error: Error) -> Failure {
+    match error.name() {
+        Error::CANCELLED => Failure::Cancelled,
+        "RequestTimeout" => Failure::Timeout,
+        _ => protocol("connection failed before dispatch"),
+    }
+}
+
+pub(super) fn protocol(reason: &str) -> Failure {
+    Failure::Failed(format!("MCP: {reason}"))
+}
+
+/// A body budget shared across every SSE event, including comments and priming.
+struct Limited<'a, R> {
+    body: &'a mut R,
+    left: usize,
+}
+impl<R: Read> Read for Limited<'_, R> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        let wanted = bytes.len().min(self.left.saturating_add(1));
+        let count = self.body.read(&mut bytes[..wanted])?;
+        if count > self.left {
+            return Err(io::Error::other("MCP response limit"));
+        }
+        self.left -= count;
+        Ok(count)
+    }
+}
+
+fn after_dispatch(error: Failure, message: &Value) -> Failure {
+    if message["method"] != "tools/call" {
+        return error;
+    }
+    match error {
+        Failure::Failed(reason) if reason == "sign in" || reason.starts_with("MCP: RPC error ") => {
+            Failure::Failed(reason)
+        }
+        _ => protocol("call failed after dispatch; remote outcome unknown; not replayed"),
+    }
+}
+
+#[cfg(test)]
+use tests::Transcript;
+#[cfg(test)]
+#[path = "tests/http.rs"]
+mod tests;

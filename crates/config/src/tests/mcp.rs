@@ -1,0 +1,56 @@
+//! Native remote configuration is inert data, with redacted credential views.
+use super::*;
+use serde_json::json;
+
+#[test]
+fn remote_config_selects_exactly_one_transport_and_redacts_headers() {
+    for dialect in [None, Some("current"), Some("legacy")] {
+        let mut value = json!({"url":"https://mcp.invalid/rpc", "headers":{"Authorization":"Bearer synthetic"}});
+        if let Some(dialect) = dialect {
+            value["dialect"] = json!(dialect);
+        }
+        let server: McpServer = serde_json::from_value(value).unwrap();
+        let McpTransport::Http(remote) = server.transport else {
+            panic!("remote");
+        };
+        assert_eq!(remote.headers["Authorization"], "Bearer synthetic");
+        assert!(!format!("{remote:?}").contains("synthetic"));
+    }
+    for fields in [
+        json!({}),
+        json!({"command":["cat"],"url":"https://mcp.invalid"}),
+        json!({"command":["cat"],"dialect":"current"}),
+        json!({"url":"https://mcp.invalid", "dialect":"guess"}),
+        json!({"url":"http://mcp.invalid"}),
+        json!({"url":"https://user:secret@mcp.invalid"}),
+        json!({"url":"https://mcp.invalid?key=secret"}),
+        json!({"url":"https://mcp.invalid#secret"}),
+        json!({"url":"https://mcp.invalid", "oauth":{}}),
+        json!({"url":"https://mcp.invalid", "headers":{"Host":"wrong"}}),
+        json!({"url":"https://mcp.invalid", "headers":{"MCP-Method":"wrong"}}),
+        json!({"url":"https://mcp.invalid", "headers":{"Authorization":"one", "authorization":"two"}}),
+        json!({"url":"https://mcp.invalid", "headers":{"X-Test":"bad\r\nheader"}}),
+    ] {
+        assert!(serde_json::from_value::<McpServer>(fields).is_err());
+    }
+    for url in ["http://127.0.0.1/rpc", "http://[::1]/rpc"] {
+        assert!(mcp_url(url, false).is_ok());
+    }
+    assert!(mcp_url("http://mcp.invalid/rpc", true).is_ok());
+}
+
+#[test]
+fn static_header_limits_include_names_and_framing() {
+    assert!(mcp_headers(&BTreeMap::from([("X".into(), "x".repeat(8192))])).is_ok());
+    assert!(mcp_headers(&BTreeMap::from([("X".into(), "x".repeat(8193))])).is_err());
+    let mut headers: BTreeMap<_, _> = (0..32).map(|n| (format!("X-{n}"), "x".into())).collect();
+    assert!(mcp_headers(&headers).is_ok());
+    headers.insert("X-extra".into(), "x".into());
+    assert!(mcp_headers(&headers).is_err());
+    let headers = (0..5)
+        .map(|n| (format!("X-{n}"), "x".repeat(8192)))
+        .collect();
+    assert!(mcp_headers(&headers).is_err());
+    assert!(mcp_header_name(&"x".repeat(128)));
+    assert!(!mcp_header_name(&"x".repeat(129)));
+}

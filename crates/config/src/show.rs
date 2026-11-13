@@ -181,7 +181,15 @@ fn resolved(name: &str, layer: &Layer) -> Option<String> {
             let servers: BTreeMap<&str, Value> = servers
                 .iter()
                 .map(|(name, server)| {
-                    let mut shown = json!({"command": server.command.words()});
+                    let mut shown = match &server.transport {
+                        crate::layer::McpTransport::Stdio(command) => json!({"command": command.words()}),
+                        crate::layer::McpTransport::Http(remote) => json!({
+                            "url": remote.url,
+                            "allow_http": remote.allow_http,
+                            "dialect": remote.dialect,
+                            "headers": remote.headers.keys().map(|name| (name, "<redacted>")).collect::<BTreeMap<_, _>>(),
+                        }),
+                    };
 
                     // A deadline the file sets is part of what applies.
                     if let Some(timeout) = server.timeout_s {
@@ -193,5 +201,22 @@ fn resolved(name: &str, layer: &Layer) -> Option<String> {
             json!(servers).to_string()
         }),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_header_values_are_never_shown() {
+        let layer: Layer = serde_json::from_value(json!({"mcp_servers":{"remote":{
+            "url":"https://mcp.invalid/rpc", "headers":{"Authorization":"Bearer synthetic-secret"}
+        }}}))
+        .unwrap();
+        let shown = resolved("mcp_servers", &layer).unwrap();
+        assert!(shown.contains("Authorization"));
+        assert!(shown.contains("<redacted>"));
+        assert!(!shown.contains("synthetic-secret"));
     }
 }
