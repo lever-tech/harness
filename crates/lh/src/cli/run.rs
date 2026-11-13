@@ -1,0 +1,300 @@
+//! One prompt to a session the daemon holds, and its reply printed.
+//!
+//! A client like the terminal, with nobody at it. It follows its own prompt:
+//! the turn that takes it, and that turn's end. A question in a tree a
+//! person attends is left for them, and this leaves saying so.
+use super::{Invocation, config_path, exit_code, invalid, prompt};
+use lh_core::{
+    conversation::Role,
+    error::{Error, Fact, Result},
+};
+use lh_daemon::client::{self, Connection, Launch};
+use lh_host::{
+    cancel::{self, Signals},
+    config,
+};
+use lh_session::{
+    machine::Live,
+    protocol::{Down, Event, Up},
+    record::{Done, Outcome, Record},
+};
+use std::{
+    io::Write,
+    path::PathBuf,
+    sync::{atomic::Ordering, mpsc::RecvTimeoutError},
+    time::Duration,
+};
+
+/// The tag of the request for a new session.
+const CREATE: u64 = 0;
+
+/// This client's number for its one prompt.
+const KEY: u64 = 1;
+
+/// How often a signal is looked for while nothing comes.
+const LOOK: Duration = Duration::from_millis(100);
+
+/// What became of this client's prompt so far.
+#[derive(Default)]
+struct Mine {
+    /// The session's number for it, once the session has it.
+    id: Option<u64>,
+    /// A turn took it: that turn's end is this run's.
+    taken: bool,
+    /// The reply so far: what the model said since it last called a tool.
+    answer: String,
+    /// The person at the keyboard asked to end it, and the session was told.
+    stopping: bool,
+}
+
+pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
+    // Read before anything is asked of anyone: a prompt that cannot be read
+    // changes nothing.
+    let text = prompt(invocation)?.expect("required by grammar");
+    let named = invocation.get("session").expect("required by grammar");
+    let json = invocation.has("json");
+
+    if named != "new" && (invocation.has("profile") || invocation.has("auto")) {
+        // They are what a session is made with, and this one is made.
+        return Err(invalid("--profile and --auto need --session new", None));
+    }
+
+    let _signals = Signals::install()?;
+    let state = invocation
+        .get("state-dir")
+        .map(PathBuf::from)
+        .map_or_else(config::state_root, Ok)?;
+    let mut launch = Launch::current()?;
+    if invocation.has("config") {
+        launch.config = Some(config_path(invocation)?);
+    }
+    let mut connection = client::connect_or_start_with(&state, &launch)?;
+
+    let session = match named {
+        "new" => {
+            let session = create(&mut connection, invocation, out, json)?;
+
+            if !json {
+                writeln!(std::io::stderr(), "session {session}")?;
+            }
+            session
+        }
+        id => id.to_owned(),
+    };
+
+    connection.send(&Up::Subscribe {
+        session: session.clone(),
+    })?;
+    connection.send(&Up::Prompt {
+        session: session.clone(),
+        key: KEY,
+        text,
+    })?;
+
+    let mut mine = Mine::default();
+
+    loop {
+        let down = match connection.events.recv_timeout(LOOK) {
+            Ok(down) => down,
+
+            Err(RecvTimeoutError::Timeout) => {
+                if !mine.stopping && cancel::CANCELLED.load(Ordering::Acquire) {
+                    mine.stopping = true;
+
+                    if !stop(&mut connection, &session, &mine)? {
+                        return Ok(130);
+                    }
+                }
+                continue;
+            }
+
+            Err(RecvTimeoutError::Disconnected) => return Err(Error::new("DaemonClosed")),
+        };
+
+        if json {
+            line(out, &down)?;
+        }
+
+        let Down::Event { session: of, event } = down else {
+            continue;
+        };
+        if of != session {
+            continue;
+        }
+
+        if let Some(code) = mine.follow(event, connection.identity(), &session)? {
+            if !json && !mine.answer.is_empty() {
+                writeln!(out, "{}", mine.answer)?;
+            }
+            out.flush()?;
+
+            return Ok(code);
+        }
+    }
+}
+
+impl Mine {
+    /// Takes what the session did, and the exit code once this run is over.
+    fn follow(&mut self, event: Event, client: &str, session: &str) -> Result<Option<u8>> {
+        match event {
+            Event::Record { record, .. } => match record.as_ref() {
+                Record::Input(input) if input.client == client && input.key == KEY => {
+                    self.id = Some(input.id);
+                }
+
+                // Somebody took it back before a turn had it.
+                Record::Withdrawn { inputs } if !self.taken => {
+                    if self.id.is_some_and(|id| inputs.contains(&id)) {
+                        return Ok(Some(130));
+                    }
+                }
+
+                Record::Message { message, input } => {
+                    self.taken |= input.is_some() && *input == self.id;
+
+                    if !self.taken {
+                        return Ok(None);
+                    }
+
+                    if message.role == Role::Assistant && message.tool_calls.is_empty() {
+                        self.answer
+                            .push_str(message.content.as_deref().unwrap_or_default());
+                    } else {
+                        self.answer.clear();
+                    }
+                }
+
+                Record::Done(done) if self.taken => return finish(done).map(Some),
+
+                _ => {}
+            },
+
+            // A tree a person attends waits for them, and they are not here.
+            Event::Live(Live::Asked { .. }) if self.taken => {
+                self.answer.clear();
+                writeln!(
+                    std::io::stderr(),
+                    "lh: a call waits for approval: answer it with `lh --session {session}`"
+                )?;
+
+                return Ok(Some(4));
+            }
+
+            Event::Refused {
+                client: of,
+                key,
+                error,
+            } if of == client && key == KEY => {
+                writeln!(std::io::stderr(), "lh: {error}")?;
+
+                return Ok(Some(exit_code(&error).max(1)));
+            }
+
+            Event::Fault(error) => {
+                writeln!(std::io::stderr(), "lh: {error}")?;
+
+                return Ok(Some(1));
+            }
+
+            _ => {}
+        }
+
+        Ok(None)
+    }
+}
+
+/// Ends this run's own work, never another's: a prompt no turn has taken is
+/// taken back, and only the turn that took it is stopped. Whether anything
+/// is left to wait for.
+fn stop(connection: &mut Connection, session: &str, mine: &Mine) -> Result<bool> {
+    let session = session.to_owned();
+
+    match (mine.taken, mine.id) {
+        (true, _) => connection.send(&Up::Stop { session })?,
+
+        (false, Some(id)) => connection.send(&Up::Withdraw {
+            session,
+            inputs: vec![id],
+        })?,
+
+        // The session has not said it has the prompt, so there is nothing
+        // of this run's to name.
+        (false, None) => return Ok(false),
+    }
+
+    Ok(true)
+}
+
+/// Makes the session, unattended: nobody is here to answer, so an ask ends the turn.
+fn create(
+    connection: &mut Connection,
+    invocation: &Invocation<'_>,
+    out: &mut dyn Write,
+    json: bool,
+) -> Result<String> {
+    let directory = std::env::current_dir()?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| Error::new("InvalidDirectory"))?;
+
+    connection.send(&Up::Create {
+        tag: CREATE,
+        profile: invocation.get("profile").unwrap_or_default().into(),
+        directory,
+        auto: invocation.has("auto"),
+        attended: false,
+    })?;
+
+    loop {
+        let down = connection
+            .events
+            .recv_timeout(client::WAIT)
+            .map_err(|_| Error::new("DaemonClosed"))?;
+
+        if json {
+            line(out, &down)?;
+        }
+
+        match down {
+            Down::Created {
+                tag: CREATE,
+                session,
+            } => return Ok(session),
+
+            Down::Failed { tag: CREATE, error } => {
+                return Err(Error::new("SessionNotCreated").with(Fact::Reason(error)));
+            }
+
+            _ => {}
+        }
+    }
+}
+
+/// With `--json`, every message as it came, one a line: the protocol is the schema.
+fn line(out: &mut dyn Write, down: &Down) -> Result<()> {
+    serde_json::to_writer(&mut *out, down)?;
+    writeln!(out)?;
+
+    Ok(())
+}
+
+/// The turn's end as an exit code: 0 done, 4 a call needs approval, 130 stopped.
+fn finish(done: &Done) -> Result<u8> {
+    if let Some(failure) = &done.failure {
+        let cause = failure
+            .detail
+            .as_deref()
+            .or(failure.error.as_deref())
+            .unwrap_or("Failed");
+        writeln!(std::io::stderr(), "lh: {cause}")?;
+
+        return Ok(exit_code(failure.error.as_deref().unwrap_or("Failed")));
+    }
+
+    Ok(match done.outcome {
+        Outcome::Completed => 0,
+        Outcome::ApprovalRequired => 4,
+        Outcome::Cancelled => 130,
+        Outcome::Failed => 1,
+    })
+}

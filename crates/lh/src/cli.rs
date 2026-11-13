@@ -3,9 +3,9 @@ mod attach;
 mod control;
 mod daemon;
 mod help;
+mod run;
 mod scripted;
 mod setup;
-mod spine;
 use help::*;
 use lh_config::roff;
 use lh_core::error::{Error, Fact, Result};
@@ -63,7 +63,7 @@ const SPECS: &[Spec] = &[
     ),
     (
         "run",
-        "[--config FILE] --session ID|DIR|NAME (--prompt TEXT | --prompt-file FILE) [--profile NAME] [--model ID] [--effort VALUE] [--name TEXT] [--auto] [--json]",
+        "[--config FILE] [--state-dir DIR] --session ID|DIR|NAME (--prompt TEXT | --prompt-file FILE) [--profile NAME] [--model ID] [--effort VALUE] [--name TEXT] [--auto] [--json]",
         "print one reply, stopping at approval; --session new creates a session",
         headless,
     ),
@@ -502,7 +502,7 @@ fn login(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
 /// `run`: exit 0 when done, 4 when a call awaits approval.
 fn headless(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     if std::env::var_os("LH_SPINE").is_some_and(|value| value == "1") {
-        return spine::run(invocation, out);
+        return run::run(invocation, out);
     }
     let json = invocation.has("json");
     let mut run = Run::default();
