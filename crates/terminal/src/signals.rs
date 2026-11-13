@@ -89,8 +89,11 @@ impl Signals {
         }
     }
 
-    pub(crate) fn continued(&self) {
-        FLAGS.fetch_and(!(1 << libc::SIGCONT), Ordering::SeqCst);
+    /// Drops `signals` that came and were not taken: they were answered.
+    pub(crate) fn forget(&self, signals: &[i32]) {
+        let mask = signals.iter().fold(0u64, |mask, signal| mask | 1 << signal);
+
+        FLAGS.fetch_and(!mask, Ordering::SeqCst);
     }
 
     pub(crate) fn restore(&mut self) {

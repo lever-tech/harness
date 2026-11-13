@@ -291,6 +291,32 @@ impl Terminal {
         self.write(format!("\x07\x1b]9;{text}\x1b\\").as_bytes())
     }
 
+    /// Lends the terminal to a program of the person's while `run` runs it:
+    /// their editor. It gets the terminal as lh found it, and lh takes it
+    /// again after. A stop asked of that program stops lh with it, as a
+    /// shell expects of a job, and what was typed to it is not lh's.
+    pub fn lend<T>(&mut self, run: impl FnOnce() -> T) -> Result<T> {
+        if !self.active {
+            return Err(Error::new("TerminalClosed"));
+        }
+        self.restore();
+
+        // SAFETY: save and replace SIGTSTP disposition for native job control.
+        let old = unsafe { libc::signal(libc::SIGTSTP, libc::SIG_DFL) };
+        let result = run();
+        // SAFETY: reinstall the saved disposition once the program is gone.
+        unsafe {
+            libc::signal(libc::SIGTSTP, old);
+        }
+
+        // An interrupt typed to the program was the program's.
+        if let Some(signals) = &self.signals {
+            signals.forget(&[libc::SIGINT, libc::SIGTSTP, libc::SIGCONT]);
+        }
+        self.resume()?;
+        Ok(result)
+    }
+
     /// Discards decoded and kernel-buffered input at this instant.
     pub fn discard_input(&mut self) -> Result<()> {
         if !self.active {
@@ -464,7 +490,7 @@ impl Terminal {
             libc::signal(libc::SIGTSTP, old);
         }
         if let Some(signals) = &self.signals {
-            signals.continued();
+            signals.forget(&[libc::SIGCONT]);
         }
         self.resume()
     }
