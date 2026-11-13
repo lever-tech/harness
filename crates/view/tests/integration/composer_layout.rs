@@ -1,7 +1,5 @@
 //! One wrapping policy for painting, visual arrows and caret-following scroll.
-#[path = "composer/common.rs"]
-mod common;
-use common::*;
+use super::common::*;
 use lh_front::{Line, width::columns};
 use lh_view::composer::{Composer, Laid};
 

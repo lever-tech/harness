@@ -1,6 +1,5 @@
 //! Text snapshots from handwritten records, independent of a live owner.
-mod common;
-use common::*;
+use super::common::*;
 use lh_front::{Line, line::Style, width::columns};
 use lh_session::{
     history::{Id, Part},

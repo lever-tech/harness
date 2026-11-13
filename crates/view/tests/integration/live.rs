@@ -1,6 +1,5 @@
 //! Supplied observation times drive the status surface, not clocks or history events.
-mod common;
-use common::*;
+use super::common::*;
 use lh_core::status::{Phase, Retry, Status};
 use lh_front::{Line, line::Style, width::columns};
 use lh_session::{

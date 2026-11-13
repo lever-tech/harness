@@ -1,6 +1,5 @@
 //! Text invalidation must not reset the person's place or fold choices.
-mod common;
-use common::*;
+use super::common::*;
 use lh_session::{history::Part, protocol::Event, record::Record};
 use lh_view::{
     outline::{Block, Content, Outline, Shape, Step},

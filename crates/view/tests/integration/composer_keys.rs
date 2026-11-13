@@ -1,7 +1,5 @@
 //! Editing conventions ported from front::prompt, extended with graphemes and kill/yank.
-#[path = "composer/common.rs"]
-mod common;
-use common::*;
+use super::common::*;
 use lh_front::keys::{Code, Key};
 use lh_view::composer::Composer;
 

@@ -1,6 +1,5 @@
 //! Timer-only repaints never enter the history content/layout path.
-mod common;
-use common::*;
+use super::common::*;
 use lh_core::status::{Phase, Retry, Status};
 use lh_front::Line;
 use lh_session::protocol::Question;

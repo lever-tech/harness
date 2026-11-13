@@ -1,7 +1,5 @@
 //! Prompt, recall and undo budgets refuse whole input and evict only bounded history.
-#[path = "composer/common.rs"]
-mod common;
-use common::*;
+use super::common::*;
 use lh_core::conversation::PROMPT_LIMIT;
 use lh_view::composer::{Composer, Refused};
 
