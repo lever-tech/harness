@@ -155,6 +155,27 @@ fn animation_and_still_phases() {
     }
 }
 
+/// The surface says when it next changes by itself: painting sooner shows nothing new.
+#[test]
+fn due_is_the_next_change() {
+    let mut mirror = mirror(Vec::new());
+    assert_eq!(Live::new(&mirror, 0).due(5), None);
+
+    for phase in [Phase::Queued, Phase::Approval, Phase::Requested] {
+        let mut owner = status(phase);
+        owner.phase_elapsed_ms = 4250;
+        owner.turn_elapsed_ms = 17600;
+        mirror.status = Some(owner);
+
+        let live = Live::new(&mirror, 1000);
+        let now = text(live.lines(1030, 80));
+        let due = live.due(1030).unwrap();
+
+        assert_eq!(now, text(live.lines(due - 1, 80)), "{phase:?}");
+        assert_ne!(now, text(live.lines(due, 80)), "{phase:?}");
+    }
+}
+
 /// Retry waits round up, reach zero, and all elapsed arithmetic saturates safely.
 #[test]
 fn timer_boundaries() {

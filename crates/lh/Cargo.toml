@@ -39,6 +39,8 @@ lh-daemon = { path = "../daemon" }
 lh-session = { path = "../session" }
 lh-serve = { path = "../serve" }
 lh-tui = { path = "../tui" }
+lh-terminal = { path = "../terminal" }
+lh-view = { path = "../view" }
 
 [dev-dependencies]
 lh-runtime = { path = "../runtime", features = ["testing"] }

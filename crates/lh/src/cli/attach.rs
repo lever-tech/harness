@@ -1,0 +1,186 @@
+//! A person at a terminal, in one session the daemon holds.
+//!
+//! Nothing here decides what a key means or what a screen shows: that is
+//! `lh_view::app`, the same for every surface. This carries what happened
+//! to it and does what it asks, so leaving ends the client, never the
+//! session.
+use super::{Invocation, config_path};
+use lh_core::error::{Error, Fact, Result};
+use lh_daemon::client::{self, Connection, Launch};
+use lh_host::config;
+use lh_session::protocol::{Down, Up};
+use lh_terminal::{Input, Terminal};
+use lh_view::{
+    app::{App, Intent, Occurrence},
+    page::lines::Env,
+};
+use std::{
+    collections::VecDeque,
+    io::{IsTerminal, Write},
+    os::fd::AsRawFd,
+    path::PathBuf,
+    sync::mpsc::TryRecvError,
+    time::{Duration, Instant},
+};
+
+/// The tag of the one request made before the view makes its own.
+const CREATE: u64 = 0;
+
+pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u8> {
+    // Said before a daemon is started or a session made for nobody.
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        return Err(Error::new("TerminalRequiresTty"));
+    }
+
+    let state = invocation
+        .get("state-dir")
+        .map(PathBuf::from)
+        .map_or_else(config::state_root, Ok)?;
+    let mut launch = Launch::current()?;
+    if invocation.has("config") {
+        launch.config = Some(config_path(invocation)?);
+    }
+
+    let mut connection = client::connect_or_start_with(&state, &launch)?;
+    let session = match invocation.get("session") {
+        Some(id) => id.to_owned(),
+        None => create(&mut connection, invocation)?,
+    };
+
+    let mut terminal = Terminal::enter()?;
+    let (width, height) = terminal.size();
+    let env = Env {
+        utc_offset_seconds: utc_offset(),
+    };
+    let mut app = App::new(session, connection.identity().into(), env, width, height)
+        .map_err(|fault| Error::new("Keymap").with(Fact::Reason(format!("{fault:?}"))))?;
+
+    // The view's clock: only differences of it are ever shown.
+    let started = Instant::now();
+    let now = || u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+    let mut connection = Some(connection);
+    let mut intents = VecDeque::from(app.open());
+    let mut happened = VecDeque::new();
+
+    loop {
+        // Everything asked for is done before the next screen is shown.
+        while !intents.is_empty() || !happened.is_empty() {
+            while let Some(intent) = intents.pop_front() {
+                match intent {
+                    Intent::Send(up) => {
+                        let sent = connection
+                            .as_mut()
+                            .is_some_and(|connection| connection.send(&up).is_ok());
+
+                        if !sent && connection.take().is_some() {
+                            happened.push_back(Occurrence::Lost);
+                        }
+                    }
+
+                    Intent::DiscardInput => terminal.discard_input()?,
+
+                    Intent::Quit => return Ok(0),
+                }
+            }
+
+            if let Some(occurrence) = happened.pop_front() {
+                intents.extend(app.handle(occurrence, now()));
+            }
+        }
+
+        let at = now();
+        let screen = app.screen(at);
+        terminal.paint(&screen.lines, screen.caret)?;
+
+        let deadline = app
+            .due(at)
+            .and_then(|due| started.checked_add(Duration::from_millis(due)));
+        let wake = connection.as_ref().map(Connection::wake_fd);
+
+        for input in terminal.wait(wake, deadline)? {
+            match input {
+                Input::Key(key) => happened.push_back(Occurrence::Key(key)),
+
+                Input::Paste(text) => happened.push_back(Occurrence::Paste(text)),
+
+                Input::Resize { width, height } => {
+                    happened.push_back(Occurrence::Resize { width, height });
+                }
+
+                Input::Woken => {
+                    if let Some(heard) = connection.as_ref()
+                        && !hear(heard, &mut happened)
+                    {
+                        // A closed connection stays readable: stop waiting on it.
+                        connection = None;
+                        happened.push_back(Occurrence::Lost);
+                    }
+                }
+
+                // The terminal paints anew after a stop; nothing was missed
+                // that the connection does not still hold.
+                Input::Resumed => {}
+            }
+        }
+    }
+}
+
+/// Makes the session this client is for, attended: a person is here to answer.
+fn create(connection: &mut Connection, invocation: &Invocation<'_>) -> Result<String> {
+    connection.send(&Up::Create {
+        tag: CREATE,
+        profile: invocation.get("profile").unwrap_or_default().into(),
+        auto: invocation.has("auto"),
+        attended: true,
+    })?;
+
+    loop {
+        match connection.events.recv_timeout(client::WAIT) {
+            Ok(Down::Created {
+                tag: CREATE,
+                session,
+            }) => return Ok(session),
+
+            Ok(Down::Failed { tag: CREATE, error }) => {
+                return Err(Error::new("SessionNotCreated").with(Fact::Reason(error)));
+            }
+
+            Ok(_) => {}
+
+            Err(_) => return Err(Error::new("DaemonClosed")),
+        }
+    }
+}
+
+/// Takes every message that has come, and whether more can.
+fn hear(connection: &Connection, happened: &mut VecDeque<Occurrence>) -> bool {
+    let mut bytes = [0u8; 256];
+    let wake = connection.wake_fd().as_raw_fd();
+
+    // One byte was written for each message; they only say "look".
+    // SAFETY: the descriptor is live and nonblocking, and `bytes` is writable.
+    while unsafe { libc::read(wake, bytes.as_mut_ptr().cast(), bytes.len()) } > 0 {}
+
+    loop {
+        match connection.events.try_recv() {
+            Ok(down) => happened.push_back(Occurrence::Down(down)),
+            Err(TryRecvError::Empty) => return true,
+            Err(TryRecvError::Disconnected) => return false,
+        }
+    }
+}
+
+/// How far local time is from UTC now, in seconds east.
+fn utc_offset() -> i32 {
+    // SAFETY: `time` accepts null, and `localtime_r` fills the storage it is given.
+    unsafe {
+        let now = libc::time(std::ptr::null_mut());
+        let mut local: libc::tm = std::mem::zeroed();
+
+        if libc::localtime_r(&now, &mut local).is_null() {
+            return 0;
+        }
+        i32::try_from(local.tm_gmtoff).unwrap_or(0)
+    }
+}
