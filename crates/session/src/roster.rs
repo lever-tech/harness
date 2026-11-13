@@ -8,6 +8,9 @@ use lh_core::{status::Phase, usage::UsageTotal};
 use serde::{Deserialize, Serialize};
 use std::{cmp::Reverse, collections::BTreeMap};
 
+/// The most of an answer that a brief carries, in bytes.
+pub const SAID: usize = 200;
+
 /// How a session's last turn ended.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Ended {
@@ -16,6 +19,8 @@ pub struct Ended {
     pub outcome: Outcome,
     /// What failed, by name, when the turn failed.
     pub error: Option<String>,
+    /// How the last thing the model said in that turn begins.
+    pub said: Option<String>,
 }
 
 /// Why a session is where it is in the list: what needs the person first.
@@ -45,6 +50,9 @@ pub struct Brief {
     pub active_ms: u64,
     /// The running turn's phase.
     pub phase: Option<Phase>,
+    /// The call that turn is at: the one that runs, or the one it asks
+    /// about. As a status has it, so cut short.
+    pub call: Option<String>,
     /// How the last turn ended, while no turn runs.
     pub ended: Option<Ended>,
     /// The last `done` record somebody looked at.
@@ -178,6 +186,7 @@ mod tests {
             usage: UsageTotal::default(),
             active_ms,
             phase: None,
+            call: None,
             ended: None,
             seen: None,
             fault: None,
@@ -189,6 +198,7 @@ mod tests {
             seq,
             outcome,
             error: None,
+            said: None,
         })
     }
 

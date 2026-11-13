@@ -93,6 +93,7 @@ fn idle(mark: u64) -> Report {
             ..Glance::default()
         },
         phase: None,
+        call: None,
         ended: None,
         answer: None,
         views: 0,
@@ -116,6 +117,7 @@ fn done(mark: u64, seq: u64, answer: &str) -> Report {
         seq,
         outcome: Outcome::Completed,
         error: None,
+        said: None,
     });
     report.answer = Some(Arc::from(answer));
     report
@@ -400,6 +402,7 @@ fn a_wait_ends_on_the_first_child_and_says_how_to_wait_for_the_rest() {
         seq: 9,
         outcome: Outcome::Cancelled,
         error: None,
+        said: None,
     });
     stage.says(&stage.child("a"), cut);
 

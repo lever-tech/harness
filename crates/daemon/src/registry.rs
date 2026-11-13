@@ -612,6 +612,7 @@ impl<H: Host> Registry<H> {
             usage: glance.usage,
             active_ms: glance.active_ms,
             phase: report.phase,
+            call: report.call,
             ended: report.ended,
             seen,
             fault: report.fault,

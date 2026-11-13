@@ -58,9 +58,18 @@ fn next_opens_the_session_that_asks() {
             text: "go".into(),
         })
         .unwrap();
-    daemon::brief(&mut connection, |brief| {
+    let brief = daemon::brief(&mut connection, |brief| {
         brief.id == asking && brief.attention() == lh_session::roster::Attention::Asking
     });
+    assert_eq!(brief.call.as_deref(), Some("printf asks"));
+
+    // The list says what is asked, after the columns that line up.
+    let mut list = crate::lh(root.path());
+    list.arg("sessions").arg("--state-dir").arg(&owner.state);
+    let listed = super::command::output(&mut list);
+    lh_testkit::succeeded(&listed);
+    let listed = String::from_utf8(listed.stdout).unwrap();
+    assert!(listed.contains("  asks you  now  printf asks\n"), "{listed}");
 
     let mut tty = Pty::command(root.path(), &owner.state, "next", None, &[]);
     assert_eq!(tty.session(&owner.state), asking);

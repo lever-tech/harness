@@ -11,6 +11,9 @@ use lh_front::{Line, keys::Key, line::Style, width::columns};
 /// The widest a column of names is, so that what stands after it lines up.
 const NAMES: usize = 24;
 
+/// What a long `about` keeps at least, in columns, beside an aside.
+const ABOUT: usize = 24;
+
 /// One choice.
 pub struct Item<T> {
     /// What it is called. The query is matched against this and `about`.
@@ -225,7 +228,9 @@ impl<T> Menu<T> {
 }
 
 /// One item on one line: its name, what it is, and at the right edge its
-/// aside, which gives way first when the line is too narrow.
+/// aside. What it is may be long: it is cut to leave the aside its place
+/// while enough of it stays, and on a line too narrow for that the aside
+/// gives way.
 fn row<T>(item: &Item<T>, chosen: bool, names: usize, width: usize) -> Line {
     let style = |style| if chosen { Style::Selection } else { style };
 
@@ -233,22 +238,41 @@ fn row<T>(item: &Item<T>, chosen: bool, names: usize, width: usize) -> Line {
     let name = item.name.lines().next().unwrap_or_default();
     let mut line = Line::new(style(Style::Text), name);
 
+    // The column the about begins in.
+    let mut begins = columns(&line.text());
+
     if !item.about.is_empty() {
         let gap = names.saturating_sub(columns(name)) + 2;
         let about = format!("{}{}", " ".repeat(gap), item.about);
 
+        begins += gap;
         line.0.extend(Line::new(style(Style::Muted), &about).0);
     }
 
     let aside = Line::new(style(Style::Muted), &item.aside);
     let (taken, wanted) = (columns(&line.text()), columns(&aside.text()));
 
-    if wanted == 0 || taken + 2 + wanted > width {
-        return line.clip(width);
+    // What the line has for the name and the about, beside the aside.
+    let beside = width.saturating_sub(wanted + 2);
+    let stays = wanted > 0 && (taken <= beside || beside >= begins + ABOUT);
+
+    if !stays {
+        return cut(line, width, style(Style::Muted));
     }
 
-    let gap = " ".repeat(width - taken - wanted);
+    line = cut(line, beside, style(Style::Muted));
+
+    let gap = " ".repeat(width - columns(&line.text()) - wanted);
     line = line.and(style(Style::Muted), gap);
     line.0.extend(aside.0);
     line
+}
+
+/// The line in `width` columns: what does not fit ends in a mark of `style`.
+fn cut(line: Line, width: usize, style: Style) -> Line {
+    if columns(&line.text()) <= width {
+        return line;
+    }
+
+    line.clip(width.saturating_sub(1)).and(style, "…".into())
 }

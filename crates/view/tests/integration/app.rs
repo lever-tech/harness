@@ -458,17 +458,8 @@ fn the_screen_is_as_tall_as_asked_with_the_caret_in_the_draft() {
 #[test]
 fn the_sessions_beneath_stand_in_one_line() {
     let brief = |id: &str, phase| Brief {
-        id: id.into(),
-        name: None,
-        profile: "p".into(),
-        model: "m".into(),
-        turns: 1,
-        usage: Default::default(),
-        active_ms: 0,
         phase,
-        ended: None,
-        seen: None,
-        fault: None,
+        ..sessions::brief(id, 0)
     };
     let mut app = following();
 

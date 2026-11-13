@@ -75,6 +75,10 @@ fn torn_last_line_is_ignored_by_streaming_report_and_trimmed_only_by_owner() {
     let torn = fs::read(dir.log()).unwrap();
     let report = Report::read(&dir.0).unwrap();
     assert_eq!(report.answer.as_deref(), Some("original answer"));
+    assert_eq!(
+        report.ended.unwrap().said.as_deref(),
+        Some("original answer")
+    );
     assert_eq!(log::read(&dir.0).unwrap().len(), records.len());
     assert_eq!(fs::read(dir.log()).unwrap(), torn);
     assert_eq!(Log::open(&dir.0).unwrap().1.len(), records.len());

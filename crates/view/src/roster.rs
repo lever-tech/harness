@@ -12,8 +12,10 @@ pub struct Row {
     pub id: String,
     /// What it is called, set in by how far beneath its root it is.
     pub name: String,
-    /// How it stands.
+    /// How it stands, in a word or two.
     pub about: String,
+    /// Of what: see [`detail`]. Empty when there is nothing to say.
+    pub detail: String,
     /// How long it has run or rested, after its id when the name is not it.
     pub aside: String,
 }
@@ -57,7 +59,34 @@ pub fn row(
         id: brief.id.clone(),
         name,
         about: about.join(" · "),
+        detail: detail(brief).unwrap_or_default().into(),
         aside,
+    }
+}
+
+/// What a session's state is about, in a line: the call it runs or asks
+/// about, what failed, or how its last answer begins. It is what tells a
+/// person whether to go there, without going.
+pub fn detail(brief: &Brief) -> Option<&str> {
+    let ended = brief.ended.as_ref();
+    let text = match (&brief.fault, brief.phase) {
+        (Some(fault), _) => Some(fault),
+        (None, Some(_)) => brief.call.as_ref(),
+        (None, None) => ended.and_then(|ended| ended.error.as_ref().or(ended.said.as_ref())),
+    };
+
+    // A heading's marks are not what it says.
+    let mut lines = text?
+        .lines()
+        .map(|line| line.trim_start_matches('#').trim());
+    lines.find(|line| !line.is_empty())
+}
+
+/// A session's news for whoever is not looking: its state, and of what.
+pub fn news(brief: &Brief) -> String {
+    match detail(brief) {
+        Some(detail) => format!("{} · {detail}", state(brief)),
+        None => state(brief).into(),
     }
 }
 

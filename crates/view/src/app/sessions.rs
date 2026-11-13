@@ -130,8 +130,12 @@ impl App {
 
         let listed = rows.into_iter().map(|row| {
             let session = Choice::Session(row.id);
+            let about = match row.detail.is_empty() {
+                true => row.about,
+                false => format!("{} · {}", row.about, row.detail),
+            };
 
-            item(&row.name, &row.about, row.aside, session)
+            item(&row.name, &about, row.aside, session)
         });
         listed.collect()
     }
