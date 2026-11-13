@@ -117,19 +117,17 @@ pub fn api_key(cfg: &Config, command: &str, flag: &Flag, clock: &Clock) -> Resul
         },
     )
 }
-/// A provider's 401, with the configured key source, never the fetched key.
+/// A provider's 401, located as a key command's own failure is: the
+/// profile and the field, never the command or the key it gave.
 pub fn refused_key(cfg: &Config, error: Error) -> Error {
     let command = cfg.profile.api_key_command.as_deref();
     let reason = match command {
-        Some(command) => format!("the provider refused the key from api_key_command (`{command}`)"),
-        None => "the provider refused the request: no api_key_command is set".into(),
+        Some(_) => "the provider refused the key the profile's command gave",
+        None => "the provider refused the request, and the profile has no key command",
     };
-    let error = error.with(Fact::Reason(reason));
-    if command.is_some_and(login) {
-        key_failure(cfg, error, true)
-    } else {
-        error
-    }
+    let error = error.with(Fact::Reason(reason.into()));
+
+    key_failure(cfg, error, command.is_some_and(login))
 }
 
 /// `error` of the profile's key command, located: the profile, then the
@@ -148,7 +146,7 @@ mod tests {
     use lh_testkit::tempdir;
 
     #[test]
-    fn a_refused_key_names_only_its_configured_source_and_preserves_login_advice() {
+    fn a_refused_key_names_the_field_never_the_command_and_keeps_the_login_advice() {
         let tmp = tempdir();
         let path = tmp.path().join("config.yaml");
         std::fs::write(
@@ -160,17 +158,17 @@ mod tests {
         for (command, reason, relogin) in [
             (
                 None,
-                "the provider refused the request: no api_key_command is set",
+                "the provider refused the request, and the profile has no key command",
                 false,
             ),
             (
-                Some("printenv PROVIDER_KEY"),
-                "the provider refused the key from api_key_command (`printenv PROVIDER_KEY`)",
+                Some("echo sk-inline"),
+                "the provider refused the key the profile's command gave",
                 false,
             ),
             (
                 Some("lh auth token"),
-                "the provider refused the key from api_key_command (`lh auth token`)",
+                "the provider refused the key the profile's command gave",
                 true,
             ),
         ] {
@@ -184,7 +182,11 @@ mod tests {
                 assert!(error.facts().contains(fact));
             }
             assert!(error.facts().contains(&Fact::Reason(reason.into())));
-            assert_eq!(error.report(false).contains("run `lh auth login`"), relogin);
+
+            // The command may hold a key inline: the field is named instead.
+            let report = error.report(false);
+            assert!(report.contains("api_key_command") && !report.contains("sk-inline"));
+            assert_eq!(report.contains("run `lh auth login`"), relogin);
         }
     }
 
