@@ -1,7 +1,6 @@
 //! A session's authority: the grant in the log, carving on a parent's
 //! prompt, and every layer's say in a decision. `docs/contract.md`, 9.
-mod common;
-use common::*;
+use super::common::*;
 use lh_core::{
     conversation::{Call, Message, Role, Skip, ToolResult},
     grant::{Edge, Grant, Layer, Tree},

@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 use lh_core::{
     conversation::{Call, Message, Role, Status, ToolResult},
     error::{Error, Fact},

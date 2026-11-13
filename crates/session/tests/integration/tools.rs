@@ -1,6 +1,5 @@
 //! All tools share durable policy, ordered execution and cancellation.
-mod common;
-use common::*;
+use super::common::*;
 use lh_core::{
     conversation::{AgentAction, Call, Message, Role, Skip, Status},
     grant::Edge,

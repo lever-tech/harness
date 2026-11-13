@@ -1,6 +1,5 @@
 //! Settings transitions use values, including the crash prefixes.
-mod common;
-use common::*;
+use super::common::*;
 use lh_core::{
     argv::{Argv, LAUNCHER_LIMIT},
     conversation::PROMPT_LIMIT,

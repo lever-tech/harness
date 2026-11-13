@@ -1,6 +1,5 @@
 //! Compaction stages driven by values, including every failure boundary.
-mod common;
-use common::*;
+use super::common::*;
 use lh_core::{
     compaction::Policy,
     conversation::{Message, PROMPT_LIMIT, Prompt, Role, Status},
