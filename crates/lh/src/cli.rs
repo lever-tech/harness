@@ -666,13 +666,21 @@ fn tools(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     let running = Servers::new(clock.clone());
     for (name, server) in servers {
         let cfg = offering(name).expect("offered");
-        let launch = Launch {
-            program: &server.command.program,
-            args: &server.command.args,
-            environment: cfg.variables.as_slice().to_vec(),
+        let launch = match &server.transport {
+            lh_config::layer::McpTransport::Stdio(command) => Some(Launch {
+                program: &command.program,
+                args: &command.args,
+                environment: cfg.variables.as_slice().to_vec(),
 
-            directory: None,
-            logs: None,
+                directory: None,
+                logs: None,
+            }),
+            lh_config::layer::McpTransport::Http(_) => None,
+        };
+        let target = match (&launch, &server.transport) {
+            (Some(launch), _) => lh_host::mcp::Target::Stdio(launch),
+            (_, lh_config::layer::McpTransport::Http(remote)) => lh_host::mcp::Target::Http(remote),
+            _ => unreachable!("transport and launch agree"),
         };
         // A list of this server runs for its own deadline, as one in a turn.
         let seconds = server
@@ -680,7 +688,7 @@ fn tools(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
             .map_or(cfg.file.command_timeout_s.0, |own| own.0);
         let timeout = Duration::from_secs(seconds.into());
         let until = (clock.now() + timeout, &cancel::CANCELLED);
-        let listed = running.tools(name, &launch, true, until);
+        let listed = running.tools(name, target, true, until);
         let tools = listed.map_err(|failure| {
             let why = match failure {
                 McpFailure::Cancelled => return Error::new(Error::CANCELLED),

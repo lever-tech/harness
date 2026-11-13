@@ -768,8 +768,11 @@ mod tests {
             assert_eq!(a.ca_file, o.ca_file, "{name}");
             assert_eq!(again.prompts, original.prompts, "{name}");
             let server = &a.mcp_servers["files"];
-            assert_eq!(server.command.program, included.join("helpers/mcp"));
-            assert_eq!(server.command.args, ["--stdio"]);
+            let lh_config::layer::McpTransport::Stdio(command) = &server.transport else {
+                panic!("stdio fixture");
+            };
+            assert_eq!(command.program, included.join("helpers/mcp"));
+            assert_eq!(command.args, ["--stdio"]);
             // An exported file keeps the deadline the server sets.
             assert_eq!(server.timeout_s.map(|own| own.0), Some(9), "{name}");
         }
@@ -1307,11 +1310,17 @@ profiles:
             "git_2": {"command": ["git-mcp"]},
         });
         let cfg = load(&servers, json!(["files"])).unwrap();
-        let files = &cfg.file.mcp_servers["files"].command;
+        let lh_config::layer::McpTransport::Stdio(files) = &cfg.file.mcp_servers["files"].transport
+        else {
+            panic!("stdio fixture");
+        };
         assert_eq!(files.program, tmp.path().join("bin/files"));
         assert_eq!(files.args, ["--root", "."]);
         assert_eq!(
-            cfg.file.mcp_servers["git_2"].command.program,
+            match &cfg.file.mcp_servers["git_2"].transport {
+                lh_config::layer::McpTransport::Stdio(command) => &command.program,
+                _ => panic!("stdio fixture"),
+            },
             Path::new("git-mcp")
         );
         assert_eq!(cfg.profile.mcp.len(), 1);

@@ -185,6 +185,10 @@ in the prompt to edit.
 mcp_servers:
   github:
     command: [npx, -y, "@modelcontextprotocol/server-github"]
+  remote:
+    url: https://mcp.example/rpc
+    dialect: current
+    headers: {Authorization: "Bearer YOUR_TOKEN"}
 profiles:
   claude:
     mcp: [github, "files read_*"]
@@ -197,6 +201,17 @@ an `mcp` request that names no `timeout`, or of `lh mcp tools`' listing, in seco
 1 to 1800; without it, the profile's `command_timeout_s` decides. A server whose
 call times out is stopped and started again on the next call, so a tool may be
 interrupted.
+Use exactly one of `command` (stdio) or `url` (Streamable HTTP). HTTP uses
+2026-07-28 with `dialect: current`, or the initialize family with `dialect: legacy`.
+Without `dialect`, discovery tries current once, then legacy only on explicit
+incompatibility, before any tool. Static `headers` are private credentials or
+metadata; configuration views redact their values. HTTPS is required except for
+literal loopback HTTP, unless `allow_http: true` explicitly permits plaintext.
+Headers cannot override framing or protocol fields. HTTP never follows redirects,
+reconnects a stream, or replays a dispatched call. A lost response means the remote
+outcome is unknown. A 401 says `sign in`; OAuth and login are not implemented yet.
+Remote servers run through the daemon or `lh mcp tools`, not the legacy runtime.
+
 A tool pattern is a tool name of 1 to 128 of `A-Z a-z 0-9 _ . -`, or a start
 ending in `*`.
 

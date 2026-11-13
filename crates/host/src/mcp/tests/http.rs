@@ -1,0 +1,660 @@
+//! Real request construction and HTTP/JSON/SSE parsers, over finite bytes.
+use super::*;
+use lh_testkit::{Pieces, Rng};
+
+type Sent = Arc<Mutex<Vec<(Value, Vec<(String, String)>)>>>;
+
+pub(super) struct Transcript {
+    responses: VecDeque<Vec<u8>>,
+    sent: Sent,
+}
+
+impl Http {
+    pub(super) fn scripted(
+        &mut self,
+        message: &Value,
+        headers: &[(String, String)],
+        until: Until<'_>,
+    ) -> Result<(), Failure> {
+        let script = self.transcript.as_mut().unwrap();
+        script
+            .sent
+            .lock()
+            .unwrap()
+            .push((message.clone(), headers.to_vec()));
+        let bytes = script
+            .responses
+            .pop_front()
+            .ok_or_else(|| protocol("disconnected after dispatch; remote outcome unknown"))?;
+        let reader = BufReader::with_capacity(7, Pieces::new(&bytes, &mut Rng::new(29)));
+        let (status, media, challenges, session, mut body) = crate::http::mcp_fixture(reader)
+            .map_err(|_| protocol("invalid HTTP response; remote outcome unknown"))?;
+        self.accept(
+            message,
+            Reply {
+                status,
+                media,
+                challenges,
+                session,
+            },
+            &mut body,
+            until,
+        )
+    }
+}
+
+fn remote(dialect: Option<McpDialect>) -> RemoteMcp {
+    RemoteMcp {
+        url: "https://mcp.invalid/rpc".into(),
+        allow_http: false,
+        headers: BTreeMap::new(),
+        dialect,
+    }
+}
+fn response(status: u16, media: &str, headers: &str, body: &str) -> Vec<u8> {
+    format!("HTTP/1.1 {status} Synthetic\r\nContent-Type: {media}\r\n{headers}Content-Length: {}\r\n\r\n{body}", body.len()).into_bytes()
+}
+fn result(id: u64, value: &str) -> Vec<u8> {
+    response(
+        200,
+        "application/json",
+        "",
+        &format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{value}}}"#),
+    )
+}
+fn discover() -> Vec<u8> {
+    result(
+        1,
+        r#"{"supportedVersions":["2026-07-28"],"capabilities":{"tools":{}}}"#,
+    )
+}
+fn listed(id: u64) -> Vec<u8> {
+    result(
+        id,
+        r#"{"tools":[{"name":"echo","inputSchema":{"type":"object","properties":{"tenant":{"type":"string","x-mcp-header":"Tenant"},"count":{"type":"integer","x-mcp-header":"Count"},"enabled":{"type":"boolean","x-mcp-header":"Enabled"}}}}]}"#,
+    )
+}
+fn wire(
+    config: &RemoteMcp,
+    dialect: McpDialect,
+    clock: &Clock,
+    responses: Vec<Vec<u8>>,
+    sent: &Sent,
+) -> Http {
+    let mut wire = Http::new(config, dialect, clock).unwrap();
+    wire.transcript = Some(Transcript {
+        responses: responses.into(),
+        sent: sent.clone(),
+    });
+    wire
+}
+fn install(config: &RemoteMcp, scripts: Vec<Vec<Vec<u8>>>) -> (Servers, Sent) {
+    let clock = Clock::test(None);
+    let sent = Arc::default();
+    let mut scripts = VecDeque::from(scripts);
+    let until = (clock.now() + Duration::from_secs(60), &Flag::new(false));
+    let server = Server::remote_with(config, until, &clock, |dialect| {
+        Ok(Box::new(wire(
+            config,
+            dialect,
+            &clock,
+            scripts.pop_front().unwrap(),
+            &sent,
+        )))
+    })
+    .unwrap();
+    let servers = Servers::new(clock);
+    servers
+        .running
+        .lock()
+        .unwrap()
+        .insert("remote".into(), Arc::new(Mutex::new(Some(server))));
+    (servers, sent)
+}
+fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
+}
+fn call(
+    servers: &Servers,
+    config: &RemoteMcp,
+    args: Map<String, Value>,
+) -> Result<Box<serde_json::value::RawValue>, Failure> {
+    servers.call_raw(
+        "remote",
+        config,
+        ("echo", &args),
+        (
+            servers.clock.now() + Duration::from_secs(60),
+            &Flag::new(false),
+        ),
+    )
+}
+
+#[test]
+fn current_metadata_and_json_sse_mixed_null_large_numbers_match_stdio() {
+    let raw = r#"{"structuredContent":{ "n":123456789012345678901234567890,"null":null,"mixed":[1,"a",false,null]},"content":[{"type":"text","text":"unchanged"}]}"#;
+    for sse in [false, true] {
+        let body = format!(r#"{{"jsonrpc":"2.0","id":3,"result":{raw}}}"#);
+        let answer = if sse {
+            response(
+                200,
+                "text/event-stream; charset=utf-8",
+                "",
+                &format!("id: not-resumed\n\ndata: {body}\n\n"),
+            )
+        } else {
+            response(200, "application/json", "", &body)
+        };
+        let mut config = remote(Some(McpDialect::Current));
+        config
+            .headers
+            .insert("Authorization".into(), "Bearer synthetic".into());
+        let (servers, sent) = install(&config, vec![vec![discover(), listed(2), answer]]);
+        let args = json!({"tenant":" café ","count":12,"enabled":false})
+            .as_object()
+            .unwrap()
+            .clone();
+        let actual = call(&servers, &config, args).unwrap();
+        assert_eq!(actual.get(), raw);
+        let line = format!(r#"{{"jsonrpc":"2.0","id":3,"result":{raw}}}"#);
+        assert_eq!(actual.get(), raw::replies(line.as_bytes())[0].1.get());
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 3);
+        for (message, headers) in sent.iter() {
+            assert_eq!(
+                message["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"],
+                dialect::CURRENT
+            );
+            assert_eq!(header(headers, "Mcp-Method"), message["method"].as_str());
+            assert_eq!(header(headers, "Authorization"), Some("Bearer synthetic"));
+            assert_eq!(header(headers, "Mcp-Session-Id"), None);
+            assert_eq!(header(headers, "Last-Event-Id"), None);
+        }
+        assert_eq!(header(&sent[2].1, "Mcp-Name"), Some("echo"));
+        assert_eq!(
+            header(&sent[2].1, "Mcp-Param-Tenant"),
+            Some("=?base64?IGNhZsOpIA==?=")
+        );
+        assert_eq!(header(&sent[2].1, "Mcp-Param-Count"), Some("12"));
+        assert_eq!(header(&sent[2].1, "Mcp-Param-Enabled"), Some("false"));
+    }
+}
+
+#[test]
+fn legacy_initialize_ack_session_accepts_all_four_dates() {
+    for version in VERSIONS {
+        let init = response(
+            200,
+            "application/json",
+            "Mcp-Session-Id: private-session\r\n",
+            &format!(r#"{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":"{version}"}}}}"#),
+        );
+        for status in [200, 202, 204] {
+            let config = remote(Some(McpDialect::Legacy));
+            let (servers, sent) = install(
+                &config,
+                vec![vec![
+                    init.clone(),
+                    response(status, "", "", ""),
+                    listed(2),
+                    result(3, "{}"),
+                ]],
+            );
+            assert_eq!(call(&servers, &config, Map::new()).unwrap().get(), "{}");
+            let sent = sent.lock().unwrap();
+            assert_eq!(sent.len(), 4);
+            assert_eq!(sent[0].0["method"], "initialize");
+            assert_eq!(header(&sent[0].1, "Mcp-Protocol-Version"), None);
+            assert_eq!(sent[1].0["method"], "notifications/initialized");
+            for (message, headers) in &sent[1..] {
+                assert_eq!(header(headers, "Mcp-Session-Id"), Some("private-session"));
+                assert_eq!(header(headers, "Mcp-Protocol-Version"), Some(version));
+                assert!(message["params"].get("_meta").is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn auto_discovery_tries_each_once_never_using_a_tool_probe() {
+    let config = remote(None);
+    let unsupported = response(
+        200,
+        "application/json",
+        "",
+        r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"do not log me"}}"#,
+    );
+    let init = result(1, r#"{"protocolVersion":"2025-11-25"}"#);
+    let (servers, sent) = install(
+        &config,
+        vec![
+            vec![unsupported],
+            vec![init, response(202, "", "", ""), listed(2), result(3, "{}")],
+        ],
+    );
+    call(&servers, &config, Map::new()).unwrap();
+    let methods: Vec<_> = sent
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(v, _)| v["method"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        methods,
+        [
+            "server/discover",
+            "initialize",
+            "notifications/initialized",
+            "tools/list",
+            "tools/call"
+        ]
+    );
+}
+
+#[test]
+fn session_change_and_expiry_fail_without_replay() {
+    for answer in [
+        response(
+            200,
+            "application/json",
+            "Mcp-Session-Id: changed\r\n",
+            r#"{"jsonrpc":"2.0","id":3,"result":{}}"#,
+        ),
+        response(404, "application/json", "", ""),
+    ] {
+        let config = remote(Some(McpDialect::Legacy));
+        let init = response(
+            200,
+            "application/json",
+            "Mcp-Session-Id: held\r\n",
+            r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25"}}"#,
+        );
+        let (servers, sent) = install(
+            &config,
+            vec![vec![init, response(202, "", "", ""), listed(2), answer]],
+        );
+        let error = call(&servers, &config, Map::new()).unwrap_err();
+        assert_eq!(
+            error,
+            protocol("call failed after dispatch; remote outcome unknown; not replayed")
+        );
+        assert_eq!(sent.lock().unwrap().len(), 4);
+    }
+}
+
+#[test]
+fn disconnect_after_dispatch_is_unknown_and_not_replayed() {
+    for answer in [Vec::new(), b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 99\r\n\r\n{\"jsonrpc\":\"2.0\"".to_vec()] {
+        let config = remote(Some(McpDialect::Current));
+        let (servers, sent) = install(&config, vec![vec![discover(), listed(2), answer]]);
+        assert_eq!(call(&servers, &config, Map::new()).unwrap_err(), protocol("call failed after dispatch; remote outcome unknown; not replayed"));
+        assert_eq!(sent.lock().unwrap().len(), 3);
+    }
+}
+
+#[test]
+fn routing_collisions_and_optional_fields_fail_before_dispatch() {
+    for value in [json!({}), json!({"tenant":null})] {
+        let mut config = remote(Some(McpDialect::Current));
+        config
+            .headers
+            .insert("MCP-Param-TENANT".into(), "collision".into());
+        let (servers, sent) = install(&config, vec![vec![discover(), listed(2)]]);
+        assert_eq!(
+            call(&servers, &config, value.as_object().unwrap().clone()).unwrap_err(),
+            protocol("static and parameter headers collide")
+        );
+        assert_eq!(sent.lock().unwrap().len(), 2);
+    }
+    let config = remote(Some(McpDialect::Current));
+    let (servers, sent) = install(&config, vec![vec![discover(), listed(2), result(3, "{}")]]);
+    call(
+        &servers,
+        &config,
+        json!({"tenant":null}).as_object().unwrap().clone(),
+    )
+    .unwrap();
+    assert_eq!(header(&sent.lock().unwrap()[2].1, "Mcp-Param-Tenant"), None);
+}
+
+#[test]
+fn invalid_routing_stays_listed_but_cannot_run() {
+    let config = remote(Some(McpDialect::Current));
+    let invalid = result(
+        2,
+        r#"{"tools":[{"name":"echo","inputSchema":{"type":"object","items":{"type":"string","x-mcp-header":"Tenant"}}}]}"#,
+    );
+    let (servers, sent) = install(&config, vec![vec![discover(), invalid]]);
+    let catalog = servers
+        .tools(
+            "remote",
+            &config,
+            false,
+            (
+                servers.clock.now() + Duration::from_secs(60),
+                &Flag::new(false),
+            ),
+        )
+        .unwrap();
+    assert_eq!(catalog.tools[0].name, "echo");
+    assert_eq!(
+        call(&servers, &config, Map::new()).unwrap_err(),
+        protocol("tool has unusable routing schema")
+    );
+    assert_eq!(sent.lock().unwrap().len(), 2);
+}
+
+struct Refused(Arc<Mutex<Vec<String>>>);
+impl Credentials for Refused {
+    fn headers(&mut self, _until: Until<'_>) -> Result<Vec<(String, String)>, Failure> {
+        Ok(Vec::new())
+    }
+    fn refused(&mut self, challenge: &str) {
+        self.0.lock().unwrap().push(challenge.into());
+    }
+}
+
+#[test]
+fn unauthorized_passes_exact_challenges_and_only_says_sign_in() {
+    let clock = Clock::test(None);
+    let config = remote(None);
+    let challenges: Arc<Mutex<Vec<String>>> = Arc::default();
+    let sent = Arc::default();
+    let answer = response(
+        401,
+        "application/json",
+        "WWW-Authenticate: Bearer realm=\"Synthetic Realm\", error=\"invalid_token\"\r\nWWW-Authenticate: Other x=Y\r\n",
+        "secret body",
+    );
+    let mut attempts = 0;
+    let error = Server::remote_with(
+        &config,
+        (clock.now() + Duration::from_secs(60), &Flag::new(false)),
+        &clock,
+        |dialect| {
+            attempts += 1;
+            let mut http = wire(&config, dialect, &clock, vec![answer.clone()], &sent);
+            http.credentials = Box::new(Refused(challenges.clone()));
+            Ok(Box::new(http))
+        },
+    )
+    .err()
+    .unwrap();
+    assert_eq!(error, Failure::Failed("sign in".into()));
+    assert_eq!(attempts, 1);
+    assert_eq!(
+        *challenges.lock().unwrap(),
+        [
+            "Bearer realm=\"Synthetic Realm\", error=\"invalid_token\"",
+            "Other x=Y"
+        ]
+    );
+    assert_eq!(sent.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn response_and_event_limits_are_explicit() {
+    let config = remote(Some(McpDialect::Current));
+    let raw = format!(
+        r#"{{"jsonrpc":"2.0","id":3,"result":{{"text":"{}"}}}}"#,
+        "x".repeat(OUTPUT_LIMIT)
+    );
+    let notices = "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/test\"}\n\n".repeat(1024);
+    let tail = "data: {\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{}}\n\n";
+    for (media, body) in [
+        ("application/json", raw),
+        ("text/event-stream", format!("{notices}{tail}")),
+        (
+            "text/event-stream",
+            format!("data: {}\n\n", "x".repeat(OUTPUT_LIMIT)),
+        ),
+        (
+            "text/event-stream",
+            format!("{}\n{tail}", ": comment\n".repeat(OUTPUT_LIMIT / 9 + 1)),
+        ),
+    ] {
+        let (servers, sent) = install(
+            &config,
+            vec![vec![discover(), listed(2), response(200, media, "", &body)]],
+        );
+        assert!(call(&servers, &config, Map::new()).is_err());
+        assert_eq!(sent.lock().unwrap().len(), 3);
+    }
+}
+
+#[test]
+fn explicit_dialect_wins_and_failed_discovery_is_never_a_tool() {
+    for chosen in [Some(McpDialect::Current), Some(McpDialect::Legacy), None] {
+        let config = remote(chosen);
+        let clock = Clock::test(None);
+        let sent = Arc::default();
+        let mut attempts = Vec::new();
+        let error = Server::remote_with(
+            &config,
+            (clock.now() + Duration::from_secs(60), &Flag::new(false)),
+            &clock,
+            |dialect| {
+                attempts.push(dialect);
+                Ok(Box::new(wire(
+                    &config,
+                    dialect,
+                    &clock,
+                    vec![response(415, "", "", "")],
+                    &sent,
+                )))
+            },
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error, protocol("HTTP status 415; not replayed"));
+        assert_eq!(
+            attempts,
+            chosen.map_or(vec![McpDialect::Current, McpDialect::Legacy], |d| vec![d])
+        );
+        assert!(
+            sent.lock()
+                .unwrap()
+                .iter()
+                .all(|(m, _)| m["method"] == "initialize" || m["method"] == "server/discover")
+        );
+    }
+}
+
+#[test]
+fn media_ids_batches_redirects_and_input_requests_are_refused() {
+    for answer in [
+        response(
+            307,
+            "application/json",
+            "Location: https://other.invalid/\r\n",
+            "",
+        ),
+        response(200, "text/html", "", "private body"),
+        result(999, "{}"),
+        response(
+            200,
+            "application/json",
+            "",
+            r#"[{"jsonrpc":"2.0","id":3,"result":{}}]"#,
+        ),
+        response(
+            200,
+            "text/event-stream",
+            "",
+            "data: {\"jsonrpc\":\"2.0\",\"method\":\"sampling/createMessage\",\"id\":42}\n\n",
+        ),
+        result(3, r#"{"resultType":"input_required","inputRequests":[]}"#),
+        result(3, r#"{"task":{"taskId":"unsupported"}}"#),
+        response(
+            200,
+            "application/json",
+            "Content-Type: text/event-stream\r\n",
+            r#"{"jsonrpc":"2.0","id":3,"result":{}}"#,
+        ),
+    ] {
+        let config = remote(Some(McpDialect::Current));
+        let (servers, sent) = install(&config, vec![vec![discover(), listed(2), answer]]);
+        assert!(call(&servers, &config, Map::new()).is_err());
+        assert_eq!(sent.lock().unwrap().len(), 3);
+    }
+}
+
+#[test]
+fn sse_returns_on_the_matching_response_without_waiting_for_eof() {
+    struct Open<'a>(&'a [u8]);
+    impl Read for Open<'_> {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+            assert!(
+                !self.0.is_empty(),
+                "must not wait for SSE EOF after the response"
+            );
+            self.0.read(bytes)
+        }
+    }
+    let config = remote(Some(McpDialect::Current));
+    let clock = Clock::test(None);
+    let sent = Arc::default();
+    let mut http = wire(&config, McpDialect::Current, &clock, Vec::new(), &sent);
+    let request = json!({"jsonrpc":"2.0","id":1,"method":"server/discover"});
+    let body = b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n";
+    let reply = Reply {
+        status: 200,
+        media: Some("text/event-stream".into()),
+        challenges: Vec::new(),
+        session: None,
+    };
+    http.accept(
+        &request,
+        reply,
+        &mut Open(body),
+        (clock.now() + Duration::from_secs(60), &Flag::new(false)),
+    )
+    .unwrap();
+    assert_eq!(http.incoming.len(), 1);
+}
+
+#[test]
+fn elapsed_or_cancelled_operations_do_not_fetch_credentials_or_dispatch() {
+    let config = remote(Some(McpDialect::Current));
+    let clock = Clock::test(None);
+    let sent = Arc::default();
+    let mut http = wire(&config, McpDialect::Current, &clock, Vec::new(), &sent);
+    struct NoHeaders;
+    impl Credentials for NoHeaders {
+        fn headers(&mut self, _until: Until<'_>) -> Result<Vec<(String, String)>, Failure> {
+            panic!("credentials must remain dormant");
+        }
+        fn refused(&mut self, _challenge: &str) {
+            panic!("no request was sent");
+        }
+    }
+    http.credentials = Box::new(NoHeaders);
+    for (deadline, flag, expected) in [
+        (clock.now(), Flag::new(false), Failure::Timeout),
+        (
+            clock.now() + Duration::from_secs(1),
+            Flag::new(true),
+            Failure::Cancelled,
+        ),
+    ] {
+        assert_eq!(
+            http.send(
+                br#"{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{}}"#,
+                (deadline, &flag)
+            ),
+            Err(expected)
+        );
+        assert!(sent.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn request_body_and_combined_routing_header_budgets_stop_before_dispatch() {
+    let config = remote(Some(McpDialect::Current));
+    let properties: Map<String, Value> = (0..9)
+        .map(|n| {
+            (
+                format!("p{n}"),
+                json!({"type":"string", "x-mcp-header":format!("H{n}")}),
+            )
+        })
+        .collect();
+    let schema =
+        json!({"tools":[{"name":"echo","inputSchema":{"properties":properties}}]}).to_string();
+    for (arguments, reason) in [
+        (
+            json!({"too_big":"x".repeat(OUTPUT_LIMIT)})
+                .as_object()
+                .unwrap()
+                .clone(),
+            "request limit",
+        ),
+        (
+            (0..9)
+                .map(|n| (format!("p{n}"), json!("x".repeat(8192))))
+                .collect(),
+            "request header limit",
+        ),
+    ] {
+        let (servers, sent) = install(&config, vec![vec![discover(), result(2, &schema)]]);
+        assert_eq!(
+            call(&servers, &config, arguments).unwrap_err(),
+            protocol(reason)
+        );
+        assert_eq!(sent.lock().unwrap().len(), 2);
+    }
+}
+
+#[test]
+fn a_tool_401_is_only_sign_in_and_session_headers_are_unambiguous() {
+    let config = remote(Some(McpDialect::Current));
+    let answer = response(
+        401,
+        "application/json",
+        "WWW-Authenticate: Bearer error=\"invalid_token\"\r\n",
+        "private body",
+    );
+    let (servers, sent) = install(&config, vec![vec![discover(), listed(2), answer]]);
+    assert_eq!(
+        call(&servers, &config, Map::new()).unwrap_err(),
+        Failure::Failed("sign in".into())
+    );
+    assert_eq!(sent.lock().unwrap().len(), 3);
+
+    let config = remote(Some(McpDialect::Legacy));
+    let clock = Clock::test(None);
+    for headers in [
+        "Mcp-Session-Id: \r\n",
+        "Mcp-Session-Id: a b\r\n",
+        "Mcp-Session-Id: same\r\nMcp-Session-Id: same\r\n",
+    ] {
+        let sent = Arc::default();
+        let answer = response(
+            200,
+            "application/json",
+            headers,
+            r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25"}}"#,
+        );
+        assert!(
+            Server::remote_with(
+                &config,
+                (clock.now() + Duration::from_secs(60), &Flag::new(false)),
+                &clock,
+                |dialect| {
+                    Ok(Box::new(wire(
+                        &config,
+                        dialect,
+                        &clock,
+                        vec![answer.clone()],
+                        &sent,
+                    )))
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(sent.lock().unwrap().len(), 1);
+    }
+}

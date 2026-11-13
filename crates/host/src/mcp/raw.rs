@@ -4,24 +4,20 @@ use serde_json::value::RawValue;
 
 impl Servers {
     /// Calls a tool without reserializing any bytes of its result.
-    pub fn call_raw(
+    pub fn call_raw<'a>(
         &self,
         name: &str,
-        launch: &Launch,
+        launch: impl Into<Target<'a>>,
         (tool, arguments): (&str, &Map<String, Value>),
-        until: (Instant, &Flag),
+        until: Until<'_>,
     ) -> Result<Box<RawValue>, Failure> {
-        let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
-        let server = self.ready(&mut running, name, launch, until)?;
-        server.request(
-            "tools/call",
-            json!({"name":tool,"arguments":arguments}),
-            until,
-        )?;
-        server
-            .raw_reply
-            .take()
-            .ok_or_else(|| Failure::Failed("it sent no result".into()))
+        self.with(name, launch, until, |server| {
+            server.tool_request(tool, arguments, until)?;
+            server
+                .raw_reply
+                .take()
+                .ok_or_else(|| Failure::Failed("it sent no result".into()))
+        })
     }
 }
 

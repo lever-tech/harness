@@ -121,6 +121,9 @@ fn perform(
     let config = &settings.config;
     let args = &call.arguments;
     let server = args.server.as_str();
+    if !grant.shows(server, args.tool.as_deref()) {
+        return Err(refused(format!("unknown server {server:?}")));
+    }
     let configured = config
         .file
         .mcp_servers
@@ -137,17 +140,26 @@ fn perform(
     let started = settings.clock.moment();
     let deadline = settings.clock.now() + Duration::from_secs(u64::from(timeout));
     let dir = Directory::open(&settings.directory)?;
-    let launch = Launch {
-        program: &configured.command.program,
-        args: &configured.command.args,
-        environment: config.variables.as_slice().to_vec(),
-        directory: config.path.parent(),
-        logs: Some(&dir),
+    let launch = match &configured.transport {
+        lh_config::layer::McpTransport::Stdio(command) => Some(Launch {
+            program: &command.program,
+            args: &command.args,
+            environment: config.variables.as_slice().to_vec(),
+            directory: config.path.parent(),
+            logs: Some(&dir),
+        }),
+        lh_config::layer::McpTransport::Http(_) => None,
+    };
+    let target = match (&launch, &configured.transport) {
+        (Some(launch), _) => mcp::Target::Stdio(launch),
+        (_, lh_config::layer::McpTransport::Http(remote)) => mcp::Target::Http(remote),
+        _ => unreachable!("transport and launch agree"),
     };
     let until = (deadline, flag);
-    let tools = |fresh| settings.servers.tools(server, &launch, fresh, until);
+    let tools = |fresh| settings.servers.tools(server, target, fresh, until);
+    let catalog = args.tool.as_ref().map(|_| tools(false));
     if let Some(tool) = &args.tool
-        && let Ok(catalog) = tools(false)
+        && let Some(Ok(catalog)) = &catalog
         && catalog.dropped == 0
         && !catalog.tools.iter().any(|listed| listed.name == *tool)
     {
@@ -171,19 +183,50 @@ fn perform(
         timeout,
         started,
     )?;
-    let given = match (&args.tool, &arguments) {
-        (None, _) => tools(true).map(|catalog| (mcp::listing(visible(grant, server, &catalog), catalog.dropped), false)),
-        (Some(tool), None) => tools(false).map(|catalog| {
-            match visible(grant, server, &catalog).find(|listed| listed.name == *tool) {
-                Some(tool) => (mcp::describe(tool), false),
-                None if catalog.dropped == 0 => (format!("server {server:?} no longer lists tool {tool:?}\n"), true),
-                None => (format!("server {server:?} lists more tools than lh keeps ({} left out), so tool {tool:?} has no description here; call it with arguments\n", catalog.dropped), true),
-            }
+    let given = match (catalog, &args.tool, &arguments) {
+        (Some(Err(error)), _, _)
+            if matches!(
+                configured.transport,
+                lh_config::layer::McpTransport::Http(_)
+            ) || arguments.is_none() =>
+        {
+            Err(error)
+        }
+        (_, None, _) => tools(true).map(|catalog| {
+            (
+                mcp::listing(visible(grant, server, &catalog), catalog.dropped),
+                false,
+            )
         }),
-        (Some(tool), Some(arguments)) => match settings.servers.call_raw(server, &launch, (tool, arguments), until) {
-            Ok(raw) => return values::finish(settings, &objects, call, number, started, &raw),
-            Err(error) => Err(error),
-        },
+        (Some(Ok(catalog)), Some(tool), None) => {
+            let described = match visible(grant, server, &catalog)
+                .find(|listed| listed.name == *tool)
+            {
+                Some(tool) => (mcp::describe(tool), false),
+                None if catalog.dropped == 0 => (
+                    format!("server {server:?} no longer lists tool {tool:?}\n"),
+                    true,
+                ),
+                None => (
+                    format!(
+                        "server {server:?} lists more tools than lh keeps ({} left out), so tool {tool:?} has no description here; call it with arguments\n",
+                        catalog.dropped
+                    ),
+                    true,
+                ),
+            };
+            Ok(described)
+        }
+        (_, Some(tool), Some(arguments)) => {
+            match settings
+                .servers
+                .call_raw(server, target, (tool, arguments), until)
+            {
+                Ok(raw) => return values::finish(settings, &objects, call, number, started, &raw),
+                Err(error) => Err(error),
+            }
+        }
+        _ => unreachable!("a tool has a catalog result"),
     };
     let bytes = match &given {
         Ok((text, _)) => text.as_bytes(),

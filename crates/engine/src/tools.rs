@@ -197,11 +197,14 @@ impl Engine {
                 {
                     return Err(no_tool(&args.server, tool));
                 }
+                let lh_config::layer::McpTransport::Stdio(command) = &server.transport else {
+                    return Err("remote MCP requires the daemon runtime".into());
+                };
                 Ok(Checked::Mcp(McpCall {
                     tool_call_id: call.id.clone(),
                     server: args.server,
-                    program: server.command.program.clone(),
-                    args: server.command.args.clone(),
+                    program: command.program.clone(),
+                    args: command.args.clone(),
                     tool: args.tool,
                     arguments: args.arguments,
                     load: args.load,
