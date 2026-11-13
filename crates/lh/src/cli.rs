@@ -206,7 +206,9 @@ impl<'a> Invocation<'a> {
             }
         }
         if let Some(id) = self.get("session")
-            && (!lh_host::session::id::valid_id(id) || id.starts_with("~/"))
+            && (id.len() > 128
+                || !lh_host::session::id::valid_id(id.strip_suffix('/').unwrap_or(id))
+                || id.starts_with("~/"))
         {
             return Err(invalid(&format!("--session {id}"), Some(self.spec)));
         }

@@ -76,9 +76,17 @@ fn exact_ids_win_over_longer_ids_and_child_ids() {
 
 #[test]
 fn unique_beginnings_resolve_roots_and_quiet_children_at_the_same_depth() {
-    let provider = Peer::start(vec![response(&chat(None)), response(&chat(None))]);
+    let provider = Peer::start(vec![
+        response(&chat(None)),
+        response(&chat(None)),
+        response(&chat(None)),
+    ]);
     let (root, mut owner, connection) = inventory(&provider, &["alpha001", "alpha001/review"]);
-    for (prefix, full) in [("alph", "alpha001"), ("alpha001/rev", "alpha001/review")] {
+    for (prefix, full) in [
+        ("alph", "alpha001"),
+        ("alpha001/rev", "alpha001/review"),
+        ("alpha001/", "alpha001/review"),
+    ] {
         let output = run(root.path(), prefix);
         lh_testkit::succeeded(&output);
         let printed = String::from_utf8(output.stdout).unwrap();
@@ -89,30 +97,32 @@ fn unique_beginnings_resolve_roots_and_quiet_children_at_the_same_depth() {
     }
     drop(connection);
     owner.stop(libc::SIGTERM);
-    assert_eq!(provider.finish().len(), 2);
+    assert_eq!(provider.finish().len(), 3);
 }
 
 #[test]
 fn ambiguous_beginnings_list_at_most_eight_ids_in_roster_order() {
-    let provider = Peer::start(vec![]);
+    let provider = Peer::start(vec![response(&chat(None))]);
     let ids: Vec<_> = (0..10).rev().map(|index| format!("aa{index:02}")).collect();
     let refs: Vec<_> = ids.iter().map(String::as_str).collect();
     let (root, mut owner, connection) = inventory(&provider, &refs);
+    lh_testkit::succeeded(&run(root.path(), "aa09"));
+    ended(&connection, "aa09");
     let output = run(root.path(), "aa");
     assert!(!output.status.success());
     let error = String::from_utf8(output.stderr).unwrap();
     assert!(error.contains("SessionAmbiguous"), "{error}");
     assert!(
-        error.contains("aa00, aa01, aa02, aa03, aa04, aa05, aa06, aa07"),
+        error.contains("aa09, aa00, aa01, aa02, aa03, aa04, aa05, aa06"),
         "{error}"
     );
     assert!(
-        !error.contains("aa08") && !error.contains("aa09"),
+        !error.contains("aa07") && !error.contains("aa08"),
         "{error}"
     );
     drop(connection);
     owner.stop(libc::SIGTERM);
-    assert!(provider.finish().is_empty());
+    assert_eq!(provider.finish().len(), 1);
 }
 
 /// Waits for the owner to publish the settings change before starting a command.
@@ -130,6 +140,19 @@ fn name(connection: &mut Connection, id: &str, name: &str) {
             && briefs
                 .iter()
                 .any(|brief| brief.id == id && brief.name.as_deref() == Some(name))
+        {
+            return;
+        }
+    }
+}
+
+/// Waits until a finished turn is in the roster the next command will read.
+fn ended(connection: &Connection, id: &str) {
+    loop {
+        if let Down::Briefs { briefs } = daemon::next(connection)
+            && briefs
+                .iter()
+                .any(|brief| brief.id == id && brief.ended.is_some())
         {
             return;
         }
@@ -175,15 +198,7 @@ fn the_json_list_uses_attention_order_and_omits_quiet_children() {
     let provider = Peer::start(vec![response(&chat(None))]);
     let (root, mut owner, connection) = inventory(&provider, &["aaa001", "zzz001", "aaa001/quiet"]);
     lh_testkit::succeeded(&run(root.path(), "zzz001"));
-    loop {
-        if let Down::Briefs { briefs } = daemon::next(&connection)
-            && briefs
-                .iter()
-                .any(|brief| brief.id == "zzz001" && brief.ended.is_some())
-        {
-            break;
-        }
-    }
+    ended(&connection, "zzz001");
     let output = sessions(root.path(), &["--json"]);
     lh_testkit::succeeded(&output);
     let briefs: Vec<lh_session::roster::Brief> = output
