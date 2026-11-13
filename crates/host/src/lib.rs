@@ -30,6 +30,9 @@ pub mod file;
 // Mount entries shared by catalog discovery and user completion.
 pub mod mounts;
 
+// A session's values on disk, by digest.
+pub mod objects;
+
 // Image types and sizes, read from their structure.
 pub mod media;
 

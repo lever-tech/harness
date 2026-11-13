@@ -343,8 +343,12 @@ impl Call {
     pub fn store(&self) -> Option<String> {
         let value = json::strict(self.function.arguments.as_bytes()).ok()?;
         let name = value.get("store")?.as_str()?;
-        (named(name) && !number(name)).then(|| name.into())
+        store_named(name).then(|| name.into())
     }
+}
+/// A name `store` may bind: a plain name that is not a number.
+pub fn store_named(name: &str) -> bool {
+    named(name) && !number(name)
 }
 /// The longest name of a stored output.
 pub const NAME_LIMIT: usize = 64;
@@ -613,6 +617,18 @@ pub struct ToolResult {
     /// The cause of `limit` or `failed`, or why an `invalid` call cannot run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// When the call began, on the wall clock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_ms: Option<u64>,
+    /// The call's primary value, when it produced one (`docs/contract.md`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<crate::value::Ref>,
+    /// Its other values by name: `stderr`, a content block.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<crate::value::Part>,
+    /// The name `store` bound to `value`. A result without a value binds none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound: Option<String>,
 }
 fn is_zero(count: &usize) -> bool {
     *count == 0
@@ -628,7 +644,22 @@ impl ToolResult {
             elapsed_ms: None,
             artifact: None,
             error: None,
+            started_ms: None,
+            value: None,
+            parts: Vec::new(),
+            bound: None,
         }
+    }
+    /// Whether the values this result names may be recorded: each valid, and
+    /// a bound name only with a value to bind.
+    pub fn values_valid(&self) -> bool {
+        let value = self.value.as_ref().is_none_or(crate::value::Ref::valid);
+        let bound = match &self.bound {
+            Some(name) => self.value.is_some() && store_named(name),
+            None => true,
+        };
+
+        value && bound && crate::value::valid_parts(&self.parts)
     }
     pub fn skipped(reason: Skip) -> Self {
         Self {
