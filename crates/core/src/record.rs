@@ -105,8 +105,8 @@ pub struct McpRecord {
 }
 
 /// What a turn runs with and the request never carries: the session's name,
-/// the profile and explicit effort that answer, and the shell its commands
-/// run through once `/shell` changed it from the header's.
+/// the profile and explicit effort that answer, and an optional shell
+/// in place of the header's.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {

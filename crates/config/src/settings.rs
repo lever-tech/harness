@@ -31,8 +31,7 @@ pub const IDLE_TIMEOUT_S: u32 = 120;
 pub struct Profile {
     pub endpoint: String,
     pub id: String,
-    /// Model-specific metadata names the configured model, not a later
-    /// `--model` override of the effective request model.
+    /// The profile's model id, used to match configured cost rates.
     pub(crate) configured_model: String,
     pub wire: Wire,
     pub api_key_command: Option<String>,
@@ -191,8 +190,8 @@ pub struct Config {
     /// Listed profile short names, in written order.
     pub profiles: Vec<String>,
     pub profile: Profile,
-    /// The effort chosen over the profile's, if any: `/effort`, `--effort`,
-    /// or a session's settings. [`Config::reasoning_effort`] is the one sent.
+    /// The effort chosen over the profile's default, saved in session settings.
+    /// [`Config::reasoning_effort`] is the one sent.
     pub effort: Option<Effort>,
     pub prompts: Prompts,
     /// The configuration file, which an error names.

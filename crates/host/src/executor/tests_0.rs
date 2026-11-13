@@ -272,10 +272,7 @@ fn a_shell_the_system_lacks_fails_the_call_and_names_the_setting() {
     let (result, text) = missing.report((None, 1), 0, None);
     assert_eq!(result.status, Status::Failed);
     assert!(text.contains("/nonexistent/bash"), "{text}");
-    assert!(
-        text.contains("the session's shell; /shell changes it"),
-        "{text}"
-    );
+    assert!(text.contains("(the session's shell)"), "{text}");
     // A shell that is there runs, in `/` whatever lh's own directory.
     let there = run(&shell_call("/bin/sh"));
     assert_eq!(there.error, None);
