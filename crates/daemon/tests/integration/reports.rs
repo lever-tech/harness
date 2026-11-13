@@ -28,6 +28,7 @@ fn records() -> Vec<Record> {
     }
     let inputs = [
         Input::Prompt {
+            attended: false,
             grant: None,
             client: CLIENT.into(),
             key: 1,

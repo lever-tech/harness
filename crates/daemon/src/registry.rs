@@ -516,7 +516,7 @@ impl<H: Host> Registry<H> {
                     return Ok(());
                 }
                 Err(unsent) => {
-                    mail = unsent;
+                    mail = *unsent;
                     self.live.remove(id);
                 }
             }

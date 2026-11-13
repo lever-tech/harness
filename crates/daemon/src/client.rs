@@ -37,7 +37,7 @@ pub struct Connection {
 }
 
 /// Opens an attachment with a fresh prompt identity and checks the protocol version.
-pub fn open(path: &Path) -> Result<Connection> {
+pub fn open(path: &Path, attended: bool) -> Result<Connection> {
     let mut bytes = [0; 8];
     loop {
         file::fill(&mut bytes)?;
@@ -45,15 +45,15 @@ pub fn open(path: &Path) -> Result<Connection> {
             break;
         }
     }
-    open_as(path, &lh_core::digest::hex(&bytes))
+    open_as(path, &lh_core::digest::hex(&bytes), attended)
 }
 
 /// Reuses a logical prompt identity, for reconciling previously submitted keys.
-pub fn open_as(path: &Path, client: &str) -> Result<Connection> {
-    attach(path, client, WAIT)
+pub fn open_as(path: &Path, client: &str, attended: bool) -> Result<Connection> {
+    attach(path, client, attended, WAIT)
 }
 
-fn attach(path: &Path, client: &str, wait: Duration) -> Result<Connection> {
+fn attach(path: &Path, client: &str, attended: bool, wait: Duration) -> Result<Connection> {
     let until = Instant::now()
         .checked_add(wait)
         .ok_or(Error::new("InvalidStartupWait"))?;
@@ -83,6 +83,7 @@ fn attach(path: &Path, client: &str, wait: Duration) -> Result<Connection> {
     let mut input = BufReader::new(writer.try_clone()?);
     writer.write_all(&encode(
         &Up::Hello {
+            attended,
             version: VERSION,
             client: client.into(),
         },
@@ -205,6 +206,8 @@ pub struct Launch {
     pub program: std::path::PathBuf,
     pub config: Option<std::path::PathBuf>,
     pub wait: Duration,
+    /// Whether a person is at this connection.
+    pub attended: bool,
 }
 
 impl Launch {
@@ -214,6 +217,7 @@ impl Launch {
             program: std::env::current_exe()?,
             config: None,
             wait: WAIT,
+            attended: false,
         })
     }
 }

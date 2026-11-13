@@ -296,7 +296,6 @@ fn a_new_session_is_made_where_the_client_stands_and_shown_once_made() {
             profile: "sol".into(),
             directory: "/work".into(),
             auto: false,
-            attended: true,
         })]
     );
 

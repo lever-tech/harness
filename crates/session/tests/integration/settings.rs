@@ -287,7 +287,9 @@ fn invalid_idle_settings_and_frames_never_append_a_partial_transaction() {
 
 #[test]
 fn an_idle_profile_installs_resolved_frame_and_policy_together() {
-    let mut session = Session::new(auto());
+    let mut initial = auto();
+    initial.grant.tree.attended = false;
+    let mut session = Session::new(initial);
     let mut frame = session.machine.state().frame().unwrap().clone();
     frame.model = "other-model".into();
     let mut config = config(serde_json::json!({}));

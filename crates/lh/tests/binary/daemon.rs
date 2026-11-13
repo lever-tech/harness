@@ -102,7 +102,7 @@ fn ready(state: &Path) -> Connection {
     let path = state.join("daemon.sock");
     loop {
         let watch = Watch::paths(&[path.clone(), state.join("daemon.log")]).unwrap();
-        if let Ok(connection) = client::open(&path) {
+        if let Ok(connection) = client::open(&path, false) {
             return connection;
         }
         if !watch.valid() {
@@ -139,14 +139,13 @@ pub(super) fn next(connection: &Connection) -> Down {
     message
 }
 
-pub(super) fn create(connection: &mut Connection, auto: bool, attended: bool) -> String {
+pub(super) fn create(connection: &mut Connection, auto: bool) -> String {
     connection
         .send(&Up::Create {
             tag: 1,
             profile: "fixture".into(),
             directory: String::new(),
             auto,
-            attended,
         })
         .unwrap();
     let session = loop {
@@ -238,11 +237,11 @@ fn detach_mid_turn_then_head_and_pages_join_the_done_window() {
     });
     settings(root.path(), &provider);
     let (mut owner, mut first) = Owner::start(root.path());
-    let session = create(&mut first, true, true);
+    let session = create(&mut first, true);
     prompt(&mut first, &session, 1);
     observed.recv_timeout(HANG).unwrap();
     drop(first);
-    let mut second = client::open(&owner.state.join("daemon.sock")).unwrap();
+    let mut second = client::open(&owner.state.join("daemon.sock"), false).unwrap();
     second
         .send(&Up::Subscribe {
             session: session.clone(),
@@ -326,8 +325,9 @@ fn attended_answer_runs_the_call_but_unattended_ends_the_turn() {
         response(&chat(Some(json!([call(0, "alone", "printf forbidden")])))),
     ]);
     settings(root.path(), &provider);
-    let (mut owner, mut connection) = Owner::start(root.path());
-    let session = create(&mut connection, false, true);
+    let (mut owner, unattended) = Owner::start(root.path());
+    let mut connection = client::open(&owner.state.join("daemon.sock"), true).unwrap();
+    let session = create(&mut connection, false);
     prompt(&mut connection, &session, 1);
     loop {
         if let Down::Event {
@@ -348,7 +348,9 @@ fn attended_answer_runs_the_call_but_unattended_ends_the_turn() {
         }
     }
     assert_eq!(done(&connection, &mut Mirror::new(4)), Outcome::Completed);
-    let alone = create(&mut connection, false, false);
+    drop(connection);
+    let mut connection = unattended;
+    let alone = create(&mut connection, false);
     prompt(&mut connection, &alone, 2);
     assert_eq!(
         done(&connection, &mut Mirror::new(4)),
@@ -373,8 +375,10 @@ fn reopened_root_keeps_the_saved_attended_tree() {
         response(&chat(None)),
     ]);
     settings(root.path(), &provider);
-    let (mut owner, mut connection) = Owner::start(root.path());
-    let session = create(&mut connection, false, true);
+    let (mut owner, connection) = Owner::start(root.path());
+    drop(connection);
+    let mut connection = client::open(&owner.state.join("daemon.sock"), true).unwrap();
+    let session = create(&mut connection, false);
     drop(connection);
     owner.stop(libc::SIGTERM);
     let (mut owner, mut connection) = Owner::start(root.path());
@@ -454,6 +458,7 @@ fn simultaneous_autostart_has_one_owner_and_two_live_connections() {
                         program: wrapper,
                         config: Some(config),
                         wait: HANG,
+                        attended: false,
                     },
                 )
                 .unwrap()
@@ -507,7 +512,7 @@ fn a_client_that_never_reads_cannot_delay_another_turn() {
     let provider = Peer::start(vec![response(&chat(None)), response(&chat(None))]);
     settings(root.path(), &provider);
     let (mut owner, mut connection) = Owner::start(root.path());
-    let session = create(&mut connection, true, false);
+    let session = create(&mut connection, true);
     connection
         .send(&Up::Prompt {
             session: session.clone(),
@@ -523,10 +528,11 @@ fn a_client_that_never_reads_cannot_delay_another_turn() {
         .iter()
         .position(|record| matches!(record, Record::Input(_)))
         .unwrap() as u64;
-    let other = create(&mut connection, true, false);
+    let other = create(&mut connection, true);
     let mut blocked = Client::connect(&owner.state.join("daemon.sock"), HANG).unwrap();
     blocked
         .send(&Up::Hello {
+            attended: false,
             version: VERSION,
             client: "1111111111111111".into(),
         })
@@ -573,7 +579,7 @@ fn termination_stops_a_live_turn_and_syncs_its_done_before_exit() {
     });
     settings(root.path(), &provider);
     let (mut owner, mut connection) = Owner::start(root.path());
-    let session = create(&mut connection, true, true);
+    let session = create(&mut connection, true);
     prompt(&mut connection, &session, 1);
     observed.recv_timeout(HANG).unwrap();
     owner.stop(libc::SIGTERM);
@@ -635,7 +641,7 @@ fn a_foreign_version_with_a_torn_tail_is_refused_without_changing_bytes() {
     let provider = Peer::start(vec![]);
     settings(root.path(), &provider);
     let (mut owner, mut connection) = Owner::start(root.path());
-    let session = create(&mut connection, true, false);
+    let session = create(&mut connection, true);
     drop(connection);
     owner.stop(libc::SIGTERM);
 
@@ -685,7 +691,7 @@ fn a_run_hangup_detaches_but_interrupt_and_terminate_cancel() {
         });
         settings(root.path(), &provider);
         let (mut owner, mut connection) = Owner::start(root.path());
-        let session = create(&mut connection, true, false);
+        let session = create(&mut connection, true);
         let mut run = crate::lh(root.path());
         run.args(["run", "--state-dir"])
             .arg(&owner.state)

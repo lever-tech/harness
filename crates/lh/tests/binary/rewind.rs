@@ -56,7 +56,7 @@ fn socket_rewind_restores_context_and_a_busy_rewind_is_refused_only_to_its_sende
     let root = tempdir();
     daemon::settings(root.path(), &provider);
     let (mut owner, mut first) = Owner::start(root.path());
-    let session = daemon::create(&mut first, false, true);
+    let session = daemon::create(&mut first, false);
     let before_second = turn(&mut first, &session, 1, "first-prompt");
     turn(&mut first, &session, 2, "second-prompt");
 
@@ -82,7 +82,7 @@ fn socket_rewind_restores_context_and_a_busy_rewind_is_refused_only_to_its_sende
         }
     }
 
-    let mut second = client::open(&owner.state.join("daemon.sock")).unwrap();
+    let mut second = client::open(&owner.state.join("daemon.sock"), false).unwrap();
     second
         .send(&Up::Subscribe {
             session: session.clone(),

@@ -99,6 +99,7 @@ impl Session {
     /// Starts a machine turn, with no approver and all calls allowed.
     fn prompt(&mut self) {
         self.deliver(Mail::Input(Input::Prompt {
+            attended: false,
             grant: None,
             client: "00000000000000aa".into(),
             key: 1,

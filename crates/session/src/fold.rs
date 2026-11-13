@@ -185,6 +185,13 @@ impl State {
         &self.glance.queue
     }
 
+    pub(crate) fn check_input(&self, input: &Accepted) -> Result<()> {
+        require(input.id == self.next_input())?;
+        require(valid_client(&input.client) && !self.taken(&input.client, input.key))?;
+        require(!input.text.is_empty() && input.text.len() <= PROMPT_LIMIT)?;
+        require(input.origin.valid() && self.queue().len() < PENDING_LIMIT)
+    }
+
     /// The number the next accepted prompt gets.
     pub fn next_input(&self) -> u64 {
         self.inputs + 1
@@ -321,10 +328,7 @@ impl State {
             }
 
             Record::Input(input) => {
-                require(input.id == self.next_input())?;
-                require(valid_client(&input.client) && !self.taken(&input.client, input.key))?;
-                require(!input.text.is_empty() && input.text.len() <= PROMPT_LIMIT)?;
-                require(input.origin.valid() && self.queue().len() < PENDING_LIMIT)?;
+                self.check_input(input)?;
 
                 self.inputs = input.id;
                 self.keys.insert(input.client.clone(), input.key);

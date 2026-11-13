@@ -70,7 +70,7 @@ fn sigterm_reaps_the_running_shell_commands_of_all_sessions() {
     let mut commands = Commands(Vec::new());
     let mut sessions = Vec::new();
     for n in 0..2 {
-        let session = create(&mut connection, true, false);
+        let session = create(&mut connection, true);
         prompt(&mut connection, &session, n + 1);
         let pid = started(&root.path().join(format!("pid-{n}")));
         commands.0.push(pid);

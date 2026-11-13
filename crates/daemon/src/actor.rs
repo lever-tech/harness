@@ -117,8 +117,8 @@ impl Handle {
     }
 
     /// The mail comes back when the session is gone.
-    pub fn mail(&self, mail: Mail) -> std::result::Result<(), Mail> {
-        self.0.send(mail).map_err(|unsent| unsent.0)
+    pub fn mail(&self, mail: Mail) -> std::result::Result<(), Box<Mail>> {
+        self.0.send(mail).map_err(|unsent| Box::new(unsent.0))
     }
 }
 

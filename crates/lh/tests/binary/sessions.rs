@@ -17,7 +17,7 @@ fn inventory(provider: &Peer, ids: &[&str]) -> (TempDir, Owner, Connection) {
     let root = tempdir();
     daemon::settings(root.path(), provider);
     let (mut owner, mut connection) = Owner::start(root.path());
-    let template = daemon::create(&mut connection, false, false);
+    let template = daemon::create(&mut connection, false);
     let path = owner.state.join("sessions").join(template);
     let log = fs::read(path.join("log.jsonl")).unwrap();
     drop(connection);

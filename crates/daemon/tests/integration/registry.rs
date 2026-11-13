@@ -280,6 +280,7 @@ fn a_send_makes_the_child_and_keys_its_prompt_by_the_parents_record() {
     let mail: Vec<_> = stage.registry.host().mail[&review].try_iter().collect();
     let [
         Mail::Input(Input::Prompt {
+            attended: false,
             grant: Some(_),
             client,
             key,

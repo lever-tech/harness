@@ -53,6 +53,7 @@ pub struct Connection {
     registry: Sender<Post>,
     output: Arc<Output>,
     client: Option<String>,
+    attended: bool,
     watching: Arc<AtomicBool>,
     subscriptions: BTreeMap<String, Arc<AtomicBool>>,
 }
@@ -67,6 +68,7 @@ impl Connection {
                 alive: AtomicBool::new(true),
             }),
             client: None,
+            attended: false,
             watching: Arc::new(AtomicBool::new(false)),
             subscriptions: BTreeMap::new(),
         }
@@ -81,7 +83,12 @@ impl Connection {
             return;
         }
         let Some(client) = self.client.clone() else {
-            if let Up::Hello { version, client } = up {
+            if let Up::Hello {
+                version,
+                client,
+                attended,
+            } = up
+            {
                 self.output.send(Down::Hello { version: VERSION });
                 let valid = client.len() == 16
                     && client
@@ -90,6 +97,7 @@ impl Connection {
                     && client != PARENT;
                 if version == VERSION && valid && !self.is_closed() {
                     self.client = Some(client);
+                    self.attended = attended;
                     return;
                 }
             }
@@ -113,7 +121,6 @@ impl Connection {
                 profile,
                 directory,
                 auto,
-                attended,
             } => {
                 let output = self.output.clone();
                 let reply = Sink::new(move |result: lh_core::error::Result<String>| {
@@ -127,7 +134,7 @@ impl Connection {
                 });
                 self.post(Post::Create {
                     id: None,
-                    tree: Some((auto, attended)),
+                    tree: Some((auto, self.attended)),
                     profile,
                     directory: Some(directory.into()),
                     reply,
@@ -200,6 +207,7 @@ impl Connection {
             Up::Prompt { session, key, text } => self.input(
                 session,
                 Input::Prompt {
+                    attended: self.attended,
                     grant: None,
                     client,
                     key,
