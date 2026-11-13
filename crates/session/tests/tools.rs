@@ -268,7 +268,7 @@ fn a_send_records_its_child_and_dispatch_before_running() {
             "a1",
             "agent",
             json!({
-                "name": "worker", "profile": "coder", "prompt": "implement", "load": "notes", "store": "answer"
+                "name": "worker", "profile": "coder", "prompt": "implement", "load": "notes"
             }),
         )],
     );
@@ -298,21 +298,30 @@ fn a_send_records_its_child_and_dispatch_before_running() {
         panic!("agent request")
     };
     assert_eq!(request.dispatch.as_ref(), Some(dispatch));
-    assert_eq!(request.arguments.store.as_deref(), Some("answer"));
+    // A send has no value to store; only a wait on one child does (contract 3.1).
+    assert_eq!(request.arguments.store, None);
     assert!(matches!(&request.arguments.action,
         AgentAction::Send { profile: Some(profile), load: Some(load), .. }
             if profile == "coder" && load == "notes"
     ));
+    let policy = session.machine.state().decision("a1").unwrap();
+    assert_eq!(policy.agent.as_deref(), Some("coder"));
     assert_eq!(
-        session
-            .machine
-            .state()
-            .decision("a1")
-            .unwrap()
-            .agent
-            .as_deref(),
-        Some("coder")
+        serde_json::to_value(&policy.loads).unwrap(),
+        json!([{
+            "slot": "prompt", "name": "notes",
+            "value": {"id": "ab".repeat(32), "kind": "bytes", "bytes": 1}
+        }])
     );
+    let job = session
+        .effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Run(job) => Some(job),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(job.loads, policy.loads);
     assert_eq!(session.phase(), Some(Phase::Agents));
     let status = session.machine.status(session.now().at).unwrap();
     assert_eq!(status.call.as_deref(), Some("worker (coder): implement"));
@@ -683,6 +692,8 @@ fn invalid_sends_and_unknown_child_actions_never_schedule_a_worker() {
     for args in [
         json!({"name": "worker", "profile": "other", "prompt": "go"}),
         json!({"name": "new", "prompt": "go"}),
+        // Contract 3.1: sends have no value, so store is invalid at planning.
+        json!({"name": "worker", "profile": "coder", "prompt": "go", "store": "answer"}),
         json!({"name": "WORKER", "profile": "coder", "prompt": "go"}),
         json!({"wait": ["missing"]}),
         json!({"name": "missing", "stop": true}),
