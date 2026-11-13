@@ -1,4 +1,5 @@
 //! A small explicit grammar: help and validation share one command table.
+mod attach;
 mod control;
 mod daemon;
 mod help;
@@ -71,6 +72,12 @@ const SPECS: &[Spec] = &[
         "[--config FILE] [--state-dir DIR]",
         "own sessions on a private socket until terminated",
         daemon::run,
+    ),
+    (
+        "attach",
+        "[--config FILE] [--state-dir DIR] [--session ID] [--profile NAME] [--auto]",
+        "open the terminal on a session the daemon holds, a new one unless --session names it",
+        attach::run,
     ),
     (
         "status",

@@ -39,9 +39,11 @@ pub enum Up {
     },
     /// List the sessions: all that are known, then each when it changes.
     Watch,
-    /// A new session. `Created` or `Failed` answers by `tag`.
+    /// A new session. `Created` or `Failed` answers by `tag`. An empty
+    /// `profile` is the default of the owner's configuration.
     Create {
         tag: u64,
+        #[serde(default)]
         profile: String,
         /// Every call is allowed and no rule is consulted in the whole tree.
         #[serde(default)]

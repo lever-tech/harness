@@ -89,7 +89,9 @@ impl RegistryHost for Host {
         let profile = options
             .and_then(|options| options.profile.as_deref())
             .or_else(|| settings.map(|settings| settings.profile.as_str()))
-            .or_else(|| start.birth.map(|birth| birth.profile.as_str()));
+            .or_else(|| start.birth.map(|birth| birth.profile.as_str()))
+            // A client that names none means the configuration's default.
+            .filter(|profile| !profile.is_empty());
         let mut config = Config::load(&self.path, profile)?;
         if let Some(settings) = settings {
             if settings.profile != config.name {

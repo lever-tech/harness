@@ -231,6 +231,11 @@ impl App {
         Screen { lines, caret }
     }
 
+    /// When the screen next changes with nothing happening, if it does.
+    pub fn due(&self, now_ms: u64) -> Option<u64> {
+        Live::new(&self.mirror, self.status_ms).due(now_ms)
+    }
+
     /// Where the keys go now.
     pub fn focus(&self) -> Focus {
         self.focus
