@@ -39,6 +39,4 @@ mod config_output;
 
 mod sessions;
 
-mod session_output;
-
 mod rewind;

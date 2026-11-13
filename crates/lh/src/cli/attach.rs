@@ -26,14 +26,38 @@ use std::{
 /// The tag of the one request made before the view makes its own.
 const CREATE: u64 = 0;
 
-pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
-    // Said before a daemon is started or a session made for nobody.
-    let next = invocation.spec.0 == "next";
-    let tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-    if !next && !tty {
-        return Err(Error::new("TerminalRequiresTty"));
-    }
+pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u8> {
+    // Refuse before starting a daemon or making a session for nobody.
+    require_tty()?;
+    let mut connection = connect(invocation)?;
+    let session = match invocation.get("session") {
+        Some(id) => known(&mut connection, id)?,
+        None => create(&mut connection, invocation)?,
+    };
 
+    open(invocation, connection, session)
+}
+
+/// Opens the first session that needs the person, without creating one.
+pub(super) fn next(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
+    let mut connection = connect(invocation)?;
+    let briefs = super::resolve::watch(&mut connection)?;
+    let chosen = lh_session::roster::list(&briefs, None)
+        .into_iter()
+        .find(|(_, brief)| brief.attention() < lh_session::roster::Attention::Running);
+
+    match chosen {
+        Some((_, brief)) => open(invocation, connection, brief.id.clone()),
+        None => {
+            writeln!(out, "no session needs you")?;
+            out.flush()?;
+            Ok(0)
+        }
+    }
+}
+
+/// Connects each terminal entry with the same launch options.
+fn connect(invocation: &Invocation<'_>) -> Result<Connection> {
     let state = invocation
         .get("state-dir")
         .map(PathBuf::from)
@@ -43,29 +67,19 @@ pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8
         launch.config = Some(config_path(invocation)?);
     }
 
-    let mut connection = client::connect_or_start_with(&state, &launch)?;
-    let session = if next {
-        let briefs = super::resolve::watch(&mut connection)?;
-        let chosen = lh_session::roster::list(&briefs, None)
-            .into_iter()
-            .find(|(_, brief)| brief.attention() < lh_session::roster::Attention::Running);
+    client::connect_or_start_with(&state, &launch)
+}
 
-        let Some((_, brief)) = chosen else {
-            writeln!(out, "no session needs you")?;
-            out.flush()?;
-            return Ok(0);
-        };
-        if !tty {
-            return Err(Error::new("TerminalRequiresTty"));
-        }
-        brief.id.clone()
-    } else {
-        match invocation.get("session") {
-            Some(id) => known(&mut connection, id)?,
-            None => create(&mut connection, invocation)?,
-        }
-    };
+fn require_tty() -> Result<()> {
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        return Err(Error::new("TerminalRequiresTty"));
+    }
+    Ok(())
+}
 
+/// Opens one chosen session using the shared terminal loop.
+fn open(invocation: &Invocation<'_>, connection: Connection, session: String) -> Result<u8> {
+    require_tty()?;
     let mut terminal = Terminal::enter()?;
     let (width, height) = terminal.size();
     let env = Env {

@@ -68,8 +68,8 @@ line; `--watch` keeps printing changes. `--state-dir DIR` selects the daemon;
 `--config FILE` applies only if this command starts it.
 
 `lh next` opens the first session that asks, failed, or finished unseen,
-with the same options as `attach`. With none it prints `no session needs you`
-and leaves the terminal alone.
+with `--config FILE` and `--state-dir DIR`. With none it prints
+`no session needs you` and leaves the terminal alone.
 
 ## Fields
 

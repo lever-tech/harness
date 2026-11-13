@@ -10,21 +10,38 @@ use std::{
     process::{Child, ExitStatus, Stdio},
 };
 
-/// The two scripted workflows need a real stdout pipe: drain it while waiting,
+/// Scripted commands need a real stdout pipe: drain it while waiting,
 /// or close its only reader deliberately. stderr goes to a private temp file.
 /// stdout is a FIFO, not `Stdio::piped()`: std opens FIFO ends with
 /// `O_CLOEXEC` atomically, while its macOS pipe sets close-on-exec only after
 /// `pipe()`, so a sibling test's concurrent spawn could inherit the reader and
 /// keep a deliberately lost stdout alive. [`Script::lose`] closes it.
-struct Script {
+pub(super) struct Script {
     child: Child,
     stdout: Option<File>,
-    output: Vec<u8>,
-    stderr: PathBuf,
-    owner: crate::daemon::Owner,
+    pub(super) output: Vec<u8>,
+    pub(super) stderr: PathBuf,
+    pub(super) owner: crate::daemon::Owner,
 }
 impl Script {
     fn start(root: &Path, prompt: &str, tag: &str) -> Self {
+        let mut command = crate::lh(root);
+        command
+            .args(["run", "--json", "--state-dir"])
+            .arg(root.join("daemon"))
+            .args(["--session", "new", "--prompt", prompt]);
+        let owner =
+            crate::daemon::Owner::configured(root, &root.join("config/lh/config.yaml"), &command);
+        Self::spawn(root, &mut command, tag, owner)
+    }
+
+    /// Captures any command on the same bounded pipe fixture.
+    pub(super) fn spawn(
+        root: &Path,
+        command: &mut crate::command::Command,
+        tag: &str,
+        owner: crate::daemon::Owner,
+    ) -> Self {
         let stderr = root.join(format!("{tag}.stderr"));
         let fifo = root.join(format!("{tag}.stdout"));
         let path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
@@ -36,17 +53,11 @@ impl Script {
             .open(&fifo)
             .unwrap();
         let writer = OpenOptions::new().write(true).open(&fifo).unwrap();
-        let mut command = crate::lh(root);
         command
-            .args(["run", "--json", "--state-dir"])
-            .arg(root.join("daemon"))
-            .args(["--session", "new", "--prompt", prompt])
             .stdin(Stdio::null())
             .stdout(Stdio::from(writer))
             .stderr(File::create(&stderr).unwrap());
-        let owner =
-            crate::daemon::Owner::configured(root, &root.join("config/lh/config.yaml"), &command);
-        let child = command.spawn().unwrap();
+        let child = crate::forked(command);
         Self {
             child,
             stdout: Some(stdout),
@@ -57,7 +68,7 @@ impl Script {
     }
     /// Close the only reader of stdout: no forking spawn holds a copy past
     /// this, so the script's next write finds its output gone.
-    fn lose(&mut self) {
+    pub(super) fn lose(&mut self) {
         let _forking = (crate::FORKING.write()).unwrap_or_else(std::sync::PoisonError::into_inner);
         drop(self.stdout.take());
     }
@@ -82,7 +93,7 @@ impl Script {
             }
         }
     }
-    fn until_text(&mut self, text: &str) {
+    pub(super) fn until_text(&mut self, text: &str) {
         assert!(
             lh_testkit::until(|| {
                 self.drain();
@@ -93,7 +104,7 @@ impl Script {
             fs::read_to_string(&self.stderr).unwrap()
         );
     }
-    fn wait(&mut self) -> ExitStatus {
+    pub(super) fn wait(&mut self) -> ExitStatus {
         let mut status = None;
         assert!(
             lh_testkit::until(|| {
