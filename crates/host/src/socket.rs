@@ -394,7 +394,7 @@ mod tests {
             assert!(
                 crate::clock::Wake::new()
                     .unwrap()
-                    .wait(Some(watcher.fd()), Some(lh_testkit::HANG)),
+                    .wait_on(&[watcher.fd()], Some(lh_testkit::HANG)),
                 "missing kernel path notification"
             );
         };

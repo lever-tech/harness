@@ -111,7 +111,7 @@ impl Client {
         Self::with_environment(ca, proxy_env, &variables, clock)
     }
     /// Like `new`, but proxy selection uses only the supplied variables.
-    pub fn with_environment(
+    pub(crate) fn with_environment(
         ca: Option<&Path>,
         proxy_env: bool,
         variables: &[(OsString, OsString)],
@@ -200,18 +200,6 @@ impl Client {
         flag: &'a Flag,
     ) -> Result<Response<'a>> {
         self.connect(url, options, flag)?.send()
-    }
-    /// A foreground operation can be abandoned without cancelling its run.
-    /// Both flags apply to lookup, connect, TLS, headers and every body read.
-    pub fn post_cancellable<'a>(
-        &'a self,
-        url: &str,
-        options: Request<'_>,
-        flag: &'a Flag,
-        operation: &'a Flag,
-    ) -> Result<Response<'a>> {
-        self.connect_inner("POST", url, options, (flag, Some(operation)))?
-            .send()
     }
     /// Connects for one POST, through any proxy and the TLS handshake, and
     /// sends nothing yet: a failure here is one the server never saw.
@@ -440,8 +428,8 @@ impl Read for Response<'_> {
 /// A synthetic TLS server using a fixture chain from `http/testdata` and the
 /// public test key. The caller must explicitly trust that chain; no system
 /// trust is changed.
-#[cfg(any(test, feature = "testing"))]
-pub fn tls_acceptor(certificate: &str) -> Arc<rustls::ServerConfig> {
+#[cfg(test)]
+pub(crate) fn tls_acceptor(certificate: &str) -> Arc<rustls::ServerConfig> {
     let fixtures = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src/http/testdata"));
     let key = rustls::pki_types::PrivateKeyDer::from_pem_file(fixtures.join("server.key")).unwrap();
     let certs = CertificateDer::pem_file_iter(fixtures.join(certificate))

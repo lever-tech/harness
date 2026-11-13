@@ -18,7 +18,7 @@ use std::{
 pub const VARIABLE: &str = "LH_CLOCK";
 /// The wall time a test clock starts at, in Unix milliseconds:
 /// 2023-11-14 22:13:20 UTC.
-pub const TEST_START_MS: u64 = 1_700_000_000_000;
+pub(crate) const TEST_START_MS: u64 = 1_700_000_000_000;
 
 /// The system's clock, or a test clock.
 #[derive(Clone)]
@@ -97,12 +97,6 @@ impl Clock {
     pub fn since_moment(&self, moment: Moment) -> u64 {
         self.moment().since(moment)
     }
-    /// The mark this clock had when the wall clock read `ms`: a record's own
-    /// timestamp, so a view can time a turn another process started.
-    pub fn moment_of_wall(&self, ms: u64) -> Moment {
-        let behind = self.wall_ms().saturating_sub(ms);
-        Moment::from_millis(self.moment().millis().saturating_sub(behind))
-    }
     /// The time from `moment` to now, for what a view shows: the same count
     /// as [`since_moment`](Self::since_moment), as a duration.
     pub fn elapsed(&self, moment: Moment) -> Duration {
@@ -110,7 +104,7 @@ impl Clock {
     }
     /// The mark for a time this clock gave, for state that keeps marks where
     /// it once kept instants. `moment_at(now())` is `moment()`.
-    pub fn moment_at(&self, at: Instant) -> Moment {
+    pub(crate) fn moment_at(&self, at: Instant) -> Moment {
         let elapsed = match &self.test {
             Some(test) => at.saturating_duration_since(test.start),
             None => at.saturating_duration_since(self.origin),
@@ -171,10 +165,11 @@ impl Clock {
             cancel::check(flag)?;
         }
     }
+
     /// Wait for a concrete native event or an optional absolute deadline.
     /// A test deadline advances deterministically, but an already-ready wake
     /// wins without advancing time. An untimed wait never invents a timer.
-    pub fn wait_on(&self, wake: &Wake, others: &[RawFd], until: Option<Moment>) -> bool {
+    pub(crate) fn wait_on(&self, wake: &Wake, others: &[RawFd], until: Option<Moment>) -> bool {
         if self.test.is_some()
             && let Some(until) = until
         {
@@ -187,32 +182,6 @@ impl Clock {
             others,
             until.map(|until| Duration::from_millis(until.since(self.moment()))),
         )
-    }
-    /// `wait_on`, for an event another process or thread makes, such as a
-    /// child's completion: even a test clock gives it the real time its
-    /// deadline leaves, and moves to the deadline only when neither `others`
-    /// nor a poke of `wake` came.
-    pub fn wait_real_on(&self, wake: &Wake, others: &[RawFd], until: Option<Moment>) {
-        let left = until.map(|until| Duration::from_millis(until.since(self.moment())));
-        let woken = wake.poll(others, left).is_some();
-        if !woken && let (Some(test), Some(until)) = (&self.test, until) {
-            test.advance_to(until);
-        }
-    }
-    /// Waits for `until` through `wait`, which says whether something woke
-    /// it first. A test clock never waits: unless woken already, it moves to
-    /// `until` at once.
-    pub fn wait_until(&self, until: Moment, wait: impl FnOnce(Duration) -> bool) {
-        match &self.test {
-            Some(test) => {
-                if !wait(Duration::ZERO) {
-                    test.advance_to(until);
-                }
-            }
-            None => {
-                wait(Duration::from_millis(until.since(self.moment())));
-            }
-        }
     }
 
     pub fn advance(&self, duration: Duration) {
@@ -237,12 +206,12 @@ pub fn readable(fd: RawFd, wait: Duration) -> bool {
 /// A self-pipe: any thread pokes it, and one loop sleeps on it beside the
 /// descriptor it serves until the next due moment, so an idle loop never
 /// wakes without a cause. A signal handler may poke it too.
-pub struct Wake {
+pub(crate) struct Wake {
     read: OwnedFd,
     write: OwnedFd,
 }
 impl Wake {
-    pub fn new() -> Result<Arc<Self>> {
+    pub(crate) fn new() -> Result<Arc<Self>> {
         let mut fds = [0; 2];
         // SAFETY: pipe fills two descriptors on success, which are owned below.
         if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
@@ -263,11 +232,11 @@ impl Wake {
         Ok(Arc::new(Self { read, write }))
     }
     /// Wakes the loop; a full pipe already will.
-    pub fn poke(&self) {
+    pub(crate) fn poke(&self) {
         poke(self.write.as_raw_fd());
     }
     /// The end a signal handler writes to.
-    pub fn fd(&self) -> RawFd {
+    pub(crate) fn fd(&self) -> RawFd {
         self.write.as_raw_fd()
     }
     /// Borrow the read endpoint without consuming its event. Cancellation
@@ -307,14 +276,9 @@ impl Wake {
         // SAFETY: initialized writable poll descriptors; zero-time readiness.
         unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 0) > 0 }
     }
-    /// Sleeps until poked, `other` has input, or `wait` passes (`None`:
-    /// until either). True when `other` has input.
-    pub fn wait(&self, other: Option<RawFd>, wait: Option<Duration>) -> bool {
-        self.wait_on(&other.into_iter().collect::<Vec<_>>(), wait)
-    }
     /// Sleep on native event sources as well as this wake pipe. No worker or
     /// periodic timer is needed for filesystem lifecycle notifications.
-    pub fn wait_on(&self, others: &[RawFd], wait: Option<Duration>) -> bool {
+    pub(crate) fn wait_on(&self, others: &[RawFd], wait: Option<Duration>) -> bool {
         self.poll(others, wait) == Some(true)
     }
     /// `wait_on`, telling a timeout (`None`) from a wake: `Some(true)` when
@@ -344,7 +308,7 @@ impl Wake {
     }
 }
 /// Writes one byte to a wake pipe; this is async-signal-safe.
-pub fn poke(fd: RawFd) {
+pub(crate) fn poke(fd: RawFd) {
     // Signal handlers may interrupt a syscall just before its caller reads
     // errno. A full/invalid wake pipe must not replace that syscall's error.
     #[cfg(target_os = "macos")]
@@ -454,17 +418,6 @@ mod tests {
             Moment::from_millis(2_000),
             "untimed waits do not advance"
         );
-    }
-
-    /// A poke is something that came: a real wait it ends must not move a
-    /// test clock to its deadline, or a child still stopping looks late.
-    #[test]
-    fn a_poked_real_wait_keeps_the_test_clock() {
-        let clock = Clock::test(None);
-        let wake = Wake::new().unwrap();
-        wake.poke();
-        clock.wait_real_on(&wake, &[], Some(Moment::from_millis(2_000)));
-        assert_eq!(clock.moment(), Moment::from_millis(0));
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

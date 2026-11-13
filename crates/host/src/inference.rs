@@ -31,7 +31,7 @@ pub fn headers(
 /// per-conversation ID and asks clients to send one in a header, and no other origin
 /// receives that header. ChatGPT needs `session-id` as well as the Responses body cache key,
 /// and takes the run's routing token back.
-pub fn backend_headers(
+pub(crate) fn backend_headers(
     backend: Option<&str>,
     key: Option<&str>,
     session: &str,

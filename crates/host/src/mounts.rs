@@ -2,7 +2,7 @@
 use std::path::{Path, PathBuf};
 
 /// Entries examined in one mount. Catalogs refuse overflow; completion stops.
-pub const ENTRY_LIMIT: usize = 4096;
+pub(crate) const ENTRY_LIMIT: usize = 4096;
 
 /// A plain file, or the `SKILL.md` of a directory. Links follow the mount's
 /// read semantics; no directory traversal or file content is read here.

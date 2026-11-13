@@ -23,7 +23,7 @@ use std::{
     time::Duration,
 };
 
-pub const PROGRAM_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const PROGRAM_TIMEOUT: Duration = Duration::from_secs(10);
 /// Bytes of a program's stderr lh reads; past them, it asks.
 const STDERR_LIMIT: usize = 64 * 1024;
 
