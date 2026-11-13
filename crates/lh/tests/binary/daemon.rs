@@ -326,6 +326,7 @@ fn attended_answer_runs_the_call_but_unattended_ends_the_turn() {
                     session: session.clone(),
                     call,
                     approval: Approval::AllowOnce,
+                    note: None,
                 })
                 .unwrap();
             break;
@@ -386,6 +387,7 @@ fn reopened_root_keeps_the_saved_attended_tree() {
                         session: session.clone(),
                         call,
                         approval: Approval::AllowOnce,
+                        note: None,
                     })
                     .unwrap();
                 break;

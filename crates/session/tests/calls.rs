@@ -3,7 +3,7 @@
 mod common;
 use common::*;
 use lh_core::{
-    conversation::{Call, Message, Role, Skip, Status, ToolResult},
+    conversation::{Call, Message, PROMPT_LIMIT, Role, Skip, Status, ToolResult},
     media::{Kind as MediaKind, Media},
     policy::{Action, Approval},
     value::{Id, Kind, Load, Ref},
@@ -490,6 +490,7 @@ fn a_halt_leaves_the_calls_after_it_without_a_policy_line() {
     declined.feed(Input::Answer {
         call: "asks".into(),
         approval: Approval::Deny,
+        note: None,
     });
 
     assert_eq!(result(&declined, "asks").reason, Some(Skip::Declined));
@@ -498,6 +499,54 @@ fn a_halt_leaves_the_calls_after_it_without_a_policy_line() {
     for session in [&unattended, &stopped] {
         assert!(State::replay(&session.log).is_ok());
     }
+}
+
+#[test]
+fn a_decline_in_words_is_what_the_model_reads_of_the_call() {
+    let mut session = Session::new(config(json!({})));
+    session.prompt("go");
+
+    let ids = ["worded", "plain", "long", "allowed"];
+    let batch = ids.map(|id| call(id, json!({"command": id})));
+    reply(&mut session, batch.into());
+
+    let mut answer = |call: &str, approval, note: Option<String>| {
+        session.feed(Input::Answer {
+            call: call.into(),
+            approval,
+            note,
+        });
+    };
+    answer("worded", Approval::Deny, Some("use rg instead".into()));
+    answer("plain", Approval::Deny, None);
+    answer("long", Approval::Deny, Some("x".repeat(PROMPT_LIMIT + 1)));
+    answer("allowed", Approval::AllowOnce, Some("go on".into()));
+
+    let read = |id: &str| {
+        let found = session.log.iter().find_map(|record| match record {
+            Record::Message { message, .. } if message.tool_call_id.as_deref() == Some(id) => {
+                message.content.clone()
+            }
+            _ => None,
+        });
+
+        found.expect("the call has a result")
+    };
+
+    // The user's words stand in place of the advice.
+    assert_eq!(read("worded"), "not run: the user declined: use rg instead");
+    assert_eq!(
+        read("plain"),
+        "not run: the user declined\ndo not run it another way without asking the user"
+    );
+    assert_eq!(result(&session, "worded").reason, Some(Skip::Declined));
+
+    // Words past a prompt's bounds are not kept; the decline stands.
+    assert_eq!(read("long"), read("plain"));
+
+    // Words with an allow are nobody's.
+    assert!(session.runs("allowed"));
+    assert!(State::replay(&session.log).is_ok());
 }
 
 #[test]

@@ -179,6 +179,7 @@ fn the_user_is_asked_and_may_decline() {
     session.feed(Input::Answer {
         call: "c1".into(),
         approval: Approval::Deny,
+        note: None,
     });
     assert!(!session.runs("c1"));
     session.reply(answer("left it"));

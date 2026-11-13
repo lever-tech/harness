@@ -197,10 +197,9 @@ fn refuse(mail: Mail, error: &Error) {
             reply.send(Err(error.clone()));
         }
         Mail::Submit { input, mut refused } => {
-            use lh_session::machine::Input;
-            if let Input::Prompt { client, key, .. } | Input::Compact { client, key, .. } = input {
+            if let Some((client, key)) = input.sender() {
                 refused.send(Event::Refused {
-                    client,
+                    client: client.into(),
                     key,
                     error: error.report(false),
                 });

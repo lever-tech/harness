@@ -249,7 +249,10 @@ impl ToolResult {
                 Some(why) => format!("not run: denied by policy: {why}"),
                 None => "not run: denied by policy".into(),
             },
-            (Status::Skipped, Some(Skip::Declined)) => "not run: the user declined".into(),
+            (Status::Skipped, Some(Skip::Declined)) => match error {
+                Some(note) => format!("not run: the user declined: {note}"),
+                None => "not run: the user declined".into(),
+            },
             (Status::Skipped, Some(Skip::ApprovalRequired)) => {
                 "not run: it needs the user's approval".into()
             }

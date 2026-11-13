@@ -391,6 +391,7 @@ impl App {
                 session: self.session.clone(),
                 call: question.call.clone(),
                 approval,
+                note: None,
             }));
             self.answered = Some(question.call.clone());
         }
