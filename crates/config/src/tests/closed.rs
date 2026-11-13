@@ -252,7 +252,7 @@ fn checking_aggregates_independent_failures_and_reads_unlisted_agents() {
     assert!(
         report.contains("model id")
             && report.contains("invalid shell")
-            && report.contains("unused entry models"),
+            && !report.contains("unused entry"),
         "{report}"
     );
 }
@@ -293,7 +293,7 @@ fn show_uses_effective_values_keeps_policy_order_and_redacts_remote_credentials(
         "{shown}"
     );
     assert!(
-        shown.contains("/home/config.yaml:1") && shown.contains("# default"),
+        shown.contains("# config.yaml:1") && shown.contains("# default"),
         "{shown}"
     );
     assert!(
@@ -415,5 +415,40 @@ fn profiles_in_an_included_profile_map_are_used_records() {
     assert_eq!(
         report,
         "Checked 1 profile (1 listed): 0 errors, 0 warnings.\n"
+    );
+}
+
+#[test]
+fn only_unknown_model_names_have_the_model_id_hint() {
+    for (source, hint) in [
+        ("profiles: {a: {model: missing}}".to_owned(), true),
+        (
+            format!("profiles: {{a: {{model: {INLINE}, agents: [missing]}}}}"),
+            false,
+        ),
+    ] {
+        let tree = files(&[("/home/config.yaml", &source)]).unwrap();
+        let error = parse(&tree, None).err().unwrap();
+        assert_eq!(error.name(), "UnknownName");
+        assert_eq!(
+            error
+                .report(false)
+                .contains("a model's id belongs under `id`"),
+            hint
+        );
+    }
+}
+
+#[test]
+fn show_keeps_origins_outside_the_roots_directory_full() {
+    let root = "crew: {include: /foreign/crew.yaml}\n";
+    let crew = format!("profiles: {{lead: {{model: {INLINE}, effort: high}}}}\n");
+    let tree = files(&[("/home/config.yaml", root), ("/foreign/crew.yaml", &crew)]).unwrap();
+    let cfg = parse(&tree, None).unwrap();
+    let shown = crate::show::show(&cfg, &tree, |path| path.display().to_string()).unwrap();
+    assert!(shown.starts_with("# profile crew/lead of /home/config.yaml\nmodel:\n"));
+    assert!(
+        shown.contains("effort: \"high\"  # /foreign/crew.yaml:1\n"),
+        "{shown}"
     );
 }

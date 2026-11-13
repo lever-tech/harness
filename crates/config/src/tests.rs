@@ -352,10 +352,21 @@ fn retry_budget_defaults_to_five_minutes_and_has_explicit_bounds() {
         );
     }
     for seconds in [-1, 1801] {
-        refused(
-            profile(json!({"retry_budget_s": seconds})),
-            "InvalidConfig",
-            "retry_budget_s",
+        let source = format!(
+            "profiles:\n  a:\n    model: {{id: m, provider: {{endpoint: https://provider.invalid}}}}\n    retry_budget_s: {seconds}\n"
+        );
+        let error = load(None, source).err().unwrap();
+        assert_eq!(error.name(), "InvalidConfig");
+        assert!(
+            error.report(false).contains("whole number in 0..=1800"),
+            "{error}"
+        );
+        assert!(
+            error.facts().contains(&lh_core::error::Fact::Line {
+                line: 4,
+                column: 21
+            }),
+            "{error}"
         );
     }
 }

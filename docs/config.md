@@ -73,8 +73,9 @@ crew: {include: ../crew, with: {strong: models/strong, servers/slack: servers/sl
 10. **Files.** A rule file, skill directory or script is a path relative to the file that names
     it. The person's own files are those under the directory of their root file. A file included
     from outside it is foreign, and confined to its own directory: its paths and its includes
-    stay inside. A link out of a foreign tree is refused. A value given through `with` or `replace` keeps the base and the reach of the
-    file it was written in: the receiver may give its own file, the crew may not reach out.
+    stay inside. A link out of a foreign tree is refused. A value given through `with` or
+    `replace` keeps the base and the reach of the file it was written in: the receiver may give
+    its own file, the crew may not reach out.
 11. **Nothing runs early.** Loading, checking and showing a configuration run no command. A
     provider's key command runs at the first request to it; a server starts at the first list or
     call by a session that holds it.

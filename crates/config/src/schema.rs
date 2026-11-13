@@ -167,9 +167,7 @@ impl<'a> Record<'a> {
         })
     }
     pub(crate) fn typed<T: DeserializeOwned>(&self, name: &'static str) -> Result<Option<T>> {
-        self.get(name)
-            .map(|at| self.tree.typed(at).map_err(|error| error.field(name)))
-            .transpose()
+        self.get(name).map(|at| self.tree.typed(at)).transpose()
     }
     pub(crate) fn locate(&self, error: Error) -> Error {
         let field = error.facts().iter().find_map(|fact| match fact {

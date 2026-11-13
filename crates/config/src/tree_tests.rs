@@ -67,7 +67,9 @@ fn a_name_is_a_path_from_the_root_of_the_file_it_is_written_in() {
     let (name, report) = failure(named(&tree, "profiles/typo/model"));
     assert_eq!(name, "UnknownName");
     assert!(
-        report.contains("line: 5") && report.contains("belongs under `id`"),
+        report.contains("line: 5")
+            && report.contains("`big` is neither a key of this file nor one of its inputs")
+            && !report.contains("belongs under `id`"),
         "{report}"
     );
     assert!(report.contains(HOME), "{report}");

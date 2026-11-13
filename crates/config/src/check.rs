@@ -45,12 +45,15 @@ impl Check {
         }
         let count = |n, name| format!("{n} {name}{}", if n == 1 { "" } else { "s" });
         out += &format!(
-            "Checked {} ({} listed): {}, {}.\n",
+            "Checked {} ({} listed): {}",
             count(self.checked, "profile"),
             self.listed,
-            count(self.errors.len(), "error"),
-            count(self.warnings.len(), "warning")
+            count(self.errors.len(), "error")
         );
+        if self.errors.is_empty() {
+            out += &format!(", {}", count(self.warnings.len(), "warning"));
+        }
+        out += ".\n";
         out
     }
 }
@@ -128,11 +131,13 @@ pub fn check(
         record(error);
     }
     result.checked = checked.len();
-    for (id, at) in tree.unused()? {
-        let (file, mark) = tree.origin(at);
-        result
-            .warnings
-            .push(format!("unused entry {id} ({file}:{})", mark.line));
+    if result.errors.is_empty() {
+        for (id, at) in tree.unused()? {
+            let (file, mark) = tree.origin(at);
+            result
+                .warnings
+                .push(format!("unused entry {id} ({file}:{})", mark.line));
+        }
     }
     Ok(result)
 }

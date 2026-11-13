@@ -70,11 +70,11 @@ fn init_writes_the_default_starter_and_keeps_what_it_replaces() {
     lh_testkit::succeeded(&show);
     let shown = String::from_utf8_lossy(&show.stdout);
     assert!(
-        shown.starts_with("# effective profile \"openrouter\""),
+        shown.starts_with("# profile openrouter of ~/config/lh/config.yaml\n"),
         "{shown}"
     );
     assert!(
-        shown.contains("id: \"anthropic/claude-opus-5.5\"  # ~/config/lh/config.yaml:"),
+        shown.contains("id: \"anthropic/claude-opus-5.5\"  # config.yaml:"),
         "{shown}"
     );
     assert!(

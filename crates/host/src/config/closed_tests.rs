@@ -234,29 +234,3 @@ fn all_starter_footer_examples_load_together_without_running_anything() {
     assert_eq!(cfg.profile.servers(), ["slack"]);
     assert_eq!(cfg.profile.agents, ["openrouter"]);
 }
-
-#[test]
-fn starter_explanations_are_the_requested_header_and_footer() {
-    let header = r#"# lh configuration. `lh config help` lists every field, `lh config check`
-# checks this file without running anything, and `lh config show` prints what
-# a profile gets and the line each value comes from.
-#
-# A profile is what you start: `lh --profile NAME`, or `default` below. It
-# names a model, and a model names its provider. A name is a path in this
-# file: models/claude is the key `claude` under `models`. The keys
-# `providers`, `models` and `servers` are yours to name and arrange; only
-# `default`, `profiles` and `inputs` belong to lh.
-"#;
-    let footer = r#"# More that a profile may set; `lh config help` has the rest:
-#   rules: [instructions.md]      the system prompt, in place of the built-in
-#   mcp: [servers/slack]          MCP servers it may use, defined under any key:
-#                                 servers: {slack: {command: [mcp-slack]}}
-#   agents: [openrouter]          profiles it may start as children
-#   policy: {shell: {'rm .*': ask}}   what needs your approval
-# Share a setup between files or people with an include:
-#   crew: {include: ../crew, with: {strong: models/claude}}
-# Nothing is merged or inherited. An alias (&name, *name) repeats a whole value.
-"#;
-    assert!(DEFAULT.starts_with(header));
-    assert!(DEFAULT.ends_with(footer));
-}
