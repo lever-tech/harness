@@ -34,6 +34,7 @@ pub mod mounts;
 pub mod objects;
 
 // Image types and sizes, read from their structure.
+pub mod media;
 
 // Stdout writes that stay cancelable.
 pub mod output;
