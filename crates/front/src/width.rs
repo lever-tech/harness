@@ -3,7 +3,7 @@
 //! This is a terminal display policy, not full UAX #29 segmentation.
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-pub fn char_columns(ch: char) -> usize {
+pub(crate) fn char_columns(ch: char) -> usize {
     ch.width().unwrap_or(0)
 }
 pub fn columns(text: &str) -> usize {

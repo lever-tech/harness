@@ -27,8 +27,6 @@ use std::{
 
 /// Bytes of a configuration file.
 pub const LIMIT: usize = 1024 * 1024;
-/// Five minutes covers provider outages of minutes, with a finite cost and wait.
-pub const RETRY_BUDGET_S: u32 = 300;
 /// The longest silence allowed while waiting for a response or its next
 /// chunk, in seconds.
 pub const IDLE_TIMEOUT_S: u32 = 120;
@@ -196,7 +194,7 @@ impl Profile {
     pub fn shows(&self, server: &str, tool: &str) -> bool {
         (self.mcp.iter()).any(|entry| *entry.server == *server && entry.tools.matches(tool))
     }
-    pub fn effective_cache_ttl(&self) -> Option<CacheTtl> {
+    pub(crate) fn effective_cache_ttl(&self) -> Option<CacheTtl> {
         (self.wire == Wire::AnthropicMessages).then(|| self.cache_ttl.unwrap_or_default())
     }
     /// Fields the wire needs or refuses: Claude needs `max_tokens` and takes
@@ -264,7 +262,7 @@ impl Profile {
     }
 }
 
-pub fn invalid_effort(offered: &[Effort]) -> Error {
+pub(crate) fn invalid_effort(offered: &[Effort]) -> Error {
     let labels = offered
         .iter()
         .map(|effort| effort.label())
@@ -525,7 +523,7 @@ pub fn frame(cfg: &Config, messages: &[Message]) -> Frame {
 }
 /// Build the same frame from authoritative tool-usage facts without copying the
 /// conversation into a view. Edits reset those facts in the sole History.
-pub fn frame_with_tools(cfg: &Config, used_mcp: bool, used_agent: bool) -> Frame {
+pub(crate) fn frame_with_tools(cfg: &Config, used_mcp: bool, used_agent: bool) -> Frame {
     let profile = &cfg.profile;
     let timeout = cfg.file.command_timeout_s.0;
     let mut tools = vec![lh_core::conversation::shell_schema(

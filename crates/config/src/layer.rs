@@ -543,7 +543,7 @@ impl ToolPattern {
         &self.0
     }
 
-    pub fn matches(&self, tool: &str) -> bool {
+    pub(crate) fn matches(&self, tool: &str) -> bool {
         match self.0.strip_suffix('*') {
             Some(start) => tool.starts_with(start),
             None => tool == self.0,

@@ -8,7 +8,7 @@ use crate::{
 
 /// The prose of the manual `lh config help` prints, with `{{fields}}` where
 /// the field reference goes: that part is built from the fields themselves.
-pub const MANUAL: &str = include_str!("config.md");
+pub(crate) const MANUAL: &str = include_str!("config.md");
 /// One field as the manual prints it: its name, what its type takes, and its
 /// doc comment.
 pub struct Field {
