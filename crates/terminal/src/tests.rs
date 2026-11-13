@@ -257,8 +257,8 @@ impl Pty {
 
     /// Takes the bytes already written to this terminal, with a fixed output bound.
     fn output(&self) -> String {
-        // SAFETY: the master is live; nonblocking reads never wait for future output.
         assert_ne!(
+            // SAFETY: the master is live; nonblocking reads never wait for future output.
             unsafe { libc::fcntl(self.master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) },
             -1
         );
@@ -309,6 +309,7 @@ fn modes_balanced(pty: &Pty, cycles: usize) {
         ("\x1b[?2004h", "\x1b[?2004l"),
         ("\x1b[?1004h", "\x1b[?1004l"),
         ("\x1b[>1u", "\x1b[<1u"),
+        ("\x1b[22;0t", "\x1b[23;0t"),
     ] {
         assert_eq!(output.matches(enter).count(), cycles, "{output:?}");
         assert_eq!(output.matches(leave).count(), cycles, "{output:?}");
@@ -528,4 +529,58 @@ fn notifications_emit_a_bell_and_a_bounded_control_free_osc_message() {
     );
     terminal.notify("next").unwrap();
     assert_eq!(pty.output(), "\x07\x1b]9;next\x1b\\");
+}
+
+/// Window titles use OSC 2, cannot inject controls, and count Unicode characters, not bytes.
+#[test]
+fn titles_are_sanitized_and_bounded_before_being_written() {
+    let pty = Pty::new();
+    let mut terminal = pty.terminal();
+    pty.output();
+    let text = format!("fix\x07\x1b\r\n\t\u{009b}\u{009c}-{}tail", "界".repeat(196));
+
+    terminal.title(&text).unwrap();
+
+    assert_eq!(
+        pty.output(),
+        format!("\x1b]2;fix-{}\x1b\\", "界".repeat(196))
+    );
+}
+
+/// Identical displayed titles are not rewritten, but a different title is sent at once.
+#[test]
+fn only_changes_to_the_written_title_emit_an_osc_sequence() {
+    let pty = Pty::new();
+    let mut terminal = pty.terminal();
+    pty.output();
+    terminal.title("fix-login · thinking").unwrap();
+    assert_eq!(pty.output(), "\x1b]2;fix-login · thinking\x1b\\");
+
+    terminal.title("fix-login · thinking").unwrap();
+    terminal.title("fix-login\x07 · thinking").unwrap();
+    assert!(pty.output().is_empty());
+
+    terminal.title("(2) fix-login · thinking").unwrap();
+    assert_eq!(pty.output(), "\x1b]2;(2) fix-login · thinking\x1b\\");
+}
+
+/// Restoring pops the saved title and a resume writes the same application title again.
+#[test]
+fn resume_rewrites_the_title_after_restoring_the_terminals_own_title() {
+    let pty = Pty::new();
+    let mut terminal = pty.terminal();
+    assert!(pty.output().contains("\x1b[22;0t"));
+    terminal.title("fix-login").unwrap();
+    pty.output();
+
+    terminal.restore();
+    terminal.resume().unwrap();
+    terminal.title("fix-login").unwrap();
+    let output = pty.output();
+    let (_, after_pop) = output.split_once("\x1b[23;0t").unwrap();
+    let (_, after_push) = after_pop.split_once("\x1b[22;0t").unwrap();
+    assert!(after_push.ends_with("\x1b]2;fix-login\x1b\\"));
+
+    drop(terminal);
+    assert!(pty.output().ends_with("\x1b[23;0t"));
 }

@@ -196,7 +196,7 @@ impl App {
 
     /// What the draft's border says at its left: where the person is, and
     /// how many other sessions need them or run. What is zero is not said.
-    pub(super) fn place(&self) -> Line {
+    pub(super) fn place(&self, waiting: usize) -> Line {
         let session = &self.view.session;
         let ends = session.match_indices('/').map(|(at, _)| at);
         let above: Vec<&str> = ends.map(|end| &session[..end]).collect();
@@ -213,9 +213,6 @@ impl App {
         crumbs.push_str(&self.label(session));
 
         let others = || self.briefs.values().filter(|brief| brief.id != *session);
-        let waiting = others()
-            .filter(|brief| brief.attention() < Attention::Running)
-            .count();
         let running = others()
             .filter(|brief| brief.parent().is_none() && brief.attention() == Attention::Running)
             .count();

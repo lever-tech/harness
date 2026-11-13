@@ -745,3 +745,6 @@ mod sessions;
 
 /// Session transitions notify only when the person is looking away.
 mod notifying;
+
+/// Screen titles name the shown session and the same needs as the border.
+mod titles;
