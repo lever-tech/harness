@@ -41,48 +41,6 @@ impl Decode for Decoder {
         self.data(&event.data)?;
         Ok(self.done)
     }
-    fn accounting(&mut self, event: sse::Event) -> Result<bool> {
-        if !matches!(event.name.as_str(), "" | "message") {
-            return Err(Error::new("InvalidStream"));
-        }
-        if event.data.as_slice() == b"[DONE]" {
-            if self.finish.is_none() {
-                return Err(Error::new("IncompleteStream"));
-            }
-            self.done = true;
-            return Ok(true);
-        }
-        let chunk = json::value(&event.data)?;
-        if present(&chunk, "error").is_some() {
-            return Err(Error::new("ProviderError"));
-        }
-        self.count(&chunk)?;
-        let choices = match chunk.get("choices") {
-            None | Some(Value::Null) => return Ok(false),
-            Some(Value::Array(choices)) => choices,
-            Some(_) => return Err(Error::new("InvalidStream")),
-        };
-        match (choices.as_slice(), self.finish.as_deref()) {
-            ([], _) => {}
-            ([choice], Some(finish)) if accounting(choice, finish)? => {}
-            ([choice], None) if choice["index"].as_u64() == Some(0) => {
-                let delta = field(choice, "delta")?;
-                if !delta.is_object()
-                    || optional(delta, "role")?.is_some_and(|role| role != "assistant")
-                {
-                    return Err(Error::new("InvalidStream"));
-                }
-                if let Some(reason) = optional(choice, "finish_reason")? {
-                    if reason.is_empty() {
-                        return Err(Error::new("InvalidStream"));
-                    }
-                    self.finish = Some(reason.into());
-                }
-            }
-            _ => return Err(Error::new("InvalidStream")),
-        }
-        Ok(false)
-    }
     fn terminal(&self) -> bool {
         self.done
     }
@@ -346,7 +304,7 @@ fn reasoning_type(detail: &Value) -> bool {
 }
 /// A reply's state on this wire is its `reasoning_details` as the stream
 /// built them: objects of a `reasoning.` type, within the limits of a reply.
-pub fn validate_replay(message: &Message) -> Result<()> {
+pub(crate) fn validate_replay(message: &Message) -> Result<()> {
     let Some(replay) = &message.provider_state else {
         return Ok(());
     };

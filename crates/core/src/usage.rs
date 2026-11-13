@@ -117,7 +117,7 @@ impl Usage {
     /// A nonsensical reported cost is discarded, not propagated or guessed.
     /// Cache counts that exceed the prompt total are dropped as inconsistent,
     /// and so is a reasoning count that exceeds the output.
-    pub fn sanitize(mut self) -> Self {
+    pub(crate) fn sanitize(mut self) -> Self {
         let output = self.completion_tokens;
         self.reasoning_tokens = self.reasoning_tokens.filter(|&n| n <= output);
         let sane = |cost: &f64| cost.is_finite() && (0.0..=1_000_000.0).contains(cost);
@@ -140,7 +140,7 @@ impl Usage {
     /// exactly, or fill in a breakdown the first frame left out (OpenCode Go
     /// reports the cache counts only on the trailing frame). A repeat may add
     /// detail, never change a count already reported, which is a fault.
-    pub fn refine(self, other: Self) -> Option<Self> {
+    pub(crate) fn refine(self, other: Self) -> Option<Self> {
         if self.prompt_tokens != other.prompt_tokens
             || self.completion_tokens != other.completion_tokens
         {
@@ -193,12 +193,6 @@ impl Rate {
         self.tokens = self.tokens.saturating_add(other.tokens);
         self.ms = self.ms.saturating_add(other.ms);
         self.measured |= other.measured;
-    }
-    /// Tokens per second. A measured rate needs a second of output, since a
-    /// stream arrives in bursts.
-    pub fn per_second(&self) -> Option<f64> {
-        let least = if self.measured { MEASURED_MIN_MS } else { 1 };
-        (self.tokens > 0 && self.ms >= least).then(|| self.tokens as f64 * 1000.0 / self.ms as f64)
     }
 }
 /// How fast one response went: encode reads the prompt, decode writes the
@@ -646,8 +640,7 @@ mod tests {
         };
         let speed = Speed::timings(&timings);
         assert_eq!(speed.encode, Some(rate(120, 150, false)));
-        assert_eq!(speed.encode.unwrap().per_second(), Some(800.0));
-        assert_eq!(speed.decode.unwrap().per_second(), Some(45.0));
+        assert_eq!(speed.decode, Some(rate(45, 1000, false)));
         let negative = Speed::timings(&json!({"prompt_n": -1}));
         assert_eq!(negative, Speed::default());
 
@@ -658,15 +651,12 @@ mod tests {
             encode: None,
             decode,
         });
-        assert_eq!(total.decode.per_second(), Some(30.0));
+        assert_eq!(total.decode, rate(60, 2000, true));
         let measured = total.decode.measured;
         assert!(measured, "a measured part makes the sum measured");
-        let short = rate(30, 600, true);
-        assert_eq!(short.per_second(), None, "too short to measure");
         assert_eq!(Rate::measured(30, 600), None, "a burst is no rate");
         assert_eq!(Rate::measured(0, 5000), None, "nothing to time");
         assert_eq!(Rate::measured(30, 1000), Some(rate(30, 1000, true)));
-        assert_eq!(rate(30, 600, false).per_second(), Some(50.0));
     }
 
     #[test]

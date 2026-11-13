@@ -6,8 +6,8 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub const MESSAGE_LIMIT: usize = 1024;
-pub const TOKEN_LIMIT: usize = 128;
+pub(crate) const MESSAGE_LIMIT: usize = 1024;
+pub(crate) const TOKEN_LIMIT: usize = 128;
 pub const RECORD_LIMIT: usize = 8192;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]

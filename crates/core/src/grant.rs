@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Layers one session may run under: how deep carving goes.
-pub const LAYERS: usize = 16;
+pub(crate) const LAYERS: usize = 16;
 
 /// A session's authority: what holds for its whole tree, and the layers
 /// that bind it, its own first.

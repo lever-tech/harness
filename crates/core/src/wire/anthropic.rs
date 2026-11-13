@@ -23,7 +23,7 @@ pub struct Decoder {
     blocks: Vec<Value>,
     /// The block streaming, by index.
     open: Option<usize>,
-    /// The next block index in the sequence, whether or not its content is kept.
+    /// The next block index in the sequence.
     next_block: usize,
     /// The JSON a `tool_use` block's input streamed so far.
     input: String,
@@ -38,13 +38,6 @@ pub struct Decoder {
     done: bool,
     replaced: Replaced,
 }
-/// Whether an event's content is kept for the reply or only its sequence is
-/// checked for accounting.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Sink {
-    Reply,
-    Accounting,
-}
 impl Decode for Decoder {
     const LIMIT: usize = REPLAY_LIMIT;
     fn event(&mut self, event: sse::Event) -> Result<bool> {
@@ -53,15 +46,7 @@ impl Decode for Decoder {
         if !matches!(event.name.as_str(), "" | "message") && event.name != name {
             return Err(Error::new("InvalidStream"));
         }
-        self.event_inner(&value, name, Sink::Reply)
-    }
-    fn accounting(&mut self, event: sse::Event) -> Result<bool> {
-        let value = json::value(&event.data)?;
-        let name = text(&value, "type")?;
-        if !matches!(event.name.as_str(), "" | "message") && event.name != name {
-            return Err(Error::new("InvalidStream"));
-        }
-        self.event_inner(&value, name, Sink::Accounting)
+        self.event_inner(&value, name)
     }
     fn terminal(&self) -> bool {
         self.done
@@ -105,9 +90,7 @@ impl Decode for Decoder {
     }
 }
 impl Decoder {
-    /// The one sequence table. Both sinks enforce the same event order;
-    /// accounting only skips the content the reply keeps.
-    fn event_inner(&mut self, value: &Value, name: &str, sink: Sink) -> Result<bool> {
+    fn event_inner(&mut self, value: &Value, name: &str) -> Result<bool> {
         let known = matches!(
             name,
             "content_block_start"
@@ -136,14 +119,7 @@ impl Decoder {
                 if self.open.is_some() || index != self.next_block {
                     return Err(Error::new("InvalidStream"));
                 }
-                match sink {
-                    Sink::Reply => self.start(value, index)?,
-                    Sink::Accounting => {
-                        if !field(value, "content_block")?.is_object() {
-                            return Err(Error::new("InvalidStream"));
-                        }
-                    }
-                }
+                self.start(value, index)?;
                 self.open = Some(index);
                 self.next_block += 1;
             }
@@ -152,14 +128,7 @@ impl Decoder {
                 if self.open != Some(index) {
                     return Err(Error::new("InvalidStream"));
                 }
-                match sink {
-                    Sink::Reply => self.delta(value, index)?,
-                    Sink::Accounting => {
-                        if !field(value, "delta")?.is_object() {
-                            return Err(Error::new("InvalidStream"));
-                        }
-                    }
-                }
+                self.delta(value, index)?;
             }
             "content_block_stop" => {
                 let index = index(value)?;
@@ -167,9 +136,7 @@ impl Decoder {
                     return Err(Error::new("InvalidStream"));
                 }
                 self.open = None;
-                if sink == Sink::Reply {
-                    self.close(index)?;
-                }
+                self.close(index)?;
             }
             "message_delta" => {
                 if self.open.is_some() {
@@ -358,7 +325,7 @@ fn assemble(blocks: &[Value]) -> Result<Message> {
 /// A background replay may change only the output cap. Budget-based thinking
 /// couples that cap to its budget and cache identity, so never adjust or turn
 /// it off to make a one-token request fit. Unknown thinking shapes also skip.
-pub fn check_warming(body: &Value) -> Result<()> {
+pub(crate) fn check_warming(body: &Value) -> Result<()> {
     let Some(thinking) = body.get("thinking") else {
         return Ok(());
     };
@@ -558,7 +525,7 @@ fn blocks<'a>(
 
 /// A reply's state is its content blocks, which must say exactly what the
 /// message's text and calls say, or after an edit only its thinking.
-pub fn validate_replay(message: &Message) -> Result<()> {
+pub(crate) fn validate_replay(message: &Message) -> Result<()> {
     let edit = |blocks: &[Value]| only_thinking(blocks).then(|| blocks.iter().all(whole));
     super::replays(message, edit, assemble)
 }

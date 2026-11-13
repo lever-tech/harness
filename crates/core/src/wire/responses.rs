@@ -45,31 +45,6 @@ impl Decode for Decoder {
         self.data(&value, name)?;
         Ok(self.terminal())
     }
-    fn accounting(&mut self, event: sse::Event) -> Result<bool> {
-        let value = json::value(&event.data)?;
-        let name = text(&value, "type")?;
-        if !matches!(event.name.as_str(), "" | "message") && event.name != name {
-            return Err(Error::new("InvalidStream"));
-        }
-        match name {
-            "error" => {
-                self.out.failure = Some(crate::diagnostic::Provider::parse(&value));
-                Err(Error::new("ProviderError"))
-            }
-            "response.created" if self.id.is_none() => {
-                self.id = Some(id(field(&value, "response")?, "id")?.into());
-                Ok(false)
-            }
-            _ if self.id.is_none() || name == "response.created" => {
-                Err(Error::new("InvalidStream"))
-            }
-            "response.completed" | "response.incomplete" | "response.failed" => {
-                self.end(field(&value, "response")?, name)?;
-                Ok(true)
-            }
-            _ => Ok(false),
-        }
-    }
     fn terminal(&self) -> bool {
         self.reply.is_some() || self.incomplete
     }
@@ -158,7 +133,7 @@ impl Decoder {
         }
     }
     /// Shared terminal identity/status validation for ordinary incomplete
-    /// replies and accounting-only refreshes. Neither admits malformed usage.
+    /// replies. Malformed usage is rejected.
     fn end(&mut self, response: &Value, name: &str) -> Result<()> {
         if self.id.as_deref() != Some(text(response, "id")?) {
             return Err(Error::new("ConflictingResponse"));
@@ -474,7 +449,7 @@ fn parts(text: Option<&str>, files: &[Media], urls: &mut Urls, labeled: bool) ->
 
 /// A reply's state is the provider's items, which must say exactly what the
 /// message's text and calls say, or after an edit only its reasoning items.
-pub fn validate_replay(message: &Message) -> Result<()> {
+pub(crate) fn validate_replay(message: &Message) -> Result<()> {
     super::replays(
         message,
         |items| only_reasoning(items).then_some(true),

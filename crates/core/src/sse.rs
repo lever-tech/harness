@@ -13,7 +13,7 @@ pub struct Events<R> {
     first: bool,
 }
 impl<R: BufRead> Events<R> {
-    pub fn input_mut(&mut self) -> &mut R {
+    pub(crate) fn input_mut(&mut self) -> &mut R {
         &mut self.input
     }
     pub fn new(input: R, limit: usize) -> Self {

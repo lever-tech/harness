@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::ops::Range;
 
 /// Provider-only checkpoint framing, never part of the stored summary.
-pub const CHECKPOINT: &str = "Checkpoint from earlier work. Continue the user's task using this summary and the verbatim messages that follow; do not summarize again.";
+pub(crate) const CHECKPOINT: &str = "Checkpoint from earlier work. Continue the user's task using this summary and the verbatim messages that follow; do not summarize again.";
 
 /// Definitions are sent beside messages and must count even before a provider
 /// has measured this projection.
@@ -52,7 +52,7 @@ impl Policy {
 
     /// The suffix of whole atoms, preferring a user turn boundary within the
     /// budget. `kept` preserves the latest user separately if it precedes it.
-    pub fn tail_start(&self, messages: &[Message]) -> Result<usize> {
+    pub(crate) fn tail_start(&self, messages: &[Message]) -> Result<usize> {
         let atoms = atoms(messages)?;
         let mut start = messages.len();
         let mut tokens = 0_u64;
@@ -142,47 +142,6 @@ pub fn estimate(messages: &[Message]) -> u64 {
         };
         total.saturating_add(bytes.div_ceil(3).saturating_add(8).saturating_add(framing))
     })
-}
-
-/// Offline policy-to-context evaluation, shared by the native JSON entry point
-/// and fixtures. It performs no provider request and changes no history.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Evaluation {
-    pub policy: Policy,
-    pub messages: Vec<Message>,
-    pub summary: String,
-}
-#[derive(Serialize)]
-pub struct Projection {
-    pub tokens: [u64; 2],
-    pub kept: Vec<usize>,
-    pub context: Vec<Message>,
-    pub summary_input: Vec<Message>,
-}
-impl Evaluation {
-    pub fn project(self) -> Result<Projection> {
-        self.policy.check()?;
-        if !text::valid(&self.summary, crate::conversation::TEXT_LIMIT)
-            || self.summary.trim().is_empty()
-        {
-            return Err(Error::new("InvalidSummary"));
-        }
-        let kept = self.policy.kept(&self.messages)?;
-        let mut checkpoint = Message::text(Role::Assistant, self.summary);
-        checkpoint.prompt = Some(Prompt::Checkpoint);
-        let mut context = vec![self.messages[0].clone(), checkpoint];
-        context.extend(kept.iter().map(|index| self.messages[*index].clone()));
-        Transcript::sendable(context[1..].iter())?;
-        let tokens = [estimate(&self.messages), estimate(&context)];
-        let summary_input = self.policy.input(&self.messages, false)?;
-        Ok(Projection {
-            tokens,
-            kept,
-            context,
-            summary_input,
-        })
-    }
 }
 
 fn mask(message: &mut Message) {
@@ -322,28 +281,6 @@ mod tests {
         assert!(estimate(&reduced) < estimate(&messages));
         assert_eq!(reduced.last().unwrap(), messages.last().unwrap());
         assert!(Transcript::sendable(reduced[1..].iter()).is_ok());
-    }
-
-    #[test]
-    fn checkpoint_is_summary_only_and_offline_json_variants_preserve_source_messages() {
-        let messages = conversation();
-        for budget in [0, 100, 20_000] {
-            let input = serde_json::json!({"policy": {"tail_tokens": budget},
-                "messages": messages, "summary": "checkpoint only"});
-            let evaluation: Evaluation = serde_json::from_value(input).unwrap();
-            let projection = evaluation.project().unwrap();
-            assert_eq!(
-                projection.context[1].content.as_deref(),
-                Some("checkpoint only")
-            );
-            assert_eq!(projection.context[1].prompt, Some(Prompt::Checkpoint));
-            assert!(projection.kept.contains(&3));
-            for (index, source) in projection.kept.iter().enumerate() {
-                assert_eq!(projection.context[index + 2], messages[*source]);
-            }
-            assert!(Transcript::sendable(projection.context[1..].iter()).is_ok());
-            assert!(serde_json::to_value(projection).unwrap()["context"].is_array());
-        }
     }
 
     #[test]

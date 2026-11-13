@@ -3,7 +3,7 @@
 
 /// SHA-256 of the bytes, supplied by the host (`file::sha256`). A function
 /// pointer, not a trait: there is one implementation.
-pub type Digest = fn(&[u8]) -> [u8; 32];
+pub(crate) type Digest = fn(&[u8]) -> [u8; 32];
 
 pub fn hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";

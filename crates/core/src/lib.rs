@@ -2,7 +2,7 @@
 //! their class, usage and cost, time as a value, URLs, strict JSON, base64,
 //! argv, key and colour values, provider observations,
 //! the provider wires (request bodies, stream decoding, the prefix hash
-//! over a host-supplied digest), SSE framing, the log fold `History`, policy
+//! over a host-supplied digest), SSE framing, policy
 //! rules and decisions, and persisted warming phases. No host I/O, no clock, no
 //! paths: every crate above it builds on these.
 #![deny(unreachable_pub, clippy::pub_use)]
@@ -15,21 +15,17 @@ pub mod digest;
 pub mod error;
 pub mod event;
 pub mod grant;
-pub mod history;
 pub mod input;
 pub mod json;
 pub mod keys;
-pub mod live;
 pub mod media;
 pub mod policy;
-pub mod projection;
 pub mod record;
 pub mod sse;
 pub mod status;
 pub mod text;
 pub mod time;
 pub mod tool;
-pub mod trace;
 pub mod url;
 pub mod usage;
 pub mod value;
@@ -46,7 +42,7 @@ pub use time::{Moment, Wall};
 #[allow(clippy::useless_attribute, clippy::pub_use)]
 pub use url::Url;
 #[allow(clippy::useless_attribute, clippy::pub_use)]
-pub use wire::{CacheTtl, Effort, Reasoning, Recorded, Wire};
+pub use wire::{CacheTtl, Effort, Reasoning, Wire};
 
 /// The guard of `mutex`. A panic while another holder had it leaves the data
 /// as that holder left it, which every lock here accepts.

@@ -5,11 +5,6 @@
 //! prefix, the reasoning effort), the request bodies, the stream decoding, and
 //! the prefix hash, with its digest from the host.
 //!
-//! It also holds what a record and a live line look like on the wire
-//! (`Recorded`, `redact`): a table of what a view is told, not the log with
-//! some fields hidden. What stays behind is the provider's seal, reasoning
-//! text, the frame's instructions and tools, the trace, a failure's own
-//! detail and place, and the rule number that decided a call.
 pub mod anthropic;
 pub mod chat;
 pub mod responses;
@@ -19,19 +14,16 @@ pub mod stream;
 
 use crate::sse::Events;
 use crate::{
-    conversation::{Call, Message, Prompt, Replay, Role, ToolResult},
+    conversation::{Message, Replay, Role},
     digest::{Digest, hex},
     error::{Error, Result},
-    media::{Media, Urls},
-    policy::{Action, Approval},
-    record::{Attempt, McpRecord, Outcome, PolicyRecord, Record, Settings, Warm},
+    media::Urls,
     sse::Event,
-    usage::{Speed, Usage, UsageTotal},
+    usage::{Speed, Usage},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::borrow::Cow;
-use std::io::BufRead;
+use std::{borrow::Cow, io::BufRead};
 
 /// Bytes one request body may take: a model request, or a refresh of one.
 pub const BODY_LIMIT: usize = 512 * 1024 * 1024;
@@ -153,7 +145,7 @@ impl Effort {
         Self::Max,
     ];
     /// Claude's vocabulary, in picker order.
-    pub const ANTHROPIC: [Self; 6] = [
+    pub(crate) const ANTHROPIC: [Self; 6] = [
         Self::Default,
         Self::Low,
         Self::Medium,
@@ -183,8 +175,6 @@ impl Effort {
         }
     }
 }
-
-include!("wire/recorded.rs");
 
 /// Bytes of one reply's provider state.
 const REPLAY_LIMIT: usize = 2 * 1024 * 1024;
@@ -254,25 +244,25 @@ fn replays(
 /// The hash is a chain: each value's digest covers the one before it, so
 /// checking every reply of a request costs one pass over its bytes.
 #[derive(Clone)]
-pub struct Prefix {
+pub(crate) struct Prefix {
     digest: Digest,
     chain: [u8; 32],
 }
 impl Prefix {
-    pub fn new(tools: &Value, digest: Digest) -> Self {
+    pub(crate) fn new(tools: &Value, digest: Digest) -> Self {
         let chain = digest(&serde_json::to_vec(tools).expect("a JSON value encodes"));
         Self { digest, chain }
     }
-    pub fn add(&mut self, value: &Value) {
+    pub(crate) fn add(&mut self, value: &Value) {
         let mut bytes = self.chain.to_vec();
         serde_json::to_writer(&mut bytes, value).expect("a JSON value encodes");
         self.chain = (self.digest)(&bytes);
     }
-    pub fn hash(&self) -> String {
+    pub(crate) fn hash(&self) -> String {
         hex(&self.chain)
     }
     /// Whether `replay` came right after this prefix.
-    pub fn holds(&self, replay: &Replay) -> bool {
+    pub(crate) fn holds(&self, replay: &Replay) -> bool {
         replay.prefix.as_deref() == Some(self.hash().as_str())
     }
 }
@@ -447,7 +437,7 @@ pub struct ModelResult {
     pub replaced: Replaced,
 }
 /// Calls whose arguments `conversation::repair` replaced: ID, and why.
-pub type Replaced = Vec<(String, String)>;
+pub(crate) type Replaced = Vec<(String, String)>;
 
 /// What a model stream means, one event at a time.
 pub trait Decode {
@@ -458,9 +448,6 @@ pub trait Decode {
     /// terminal accounting and trailing framing validate. Malformed protocol
     /// data still fails immediately.
     fn event(&mut self, event: Event) -> Result<bool>;
-    /// Discard output and drain accounting to the protocol's terminal marker.
-    /// Unlike `event`, this never assembles or repairs an assistant message.
-    fn accounting(&mut self, event: Event) -> Result<bool>;
     /// Whether ordinary decoding saw its protocol's terminal marker. A
     /// caller must separately require successful trailing transport framing.
     fn terminal(&self) -> bool;
@@ -488,12 +475,6 @@ pub trait Decode {
     fn provider(&self) -> Option<&crate::diagnostic::Provider> {
         self.out().failure.as_ref()
     }
-    fn failure(&self) -> Option<&str> {
-        self.out()
-            .failure
-            .as_ref()
-            .and_then(|failure| failure.message.as_deref())
-    }
 }
 #[derive(Default)]
 pub struct Streamed {
@@ -520,28 +501,15 @@ pub fn decode<D: Decode, R: BufRead>(
     Ok(())
 }
 
-/// Drains discarded output through terminal accounting, including the trailing
-/// transport framing. EOF without a protocol terminator is never a refresh.
-#[cfg(test)]
-fn account<D: Decode>(decoder: &mut D, input: impl BufRead) -> Result<()> {
-    let mut events = Events::new(input, D::LIMIT);
-    while let Some(event) = events.event()? {
-        if decoder.accounting(event)? {
-            return events.finish();
-        }
-    }
-    Err(Error::new("IncompleteStream"))
-}
-
 /// Bytes one refresh body may take: replay material is kept up to an hour
 /// per session, so not inference's whole limit.
-pub const WARM_LIMIT: usize = 16 * 1024 * 1024;
+pub(crate) const WARM_LIMIT: usize = 16 * 1024 * 1024;
 
 /// The refresh that keeps `body`'s prompt cache warm: the same request with
 /// only its output cap at one token. A cap alias or budget thinking it
 /// cannot replay safely refuses the refresh, never the request. `body` is
 /// left as it was.
-pub fn warm_body(wire: Wire, body: &mut Value) -> Result<Vec<u8>> {
+pub(crate) fn warm_body(wire: Wire, body: &mut Value) -> Result<Vec<u8>> {
     let cap = match wire {
         Wire::ChatCompletions | Wire::AnthropicMessages => "max_tokens",
         Wire::OpenaiResponses => "max_output_tokens",
@@ -587,68 +555,8 @@ mod tests {
     include!("wire/tests_0.rs");
 }
 
-/// The wire's promises, as tests: what crosses, what never does, and the tags a
-/// second front end decodes.
-#[cfg(test)]
-mod recorded_tests {
-    include!("wire/recorded_tests_0.rs");
-}
-
 #[cfg(test)]
 pub(crate) mod codec_tests {
     include!("wire/codec_tests_0.rs");
     include!("wire/codec_tests_1.rs");
-}
-
-impl RecordedAttempt {
-    pub fn speed(&self) -> Speed {
-        let server = self.timings.unwrap_or_default();
-        let measured = self.usage.and_then(|usage| {
-            let (tokens, [first, last]) = match usage.reasoning_tokens {
-                Some(reasoning) => (
-                    usage.completion_tokens.saturating_sub(reasoning),
-                    self.answer_ms?,
-                ),
-                None => (usage.completion_tokens, self.output_ms?),
-            };
-            // The first token arrives as the timing starts.
-            crate::usage::Rate::measured(tokens.saturating_sub(1), last - first)
-        });
-        Speed {
-            decode: server.decode.or(measured),
-            ..server
-        }
-    }
-    /// How long the attempt reasoned before its answer began, when the
-    /// provider counted reasoning and timed both spans. Thinking that took
-    /// under a second is a burst, not a section of a turn, and yields none.
-    pub fn thinking(&self) -> Option<u64> {
-        self.usage?.reasoning_tokens.filter(|count| *count > 0)?;
-        let [output, _] = self.output_ms?;
-        let [answer, _] = self.answer_ms?;
-        answer.checked_sub(output).filter(|ms| *ms >= 1_000)
-    }
-    /// What it adds to `total`: the tokens and speed of a reply, or of one
-    /// that failed after its usage arrived; or, for one that failed after
-    /// output began without it, tokens spent but never counted.
-    pub fn count(&self, total: &mut UsageTotal) {
-        // A cancel that carries usage reports what it spent; one without usage
-        // is unknown, and a broken or refused response may have metered only
-        // part of its output. Both mark the total incomplete.
-        let last = total.last;
-        let cancelled = self.error.as_deref() == Some(Error::CANCELLED);
-        if self.error.is_some() && !(cancelled && self.usage.is_some()) {
-            total.complete = false;
-            total.unpriced = true;
-        }
-        if self.error.is_none() || self.usage.is_some() {
-            total.add(self.usage, self.cost_usd_estimate);
-            total.timed(self.speed());
-        } else if self.output_ms.is_some() {
-            total.add(None, None);
-        }
-        if self.summary {
-            total.last = last;
-        }
-    }
 }
