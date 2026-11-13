@@ -18,7 +18,7 @@ use lh_core::{
 use lh_host::file::Directory;
 use lh_session::{
     fold::State,
-    machine::{AddressedCall, Config, Effect, Input, Live, Machine, Now, Request},
+    machine::{Config, Effect, Input, Job, Machine, Now, Outside, Request},
     protocol::{Event, Glance, Stream},
     record::{Record, Seq},
     roster::Ended,
@@ -39,7 +39,8 @@ pub trait Workers {
     fn request(&mut self, id: u64, request: Request, back: Handle);
     fn abort(&mut self, id: u64);
     fn consult(&mut self, call: String, program: Argv, input: Value, back: Handle);
-    fn run(&mut self, call: AddressedCall, back: Handle);
+    fn freeze(&mut self, call: String, sources: Vec<Outside>, back: Handle);
+    fn run(&mut self, call: Job, back: Handle);
     fn kill(&mut self, call: &str);
 }
 
@@ -406,11 +407,8 @@ impl<W: Workers> Actor<W> {
 
                 events.extend(self.stream.events().into_iter().map(Event::Live));
 
-                if let Some((request, why)) = self.machine.question() {
-                    events.push(Event::Live(Live::Asked {
-                        call: request.call().to_owned(),
-                        why: why.to_owned(),
-                    }));
+                if let Some(asked) = self.machine.asked() {
+                    events.push(Event::Live(asked));
                 }
 
                 if events.into_iter().all(|event| view.send(event)) {
@@ -482,6 +480,9 @@ impl<W: Workers> Actor<W> {
                     self.workers.consult(call, program, input, back);
                 }
 
+                Effect::Freeze { call, sources } => {
+                    self.workers.freeze(call, sources, self.inbox.clone())
+                }
                 Effect::Run(request) => self.workers.run(*request, self.inbox.clone()),
                 Effect::Kill { call } => self.workers.kill(&call),
 

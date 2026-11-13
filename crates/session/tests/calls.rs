@@ -1,0 +1,682 @@
+//! One call at a time through plan, freeze, gate, decide, run and result:
+//! `docs/contract.md`, sections 4 to 6.
+mod common;
+use common::*;
+use lh_core::{
+    conversation::{Call, Message, Role, Skip, Status, ToolResult},
+    media::{Kind as MediaKind, Media},
+    policy::{Action, Approval},
+    value::{Id, Kind, Load, Ref},
+};
+use lh_session::{
+    fold::State,
+    machine::{Config, Effect, Input, Job, Outside, Ruling},
+    record::{Outcome, Record},
+};
+use serde_json::{Value, json};
+
+fn call(id: &str, arguments: Value) -> Call {
+    Call::shell(id.into(), arguments.to_string())
+}
+
+fn reply(session: &mut Session, calls: Vec<Call>) {
+    let mut message = Message::text(Role::Assistant, String::new());
+    message.tool_calls = calls;
+
+    session.reply(said(message));
+}
+
+/// A reference whose digest is `byte` repeated: enough to tell values apart.
+fn value(byte: u8) -> Ref {
+    Ref {
+        id: Id::of(&[byte; 32]),
+        kind: Kind::Bytes,
+        bytes: byte.into(),
+        media: None,
+        partial: false,
+    }
+}
+
+/// The target's answer: it exited, with this value or with none.
+fn exited(session: &mut Session, call: &str, value: Option<Ref>) {
+    let result = ToolResult {
+        exit_code: Some(0),
+        value,
+        ..ToolResult::new(Status::Exited)
+    };
+    let message = Message::tool(call.into(), result, "shown".into());
+
+    session.feed(Input::Ran {
+        call: call.into(),
+        ran: Ok(Box::new(message)),
+    });
+}
+
+/// The job the machine last handed to a target, taken off the effects.
+fn job(session: &mut Session) -> Job {
+    let index = (session.effects.iter())
+        .rposition(|effect| matches!(effect, Effect::Run(_)))
+        .expect("a call was handed to its target");
+    let Effect::Run(job) = session.effects.remove(index) else {
+        unreachable!()
+    };
+
+    *job
+}
+
+fn result<'a>(session: &'a Session, id: &str) -> &'a ToolResult {
+    let found = session.log.iter().find_map(|record| match record {
+        Record::Message { message, .. } if message.tool_call_id.as_deref() == Some(id) => {
+            message.result.as_ref()
+        }
+        _ => None,
+    });
+
+    found.expect("the call has a result")
+}
+
+fn policy<'a>(session: &'a Session, id: &str) -> Option<&'a lh_core::record::PolicyRecord> {
+    session.log.iter().find_map(|record| match record {
+        Record::Policy(policy) if policy.tool_call_id == id => Some(policy),
+        _ => None,
+    })
+}
+
+fn stdin(name: &str, value: Ref) -> Load {
+    Load {
+        slot: "stdin".into(),
+        name: name.into(),
+        value,
+    }
+}
+
+/// Recovers a log as the next process would find it.
+fn recovered(config: Config, log: Vec<Record>) -> Session {
+    let mut session = Session::resumed(config, log);
+    let effects = session.machine.recover(session.now());
+    session.take(effects);
+
+    session
+}
+
+#[test]
+fn each_call_is_decided_run_and_answered_before_the_next_is_looked_at() {
+    let mut session = Session::new(auto());
+    session.prompt("go");
+    reply(
+        &mut session,
+        vec![
+            call("a", json!({"command": "one"})),
+            call("b", json!({"command": "two"})),
+        ],
+    );
+
+    // The decision is appended and synced before the target is asked.
+    let tail: Vec<&str> = (session.effects.iter().rev().take(3).rev())
+        .map(|effect| match effect {
+            Effect::Append(record) if matches!(**record, Record::Policy(_)) => "policy",
+            Effect::Sync => "sync",
+            Effect::Run(_) => "run",
+            _ => "other",
+        })
+        .collect();
+    assert_eq!(tail, ["policy", "sync", "run"]);
+
+    assert_eq!(job(&mut session).ordinal, 0);
+    assert!(policy(&session, "b").is_none(), "b is not decided yet");
+
+    exited(&mut session, "a", None);
+    assert_eq!(job(&mut session).ordinal, 1);
+    exited(&mut session, "b", None);
+    session.reply(answer("done"));
+
+    assert_eq!(
+        session.kinds()[4..9],
+        [
+            "message:assistant",
+            "policy:allow",
+            "message:tool:exited",
+            "policy:allow",
+            "message:tool:exited",
+        ]
+    );
+    assert!(State::replay(&session.log).is_ok());
+}
+
+#[test]
+fn a_load_is_frozen_to_the_value_its_name_means_when_the_call_is_taken() {
+    let mut session = Session::new(auto());
+    session.prompt("go");
+    reply(
+        &mut session,
+        vec![
+            call("first", json!({"command": "first", "store": "x"})),
+            call(
+                "second",
+                json!({"command": "second", "load": "x", "store": "x"}),
+            ),
+            call("third", json!({"command": "third", "load": "x"})),
+            call("fourth", json!({"command": "fourth", "load": "1"})),
+        ],
+    );
+
+    assert!(job(&mut session).loads.is_empty());
+    exited(&mut session, "first", Some(value(1)));
+
+    // The second call reads what the first stored, not what it will store.
+    assert_eq!(job(&mut session).loads, [stdin("x", value(1))]);
+    exited(&mut session, "second", Some(value(2)));
+
+    assert_eq!(job(&mut session).loads, [stdin("x", value(2))]);
+    exited(&mut session, "third", None);
+
+    // A number is the value of the call with that ordinal.
+    assert_eq!(job(&mut session).loads, [stdin("1", value(2))]);
+    exited(&mut session, "fourth", None);
+
+    // The log says what each call was given, and replays to the same names.
+    assert_eq!(
+        policy(&session, "second").unwrap().loads,
+        [stdin("x", value(1))]
+    );
+    assert_eq!(
+        policy(&session, "third").unwrap().loads,
+        [stdin("x", value(2))]
+    );
+    assert!(State::replay(&session.log).is_ok());
+}
+
+#[test]
+fn the_result_line_binds_the_stored_name_and_only_to_a_value() {
+    let mut session = Session::new(auto());
+    session.prompt("go");
+    reply(
+        &mut session,
+        vec![
+            call("kept", json!({"command": "one", "store": "x"})),
+            call("empty", json!({"command": "two", "store": "y"})),
+            call("plain", json!({"command": "three"})),
+        ],
+    );
+
+    // The target names nothing: the machine binds.
+    exited(&mut session, "kept", Some(value(1)));
+    exited(&mut session, "empty", None);
+    exited(&mut session, "plain", Some(value(3)));
+
+    assert_eq!(result(&session, "kept").bound.as_deref(), Some("x"));
+    assert_eq!(result(&session, "empty").bound, None);
+    assert_eq!(result(&session, "plain").bound, None);
+
+    let state = State::replay(&session.log).unwrap();
+    assert!(state.meaning("x").is_some());
+    assert!(state.meaning("y").is_none());
+    assert!(state.meaning("2").is_some());
+}
+
+#[test]
+fn a_name_whose_call_produced_no_value_is_refused_for_the_rest_of_the_reply() {
+    let mut session = Session::new(auto());
+    session.prompt("go");
+    reply(
+        &mut session,
+        vec![call("old", json!({"command": "old", "store": "x"}))],
+    );
+    exited(&mut session, "old", Some(value(1)));
+
+    reply(
+        &mut session,
+        vec![
+            call("fails", json!({"command": "new", "store": "x"})),
+            call("reads", json!({"command": "use", "load": "x"})),
+            call("again", json!({"command": "new", "store": "x"})),
+            call("fresh", json!({"command": "use", "load": "x"})),
+        ],
+    );
+    exited(&mut session, "fails", None);
+
+    // Not yesterday's x: the call is answered without a decision or a target.
+    assert_eq!(result(&session, "reads").reason, Some(Skip::Invalid));
+    assert!(policy(&session, "reads").is_none());
+
+    // A later call of the reply that does store it makes it readable again.
+    exited(&mut session, "again", Some(value(2)));
+    assert_eq!(job(&mut session).loads, [stdin("x", value(2))]);
+    exited(&mut session, "fresh", None);
+
+    // In the next reply the name means what the log binds: nothing was unbound.
+    reply(
+        &mut session,
+        vec![
+            call("unplannable", json!({"store": "x"})),
+            call("refused", json!({"command": "use", "load": "x"})),
+        ],
+    );
+    assert_eq!(result(&session, "unplannable").reason, Some(Skip::Invalid));
+    assert_eq!(result(&session, "refused").reason, Some(Skip::Invalid));
+
+    reply(
+        &mut session,
+        vec![call("later", json!({"command": "use", "load": "x"}))],
+    );
+    assert_eq!(job(&mut session).loads, [stdin("x", value(2))]);
+}
+
+#[test]
+fn a_name_that_means_nothing_is_answered_without_a_decision_or_a_target() {
+    let mut session = Session::new(auto());
+    session.prompt("go");
+    reply(
+        &mut session,
+        vec![
+            call("unbound", json!({"command": "use", "load": "never"})),
+            call("ahead", json!({"command": "use", "load": "1"})),
+            call("valueless", json!({"command": "use", "load": "0"})),
+        ],
+    );
+
+    for id in ["unbound", "ahead", "valueless"] {
+        assert_eq!(result(&session, id).reason, Some(Skip::Invalid), "{id}");
+        assert!(policy(&session, id).is_none(), "{id}");
+    }
+    assert!(!session.has(|effect| matches!(effect, Effect::Run(_))));
+}
+
+/// A session whose prompt carried the attachment `note.pdf`.
+fn attached() -> (Session, Media) {
+    let file = Media {
+        kind: MediaKind::Pdf,
+        bytes: 1,
+        width: 0,
+        height: 0,
+        sha256: "a".repeat(64),
+        name: Some("note.pdf".into()),
+    };
+    let mut user = Message::text(Role::User, "see the note".into());
+    user.files.push(file.clone());
+
+    let mut log = opening();
+    log.extend([
+        serde_json::from_value(json!({"type": "started", "turn": 1, "at_ms": 2})).unwrap(),
+        Record::Message {
+            message: Box::new(user),
+            input: None,
+        },
+        Record::Message {
+            message: Box::new(Message::text(Role::Assistant, "seen".into())),
+            input: None,
+        },
+        serde_json::from_value(json!({"type": "done", "turn": 1, "outcome": "completed",
+            "timing": {"total_ms": 0, "ended_unix_ms": 9, "by_phase": {}}}))
+        .unwrap(),
+    ]);
+
+    (
+        Session::resumed(config(json!({"shell": ["judge"]})), log),
+        file,
+    )
+}
+
+fn sources(session: &Session) -> Vec<Outside> {
+    let found = session.effects.iter().find_map(|effect| match effect {
+        Effect::Freeze { sources, .. } => Some(sources.clone()),
+        _ => None,
+    });
+
+    found.expect("the host was asked to freeze")
+}
+
+#[test]
+fn a_file_is_frozen_by_the_host_before_the_gate_and_the_gate_sees_the_value() {
+    let (mut session, file) = attached();
+    session.prompt("use it");
+    reply(
+        &mut session,
+        vec![call("c", json!({"command": "wc", "load": "note.pdf"}))],
+    );
+
+    assert_eq!(sources(&session), [Outside::Attachment(file.file())]);
+    assert!(!session.has(|effect| matches!(effect, Effect::Consult { .. })));
+    assert!(policy(&session, "c").is_none());
+
+    session.feed(Input::Frozen {
+        call: "c".into(),
+        frozen: Ok(vec![value(7)]),
+    });
+
+    // The program is shown the frozen value, not a name it would resolve.
+    let input = session.effects.iter().find_map(|effect| match effect {
+        Effect::Consult { input, .. } => Some(input.clone()),
+        _ => None,
+    });
+    let loads = json!([stdin("note.pdf", value(7))]);
+    assert_eq!(input.unwrap()["loads"], loads);
+
+    session.feed(Input::Ruled {
+        call: "c".into(),
+        ruling: Ok(Ruling {
+            action: Action::Allow,
+            why: None,
+        }),
+    });
+
+    assert_eq!(
+        policy(&session, "c").unwrap().loads,
+        [stdin("note.pdf", value(7))]
+    );
+    assert_eq!(job(&mut session).loads, [stdin("note.pdf", value(7))]);
+    assert!(State::replay(&session.log).is_ok());
+}
+
+#[test]
+fn a_mounted_file_is_frozen_by_its_spelling_and_a_failed_snapshot_runs_nothing() {
+    let mut session = Session::new(auto());
+    session.prompt("go");
+    reply(
+        &mut session,
+        vec![
+            call("gone", json!({"command": "wc", "load": "ROOT/missing"})),
+            call("next", json!({"command": "true"})),
+        ],
+    );
+
+    assert_eq!(sources(&session), [Outside::Mounted("ROOT/missing".into())]);
+
+    session.feed(Input::Frozen {
+        call: "gone".into(),
+        frozen: Err("ROOT/missing does not exist".into()),
+    });
+
+    let gone = result(&session, "gone");
+    assert_eq!(gone.reason, Some(Skip::Invalid));
+    assert_eq!(gone.error.as_deref(), Some("ROOT/missing does not exist"));
+    assert!(policy(&session, "gone").is_none());
+
+    // It was that call's mistake: the reply goes on.
+    assert_eq!(job(&mut session).request.call(), "next");
+}
+
+#[test]
+fn a_stop_while_a_file_freezes_leaves_the_call_undecided() {
+    let mut session = Session::new(auto());
+    session.prompt("go");
+    reply(
+        &mut session,
+        vec![
+            call("c", json!({"command": "wc", "load": "ROOT/file"})),
+            call("d", json!({"command": "true"})),
+        ],
+    );
+
+    session.feed(Input::Stop);
+    assert!(
+        session
+            .log
+            .iter()
+            .all(|record| !matches!(record, Record::Done(_)))
+    );
+
+    session.feed(Input::Frozen {
+        call: "c".into(),
+        frozen: Ok(vec![value(7)]),
+    });
+
+    for id in ["c", "d"] {
+        assert_eq!(result(&session, id).reason, Some(Skip::NotRun));
+        assert!(policy(&session, id).is_none());
+    }
+    assert!(!session.has(|effect| matches!(effect, Effect::Run(_))));
+    assert_eq!(outcome(&session), Outcome::Cancelled);
+    assert!(State::replay(&session.log).is_ok());
+}
+
+#[test]
+fn a_halt_leaves_the_calls_after_it_without_a_policy_line() {
+    // Nobody can answer the ask.
+    let mut unattended = Session::new(Config {
+        approver: false,
+        ..config(json!({}))
+    });
+    unattended.prompt("go");
+    reply(
+        &mut unattended,
+        vec![
+            call("asks", json!({"command": "one"})),
+            call("after", json!({"command": "two"})),
+        ],
+    );
+
+    assert_eq!(
+        policy(&unattended, "asks").unwrap().decision,
+        Some(Action::Ask)
+    );
+    assert_eq!(
+        result(&unattended, "asks").reason,
+        Some(Skip::ApprovalRequired)
+    );
+    assert!(policy(&unattended, "after").is_none());
+    assert_eq!(result(&unattended, "after").reason, Some(Skip::NotRun));
+    assert_eq!(outcome(&unattended), Outcome::ApprovalRequired);
+
+    // The user stops instead of answering.
+    let mut stopped = Session::new(config(json!({})));
+    stopped.prompt("go");
+    reply(
+        &mut stopped,
+        vec![
+            call("asks", json!({"command": "one"})),
+            call("after", json!({"command": "two"})),
+        ],
+    );
+    stopped.feed(Input::Stop);
+
+    let asked = policy(&stopped, "asks").unwrap();
+    assert_eq!(asked.approval, Some(Approval::Cancelled));
+    assert_eq!(result(&stopped, "asks").reason, Some(Skip::NotRun));
+    assert!(policy(&stopped, "after").is_none());
+    assert_eq!(outcome(&stopped), Outcome::Cancelled);
+
+    // A decline is an answer: the reply goes on.
+    let mut declined = Session::new(config(json!({})));
+    declined.prompt("go");
+    reply(
+        &mut declined,
+        vec![
+            call("asks", json!({"command": "one"})),
+            call("after", json!({"command": "two"})),
+        ],
+    );
+    declined.feed(Input::Answer {
+        call: "asks".into(),
+        approval: Approval::Deny,
+    });
+
+    assert_eq!(result(&declined, "asks").reason, Some(Skip::Declined));
+    assert!(declined.machine.asked().is_some(), "the next call asks");
+
+    for session in [&unattended, &stopped] {
+        assert!(State::replay(&session.log).is_ok());
+    }
+}
+
+#[test]
+fn a_crash_before_the_decision_leaves_a_call_that_never_started() {
+    let mut session = Session::new(config(json!({})));
+    session.prompt("go");
+    reply(
+        &mut session,
+        vec![
+            call("a", json!({"command": "one"})),
+            call("b", json!({"command": "two"})),
+        ],
+    );
+    assert!(policy(&session, "a").is_none(), "it waits for an answer");
+
+    let recovered = recovered(auto(), session.log);
+
+    for id in ["a", "b"] {
+        assert_eq!(result(&recovered, id).reason, Some(Skip::NotRun));
+    }
+    assert_eq!(outcome(&recovered), Outcome::Failed);
+    assert!(State::replay(&recovered.log).is_ok());
+}
+
+#[test]
+fn a_crash_after_the_decision_leaves_one_call_that_may_have_run() {
+    let mut session = Session::new(auto());
+    session.prompt("go");
+    reply(
+        &mut session,
+        vec![
+            call("a", json!({"command": "one"})),
+            call("b", json!({"command": "two"})),
+            call("c", json!({"command": "three"})),
+        ],
+    );
+    exited(&mut session, "a", None);
+    assert!(session.runs("b"));
+
+    let recovered = recovered(auto(), session.log);
+
+    // It is never run again, and never said to have ended some way.
+    assert_eq!(result(&recovered, "a").status, Status::Exited);
+    assert_eq!(result(&recovered, "b").status, Status::Interrupted);
+    assert_eq!(result(&recovered, "c").reason, Some(Skip::NotRun));
+    assert!(!recovered.has(|effect| matches!(effect, Effect::Run(_))));
+    assert_eq!(outcome(&recovered), Outcome::Failed);
+    assert!(State::replay(&recovered.log).is_ok());
+}
+
+#[test]
+fn a_crash_after_a_decision_that_let_nothing_through_ends_as_the_decision_says() {
+    let mut session = Session::new(config(json!({"shell": {".*": "deny"}})));
+    session.prompt("go");
+    reply(&mut session, vec![call("a", json!({"command": "one"}))]);
+
+    // The crash came between the policy line and the result line.
+    let cut = session
+        .log
+        .iter()
+        .rposition(|record| matches!(record, Record::Policy(_)));
+    session.log.truncate(cut.unwrap() + 1);
+
+    let recovered = recovered(auto(), session.log);
+
+    assert_eq!(result(&recovered, "a").reason, Some(Skip::Denied));
+    assert!(State::replay(&recovered.log).is_ok());
+}
+
+/// A log up to a reply that makes the calls `a` (which stores `x`) and `b`.
+fn open_reply() -> Vec<Record> {
+    let mut session = Session::new(config(json!({})));
+    session.prompt("go");
+    reply(
+        &mut session,
+        vec![
+            call("a", json!({"command": "one", "store": "x"})),
+            call("b", json!({"command": "two", "load": "x"})),
+        ],
+    );
+
+    session.log
+}
+
+fn record(value: Value) -> Record {
+    serde_json::from_value(value).unwrap()
+}
+
+fn allow(call: &str) -> Record {
+    record(json!({"type": "policy", "tool_call_id": call, "decision": "allow", "approval": null}))
+}
+
+fn ran(call: &str, value: Option<Ref>) -> Record {
+    let result = ToolResult {
+        exit_code: Some(0),
+        bound: value.as_ref().map(|_| "x".into()),
+        value,
+        ..ToolResult::new(Status::Exited)
+    };
+
+    Record::Message {
+        message: Box::new(Message::tool(call.into(), result, "shown".into())),
+        input: None,
+    }
+}
+
+#[test]
+fn the_log_refuses_a_result_its_decision_does_not_allow() {
+    let log = open_reply();
+
+    // Nothing ran without a decision that let it.
+    let mut state = State::replay(&log).unwrap();
+    assert!(state.apply(&ran("a", None)).is_err());
+
+    // A denied call did not run, and was not skipped for another reason.
+    let deny = record(
+        json!({"type": "policy", "tool_call_id": "a", "decision": "deny",
+                             "approval": null}),
+    );
+    state.apply(&deny).unwrap();
+    assert!(state.apply(&ran("a", None)).is_err());
+
+    let skipped = |reason: Skip| Record::Message {
+        message: Box::new(Message::tool(
+            "a".into(),
+            ToolResult::skipped(reason),
+            "shown".into(),
+        )),
+        input: None,
+    };
+    assert!(state.apply(&skipped(Skip::NotRun)).is_err());
+    assert!(state.apply(&skipped(Skip::Declined)).is_err());
+    state.apply(&skipped(Skip::Denied)).unwrap();
+
+    // A decision says something, and an approval answers only an ask.
+    let mut state = State::replay(&log).unwrap();
+    let undecided = record(
+        json!({"type": "policy", "tool_call_id": "a", "decision": null,
+                                  "approval": null}),
+    );
+    let unasked = record(
+        json!({"type": "policy", "tool_call_id": "a", "decision": "allow",
+                                "approval": "allow_once"}),
+    );
+    assert!(state.apply(&undecided).is_err());
+    assert!(state.apply(&unasked).is_err());
+}
+
+#[test]
+fn the_log_refuses_a_second_decision_while_a_call_may_be_running() {
+    let mut state = State::replay(&open_reply()).unwrap();
+
+    state.apply(&allow("a")).unwrap();
+    assert!(state.apply(&allow("b")).is_err());
+    assert!(state.apply(&allow("a")).is_err());
+
+    state.apply(&ran("a", Some(value(1)))).unwrap();
+    state.apply(&allow("b")).unwrap();
+}
+
+#[test]
+fn the_log_refuses_a_load_that_is_not_what_its_name_means() {
+    let mut state = State::replay(&open_reply()).unwrap();
+    state.apply(&allow("a")).unwrap();
+    state.apply(&ran("a", Some(value(1)))).unwrap();
+
+    let loading = |name: &str, value: Ref| {
+        record(
+            json!({"type": "policy", "tool_call_id": "b", "decision": "allow",
+                      "approval": null, "loads": [stdin(name, value)]}),
+        )
+    };
+
+    assert!(
+        state.apply(&loading("x", value(2))).is_err(),
+        "another value"
+    );
+    assert!(
+        state.apply(&loading("never", value(1))).is_err(),
+        "no such name"
+    );
+    state.apply(&loading("x", value(1))).unwrap();
+}

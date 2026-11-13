@@ -36,12 +36,18 @@ impl Session {
 
     /// Selects one of the three unchanged wire decoders.
     fn wire(endpoint: &str, wire: &str) -> Self {
+        Self::configured(endpoint, wire, json!({}))
+    }
+
+    fn configured(endpoint: &str, wire: &str, extra: Value) -> Self {
         let root = tempdir();
         let path = root.path().join("config.json");
-        write(
-            &path,
-            config(json!({"endpoint":endpoint,"model":"m","wire":wire,"max_tokens":1024})),
-        );
+        let mut settings = json!({"endpoint":endpoint,"model":"m","wire":wire,"max_tokens":1024});
+        settings
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        write(&path, config(settings));
         let mut config = Config::load(&path, None).unwrap();
         config.auto = true;
         config.shell = Some(Argv::try_from(vec!["/bin/sh".into(), "-c".into()]).unwrap());
@@ -230,7 +236,7 @@ fn service_unavailable_is_evidence_then_machine_retry() {
 
 /// Store, load and ordinary shell calls share the existing executor envelopes.
 #[test]
-fn shell_store_load_and_artifacts_match_executor() {
+fn shell_store_load_and_objects_match_executor() {
     let calls = json!([
         {"index":0,"id":"a","type":"function","function":{"name":"shell","arguments":json!({"command":"printf abc","store":"saved"}).to_string()}},
         {"index":1,"id":"b","type":"function","function":{"name":"shell","arguments":json!({"command":"cat","load":"saved"}).to_string()}}
@@ -247,17 +253,21 @@ fn shell_store_load_and_artifacts_match_executor() {
         })
         .collect();
     assert_eq!(tools.len(), 2);
-    for (index, message) in tools.iter().enumerate() {
+    let objects = lh_host::objects::Objects::open(session.root.path()).unwrap();
+    for message in &tools {
         let result = message.result.as_ref().unwrap();
+        assert_eq!(result.artifact, None);
+        assert!(result.started_ms.is_some());
+        let value = result.value.as_ref().unwrap();
+        objects.verify(value).unwrap();
+        assert_eq!(fs::read(objects.path(&value.id)).unwrap(), b"abc");
         assert_eq!(
-            result.artifact.as_deref(),
-            Some(format!("tool-{index}.bin").as_str())
-        );
-        assert_eq!(
-            fs::read(session.root.path().join(result.artifact.as_ref().unwrap())).unwrap(),
-            b"abc"
+            value.id.as_str(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
     }
+    assert!(!session.root.path().join("tool-0.bin").exists());
+    assert!(!session.root.path().join("tool-1.bin").exists());
     assert!(tools[1].content.as_deref().unwrap().contains("abc"));
     let requests = peer.finish();
     assert_eq!(
@@ -451,12 +461,10 @@ fn unoffered_mcp_server_is_refused_without_starting() {
         let id = request.call().to_owned();
         let back = session.actor.handle();
         session.actor.workers().run(
-            lh_session::machine::AddressedCall {
+            lh_session::machine::Job {
                 request,
-                addresses: lh_session::fold::Addresses {
-                    number: 0,
-                    load: None,
-                },
+                ordinal: 0,
+                loads: Vec::new(),
             },
             back,
         );
@@ -470,4 +478,158 @@ fn unoffered_mcp_server_is_refused_without_starting() {
         );
         assert!(session.mailbox.try_recv().is_err());
     }
+}
+
+/// Mutable attachments and mounts are copied once, before they can change.
+#[test]
+fn outside_files_freeze_to_objects_or_fail_clearly() {
+    use lh_core::value::VALUE_LIMIT;
+    use lh_session::machine::Outside;
+
+    let root = tempdir();
+    fs::write(root.path().join("notes"), b"mounted").unwrap();
+    let mut session = Session::configured(
+        "http://127.0.0.1:1",
+        "chat_completions",
+        json!({"mounts": {"docs": root.path()}}),
+    );
+    fs::write(session.root.path().join("attachment"), b"attached").unwrap();
+    let back = session.actor.handle();
+    session.actor.workers().freeze(
+        "c".into(),
+        vec![
+            Outside::Attachment("attachment".into()),
+            Outside::Mounted("docs/notes".into()),
+        ],
+        back,
+    );
+    let Mail::Input(Input::Frozen { call, frozen }) = session.receive() else {
+        panic!()
+    };
+    assert_eq!(call, "c");
+    let frozen = frozen.unwrap();
+    assert_eq!(frozen.len(), 2);
+    fs::write(session.root.path().join("attachment"), b"changed").unwrap();
+    fs::write(root.path().join("notes"), b"changed").unwrap();
+    let objects = lh_host::objects::Objects::open(session.root.path()).unwrap();
+    for (value, bytes) in frozen.iter().zip([b"attached".as_slice(), b"mounted"]) {
+        objects.verify(value).unwrap();
+        assert_eq!(fs::read(objects.path(&value.id)).unwrap(), bytes);
+    }
+
+    let large = fs::File::create(session.root.path().join("large")).unwrap();
+    large.set_len(VALUE_LIMIT + 1).unwrap();
+    for (source, expected) in [
+        (Outside::Attachment("missing".into()), "cannot be read"),
+        (Outside::Mounted("missing/path".into()), "no mount is named"),
+        (Outside::Attachment("large".into()), "ValueLimit"),
+    ] {
+        let back = session.actor.handle();
+        session
+            .actor
+            .workers()
+            .freeze("bad".into(), vec![source], back);
+        let Mail::Input(Input::Frozen {
+            frozen: Err(why), ..
+        }) = session.receive()
+        else {
+            panic!()
+        };
+        assert!(why.contains(expected), "{why}");
+        assert!(session.mailbox.try_recv().is_err());
+    }
+}
+
+/// A target has no name resolver: even a later binding cannot replace its stdin.
+#[test]
+fn jobs_read_frozen_bytes_and_lost_objects_never_start_commands() {
+    use lh_core::{
+        tool::ShellCall,
+        value::{Kind, Load, VALUE_LIMIT},
+    };
+    use lh_session::machine::{Job, ToolRequest};
+
+    let mut session = Session::new("http://127.0.0.1:1");
+    let objects = lh_host::objects::Objects::open(session.root.path()).unwrap();
+    let frozen = objects.put(b"old", VALUE_LIMIT, Kind::Bytes).unwrap();
+    let rebound = objects.put(b"new", VALUE_LIMIT, Kind::Bytes).unwrap();
+    assert_ne!(frozen.id, rebound.id);
+    let marker = session.root.path().join("executed");
+    let command = format!("printf ran > '{}'; cat", marker.display());
+    let job = Job {
+        request: ToolRequest::Shell(ShellCall {
+            tool_call_id: "c".into(),
+            command: Some(command),
+            shell: Argv::read("/bin/sh\n-c").unwrap(),
+            timeout: 10,
+            view: false,
+            load: Some("same-name".into()),
+            store: None,
+        }),
+        ordinal: 0,
+        loads: vec![Load {
+            slot: "stdin".into(),
+            name: "same-name".into(),
+            value: frozen.clone(),
+        }],
+    };
+    let back = session.actor.handle();
+    session.actor.workers().run(job.clone(), back);
+    let Mail::Input(Input::Ran {
+        ran: Ok(message), ..
+    }) = session.receive()
+    else {
+        panic!()
+    };
+    let value = message.result.as_ref().unwrap().value.as_ref().unwrap();
+    assert_eq!(fs::read(objects.path(&value.id)).unwrap(), b"old");
+    assert!(marker.exists());
+    fs::remove_file(&marker).unwrap();
+
+    // Both a same-sized corruption and a missing object are lost, never fallback input.
+    fs::write(objects.path(&frozen.id), b"bad").unwrap();
+    for missing in [false, true] {
+        if missing {
+            fs::remove_file(objects.path(&frozen.id)).unwrap();
+        }
+        let back = session.actor.handle();
+        session.actor.workers().run(job.clone(), back);
+        let Mail::Input(Input::Ran { ran: Err(why), .. }) = session.receive() else {
+            panic!()
+        };
+        assert!(why.contains("ValueLost"), "{why}");
+        assert!(!marker.exists());
+    }
+}
+
+/// Policy programs receive a real absolute object path, not a model-written path.
+#[test]
+fn consultation_adds_an_existing_frozen_path() {
+    use lh_core::value::{Kind, VALUE_LIMIT};
+
+    let mut session = Session::new("http://127.0.0.1:1");
+    let objects = lh_host::objects::Objects::open(session.root.path()).unwrap();
+    let value = objects.put(b"frozen", VALUE_LIMIT, Kind::Bytes).unwrap();
+    let captured = session.root.path().join("policy-input");
+    let program = Argv::try_from(vec![
+        "/bin/sh".into(),
+        "-c".into(),
+        format!("cat > '{}'; exit 0", captured.display()),
+    ])
+    .unwrap();
+    let back = session.actor.handle();
+    session.actor.workers().consult(
+        "c".into(),
+        program,
+        json!({"loads": [{"slot": "stdin", "name": "notes", "value": value}]}),
+        back,
+    );
+    let Mail::Input(Input::Ruled { ruling: Ok(_), .. }) = session.receive() else {
+        panic!()
+    };
+    let input: Value = serde_json::from_slice(&fs::read(captured).unwrap()).unwrap();
+    let path = std::path::Path::new(input["loads"][0]["path"].as_str().unwrap());
+    assert!(path.is_absolute());
+    assert_eq!(fs::read(path).unwrap(), b"frozen");
+    assert_eq!(input["loads"][0]["value"], json!(value));
 }

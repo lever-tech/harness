@@ -7,12 +7,10 @@ use crate::{
 use lh_core::{
     conversation::{AgentAction, Message},
     error::Error,
+    value::Load,
 };
 use lh_host::cancel::{self, Flag};
-use lh_session::{
-    fold::Addresses,
-    machine::{AgentCall, Input},
-};
+use lh_session::machine::{AgentCall, Input};
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
@@ -59,7 +57,8 @@ pub(super) fn start(
     settings: Arc<Settings>,
     registry: &Registry,
     mut call: AgentCall,
-    addresses: Addresses,
+    number: usize,
+    loads: Vec<Load>,
     back: Handle,
 ) -> Option<Job<String>> {
     let cancel = Arc::new(Flag::new(false));
@@ -81,9 +80,7 @@ pub(super) fn start(
         };
         let _ = catch_unwind(AssertUnwindSafe(|| {
             let started = settings.clock.moment();
-            let number = addresses.number;
-            let ask = loaded(&settings, &mut call, addresses.load.as_deref())
-                .and_then(|()| ask(&settings, &call));
+            let ask = loaded(&settings, &mut call, &loads).and_then(|()| ask(&settings, &call));
             let store = call.arguments.store.clone();
             let reply: crate::registry::agents::Reply = Box::new(move |given| {
                 let result = catch_unwind(AssertUnwindSafe(|| {
@@ -182,10 +179,9 @@ fn ask(settings: &Settings, call: &AgentCall) -> std::result::Result<Ask, String
 fn loaded(
     settings: &Settings,
     call: &mut AgentCall,
-    artifact: Option<&str>,
+    loads: &[Load],
 ) -> std::result::Result<(), String> {
     use lh_core::conversation::PROMPT_LIMIT;
-    use lh_host::file::Directory;
     use std::io::Read;
 
     let AgentAction::Send {
@@ -196,10 +192,9 @@ fn loaded(
     else {
         return Ok(());
     };
-    let dir = Directory::open(&settings.directory).map_err(|error| error.report(false))?;
-    let input = output::input(settings, &dir, Some(load), artifact)
+    let input = output::input(settings, loads, "prompt")
         .map_err(|error| error.report(false))?
-        .expect("load requested");
+        .ok_or("MissingLoad")?;
     let over = || {
         format!(
             "load {load:?} makes the prompt over {} KiB",

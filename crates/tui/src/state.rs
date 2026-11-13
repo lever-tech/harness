@@ -1175,6 +1175,7 @@ pub(crate) mod tests {
                 rule: None,
                 why: None,
                 approval: None,
+                loads: Vec::new(),
             }),
             msg(tool),
             rec(Role::Assistant, "done"),

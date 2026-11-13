@@ -6,6 +6,7 @@
 //! effects and reports back:
 //!
 //! - every `Request` ends in exactly one `Replied`, also after an `Abort`;
+//! - every `Freeze` ends in exactly one `Frozen`;
 //! - every `Consult` ends in exactly one `Ruled`;
 //! - every `Run` ends in exactly one `Ran`, also after a `Kill`;
 //! - `Tick` is due at [`Machine::deadline`].
@@ -13,7 +14,7 @@
 //! Nothing here waits, so nothing is polled: a prompt, a stop or an answer is
 //! handled in whatever stage it arrives. A record is applied to the fold
 //! before it is handed out, so the machine never holds a fact its log lacks.
-mod batch;
+mod call;
 mod compact;
 mod request;
 pub mod settings;
@@ -36,6 +37,7 @@ use lh_core::{
     time::{Moment, Wall},
     tool::ShellCall,
     usage::Usage,
+    value::{Load, Ref},
     wire::ModelResult,
 };
 use serde::{Deserialize, Serialize};
@@ -111,6 +113,12 @@ pub enum Input {
         request: u64,
         exchange: Box<Exchange>,
     },
+    /// The host froze a call's files, in the order they were named, or
+    /// says in words for the model why it could not.
+    Frozen {
+        call: String,
+        frozen: std::result::Result<Vec<Ref>, String>,
+    },
     /// A policy program ruled on a call, or could not.
     Ruled {
         call: String,
@@ -178,14 +186,17 @@ pub enum Effect {
     Request { id: u64, request: Box<Request> },
     /// Stop a request; its `Replied` still comes.
     Abort { id: u64 },
+    /// Copy the files a call loads into the object store, so that what the
+    /// gate sees is what the target gets.
+    Freeze { call: String, sources: Vec<Outside> },
     /// Ask a policy program about a call.
     Consult {
         call: String,
         program: Argv,
         input: Value,
     },
-    /// Run an approved call.
-    Run(Box<AddressedCall>),
+    /// Run a call its decision let through. The decision is on disk.
+    Run(Box<Job>),
     /// Stop a running call; its `Ran` still comes.
     Kill { call: String },
     /// Tell the views something no record holds.
@@ -223,11 +234,24 @@ pub enum ToolRequest {
     Agent(AgentCall),
 }
 
-/// A worker handoff with all log-derived facts resolved by the machine.
+/// Bytes a call loads that are not a value yet: the host snapshots them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outside {
+    /// An attachment's file in the session directory.
+    Attachment(String),
+    /// A file under a mount, as `MOUNT/PATH`.
+    Mounted(String),
+}
+
+/// Everything a target needs to run one call. It resolves no name and reads
+/// no log.
 #[derive(Clone)]
-pub struct AddressedCall {
+pub struct Job {
     pub request: ToolRequest,
-    pub addresses: crate::fold::Addresses,
+    /// The call's place among every call the session ever made.
+    pub ordinal: usize,
+    /// Its inputs, frozen: what the gate saw.
+    pub loads: Vec<Load>,
 }
 
 /// A parsed MCP call; endpoint configuration belongs to the worker, not the session.
@@ -252,10 +276,13 @@ pub enum Live {
     Delta(Delta),
     /// Text a broken reply showed is not kept: the retry starts over.
     Dropped,
-    /// The user is asked about a call.
+    /// The user is asked about a call: which rule asks, and every input
+    /// the call would be given, frozen.
     Asked {
         call: String,
         why: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        loads: Vec<Load>,
     },
 }
 
@@ -265,12 +292,14 @@ enum Stage {
     Request(request::Requesting),
     /// A failed request waits for its retry.
     Backoff(request::Backoff),
-    /// A policy program decides `calls[next]` of the batch.
-    Consult(batch::Batch),
-    /// The user decides `calls[next]`.
-    Approval(batch::Batch),
-    /// `calls[next]` runs.
-    Run(batch::Batch),
+    /// The host freezes the files the reply's current call loads.
+    Freeze(call::Calls),
+    /// A policy program decides the current call.
+    Consult(call::Calls),
+    /// The user decides it.
+    Approval(call::Calls),
+    /// It runs.
+    Run(call::Calls),
 }
 
 pub struct Machine {
@@ -324,10 +353,11 @@ impl Machine {
         }
     }
 
-    /// The call the user is asked about, and why.
-    pub fn question(&self) -> Option<(&ToolRequest, &str)> {
+    /// The question that waits for an answer, as the views were told it:
+    /// what a view that joins now has to be told.
+    pub fn asked(&self) -> Option<Live> {
         match &self.stage {
-            Stage::Approval(batch) => batch.question(),
+            Stage::Approval(reply) => reply.asked(),
             _ => None,
         }
     }
@@ -390,6 +420,7 @@ impl Machine {
             Input::Answer { call, approval } => self.answer(&call, approval, now),
             Input::Delta { request, delta } => self.delta(request, delta, now),
             Input::Replied { request, exchange } => self.replied(request, *exchange, now),
+            Input::Frozen { call, frozen } => self.frozen(&call, frozen, now),
             Input::Ruled { call, ruling } => self.ruled(&call, ruling, now),
             Input::Ran { call, ran } => self.ran(&call, ran, now),
             Input::Tick => self.tick(now),
@@ -562,21 +593,22 @@ impl Machine {
 
             Stage::Backoff(_) => self.finish(Outcome::Cancelled, None, now),
 
-            // Its ruling still comes; the batch ends there.
-            Stage::Consult(batch) => {
+            // What was asked for still comes; the reply ends there, its
+            // call undecided.
+            stage @ (Stage::Freeze(_) | Stage::Consult(_)) => {
                 self.phase(now, Phase::Stopping, None);
-                self.stage = Stage::Consult(batch);
+                self.stage = stage;
                 Ok(())
             }
 
-            Stage::Approval(batch) => self.answered(batch, Approval::Cancelled, now),
+            Stage::Approval(reply) => self.answered(reply, Approval::Cancelled, now),
 
-            Stage::Run(batch) => {
+            Stage::Run(reply) => {
                 self.phase(now, Phase::Stopping, None);
                 self.effects.push(Effect::Kill {
-                    call: batch.current().to_owned(),
+                    call: reply.current().to_owned(),
                 });
-                self.stage = Stage::Run(batch);
+                self.stage = Stage::Run(reply);
                 Ok(())
             }
         }
@@ -587,32 +619,28 @@ impl Machine {
             return Ok(());
         }
 
-        // Calls run one at a time, in order, and only after their decisions
-        // are on disk. So at most one open call may have run: the first one
-        // its decision let through. The others never started.
-        let open: Vec<(String, bool)> = (self.state.open_calls().iter())
+        // `docs/contract.md`, section 6. A call without a decision never
+        // started. A call its decision let through may have run, and there
+        // is at most one. Any other decision ends as it says.
+        let open: Vec<(String, Option<Skip>)> = (self.state.open_calls().iter())
             .map(|call| {
-                let decision = self.state.decision(&call.id);
-                let allowed = decision.is_some_and(|policy| {
-                    policy::skip_reason(policy.decision, policy.approval) == Ok(None)
-                });
+                let skip = match self.state.decision(&call.id) {
+                    Some(policy) => policy::skip_reason(policy.decision, policy.approval)?,
+                    None => Some(Skip::NotRun),
+                };
 
-                (call.id.clone(), allowed)
+                Ok((call.id.clone(), skip))
             })
-            .collect();
+            .collect::<Result<_>>()?;
 
-        let mut started = false;
-
-        for (call, allowed) in open {
-            let message = match allowed && !started {
-                true => {
-                    started = true;
-
+        for (call, skip) in open {
+            let message = match skip {
+                Some(skip) => call::skipped(call, skip, None),
+                None => {
                     let result = ToolResult::new(CallStatus::Interrupted);
                     let text = result.headline();
                     Message::tool(call, result, text)
                 }
-                false => batch::skipped(call, Skip::NotRun, None),
             };
 
             self.message(message)?;

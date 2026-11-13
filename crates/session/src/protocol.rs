@@ -298,11 +298,13 @@ impl Stream {
     }
 }
 
-/// The user is asked whether a call may run.
+/// The user is asked whether a call may run: which rule asks, and every
+/// input the call would be given, frozen.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Question {
     pub call: String,
     pub why: String,
+    pub loads: Vec<lh_core::value::Load>,
 }
 
 /// What a view needs from its owner next.
@@ -386,8 +388,8 @@ impl Mirror {
                 self.records.push_back(record);
             }
 
-            Event::Live(Live::Asked { call, why }) => {
-                self.question = Some(Question { call, why });
+            Event::Live(Live::Asked { call, why, loads }) => {
+                self.question = Some(Question { call, why, loads });
             }
             Event::Live(live) => self.stream.live(&live),
 

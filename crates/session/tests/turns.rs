@@ -173,8 +173,8 @@ fn the_user_is_asked_and_may_decline() {
     assert_eq!(session.phase(), Some(Phase::Approval));
     assert!(session.has(|effect| matches!(effect, Effect::Live(Live::Asked { .. }))));
     assert!(!session.runs("c1"));
-    let (_, why) = session.machine.question().expect("a question is open");
-    assert_eq!(why, "no shell rule matches: ask");
+    let asked = session.machine.asked().expect("a question is open");
+    assert!(matches!(asked, Live::Asked { why, .. } if why == "no shell rule matches: ask"));
 
     session.feed(Input::Answer {
         call: "c1".into(),
@@ -197,7 +197,7 @@ fn the_user_is_asked_and_may_decline() {
 }
 
 #[test]
-fn without_an_approver_the_turn_ends_and_nothing_of_the_batch_runs() {
+fn without_an_approver_the_turn_ends_at_the_first_call_that_asks() {
     let rules = json!({"shell": {"ls": "allow"}});
     let unattended = Config {
         approver: false,
@@ -208,18 +208,16 @@ fn without_an_approver_the_turn_ends_and_nothing_of_the_batch_runs() {
     session.prompt("go");
     session.reply(calls(&[("c1", "ls"), ("c2", "make install"), ("c3", "ls")]));
 
-    assert!(
-        !session.runs("c1"),
-        "even the allowed call waits for the batch"
-    );
+    assert!(session.runs("c1"));
+    assert!(session.machine.state().decision("c2").is_none());
+    session.ran("c1", Status::Exited);
     assert_eq!(
         session.kinds()[4..],
         [
             "message:assistant",
             "policy:allow",
+            "message:tool:exited",
             "policy:ask",
-            "policy:none",
-            "message:tool:not_run",
             "message:tool:approval_required",
             "message:tool:not_run",
             "done:approval_required"
@@ -228,7 +226,7 @@ fn without_an_approver_the_turn_ends_and_nothing_of_the_batch_runs() {
 }
 
 #[test]
-fn a_policy_program_rules_before_anything_runs() {
+fn a_policy_program_rules_before_each_call_runs() {
     let rules = json!({"shell": ["judge"]});
     let mut session = Session::new(config(rules));
 
@@ -246,7 +244,10 @@ fn a_policy_program_rules_before_anything_runs() {
             why: None,
         }),
     });
-    assert!(!session.runs("c1"), "the second call is not decided yet");
+    assert!(session.runs("c1"));
+    assert!(session.machine.state().decision("c2").is_none());
+    session.ran("c1", Status::Exited);
+    assert!(session.has(|effect| matches!(effect, Effect::Consult { call, .. } if call == "c2")));
 
     session.feed(Input::Ruled {
         call: "c2".into(),
@@ -257,13 +258,12 @@ fn a_policy_program_rules_before_anything_runs() {
     });
     assert!(session.runs("c1"));
 
-    session.ran("c1", Status::Exited);
     assert_eq!(
         session.kinds()[5..],
         [
             "policy:allow",
-            "policy:deny",
             "message:tool:exited",
+            "policy:deny",
             "message:tool:denied"
         ]
     );
@@ -323,7 +323,7 @@ fn a_stop_ends_the_turn_from_every_stage() {
     assert_eq!(session.phase(), Some(Phase::Stopping));
     session.ran("c1", Status::Cancelled);
     assert_eq!(
-        session.kinds()[7..],
+        session.kinds()[6..],
         [
             "message:tool:cancelled",
             "message:tool:not_run",
@@ -351,7 +351,7 @@ fn a_stop_ends_the_turn_from_every_stage() {
     assert!(!session.runs("c1"));
     assert_eq!(
         session.kinds()[5..],
-        ["policy:allow", "message:tool:not_run", "done:cancelled"]
+        ["message:tool:not_run", "done:cancelled"]
     );
 }
 
@@ -485,9 +485,8 @@ fn a_log_cut_anywhere_recovers_to_a_context_a_request_can_send() {
         "nothing was decided"
     );
     assert_eq!(
-        kinds(9),
+        kinds(8),
         [
-            "policy:allow",
             "policy:allow",
             "message:tool:interrupted",
             "message:tool:not_run",
@@ -496,11 +495,21 @@ fn a_log_cut_anywhere_recovers_to_a_context_a_request_can_send() {
         "the first call was let through"
     );
     assert_eq!(
+        kinds(9),
+        [
+            "policy:allow",
+            "message:tool:exited",
+            "message:tool:not_run",
+            "done:failed"
+        ],
+        "the first result is durable but the second call is undecided"
+    );
+    assert_eq!(
         kinds(10),
         [
             "policy:allow",
-            "policy:allow",
             "message:tool:exited",
+            "policy:allow",
             "message:tool:interrupted",
             "done:failed"
         ],

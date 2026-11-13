@@ -11,7 +11,7 @@ use super::Slot;
 use crate::record::{Seq, Source};
 use lh_core::{
     conversation::{Message, mounted, number, store_named},
-    value::{Part, Ref},
+    value::{Load, Part, Ref},
 };
 use std::collections::BTreeMap;
 
@@ -158,6 +158,16 @@ impl Names {
 
         let file = self.attachments.get(name)?;
         Some(Meaning::Attachment(file.clone()))
+    }
+
+    /// Whether a call may be given `load` now. A name the log binds gives
+    /// exactly its value; a file gives whatever bytes the host froze.
+    pub(super) fn gives(&self, load: &Load) -> bool {
+        match self.meaning(&load.name) {
+            Some(Meaning::Value(value)) => value == load.value,
+            Some(Meaning::Attachment(_) | Meaning::Mounted) => true,
+            None => false,
+        }
     }
 
     /// Every binding as it was after record `seq`.

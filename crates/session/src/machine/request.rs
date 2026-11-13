@@ -307,7 +307,7 @@ impl Machine {
         self.message(message)?;
 
         if !calls.is_empty() {
-            return self.batch(&calls, &replaced, now);
+            return self.calls(calls, replaced, now);
         }
 
         // An answer ends the turn, unless the user said more meanwhile.

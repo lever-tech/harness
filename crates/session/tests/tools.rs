@@ -50,6 +50,43 @@ fn parent(config: Config) -> Session {
     Session::resumed(config, log)
 }
 
+/// Gives a stored input to a session without asking a target to invent one.
+fn stored(config: Config, name: &str) -> Session {
+    let mut session = parent(Config {
+        auto: true,
+        ..config.clone()
+    });
+    session.prompt("prepare input");
+    batch(
+        &mut session,
+        vec![call(
+            "seed",
+            "shell",
+            json!({"command": "seed", "store": name}),
+        )],
+    );
+    let value = serde_json::from_value(json!({"id": "ab".repeat(32), "kind": "bytes", "bytes": 1}))
+        .unwrap();
+    let message = Message::tool(
+        "seed".into(),
+        lh_core::conversation::ToolResult {
+            value: Some(value),
+            ..lh_core::conversation::ToolResult::new(Status::Exited)
+        },
+        "stored".into(),
+    );
+    session.feed(Input::Ran {
+        call: "seed".into(),
+        ran: Ok(Box::new(message)),
+    });
+    session.reply(answer("ready"));
+
+    let mut resumed = Session::resumed(config, session.log);
+    resumed.keys = session.keys;
+
+    resumed
+}
+
 /// Finds the worker request that was emitted for this call.
 fn running<'a>(session: &'a Session, id: &str) -> &'a ToolRequest {
     session
@@ -211,7 +248,7 @@ fn unavailable_and_malformed_tools_get_invalid_results() {
 
 #[test]
 fn a_send_records_its_child_and_dispatch_before_running() {
-    let mut session = Session::new(offered(json!({"agent": {"coder": "allow"}})));
+    let mut session = stored(offered(json!({"agent": {"coder": "allow"}})), "notes");
     session.prompt("delegate");
     batch(
         &mut session,
@@ -233,15 +270,15 @@ fn a_send_records_its_child_and_dispatch_before_running() {
                 name,
                 profile,
                 dispatch,
-            } => {
+            } if dispatch.is_some() => {
                 assert_eq!(name, "worker");
                 assert_eq!(profile, "coder");
-                Some((seq, dispatch.as_ref().unwrap()))
+                dispatch.as_ref().map(|dispatch| (seq, dispatch))
             }
             _ => None,
         })
         .unwrap();
-    assert_eq!(dispatch.turn, 1);
+    assert_eq!(dispatch.turn, 2);
     assert_eq!(dispatch.tool_call_id, "a1");
     assert_eq!(dispatch.parent_bytes, seq as u64);
 
@@ -282,7 +319,21 @@ fn a_send_records_its_child_and_dispatch_before_running() {
         .iter()
         .position(|effect| matches!(effect, Effect::Run(_)))
         .unwrap();
-    assert!(child < run);
+    let policy = session
+        .effects
+        .iter()
+        .position(|effect| {
+            matches!(effect,
+                Effect::Append(record) if matches!(record.as_ref(), Record::Policy(_))
+            )
+        })
+        .unwrap();
+    let sync = session
+        .effects
+        .iter()
+        .position(|effect| matches!(effect, Effect::Sync))
+        .unwrap();
+    assert!(policy < child && child < sync && sync < run);
 }
 
 #[test]
@@ -332,7 +383,7 @@ fn known_names_keep_their_profile_and_new_names_require_one() {
 }
 
 #[test]
-fn earlier_sends_resolve_later_profiles_before_policy_and_effects() {
+fn later_sends_resolve_profiles_only_after_the_earlier_send_returns() {
     let mut session = Session::new(offered(json!({"agent": {"coder": "allow"}})));
     session.prompt("delegate twice");
     batch(
@@ -350,6 +401,11 @@ fn earlier_sends_resolve_later_profiles_before_policy_and_effects() {
             ),
         ],
     );
+    assert!(session.machine.state().decision("second").is_none());
+    assert!(!session.runs("second"));
+
+    session.ran("first", Status::Exited);
+    assert!(session.runs("second"));
     assert_eq!(
         session
             .machine
@@ -360,10 +416,6 @@ fn earlier_sends_resolve_later_profiles_before_policy_and_effects() {
             .as_deref(),
         Some("coder")
     );
-    assert!(!session.runs("second"));
-
-    session.ran("first", Status::Exited);
-    assert!(session.runs("second"));
     let children = session
         .log
         .iter()
@@ -569,7 +621,7 @@ fn policy_program_inputs_keep_mcp_loads_and_child_profiles() {
             "mcp",
             json!({"server": "server", "tool": "lookup", "load": "args"}),
             "server lookup < \"args\"",
-            json!({"load": "args"}),
+            json!({"loads": [{"slot": "arguments", "name": "args", "value": {"id": "ab".repeat(32), "kind": "bytes", "bytes": 1}}]}),
         ),
         (
             "mcp",
@@ -586,7 +638,7 @@ fn policy_program_inputs_keep_mcp_loads_and_child_profiles() {
     ] {
         let mut rules = json!({});
         rules[tool] = json!(["judge"]);
-        let mut session = parent(offered(rules));
+        let mut session = stored(offered(rules), "args");
         session.prompt("consult");
         batch(&mut session, vec![call("one", tool, arguments)]);
         let input = session

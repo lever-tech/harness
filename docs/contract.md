@@ -81,15 +81,20 @@ A reply's calls are taken one at a time, in order. For each:
    machine. A mount or an attachment goes to the host as one `Freeze` effect and comes back as
    references to snapshots. A name that resolves to nothing, or a failed snapshot, is an `invalid`
    result; the target does not run.
-3. **Gate.** The rules see the plan and the frozen loads. A policy program gets the same as JSON,
-   each load with id, kind, size and the path of its object file, which cannot change under it.
-   The approver sees the same.
-4. **Decide.** The decision is appended with the frozen loads and synced:
+3. **Gate.** The rules see the plan and the frozen loads. A policy program gets the same as JSON:
+   `loads: [{slot, name, value: {id, kind, bytes}, path}]`, where `path` is the value's object
+   file, added by the host, which cannot change under the program. The approver is told the same
+   loads with the question.
+4. **Decide.** The decision is appended with the frozen loads:
    `policy {call, decision, rule?, why?, approval?, loads: [{slot, name, value}], ...}`.
-   From this line on the call "may have run".
-5. **Run.** The target gets the plan and the frozen loads. It never resolves a name.
+   A decision that lets the call through is synced before the target is asked: from that line on
+   the call "may have run". A decision that lets nothing through is followed at once by its result.
+5. **Run.** The target gets the plan, the call's ordinal and the frozen loads. It never resolves a
+   name and reads no log.
 6. **Result.** The target's values are in the store and synced, then the result line is appended:
-   the message with the result of section 3. The fold binds `bound` when it takes the line.
+   the message with the result of section 3. The machine sets `bound` on that line, to the name
+   the call was to store and only when there is a value; a target knows no names. The fold binds
+   when it takes the line.
 
 A stop, a halt or an approval nobody can give ends the reply as today: the calls not yet decided
 get `not_run`, without a policy line.
@@ -104,6 +109,17 @@ get `not_run`, without a policy line.
 | after the result line | the result | nothing |
 
 At most one call can be in the second or third row, because calls are decided one at a time.
+A decision that let nothing through and has no result yet (a deny, an ask nobody answered) ends
+as it says: recovery writes the skip the decision gives.
+
+The fold refuses a log that breaks this, when it is written and when it is read back:
+
+- a decision while an earlier decision has no result;
+- a decision that decides nothing, or an approval that answers no ask;
+- a result that ran, or may have run, without a decision that let it through;
+- a skip whose reason is not the one its decision gives (`invalid` needs no decision);
+- a load whose value is not what its name meant at that record (a file's snapshot is taken as
+  the host gave it).
 The object store's own order: write to a temporary file in the store, sync it, rename it to its
 digest, sync the directory. An object is never opened for writing again. A reference the log holds
 whose object is missing or does not hash to its name is reported as lost when read; nothing is put

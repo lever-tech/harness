@@ -19,7 +19,7 @@ pub(super) fn start(
     settings: Arc<Settings>,
     call: String,
     program: Argv,
-    input: Value,
+    mut input: Value,
     back: Handle,
 ) -> Option<Job<String>> {
     let cancel = Arc::new(Flag::new(false));
@@ -30,6 +30,14 @@ pub(super) fn start(
     let reply = back.clone();
     let spawned = thread::Builder::new().name("policy".into()).spawn(move || {
         let ruling = catch_unwind(AssertUnwindSafe(|| {
+            let objects = lh_host::objects::Objects::open(&settings.directory)?;
+            if let Some(loads) = input.get_mut("loads").and_then(Value::as_array_mut) {
+                for load in loads {
+                    let value: lh_core::value::Ref = serde_json::from_value(load["value"].clone())?;
+                    objects.verify(&value)?;
+                    load["path"] = serde_json::to_value(objects.path(&value.id))?;
+                }
+            }
             let dir = Directory::open(&settings.directory)?;
             let ruled = policy::consult(
                 &program,

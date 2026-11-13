@@ -1280,6 +1280,7 @@ fn allowed(id: &str, command: Option<&str>, agent: Option<&str>) -> Record {
         rule: None,
         why: None,
         approval: None,
+        loads: Vec::new(),
     })
 }
 /// The dispatch of `id` at the end of `host`'s log so far.

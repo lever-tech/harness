@@ -1,18 +1,14 @@
-//! One shell call over the existing executor and artifact envelopes.
-//! The machine supplies immutable output and load addresses.
+//! One shell call through the existing executor, with frozen stdin and an object sink.
 use super::{Job, Settings};
 use crate::actor::Handle;
 use lh_core::{
-    conversation::{self, Message},
+    conversation::{self, Message, Status, ToolResult},
     error::{Error, Result},
     tool::ShellCall,
+    value::{Load, VALUE_LIMIT},
 };
-use lh_host::{
-    cancel::Flag,
-    executor,
-    file::{self, Directory, Open},
-};
-use lh_session::{fold::Addresses, machine::Input};
+use lh_host::{cancel::Flag, executor, objects::Objects};
+use lh_session::machine::Input;
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
@@ -22,11 +18,12 @@ use std::{
     thread,
 };
 
-/// Starts a supervised shell and sends one result after closing its artifacts.
+/// Starts a supervised shell and sends one result after publishing its object.
 pub(super) fn start(
     settings: Arc<Settings>,
     call: ShellCall,
-    addresses: Addresses,
+    number: usize,
+    loads: Vec<Load>,
     back: Handle,
 ) -> Option<Job<String>> {
     let cancel = Arc::new(Flag::new(false));
@@ -38,11 +35,11 @@ pub(super) fn start(
     let reply = back.clone();
     let spawned = thread::Builder::new().name("shell".into()).spawn(move || {
         let ran = catch_unwind(AssertUnwindSafe(|| {
-            perform(&settings, &call, addresses, &flag)
+            perform(&settings, &call, number, &loads, &flag)
         }))
         .unwrap_or_else(|_| Err(Error::new("WorkerPanicked")))
         .map(Box::new)
-        .map_err(|error| error.name().into());
+        .map_err(|error| error.report(false));
         done.store(true, Ordering::Release);
         reply.send(Input::Ran { call: id, ran });
     });
@@ -67,22 +64,20 @@ pub(super) fn start(
 fn perform(
     settings: &Settings,
     call: &ShellCall,
-    addresses: Addresses,
+    number: usize,
+    loads: &[Load],
     flag: &Flag,
 ) -> Result<Message> {
-    let number = addresses.number;
-    let dir = Directory::open(&settings.directory)?;
-    let input = super::output::input(
-        settings,
-        &dir,
-        call.load.as_deref(),
-        addresses.load.as_deref(),
-    )?;
+    let input = super::output::input(settings, loads, "stdin")?;
+    if call.load.is_some() && input.is_none() {
+        return Err(Error::new("MissingLoad"));
+    }
     if call.view {
         return Err(Error::new("Unsupported"));
     }
-    let artifact = conversation::artifact(number);
-    let mut output = dir.file(&artifact, Open::New)?;
+    let objects = Objects::open(&settings.directory)?;
+    let mut output = objects.writer(VALUE_LIMIT)?;
+    let started = settings.clock.moment();
     let keep = settings.config.profile.command_output_bytes.0 as usize;
     let mut viewed = Vec::new();
     let ran = match call.command {
@@ -104,14 +99,31 @@ fn perform(
             flag,
         ),
     };
-    file::sync(&output)?;
-    dir.sync()?;
     let run = match ran {
         Ok(run) => run,
         Err(error) => {
-            return Ok(executor::output_failed(&dir, number, call.tool_call_id.clone(), error).0);
+            let result = ToolResult {
+                error: Some(error.name().into()),
+                started_ms: Some(
+                    settings
+                        .clock
+                        .wall_ms()
+                        .saturating_sub(settings.clock.since_moment(started)),
+                ),
+                elapsed_ms: Some(settings.clock.since_moment(started)),
+                ..ToolResult::new(Status::Failed)
+            };
+            let text = result.headline();
+            return Ok(Message::tool(call.tool_call_id.clone(), result, text));
         }
     };
-    let (result, text) = run.report((call.store.as_deref(), call.timeout), number, None);
+    let (result, text) = super::output::report(
+        settings,
+        run,
+        output,
+        (started, number),
+        (call.store.as_deref(), call.timeout),
+        None,
+    )?;
     Ok(Message::tool(call.tool_call_id.clone(), result, text))
 }

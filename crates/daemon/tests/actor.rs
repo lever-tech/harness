@@ -8,7 +8,7 @@ use lh_daemon::{
     log::Log,
 };
 use lh_session::{
-    machine::{AddressedCall, Delta, Exchange, Input, Request},
+    machine::{Delta, Exchange, Input, Job, Request},
     protocol::{Event, Mirror, Want},
     record::Record,
 };
@@ -134,7 +134,11 @@ impl Workers for Notes {
         unreachable!("no policy program is configured");
     }
 
-    fn run(&mut self, request: AddressedCall, _: Handle) {
+    fn freeze(&mut self, _: String, _: Vec<lh_session::machine::Outside>, _: Handle) {
+        unreachable!("no outside input is configured");
+    }
+
+    fn run(&mut self, request: Job, _: Handle) {
         self.asked.push(Asked::Run {
             call: request.request.call().to_owned(),
             on_disk: lines(&self.path),
@@ -351,7 +355,7 @@ fn a_crash_inside_a_command_is_told_to_the_model() {
         actor.workers().asked[1..],
         [Asked::Run {
             call: "a".into(),
-            on_disk: 9
+            on_disk: 8
         }]
     );
     // The process dies here: the command's fate is unknown.
@@ -362,7 +366,6 @@ fn a_crash_inside_a_command_is_told_to_the_model() {
     assert_eq!(
         read(&mut actor, 7, 100),
         [
-            "policy",
             "policy",
             "message:interrupted",
             "message:not_run",
@@ -529,4 +532,29 @@ fn a_view_that_joins_late_holds_what_one_there_from_the_start_does() {
     assert!(late.glance.queue.is_empty());
     // The prompt, the reply, and the prompt that waited: it joined the turn.
     assert_eq!(late.history().nodes()[1].children.len(), 3);
+}
+
+#[test]
+fn reopening_sweeps_only_unfinished_objects() {
+    let dir = Dir::new();
+    drop(create(&dir));
+    let objects = lh_host::objects::Objects::open(dir.0.path()).unwrap();
+    let value = objects
+        .put(
+            b"kept",
+            lh_core::value::VALUE_LIMIT,
+            lh_core::value::Kind::Bytes,
+        )
+        .unwrap();
+    let unfinished = objects
+        .path(&value.id)
+        .parent()
+        .unwrap()
+        .join("tmp-crashed");
+    fs::write(&unfinished, b"unfinished").unwrap();
+
+    drop(open(&dir, 1_000));
+
+    assert!(!unfinished.exists());
+    objects.verify(&value).unwrap();
 }

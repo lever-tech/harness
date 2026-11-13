@@ -18,7 +18,7 @@ use lh_daemon::{
 };
 use lh_host::file::{Directory, Open};
 use lh_session::{
-    machine::{AddressedCall, Config, Exchange, Input, Now, Request, Sent},
+    machine::{Config, Exchange, Input, Job, Now, Request, Sent},
     record::{Record, VERSION},
     retry::Budget,
 };
@@ -183,7 +183,11 @@ impl Workers for Echo {
 
     fn abort(&mut self, _id: u64) {}
     fn consult(&mut self, _call: String, _program: Argv, _input: Value, _back: Handle) {}
-    fn run(&mut self, _request: AddressedCall, _back: Handle) {}
+    fn freeze(&mut self, _: String, _: Vec<lh_session::machine::Outside>, _: Handle) {
+        unreachable!("no outside input is configured");
+    }
+
+    fn run(&mut self, _request: Job, _back: Handle) {}
     fn kill(&mut self, _call: &str) {}
 }
 
