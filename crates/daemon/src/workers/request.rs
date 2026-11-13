@@ -202,7 +202,13 @@ fn perform(
             stream::decode::<wire::anthropic::Decoder>(&mut reply, started)
         }
     };
-    evidence.result = decoded.result;
+    evidence.result = decoded.result.map_err(|error| {
+        if decoded.status == 401 {
+            auth::refused_key(config, error)
+        } else {
+            error
+        }
+    });
     evidence.usage = decoded.usage;
     evidence.content = decoded.content;
     evidence.reasoning = decoded.reasoning;
