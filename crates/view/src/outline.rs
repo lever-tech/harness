@@ -496,8 +496,15 @@ impl<K: Copy + Ord, L> Outline<K, L> {
         };
 
         let key = blocks[to.clamp(0, last) as usize];
-        self.cursor = Some(key);
-        self.reveal(key);
+        self.go(key);
+    }
+
+    /// Selects a visible block and brings it on screen; an unknown key does nothing.
+    pub fn go(&mut self, key: K) {
+        if self.index(key, Part::Head(0)).is_some() {
+            self.cursor = Some(key);
+            self.reveal(key);
+        }
     }
 
     /// Brings the head of `key` on screen, moving the rows as little as
