@@ -92,6 +92,7 @@ pub enum Input {
     /// A client or a parent sends a prompt. `key` is the sender's own number
     /// for it: the same one twice is taken once.
     Prompt {
+        attended: bool,
         client: String,
         key: u64,
         text: String,
@@ -388,8 +389,10 @@ impl Machine {
         self.state.grant().expect("a machine adopted a grant")
     }
 
-    /// Makes `grant` the one in force, as a line of the log, unless it is.
-    fn adopt(&mut self, grant: Grant) -> Result<()> {
+    /// Logs a changed grant, never demoting a tree that already waits for a person.
+    fn adopt(&mut self, mut grant: Grant) -> Result<()> {
+        grant.tree.attended |= self.state.grant().is_some_and(|held| held.tree.attended);
+
         if self.state.grant().is_some_and(|held| **held == grant) {
             return Ok(());
         }
@@ -471,12 +474,25 @@ impl Machine {
             } => self.settings(client, key, *change),
             Input::Compact { client, key, focus } => self.manual_compact(client, key, focus, now),
             Input::Prompt {
+                attended,
                 client,
                 key,
                 text,
                 origin,
                 grant,
-            } => self.prompt(client, key, text, origin, grant, now),
+            } => self.prompt(
+                Accepted {
+                    id: self.state.next_input(),
+                    client,
+                    key,
+                    text,
+                    at_ms: now.wall.millis(),
+                    origin,
+                },
+                grant,
+                attended,
+                now,
+            ),
             Input::Rested { key } => self.rested(key, now),
             Input::Withdraw { inputs } => self.withdraw(inputs),
             Input::Stop => self.stop(now),
@@ -516,25 +532,32 @@ impl Machine {
 
     fn prompt(
         &mut self,
-        client: String,
-        key: u64,
-        text: String,
-        origin: InputOrigin,
+        input: Accepted,
         grant: Option<Box<Grant>>,
+        attended: bool,
         now: Now,
     ) -> Result<()> {
+        let client = input.client.clone();
+        let key = input.key;
+
         if self.state.taken(&client, key) {
             return Ok(());
         }
 
         // What agents say joins the turn that started them or rests for
         // them. It starts none: nobody asked for one.
-        if origin == InputOrigin::Children && self.state.turn().is_none() {
+        if input.origin == InputOrigin::Children && self.state.turn().is_none() {
+            return Ok(());
+        }
+
+        // Refused input must not change the grant.
+        if let Err(error) = self.state.check_input(&input) {
+            self.effects.push(Effect::Refused { client, key, error });
             return Ok(());
         }
 
         // A parent's prompt runs under the parent's grant as it is now.
-        let carved = match (&origin, grant) {
+        let carved = match (&input.origin, grant) {
             (InputOrigin::View | InputOrigin::Children, _) => Ok(None),
             (InputOrigin::Parent { .. }, Some(parent)) => {
                 let own = self.grant().own().clone();
@@ -543,30 +566,25 @@ impl Machine {
             (InputOrigin::Parent { .. }, None) => Err("a parent's prompt brings its grant".into()),
         };
 
-        match carved {
-            Ok(Some(carved)) => self.adopt(carved)?,
-            Ok(None) => {}
+        let mut grant = match carved {
+            Ok(grant) => grant,
             Err(why) => {
                 let error = Error::new("NotStartable").with(Fact::Detail("why", why));
                 self.effects.push(Effect::Refused { client, key, error });
                 return Ok(());
             }
-        }
+        };
 
-        let record = Record::Input(Accepted {
-            id: self.state.next_input(),
-            client: client.clone(),
-            key,
-            text,
-            at_ms: now.wall.millis(),
-            origin,
-        });
-
-        // The sender's mistake, not the session's: nothing changed.
-        if let Err(error) = self.append(record) {
-            self.effects.push(Effect::Refused { client, key, error });
-            return Ok(());
+        if attended {
+            grant
+                .get_or_insert_with(|| (**self.grant()).clone())
+                .tree
+                .attended = true;
         }
+        if let Some(grant) = grant {
+            self.adopt(grant)?;
+        }
+        self.append(Record::Input(input))?;
 
         match self.stage {
             Stage::Idle => self.begin(now),

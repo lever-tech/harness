@@ -123,6 +123,7 @@ fn child_authority() {
         .send(Post::Mail {
             id: "parent".into(),
             mail: Mail::Input(Input::Prompt {
+                attended: false,
                 client: "00000000000000aa".into(),
                 key: 1,
                 text: "delegate".into(),
@@ -335,6 +336,7 @@ fn unreadable_mount_never_freezes() {
         Machine::new(config, State::replay(&opening).unwrap()).unwrap();
     effects.extend(machine.handle(
         Input::Prompt {
+            attended: false,
             client: common::CLIENT.into(),
             key: 1,
             text: "read".into(),

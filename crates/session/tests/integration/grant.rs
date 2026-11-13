@@ -69,6 +69,7 @@ fn sent(session: &mut Session, key: u64, grant: Option<Grant>) {
     };
 
     session.feed(Input::Prompt {
+        attended: false,
         client: "0000000000000000".into(),
         key,
         text: "work".into(),
@@ -399,4 +400,27 @@ fn a_wide_edge_leaves_the_child_its_own_authority_and_the_trees_values() {
         "what the person set at the root holds here too"
     );
     assert_eq!(held.tree.running, 4);
+}
+
+#[test]
+fn a_humans_prompt_promotes_before_input_and_a_stale_parent_cannot_demote() {
+    let mut initial = config(json!({}));
+    initial.grant.tree.attended = false;
+    let mut session = Session::new(initial);
+    let mut stale = lead();
+    stale.tree.attended = false;
+    session.feed(Input::Prompt {
+        attended: true,
+        client: CLIENT.into(),
+        key: 1,
+        text: "help".into(),
+        origin: InputOrigin::View,
+        grant: None,
+    });
+    assert_eq!(session.kinds()[..2], ["grant", "input"]);
+    session.reply(calls(&[("ask", "make")]));
+    assert!(session.machine.asked().is_some());
+    session.feed(Input::Stop);
+    sent(&mut session, 2, Some(stale));
+    assert!(session.machine.state().grant().unwrap().tree.attended);
 }

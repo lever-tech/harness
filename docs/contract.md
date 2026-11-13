@@ -212,7 +212,7 @@ clock; the machine is tested with values only; the fold is tested with records o
 
 A profile asks for things: rules for its calls, MCP servers and the tools of each, mounts, profiles
 to start. That request is a **layer**. A session's authority is its **grant**: the layers that bind
-it, its own first, and two values of its tree.
+it, its own first, and the values of its tree.
 
 ```
 grant {tree: {auto?, running, attended?}, layers: [{profile, policy?, servers?, mounts?, agents?}, ...]}
@@ -236,16 +236,22 @@ statement of what its tree can do.
 not bind the sessions of that profile started beneath it. Every other layer still does. No agent
 can write this, and nothing else widens a grant.
 
-**The tree's values** are set by the person at the root and are the same in every session of the
-tree, across wide edges too: `auto` (every call is allowed and no rule of any layer is consulted),
+**The tree's values** come from the root, across wide edges too: `auto` (every call is allowed
+and no rule of any layer is consulted),
 `running` (how many sessions beneath the root may be in a turn at once) and `attended` (a person
 answers what the tree asks: a call that asks waits for the answer, in whichever session it is;
 without one it ends its turn and says so). A stop of a session stops every session beneath it.
+
+A client's `Hello` says whether a person is at it. That attendance sets new roots; an accepted
+prompt from that client promotes the session's current grant before its input is logged. Attendance
+never goes back to false. Children learn it on the next parent prompt's re-carve, not while running;
+a child still running unattended may end with `ApprovalRequired`. Other requests do not promote.
 
 **In the log.** The grant in force is the last `grant` line. A machine writes its grant first; it
 writes again only when the grant changed:
 
 - when its owner starts it with another (the person edited a profile, or changed the session's);
+- when an accepted prompt comes from an attended client and the session was unattended;
 - when a parent's prompt arrives. Every prompt from a parent brings the parent's grant as it is
   then, the child is carved out of it again, and a changed grant is in the log before the prompt.
   A prompt from a parent that may not start the child's profile is refused.

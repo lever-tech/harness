@@ -42,7 +42,7 @@ fn greeting_version_is_checked_and_drop_interrupts_a_partial_frame() {
         line.clear();
         assert_eq!(reader.read_line(&mut line).unwrap(), 0);
     });
-    let connection = client::open(&path).unwrap();
+    let connection = client::open(&path, false).unwrap();
     received.recv_timeout(lh_testkit::HANG).unwrap();
     drop(connection);
     lh_testkit::joined(peer);
@@ -66,7 +66,10 @@ fn greeting_version_is_checked_and_drop_interrupts_a_partial_frame() {
         )
         .unwrap();
     });
-    assert_eq!(client::open(&path).err().unwrap().name(), "ProtocolVersion");
+    assert_eq!(
+        client::open(&path, false).err().unwrap().name(),
+        "ProtocolVersion"
+    );
     lh_testkit::joined(peer);
 }
 
@@ -95,7 +98,7 @@ fn each_complete_message_wakes_and_eof_closes_the_channel() {
             .unwrap();
         stream.write_all(b"\n").unwrap();
     });
-    let connection = client::open(&path).unwrap();
+    let connection = client::open(&path, false).unwrap();
     release.send(()).unwrap();
     let mut fd = libc::pollfd {
         fd: connection.wake_fd().as_raw_fd(),
@@ -202,7 +205,7 @@ fn a_consumer_one_hundred_messages_behind_loses_nothing_and_stays_connected() {
     let root = lh_testkit::tempdir();
     let path = root.path().join("client.sock");
     let (sent, peer) = burst(&path);
-    let mut connection = client::open(&path).unwrap();
+    let mut connection = client::open(&path, false).unwrap();
     sent.recv_timeout(lh_testkit::HANG).unwrap();
     wakes(&connection, client::QUEUE);
 
@@ -225,7 +228,7 @@ fn dropping_a_connection_with_a_full_queue_returns_without_waiting_for_a_consume
     let root = lh_testkit::tempdir();
     let path = root.path().join("client.sock");
     let (sent, peer) = burst(&path);
-    let connection = client::open(&path).unwrap();
+    let connection = client::open(&path, false).unwrap();
     sent.recv_timeout(lh_testkit::HANG).unwrap();
     wakes(&connection, client::QUEUE);
 
@@ -249,6 +252,7 @@ fn a_zero_startup_budget_never_launches_a_process() {
         program: "not-executed".into(),
         config: None,
         wait: std::time::Duration::ZERO,
+        attended: false,
     };
     assert_eq!(
         client::connect_or_start_with(&state, &launch)

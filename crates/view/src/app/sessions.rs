@@ -97,7 +97,6 @@ impl App {
             profile,
             directory: self.origin.directory.clone(),
             auto: self.origin.auto,
-            attended: true,
         }));
     }
 

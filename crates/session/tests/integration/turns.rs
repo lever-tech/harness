@@ -400,6 +400,7 @@ fn a_stopped_turn_gives_queued_prompts_back_and_a_prompt_is_taken_once() {
 
     // The same prompt again, as a client resends after a lost connection.
     session.feed(Input::Prompt {
+        attended: false,
         client: CLIENT.into(),
         key: 2,
         text: "second".into(),

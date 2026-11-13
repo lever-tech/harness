@@ -32,7 +32,7 @@ pub(super) fn connect(state: &Path, launch: &Launch) -> Result<Connection> {
     file::fill(&mut bytes)?;
     bytes[0] |= 1;
     let identity = lh_core::digest::hex(&bytes);
-    match attach(&path, &identity, launch.wait) {
+    match attach(&path, &identity, launch.attended, launch.wait) {
         Ok(connection) => return Ok(connection),
         Err(error) if unavailable(&error) => {}
         Err(error) => return Err(error),
@@ -43,6 +43,7 @@ pub(super) fn connect(state: &Path, launch: &Launch) -> Result<Connection> {
     match attach(
         &path,
         &identity,
+        launch.attended,
         until.saturating_duration_since(Instant::now()),
     ) {
         Ok(connection) => return Ok(connection),
@@ -88,7 +89,7 @@ pub(super) fn connect(state: &Path, launch: &Launch) -> Result<Connection> {
         if remaining.is_zero() {
             return Err(Error::new("DaemonStartupTimeout"));
         }
-        match attach(&path, &identity, remaining) {
+        match attach(&path, &identity, launch.attended, remaining) {
             Ok(connection) => return Ok(connection),
             Err(error) if unavailable(&error) || error.name() == "UnsafePermissions" => {}
             Err(error) => return Err(error),

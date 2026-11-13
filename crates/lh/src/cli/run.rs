@@ -283,7 +283,6 @@ fn create(
         profile: invocation.get("profile").unwrap_or_default().into(),
         directory,
         auto: invocation.has("auto"),
-        attended: false,
     })?;
 
     loop {

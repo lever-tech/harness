@@ -142,6 +142,7 @@ pub fn answer(text: &str) -> Exchange {
 
 pub fn prompt(key: u64, text: &str) -> Mail {
     Mail::Input(Input::Prompt {
+        attended: false,
         grant: None,
         client: CLIENT.into(),
         key,

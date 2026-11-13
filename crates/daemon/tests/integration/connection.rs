@@ -49,6 +49,7 @@ impl Stage {
 
     fn hello(&mut self) {
         self.take(Up::Hello {
+            attended: false,
             version: VERSION,
             client: CLIENT.into(),
         });
@@ -61,7 +62,6 @@ impl Stage {
     fn create(&mut self) -> String {
         self.take(Up::Create {
             auto: false,
-            attended: false,
             tag: 1,
             profile: "test".into(),
             directory: String::new(),
@@ -95,6 +95,7 @@ fn hello_is_first_and_agrees_on_version_and_client_identity() {
     ] {
         let mut stage = Stage::new();
         stage.take(Up::Hello {
+            attended: false,
             version: VERSION,
             client: client.into(),
         });
@@ -105,7 +106,6 @@ fn hello_is_first_and_agrees_on_version_and_client_identity() {
         assert!(stage.connection.is_closed());
         stage.take(Up::Create {
             auto: false,
-            attended: false,
             tag: 1,
             profile: "ignored".into(),
             directory: String::new(),
@@ -114,6 +114,7 @@ fn hello_is_first_and_agrees_on_version_and_client_identity() {
     }
     let mut stage = Stage::new();
     stage.take(Up::Hello {
+        attended: false,
         version: VERSION + 1,
         client: CLIENT.into(),
     });
@@ -131,6 +132,7 @@ fn hello_is_first_and_agrees_on_version_and_client_identity() {
     let mut stage = Stage::new();
     stage.hello();
     stage.take(Up::Hello {
+        attended: false,
         version: VERSION,
         client: CLIENT.into(),
     });
@@ -177,6 +179,7 @@ fn one_down_refusal_closes_every_subscription_and_future_action() {
     let mut connection =
         Connection::new(registry, Sink::new(move |_| flag.load(Ordering::Acquire)));
     connection.take(Up::Hello {
+        attended: false,
         version: VERSION,
         client: CLIENT.into(),
     });
@@ -255,9 +258,8 @@ fn every_input_and_seen_goes_by_session_to_the_registry() {
             _ => None,
         })
         .collect();
-    assert!(
-        matches!(&inputs[0], Input::Prompt { client, key: 7, text, origin: InputOrigin::View, grant: None } if client == CLIENT && text == "hello")
-    );
+    assert!(matches!(&inputs[0], Input::Prompt {
+        attended: false, client, key: 7, text, origin: InputOrigin::View, grant: None } if client == CLIENT && text == "hello"));
     assert!(
         matches!(&inputs[1], Input::Compact { client, key: 8, focus: Some(focus) } if client == CLIENT && focus == "focus")
     );
@@ -347,13 +349,13 @@ fn reads_and_creation_reply_without_waiting_and_keep_their_tags() {
     let (send, down) = channel();
     let mut connection = Connection::new(registry, send.into());
     connection.take(Up::Hello {
+        attended: false,
         version: VERSION,
         client: CLIENT.into(),
     });
     down.try_recv().unwrap();
     connection.take(Up::Create {
         auto: false,
-        attended: false,
         tag: 9,
         profile: "no".into(),
         directory: String::new(),
@@ -379,6 +381,7 @@ fn watch_replaces_its_sink_and_subscription_capacity_is_bounded() {
     let (send, down) = channel();
     let mut connection = Connection::new(registry, send.into());
     connection.take(Up::Hello {
+        attended: false,
         version: VERSION,
         client: CLIENT.into(),
     });
@@ -420,13 +423,13 @@ fn a_connection_mirrors_a_turn_from_real_actors() {
     let (send, down) = channel();
     let mut connection = Connection::new(registry.clone(), send.into());
     connection.take(Up::Hello {
+        attended: false,
         version: VERSION,
         client: CLIENT.into(),
     });
     assert!(matches!(heard(&down), Down::Hello { .. }));
     connection.take(Up::Create {
         auto: false,
-        attended: false,
         tag: 1,
         profile: "default".into(),
         directory: String::new(),
@@ -488,36 +491,50 @@ fn unopened_prompt_is_refused_directly_without_a_subscription() {
 }
 
 #[test]
-fn create_carries_explicit_tree_flags_and_old_json_defaults_to_false() {
-    let up: Up = serde_json::from_str(r#"{"type":"create","tag":1,"profile":"p"}"#).unwrap();
-    assert!(matches!(
-        up,
-        Up::Create {
-            auto: false,
-            attended: false,
-            ..
-        }
-    ));
+fn hello_attendance_creates_and_promotes_roots() {
+    attendance(false);
+    attendance(true);
+}
+
+fn attendance(attended: bool) {
     let (registry, posts) = channel();
     let (send, down) = channel();
     let mut connection = Connection::new(registry, send.into());
     connection.take(Up::Hello {
         version: VERSION,
         client: CLIENT.into(),
+        attended,
     });
     down.try_recv().unwrap();
     connection.take(Up::Create {
         tag: 2,
         profile: "p".into(),
         directory: String::new(),
-        auto: true,
-        attended: true,
+        auto: false,
     });
     assert!(matches!(
         posts.try_recv().unwrap(),
         Post::Create {
-            tree: Some((true, true)),
+            tree: Some((false, human)),
             ..
-        }
+        } if human == attended
     ));
+    let mut config = config();
+    config.grant.tree.attended = false;
+    let state = lh_session::fold::State::replay(&opening()).unwrap();
+    let (mut machine, _) = lh_session::machine::Machine::new(config, state).unwrap();
+    connection.take(Up::Prompt {
+        session: "root".into(),
+        key: 1,
+        text: "work".into(),
+    });
+    let Post::Mail {
+        mail: Mail::Submit { input, .. },
+        ..
+    } = posts.try_recv().unwrap()
+    else {
+        panic!("prompt")
+    };
+    machine.handle(input, now(1));
+    assert_eq!(machine.state().grant().unwrap().tree.attended, attended);
 }

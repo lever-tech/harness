@@ -4,7 +4,7 @@ fn next_without_attention_exits_without_terminal_modes() {
     let provider = Peer::start(vec![]);
     let root = fixture(&provider);
     let (mut owner, mut connection) = Owner::start(root.path());
-    daemon::create(&mut connection, false, true);
+    daemon::create(&mut connection, false);
     let mut tty = Pty::command(root.path(), &owner.state, "next", None, &[]);
     let mut status = None;
     tty.until("no attention exit", |tty| {
@@ -46,9 +46,11 @@ fn next_opens_the_session_that_asks() {
         .unwrap()
         .remove("policy");
     write(&config_path, config);
-    let (mut owner, mut connection) = Owner::start(root.path());
-    daemon::create(&mut connection, false, true);
-    let asking = daemon::create(&mut connection, false, true);
+    let (mut owner, connection) = Owner::start(root.path());
+    drop(connection);
+    let mut connection = lh_daemon::client::open(&owner.state.join("daemon.sock"), true).unwrap();
+    daemon::create(&mut connection, false);
+    let asking = daemon::create(&mut connection, false);
     connection
         .send(&Up::Prompt {
             session: asking.clone(),

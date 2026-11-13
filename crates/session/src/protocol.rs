@@ -22,7 +22,7 @@ use std::{collections::VecDeque, sync::Arc};
 
 /// The version of what goes over a connection: `Up`, `Down` and all they
 /// hold. Owner and client must agree on it.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// What a client sends up to the owner of the sessions, over one
 /// connection. Nothing is answered unless it says so: what a client asked
@@ -36,6 +36,10 @@ pub enum Up {
     Hello {
         version: u32,
         client: String,
+        /// A person is at this client: the trees it makes, and the trees it
+        /// prompts, wait for that person with what they ask.
+        #[serde(default)]
+        attended: bool,
     },
     /// List the sessions: all that are known, then each when it changes.
     Watch,
@@ -52,9 +56,6 @@ pub enum Up {
         /// Every call is allowed and no rule is consulted in the whole tree.
         #[serde(default)]
         auto: bool,
-        /// A person answers what the tree asks.
-        #[serde(default)]
-        attended: bool,
     },
     /// Follow a session from its head on.
     Subscribe {

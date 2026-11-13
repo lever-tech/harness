@@ -63,6 +63,7 @@ fn connect(invocation: &Invocation<'_>) -> Result<Connection> {
         .map(PathBuf::from)
         .map_or_else(config::state_root, Ok)?;
     let mut launch = Launch::current()?;
+    launch.attended = true;
     if invocation.has("config") {
         launch.config = Some(config_path(invocation)?);
     }
@@ -189,7 +190,6 @@ fn create(connection: &mut Connection, invocation: &Invocation<'_>) -> Result<St
         profile: invocation.get("profile").unwrap_or_default().into(),
         directory: here()?,
         auto: invocation.has("auto"),
-        attended: true,
     })?;
 
     loop {

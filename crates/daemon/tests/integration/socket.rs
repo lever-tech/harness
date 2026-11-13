@@ -22,6 +22,7 @@ use super::common::*;
 fn hello(client: &mut Client) {
     client
         .send(&Up::Hello {
+            attended: false,
             version: VERSION,
             client: CLIENT.into(),
         })
@@ -100,7 +101,6 @@ fn a_real_socket_mirror_reconnects_and_finishes_with_the_owners_history() {
     client
         .send(&Up::Create {
             auto: false,
-            attended: false,
             tag: 1,
             profile: "default".into(),
             directory: String::new(),
@@ -220,6 +220,7 @@ fn wrong_hello_is_answered_before_the_server_closes_and_malformed_json_closes() 
     let peer = server.accept(registry.clone()).unwrap();
     client
         .send(&Up::Hello {
+            attended: false,
             version: VERSION + 1,
             client: CLIENT.into(),
         })

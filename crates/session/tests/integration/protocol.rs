@@ -31,13 +31,13 @@ fn every_message_up_reads_back_as_it_was() {
 
     let ups = [
         Up::Hello {
+            attended: false,
             version: VERSION,
             client: "00000000000000aa".into(),
         },
         Up::Watch,
         Up::Create {
             auto: false,
-            attended: false,
             tag: 1,
             profile: "default".into(),
             directory: String::new(),

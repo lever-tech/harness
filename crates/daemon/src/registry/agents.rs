@@ -182,6 +182,7 @@ impl<H: Host> Registry<H> {
         // The key is the parent's record of this send, so a send repeated
         // after a crash is taken once.
         let mail = Mail::Input(Input::Prompt {
+            attended: false,
             client: PARENT.into(),
             key: dispatch.parent_bytes,
             text: prompt,
@@ -278,6 +279,7 @@ impl<H: Host> Registry<H> {
                 true if runs => continue,
                 true => Input::Rested { key },
                 false => Input::Prompt {
+                    attended: false,
                     client: CHILDREN.into(),
                     key,
                     text: self.notice(&parent, &news),

@@ -45,6 +45,7 @@ fn a_rest_is_answered_when_a_child_ends_and_names_it_without_its_words() {
     let mail: Vec<_> = stage.registry.host().mail[&root].try_iter().collect();
     let [
         Mail::Input(Input::Prompt {
+            attended: false,
             client,
             key: 5,
             text,
