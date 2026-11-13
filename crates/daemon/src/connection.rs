@@ -111,6 +111,7 @@ impl Connection {
             Up::Create {
                 tag,
                 profile,
+                directory,
                 auto,
                 attended,
             } => {
@@ -128,6 +129,7 @@ impl Connection {
                     id: None,
                     tree: Some((auto, attended)),
                     profile,
+                    directory: Some(directory.into()),
                     reply,
                 });
             }

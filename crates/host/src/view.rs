@@ -154,9 +154,9 @@ pub fn launcher<'a>(
     override_.or(header).or(cfg.shell.as_ref())
 }
 /// The shell a new session starts with: what the profile's `shell` command
-/// prints, one word per line, run here, in this process's directory with its
+/// prints, one word per line, run in `directory` with the configuration's
 /// variables. A failure, or words a session cannot keep, names the field.
-pub fn shell(cfg: &Config, clock: &Clock) -> Result<Argv> {
+pub fn shell(cfg: &Config, directory: &Path, clock: &Clock) -> Result<Argv> {
     let located = |error: Error| {
         (error.with(lh_core::error::Fact::Detail("profile", cfg.name.clone())))
             .field("shell")
@@ -166,7 +166,7 @@ pub fn shell(cfg: &Config, clock: &Clock) -> Result<Argv> {
     let flag = crate::cancel::Flag::new(false);
     let bytes = crate::auth::printed(
         &cfg.profile.shell,
-        &std::env::current_dir()?,
+        directory,
         &cfg.variables,
         (2 * lh_core::argv::LAUNCHER_LIMIT, timeout),
         "ShellFailed",
@@ -181,7 +181,7 @@ pub fn shell(cfg: &Config, clock: &Clock) -> Result<Argv> {
 /// log keeps its own.
 pub fn start(cfg: &mut Config, path: &Path, clock: &Clock) -> Result<()> {
     if cfg.shell.is_none() && !path.join(crate::session::LOG).exists() {
-        cfg.shell = Some(shell(cfg, clock)?);
+        cfg.shell = Some(shell(cfg, &std::env::current_dir()?, clock)?);
     }
     Ok(())
 }

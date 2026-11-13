@@ -77,6 +77,9 @@ pub struct Birth {
     pub grant: Option<Arc<Grant>>,
     /// A new root's auto/attended flags; children inherit their parent grant.
     pub tree: Option<(bool, bool)>,
+    /// Where a session with no shell given finds its own: empty is the
+    /// home of whoever owns the sessions, none is where the owner runs.
+    pub directory: Option<PathBuf>,
 }
 
 pub enum Post {
@@ -91,6 +94,7 @@ pub enum Post {
         id: Option<String>,
         profile: String,
         tree: Option<(bool, bool)>,
+        directory: Option<PathBuf>,
         reply: Sink<Result<String>>,
     },
     /// A session's actor says how it stands. `life` is which start of the
@@ -261,9 +265,10 @@ impl<H: Host> Registry<H> {
                 id,
                 profile,
                 tree,
+                directory,
                 mut reply,
             } => {
-                let _ = reply.send(self.create(id, profile, tree));
+                let _ = reply.send(self.create(id, profile, tree, directory));
             }
 
             Post::Report { id, life, report } => self.report(&id, life, *report),
@@ -402,6 +407,7 @@ impl<H: Host> Registry<H> {
         id: Option<String>,
         profile: String,
         tree: Option<(bool, bool)>,
+        directory: Option<PathBuf>,
     ) -> Result<String> {
         let id = match id {
             Some(id) if id::valid_id(&id) && !id.contains('/') => id,
@@ -415,6 +421,7 @@ impl<H: Host> Registry<H> {
             shell: None,
             grant: None,
             tree,
+            directory,
         };
         self.wake(&id, Some(&birth))?;
         Ok(id)

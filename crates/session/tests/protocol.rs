@@ -39,6 +39,7 @@ fn every_message_up_reads_back_as_it_was() {
             attended: false,
             tag: 1,
             profile: "default".into(),
+            directory: String::new(),
         },
         Up::Subscribe { session: session() },
         Up::Leave { session: session() },

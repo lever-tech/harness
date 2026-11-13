@@ -104,6 +104,7 @@ fn a_real_socket_mirror_reconnects_and_finishes_with_the_owners_history() {
             attended: false,
             tag: 1,
             profile: "default".into(),
+            directory: String::new(),
         })
         .unwrap();
     let Down::Created { session, .. } = client.receive().unwrap().unwrap() else {

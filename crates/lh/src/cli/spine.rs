@@ -97,6 +97,7 @@ pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8
         .inbox
         .send(Post::Create {
             tree: None,
+            directory: None,
             id: Some(id.into()),
             profile: config.name.clone(),
             reply: reply.into(),

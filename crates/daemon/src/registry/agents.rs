@@ -85,6 +85,7 @@ impl<H: Host> Registry<H> {
             } => {
                 let birth = Birth {
                     tree: None,
+                    directory: None,
                     profile,
                     shell: Some(shell),
                     grant: Some(grant.clone()),

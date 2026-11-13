@@ -45,6 +45,10 @@ pub enum Up {
         tag: u64,
         #[serde(default)]
         profile: String,
+        /// The directory on the owner's machine the session works from: its
+        /// shell starts there. Empty is the owner's home.
+        #[serde(default)]
+        directory: String,
         /// Every call is allowed and no rule is consulted in the whole tree.
         #[serde(default)]
         auto: bool,

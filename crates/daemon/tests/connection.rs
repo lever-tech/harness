@@ -65,6 +65,7 @@ impl Stage {
             attended: false,
             tag: 1,
             profile: "test".into(),
+            directory: String::new(),
         });
         let Down::Created { tag: 1, session } = self.down.try_recv().unwrap() else {
             panic!("created")
@@ -108,6 +109,7 @@ fn hello_is_first_and_agrees_on_version_and_client_identity() {
             attended: false,
             tag: 1,
             profile: "ignored".into(),
+            directory: String::new(),
         });
         assert!(stage.registry.host().started.is_empty());
     }
@@ -314,6 +316,7 @@ fn reads_and_creation_reply_without_waiting_and_keep_their_tags() {
         attended: false,
         tag: 9,
         profile: "no".into(),
+        directory: String::new(),
     });
     let Post::Create {
         id: None,
@@ -386,6 +389,7 @@ fn a_connection_mirrors_a_turn_from_real_actors() {
         attended: false,
         tag: 1,
         profile: "default".into(),
+        directory: String::new(),
     });
     let Down::Created { session, .. } = heard(&down) else {
         panic!("created")
@@ -465,6 +469,7 @@ fn create_carries_explicit_tree_flags_and_old_json_defaults_to_false() {
     connection.take(Up::Create {
         tag: 2,
         profile: "p".into(),
+        directory: String::new(),
         auto: true,
         attended: true,
     });

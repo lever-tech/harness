@@ -146,6 +146,7 @@ impl Stage {
         let profile = "default".into();
         stage.post(Post::Create {
             tree: None,
+            directory: None,
             id: None,
             profile,
             reply: sender.into(),
@@ -238,6 +239,7 @@ fn mail_starts_its_session_and_a_view_of_none_is_told() {
         let (sender, made) = channel();
         stage.post(Post::Create {
             tree: None,
+            directory: None,
             id: Some("named".into()),
             profile: "default".into(),
             reply: sender.into(),
@@ -249,6 +251,7 @@ fn mail_starts_its_session_and_a_view_of_none_is_told() {
     let (sender, made) = channel();
     stage.post(Post::Create {
         tree: None,
+        directory: None,
         id: Some("a/child".into()),
         profile: "default".into(),
         reply: sender.into(),
@@ -586,6 +589,7 @@ fn a_parent_sends_and_waits_while_every_idle_session_retires() {
     inbox
         .send(Post::Create {
             tree: None,
+            directory: None,
             id: None,
             profile,
             reply: sender.into(),
