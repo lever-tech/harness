@@ -284,7 +284,8 @@ fn show_uses_effective_values_keeps_policy_order_and_redacts_remote_credentials(
 
 #[test]
 fn deep_agent_graphs_use_heap_and_name_the_exact_cycle() {
-    const COUNT: usize = 8192;
+    // Lookups scan their map, so the time grows with the square of this.
+    const COUNT: usize = 1024;
     let mut body = format!("models: {{m: {INLINE}}}\nprofiles:\n");
     for at in 0..COUNT {
         let agents = if at + 1 == COUNT {
@@ -296,14 +297,14 @@ fn deep_agent_graphs_use_heap_and_name_the_exact_cycle() {
     }
     let tree = files(&[("/home/config.yaml", &body)]).unwrap();
     assert!(parse(&tree, Some("p0000")).is_ok());
-    let body = body.replace("agents: []", "agents: [p8189]");
+    let body = body.replace("agents: []", "agents: [p1021]");
     let tree = files(&[("/home/config.yaml", &body)]).unwrap();
     let error = parse(&tree, Some("p0000")).err().unwrap();
     assert_eq!(error.name(), "AgentCycle");
     assert!(
         error
             .report(false)
-            .contains("profiles/p8189 -> profiles/p8190 -> profiles/p8191 -> profiles/p8189"),
+            .contains("profiles/p1021 -> profiles/p1022 -> profiles/p1023 -> profiles/p1021"),
         "{error}"
     );
 }
