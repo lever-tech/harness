@@ -258,7 +258,7 @@ fn an_mcp_call_lists_describes_or_calls() {
             {"server":"git","tool":7} => tool must be a tool's name, not 7
             {"server":"git","tool":"t","arguments":[]} => arguments must be an object, {} for none, not an array
             {"server":"git","arguments":{}} => arguments need a tool to call: give tool too
-            {"server":"git","load":"a"} => load needs a tool to call: give tool too
+            {"server":"git","load":"a"} => load holds a tool's arguments here: give tool too. To read a stored output, give shell only load
             {"server":"git","tool":"t","arguments":{},"load":"a"} => load and arguments do not go together: load holds the arguments
             {"server":"git","command":"ls"} => unknown argument "command"; the arguments are ["server", "tool", "arguments", "load", "timeout", "store"]
             {"server":"git","timeout":0} => timeout must be a whole number from 1 to 1800, not 0
@@ -290,8 +290,8 @@ fn an_mcp_call_lists_describes_or_calls() {
 
 #[test]
 fn the_tool_texts_are_the_built_in_bytes() {
-    const RULES: &str = "Read `load` directly without a command, or run a command: get its exit status, then stdout and \
-            stderr merged. Each call is a new process: cd, variables and background \
+    const RULES: &str = "Read `load` directly without a command, or run a command: get its exit status, then stdout, then \
+            what it wrote to stderr under `[stderr]`. Each call is a new process: cd, variables and background \
             jobs end with it. Calls in a reply run in order; make each step its own \
             call, chaining with && only a step that needs the one before. No \
             terminal, and stdin is empty unless `load` is set: avoid prompts and \
