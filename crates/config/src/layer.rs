@@ -3,14 +3,12 @@
 use crate::{document::resolve, manual::Field, yaml};
 use lh_core::{
     argv::Argv,
-    color::Colors,
     conversation::{server_named, tool_named},
     error::{Error, Result},
     json::Int,
     media::{KINDS, Kind},
     policy::Policy,
     usage::Cost,
-    warming,
     wire::{CacheTtl, Effort, Wire},
 };
 use lh_fields::Fields;
@@ -43,10 +41,6 @@ pub struct Layer {
     /// to the file that names it. One level: an included file cannot include.
     /// A setting an included file makes can be overridden, never removed.
     pub include: Option<Vec<PathBuf>>,
-    /// Keep prompt caches warm when worthwhile: `streaming` during a turn,
-    /// `idle` also between turns, or `off`. Default `streaming`; requests cost
-    /// money. The file's own; see Cache warming below.
-    pub cache_warming: Option<warming::Mode>,
     /// Left out of what lh lists and picks on its own; naming it still works.
     pub hidden: Option<bool>,
     /// A URL: where requests go, required. Plain http reaches only a loopback
@@ -67,9 +61,6 @@ pub struct Layer {
     /// How long Claude keeps the cached prompt; default `1h`. Only on
     /// `anthropic_messages`, and refused on any other wire.
     pub cache_ttl: Option<CacheTtl>,
-    /// Known prompt-cache lifetimes in seconds, not request parameters. An
-    /// omitted tier is unknown; see Cache warming below.
-    pub prompt_cache: Option<PromptCache>,
     /// The effort sent to the provider; `default` leaves the parameter out.
     /// Claude takes no `none` or `minimal`.
     pub reasoning_effort: Option<Effort>,
@@ -148,20 +139,6 @@ pub struct Layer {
     /// Elapsed seconds available for starting model retries; default 300, at most 1800.
     /// Zero disables retries. Backoff and Retry-After count against it.
     pub retry_budget_s: Option<Int<0, 1800>>,
-    /// Ring the bell and post a desktop notification: for an approval that
-    /// waits, and for a turn that ends.
-    pub notify: Option<bool>,
-    /// Record extra local execution metadata for later analysis; nothing
-    /// is uploaded.
-    pub tracing: Option<bool>,
-    /// The UI's four colors; see Colors below.
-    pub colors: Option<Colors>,
-    /// Each key's actions, in the order they are tried. The file's own; see
-    /// Keys below.
-    pub keys: Option<BTreeMap<String, Chain>>,
-    /// Other names for the `/` commands. The file's own, so every profile
-    /// reads the same words; see Slash commands below.
-    pub commands: Option<BTreeMap<String, String>>,
 }
 
 /// What a field of this type takes, in the manual's words: the type says it,
@@ -225,14 +202,11 @@ takes! {
     Vec<McpEntry> => "[SERVER or SERVER PATTERN...]",
     Map<String, Value> => "a map of JSON",
     BTreeMap<String, Layer> => "NAME to a profile",
-    BTreeMap<String, Chain> => "KEY to actions",
     BTreeMap<String, String> => "ALIAS to COMMAND",
     BTreeMap<ServerName, McpServer> => "NAME to a server",
     BTreeMap<String, Mount> => "NAME to DIRECTORY or {dir: DIRECTORY, model: read | none}",
-    Colors => "a [color block](#colors)",
     Cost => "a [cost block](#cost)",
     lh_core::compaction::Policy => "{tail_tokens, keep_user_tokens, mask_outputs, summary_model}",
-    PromptCache => "a map of `short` and `long`, each 1 to 86400 seconds",
     Policy => "a map of `shell`, `mcp`, `agent` to [rules](#policy)",
     ToolDescriptions => "a map of `shell`, `mcp`, `agent` to FILE",
     Argv => "[PROGRAM, ARG...]",
@@ -258,11 +232,6 @@ impl Accepts for Wire {
 impl Accepts for Effort {
     fn accepts() -> String {
         either(&spelled(&Effort::ALL))
-    }
-}
-impl Accepts for warming::Mode {
-    fn accepts() -> String {
-        either(&spelled(&warming::Mode::ALL))
     }
 }
 impl Accepts for CacheTtl {
@@ -294,33 +263,10 @@ fn either(names: &[String]) -> String {
 }
 
 /// Fields only the file itself may set, never a profile.
-pub(crate) const FILE_ONLY: [&str; 7] = [
-    "default",
-    "profiles",
-    "include",
-    "cache_warming",
-    "mcp_servers",
-    "keys",
-    "commands",
-];
+pub(crate) const FILE_ONLY: [&str; 4] = ["default", "profiles", "include", "mcp_servers"];
 /// Fields only a profile may set, never the file: `hidden` where a document is
 /// read, the other two in the merge.
 pub(crate) const PROFILE_ONLY: [&str; 3] = ["hidden", "rules", "shell"];
-/// A key's actions: one name, or a list of them.
-#[derive(Clone, Debug, Deserialize)]
-#[serde(untagged)]
-pub enum Chain {
-    One(String),
-    Many(Vec<String>),
-}
-impl Chain {
-    pub(crate) fn names(self) -> Vec<String> {
-        match self {
-            Self::One(name) => vec![name],
-            Self::Many(names) => names,
-        }
-    }
-}
 /// The files that replace tools' own descriptions, each optional; lh adds
 /// the facts it knows, such as limits.
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -329,16 +275,6 @@ pub struct ToolDescriptions {
     pub shell: Option<PathBuf>,
     pub mcp: Option<PathBuf>,
     pub agent: Option<PathBuf>,
-}
-
-/// Known lifetimes of a provider's prompt cache, in seconds. Missing tiers
-/// stay unknown, even when a built-in provider default would otherwise apply.
-/// This metadata never becomes an outgoing request parameter.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct PromptCache {
-    pub short: Option<Int<1, 86400>>,
-    pub long: Option<Int<1, 86400>>,
 }
 
 /// An MCP server's name: 1 to 64 of A-Z a-z 0-9 _ -.
@@ -687,13 +623,6 @@ impl Layer {
         }
         Ok(())
     }
-}
-/// The keys the file names, over the built-in ones: a key the file leaves
-/// out keeps its built-in actions.
-pub(crate) fn keys_over_builtin(file: Option<BTreeMap<String, Chain>>) -> BTreeMap<String, Chain> {
-    let mut keys = builtin().keys.unwrap_or_default();
-    keys.extend(file.unwrap_or_default());
-    keys
 }
 /// The shell command a profile that names none runs: commands run in the
 /// directory the session started in.

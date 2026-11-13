@@ -1,76 +1,7 @@
 #[test]
-fn tracing_defaults_off_null_inherits_only_booleans_load_and_show_names_the_winning_layer() {
-    let (_tmp, path) = dir(&Value::Null);
-    let (t, f, n) = (Some(json!(true)), Some(json!(false)), Some(Value::Null));
-    for (file_value, profile_value, expected, source) in [
-        (None, None, false, "default"),
-        (f.clone(), None, false, "file"),
-        (t.clone(), None, true, "file"),
-        (None, f.clone(), false, "profile"),
-        (None, t.clone(), true, "profile"),
-        (f.clone(), f.clone(), false, "profile"),
-        (f.clone(), t.clone(), true, "profile"),
-        (t.clone(), f.clone(), false, "profile"),
-        (t.clone(), t.clone(), true, "profile"),
-        // A null inherits the file or the built-in default.
-        (n.clone(), n.clone(), false, "default"),
-        (f.clone(), n.clone(), false, "file"),
-        (t.clone(), n.clone(), true, "file"),
-    ] {
-        let mut file = profile(json!({}));
-        if let Some(value) = &file_value {
-            file["tracing"] = value.clone();
-        }
-        if let Some(value) = profile_value {
-            file["profiles"]["a"]["tracing"] = value;
-        }
-        put(&path, &file);
-        assert_eq!(
-            Config::load(&path, None).unwrap().file.tracing,
-            expected,
-            "{file}"
-        );
-        let in_file = file_value.and_then(|v| v.as_bool()).unwrap_or(false);
-        assert_eq!(Config::file(&path).unwrap().tracing, in_file, "{file}");
-        let shown = Config::show(&path, None).unwrap();
-        let line = format!("\n    tracing: {expected}  # {source}\n");
-        assert!(shown.contains(&line), "{line}{shown}");
-    }
-    let values = [
-        json!("true"),
-        json!("false"),
-        json!(0),
-        json!(1),
-        json!(1.5),
-        json!([]),
-        json!({}),
-    ];
-    for value in values {
-        for in_profile in [false, true] {
-            let mut file = profile(json!({}));
-            let layer = if in_profile {
-                &mut file["profiles"]["a"]
-            } else {
-                &mut file
-            };
-            layer["tracing"] = value.clone();
-            put(&path, &file);
-            fails(
-                Config::load(&path, None),
-                "InvalidYaml",
-                "expected a boolean",
-            );
-        }
-    }
-}
-
-#[test]
 fn an_included_file_applies_beneath_the_one_that_names_it() {
     let (tmp, path) = dir(&Value::Null);
-    put(
-        &tmp.path().join("shared.yaml"),
-        "command_timeout_s: 7\nnotify: false\n",
-    );
+    put(&tmp.path().join("shared.yaml"), "command_timeout_s: 7\nproxy_env: true\n");
     let file = "\
 include: [shared.yaml]
 default: a
@@ -86,7 +17,7 @@ profiles:
         cfg.file.command_timeout_s.0, 90,
         "the file wins over its include"
     );
-    assert!(!cfg.ui.notify, "the include applies");
+    assert!(cfg.file.proxy_env, "the include applies");
     // A file it includes may not include: one level, so no cycle.
     put(&tmp.path().join("deep.yaml"), "include: [shared.yaml]\n");
     put(&path, "include: [deep.yaml]\n");
@@ -202,10 +133,10 @@ fn a_mistake_names_the_file_and_quotes_its_line() {
         ),
         // A duplicate is the map's mistake, not the line's.
         ("\"profiles\": {}, \"profiles\": {}", "duplicate entry", 2),
-        // The old name of `secondary` is no alias.
+        // An unknown nested policy field still quotes the source.
         (
-            "\"profiles\": {\"a\": {\"colors\": {\"gray\": 8}}}",
-            "unknown field `gray`",
+            "\"profiles\": {\"a\": {\"compaction\": {\"unknown\": 8}}}",
+            "unknown field `unknown`",
             3,
         ),
     ] {

@@ -4,31 +4,25 @@
 use crate::{
     document::{Document, fold},
     layer::{
-        FILE_ONLY, Layer, McpEntry, McpServer, PROFILE_ONLY, PromptCache, ServerName,
-        ToolDescriptions, builtin, keys_over_builtin,
+        FILE_ONLY, Layer, McpEntry, McpServer, PROFILE_ONLY, ServerName, ToolDescriptions, builtin,
     },
     prompts::Prompts,
 };
+use lh_core::{conversation::Message, record::Frame};
 use lh_core::{
-    color::Colors,
-    command::Aliases,
     error::{Error, Fact, Result},
     json::{self, Int},
-    keys::Bindings,
     media::Kind,
     policy::Policy,
     text,
     url::Url,
     usage::Cost,
-    warming,
     wire::{CacheTtl, Effort, Wire},
 };
-use lh_core::{conversation::Message, record::Frame};
 use serde_json::{Map, Value};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::Arc,
 };
 
 /// Bytes of a configuration file.
@@ -59,7 +53,6 @@ pub struct Profile {
     pub api_key_command: Option<String>,
     pub max_tokens: Option<Int<1, { u32::MAX }>>,
     pub cache_ttl: Option<CacheTtl>,
-    pub prompt_cache: Option<PromptCache>,
     pub reasoning_effort: Option<Effort>,
     pub reasoning_efforts: Option<Vec<Effort>>,
     pub cost: Option<Cost>,
@@ -79,7 +72,6 @@ pub struct Profile {
 /// and the default's under both.
 #[derive(Clone)]
 pub struct File {
-    pub cache_warming: warming::Mode,
     /// Each prompt's files; unset, the built-in prompt.
     pub rules: Option<Vec<PathBuf>>,
     pub compact: Option<Vec<PathBuf>>,
@@ -93,18 +85,7 @@ pub struct File {
     pub allow_http: bool,
     pub proxy_env: bool,
     pub command_timeout_s: Int<1, { lh_core::conversation::TIMEOUT_LIMIT }>,
-    pub tracing: bool,
     pub retry_budget_s: u32,
-}
-/// What the views take: the colours, the keys and the commands' other names,
-/// and whether to notify. The runtime and the
-/// engine read none of it.
-#[derive(Clone)]
-pub struct UiSettings {
-    pub colors: Colors,
-    pub keys: Bindings,
-    pub commands: Aliases,
-    pub notify: bool,
 }
 /// The mounts, each named as a server is: a name `load` can spell.
 fn mounts(
@@ -135,7 +116,6 @@ fn shell(command: Option<String>) -> Result<String> {
 impl File {
     fn take(layer: &mut Layer) -> Result<Self> {
         Ok(Self {
-            cache_warming: need(layer.cache_warming, "cache_warming")?,
             rules: layer.rules.take(),
             compact: layer.compact.take(),
             tool_descriptions: layer.tool_descriptions.take().unwrap_or_default(),
@@ -146,7 +126,6 @@ impl File {
             allow_http: layer.allow_http.unwrap_or_default(),
             proxy_env: layer.proxy_env.unwrap_or_default(),
             command_timeout_s: need(layer.command_timeout_s, "command_timeout_s")?,
-            tracing: need(layer.tracing, "tracing")?,
             retry_budget_s: need(layer.retry_budget_s, "retry_budget_s")?.0,
         })
     }
@@ -156,26 +135,10 @@ impl File {
     pub fn shared(documents: &[Document]) -> Result<Self> {
         let mut layer = fold(documents);
         layer.profiles = None;
-        layer.keys = Some(keys_over_builtin(layer.keys.take()));
         profile_only(&layer)?;
         let mut merged = layer.over(builtin());
         let file = Self::take(&mut merged)?;
-        UiSettings::take(&mut merged)?;
         Ok(file)
-    }
-}
-impl UiSettings {
-    fn take(layer: &mut Layer) -> Result<Self> {
-        Ok(Self {
-            colors: layer.colors.take().unwrap_or_default(),
-            keys: Bindings::parse(
-                &(layer.keys.take().unwrap_or_default().into_iter())
-                    .map(|(key, chain)| (key, chain.names()))
-                    .collect(),
-            )?,
-            commands: Aliases::new(&layer.commands.take().unwrap_or_default())?,
-            notify: need(layer.notify, "notify")?,
-        })
     }
 }
 impl Profile {
@@ -206,7 +169,6 @@ impl Profile {
             api_key_command: layer.api_key_command.take(),
             max_tokens,
             cache_ttl: layer.cache_ttl,
-            prompt_cache: layer.prompt_cache.take(),
             reasoning_effort: layer.reasoning_effort,
             reasoning_efforts: layer.reasoning_efforts.take(),
             cost: layer.cost,
@@ -237,25 +199,6 @@ impl Profile {
     pub fn effective_cache_ttl(&self) -> Option<CacheTtl> {
         (self.wire == Wire::AnthropicMessages).then(|| self.cache_ttl.unwrap_or_default())
     }
-    /// The lifetime of the recorded frame's prompt cache. Explicit metadata
-    /// applies only to the profile's model and never fills an omitted tier.
-    /// Built-in defaults use the recorded endpoint, wire, and TTL, so editing
-    /// this profile cannot reinterpret an earlier frame's cache parameters.
-    pub fn prompt_cache_lifetime(&self, frame: &lh_core::record::Frame) -> Option<u32> {
-        let long = frame.cache_ttl == Some(CacheTtl::OneHour);
-        if let Some(cache) = self.prompt_cache {
-            if frame.model != self.configured_model {
-                return None;
-            }
-            return (if long { cache.long } else { cache.short }).map(|n| n.0);
-        }
-        let url = Url::endpoint(&frame.endpoint).ok()?;
-        (frame.wire == Wire::AnthropicMessages
-            && url.scheme == "https"
-            && url.host == "api.anthropic.com"
-            && url.port == 443)
-            .then_some(if long { 3600 } else { 300 })
-    }
     /// Fields the wire needs or refuses: Claude needs `max_tokens` and takes
     /// no `none` or `minimal` effort; only Claude takes `cache_ttl`.
     fn validate_wire(&self) -> Result<()> {
@@ -273,6 +216,7 @@ impl Profile {
         if !self.reasoning_efforts.iter().flatten().all(offered) {
             return Err(Error::new("InvalidConfig").field("reasoning_efforts"));
         }
+
         Ok(())
     }
     /// The model's name, the effort allowlist, and the rates; a failure
@@ -300,11 +244,6 @@ impl Profile {
         if !efforts.is_none_or(|efforts| valid_efforts(efforts, self.reasoning_effort)) {
             return invalid("reasoning_efforts");
         }
-        if !self.prompt_cache.is_none_or(|cache| {
-            cache.short.is_none_or(Int::valid) && cache.long.is_none_or(Int::valid)
-        }) {
-            return invalid("prompt_cache");
-        }
         if !self.cost.is_none_or(|cost| cost.valid()) {
             return invalid("cost");
         }
@@ -324,6 +263,7 @@ impl Profile {
         Ok(())
     }
 }
+
 pub fn invalid_effort(offered: &[Effort]) -> Error {
     let labels = offered
         .iter()
@@ -346,10 +286,6 @@ fn valid_efforts(efforts: &[Effort], default: Option<Effort>) -> bool {
 /// One selected profile and the shared settings, with paths resolved.
 #[derive(Clone)]
 pub struct Config {
-    source: Arc<str>,
-    /// The files `source` included, and where each was: a snapshot keeps
-    /// them, so editing one never changes a session past.
-    includes: Vec<(PathBuf, Arc<str>)>,
     pub name: String,
     /// The profiles lh offers: all but the hidden ones, and the current one.
     pub profiles: Vec<String>,
@@ -358,7 +294,6 @@ pub struct Config {
     /// or a session's settings. [`Config::reasoning_effort`] is the one sent.
     pub effort: Option<Effort>,
     pub file: File,
-    pub ui: UiSettings,
     pub prompts: Prompts,
     /// The configuration file, which an error names.
     pub path: PathBuf,
@@ -378,13 +313,12 @@ impl Config {
         profile: Option<&str>,
         prompts: impl FnOnce(&File) -> Result<Prompts>,
     ) -> Result<Self> {
-        let (root, included) = documents.split_last().ok_or(Error::new("InvalidConfig"))?;
+        let (root, _) = documents.split_last().ok_or(Error::new("InvalidConfig"))?;
         if root.source.len() > LIMIT {
             return Err(Error::new("InputLimit"));
         }
         let mut file = fold(documents);
         let mut profiles = file.profiles.take().unwrap_or_default();
-        file.keys = Some(keys_over_builtin(file.keys.take()));
         let name = select(&profiles, file.default.as_deref(), profile)?;
         let names = shown(&profiles, &name);
         acyclic(&profiles, &file)?;
@@ -397,15 +331,10 @@ impl Config {
         profile_only(&file)?;
         let mut merged = selected.over(file).over(builtin());
         let file = File::take(&mut merged)?;
-        let ui = UiSettings::take(&mut merged)?;
         let profile = Profile::take(&mut merged)?;
         let prompts = prompts(&file)?;
         prompts.check()?;
         let config = Self {
-            source: root.source.as_str().into(),
-            includes: (included.iter())
-                .map(|document| (document.path.clone(), document.source.as_str().into()))
-                .collect(),
             profile,
             profiles: names,
             prompts,
@@ -413,22 +342,10 @@ impl Config {
             effort: None,
             auto: false,
             file,
-            ui,
             path: path.to_owned(),
         };
         config.validate()?;
         Ok(config)
-    }
-
-    /// The file's own text, as the host read it.
-    pub fn source(&self) -> &str {
-        &self.source
-    }
-
-    /// The files the file included, and the text of each, in the order they
-    /// applied.
-    pub fn includes(&self) -> &[(PathBuf, Arc<str>)] {
-        &self.includes
     }
 
     /// The names of the profiles the documents give.
@@ -438,12 +355,6 @@ impl Config {
             .unwrap_or_default()
             .into_keys()
             .collect()
-    }
-
-    /// The profiles the documents give that lh offers; `current` is always
-    /// offered.
-    pub fn shown(documents: &[Document], current: &str) -> Vec<String> {
-        shown(&fold(documents).profiles.unwrap_or_default(), current)
     }
 
     pub fn validate(&self) -> Result<()> {

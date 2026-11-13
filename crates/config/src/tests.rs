@@ -7,16 +7,13 @@ use crate::{
     settings::Config,
 };
 use lh_core::{
-    color::{Color, Colors},
     error::{Error, Result},
     json::Int,
-    keys::{Bound, Entry, Key},
     policy::{Action, Rules, Verdict},
-    warming::Mode,
     wire::{CacheTtl, Effort, Wire},
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, path::Path};
+use std::path::Path;
 
 /// The settings in `value`, as the only file at `/tmp/config.yaml`, with
 /// the built-in prompts.
@@ -146,7 +143,6 @@ fn only_the_file_sets_its_default_its_profiles_and_its_servers() {
         let mut file = profile(json!({}));
         file["profiles"]["a"][field] = match field {
             "default" => json!("a"),
-            "cache_warming" => json!("streaming"),
             "include" => json!([]),
             _ => json!({}),
         };
@@ -162,73 +158,11 @@ fn a_claude_profile_caches_for_an_hour_and_offers_its_efforts() {
     let thinking = json!({"thinking": {"type": "adaptive", "display": "summarized"}});
     let cfg = ok(claude(json!({"extra_body": thinking})));
     assert_eq!(cfg.profile.effective_cache_ttl(), Some(CacheTtl::OneHour));
-    assert_eq!(cfg.efforts(), &Effort::ANTHROPIC);
     let ttl = ok(claude(json!({"cache_ttl": "5m"})))
         .profile
         .effective_cache_ttl();
     assert_eq!(ttl, Some(CacheTtl::FiveMinutes));
     assert_eq!(ok(json!({})).profile.effective_cache_ttl(), None);
-}
-
-#[test]
-fn prompt_cache_metadata_rejects_unknown_fields_and_out_of_range_seconds() {
-    let cache = |cache: Value| json!({"prompt_cache": cache});
-    for tier in ["short", "long"] {
-        for seconds in [1, 86400] {
-            let cfg = ok(cache(json!({tier: seconds})));
-            let cache = cfg.profile.prompt_cache.unwrap();
-            let set = [cache.short, cache.long][usize::from(tier == "long")];
-            assert_eq!(set, Some(Int(seconds)));
-        }
-        for bad in each(json!([0, 86401, -1, 1.5, "300", true])) {
-            assert_eq!(error(profile(cache(json!({tier: bad})))), "InvalidYaml");
-        }
-    }
-    for bad in each(json!([{"ttl": 300}, {"Short": 300}, [], 300])) {
-        assert_eq!(error(profile(cache(bad))), "InvalidYaml");
-    }
-    let mut cfg = ok(cache(json!({"short": 300})));
-    cfg.profile.prompt_cache.as_mut().unwrap().short = Some(Int(0));
-    let error = cfg.validate().unwrap_err();
-    assert_eq!(error.name(), "InvalidConfig");
-    assert!(error.report(false).contains("prompt_cache"), "{error}");
-}
-
-#[test]
-fn prompt_cache_is_both_scoped_and_replaced_as_a_whole() {
-    let cache = |short: Option<u32>, long: Option<u32>| {
-        let (short, long) = (short.map(Int), long.map(Int));
-        Some(PromptCache { short, long })
-    };
-    let mut file = profile(json!({}));
-    file["prompt_cache"] = json!({"short": 300, "long": 3600});
-    let set = |file: &Value| config(file.clone()).unwrap().profile.prompt_cache;
-    assert_eq!(set(&file), cache(Some(300), Some(3600)));
-    file["profiles"]["a"]["prompt_cache"] = json!({"short": 900});
-    assert_eq!(set(&file), cache(Some(900), None));
-    file["profiles"]["a"]["prompt_cache"] = json!({});
-    assert_eq!(set(&file), cache(None, None));
-    assert_eq!(ok(json!({})).profile.prompt_cache, None);
-}
-
-#[test]
-fn warming_fields_and_native_values_reach_the_generated_manual() {
-    assert_eq!(Mode::accepts(), "`off` or `streaming` or `idle`");
-    assert_eq!(scope("cache_warming"), "file");
-    assert_eq!(scope("prompt_cache"), "both");
-    let manual = manual();
-    assert!(manual.contains("| `cache_warming` | `off` or `streaming` or `idle` | file |"));
-    let row = "| `prompt_cache` | a map of `short` and `long`, each 1 to 86400 seconds | both |";
-    assert!(manual.contains(row));
-    assert!(manual.contains("## Cache warming"));
-    let layer = Layer::default();
-    assert!(!layer.sets("cache_warming") && !layer.sets("prompt_cache"));
-    let layer = Layer {
-        cache_warming: Some(Mode::Idle),
-        prompt_cache: Some(PromptCache::default()),
-        ..layer
-    };
-    assert!(layer.sets("cache_warming") && layer.sets("prompt_cache"));
 }
 
 #[test]
@@ -335,29 +269,6 @@ fn reasoning_effort_is_typed_and_optional() {
 }
 
 #[test]
-fn effort_allowlist_bounds_the_picker_and_overrides() {
-    let mut cfg = ok(json!({
-        "reasoning_effort": "low",
-        "reasoning_efforts": ["default", "low", "high"],
-    }));
-    assert_eq!(cfg.efforts(), &[Effort::Default, Effort::Low, Effort::High]);
-    cfg.set_effort(Effort::High).unwrap();
-    assert_eq!(cfg.reasoning_effort(), Some(Effort::High));
-    let file = cfg.profile.reasoning_effort;
-    assert_eq!(file, Some(Effort::Low), "the file's stays");
-    let refused = cfg.set_effort(Effort::Max).unwrap_err();
-    assert_eq!(refused.name(), "InvalidEffort");
-    let report = refused.report(false);
-    assert!(report.contains("efforts: default, low, high"), "{report}");
-    assert_eq!(ok(json!({})).efforts(), &Effort::ALL);
-    // An empty allowlist offers nothing.
-    let mut cfg = ok(json!({"reasoning_efforts": []}));
-    assert!(cfg.efforts().is_empty());
-    let refused = cfg.set_effort(Effort::High).unwrap_err();
-    assert_eq!(refused.name(), "InvalidEffort");
-}
-
-#[test]
 fn cost_rates_are_optional() {
     let cost = |cost: Value| ok(json!({"cost": cost})).profile.cost.unwrap();
     let full = cost(json!({
@@ -382,71 +293,6 @@ fn cost_rates_are_optional() {
 }
 
 #[test]
-fn notify_defaults_on_and_can_be_turned_off() {
-    let notify = |fields: Value| top(fields).unwrap().ui.notify;
-    assert!(notify(json!({})) && notify(json!({"notify": true})));
-    assert!(!notify(json!({"notify": false})));
-}
-
-#[test]
-fn the_default_keys_are_the_built_in_table() {
-    let keys = builtin().keys.unwrap_or_default();
-    let names = |actions: &[&str]| actions.iter().map(|a| a.to_string()).collect();
-    let table: BTreeMap<String, Vec<String>> = (lh_core::keys::DEFAULTS.iter())
-        .map(|(key, actions)| (key.to_string(), names(actions)))
-        .collect();
-    let keys: BTreeMap<_, _> = keys.into_iter().map(|(key, c)| (key, c.names())).collect();
-    assert_eq!(keys, table, "config.yaml and keys.rs DEFAULTS agree");
-}
-
-#[test]
-fn the_file_names_the_commands_and_its_profiles_may_not() {
-    let mut file = profile(json!({}));
-    file["commands"] = json!({"s": "session", "hide": "archive"});
-    let aliases = config(file.clone()).unwrap().ui.commands;
-    assert_eq!(aliases.canonical("s"), Some("session"));
-    assert_eq!(aliases.canonical("hide"), Some("archive"));
-    assert_eq!(aliases.canonical("session"), Some("session"));
-    assert_eq!(aliases.canonical("nope"), None);
-    // A profile may not rename what the file names, and a refused alias
-    // names its own word.
-    file["profiles"]["a"]["commands"] = json!({"s": "session"});
-    refused(file, "InvalidConfig", "`commands`");
-    for (alias, command) in [
-        ("session", "new"),
-        ("s", "nope"),
-        ("", "new"),
-        ("a b", "new"),
-    ] {
-        let failed = top(json!({"commands": {alias: command}})).err().unwrap();
-        assert_eq!(failed.name(), "InvalidAlias", "{alias} {command}");
-        assert!(failed.report(false).contains(alias), "{failed}");
-    }
-}
-
-#[test]
-fn a_file_key_replaces_only_its_own_actions_and_a_bad_one_names_the_field() {
-    let keys = json!({"ctrl+g": [], "ctrl+e": "editor.open", "esc": ["turn.cancel"]});
-    let keys = top(json!({"keys": keys})).unwrap().ui.keys;
-    let chain = |key: &str| keys.chain(Key::parse(key).unwrap()).to_vec();
-    let once = |bound| {
-        [Entry {
-            bound,
-            twice: false,
-        }]
-    };
-    assert!(chain("ctrl+g").is_empty());
-    assert_eq!(chain("ctrl+e"), once(Bound::EditorOpen));
-    assert_eq!(chain("esc"), once(Bound::TurnCancel));
-    assert_eq!(chain("tab").len(), 2, "tab keeps its built-in actions");
-    let bad = |keys: Value| top(json!({"keys": keys})).err().unwrap().name();
-    assert_eq!(bad(json!({"hyper+a": ["app.quit"]})), "InvalidKey");
-    assert_eq!(bad(json!({"esc": ["app.nope"]})), "UnknownAction");
-    // Keys belong to the file, not to a profile.
-    assert_eq!(error(profile(json!({"keys": {}}))), "InvalidConfig");
-}
-
-#[test]
 fn mounts_resolve_and_modes_are_strict() {
     use crate::layer::ModelAccess;
     let cfg = top(json!({"mounts": {"z": "skills", "a": {"dir": "mine", "model": "none"}, "b": {"dir": "/abs"}}})).unwrap();
@@ -467,42 +313,6 @@ fn mounts_resolve_and_modes_are_strict() {
         assert!(top(json!({"mounts": {"x": value}})).is_err());
     }
     assert!(top(json!({"snippets": ["gone"]})).is_err());
-}
-
-#[test]
-fn colors_are_palette_indexes_hex_or_the_terminal_default() {
-    let colors = |colors: Value| top(json!({"colors": colors}));
-    let set = json!({"background": "#0a0B0c", "secondary": 244, "accent": "default"});
-    let set = colors(set).unwrap().ui.colors;
-    assert_eq!(set.background, Color::Rgb(10, 11, 12));
-    assert_eq!(set.foreground, Color::Default);
-    assert_eq!(set.secondary, Color::Index(244));
-    assert_eq!(set.accent.pool(), [Color::Default]);
-    assert_eq!(ok(json!({})).ui.colors, Colors::default());
-    // The accent takes one color or a pool, and a session picks from the
-    // pool by its own id.
-    let pool = colors(json!({"accent": [9, "#ff0000", "default"]}))
-        .unwrap()
-        .ui;
-    let expected = [Color::Index(9), Color::Rgb(255, 0, 0), Color::Default];
-    assert_eq!(pool.colors.accent.pool(), expected);
-    let bad = each(json!([
-        256,
-        -1,
-        "#12345",
-        "#12345g",
-        "red",
-        [256],
-        [1, "red"]
-    ]));
-    for bad in bad
-        .into_iter()
-        .map(|bad| json!({ "accent": bad }))
-        .chain([json!({"red": 1})])
-    {
-        let error = colors(bad.clone()).err().unwrap();
-        assert_eq!(error.name(), "InvalidYaml", "{bad}");
-    }
 }
 
 #[test]
@@ -530,11 +340,9 @@ fn a_profile_over_the_file_over_the_default_each_field_whole() {
         "default": "b",
         "endpoint": "https://file.invalid/x",
         "model": "file",
-        "notify": false,
-        "colors": {"accent": 1},
         "profiles": {
             "a": {},
-            "b": {"model": "b", "policy": {"mcp": "allow"}, "colors": {"secondary": 2}},
+            "b": {"model": "b", "policy": {"mcp": "allow"}},
         },
     });
     // Read from text: a `json!` object sorts its keys, which would hide
@@ -551,12 +359,6 @@ fn a_profile_over_the_file_over_the_default_each_field_whole() {
     assert_eq!(b.profile.model, "b");
     // A policy a profile sets replaces the file's whole: its shell asks.
     assert_eq!(b.file.policy.json(), r#"{"mcp": "allow"}"#);
-    assert!(!b.ui.notify);
-    // So does an object: the colors the profile leaves out are the
-    // built-in ones, not the file's.
-    assert_eq!(b.ui.colors.secondary, Color::Index(2));
-    assert_eq!(b.ui.colors.accent, Colors::default().accent);
-    assert_eq!(a.ui.colors.accent.pool(), [Color::Index(1)]);
     // The default fills the rest.
     assert_eq!(b.file.command_timeout_s, Int(60));
     assert_eq!(b.profile.command_output_bytes, Int(32_768));
@@ -651,27 +453,6 @@ fn profile_names_are_readable_labels() {
         let error = load(name).err().unwrap();
         assert_eq!(error.name(), "InvalidProfile", "{name:?}");
     }
-}
-
-#[test]
-fn cache_warming_defaults_to_streaming_and_only_accepts_native_global_modes() {
-    assert_eq!(Mode::default(), Mode::Streaming);
-    assert_eq!(builtin().cache_warming, Some(Mode::Streaming));
-    assert_eq!(ok(json!({})).file.cache_warming, Mode::Streaming);
-    let warming = |mode| top(json!({"cache_warming": mode}));
-    for mode in Mode::ALL {
-        assert_eq!(warming(json!(mode)).unwrap().file.cache_warming, mode);
-        let set = profile(json!({"cache_warming": mode}));
-        refused(set, "InvalidConfig", "cache_warming");
-    }
-    for mode in each(json!(["Streaming", "on", true, 0, {}])) {
-        assert_eq!(warming(mode).err().unwrap().name(), "InvalidYaml");
-    }
-    let camel = top(json!({"cacheWarming": "idle"})).err().unwrap();
-    assert_eq!(camel.name(), "InvalidYaml");
-    let cfg = load(Some("openrouter"), DEFAULT).unwrap();
-    assert_eq!(cfg.file.cache_warming, Mode::Streaming);
-    assert_eq!(cfg.profile.prompt_cache.unwrap().short, Some(Int(3600)));
 }
 
 #[test]
@@ -779,9 +560,7 @@ fn the_manual_is_built_from_the_fields_themselves() {
     let mut values: Vec<Value> = Wire::ALL.iter().map(|wire| json!(wire)).collect();
     values.extend(Effort::ALL.iter().map(|effort| json!(effort)));
     values.extend([json!(CacheTtl::FiveMinutes), json!(CacheTtl::OneHour)]);
-    values.extend(Mode::ALL.iter().map(|mode| json!(mode)));
     values.extend(lh_core::media::KINDS.iter().map(|kind| json!(kind)));
-    values.extend(lh_core::keys::NAMES.iter().map(|(action, _)| json!(action)));
     for value in values {
         let quoted = format!("`{}`", value.as_str().expect("a name a file writes"));
         assert!(manual.contains(&quoted), "{quoted} is not in the manual");
@@ -860,4 +639,55 @@ fn retry_budget_defaults_to_five_minutes_and_has_explicit_bounds() {
             "retry_budget_s",
         );
     }
+}
+
+#[test]
+fn unsupported_fields_are_refused_and_never_advertised() {
+    let manual = manual();
+    for name in [
+        "cache_warming",
+        "prompt_cache",
+        "notify",
+        "tracing",
+        "colors",
+        "keys",
+        "commands",
+    ] {
+        let mut fields = serde_json::Map::new();
+        fields.insert(name.into(), json!(null));
+        assert_eq!(
+            error(profile(Value::Object(fields))),
+            "InvalidYaml",
+            "{name}"
+        );
+        assert!(!manual.contains(&format!("`{name}`")), "{name}");
+        assert!(
+            !DEFAULT
+                .lines()
+                .any(|line| line.starts_with(&format!("{name}:"))),
+            "{name}"
+        );
+    }
+}
+#[test]
+fn effort_allowlist_bounds_the_picker_and_overrides() {
+    let mut cfg = ok(json!({
+        "reasoning_effort": "low",
+        "reasoning_efforts": ["default", "low", "high"],
+    }));
+    assert_eq!(cfg.efforts(), &[Effort::Default, Effort::Low, Effort::High]);
+    cfg.set_effort(Effort::High).unwrap();
+    assert_eq!(cfg.reasoning_effort(), Some(Effort::High));
+    let file = cfg.profile.reasoning_effort;
+    assert_eq!(file, Some(Effort::Low), "the file's stays");
+    let refused = cfg.set_effort(Effort::Max).unwrap_err();
+    assert_eq!(refused.name(), "InvalidEffort");
+    let report = refused.report(false);
+    assert!(report.contains("efforts: default, low, high"), "{report}");
+    assert_eq!(ok(json!({})).efforts(), &Effort::ALL);
+    // An empty allowlist offers nothing.
+    let mut cfg = ok(json!({"reasoning_efforts": []}));
+    assert!(cfg.efforts().is_empty());
+    let refused = cfg.set_effort(Effort::High).unwrap_err();
+    assert_eq!(refused.name(), "InvalidEffort");
 }
