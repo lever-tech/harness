@@ -14,6 +14,7 @@ use lh_core::{
     error::Result,
     record::Frame,
     status::{Phase, Status},
+    text,
     time::Moment,
 };
 use lh_host::file::Directory;
@@ -22,7 +23,7 @@ use lh_session::{
     machine::{Config, Effect, Input, Job, Machine, Now, Outside, Request},
     protocol::{Event, Glance, Stream},
     record::{Record, Seq},
-    roster::Ended,
+    roster::{Ended, SAID},
 };
 use serde_json::Value;
 use std::{
@@ -136,6 +137,8 @@ pub struct Report {
     pub glance: Glance,
     /// The running turn's phase.
     pub phase: Option<Phase>,
+    /// The call that turn is at.
+    pub call: Option<String>,
     /// How the last turn ended, while no turn runs.
     pub ended: Option<Ended>,
     /// The last thing the model said in that turn.
@@ -162,6 +165,7 @@ impl Report {
         Ok(Self {
             glance: state.glance().clone(),
             phase: None,
+            call: None,
             ended: standing.ended,
             answer: standing.answer,
             views: 0,
@@ -208,14 +212,6 @@ impl Standing {
             }
 
             Record::Done(done) => {
-                let failure = done.failure.as_ref();
-
-                self.ended = Some(Ended {
-                    seq,
-                    outcome: done.outcome,
-                    error: failure.and_then(|failure| failure.error.clone()),
-                });
-
                 let said = |message: &Message| {
                     let text = message.content.as_deref()?;
                     let says = message.role == Role::Assistant && !text.is_empty();
@@ -225,11 +221,28 @@ impl Standing {
                 self.answer = turn
                     .take_while(|slot| slot.source.seq > self.from)
                     .find_map(|slot| said(&slot.message));
+
+                let failure = done.failure.as_ref();
+                let begins = |answer: &Arc<str>| text::prefix(answer.trim_start(), SAID).to_owned();
+
+                self.ended = Some(Ended {
+                    seq,
+                    outcome: done.outcome,
+                    error: failure.and_then(|failure| failure.error.clone()),
+                    said: self.answer.as_ref().map(begins),
+                });
             }
 
             _ => {}
         }
     }
+}
+
+/// Where a running turn is: its phase, and the call it is at.
+type At = (Phase, Option<String>);
+
+fn at(status: Status) -> At {
+    (status.phase, status.call)
 }
 
 /// What of a status a view cannot count by itself.
@@ -266,7 +279,7 @@ pub struct Actor<W> {
     standing: Standing,
     watcher: Option<Watcher>,
     /// What the last report was about: records, phase, views, mark.
-    told: (Seq, Option<Phase>, usize, u64),
+    told: (Seq, Option<At>, usize, u64),
     mark: u64,
     fault: Option<String>,
 }
@@ -364,8 +377,8 @@ impl<W: Workers> Actor<W> {
     pub fn watch(&mut self, watcher: Watcher, now: Now) {
         self.watcher = Some(watcher);
 
-        let phase = self.machine.status(now.at).map(|status| status.phase);
-        self.tell(phase, false, true);
+        let at = self.machine.status(now.at).map(at);
+        self.tell(at, false, true);
     }
 
     pub fn handle(&self) -> Handle {
@@ -466,9 +479,9 @@ impl<W: Workers> Actor<W> {
             Mail::Close => leaves = true,
         }
 
-        let phase = self.show_status(now);
+        let at = self.show_status(now);
         let gone = leaves || self.fault.is_some();
-        self.tell(phase, gone, asked);
+        self.tell(at, gone, asked);
 
         !gone
     }
@@ -548,34 +561,37 @@ impl<W: Workers> Actor<W> {
         Ok(())
     }
 
-    /// Tells the views a phase they have not been told, and returns it.
-    fn show_status(&mut self, now: Now) -> Option<Phase> {
+    /// Tells the views a status they have not been told, and returns where
+    /// it says the turn is.
+    fn show_status(&mut self, now: Now) -> Option<At> {
         let status = self.machine.status(now.at);
-        let phase = status.as_ref().map(|status| status.phase);
         let shown = Shown::of(&status);
 
         if shown != self.shown {
             self.shown = shown;
-            self.publish(Event::Status(status));
+            self.publish(Event::Status(status.clone()));
         }
-        phase
+        status.map(at)
     }
 
     /// Reports, if there is news or `always`.
-    fn tell(&mut self, phase: Option<Phase>, gone: bool, always: bool) {
+    fn tell(&mut self, at: Option<At>, gone: bool, always: bool) {
         let Some(watcher) = &self.watcher else {
             return;
         };
 
-        let about = (self.log.len(), phase, self.subscribers.len(), self.mark);
+        let about = (self.log.len(), at, self.subscribers.len(), self.mark);
         if about == self.told && !gone && !always {
             return;
         }
-        self.told = about;
+        self.told = about.clone();
+
+        let (phase, call) = about.1.unzip();
 
         watcher(Report {
             glance: self.machine.state().glance().clone(),
             phase,
+            call: call.flatten(),
             ended: self.standing.ended.clone(),
             answer: self.standing.answer.clone(),
             views: self.subscribers.len(),

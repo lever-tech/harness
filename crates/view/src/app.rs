@@ -540,7 +540,7 @@ impl App {
                         intents.push(Intent::Notify(format!(
                             "{}: {}",
                             self.label(&id),
-                            roster::state(brief)
+                            roster::news(brief)
                         )));
                     }
                 }

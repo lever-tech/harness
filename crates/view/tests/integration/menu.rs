@@ -126,6 +126,27 @@ fn the_screen_is_the_title_the_query_and_the_list_with_the_cursor_in_sight() {
 }
 
 #[test]
+fn a_long_about_is_cut_to_leave_the_aside_its_place() {
+    let about = "done · the parser now reads every form of include there is";
+    let mut menu = Menu::new("sessions", vec![item("fix", about, "ab12cd · 2m")]);
+
+    let (lines, _) = menu.screen(50, 4);
+    assert_eq!(
+        lines[2].text(),
+        "fix  done · the parser now reads eve…  ab12cd · 2m"
+    );
+
+    // All of it fits: nothing is cut.
+    let (lines, _) = menu.screen(80, 4);
+    let whole = format!("fix  {about}");
+    assert_eq!(lines[2].text(), format!("{whole:<69}ab12cd · 2m"));
+
+    // Too little of it would stay: the aside gives way, and then the end.
+    let (lines, _) = menu.screen(40, 4);
+    assert_eq!(lines[2].text(), "fix  done · the parser now reads every …");
+}
+
+#[test]
 fn with_nothing_to_list_what_is_typed_is_all_there_is() {
     let mut menu: Menu<()> = Menu::new("name", Vec::new()).typed("review");
 

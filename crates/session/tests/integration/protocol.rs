@@ -183,10 +183,12 @@ fn every_message_down_reads_back_as_it_was() {
         usage: UsageTotal::default(),
         active_ms: 5,
         phase: None,
+        call: None,
         ended: Some(Ended {
             seq: 30,
             outcome: Outcome::Completed,
             error: None,
+            said: Some("The parser reads".into()),
         }),
         seen: None,
         fault: None,

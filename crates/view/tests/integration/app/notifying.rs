@@ -17,7 +17,7 @@ fn an_unfocused_session_notifies_once_when_work_or_idleness_becomes_a_need() {
     for old in [idle, running] {
         for (new, state) in [
             (&asking, "asks you"),
-            (&failed, "failed"),
+            (&failed, "failed · broken"),
             (&unseen, "done"),
         ] {
             let mut app = following();
@@ -31,6 +31,29 @@ fn an_unfocused_session_notifies_once_when_work_or_idleness_becomes_a_need() {
             assert!(known(&mut app, vec![new.clone()], 2).is_empty());
         }
     }
+}
+
+/// The word that rings says of what, so it can be judged from where it is read.
+#[test]
+fn a_notification_says_what_is_asked_and_how_an_answer_begins() {
+    let mut app = following();
+    app.handle(Occurrence::Focused(false), 0);
+    known(&mut app, vec![brief("other", 1)], 0);
+
+    let mut asking = at(brief("other", 1), Phase::Approval);
+    asking.call = Some("git push\n--force".into());
+    assert_eq!(
+        known(&mut app, vec![asking], 1),
+        [Intent::Notify("other: asks you · git push".into())]
+    );
+
+    known(&mut app, vec![at(brief("other", 1), Phase::Tool)], 2);
+    let mut ended = done(brief("other", 1), 4);
+    ended.ended.as_mut().unwrap().said = Some("Pushed to main.\nNext".into());
+    assert_eq!(
+        known(&mut app, vec![ended], 3),
+        [Intent::Notify("other: done · Pushed to main.".into())]
+    );
 }
 
 /// Attaching out of focus does not ring for questions, failures or results already waiting.

@@ -17,6 +17,7 @@ pub(super) fn brief(id: &str, active_ms: u64) -> Brief {
         usage: Default::default(),
         active_ms,
         phase: None,
+        call: None,
         ended: None,
         seen: None,
         fault: None,
@@ -35,6 +36,7 @@ pub(super) fn done(mut brief: Brief, seq: u64) -> Brief {
         seq,
         outcome: Outcome::Completed,
         error: None,
+        said: None,
     });
     brief
 }
@@ -486,4 +488,51 @@ fn an_id_shows_six_symbols_and_more_only_where_another_root_begins_alike() {
 
     let alike = known(&["abcdefgh", "abcdefxy"]);
     assert_eq!(short(&alike, "abcdefgh"), "abcdefg");
+}
+
+/// The list tells whether to go to a session, without going there.
+#[test]
+fn a_row_says_what_its_session_asks_about_runs_ran_into_or_said() {
+    let mut app = following();
+
+    let mut asks = at(brief("asks", 1), Phase::Approval);
+    asks.call = Some("rm -rf target\necho gone".into());
+
+    let mut runs = at(brief("runs", 1), Phase::Tool);
+    runs.call = Some("cargo test".into());
+
+    let mut said = done(brief("said", 1), 4);
+    said.ended.as_mut().unwrap().said = Some("\n## Fixed\n\nThe parser reads".into());
+
+    let mut failed = done(brief("failed", 1), 4);
+    let ended = failed.ended.as_mut().unwrap();
+    ended.outcome = Outcome::Failed;
+    ended.error = Some("ProviderError".into());
+    ended.said = Some("I was about to".into());
+
+    let mut broken = brief("broken", 1);
+    broken.fault = Some("IoError".into());
+
+    known(&mut app, vec![asks, runs, said, failed, broken], 0);
+    press(&mut app, control('s'));
+    let screen = text(&mut app);
+
+    for words in [
+        "asks you · rm -rf target",
+        "tool · cargo test",
+        "done · unseen · Fixed",
+        "failed · unseen · ProviderError",
+        "failed · IoError",
+    ] {
+        assert!(screen.contains(words), "{words}: {screen}");
+    }
+
+    // One line of it, and of an end the error before the words.
+    assert!(!screen.contains("echo gone") && !screen.contains("The parser"));
+    assert!(!screen.contains("I was about to"));
+
+    // What a row says is what a query finds it by.
+    kind(&mut app, "cargo");
+    let screen = text(&mut app);
+    assert!(screen.contains("runs") && !screen.contains("asks you"));
 }

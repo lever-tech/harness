@@ -2,7 +2,7 @@
 use super::{Invocation, config_path, resolve};
 use lh_core::error::{Error, Result};
 use lh_daemon::client::{self, Launch};
-use lh_front::width::columns;
+use lh_front::{line::safe, width::columns};
 use lh_host::{clock::Clock, config, output};
 use lh_session::{
     protocol::Down,
@@ -96,14 +96,26 @@ fn print(
         .map(|row| columns(&row.about))
         .max()
         .unwrap_or(0);
+    let aside = rows
+        .iter()
+        .map(|row| columns(&row.aside))
+        .max()
+        .unwrap_or(0);
+
+    // What is of any length comes last, so the columns before it line up.
     for row in rows {
         let name_pad = " ".repeat(name.saturating_sub(columns(&row.name)));
         let about_pad = " ".repeat(about.saturating_sub(columns(&row.about)));
-        writeln!(
-            out,
-            "{}{name_pad}  {}{about_pad}  {}",
-            row.name, row.about, row.aside
-        )?;
+        let aside_pad = " ".repeat(aside.saturating_sub(columns(&row.aside)));
+        let line = format!(
+            "{}{name_pad}  {}{about_pad}  {}{aside_pad}  {}",
+            row.name,
+            row.about,
+            row.aside,
+            safe(&row.detail)
+        );
+
+        writeln!(out, "{}", line.trim_end())?;
     }
     out.flush()?;
     Ok(())
