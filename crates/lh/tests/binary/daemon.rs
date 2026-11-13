@@ -1,0 +1,515 @@
+//! Real process ownership, detach, backfill, policy and launch races.
+use lh_core::policy::Approval;
+use lh_daemon::{
+    client::{self, Connection, Launch},
+    connection::PAGE_RECORDS,
+};
+use lh_host::{file::Directory, socket::Watch};
+use lh_session::{
+    machine::Live,
+    protocol::{Down, Event, Mirror, Up, Want},
+    record::{Outcome, Record},
+};
+use lh_testkit::{HANG, Peer, call, chat, config, response, sh, tempdir, write};
+use serde_json::json;
+use std::{
+    fs,
+    io::Write,
+    os::{fd::AsRawFd, unix::fs::PermissionsExt},
+    path::{Path, PathBuf},
+    process::{Child, Stdio},
+    sync::{Arc, Barrier, mpsc},
+    thread,
+};
+
+struct Owner {
+    child: Option<Child>,
+    state: PathBuf,
+}
+
+impl Owner {
+    fn start(root: &Path) -> (Self, Connection) {
+        let state = root.join("daemon");
+        if !state.exists() {
+            Directory::create(&state).unwrap();
+        }
+        let child = crate::forked(
+            crate::lh(root)
+                .args(["daemon", "--state-dir"])
+                .arg(&state)
+                .args(["--config", "config.json"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null()),
+        );
+        let owner = Self {
+            child: Some(child),
+            state,
+        };
+        let connection = ready(&owner.state);
+        (owner, connection)
+    }
+
+    fn stop(&mut self, signal: i32) {
+        let mut child = self.child.take().unwrap();
+        // SAFETY: the child is owned and unreaped, so this PID cannot be reused.
+        assert_eq!(unsafe { libc::kill(child.id() as _, signal) }, 0);
+        assert_eq!(lh_testkit::exited(&mut child), Some(0));
+        assert!(!self.state.join("daemon.sock").exists());
+        assert!(!self.state.join(".daemon.lock").exists());
+    }
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn ready(state: &Path) -> Connection {
+    let path = state.join("daemon.sock");
+    loop {
+        let watch = Watch::paths(&[path.clone(), state.join("daemon.log")]).unwrap();
+        if let Ok(connection) = client::open(&path) {
+            return connection;
+        }
+        if !watch.valid() {
+            continue;
+        }
+        let mut fd = libc::pollfd {
+            fd: watch.fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert_eq!(
+            // SAFETY: one live watch descriptor; this timeout diagnoses a hung setup.
+            unsafe { libc::poll(&mut fd, 1, HANG.as_millis() as _) },
+            1,
+            "daemon never became ready"
+        );
+    }
+}
+
+fn next(connection: &Connection) -> Down {
+    let message = connection
+        .events
+        .recv_timeout(HANG)
+        .expect("daemon disconnected or hung");
+    let mut bytes = [0u8; 128];
+    // SAFETY: owned nonblocking read endpoint and initialized writable buffer.
+    unsafe {
+        libc::read(
+            connection.wake_fd().as_raw_fd(),
+            bytes.as_mut_ptr().cast(),
+            bytes.len(),
+        );
+    }
+    message
+}
+
+fn create(connection: &mut Connection, auto: bool, attended: bool) -> String {
+    connection
+        .send(&Up::Create {
+            tag: 1,
+            profile: "fixture".into(),
+            auto,
+            attended,
+        })
+        .unwrap();
+    let session = loop {
+        match next(connection) {
+            Down::Created { session, .. } => break session,
+            Down::Event { .. } => {}
+            other => panic!("create failed: {other:?}"),
+        }
+    };
+    connection
+        .send(&Up::Subscribe {
+            session: session.clone(),
+        })
+        .unwrap();
+    assert!(matches!(
+        next(connection),
+        Down::Event {
+            event: Event::Head { .. },
+            ..
+        }
+    ));
+    session
+}
+
+fn prompt(connection: &mut Connection, session: &str, key: u64) {
+    connection
+        .send(&Up::Prompt {
+            session: session.into(),
+            key,
+            text: "go".into(),
+        })
+        .unwrap();
+}
+
+fn done(connection: &Connection, mirror: &mut Mirror) -> Outcome {
+    loop {
+        let Down::Event { event, .. } = next(connection) else {
+            continue;
+        };
+        let outcome = match &event {
+            Event::Record { record, .. } => match record.as_ref() {
+                Record::Done(done) => Some(done.outcome),
+                _ => None,
+            },
+            Event::Fault(error) | Event::Refused { error, .. } => panic!("{error}"),
+            _ => None,
+        };
+        mirror.apply(event);
+        if let Some(outcome) = outcome {
+            return outcome;
+        }
+    }
+}
+
+fn settings(root: &Path, provider: &Peer) {
+    write(
+        &root.join("config.json"),
+        config(json!({
+            "endpoint":provider.url,"model":"m","wire":"chat_completions","shell":sh(),
+            "policy":{"shell":["ask .*"]}
+        })),
+    );
+}
+
+#[test]
+fn detach_mid_turn_then_head_and_pages_join_the_done_window() {
+    let root = tempdir();
+    let (started, observed) = mpsc::channel();
+    let (release, waiting) = mpsc::channel();
+    let provider = Peer::serve(1, move |_, stream| {
+        started.send(()).unwrap();
+        waiting.recv_timeout(HANG).unwrap();
+        stream.write_all(&response(&chat(None))).unwrap();
+    });
+    settings(root.path(), &provider);
+    let (mut owner, mut first) = Owner::start(root.path());
+    let session = create(&mut first, true, true);
+    prompt(&mut first, &session, 1);
+    observed.recv_timeout(HANG).unwrap();
+    drop(first);
+    let mut second = client::open(&owner.state.join("daemon.sock")).unwrap();
+    second
+        .send(&Up::Subscribe {
+            session: session.clone(),
+        })
+        .unwrap();
+    let mut mirror = Mirror::new(PAGE_RECORDS);
+    let Down::Event {
+        event: head @ Event::Head { .. },
+        ..
+    } = next(&second)
+    else {
+        panic!("head")
+    };
+    mirror.apply(head);
+    release.send(()).unwrap();
+    assert_eq!(done(&second, &mut mirror), Outcome::Completed);
+    while let Some(Want::Read { from, limit }) = mirror.want(true) {
+        second
+            .send(&Up::Read {
+                tag: 2,
+                session: session.clone(),
+                from,
+                limit,
+            })
+            .unwrap();
+        loop {
+            match next(&second) {
+                Down::Page { from, records, .. } => {
+                    mirror.page(from, records);
+                    break;
+                }
+                Down::Event { event, .. } => mirror.apply(event),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+    assert_eq!(mirror.history().first(), 0);
+    assert_eq!(mirror.glance.turns, 1);
+    assert!(mirror.history().whole());
+    drop(second);
+    owner.stop(libc::SIGTERM);
+    assert_eq!(provider.finish().len(), 1);
+}
+
+#[test]
+fn second_daemon_fails_plainly_and_missing_session_prompt_is_refused() {
+    let root = tempdir();
+    let provider = Peer::start(vec![]);
+    settings(root.path(), &provider);
+    let (mut owner, mut connection) = Owner::start(root.path());
+    let duplicate = lh_testkit::output(
+        crate::lh(root.path())
+            .args(["daemon", "--state-dir"])
+            .arg(&owner.state)
+            .args(["--config", "config.json"]),
+    );
+    assert_eq!(duplicate.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&duplicate.stderr).contains("DaemonAlreadyRunning"));
+    connection
+        .send(&Up::Prompt {
+            session: "missing".into(),
+            key: 42,
+            text: "must not vanish".into(),
+        })
+        .unwrap();
+    assert!(
+        matches!(next(&connection), Down::Event { event: Event::Refused { key: 42, client, .. }, .. } if client == connection.identity())
+    );
+    connection.send(&Up::Watch).unwrap();
+    assert!(matches!(next(&connection), Down::Briefs { .. }));
+    drop(connection);
+    owner.stop(libc::SIGHUP);
+}
+
+#[test]
+fn attended_answer_runs_the_call_but_unattended_ends_the_turn() {
+    let root = tempdir();
+    let provider = Peer::start(vec![
+        response(&chat(Some(json!([call(0, "ask", "printf approved")])))),
+        response(&chat(None)),
+        response(&chat(Some(json!([call(0, "alone", "printf forbidden")])))),
+    ]);
+    settings(root.path(), &provider);
+    let (mut owner, mut connection) = Owner::start(root.path());
+    let session = create(&mut connection, false, true);
+    prompt(&mut connection, &session, 1);
+    loop {
+        if let Down::Event {
+            event: Event::Live(Live::Asked { call, .. }),
+            ..
+        } = next(&connection)
+        {
+            assert_eq!(call, "ask");
+            connection
+                .send(&Up::Answer {
+                    session: session.clone(),
+                    call,
+                    approval: Approval::AllowOnce,
+                })
+                .unwrap();
+            break;
+        }
+    }
+    assert_eq!(done(&connection, &mut Mirror::new(4)), Outcome::Completed);
+    let alone = create(&mut connection, false, false);
+    prompt(&mut connection, &alone, 2);
+    assert_eq!(
+        done(&connection, &mut Mirror::new(4)),
+        Outcome::ApprovalRequired
+    );
+    drop(connection);
+    owner.stop(libc::SIGINT);
+    let requests = provider.finish();
+    assert_eq!(requests.len(), 3);
+    assert!(String::from_utf8_lossy(&requests[1].body).contains("approved"));
+}
+
+#[test]
+fn reopened_root_keeps_the_saved_attended_tree() {
+    let root = tempdir();
+    let provider = Peer::start(vec![
+        response(&chat(Some(json!([call(
+            0,
+            "after-restart",
+            "printf persisted"
+        )])))),
+        response(&chat(None)),
+    ]);
+    settings(root.path(), &provider);
+    let (mut owner, mut connection) = Owner::start(root.path());
+    let session = create(&mut connection, false, true);
+    drop(connection);
+    owner.stop(libc::SIGTERM);
+    let (mut owner, mut connection) = Owner::start(root.path());
+    connection
+        .send(&Up::Subscribe {
+            session: session.clone(),
+        })
+        .unwrap();
+    assert!(matches!(
+        next(&connection),
+        Down::Event {
+            event: Event::Head { .. },
+            ..
+        }
+    ));
+    prompt(&mut connection, &session, 1);
+    loop {
+        match next(&connection) {
+            Down::Event {
+                event: Event::Live(Live::Asked { call, .. }),
+                ..
+            } => {
+                connection
+                    .send(&Up::Answer {
+                        session: session.clone(),
+                        call,
+                        approval: Approval::AllowOnce,
+                    })
+                    .unwrap();
+                break;
+            }
+            Down::Event {
+                event: Event::Record { record, .. },
+                ..
+            } if matches!(record.as_ref(), Record::Done(_)) => panic!("attended was lost"),
+            _ => {}
+        }
+    }
+    assert_eq!(done(&connection, &mut Mirror::new(4)), Outcome::Completed);
+    drop(connection);
+    owner.stop(libc::SIGTERM);
+    assert_eq!(provider.finish().len(), 2);
+}
+
+#[test]
+fn simultaneous_autostart_has_one_owner_and_two_live_connections() {
+    let root = tempdir();
+    let provider = Peer::start(vec![]);
+    settings(root.path(), &provider);
+    let wrapper = root.path().join("lh-launch");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nexport LH_CLOCK='{}'\nexec '{}' \"$@\"\n",
+            lh_testkit::clock(root.path()).display(),
+            env!("CARGO_BIN_EXE_lh")
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+    let state = root.path().join("daemon");
+    let barrier = Arc::new(Barrier::new(2));
+    let clients: Vec<_> = (0..2)
+        .map(|_| {
+            let (state, barrier, wrapper, config) = (
+                state.clone(),
+                barrier.clone(),
+                wrapper.clone(),
+                root.path().join("config.json"),
+            );
+            thread::spawn(move || {
+                barrier.wait();
+                client::connect_or_start_with(
+                    &state,
+                    &Launch {
+                        program: wrapper,
+                        config: Some(config),
+                        wait: HANG,
+                    },
+                )
+                .unwrap()
+            })
+        })
+        .collect();
+    let mut clients: Vec<_> = clients.into_iter().map(lh_testkit::joined).collect();
+    let pid = lh_host::socket::runtime_pid(&state.join("daemon.sock")).unwrap();
+    // SAFETY: getsid only queries the same-user live peer's session ID.
+    assert_eq!(unsafe { libc::getsid(pid) }, pid, "launcher must detach");
+    for client in &mut clients {
+        client.send(&Up::Watch).unwrap();
+        assert!(matches!(next(client), Down::Briefs { .. }));
+    }
+    assert_eq!(
+        fs::read_to_string(state.join("daemon.log"))
+            .unwrap()
+            .matches("daemon ready")
+            .count(),
+        1
+    );
+    drop(clients);
+    let watch = Watch::paths(&[state.join(".daemon.lock")]).unwrap();
+    // SAFETY: this PID was just obtained from the owned daemon socket.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+    while state.join(".daemon.lock").exists() {
+        let mut fd = libc::pollfd {
+            fd: watch.fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one live watch descriptor; timeout is only a hang diagnostic.
+        assert_eq!(unsafe { libc::poll(&mut fd, 1, HANG.as_millis() as _) }, 1);
+    }
+    assert!(!state.join("daemon.sock").exists());
+}
+
+#[test]
+fn a_client_that_never_reads_cannot_delay_another_turn() {
+    use lh_daemon::socket::Client;
+    use lh_session::protocol::VERSION;
+    let root = tempdir();
+    let provider = Peer::start(vec![response(&chat(None))]);
+    settings(root.path(), &provider);
+    let (mut owner, mut connection) = Owner::start(root.path());
+    let session = create(&mut connection, true, false);
+    let mut blocked = Client::connect(&owner.state.join("daemon.sock"), HANG).unwrap();
+    blocked
+        .send(&Up::Hello {
+            version: VERSION,
+            client: "1111111111111111".into(),
+        })
+        .unwrap();
+    // The peer never receives its Hello or any of these replies. Its bounded
+    // writer must disconnect it rather than waiting in a registry callback.
+    for _ in 0..128 {
+        if blocked
+            .send(&Up::Read {
+                tag: 8,
+                session: session.clone(),
+                from: 0,
+                limit: PAGE_RECORDS,
+            })
+            .is_err()
+        {
+            break;
+        }
+    }
+    prompt(&mut connection, &session, 1);
+    assert_eq!(done(&connection, &mut Mirror::new(4)), Outcome::Completed);
+    drop(blocked);
+    drop(connection);
+    owner.stop(libc::SIGTERM);
+    assert_eq!(provider.finish().len(), 1);
+}
+
+#[test]
+fn termination_stops_a_live_turn_and_syncs_its_done_before_exit() {
+    let root = tempdir();
+    let (started, observed) = mpsc::channel();
+    let provider = Peer::serve(1, move |_, stream| {
+        started.send(()).unwrap();
+        stream.set_read_timeout(Some(HANG)).unwrap();
+        use std::io::Read;
+        let mut byte = [0];
+        assert_eq!(
+            stream.read(&mut byte).unwrap(),
+            0,
+            "owner must cancel the provider request"
+        );
+    });
+    settings(root.path(), &provider);
+    let (mut owner, mut connection) = Owner::start(root.path());
+    let session = create(&mut connection, true, true);
+    prompt(&mut connection, &session, 1);
+    observed.recv_timeout(HANG).unwrap();
+    owner.stop(libc::SIGTERM);
+    drop(connection);
+    let directory = Directory::open(&owner.state.join("sessions").join(session)).unwrap();
+    let records = lh_daemon::log::read(&directory).unwrap();
+    assert!(
+        records.iter().any(
+            |record| matches!(record, Record::Done(done) if done.outcome == Outcome::Cancelled)
+        )
+    );
+    assert_eq!(provider.finish().len(), 1);
+}

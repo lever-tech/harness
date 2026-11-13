@@ -1,0 +1,146 @@
+//! A bounded, kernel-notified start race. The listener lock chooses the owner.
+use super::{Connection, Launch, attach};
+use lh_core::error::{Error, Fact, Result};
+use lh_host::{
+    file::{self, Directory, Open},
+    socket::{LockWatch, Watch},
+};
+use std::{
+    io::{Seek, SeekFrom},
+    os::{
+        fd::AsRawFd,
+        unix::{fs::MetadataExt, process::CommandExt},
+    },
+    path::Path,
+    process::{Command, Stdio},
+    time::Instant,
+};
+
+pub(super) fn connect(state: &Path, launch: &Launch) -> Result<Connection> {
+    if launch.wait.is_zero() {
+        return Err(Error::new("DaemonStartupTimeout"));
+    }
+    let until = Instant::now()
+        .checked_add(launch.wait)
+        .ok_or(Error::new("InvalidStartupWait"))?;
+    file::create_dir(state)?;
+    let directory = Directory::open(state)?;
+    let state = directory.path().canonicalize()?;
+    lh_host::socket::safe_ancestors(&state)?;
+    let path = state.join("daemon.sock");
+    let mut bytes = [0; 8];
+    file::fill(&mut bytes)?;
+    bytes[0] |= 1;
+    let identity = lh_core::digest::hex(&bytes);
+    match attach(&path, &identity, launch.wait) {
+        Ok(connection) => return Ok(connection),
+        Err(error) if unavailable(&error) => {}
+        Err(error) => return Err(error),
+    }
+    // Serialize launchers on another stable directory inode, not a persistent
+    // lock file. The daemon locks state itself; this gate covers only startup.
+    let _starting = startup_lock(&state.join("sessions"), until)?;
+    match attach(
+        &path,
+        &identity,
+        until.saturating_duration_since(Instant::now()),
+    ) {
+        Ok(connection) => return Ok(connection),
+        Err(error) if unavailable(&error) => {}
+        Err(error) => return Err(error),
+    }
+    let mut log = directory.file("daemon.log", Open::Either)?;
+    // Diagnostic output is append-only across competing launchers.
+    // SAFETY: fcntl changes flags on a live file this function owns.
+    if unsafe { libc::fcntl(log.as_raw_fd(), libc::F_SETFL, libc::O_APPEND) } < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    log.seek(SeekFrom::End(0))?;
+    let mut command = Command::new(&launch.program);
+    command.args(["daemon", "--state-dir"]).arg(&state);
+    if let Some(config) = &launch.config {
+        command.arg("--config").arg(config);
+    }
+    command
+        .stdin(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log);
+    // SAFETY: setsid is async-signal-safe; no allocation or locks after fork.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command.spawn()?;
+    std::thread::Builder::new()
+        .name("daemon-reap".into())
+        .spawn(move || {
+            let _ = child.wait();
+        })?;
+    loop {
+        // Register before looking: creation between the snapshot and poll is
+        // either a queued notification or an invalidated watch, never a lost wake.
+        let watch = Watch::paths(&[path.clone(), state.join("daemon.log")])?;
+        let remaining = until.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(Error::new("DaemonStartupTimeout"));
+        }
+        match attach(&path, &identity, remaining) {
+            Ok(connection) => return Ok(connection),
+            Err(error) if unavailable(&error) || error.name() == "UnsafePermissions" => {}
+            Err(error) => return Err(error),
+        }
+        if !watch.valid() {
+            continue;
+        }
+        let mut fd = libc::pollfd {
+            fd: watch.fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let remaining = until.saturating_duration_since(Instant::now());
+        let ms = remaining.as_millis().min(i32::MAX as u128) as i32;
+        // SAFETY: one initialized pollfd; the watch owns its descriptor.
+        let status = unsafe { libc::poll(&mut fd, 1, ms) };
+        if status < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
+}
+
+fn unavailable(error: &Error) -> bool {
+    error.name() == Error::FILE_NOT_FOUND
+        || error.facts().iter().any(|fact| matches!(fact, Fact::Os(code) if matches!(*code, libc::ENOENT | libc::ECONNREFUSED | libc::EAGAIN)))
+}
+
+// Waits on an unlock notification, then competes for the exclusive launch gate.
+fn startup_lock(path: &Path, until: Instant) -> Result<std::fs::File> {
+    file::create_dir(path)?;
+    let _directory = Directory::open(path)?;
+    let held = std::fs::File::open(path)?;
+    let meta = held.metadata()?;
+    loop {
+        let watch = LockWatch::new(path, (meta.dev(), meta.ino()))?;
+        if file::lock(&held)? {
+            return Ok(held);
+        }
+        let remaining = until.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(Error::new("DaemonStartupTimeout"));
+        }
+        let mut fd = libc::pollfd {
+            fd: watch.fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one initialized pollfd and a live kernel unlock watch.
+        if unsafe { libc::poll(&mut fd, 1, remaining.as_millis().min(i32::MAX as u128) as _) } < 0
+            && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
+}

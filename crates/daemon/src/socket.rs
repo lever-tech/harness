@@ -2,18 +2,24 @@
 //! queue per client. Socket threads, never registry/actor threads, do I/O.
 use crate::{
     actor::Sink,
-    connection::{Connection, PAGE_RECORDS},
+    connection::Connection,
     log::RECORD_LIMIT,
     registry::Post,
+    transport::{encode, read_line},
 };
 use lh_core::error::{Error, Result};
 use lh_host::{file::Directory, socket as host};
 use lh_session::protocol::{Down, Up};
-use serde::Serialize;
 use std::{
-    io::{self, BufRead, BufReader, Write},
+    io::{BufReader, Write},
     net::Shutdown,
-    os::unix::{fs::PermissionsExt, net::UnixStream},
+    os::{
+        fd::{AsFd, BorrowedFd},
+        unix::{
+            fs::{MetadataExt, PermissionsExt},
+            net::UnixStream,
+        },
+    },
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -27,13 +33,15 @@ use std::{
 pub const NAME: &str = "daemon.sock";
 /// JSON bytes, not counting the newline. Four maximum log lines plus an
 /// envelope fit without encoding records as strings and escaping them twice.
-pub const LINE_LIMIT: usize = PAGE_RECORDS * RECORD_LIMIT + 64 * 1024;
+pub const LINE_LIMIT: usize = crate::transport::LINE_LIMIT;
 pub const WRITER_QUEUE: usize = 4;
 pub const CONNECTIONS: usize = 16;
 const WRITE_WAIT: Duration = Duration::from_secs(5);
 
 pub struct Server {
-    bound: host::PrivateSocket,
+    bound: Option<host::PrivateSocket>,
+    _gate: std::fs::File,
+    lock_identity: (u64, u64),
     path: PathBuf,
     active: Arc<AtomicUsize>,
 }
@@ -52,9 +60,19 @@ impl Server {
         let path = path.canonicalize()?;
         host::safe_ancestors(&path)?;
         let directory = Directory::open(&path)?;
+        // The directory inode is the stable lock rendezvous. Unlike an unlinked
+        // lock file it cannot give two racing starters different lock inodes.
+        let gate = std::fs::File::open(&path)?;
+        if !lh_host::file::lock(&gate)? {
+            return Err(Error::new("SocketInUse"));
+        }
         let bound = host::PrivateSocket::bind(directory, NAME, ".daemon.lock")?;
+        let lock = std::fs::symlink_metadata(path.join(".daemon.lock"))?;
+        let lock_identity = (lock.dev(), lock.ino());
         Ok(Self {
-            bound,
+            bound: Some(bound),
+            _gate: gate,
+            lock_identity,
             path: path.join(NAME),
             active: Arc::new(AtomicUsize::new(0)),
         })
@@ -64,14 +82,46 @@ impl Server {
         &self.path
     }
 
+    /// Readiness for accepting, without changing either socket half's framing.
+    pub fn fd(&self) -> BorrowedFd<'_> {
+        self.bound
+            .as_ref()
+            .expect("bound listener")
+            .listener
+            .as_fd()
+    }
+
+    /// Stops accepting while retaining the directory lock through actor shutdown.
+    pub fn stop_accepting(&mut self) {
+        drop(self.bound.take());
+    }
+
     /// The listener's caller accepts; each Peer owns two transport threads.
     /// Keep it until shutdown, or drop it to join both. No subscription thread.
     pub fn accept(&self, registry: std::sync::mpsc::Sender<Post>) -> Result<Peer> {
-        let (stream, _) = self.bound.listener.accept()?;
+        let (stream, _) = self
+            .bound
+            .as_ref()
+            .expect("bound listener")
+            .listener
+            .accept()?;
         host::peer(&stream)?;
         let permit =
             reserve(self.active.clone()).ok_or_else(|| Error::new("ConnectionCapacity"))?;
         Peer::start(stream, registry, permit)
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        drop(self.bound.take());
+        let lock = self.path.with_file_name(".daemon.lock");
+        if std::fs::symlink_metadata(&lock)
+            .is_ok_and(|meta| (meta.dev(), meta.ino()) == self.lock_identity)
+        {
+            let _ = std::fs::remove_file(lock);
+        }
+        // The directory lock remains held until after socket and lock cleanup.
     }
 }
 
@@ -255,66 +305,6 @@ impl Drop for Client {
     }
 }
 
-fn read_line(reader: &mut impl BufRead, limit: usize) -> Result<Option<Vec<u8>>> {
-    let mut line = Vec::new();
-    loop {
-        let bytes = reader.fill_buf()?;
-        if bytes.is_empty() {
-            return if line.is_empty() {
-                Ok(None)
-            } else {
-                Err(Error::new("IncompleteLine"))
-            };
-        }
-        let end = bytes.iter().position(|byte| *byte == b'\n');
-        let count = end.unwrap_or(bytes.len());
-        if count > limit - line.len() {
-            return Err(Error::new("LineLimit"));
-        }
-        line.extend_from_slice(&bytes[..count]);
-        reader.consume(count + usize::from(end.is_some()));
-        if end.is_some() {
-            return Ok(Some(line));
-        }
-    }
-}
-
-struct Line {
-    bytes: Vec<u8>,
-    limit: usize,
-    full: bool,
-}
-
-impl Write for Line {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() > self.limit - self.bytes.len() {
-            self.full = true;
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "LineLimit"));
-        }
-        self.bytes.extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-fn encode(value: &impl Serialize, limit: usize) -> Result<Vec<u8>> {
-    let mut line = Line {
-        bytes: Vec::new(),
-        limit,
-        full: false,
-    };
-    let result = serde_json::to_writer(&mut line, value);
-    if line.full {
-        return Err(Error::new("LineLimit"));
-    }
-    result?;
-    line.bytes.push(b'\n');
-    Ok(line.bytes)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -395,7 +385,7 @@ mod tests {
             tag: u64::MAX,
             session: "a".repeat(2048),
             from: u64::MAX,
-            records: vec![record; PAGE_RECORDS],
+            records: vec![record; crate::transport::PAGE_RECORDS],
         };
         let bytes = encode(&page, LINE_LIMIT).unwrap();
         assert!(bytes.len() <= LINE_LIMIT + 1);

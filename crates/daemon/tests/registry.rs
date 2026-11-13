@@ -145,6 +145,7 @@ impl Stage {
         let (sender, made) = channel();
         let profile = "default".into();
         stage.post(Post::Create {
+            tree: None,
             id: None,
             profile,
             reply: sender.into(),
@@ -184,7 +185,7 @@ impl Stage {
         mail.map(|mail| match mail {
             Mail::Input(Input::Prompt { text, .. }) => format!("prompt {text}"),
             Mail::Input(Input::Stop) => "stop".into(),
-            Mail::Input(_) => "input".into(),
+            Mail::Input(_) | Mail::Submit { .. } => "input".into(),
             Mail::Subscribe(_) => "subscribe".into(),
             Mail::Read { .. } => "read".into(),
             Mail::Mark(mark) => format!("mark {mark}"),
@@ -236,6 +237,7 @@ fn mail_starts_its_session_and_a_view_of_none_is_told() {
     for _ in 0..2 {
         let (sender, made) = channel();
         stage.post(Post::Create {
+            tree: None,
             id: Some("named".into()),
             profile: "default".into(),
             reply: sender.into(),
@@ -246,6 +248,7 @@ fn mail_starts_its_session_and_a_view_of_none_is_told() {
 
     let (sender, made) = channel();
     stage.post(Post::Create {
+        tree: None,
         id: Some("a/child".into()),
         profile: "default".into(),
         reply: sender.into(),
@@ -582,6 +585,7 @@ fn a_parent_sends_and_waits_while_every_idle_session_retires() {
     let profile = "default".into();
     inbox
         .send(Post::Create {
+            tree: None,
             id: None,
             profile,
             reply: sender.into(),
@@ -695,3 +699,31 @@ mod trees;
 
 #[path = "registry/values.rs"]
 mod values;
+
+#[test]
+fn a_prompt_held_during_retirement_keeps_its_open_failure_reply() {
+    let mut stage = Stage::new(1);
+    let root = stage.root.clone();
+    let (told, _said) = reply();
+    stage.post(send(&root, "review", "look", 7, 4, told));
+    assert_eq!(stage.mailed(&root), ["retire"]);
+    let Mail::Input(input) = prompt(9, "must be refused") else {
+        unreachable!()
+    };
+    let (reply, refused) = channel();
+    stage.post(Post::Mail {
+        id: root.clone(),
+        mail: Mail::Submit {
+            input,
+            refused: reply.into(),
+        },
+    });
+    assert!(refused.try_recv().is_err());
+    fs::remove_file(stage.dir.0.path().join(&root).join(lh_daemon::log::NAME)).unwrap();
+    let mut gone = idle(0);
+    gone.gone = true;
+    stage.says(&root, gone);
+    assert!(
+        matches!(refused.try_recv().unwrap(), Event::Refused { client, key: 9, .. } if client == CLIENT)
+    );
+}

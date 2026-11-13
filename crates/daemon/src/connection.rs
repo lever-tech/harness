@@ -21,7 +21,7 @@ use std::{
 /// Active subscriptions per connection. A replaced or left sink is dead.
 pub const SUBSCRIPTIONS: usize = 64;
 /// A page of four maximum-size log records fits the local transport line.
-pub const PAGE_RECORDS: usize = 4;
+pub const PAGE_RECORDS: usize = crate::transport::PAGE_RECORDS;
 
 struct Output {
     down: Mutex<Sink<Down>>,
@@ -108,7 +108,12 @@ impl Connection {
                     watching.load(Ordering::Acquire) && output.send(Down::Briefs { briefs })
                 })));
             }
-            Up::Create { tag, profile } => {
+            Up::Create {
+                tag,
+                profile,
+                auto,
+                attended,
+            } => {
                 let output = self.output.clone();
                 let reply = Sink::new(move |result: lh_core::error::Result<String>| {
                     output.send(match result {
@@ -121,6 +126,7 @@ impl Connection {
                 });
                 self.post(Post::Create {
                     id: None,
+                    tree: Some((auto, attended)),
                     profile,
                     reply,
                 });
@@ -216,7 +222,24 @@ impl Connection {
     }
 
     fn input(&self, id: String, input: Input) {
-        self.mail(id, Mail::Input(input));
+        if !matches!(input, Input::Prompt { .. } | Input::Compact { .. }) {
+            self.mail(id, Mail::Input(input));
+            return;
+        }
+        let output = self.output.clone();
+        let session = id.clone();
+        self.mail(
+            id,
+            Mail::Submit {
+                input,
+                refused: Sink::new(move |event| {
+                    output.send(Down::Event {
+                        session: session.clone(),
+                        event,
+                    })
+                }),
+            },
+        );
     }
 
     fn mail(&self, id: String, mail: Mail) {

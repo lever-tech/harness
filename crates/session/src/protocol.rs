@@ -43,6 +43,12 @@ pub enum Up {
     Create {
         tag: u64,
         profile: String,
+        /// Every call is allowed and no rule is consulted in the whole tree.
+        #[serde(default)]
+        auto: bool,
+        /// A person answers what the tree asks.
+        #[serde(default)]
+        attended: bool,
     },
     /// Follow a session from its head on.
     Subscribe {

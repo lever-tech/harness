@@ -100,6 +100,8 @@ fn a_real_socket_mirror_reconnects_and_finishes_with_the_owners_history() {
     hello(&mut client);
     client
         .send(&Up::Create {
+            auto: false,
+            attended: false,
             tag: 1,
             profile: "default".into(),
         })

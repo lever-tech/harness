@@ -120,11 +120,17 @@ impl RegistryHost for Host {
             }),
         };
         let (mut opening, mut machine) = open::configured(&config, &self.clock)?;
-        machine.grant.tree.attended = options.is_some_and(|options| options.attended);
+        if let Some((auto, attended)) = start.birth.and_then(|birth| birth.tree) {
+            machine.grant.tree.auto = auto;
+            machine.grant.tree.attended = attended;
+        } else {
+            machine.grant.tree.attended = options.is_some_and(|options| options.attended);
+        }
         let own = machine.grant.own().clone();
         machine.grant = match saved.as_ref().and_then(State::grant) {
-            Some(saved) if start.id.contains('/') => {
-                // Keep logged ancestors/tree, refresh only own from today's config; the next parent prompt supplies its current grant.
+            Some(saved) => {
+                // Keep the saved tree for roots too. Refresh only this profile layer;
+                // a child receives its current ancestors with its next parent prompt.
                 let mut grant = saved.as_ref().clone();
                 grant.layers[0] = own;
                 grant

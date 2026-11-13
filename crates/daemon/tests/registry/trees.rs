@@ -51,6 +51,7 @@ fn stop_reaches_grandchildren() {
     let other = format!("{root}x");
     let (reply, made) = channel();
     stage.post(Post::Create {
+        tree: None,
         id: Some(other.clone()),
         profile: "default".into(),
         reply: reply.into(),

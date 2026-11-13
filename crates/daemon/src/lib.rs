@@ -11,12 +11,23 @@
 //! the list every client shows, and answers a parent's `agent` calls.
 #![deny(unreachable_pub, clippy::pub_use)]
 
+#[cfg(feature = "server")]
 pub mod actor;
+#[cfg(feature = "server")]
 pub mod connection;
+#[cfg(feature = "server")]
 pub mod log;
+#[cfg(feature = "server")]
 pub mod open;
+#[cfg(feature = "server")]
 pub mod registry;
+#[cfg(feature = "server")]
 pub mod socket;
+#[cfg(feature = "server")]
 pub mod workers;
 
+#[cfg(feature = "server")]
 pub mod sessions;
+
+pub mod client;
+mod transport;
