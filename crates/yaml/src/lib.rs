@@ -1,5 +1,10 @@
 //! YAML syntax becomes a bounded tree of text, with source positions kept
 //! through alias expansion. Schema interpretation and file access live above it.
+//!
+//! A map may take another map's fields with the merge key: `{<<: *base, a: 1}`
+//! reads as if the fields of `base` were written where `<<` stands, except
+//! those the map writes itself. The copy is one level deep: a field is taken
+//! or replaced whole.
 #![deny(unsafe_code, unreachable_pub, clippy::pub_use)]
 
 use saphyr_parser::{Event, Parser, ScalarStyle};
@@ -126,6 +131,8 @@ struct Frame {
     anchor: usize,
     key: Option<Id>,
     keys: BTreeSet<String>,
+    /// The map holds a merge key, to resolve when it is complete.
+    merge: bool,
 }
 
 struct Reader<'a> {
@@ -171,14 +178,13 @@ impl Reader<'_> {
                             "use a scalar mapping key",
                         ));
                     };
-                    if *plain && text == "<<" {
-                        return Err(error(
-                            child.mark,
-                            "MergeKey",
-                            "merge keys are not supported; use include instead",
-                        ));
-                    }
-                    if !frame.keys.insert(text.clone()) {
+                    let merge = *plain && text == "<<";
+                    let repeated = if merge {
+                        std::mem::replace(&mut frame.merge, true)
+                    } else {
+                        !frame.keys.insert(text.clone())
+                    };
+                    if repeated {
                         return Err(error(
                             child.mark,
                             "DuplicateKey",
@@ -200,6 +206,56 @@ impl Reader<'_> {
             self.anchors.insert(anchor, Some(id));
         }
         self.attach(id)
+    }
+
+    /// Put the fields `<<` names where it stands. A field the map writes
+    /// itself, anywhere in it, stays the map's; of several sources the first
+    /// that has a field gives it. The sources are complete, so their own
+    /// merge keys are resolved already, and nothing is copied: the taken
+    /// fields are the arena's. The budgets were charged for the sources
+    /// whole, which is never less than what is taken.
+    fn merge(&self, frame: &mut Frame) -> Result<(), Error> {
+        let Data::Map(written) = &frame.entry.data else {
+            unreachable!()
+        };
+        let text = |id: Id| match &self.arena[id].data {
+            Data::Scalar { text, plain } => (text.as_str(), *plain),
+            _ => unreachable!("keys are scalars"),
+        };
+        let mut taken = BTreeSet::new();
+        let mut pairs = Vec::new();
+
+        for &(key, value) in written {
+            if text(key) != ("<<", true) {
+                pairs.push((key, value));
+                continue;
+            }
+            let sources = match &self.arena[value].data {
+                Data::Map(_) => std::slice::from_ref(&value),
+                Data::List(items) => items.as_slice(),
+                Data::Scalar { .. } => &[],
+            };
+            let maps = sources.iter().map(|id| match &self.arena[*id].data {
+                Data::Map(fields) => Some(fields),
+                _ => None,
+            });
+            let Some(maps) = maps.collect::<Option<Vec<_>>>().filter(|m| !m.is_empty()) else {
+                return Err(error(
+                    self.arena[key].mark,
+                    "MergeKey",
+                    "`<<` takes a map or a list of maps, as in `<<: *base`",
+                ));
+            };
+
+            for &(key, value) in maps.into_iter().flatten() {
+                let name = text(key).0;
+                if !frame.keys.contains(name) && taken.insert(name) {
+                    pairs.push((key, value));
+                }
+            }
+        }
+        frame.entry.data = Data::Map(pairs);
+        Ok(())
     }
 
     fn alias(&mut self, anchor: usize, mark: Mark) -> Result<(), Error> {
@@ -228,7 +284,8 @@ impl Reader<'_> {
 
 /// Read one document without inferring scalar types or interpreting includes.
 /// Empty/comment-only input is an empty plain scalar. Anchors expand within
-/// the same budgets as written nodes; copied nodes retain definition marks.
+/// the same budgets as written nodes; copied nodes retain definition marks,
+/// and so do the fields a merge key takes.
 pub fn read(text: &str, limits: &Limits) -> Result<Node, Error> {
     let start = Mark { line: 1, column: 1 };
     if text.len() > limits.bytes {
@@ -304,7 +361,10 @@ pub fn read(text: &str, limits: &Limits) -> Result<Node, Error> {
             Event::SequenceStart(anchor, tag) => (Data::List(Vec::new()), anchor, tag),
             Event::MappingStart(anchor, tag) => (Data::Map(Vec::new()), anchor, tag),
             Event::SequenceEnd | Event::MappingEnd => {
-                let frame = reader.stack.pop().expect("parser pairs collection events");
+                let mut frame = reader.stack.pop().expect("parser pairs collection events");
+                if frame.merge {
+                    reader.merge(&mut frame)?;
+                }
                 reader.insert(frame.entry, frame.anchor)?;
                 continue;
             }
@@ -338,6 +398,7 @@ pub fn read(text: &str, limits: &Limits) -> Result<Node, Error> {
             anchor,
             key: None,
             keys: BTreeSet::new(),
+            merge: false,
         });
     }
     if documents == 0 {

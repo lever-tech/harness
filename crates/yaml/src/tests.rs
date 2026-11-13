@@ -138,13 +138,95 @@ fn scalar_keys_only_and_duplicates_by_text() {
 }
 
 #[test]
-fn merge_key_is_only_a_plain_key() {
-    let error = failure("<<: {a: b}", "MergeKey");
-    assert!(error.message.contains("include"));
-    let quoted = parse("{'<<': one, \"other\": two}");
-    assert_eq!(scalar(&map(&quoted)[0].0), ("<<", false));
+fn a_merge_key_puts_a_maps_fields_where_it_stands() {
+    let node = parse("base: &base {a: 1, b: 2, c: 3}\nuse: {z: 0, <<: *base, b: mine, y: 9}\n");
+    let fields: Vec<_> = map(field(&node, "use"))
+        .iter()
+        .map(|(key, value)| (scalar(key).0, scalar(value).0, value.mark.line))
+        .collect();
+
+    // In place and in the source's order; `b` stays where the map wrote it.
+    // A taken field keeps the line it was written on.
+    assert_eq!(
+        fields,
+        [
+            ("z", "0", 2),
+            ("a", "1", 1),
+            ("c", "3", 1),
+            ("b", "mine", 2),
+            ("y", "9", 2)
+        ]
+    );
+}
+
+#[test]
+fn a_merge_key_takes_fields_whole_and_from_the_first_source_that_has_them() {
+    let text = "a: &a {x: {deep: 1}, y: a}\nb: &b {y: b, z: b}\n\
+                one: {<<: [*a, *b], x: {other: 2}}\ntwo: {<<: *a, <<: *b}\n";
+    let node = parse(&text.replace(", <<: *b}", "}"));
+    let one = field(&node, "one");
+
+    // Nothing reaches inside a field: `x` is the map's own, without `deep`.
+    assert_eq!(map(field(one, "x")).len(), 1);
+    assert_eq!(scalar(field(one, "y")).0, "a");
+    assert_eq!(scalar(field(one, "z")).0, "b");
+
+    // One merge key a map: several sources are a list.
+    assert_eq!(failure(text, "DuplicateKey").mark.line, 4);
+}
+
+#[test]
+fn a_merged_map_is_a_source_like_any_other() {
+    let node = parse("a: &a {x: 1, y: 1}\nb: &b {<<: *a, y: 2}\nc: {<<: *b, z: 3}\n");
+    let c: Vec<_> = map(field(&node, "c"))
+        .iter()
+        .map(|(key, value)| (scalar(key).0, scalar(value).0))
+        .collect();
+    assert_eq!(c, [("x", "1"), ("y", "2"), ("z", "3")]);
+
+    // The source is not changed by who takes from it.
+    assert_eq!(map(field(&node, "a")).len(), 2);
+    assert_eq!(scalar(field(field(&node, "a"), "y")).0, "1");
+}
+
+#[test]
+fn a_merge_key_takes_maps_only_and_is_only_a_plain_key() {
+    for text in [
+        "<<: text",
+        "<<: [{a: 1}, text]",
+        "<<: []",
+        "a: &a [1]\nb: {<<: *a}",
+    ] {
+        let error = failure(text, "MergeKey");
+        assert!(error.message.contains("<<: *base"), "{error}");
+    }
+    assert_eq!(
+        failure("a: 1\nb:\n  <<: nothing\n", "MergeKey").mark.line,
+        3
+    );
+
+    let inline = parse("<<: {a: b}");
+    assert_eq!(scalar(field(&inline, "a")).0, "b");
+
+    let quoted = parse("{'<<': one, \"other\": two, <<: {'<<': three, more: four}}");
+    let keys: Vec<_> = map(&quoted).iter().map(|(key, _)| scalar(key)).collect();
+    assert_eq!(keys, [("<<", false), ("other", false), ("more", true)]);
     assert_eq!(scalar(&parse("<<")), ("<<", true));
     assert_eq!(scalar(field(&parse("key: <<"), "key")), ("<<", true));
+}
+
+#[test]
+fn what_a_merge_key_takes_is_charged_to_the_budgets() {
+    let limits = Limits {
+        nodes: 17,
+        ..Limits::default()
+    };
+    // Each use is charged its own three nodes and the whole source: six.
+    let text = "a: &a {x: 1}\nb: {<<: *a}\nc: {<<: *a}\n";
+    assert!(read(text, &limits).is_ok());
+
+    let more = format!("{text}d: {{<<: *a}}\n");
+    assert_eq!(read(&more, &limits).unwrap_err().name, "NodeLimit");
 }
 
 #[test]
