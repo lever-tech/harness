@@ -559,10 +559,7 @@ mod tests {
             }
         }
         found.sort();
-        let polls = [
-            ("crates/host/src/file.rs", "thread::sleep", 1),
-            ("crates/host/src/session/journal.rs", "thread::sleep", 1),
-        ];
+        let polls = [("crates/host/src/file.rs", "thread::sleep", 1)];
         assert_eq!(
             found,
             polls.map(|(name, call, count)| (name.to_owned(), call, count))

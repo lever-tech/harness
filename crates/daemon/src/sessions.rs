@@ -138,7 +138,7 @@ impl RegistryHost for Host {
                 None => {
                     let directory = start.birth.and_then(|birth| birth.directory.as_deref());
 
-                    lh_host::view::shell(&config, &place(directory)?, &self.clock)?
+                    lh_host::config::shell(&config, &place(directory)?, &self.clock)?
                 }
             }),
         };
