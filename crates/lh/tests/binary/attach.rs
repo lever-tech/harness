@@ -201,6 +201,16 @@ impl Pty {
     }
 
     fn with_env(root: &Path, state: &Path, session: Option<&str>, env: &[(&str, &str)]) -> Self {
+        Self::command(root, state, "attach", session, env)
+    }
+
+    fn command(
+        root: &Path,
+        state: &Path,
+        kind: &str,
+        session: Option<&str>,
+        env: &[(&str, &str)],
+    ) -> Self {
         let (mut master, mut slave) = (-1, -1);
         let mut size = libc::winsize {
             ws_row: 24,
@@ -238,7 +248,7 @@ impl Pty {
         let before = modes(&master);
         let mut command = crate::lh(root);
         command
-            .args(["attach", "--state-dir"])
+            .args([kind, "--state-dir"])
             .arg(state)
             .args(["--config", "config.json"])
             .env("TERM", "xterm-256color")

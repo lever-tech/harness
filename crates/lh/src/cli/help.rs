@@ -7,6 +7,7 @@ pub(super) const NOTES: &[&str] = &[
     "Bare lh and attach open a terminal client of the daemon. --session names an id or a unique beginning with the same number of / parts, including a child id; otherwise a session is created.",
     "run submits one prompt and follows the turn that takes it. --session new creates an unattended session; --profile and --auto apply only to new sessions. --prompt-file - reads stdin.",
     "run prints the final reply, or every daemon Down message as NDJSON with --json. A new id is printed on stderr in text mode, or in Created in JSON mode. An attended tree's question stays open and run exits 4.",
+    "next opens the first session that asks, failed, or finished unseen. With none it prints no session needs you. It never creates a session.",
     "sessions prints the list once, or each later change with --watch. --json prints one Brief per line.",
     "--state-dir selects the daemon and its sessions. --config selects the configuration of a newly started daemon, not an already running one.",
     "Views share execution, queued prompts and approvals. Closing a client leaves accepted work running. A run signal withdraws its queued prompt or stops the turn that took it.",

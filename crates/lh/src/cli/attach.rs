@@ -26,9 +26,11 @@ use std::{
 /// The tag of the one request made before the view makes its own.
 const CREATE: u64 = 0;
 
-pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u8> {
+pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     // Said before a daemon is started or a session made for nobody.
-    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+    let next = invocation.spec.0 == "next";
+    let tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    if !next && !tty {
         return Err(Error::new("TerminalRequiresTty"));
     }
 
@@ -42,9 +44,26 @@ pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u
     }
 
     let mut connection = client::connect_or_start_with(&state, &launch)?;
-    let session = match invocation.get("session") {
-        Some(id) => known(&mut connection, id)?,
-        None => create(&mut connection, invocation)?,
+    let session = if next {
+        let briefs = super::resolve::watch(&mut connection)?;
+        let chosen = lh_session::roster::list(&briefs, None)
+            .into_iter()
+            .find(|(_, brief)| brief.attention() < lh_session::roster::Attention::Running);
+
+        let Some((_, brief)) = chosen else {
+            writeln!(out, "no session needs you")?;
+            out.flush()?;
+            return Ok(0);
+        };
+        if !tty {
+            return Err(Error::new("TerminalRequiresTty"));
+        }
+        brief.id.clone()
+    } else {
+        match invocation.get("session") {
+            Some(id) => known(&mut connection, id)?,
+            None => create(&mut connection, invocation)?,
+        }
     };
 
     let mut terminal = Terminal::enter()?;
