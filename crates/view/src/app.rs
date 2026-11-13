@@ -15,10 +15,8 @@ use crate::{
     },
     paint,
 };
-use lh_core::{
-    keys::{Code, Key},
-    policy::Approval,
-};
+use lh_core::policy::Approval;
+use lh_front::keys::{Code, Key};
 use lh_front::{Line, line::Style};
 use lh_session::{
     protocol::{Down, Event, Mirror, Up, Want},

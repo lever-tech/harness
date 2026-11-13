@@ -8,7 +8,7 @@
 //! In the history a count may come first (`5 j`). In the draft a key that
 //! is no binding is text, so only chords and named keys are bound there.
 use crate::command::{COMMANDS, Command, Focus};
-use lh_core::keys::{Code, Key};
+use lh_front::keys::{Code, Key};
 use std::collections::BTreeMap;
 
 /// The keys of a binding written as `ctrl+p`, `g g` or `shift+enter`: keys

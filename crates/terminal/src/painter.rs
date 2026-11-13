@@ -1,9 +1,7 @@
 //! Pure row-diff ANSI generation; ink mapping adapted from tui/canvas.rs.
+use crate::color::Color;
 use crate::palette::Drawn;
-use lh_core::{
-    color::Color,
-    error::{Error, Result},
-};
+use lh_core::error::{Error, Result};
 use lh_front::{
     Line,
     line::{Style, safe},

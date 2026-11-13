@@ -1,5 +1,5 @@
 //! Keys as the terminal decodes them and the view displays them.
-use crate::error::{Error, Fact, Result};
+use lh_core::error::{Error, Fact, Result};
 use serde::{Deserialize, Serialize};
 
 /// A page sends a key as the terminal decodes it, so the two agree on one

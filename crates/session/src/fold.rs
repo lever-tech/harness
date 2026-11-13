@@ -7,6 +7,7 @@
 //! writer and validates a log read back from disk.
 mod names;
 
+use crate::input::{PENDING_LIMIT, valid_client};
 use crate::{
     protocol::Glance,
     record::{Accepted, Done, Edit, Entry, Header, Outcome, Record, Seq, Source, VERSION},
@@ -18,7 +19,6 @@ use lh_core::{
     },
     error::{Error, Result},
     grant::Grant,
-    input::{PENDING_LIMIT, valid_client},
     policy,
     record::{Frame, PolicyRecord, Settings, WHY_LIMIT},
     usage::{Usage, UsageTotal},

@@ -1,5 +1,5 @@
 use super::*;
-use lh_core::keys::Code;
+use lh_front::keys::Code;
 use lh_front::line::Style;
 use std::{
     io::Write,
@@ -195,10 +195,10 @@ fn painter_sanitizes_even_raw_lines_and_preserves_columns() {
 #[test]
 fn painter_styles_use_palette_and_caret_is_row_column() {
     let colors = Drawn {
-        foreground: lh_core::color::Color::Index(7),
-        background: lh_core::color::Color::Default,
-        accent: lh_core::color::Color::Rgb(1, 2, 3),
-        secondary: lh_core::color::Color::Index(8),
+        foreground: crate::color::Color::Index(7),
+        background: crate::color::Color::Default,
+        accent: crate::color::Color::Rgb(1, 2, 3),
+        secondary: crate::color::Color::Index(8),
     };
     let lines = [Line(vec![
         (Style::Secondary, "s".into()),

@@ -1,6 +1,6 @@
 //! Byte-fed legacy/kitty keys and atomic bracketed paste, adapted from tui/input.rs.
 use crate::Input;
-use lh_core::keys::{Code, Key};
+use lh_front::keys::{Code, Key};
 
 pub(crate) const PASTE_LIMIT: usize = 1024 * 1024;
 const PASTE_END: &[u8] = b"\x1b[201~";

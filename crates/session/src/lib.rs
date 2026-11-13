@@ -12,6 +12,8 @@
 //! in order and feeds their results back as inputs.
 #![deny(unreachable_pub, clippy::pub_use)]
 
+mod input;
+
 pub mod fold;
 pub mod history;
 pub mod machine;

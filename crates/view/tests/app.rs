@@ -3,11 +3,11 @@
 mod common;
 use common::*;
 use lh_core::{
-    keys::{Code, Key},
     policy::Approval,
     status::{Phase, Status},
 };
 use lh_front::Line;
+use lh_front::keys::{Code, Key};
 use lh_session::{
     machine::Live,
     protocol::{Down, Event, Glance, Up},

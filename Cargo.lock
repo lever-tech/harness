@@ -164,6 +164,7 @@ version = "0.0.0"
 dependencies = [
  "lh-core",
  "lh-testkit",
+ "serde",
  "unicode-width",
 ]
 
@@ -199,6 +200,7 @@ dependencies = [
  "lh-core",
  "lh-front",
  "libc",
+ "serde",
 ]
 
 [[package]]

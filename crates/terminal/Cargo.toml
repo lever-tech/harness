@@ -6,6 +6,7 @@ publish = false
 description = "TTY lifecycle, bounded key decoding and row-diff painting"
 
 [dependencies]
+serde = { workspace = true }
 lh-core = { path = "../core" }
 lh-front = { path = "../front" }
 libc = "0.2"

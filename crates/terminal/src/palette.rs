@@ -1,7 +1,7 @@
 //! The colors the terminal draws: the config's, as this terminal shows them.
 //! NO_COLOR makes them all the terminal's own. Without truecolor, each
 //! `#rrggbb` becomes its nearest 256-color entry.
-use lh_core::color::{Color, Colors};
+use crate::color::{Color, Colors};
 use std::ffi::OsStr;
 
 /// One frame's colors: the config's as this terminal shows them, with the session's accent picked
@@ -212,7 +212,7 @@ mod tests {
     fn a_pool_gives_each_session_its_own_accent_out_of_the_bright_ones() {
         let colors = Colors::default();
         let term = env(None, Some("truecolor"));
-        let pool = lh_core::color::ACCENTS;
+        let pool = crate::color::ACCENTS;
         assert_eq!(colors.accent.pool(), pool, "the bright entries by default");
         let drawn = term.colors(&colors, "9ktdh6wa");
         assert_eq!(drawn, term.colors(&colors, "9ktdh6wa"));
