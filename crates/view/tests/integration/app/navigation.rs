@@ -20,7 +20,7 @@ pub(super) fn selected(app: &mut App) -> Vec<String> {
 }
 
 /// Populate enough prompts to move beyond the initial viewport.
-fn many_prompts() -> App {
+pub(super) fn many_prompts() -> App {
     let mut app = following();
 
     for turn in 1..=5 {

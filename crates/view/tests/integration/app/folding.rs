@@ -3,7 +3,7 @@ use super::navigation::selected;
 use super::*;
 
 /// Follow a turn containing a foldable list, results and a turn ledger.
-fn worked() -> App {
+pub(super) fn worked() -> App {
     let mut app = following();
     let records = [
         started(1),

@@ -748,3 +748,6 @@ mod notifying;
 
 /// Screen titles name the shown session and the same needs as the border.
 mod titles;
+
+/// Mouse reports act on the last screen without stealing approval keys.
+mod mouse;
