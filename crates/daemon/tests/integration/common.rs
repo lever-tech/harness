@@ -1,6 +1,5 @@
 //! What the tests of the daemon share: a directory, a session's opening,
 //! and replies a model could give.
-#![allow(dead_code)]
 
 use lh_core::{
     argv::Argv,
@@ -77,8 +76,6 @@ pub fn opening() -> Vec<Record> {
 
     serde_json::from_value(records).unwrap()
 }
-
-pub const OPENING: usize = 3;
 
 pub fn grant(auto: bool) -> lh_core::grant::Grant {
     lh_core::grant::Grant::root(

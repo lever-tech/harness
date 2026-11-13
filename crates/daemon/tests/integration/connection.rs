@@ -15,8 +15,7 @@ use std::sync::{
     mpsc::{Receiver, channel},
 };
 
-mod common;
-use common::*;
+use super::common::*;
 
 struct Stage {
     _dir: Dir,

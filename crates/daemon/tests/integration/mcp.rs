@@ -42,7 +42,7 @@ impl Fixture {
         let path = root.path().join("config.json");
         let clock_path = root.path().join("clock");
         let command = mcp_command(
-            "server",
+            "mcp::server",
             &root.path().join("received"),
             &clock_path,
             "2025-06-18",

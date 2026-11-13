@@ -24,8 +24,7 @@ use std::{
     thread,
 };
 
-mod common;
-use common::*;
+use super::common::*;
 
 fn calls(commands: &[(&str, &str)]) -> Exchange {
     let tool_calls = (commands.iter())
