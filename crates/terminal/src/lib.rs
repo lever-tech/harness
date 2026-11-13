@@ -10,7 +10,7 @@ mod signals;
 use decoder::Decoder;
 use lh_core::error::{Error, Result};
 use lh_front::Line;
-use lh_front::keys::Key;
+use lh_front::keys::{Key, Mouse};
 use painter::Frame;
 use palette::{Drawn, Env};
 use signals::Signals;
@@ -25,9 +25,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-const ENTER: &[u8] = b"\x1b[22;0t\x1b[?1049h\x1b[?2004h\x1b[?1004h\x1b[>1u";
+const ENTER: &[u8] = b"\x1b[22;0t\x1b[?1049h\x1b[?2004h\x1b[?1004h\x1b[?1000h\x1b[?1006h\x1b[>1u";
 const LEAVE: &[u8] =
-    b"\x1b[0m\x1b[?25h\x1b[?7h\x1b[?2026l\x1b[?2004l\x1b[?1004l\x1b[<1u\x1b[23;0t\x1b[?1049l";
+    b"\x1b[0m\x1b[?25h\x1b[?7h\x1b[?2026l\x1b[?2004l\x1b[?1004l\x1b[?1000l\x1b[?1006l\x1b[<1u\x1b[23;0t\x1b[?1049l";
 const ESC_WAIT: Duration = Duration::from_millis(30);
 const WRITE_WAIT: Duration = Duration::from_secs(1);
 const MAX_BATCH: usize = 256;
@@ -37,6 +37,8 @@ const MAX_BATCH: usize = 256;
 pub enum Input {
     Key(Key),
     Paste(String),
+    /// A primary press or wheel step on a terminal cell.
+    Mouse(Mouse),
     /// The terminal gained or lost the person's focus.
     Focused(bool),
     Resize {
