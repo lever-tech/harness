@@ -26,7 +26,7 @@ use std::{
         },
     },
     process::{Child, Command, ExitStatus, Stdio},
-    sync::Arc,
+    sync::{Arc, PoisonError, RwLock},
     thread,
     time::{Duration, Instant},
 };
@@ -164,6 +164,19 @@ pub enum Streams<'a> {
     Separate(&'a mut dyn Write, usize, &'a mut bool),
 }
 
+// Spawns run together, but the final output check needs all their
+// temporary descriptor copies gone and no new spawn starting beside it.
+static SPAWNING: RwLock<()> = RwLock::new(());
+
+/// Starts a child while counting the descriptor copies it holds until exec.
+/// A sibling's output can look held by an escaped process until those copies
+/// close, so capture waits for these starts before making that claim.
+pub fn spawn(command: &mut Command) -> std::io::Result<Child> {
+    let _spawning = SPAWNING.read().unwrap_or_else(PoisonError::into_inner);
+
+    command.spawn()
+}
+
 /// Runs `command` in its own process group, with `stdin` if given, else an
 /// empty one, and copies at most `limit` bytes of its text (see `Streams`)
 /// to `sink`, keeping the first quarter of `keep` and the last of the rest.
@@ -221,7 +234,7 @@ pub fn supervise(
     command.process_group(0);
     // Timed from before the spawn: a command can move a test clock at once.
     let started = clock.now();
-    let child = command.spawn();
+    let child = spawn(&mut command);
     // The command keeps its copies of the pipes; EOF needs them closed.
     drop(command);
     let child = match child {
@@ -671,10 +684,13 @@ impl<'a> Capture<'a> {
             }
         }
     }
-    /// Reads what the group left in the pipe, for at most a second. Returns
-    /// whether the pipe is still open: the group is gone, so a process that
-    /// left it, such as `ssh -f`, holds it, and is left running.
+    /// Reads what the group left for at most a second, then checks once more
+    /// with no sibling spawn in flight. Until exec finishes, a sibling's copy
+    /// can keep the pipe open without any process having left this group.
     fn drain(&mut self, end: &mut End) -> bool {
+        self.drain_after(end, || {})
+    }
+    fn drain_after(&mut self, end: &mut End, before_idle: impl FnOnce()) -> bool {
         let clock = self.clock;
         let mut budget = CleanupBudget::new(clock, Duration::from_secs(1));
         while !self.eof() {
@@ -688,6 +704,21 @@ impl<'a> Capture<'a> {
                 return false;
             }
         }
+        if self.eof() {
+            return false;
+        }
+
+        before_idle();
+        let _idle = SPAWNING.write().unwrap_or_else(PoisonError::into_inner);
+        for stream in self.streams() {
+            if let Err(error) = stream.tick() {
+                if *end == EXITED {
+                    *end = failed(&error);
+                }
+                return false;
+            }
+        }
+
         !self.eof()
     }
     fn end(mut self, mut end: End, exit: Option<ExitStatus>) -> Run {

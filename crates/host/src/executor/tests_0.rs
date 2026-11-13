@@ -364,3 +364,73 @@ fn reports_cut_near_line_ends_never_inside_a_character_and_count_the_gap() {
         assert!(tail.len() <= most && tail.len() + CUT_SEARCH >= most);
     });
 }
+
+#[test]
+fn a_spawning_siblings_descriptor_copy_does_not_escape_or_lose_output() {
+    struct MovingSink {
+        bytes: Vec<u8>,
+        clock: Clock,
+    }
+
+    impl Write for MovingSink {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.bytes.extend_from_slice(bytes);
+            self.clock.advance(Duration::from_secs(1));
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    for separate in [false, true] {
+        let clock = Clock::test(None);
+        let mut sink = MovingSink {
+            bytes: Vec::new(),
+            clock: clock.clone(),
+        };
+        let mut unused = Vec::new();
+        let (input, output) = UnixStream::pair().unwrap();
+        input.set_nonblocking(true).unwrap();
+        let mut copy = output.try_clone().unwrap();
+        drop(output);
+        copy.write_all(b"before").unwrap();
+
+        let stream = Stream::new(input, &mut sink, Output::new(64, 64), "OutputLimit");
+        let (closed, other) = UnixStream::pair().unwrap();
+        closed.set_nonblocking(true).unwrap();
+        drop(other);
+        let mut capture = if separate {
+            Capture {
+                text: Stream::new(closed, &mut unused, Output::new(64, 64), "OutputLimit"),
+                file: Some(stream),
+                exit: None,
+                clock: &clock,
+            }
+        } else {
+            Capture {
+                text: stream,
+                file: None,
+                exit: None,
+                clock: &clock,
+            }
+        };
+
+        // The first read spends the drain's whole test-clock budget. The
+        // clone stands in for a sibling's descriptor before exec finishes.
+        // Completing that spawn makes its final bytes and close visible.
+        let mut end = EXITED;
+        let escaped = capture.drain_after(&mut end, || {
+            copy.write_all(b"after").unwrap();
+            drop(copy);
+        });
+        let mut run = capture.end(end, Some(ExitStatus::from_raw(0)));
+        run.escaped = escaped;
+        let (_, report) = run.report((None, 1), 0, None);
+
+        assert!(!escaped, "{report}");
+        assert_eq!(end, EXITED);
+        assert_eq!(sink.bytes, b"beforeafter");
+    }
+}
