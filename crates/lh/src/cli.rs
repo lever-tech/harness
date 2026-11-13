@@ -63,6 +63,12 @@ const SPECS: &[Spec] = &[
         attach::run,
     ),
     (
+        "next",
+        "[--config FILE] [--state-dir DIR] [--session ID] [--profile NAME] [--auto]",
+        "open the first session that needs you",
+        attach::run,
+    ),
+    (
         "sessions",
         "[--state-dir DIR] [--config FILE] [--json] [--watch]",
         "print the sessions; --watch prints each later change",
