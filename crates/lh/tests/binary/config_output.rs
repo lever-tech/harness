@@ -208,3 +208,35 @@ fn merge_only_bases_check_cleanly() {
     assert_eq!(error(&checked), "");
     assert_eq!(text(&checked), "Checked 2 profiles (2 listed): 0 errors.\n");
 }
+
+#[test]
+fn config_help_is_quiet_when_its_reader_closes_after_the_first_line() {
+    use std::{io::Read, process::Stdio};
+    let _forking = super::FORKING
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let root = tempdir();
+    let mut child = lh_testkit::lh(env!("CARGO_BIN_EXE_lh"), root.path())
+        .args(["config", "help"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let first = lh_testkit::joined(std::thread::spawn(move || {
+        let mut line = [0; b"# Configuring lh\n".len()];
+        stdout.read_exact(&mut line).unwrap();
+        line
+    }));
+    assert_eq!(&first, b"# Configuring lh\n");
+    assert_eq!(lh_testkit::exited(&mut child), Some(1));
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .take(1024)
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert_eq!(stderr, "");
+}

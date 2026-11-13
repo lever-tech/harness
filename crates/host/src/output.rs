@@ -7,13 +7,20 @@ use std::{
     fs::File,
     io::{self, Write},
     os::fd::{AsRawFd, FromRawFd},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 /// Polls a slow pipe before small writes without changing the inherited open-file
 /// description's flags; one writer owns CLI output. Ordinary pipe backpressure must
 /// not swallow cancellation; hard filesystem and TTY stalls remain OS boundaries.
 pub struct Stdout(File);
+static CLOSED: AtomicBool = AtomicBool::new(false);
 impl Stdout {
+    /// Only a closed stdout reader, not a broken daemon or provider socket.
+    pub fn closed() -> bool {
+        CLOSED.load(Ordering::Relaxed)
+    }
+
     pub fn new() -> Result<Self> {
         // SAFETY: duplicate stdout into a separately owned close-on-exec descriptor.
         let fd = unsafe { libc::fcntl(libc::STDOUT_FILENO, libc::F_DUPFD_CLOEXEC, 3) };
@@ -42,6 +49,7 @@ impl Write for Stdout {
                 // `/dev/null`, which take the write; a bad descriptor fails
                 // the write itself.
                 if fd.revents & (libc::POLLERR | libc::POLLHUP) != 0 {
+                    CLOSED.store(true, Ordering::Relaxed);
                     return Err(io::ErrorKind::BrokenPipe.into());
                 }
                 // 512 is POSIX's minimum PIPE_BUF. A single pipe writer cannot
@@ -53,6 +61,9 @@ impl Write for Stdout {
                     return Ok(written as usize);
                 }
                 let error = io::Error::last_os_error();
+                if error.raw_os_error() == Some(libc::EPIPE) {
+                    CLOSED.store(true, Ordering::Relaxed);
+                }
                 if error.kind() != io::ErrorKind::Interrupted {
                     return Err(error);
                 }
