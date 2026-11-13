@@ -75,6 +75,10 @@ impl Host {
 }
 
 impl RegistryHost for Host {
+    fn profiles(&self) -> Result<Vec<String>> {
+        Config::offered(&self.path)
+    }
+
     /// Opens a log once, recovers its machine, and starts its watched actor.
     fn start(&mut self, start: Start<'_>) -> Result<Handle> {
         // Retired actors have no resources left to keep until process shutdown.

@@ -84,6 +84,12 @@ impl Config {
         settings::Config::names(&tree(&path)?)
     }
 
+    /// The listed profiles, the default first.
+    pub fn offered(path: &Path) -> Result<Vec<String>> {
+        let path = absolute(path)?;
+        settings::Config::offered(&tree(&path)?)
+    }
+
     /// Read all listed and reachable profiles and prompts, aggregating failures.
     /// Loading and checking never run a shell, key command or server.
     pub fn check(path: &Path) -> Result<lh_config::check::Check> {

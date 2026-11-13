@@ -199,9 +199,12 @@ fn profile_selection_uses_the_root_default_then_the_only_listed_profile() {
     assert_eq!(error.name(), "MissingProfile");
     assert!(error.report(false).contains("a, b"));
     assert_eq!(parse(&tree, Some("child")).unwrap().name, "child");
+    assert_eq!(Config::offered(&tree).unwrap(), ["a", "b"]);
     let body = format!("default: b\n{body}");
     let tree = files(&[("/home/config.yaml", &body)]).unwrap();
     assert_eq!(parse(&tree, None).unwrap().name, "b");
+    // A person is offered the default first.
+    assert_eq!(Config::offered(&tree).unwrap(), ["b", "a"]);
     assert_eq!(parse(&tree, Some("a")).unwrap().name, "a");
 }
 

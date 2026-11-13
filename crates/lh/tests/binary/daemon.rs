@@ -400,6 +400,24 @@ fn a_reopened_session_goes_on_with_its_profile_as_it_is_now() {
 }
 
 #[test]
+fn the_owner_names_the_profiles_of_its_configuration() {
+    let root = tempdir();
+    let provider = Peer::start(vec![]);
+    settings(root.path(), &provider);
+    let (mut owner, mut connection) = Owner::start(root.path());
+
+    connection.send(&Up::Profiles { tag: 7 }).unwrap();
+    let Down::Profiles { tag: 7, profiles } = next(&connection) else {
+        panic!("no profiles");
+    };
+    assert_eq!(profiles, ["fixture"]);
+
+    drop(connection);
+    owner.stop(libc::SIGTERM);
+    assert_eq!(provider.finish().len(), 0);
+}
+
+#[test]
 fn reopened_root_keeps_the_saved_attended_tree() {
     let root = tempdir();
     let provider = Peer::start(vec![

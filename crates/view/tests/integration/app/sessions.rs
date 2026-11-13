@@ -286,25 +286,74 @@ fn a_new_session_is_made_where_the_client_stands_and_shown_once_made() {
 
     press(&mut app, control('p'));
     kind(&mut app, "new");
-    assert!(enter(&mut app).is_empty());
+    assert_eq!(enter(&mut app), [Intent::Send(Up::Profiles { tag: 1 })]);
     kind(&mut app, "sol");
 
-    assert_eq!(
-        enter(&mut app),
-        [Intent::Send(Up::Create {
-            tag: 1,
-            profile: "sol".into(),
-            directory: "/work".into(),
-            auto: false,
-        })]
-    );
+    assert_eq!(enter(&mut app), [create(2, "sol")]);
 
     let made = Down::Created {
-        tag: 1,
+        tag: 2,
         session: "fresh".into(),
     };
     assert_eq!(app.handle(Occurrence::Down(made), 0), [subscribe("fresh")]);
     assert!(text(&mut app).contains("─ fresh "));
+}
+
+fn create(tag: u64, profile: &str) -> Intent {
+    Intent::Send(Up::Create {
+        tag,
+        profile: profile.into(),
+        directory: "/work".into(),
+        auto: false,
+    })
+}
+
+#[test]
+fn a_new_session_is_of_a_profile_the_owner_lists_or_of_one_that_is_typed() {
+    let offered = || {
+        Occurrence::Down(Down::Profiles {
+            tag: 1,
+            profiles: vec!["sol".into(), "luna".into(), "opus".into()],
+        })
+    };
+    let asked = || {
+        let mut app = following();
+        kind(&mut app, "/new");
+
+        let asks = [Intent::Send(Up::Profiles { tag: 1 })];
+        assert_eq!(press(&mut app, char(' ')), asks);
+        app
+    };
+
+    // Before the owner has said, and with nothing typed: its default.
+    let mut app = asked();
+    assert_eq!(enter(&mut app), [create(2, "")]);
+
+    // The list comes under the question, the owner's default first.
+    let mut app = asked();
+    assert!(app.handle(offered(), 0).is_empty());
+    let screen = text(&mut app);
+    assert!(screen.find("sol").unwrap() < screen.find("luna").unwrap());
+    assert_eq!(enter(&mut app), [create(2, "sol")]);
+
+    // What is typed chooses among them, also when it was typed first.
+    let mut app = asked();
+    kind(&mut app, "lu");
+    app.handle(offered(), 0);
+    assert!(!text(&mut app).contains("opus"));
+    assert_eq!(enter(&mut app), [create(2, "luna")]);
+
+    // A profile the owner does not list is still one by its name.
+    let mut app = asked();
+    app.handle(offered(), 0);
+    kind(&mut app, "child/sol");
+    assert_eq!(enter(&mut app), [create(2, "child/sol")]);
+
+    // A list that comes when nobody asks any more changes nothing.
+    let mut app = following();
+    let before = text(&mut app);
+    assert!(app.handle(offered(), 0).is_empty());
+    assert_eq!(text(&mut app), before);
 }
 
 #[test]
@@ -312,11 +361,12 @@ fn a_session_that_cannot_be_made_says_why_and_nothing_changes() {
     let mut app = following();
 
     press(&mut app, control('p'));
-    kind(&mut app, "new ");
+    kind(&mut app, "new");
+    enter(&mut app);
     enter(&mut app);
 
     let failed = Down::Failed {
-        tag: 1,
+        tag: 2,
         error: "UnknownProfile".into(),
     };
     assert!(app.handle(Occurrence::Down(failed), 0).is_empty());

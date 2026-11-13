@@ -86,6 +86,7 @@ fn every_message_up_reads_back_as_it_was() {
             name: Some(String::new()),
             effort: Some(Effort::Default),
         },
+        Up::Profiles { tag: 10 },
     ];
 
     for up in &ups {
@@ -107,6 +108,11 @@ fn every_message_up_reads_back_as_it_was() {
         to_value(&ups[13]).unwrap(),
         json!({"type": "set", "session": "abcd1234/review", "key": 9, "name": "",
                "effort": "default"})
+    );
+
+    assert_eq!(
+        to_value(&ups[14]).unwrap(),
+        json!({"type": "profiles", "tag": 10})
     );
 
     // What a client leaves out is absent.
@@ -209,6 +215,10 @@ fn every_message_down_reads_back_as_it_was() {
         session: "abcd1234".into(),
         event,
     }));
+    downs.push(Down::Profiles {
+        tag: 3,
+        profiles: vec!["sol".into(), "luna".into()],
+    });
 
     let written: Vec<Value> = downs.iter().map(written).collect();
 
@@ -244,6 +254,10 @@ fn every_message_down_reads_back_as_it_was() {
     assert_eq!(
         written[15]["event"],
         json!({"type": "fault", "data": "IoError"})
+    );
+    assert_eq!(
+        written[16],
+        json!({"type": "profiles", "tag": 3, "profiles": ["sol", "luna"]})
     );
 }
 
