@@ -186,6 +186,7 @@ impl Stage {
         mail.map(|mail| match mail {
             Mail::Input(Input::Prompt { text, .. }) => format!("prompt {text}"),
             Mail::Input(Input::Stop) => "stop".into(),
+            Mail::Input(Input::Rested { key }) => format!("rested {key}"),
             Mail::Input(_) | Mail::Submit { .. } => "input".into(),
             Mail::Subscribe(_) => "subscribe".into(),
             Mail::Read { .. } => "read".into(),
@@ -703,6 +704,9 @@ mod trees;
 
 #[path = "registry/values.rs"]
 mod values;
+
+#[path = "registry/rests.rs"]
+mod rests;
 
 #[test]
 fn a_prompt_held_during_retirement_keeps_its_open_failure_reply() {

@@ -99,6 +99,9 @@ pub enum Input {
         /// session is carved out of it again before the prompt is taken.
         grant: Option<Box<Grant>>,
     },
+    /// No agent this session started runs, and none ended a turn it was
+    /// not told of: the answer to the `Rest` of the same key.
+    Rested { key: u64 },
     /// A sender takes queued prompts back.
     Withdraw { inputs: Vec<u64> },
     /// The user stops the turn.
@@ -199,6 +202,11 @@ pub enum Effect {
     Run(Box<Job>),
     /// Stop a running call; its `Ran` still comes.
     Kill { call: String },
+    /// The model has answered, and agents this session started may still
+    /// have something to say. If one ended a turn the session was not told
+    /// of, or once one does, say so in a prompt from them under `key`;
+    /// if none runs, answer `Rested`.
+    Rest { key: u64 },
     /// Tell the views something no record holds.
     Live(Live),
     /// A sender's input was not taken.
@@ -303,6 +311,9 @@ enum Stage {
     Approval(call::Calls),
     /// It runs.
     Run(call::Calls),
+    /// The model answered; the turn stays open for the agents the session
+    /// started. The key of the `Rest` asked.
+    Rest(u64),
 }
 
 pub struct Machine {
@@ -443,6 +454,7 @@ impl Machine {
                 origin,
                 grant,
             } => self.prompt(client, key, text, origin, grant, now),
+            Input::Rested { key } => self.rested(key, now),
             Input::Withdraw { inputs } => self.withdraw(inputs),
             Input::Stop => self.stop(now),
             Input::Answer { call, approval } => self.answer(&call, approval, now),
@@ -487,9 +499,15 @@ impl Machine {
             return Ok(());
         }
 
+        // What agents say joins the turn that started them or rests for
+        // them. It starts none: nobody asked for one.
+        if origin == InputOrigin::Children && self.state.turn().is_none() {
+            return Ok(());
+        }
+
         // A parent's prompt runs under the parent's grant as it is now.
         let carved = match (&origin, grant) {
-            (InputOrigin::View, _) => Ok(None),
+            (InputOrigin::View | InputOrigin::Children, _) => Ok(None),
             (InputOrigin::Parent { .. }, Some(parent)) => {
                 let own = self.grant().own().clone();
                 parent.carve(own).map(Some)
@@ -524,6 +542,27 @@ impl Machine {
 
         match self.stage {
             Stage::Idle => self.begin(now),
+            // What the turn rested for has come, or the user said more.
+            Stage::Rest(_) => self.step(now),
+            _ => Ok(()),
+        }
+    }
+
+    /// Keeps the turn open after the model's answer while an agent this
+    /// session started may still have something to say.
+    fn rest(&mut self, now: Now) -> Result<()> {
+        let key = self.state.next_input();
+
+        self.phase(now, Phase::Agents, None);
+        self.effects.push(Effect::Rest { key });
+        self.stage = Stage::Rest(key);
+
+        Ok(())
+    }
+
+    fn rested(&mut self, key: u64, now: Now) -> Result<()> {
+        match self.stage {
+            Stage::Rest(asked) if asked == key => self.finish(Outcome::Completed, None, now),
             _ => Ok(()),
         }
     }
@@ -640,7 +679,7 @@ impl Machine {
                 Ok(())
             }
 
-            Stage::Backoff(_) => self.finish(Outcome::Cancelled, None, now),
+            Stage::Backoff(_) | Stage::Rest(_) => self.finish(Outcome::Cancelled, None, now),
 
             // What was asked for still comes; the reply ends there, its
             // call undecided.

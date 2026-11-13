@@ -153,6 +153,9 @@ pub enum InputOrigin {
     Parent {
         dispatch: Dispatch,
     },
+    /// The owner of the sessions, for agents this session started: how
+    /// their turns ended while it did not wait for them.
+    Children,
 }
 impl InputOrigin {
     pub fn is_view(&self) -> bool {
@@ -160,7 +163,7 @@ impl InputOrigin {
     }
     pub fn valid(&self) -> bool {
         match self {
-            Self::View => true,
+            Self::View | Self::Children => true,
             Self::Parent { dispatch } => dispatch.valid(),
         }
     }

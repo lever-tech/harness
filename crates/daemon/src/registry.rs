@@ -50,6 +50,9 @@ pub const SEEN: &str = ".seen";
 /// Who a child's prompts are from, in its log: the client no view is.
 pub const PARENT: &str = "0000000000000000";
 
+/// Who tells a parent, in its log, that agents it started ended a turn.
+pub const CHILDREN: &str = "0000000000000001";
+
 /// What starts a session's actor.
 pub trait Host {
     /// Starts a session on a thread of its own.
@@ -116,6 +119,13 @@ pub enum Post {
         parent: String,
         call: String,
     },
+    /// The turn of `parent` rests for the agents it started: it is sent a
+    /// prompt under `key` once one has ended a turn it was not told of,
+    /// or `Rested` once none runs.
+    Rest {
+        parent: String,
+        key: u64,
+    },
     /// Somebody looked at how a turn ended.
     Seen {
         id: String,
@@ -151,6 +161,8 @@ struct Known {
     brief: Brief,
     answer: Option<Arc<str>>,
     views: usize,
+    /// The `done` of a child that its parent was told of.
+    told: Option<Seq>,
 }
 
 pub struct Registry<H> {
@@ -162,6 +174,9 @@ pub struct Registry<H> {
     live: BTreeMap<String, Entry>,
     known: BTreeMap<String, Known>,
     waits: Vec<Wait>,
+    /// The parents whose turns rest for their agents, and the key each
+    /// is answered under.
+    rests: BTreeMap<String, u64>,
     watchers: Vec<Sink<Vec<Brief>>>,
     lives: u64,
     used: u64,
@@ -209,6 +224,7 @@ impl<H: Host> Registry<H> {
             live: BTreeMap::new(),
             known: BTreeMap::new(),
             waits: Vec::new(),
+            rests: BTreeMap::new(),
             watchers: Vec::new(),
             lives: 0,
             used: 0,
@@ -281,6 +297,10 @@ impl<H: Host> Registry<H> {
             } => self.agent(parent, call, ask, reply, now),
 
             Post::Kill { parent, call } => self.kill(&parent, &call),
+
+            Post::Rest { parent, key } => {
+                self.rests.insert(parent, key);
+            }
 
             Post::Seen { id, seq } => self.seen(&id, seq),
 
@@ -554,6 +574,11 @@ impl<H: Host> Registry<H> {
             Some(known) => known.brief.seen,
             None => self.read_seen(id),
         };
+        // How a turn ended before this process knew the session is no news.
+        let told = match self.known.get(id) {
+            Some(known) => known.told,
+            None => report.ended.as_ref().map(|ended| ended.seq),
+        };
 
         let glance = report.glance;
         let brief = Brief {
@@ -578,6 +603,7 @@ impl<H: Host> Registry<H> {
             brief,
             answer: report.answer,
             views: report.views,
+            told,
         };
         self.known.insert(id.to_owned(), known);
     }

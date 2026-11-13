@@ -154,6 +154,10 @@ impl Workers for Notes {
     fn kill(&mut self, call: &str) {
         self.asked.push(Asked::Kill(call.to_owned()));
     }
+
+    fn rest(&mut self, key: u64, back: Handle) {
+        back.send(Input::Rested { key });
+    }
 }
 
 fn create(dir: &Dir) -> Actor<Notes> {

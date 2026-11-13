@@ -48,6 +48,9 @@ pub trait Workers {
     );
     fn run(&mut self, call: Job, back: Handle);
     fn kill(&mut self, call: &str);
+    /// The turn rests for the agents the session started: a prompt from
+    /// them under `key` comes back, or `Rested`.
+    fn rest(&mut self, key: u64, back: Handle);
 }
 
 /// Where things go as they happen: a channel's sender, or whatever a
@@ -507,6 +510,7 @@ impl<W: Workers> Actor<W> {
                 ),
                 Effect::Run(request) => self.workers.run(*request, self.inbox.clone()),
                 Effect::Kill { call } => self.workers.kill(&call),
+                Effect::Rest { key } => self.workers.rest(key, self.inbox.clone()),
 
                 Effect::Live(live) => {
                     self.stream.live(&live);
