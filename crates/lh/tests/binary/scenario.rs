@@ -26,6 +26,14 @@ pub(crate) struct Played {
     pub dir: lh_testkit::TempDir,
 }
 
+// A fuzz worker can play several roots. Retire each owner before its
+// directory or worker disappears; process exit need not finish TLS cleanup.
+impl Drop for Played {
+    fn drop(&mut self) {
+        crate::command::stop(self.dir.path());
+    }
+}
+
 fn reply(wire: &str, spec: &Value) -> Vec<u8> {
     if let Some(http) = spec["http"].as_str() {
         return http.as_bytes().to_vec();
@@ -319,4 +327,24 @@ scenario!(retry_then_success, "retry-then-success");
 #[test]
 fn mcp_server() {
     lh_testkit::mcp_server();
+}
+
+#[test]
+fn a_played_scenario_reaps_its_owner_before_returning_to_the_runner() {
+    let table: Value = serde_json::from_str(include_str!("scenarios/prompt-done.json")).unwrap();
+    let played = play("owner-lifetime", &table);
+    let socket = played.dir.path().join("daemon/daemon.sock");
+    let pid = lh_host::socket::runtime_pid(&socket).unwrap();
+    drop(played);
+
+    // SAFETY: signal zero only probes the owner PID this fixture just reaped.
+    assert_eq!(
+        unsafe { libc::kill(pid, 0) },
+        -1,
+        "the scenario left its daemon behind"
+    );
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
 }
