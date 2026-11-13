@@ -194,6 +194,8 @@ impl App {
                 }
             }
 
+            Action::Copy => self.copy(intents),
+
             Action::Toggle => {
                 self.fold(None);
             }

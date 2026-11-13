@@ -3,6 +3,7 @@
 //! A surface hands in what happened and paints the screen that comes out.
 //! It never decides what a key means, what is asked of the owner, or when a
 //! question may be answered: a terminal and a page cannot differ in that.
+mod copying;
 mod keys;
 mod menus;
 mod mouse;
@@ -72,6 +73,8 @@ pub enum Intent {
     DiscardInput,
     /// Tell the person that a session began to need them while they looked away.
     Notify(String),
+    /// Put the fully opened text of the selected block on the clipboard.
+    Copy(String),
     /// End the client. The session goes on.
     Quit,
 }

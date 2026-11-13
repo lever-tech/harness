@@ -124,6 +124,8 @@ fn open(invocation: &Invocation<'_>, connection: Connection, session: String) ->
 
                     Intent::Notify(text) => terminal.notify(&text)?,
 
+                    Intent::Copy(text) => terminal.copy(&text)?,
+
                     Intent::Quit => return Ok(0),
                 }
             }

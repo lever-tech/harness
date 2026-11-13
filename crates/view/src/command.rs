@@ -72,6 +72,8 @@ pub enum Action {
     Quit,
 
     // The history.
+    /// Copy the selected block with all of its details open.
+    Copy,
     Step(Step),
     Scroll(Scroll),
     /// Move between the prompts the model received.
@@ -292,6 +294,7 @@ pub static COMMANDS: &[Command] = &[
         Action::Close,
         &[(H, "h"), (H, "left")],
     ),
+    key("copy", Action::Copy, &[(H, "y")]),
     key("open or close", Action::Toggle, &[(H, "z a")]),
     key("close everything", Action::FoldAll, &[(H, "z M")]),
     key("open everything", Action::UnfoldAll, &[(H, "z R")]),
