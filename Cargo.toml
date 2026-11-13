@@ -35,7 +35,7 @@ undocumented_unsafe_blocks = "deny"
 
 # Tests walk multi-MiB windows, TLS and JSON: dev builds keep debug
 # assertions but are optimized; dependencies and the per-row render and codec
-# crates (core, front) fully. A cold build pays once.
+# crates (core, wire, front) fully. A cold build pays once.
 [profile.dev]
 opt-level = 1
 # Debug info lives beside the object files, not inside each binary: test

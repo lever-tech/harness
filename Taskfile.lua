@@ -46,12 +46,13 @@ task("clean", cargo("clean"))
 task("loc", bin("python3")("scripts/loc-table.py", args()))
 
 -- Stage C warm, unscaled measurements: fmt 495 ms, clippy 148 ms, wasm-core 68 ms.
--- Changed suites: host 1120 ms, core 179 ms, config 96 ms, front 127 ms.
+-- Changed suites: host 1120 ms, config 96 ms, front 127 ms.
+-- Core split warm, unscaled: core 85 ms, wire 175 ms; each gets the minimum 1 s window.
 -- Retained session/daemon/view/terminal, binary, spawn and yaml windows stay put.
 -- The fast gate, `mk check`: offline, lockfile-pinned, every workspace crate.
 task("clippy", warmed(1, "clippy", "--offline", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"))
 -- One step per target, or per crate when its suite fits one window. Windows
--- sum to 32 s. `crates/lh/tests/worker.rs` is the spawn tests' child program, a module of
+-- sum to 33 s. `crates/lh/tests/worker.rs` is the spawn tests' child program, a module of
 -- their binary. `lh-testkit` has no test target: the tests that use it are its tests.
 task("test", seq(
   tests(2, "-p", "lh-session"),
@@ -65,13 +66,14 @@ task("test", seq(
   tests(4, "-p", "lh", "--test", "spawn"),
   tests(2, "-p", "lh-host", "--lib"),
   tests(1, "-p", "lh-core"),
+  tests(1, "-p", "lh-wire"),
   tests(2, "-p", "lh-yaml"),
   tests(1, "-p", "lh-config"),
   tests(1, "-p", "lh-front")
 ))
 -- The portable crates build for the browser target. With Cargo's edges and
 -- their `clippy.toml` lists of host calls, this is their fence.
-task("wasm-core", warmed(1, "check", "--offline", "--locked", "-p", "lh-core", "-p", "lh-yaml", "-p", "lh-config", "-p", "lh-front", "--target", "wasm32-unknown-unknown"))
+task("wasm-core", warmed(1, "check", "--offline", "--locked", "-p", "lh-core", "-p", "lh-wire", "-p", "lh-yaml", "-p", "lh-config", "-p", "lh-front", "-p", "lh-session", "-p", "lh-view", "--target", "wasm32-unknown-unknown"))
 task("check", needs("fmt-check", "clippy", "test", "wasm-core"))
 
 -- Slow checks, outside the fast gate.
