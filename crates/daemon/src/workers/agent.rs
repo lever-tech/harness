@@ -7,6 +7,7 @@ use crate::{
 use lh_core::{
     conversation::{AgentAction, Message},
     error::Error,
+    grant::Grant,
     value::Load,
 };
 use lh_host::cancel::{self, Flag};
@@ -59,6 +60,7 @@ pub(super) fn start(
     mut call: AgentCall,
     number: usize,
     loads: Vec<Load>,
+    grant: Arc<Grant>,
     back: Handle,
 ) -> Option<Job<String>> {
     let cancel = Arc::new(Flag::new(false));
@@ -80,7 +82,8 @@ pub(super) fn start(
         };
         let _ = catch_unwind(AssertUnwindSafe(|| {
             let started = settings.clock.moment();
-            let ask = loaded(&settings, &mut call, &loads).and_then(|()| ask(&settings, &call));
+            let ask =
+                loaded(&settings, &mut call, &loads).and_then(|()| ask(&settings, &call, grant));
             let store = call.arguments.store.clone();
             let reply: crate::registry::agents::Reply = Box::new(move |given| {
                 let result = catch_unwind(AssertUnwindSafe(|| {
@@ -139,7 +142,11 @@ pub(super) fn start(
 }
 
 /// Settles only the parent's configuration and durable dispatch, never registry state.
-fn ask(settings: &Settings, call: &AgentCall) -> std::result::Result<Ask, String> {
+fn ask(
+    settings: &Settings,
+    call: &AgentCall,
+    grant: Arc<Grant>,
+) -> std::result::Result<Ask, String> {
     match &call.arguments.action {
         AgentAction::Send {
             name,
@@ -148,23 +155,13 @@ fn ask(settings: &Settings, call: &AgentCall) -> std::result::Result<Ask, String
             ..
         } => {
             let profile = profile.as_deref().unwrap_or_default();
-            let allowed = &settings.config.profile.agents;
-            if !allowed.iter().any(|name| name == profile) {
-                let profiles = match allowed.as_slice() {
-                    [] => "no profile is available now".into(),
-                    names => format!("the profiles are {}", names.join(", ")),
-                };
-                return Err(format!(
-                    "profile {profile:?} cannot be started here; {profiles}"
-                ));
-            }
             Ok(Ask::Send {
                 name: name.clone(),
                 profile: profile.into(),
                 prompt: prompt.clone(),
                 shell: settings.config.shell.clone().ok_or("MissingShell")?,
                 dispatch: call.dispatch.clone().ok_or("MissingDispatch")?,
-                limit: settings.config.profile.max_running_agents.0 as usize,
+                grant,
             })
         }
         AgentAction::Wait { names, timeout } => Ok(Ask::Wait {

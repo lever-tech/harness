@@ -14,16 +14,14 @@ use crate::{
     record::{Outcome, Record},
 };
 use lh_core::{
-    argv::Argv,
-    conversation::{Call, Message, Skip, ToolResult},
+    conversation::{Call, Message, Skip, ToolResult, mounted},
     error::{Error, Result},
-    policy::{self, Action, Approval, Rules, Verdict},
-    record::{PolicyRecord, WHY_LIMIT},
+    grant::Gate,
+    policy::{self, Action, Approval},
+    record::PolicyRecord,
     status::Phase,
-    text,
     value::{LOADED_LIMIT, LOADS_LIMIT, Load, Ref, valid_loads},
 };
-use serde_json::Value;
 use std::collections::BTreeSet;
 
 pub(super) struct Calls {
@@ -50,29 +48,28 @@ struct Taken {
     /// The loads once all are frozen: what the gate, the policy line and
     /// the target get.
     loads: Vec<Load>,
+    /// The call before the layers' rules, when it is under any.
+    asked: Option<Asked>,
     decided: Decided,
+}
+
+/// What the rules match, and how far the layers have answered.
+struct Asked {
+    tool: &'static str,
+    text: String,
+    gate: Gate,
 }
 
 #[derive(Default)]
 struct Decided {
     decision: Option<Action>,
-    /// The number from 1 of the rule that decided.
+    /// The layer that decided, and the number from 1 of its rule.
+    layer: u32,
     rule: Option<u32>,
     why: Option<String>,
     approval: Option<Approval>,
     /// A program's reason for a deny, which the model reads.
     reason: Option<String>,
-}
-
-/// What the rules say about a call.
-enum Rule {
-    Decided(Decided),
-    /// A program picks the action.
-    Program {
-        program: Argv,
-        input: Value,
-        decided: Decided,
-    },
 }
 
 impl Calls {
@@ -212,6 +209,7 @@ impl Machine {
         }
 
         let request = self.prepare(call)?;
+        let grant = self.grant();
         let mut wanted = Vec::new();
         let mut outside = Vec::new();
 
@@ -230,6 +228,16 @@ impl Machine {
                     None
                 }
                 Some(Meaning::Mounted) => {
+                    let (mount, _) = mounted(name).expect("a mounted name has a mount");
+
+                    if !grant.reads(mount) {
+                        let mounts = match grant.mounts().as_slice() {
+                            [] => "none is available now".into(),
+                            names => format!("the mounts are {}", names.join(", ")),
+                        };
+                        return Err(format!("nothing is mounted as {mount:?} here; {mounts}"));
+                    }
+
                     outside.push(Outside::Mounted(name.to_owned()));
                     None
                 }
@@ -248,6 +256,7 @@ impl Machine {
             request,
             wanted,
             loads: Vec::new(),
+            asked: None,
             decided: Decided::default(),
         };
         Ok((taken, outside))
@@ -307,26 +316,56 @@ impl Machine {
             return Ok(Some(reply));
         }
 
-        match self.rule(&taken.request, &taken.loads) {
-            Rule::Decided(decided) => {
-                taken.decided = decided;
-                self.settle(reply, now)
-            }
-            Rule::Program {
-                program,
+        // Every layer's plain rules answer here; loads alone, waits and
+        // stops are under no rule.
+        let discovery = taken.request.discovery();
+        let asked = taken.request.policy_text().map(|(tool, text)| Asked {
+            gate: self.grant().gate(tool, &text, discovery),
+            tool,
+            text,
+        });
+        taken.asked = asked;
+
+        self.consult(reply, now)
+    }
+
+    /// Step 3 goes on: the next layer's program is asked, or the layers have
+    /// said what they say together.
+    fn consult(&mut self, mut reply: Calls, now: Now) -> Result<Option<Calls>> {
+        let id = reply.current().to_owned();
+        let taken = reply.planned();
+
+        let Some(asked) = &taken.asked else {
+            taken.decided.decision = Some(Action::Allow);
+            return self.settle(reply, now);
+        };
+
+        if let Some(program) = asked.gate.program() {
+            let shell = self.state.shell().expect("a session has a shell");
+            let profile = &self.grant().own().profile;
+            let request = &taken.request;
+            let input = request.policy_input(asked.tool, &asked.text, profile, shell, &taken.loads);
+
+            self.effects.push(Effect::Consult {
+                call: id,
+                program: program.clone(),
                 input,
-                decided,
-            } => {
-                taken.decided = decided;
-                self.effects.push(Effect::Consult {
-                    call: id,
-                    program,
-                    input,
-                });
-                self.stage = Stage::Consult(reply);
-                Ok(None)
-            }
+            });
+            self.stage = Stage::Consult(reply);
+            return Ok(None);
         }
+
+        let found = asked.gate.decision();
+
+        taken.decided = Decided {
+            decision: Some(found.action),
+            layer: found.layer,
+            rule: found.rule,
+            why: found.why,
+            approval: None,
+            reason: found.reason,
+        };
+        self.settle(reply, now)
     }
 
     /// A policy program ruled on the call, or could not.
@@ -344,22 +383,12 @@ impl Machine {
             return self.take(reply, now);
         }
 
-        let decided = &mut reply.planned().decided;
-
         match ruling {
             Ok(Ruling { action, why }) => {
-                decided.decision = Some(action);
+                let asked = reply.planned().asked.as_mut();
+                let asked = asked.expect("a program was asked about the call");
 
-                match (action, why) {
-                    // What the program said goes with the rule.
-                    (Action::Ask, Some(reason)) => {
-                        let rule = decided.why.take().unwrap_or_default();
-                        let why = format!("{rule}; {reason}");
-                        decided.why = Some(text::prefix(&why, WHY_LIMIT).into());
-                    }
-                    (Action::Deny, reason) => decided.reason = reason,
-                    _ => {}
-                }
+                asked.gate.ruled(action, why);
             }
             // No ruling, no decision: the reply ends with the program's failure.
             Err(error) => {
@@ -368,7 +397,7 @@ impl Machine {
             }
         }
 
-        let step = self.settle(reply, now)?;
+        let step = self.consult(reply, now)?;
         self.resume(step, now)
     }
 
@@ -447,6 +476,7 @@ impl Machine {
             ordinal: self.state.ordinal(&id).ok_or(Error::new("UnknownCall"))?,
             loads: std::mem::take(&mut taken.loads),
             request,
+            grant: self.grant().clone(),
         };
         let label = job.request.label();
 
@@ -531,59 +561,6 @@ impl Machine {
             Some(error) => self.finish(Outcome::Failed, Some(error), now),
         }
     }
-
-    /// Applies one tool's rules through the shared automatic and program paths.
-    fn rule(&self, request: &ToolRequest, loads: &[Load]) -> Rule {
-        let allowed = Rule::Decided(Decided {
-            decision: Some(Action::Allow),
-            ..Decided::default()
-        });
-
-        // `auto` allows every call: the record says so by naming no rule.
-        if self.config.auto {
-            return allowed;
-        }
-
-        let Some((tool, text)) = request.policy_text() else {
-            return allowed;
-        };
-        let rules = self
-            .config
-            .policy
-            .rules(tool)
-            .expect("a known tool has rules");
-        let matched = rules.decide(&text);
-
-        if request.discovery() && matched.is_none() {
-            return allowed;
-        }
-
-        let why = policy::describe(tool, matched);
-
-        let decided = Decided {
-            rule: matched.map(|(number, _)| number as u32),
-            why: Some(text::prefix(&why, WHY_LIMIT).into()),
-            ..Decided::default()
-        };
-
-        match Rules::verdict(matched) {
-            Verdict::Action(action) => Rule::Decided(Decided {
-                decision: Some(*action),
-                ..decided
-            }),
-            Verdict::Program(program) => {
-                let shell = self.state.shell().expect("a session has a shell");
-                let profile = &self.config.profile;
-                let input = request.policy_input(tool, &text, profile, shell, loads);
-
-                Rule::Program {
-                    program: program.clone(),
-                    input,
-                    decided,
-                }
-            }
-        }
-    }
 }
 
 /// The decision as the log keeps it: what was decided, by which rule, on
@@ -598,6 +575,7 @@ fn policy_record(taken: &Taken) -> PolicyRecord {
         mcp,
         agent,
         decision: decided.decision,
+        layer: decided.layer,
         rule: decided.rule,
         why: decided.why.clone(),
         approval: decided.approval,

@@ -11,8 +11,9 @@ use crate::{
 };
 use regex_lite::{Regex, RegexBuilder};
 use serde::{
-    Deserialize, Serialize,
+    Deserialize, Serialize, Serializer,
     de::{self, MapAccess, SeqAccess, Unexpected, Visitor},
+    ser::SerializeMap,
 };
 use std::fmt;
 
@@ -54,11 +55,14 @@ pub const SIZE_LIMIT: usize = 256 * 1024;
 pub const NEST_LIMIT: u32 = 32;
 
 /// The rules for each tool. A tool it leaves out asks for every call.
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Policy {
+    #[serde(skip_serializing_if = "Rules::is_empty")]
     pub shell: Rules,
+    #[serde(skip_serializing_if = "Rules::is_empty")]
     pub mcp: Rules,
+    #[serde(skip_serializing_if = "Rules::is_empty")]
     pub agent: Rules,
 }
 impl Policy {
@@ -96,7 +100,7 @@ impl Policy {
 }
 
 /// One tool's rules, in the order the file gives them.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Rules(Vec<Rule>);
 /// One rule: a regex that must match the whole text, and what to do then.
 /// Without a regex, it is the one rule for every call of its tool.
@@ -269,7 +273,49 @@ impl<'de> Visitor<'de> for RulesVisitor {
         Ok(Rules(rules))
     }
 }
+/// A rule is its text: the compiled regex follows from it.
+impl PartialEq for Rule {
+    fn eq(&self, other: &Self) -> bool {
+        self.regex == other.regex && self.verdict == other.verdict
+    }
+}
+
+/// Written as read, the rules in their order: a log keeps a policy so.
+impl Serialize for Verdict {
+    fn serialize<S: Serializer>(&self, encoder: S) -> std::result::Result<S::Ok, S::Error> {
+        match self {
+            Self::Action(action) => action.serialize(encoder),
+            Self::Program(argv) => argv.serialize(encoder),
+        }
+    }
+}
+
+impl Serialize for Rules {
+    fn serialize<S: Serializer>(&self, encoder: S) -> std::result::Result<S::Ok, S::Error> {
+        if let [
+            Rule {
+                regex: None,
+                verdict,
+                ..
+            },
+        ] = self.0.as_slice()
+        {
+            return verdict.serialize(encoder);
+        }
+
+        let mut map = encoder.serialize_map(Some(self.0.len()))?;
+        for rule in &self.0 {
+            map.serialize_entry(rule.regex.as_deref().unwrap_or_default(), &rule.verdict)?;
+        }
+        map.end()
+    }
+}
+
 impl Rules {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     fn every(verdict: Verdict) -> Self {
         Self(vec![Rule {
             regex: None,

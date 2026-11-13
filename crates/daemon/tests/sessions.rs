@@ -61,6 +61,7 @@ impl Running {
         let (view, events) = mpsc::sync_channel(256);
         self.mail(Mail::Subscribe(view.into()));
         self.mail(Mail::Input(Input::Prompt {
+            grant: None,
             client: "0123456789abcdef".into(),
             key: 1,
             text: "delegate".into(),
@@ -160,6 +161,17 @@ fn send_and_wait_put_child_answer_in_parent_context() {
     let parent_records = lh_testkit::records(&root.path().join("parent/log.jsonl"));
     let child_records = lh_testkit::records(&root.path().join("parent/agents/review/log.jsonl"));
     assert_eq!(parent_records[0]["shell"], child_records[0]["shell"]);
+    let parent_grant = parent_records
+        .iter()
+        .find(|record| record["type"] == "grant")
+        .unwrap();
+    let child_grant = child_records
+        .iter()
+        .find(|record| record["type"] == "grant")
+        .unwrap();
+    assert_eq!(child_grant["layers"].as_array().unwrap().len(), 2);
+    assert_eq!(child_grant["tree"], parent_grant["tree"]);
+    assert_eq!(child_grant["tree"]["auto"], true);
     let value = parent_records
         .iter()
         .find_map(|record| {
@@ -371,7 +383,16 @@ fn oversized_agent_prompt_is_a_clear_error_and_never_starts_a_child() {
                     tool_call_id: "too-large".into(),
                     parent_bytes: 100,
                 },
-                limit: 1,
+                grant: std::sync::Arc::new(lh_core::grant::Grant::root(
+                    lh_core::grant::Tree {
+                        auto: true,
+                        running: 1,
+                    },
+                    serde_json::from_value(
+                        json!({"profile":"parent", "agents":{"reviewer":"carved"}}),
+                    )
+                    .unwrap(),
+                )),
             },
             reply: Box::new(move |text| {
                 let _ = reply.send(text);

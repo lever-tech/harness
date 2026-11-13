@@ -3,6 +3,7 @@ mod common;
 use common::*;
 use lh_core::{
     conversation::{AgentAction, Call, Message, Role, Skip, Status},
+    grant::Edge,
     policy::{Action, Approval},
     status::Phase,
 };
@@ -13,13 +14,27 @@ use lh_session::{
 };
 use serde_json::{Value, json};
 
-/// Offers every tool while retaining the shared driver's policy defaults.
+/// Offers every tool while retaining the shared driver's policy defaults:
+/// the server and the profiles these tests name are in the grant.
 fn offered(policy: Value) -> Config {
-    Config {
+    let mut config = Config {
         mcp: true,
         agents: true,
         ..config(policy)
+    };
+    let own = &mut config.grant.layers[0];
+
+    own.servers.insert("server".into(), vec!["*".into()]);
+    for profile in ["coder", "other"] {
+        own.agents.insert(profile.into(), Edge::Carved);
     }
+    config
+}
+
+/// The same under `--auto`.
+fn unasked(mut config: Config) -> Config {
+    config.grant.tree.auto = true;
+    config
 }
 
 /// Makes a provider call without bypassing the core argument parser.
@@ -52,10 +67,7 @@ fn parent(config: Config) -> Session {
 
 /// Gives a stored input to a session without asking a target to invent one.
 fn stored(config: Config, name: &str) -> Session {
-    let mut session = parent(Config {
-        auto: true,
-        ..config.clone()
-    });
+    let mut session = parent(unasked(config.clone()));
     session.prompt("prepare input");
     batch(
         &mut session,
@@ -338,10 +350,7 @@ fn a_send_records_its_child_and_dispatch_before_running() {
 
 #[test]
 fn known_names_keep_their_profile_and_new_names_require_one() {
-    let cfg = Config {
-        auto: true,
-        ..offered(json!({}))
-    };
+    let cfg = unasked(offered(json!({})));
     let mut session = parent(cfg);
     session.prompt("delegate");
     batch(
@@ -484,10 +493,7 @@ fn waits_and_stops_bypass_rules_and_stopping_a_wait_only_kills_the_wait() {
 #[test]
 fn mixed_batches_stay_in_tool_until_the_last_non_agent_result() {
     for agent_first in [false, true] {
-        let mut session = parent(Config {
-            auto: true,
-            ..offered(json!({}))
-        });
+        let mut session = parent(unasked(offered(json!({}))));
         session.prompt("work and wait");
         let shell = call("shell", "shell", json!({"command": "true"}));
         let wait = call("wait", "agent", json!({"wait": ["worker"]}));
@@ -511,10 +517,7 @@ fn mixed_batches_stay_in_tool_until_the_last_non_agent_result() {
 
 #[test]
 fn all_tool_kinds_recover_a_cut_log_to_sendable_context() {
-    let mut session = Session::new(Config {
-        auto: true,
-        ..offered(json!({}))
-    });
+    let mut session = Session::new(unasked(offered(json!({}))));
     session.prompt("delegate");
     batch(
         &mut session,
@@ -684,10 +687,7 @@ fn invalid_sends_and_unknown_child_actions_never_schedule_a_worker() {
         json!({"wait": ["missing"]}),
         json!({"name": "missing", "stop": true}),
     ] {
-        let mut session = parent(Config {
-            auto: true,
-            ..offered(json!({}))
-        });
+        let mut session = parent(unasked(offered(json!({}))));
         let children = session
             .log
             .iter()
@@ -725,11 +725,10 @@ fn auto_bypasses_denies_for_both_tools_and_view_is_an_offered_fact() {
         ("shell", json!({"command": "true", "view": true})),
     ] {
         let cfg = Config {
-            auto: true,
             view: true,
-            ..offered(
+            ..unasked(offered(
                 json!({"mcp": {".*": "deny"}, "agent": {".*": "deny"}, "shell": {".*": "deny"}}),
-            )
+            ))
         };
         let mut session = Session::new(cfg);
         session.prompt("go");
@@ -743,10 +742,7 @@ fn auto_bypasses_denies_for_both_tools_and_view_is_an_offered_fact() {
 
 #[test]
 fn a_wait_in_the_same_batch_sees_the_child_created_by_its_send() {
-    let mut session = Session::new(Config {
-        auto: true,
-        ..offered(json!({}))
-    });
+    let mut session = Session::new(unasked(offered(json!({}))));
     session.prompt("delegate then wait");
     batch(
         &mut session,

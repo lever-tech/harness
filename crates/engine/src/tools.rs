@@ -288,6 +288,7 @@ impl Engine {
             Request::Agent(call) => (None, None, call.profile().map(str::to_owned)),
         };
         Record::Policy(PolicyRecord {
+            layer: 0,
             tool_call_id: request.tool_call_id().into(),
             command,
             mcp,

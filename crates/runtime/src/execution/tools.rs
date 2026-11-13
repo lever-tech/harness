@@ -636,6 +636,7 @@ mod tests {
                     .push(Call::shell(shell.tool_call_id.clone(), arguments));
                 turn.record(assistant).unwrap();
                 turn.write(Record::Policy(lh_core::record::PolicyRecord {
+                    layer: 0,
                     tool_call_id: shell.tool_call_id.clone(),
                     command: shell.command.clone(),
                     mcp: None,

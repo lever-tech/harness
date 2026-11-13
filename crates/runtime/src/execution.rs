@@ -1198,6 +1198,7 @@ mod tests {
                 message: Message::text(Role::Assistant, "reply".into()),
             },
             Record::Policy(lh_core::record::PolicyRecord {
+                layer: 0,
                 tool_call_id: "call".into(),
                 command: Some("pwd".into()),
                 mcp: None,

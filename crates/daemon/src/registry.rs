@@ -23,6 +23,7 @@ use agents::{Ask, Reply, Wait};
 use lh_core::{
     argv::Argv,
     error::{Error, Fact, Result},
+    grant::Grant,
     time::Moment,
 };
 use lh_host::{
@@ -73,6 +74,7 @@ pub struct Birth {
     /// What its commands run through: a child's is its parent's. A session
     /// nobody started finds its own.
     pub shell: Option<Argv>,
+    pub grant: Option<Arc<Grant>>,
 }
 
 pub enum Post {
@@ -133,6 +135,7 @@ struct Entry {
     held: Option<Vec<Mail>>,
     /// It would not retire, and is not asked again until a session starts.
     stays: bool,
+    stopping: bool,
 }
 
 struct Known {
@@ -352,6 +355,7 @@ impl<H: Host> Registry<H> {
                 used: 0,
                 held: None,
                 stays: false,
+                stopping: false,
             };
             self.live.insert(id.to_owned(), entry);
         }
@@ -370,6 +374,7 @@ impl<H: Host> Registry<H> {
         let birth = Birth {
             profile,
             shell: None,
+            grant: None,
         };
         self.wake(&id, Some(&birth))?;
         Ok(id)
@@ -377,7 +382,43 @@ impl<H: Host> Registry<H> {
 
     /// Mails a session, starting it first if it is not live. When the
     /// session cannot take the mail, its sender is told why.
-    fn forward(&mut self, id: &str, mut mail: Mail, birth: Option<&Birth>) -> Result<()> {
+    fn forward(&mut self, id: &str, mail: Mail, birth: Option<&Birth>) -> Result<()> {
+        if !matches!(mail, Mail::Input(lh_session::machine::Input::Stop)) {
+            return self.forward_one(id, mail, birth);
+        }
+
+        let prefix = format!("{id}/");
+        let descendants: Vec<_> = self
+            .live
+            .keys()
+            .filter(|other| other.starts_with(&prefix) && self.busy(other))
+            .cloned()
+            .collect();
+        let busy = self.busy(id);
+        let forwarded = self.forward_one(id, mail, birth);
+        if busy && forwarded.is_ok() {
+            self.live
+                .get_mut(id)
+                .expect("a forwarded session is live")
+                .stopping = true;
+        }
+
+        for child in descendants {
+            if self
+                .forward_one(&child, Mail::Input(lh_session::machine::Input::Stop), None)
+                .is_ok()
+            {
+                self.live
+                    .get_mut(&child)
+                    .expect("a forwarded session is live")
+                    .stopping = true;
+            }
+        }
+        forwarded
+    }
+
+    /// Delivers once without recursively expanding a tree stop.
+    fn forward_one(&mut self, id: &str, mut mail: Mail, birth: Option<&Birth>) -> Result<()> {
         self.used += 1;
         let used = self.used;
 
@@ -453,6 +494,11 @@ impl<H: Host> Registry<H> {
         }
 
         self.learn(id, report);
+        if !self.busy(id)
+            && let Some(entry) = self.live.get_mut(id)
+        {
+            entry.stopping = false;
+        }
     }
 
     /// Keeps what a report says, and tells the lists if the brief changed.

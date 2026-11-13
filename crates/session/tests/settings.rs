@@ -61,7 +61,7 @@ fn refused(session: &mut Session, name: &str) {
 fn idle_changes_append_only_differences_then_fence_even_on_reissue() {
     let mut session = Session::new(auto());
     change(&mut session, SettingsChange::default());
-    assert_eq!(session.log.len(), 2);
+    assert_eq!(session.log.len(), OPENING);
     assert!(matches!(session.effects.pop(), Some(Effect::Sync)));
 
     let patch = SettingsChange {
@@ -282,7 +282,7 @@ fn invalid_idle_settings_and_frames_never_append_a_partial_transaction() {
     ] {
         change(&mut session, patch);
         refused(&mut session, error);
-        assert_eq!(session.log.len(), 2);
+        assert_eq!(session.log.len(), OPENING);
     }
 }
 
@@ -292,7 +292,7 @@ fn an_idle_profile_installs_resolved_frame_and_policy_together() {
     let mut frame = session.machine.state().frame().unwrap().clone();
     frame.model = "other-model".into();
     let mut config = config(serde_json::json!({}));
-    config.profile = "other".into();
+    config.grant.layers[0].profile = "other".into();
     config.approver = false;
     change(
         &mut session,
@@ -329,15 +329,16 @@ fn recovery_uses_each_durable_prefix_not_unrecorded_intent() {
         },
     );
 
-    for prefix in 2..=4 {
+    for prefix in OPENING..=OPENING + 2 {
         let state = State::replay(&session.log[..prefix]).unwrap();
-        let mut machine = Machine::new(auto(), state);
+        let (mut machine, first) = Machine::new(auto(), state).unwrap();
+        assert!(first.is_empty(), "the grant is in every prefix");
         assert!(machine.recover(session.now()).is_empty());
         assert!(!machine.settings_pending());
-        assert_eq!(machine.state().settings().is_some(), prefix >= 3);
+        assert_eq!(machine.state().settings().is_some(), prefix > OPENING);
         assert_eq!(
             machine.state().frame().unwrap().effort,
-            if prefix == 4 {
+            if prefix == OPENING + 2 {
                 Some(Effort::High)
             } else {
                 None

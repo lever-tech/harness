@@ -830,6 +830,7 @@ mod tests {
             assistant.tool_calls.push(next);
             turn.record(assistant).unwrap();
             turn.write(Record::Policy(PolicyRecord {
+                layer: 0,
                 tool_call_id: "next".into(),
                 agent: Some("A".into()),
                 command: None,

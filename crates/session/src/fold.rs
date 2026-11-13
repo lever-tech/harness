@@ -17,6 +17,7 @@ use lh_core::{
         Call, Message, PROMPT_LIMIT, Skip, Status, ToolResult, Transcript, child_named,
     },
     error::{Error, Result},
+    grant::Grant,
     input::{PENDING_LIMIT, valid_client},
     policy,
     record::{Frame, PolicyRecord, Settings, WHY_LIMIT},
@@ -57,6 +58,7 @@ pub struct State {
     header: Option<Header>,
     frame: Option<Frame>,
     settings: Option<Settings>,
+    grant: Option<Arc<Grant>>,
 
     /// Every context so far; the last is the one requests send. The earlier
     /// ones are what a rewind restores.
@@ -89,6 +91,7 @@ impl Default for State {
             header: None,
             frame: None,
             settings: None,
+            grant: None,
             contexts: vec![Context {
                 from: 0,
                 slots: Vec::new(),
@@ -140,6 +143,11 @@ impl State {
 
     pub fn frame(&self) -> Option<&Frame> {
         self.frame.as_ref()
+    }
+
+    /// The grant in force: the last the log holds.
+    pub fn grant(&self) -> Option<&Arc<Grant>> {
+        self.grant.as_ref()
     }
 
     pub fn settings(&self) -> Option<&Settings> {
@@ -307,6 +315,11 @@ impl State {
                 self.settings = Some(settings.clone());
             }
 
+            Record::Grant(grant) => {
+                require(grant.valid())?;
+                self.grant = Some(Arc::new((**grant).clone()));
+            }
+
             Record::Input(input) => {
                 require(input.id == self.next_input())?;
                 require(valid_client(&input.client) && !self.taken(&input.client, input.key))?;
@@ -381,6 +394,10 @@ impl State {
 
                 // One call at a time: the decision before this one has its result.
                 require(open && self.decided.is_none() && bounded && decides)?;
+
+                // The layer that decided is one of the grant in force.
+                let layers = self.grant.as_ref().map_or(1, |grant| grant.layers.len());
+                require((policy.layer as usize) < layers)?;
 
                 let given = |load| self.names.gives(load);
                 require(valid_loads(&policy.loads) && policy.loads.iter().all(given))?;

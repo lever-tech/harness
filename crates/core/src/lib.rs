@@ -16,6 +16,7 @@ pub mod conversation;
 pub mod digest;
 pub mod error;
 pub mod event;
+pub mod grant;
 pub mod history;
 pub mod input;
 pub mod json;

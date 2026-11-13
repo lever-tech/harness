@@ -403,6 +403,7 @@ fn a_stopped_turn_gives_queued_prompts_back_and_a_prompt_is_taken_once() {
         key: 2,
         text: "second".into(),
         origin: InputOrigin::View,
+        grant: None,
     });
     assert_eq!(session.machine.state().queue().len(), 1);
 
@@ -476,7 +477,7 @@ fn a_log_cut_anywhere_recovers_to_a_context_a_request_can_send() {
     };
 
     assert_eq!(
-        kinds(7),
+        kinds(8),
         [
             "message:tool:not_run",
             "message:tool:not_run",
@@ -485,7 +486,7 @@ fn a_log_cut_anywhere_recovers_to_a_context_a_request_can_send() {
         "nothing was decided"
     );
     assert_eq!(
-        kinds(8),
+        kinds(9),
         [
             "policy:allow",
             "message:tool:interrupted",
@@ -495,7 +496,7 @@ fn a_log_cut_anywhere_recovers_to_a_context_a_request_can_send() {
         "the first call was let through"
     );
     assert_eq!(
-        kinds(9),
+        kinds(10),
         [
             "policy:allow",
             "message:tool:exited",
@@ -505,7 +506,7 @@ fn a_log_cut_anywhere_recovers_to_a_context_a_request_can_send() {
         "the first result is durable but the second call is undecided"
     );
     assert_eq!(
-        kinds(10),
+        kinds(11),
         [
             "policy:allow",
             "message:tool:exited",

@@ -61,7 +61,13 @@ fn send(parent: &str, name: &str, prompt: &str, record: u64, limit: usize, reply
                 tool_call_id: call,
                 parent_bytes: record,
             },
-            limit,
+            grant: Arc::new(lh_core::grant::Grant {
+                tree: lh_core::grant::Tree {
+                    auto: true,
+                    running: limit as u32,
+                },
+                ..grant(true)
+            }),
         },
         reply,
     }
@@ -267,6 +273,7 @@ fn a_send_makes_the_child_and_keys_its_prompt_by_the_parents_record() {
     let mail: Vec<_> = stage.registry.host().mail[&review].try_iter().collect();
     let [
         Mail::Input(Input::Prompt {
+            grant: Some(_),
             client,
             key,
             origin,
@@ -293,7 +300,10 @@ fn a_send_makes_the_child_and_keys_its_prompt_by_the_parents_record() {
     stage.post(send(&root, "other", "look too", 11, 1, told));
     assert_eq!(
         said.try_recv().unwrap().unwrap_err(),
-        "1 child already running, the most this profile allows: wait for one first"
+        format!(
+            "1 agents already running under {}, the most its profile allows: wait for one first",
+            stage.root
+        )
     );
     assert_eq!(stage.starts(&stage.child("other")), 0);
 }
@@ -678,3 +688,6 @@ fn a_start_that_fails_is_the_sends_answer() {
         "{error}"
     );
 }
+
+#[path = "registry/trees.rs"]
+mod trees;

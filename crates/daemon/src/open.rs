@@ -1,6 +1,7 @@
 //! Opening records and machine policy from the same resolved config as `lh run`.
 use lh_core::{
     error::{Error, Result},
+    grant::{Edge, Grant, Layer, Tree},
     record::Settings,
 };
 use lh_host::{clock::Clock, config::Config};
@@ -32,10 +33,8 @@ pub fn configured(config: &Config, clock: &Clock) -> Result<(Vec<Record>, machin
         }),
     ];
     let machine = machine::Config {
-        profile: config.name.clone(),
-        auto: config.auto,
+        grant: root(config),
         approver: false,
-        policy: config.file.policy.clone(),
         command_timeout_s: config.file.command_timeout_s.0,
         mcp,
         agents,
@@ -56,4 +55,44 @@ pub fn configured(config: &Config, clock: &Clock) -> Result<(Vec<Record>, machin
         compact_prompt: Some(config.prompts.compact.clone()),
     };
     Ok((opening, machine))
+}
+
+/// The profile's own request, with policy-program paths already resolved by config.
+pub(crate) fn layer(config: &Config) -> Layer {
+    let mut servers = std::collections::BTreeMap::<String, Vec<String>>::new();
+    for entry in &config.profile.mcp {
+        servers
+            .entry(entry.server.to_string())
+            .or_default()
+            .push(entry.tools.as_str().into());
+    }
+
+    Layer {
+        profile: config.name.clone(),
+        policy: config.file.policy.clone(),
+        servers,
+        mounts: config
+            .file
+            .mounts
+            .iter()
+            .filter(|(_, mount)| mount.model == lh_config::layer::ModelAccess::Read)
+            .map(|(name, _)| name.clone())
+            .collect(),
+        agents: config
+            .profile
+            .agents
+            .iter()
+            .map(|name| (name.clone(), Edge::Carved))
+            .collect(),
+    }
+}
+
+fn root(config: &Config) -> Grant {
+    Grant::root(
+        Tree {
+            auto: config.auto,
+            running: config.profile.max_running_agents.0,
+        },
+        layer(config),
+    )
 }

@@ -1272,6 +1272,7 @@ fn delegation(id: &str, arguments: &str) -> Message {
 /// The policy that allowed `id`, a shell `command` or a child of `agent`.
 fn allowed(id: &str, command: Option<&str>, agent: Option<&str>) -> Record {
     Record::Policy(PolicyRecord {
+        layer: 0,
         tool_call_id: id.into(),
         command: command.map(Into::into),
         mcp: None,

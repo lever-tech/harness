@@ -76,21 +76,23 @@ A reply's calls are taken one at a time, in order. For each:
 
 1. **Plan** (pure). The tool's planner turns the call into: a label, the text its rules match, its
    loads (slot, name), its `store`, a timeout, and what the target needs. A call that cannot be
-   planned gets an `invalid` result and the next call is taken.
+   planned gets an `invalid` result and the next call is taken. So does a call for what the grant
+   does not hold (section 9): a server, a tool of it, a mount, a profile to start.
 2. **Freeze.** Every load is resolved to a reference. Names the log already binds resolve in the
    machine. A mount or an attachment goes to the host as one `Freeze` effect and comes back as
    references to snapshots. A name that resolves to nothing, or a failed snapshot, is an `invalid`
    result; the target does not run.
-3. **Gate.** The rules see the plan and the frozen loads. A policy program gets the same as JSON:
+3. **Gate.** Every layer of the grant answers (section 9). The rules see the plan and the frozen
+   loads. A policy program gets the same as JSON:
    `loads: [{slot, name, value: {id, kind, bytes}, path}]`, where `path` is the value's object
    file, added by the host, which cannot change under the program. The approver is told the same
    loads with the question.
 4. **Decide.** The decision is appended with the frozen loads:
-   `policy {call, decision, rule?, why?, approval?, loads: [{slot, name, value}], ...}`.
+   `policy {call, decision, layer?, rule?, why?, approval?, loads: [{slot, name, value}], ...}`.
    A decision that lets the call through is synced before the target is asked: from that line on
    the call "may have run". A decision that lets nothing through is followed at once by its result.
-5. **Run.** The target gets the plan, the call's ordinal and the frozen loads. It never resolves a
-   name and reads no log.
+5. **Run.** The target gets the plan, the call's ordinal, the frozen loads and the grant the call
+   was decided under. It never resolves a name and reads no log.
 6. **Result.** The target's values are in the store and synced, then the result line is appended:
    the message with the result of section 3. The machine sets `bound` on that line, to the name
    the call was to store and only when there is a value; a target knows no names. The fold binds
@@ -119,7 +121,8 @@ The fold refuses a log that breaks this, when it is written and when it is read 
 - a result that ran, or may have run, without a decision that let it through;
 - a skip whose reason is not the one its decision gives (`invalid` needs no decision);
 - a load whose value is not what its name meant at that record (a file's snapshot is taken as
-  the host gave it).
+  the host gave it);
+- a grant with no layer or more than 16, and a decision by a layer the grant in force has not.
 The object store's own order: write to a temporary file in the store, sync it, rename it to its
 digest, sync the directory. An object is never opened for writing again. A reference the log holds
 whose object is missing or does not hash to its name is reported as lost when read; nothing is put
@@ -132,7 +135,8 @@ in its place.
 | What was the model sent? | `frame`, the context the fold gives at that record, `attempt.body_sha256` to check it |
 | What did it answer? | the assistant `message`, `attempt` (request id, usage, timing, retries) |
 | What was a call given? | its `policy` line: frozen loads by digest; the call's arguments in the reply |
-| What did the gate see and say? | the same line: rule number, why, the approver's answer |
+| What did the gate see and say? | the same line: layer, rule number, why, the approver's answer |
+| By whose rules, and which were they? | the last `grant` line before it: every layer whole, rules in order |
 | What came back? | the result line: status, values and parts by digest, times |
 | What was the model shown? | the result message's `content`, verbatim |
 | What did a name mean, and when? | `bound` on result lines; the fold's binding history |
@@ -149,8 +153,56 @@ Nothing that decides behaviour may live only in memory or only in a file the log
 | `core` planners, one per tool | a call's plan: label, rule text, loads, store | the log, the store |
 | `session::fold::names` | ordinals, bindings and their history | files, tools |
 | `session::machine::call` | the six steps for one call, the crash table | which tool it is |
+| `core::grant` | layers, carving, what every layer holds, the gate over them | the log, config files |
 | `host::objects` | bytes on disk by digest: put, snapshot, open, check, sweep | calls, names |
 | daemon targets, one per tool | running a planned call with frozen loads into the store | names, policy |
 
 A tool is added by writing a planner and a target. A target is tested against the store and a fake
 clock; the machine is tested with values only; the fold is tested with records only.
+
+## 9. Authority
+
+A profile asks for things: rules for its calls, MCP servers and the tools of each, mounts, profiles
+to start. That request is a **layer**. A session's authority is its **grant**: the layers that bind
+it, its own first, and two values of its tree.
+
+```
+grant {tree: {auto?, running}, layers: [{profile, policy?, servers?, mounts?, agents?}, ...]}
+```
+
+**One rule.** A session can do what every layer of its grant lets it. Nothing is merged and no two
+patterns are ever intersected: each layer answers alone, and the strictest answer stands.
+
+- A server, a tool, a mount or a profile is there when every layer has it.
+- A call's decision is the strictest of the layers' verdicts: deny over ask over allow; of several
+  as strict, the layer nearest the session. Plain rules answer first. A deny among them ends it,
+  and no program is asked about a call already denied. Otherwise each layer's program is asked,
+  one at a time, own layer first, until one denies. The policy line names the layer that decided.
+
+**Carving.** A session a person starts has one layer, its profile's. A session another session
+starts has its own layer, then every layer of its parent: it is carved out of its parent, and can
+ask for more than the parent has without getting it. The root's profile is therefore the whole
+statement of what its tree can do.
+
+**Wide.** The person can let a child out: a layer that names a profile `wide` in its `agents` does
+not bind the sessions of that profile started beneath it. Every other layer still does. No agent
+can write this, and nothing else widens a grant.
+
+**The tree's values** are set by the person at the root and are the same in every session of the
+tree, across wide edges too: `auto` (every call is allowed and no rule of any layer is consulted)
+and `running` (how many sessions beneath the root may be in a turn at once). A stop of a session
+stops every session beneath it.
+
+**In the log.** The grant in force is the last `grant` line. A machine writes its grant first; it
+writes again only when the grant changed:
+
+- when its owner starts it with another (the person edited a profile, or changed the session's);
+- when a parent's prompt arrives. Every prompt from a parent brings the parent's grant as it is
+  then, the child is carved out of it again, and a changed grant is in the log before the prompt.
+  A prompt from a parent that may not start the child's profile is refused.
+
+A session reopened without its parent runs under the layers its log holds, with its own layer as
+the profile says now. So no session's authority depends on a file that changed since, except
+through a line that says when.
+
+Up to 16 layers: a child that would have more cannot be started.

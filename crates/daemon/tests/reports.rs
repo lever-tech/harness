@@ -21,9 +21,15 @@ use common::*;
 /// Builds a valid finished turn through the actual portable machine.
 fn records() -> Vec<Record> {
     let mut records = opening();
-    let mut machine = Machine::new(config(), State::replay(&records).unwrap());
+    let (mut machine, first) = Machine::new(config(), State::replay(&records).unwrap()).unwrap();
+    for effect in first {
+        if let Effect::Append(record) = effect {
+            records.push(*record);
+        }
+    }
     let inputs = [
         Input::Prompt {
+            grant: None,
             client: CLIENT.into(),
             key: 1,
             text: "hello".into(),

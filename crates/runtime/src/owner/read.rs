@@ -976,6 +976,7 @@ mod tests {
         })
         .unwrap();
         log.append(Record::Policy(PolicyRecord {
+            layer: 0,
             tool_call_id: id.into(),
             command: None,
             mcp: None,
