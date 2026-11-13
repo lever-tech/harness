@@ -1,0 +1,350 @@
+//! Durable viewed files and request-local encoding. No bytes survive a request.
+use super::Settings;
+use lh_core::{
+    conversation::{Message, Status, ToolResult},
+    error::{Error, Fact, Result},
+    media::{FILE_LIMIT, Media, Urls},
+    time::Moment,
+    tool::ShellCall,
+};
+use lh_host::{
+    executor::Run,
+    file::{self, Directory, Open},
+    media::{self, Store},
+};
+use std::collections::HashSet;
+
+/// Publishes a whole, permitted file before returning the message that names it.
+pub(super) fn attach(
+    settings: &Settings,
+    call: &ShellCall,
+    mut run: Run,
+    bytes: &[u8],
+    started: Moment,
+    number: usize,
+) -> Result<(ToolResult, String, Option<Media>)> {
+    if run.error == Some("OutputLimit") {
+        run.error = Some("FileLimit");
+    }
+    let success = run.status == Status::Exited && run.exit.is_some_and(|exit| exit.success());
+    let detected = if success {
+        if bytes.is_empty() {
+            Err("stdout was empty".into())
+        } else {
+            media::detect(bytes, &settings.config.profile.media, "stdout")
+        }
+    } else {
+        Err(match run.status {
+            Status::Exited => "the command failed",
+            Status::Timeout => "the command timed out",
+            _ => "the command stopped",
+        }
+        .into())
+    };
+    let (media, refusal, note) = match detected {
+        Ok(media) => {
+            media.store(&Directory::open(&settings.directory)?, bytes)?;
+            let note = format!("attached: {}", media.label());
+            (Some(media), None, note)
+        }
+        Err(why) => {
+            let preview = if bytes.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "; it starts \"{}\"",
+                    bytes[..bytes.len().min(4096)].escape_ascii()
+                )
+            };
+            let note = format!("no file attached: {why}{preview}");
+            (None, success.then_some(why), note)
+        }
+    };
+    run.head.clear();
+    run.tail.clear();
+    run.total = 0;
+    run.lines = 0;
+    run.elapsed_ms = settings.clock.since_moment(started);
+    let started_ms = settings.clock.wall_ms().saturating_sub(run.elapsed_ms);
+    let (mut result, text) = run.report((None, call.timeout), number, Some(&note));
+    result.artifact = None;
+    result.started_ms = Some(started_ms);
+    if refusal.is_some() {
+        result.error = refusal;
+    }
+    Ok((result, text, media))
+}
+
+/// Checks all metadata before allocating encoded files, then reads each once.
+pub(super) fn urls(settings: &Settings, messages: &[Message]) -> Result<Urls> {
+    let mut urls = Urls::default();
+    let mut seen = HashSet::new();
+    let mut opened = Vec::new();
+    let mut encoded_size = 0u64;
+    let directory = Directory::open(&settings.directory)?;
+    for media in messages.iter().flat_map(|message| &message.files) {
+        let path = settings.directory.join(media.file());
+        if !settings.config.profile.media.contains(&media.kind) {
+            return Err(Error::new("UnsupportedMedia").with(Fact::Path(path.display().to_string())));
+        }
+        // Core Urls::take consumes its entry. Repeated hashes need a core fix,
+        // not a panic or a changed content hash in the host.
+        if !seen.insert(&media.sha256) {
+            return Err(Error::new("UnsupportedMedia")
+                .with(Fact::Path(path.display().to_string()))
+                .with(Fact::Detail(
+                    "while",
+                    "encoding a repeated media hash; repeat-safe Urls is not implemented".into(),
+                )));
+        }
+        let file = file::missing(directory.file(&media.file(), Open::Read))?.ok_or_else(|| {
+            Error::new("MissingMedia").with(Fact::Path(path.display().to_string()))
+        })?;
+        let size = file.metadata()?.len();
+        if size > FILE_LIMIT as u64 {
+            return Err(Error::new("FileLimit").with(Fact::Path(path.display().to_string())));
+        }
+        encoded_size =
+            encoded_size.saturating_add(size.max(media.bytes as u64).div_ceil(3) * 4 + 64);
+        if encoded_size > lh_wire::BODY_LIMIT as u64 {
+            return Err(Error::new("RequestLimit"));
+        }
+        opened.push((media, file, path));
+    }
+    for (media, file, path) in opened {
+        let bytes = file::read_all(file, FILE_LIMIT)?;
+        if bytes.len() != media.bytes || lh_core::digest::hex(&file::sha256(&bytes)) != media.sha256
+        {
+            return Err(Error::new("MediaChanged").with(Fact::Path(path.display().to_string())));
+        }
+        urls.insert(
+            media.sha256.clone(),
+            format!(
+                "data:{};base64,{}",
+                media.kind.mime(),
+                lh_core::base64::standard(&bytes)
+            ),
+        );
+    }
+    Ok(urls)
+}
+
+/// No removal hint: this client does not implement attachment edit or rewind.
+pub(super) fn summary<'a>(messages: impl Iterator<Item = &'a Message>) -> Option<String> {
+    let mut files = std::collections::HashMap::new();
+    for media in messages.flat_map(|message| &message.files) {
+        files.entry(&media.sha256).or_insert(media.bytes);
+    }
+    (!files.is_empty()).then(|| {
+        format!(
+            "the conversation holds {} file(s), {} bytes",
+            files.len(),
+            files.values().sum::<usize>()
+        )
+    })
+}
+
+pub(super) fn annotate(error: Error, summary: Option<&str>) -> Error {
+    let eligible = matches!(
+        error.name(),
+        "MissingMedia"
+            | "MediaChanged"
+            | "UnsupportedMedia"
+            | "FileLimit"
+            | "JsonLimit"
+            | "RequestLimit"
+            | "ContextTooLarge"
+    ) || (error.name() == "HttpStatus"
+        && error
+            .facts()
+            .iter()
+            .any(|fact| matches!(fact, Fact::Status(400 | 413 | 422))));
+    match summary.filter(|_| eligible) {
+        Some(summary) => error.with(Fact::Detail("files", summary.into())),
+        None => error,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lh_host::{clock::Clock, config::Config, mcp::Servers};
+    use serde_json::json;
+    use std::fs;
+
+    fn settings(path: &std::path::Path) -> Settings {
+        let config_path = path.join("config");
+        lh_testkit::write(
+            &config_path,
+            lh_testkit::config(json!({
+                "endpoint":"https://fixture.invalid/model", "model":"fixture", "media":["application/pdf"]
+            })),
+        );
+        let config = Config::load(&config_path, None).unwrap();
+        let clock = Clock::test(None);
+        Settings {
+            servers: Servers::configured(clock.clone(), &config),
+            config,
+            clock,
+            directory: path.into(),
+        }
+    }
+
+    fn message(media: Media) -> Message {
+        let mut message = Message::tool(
+            "file".into(),
+            ToolResult::new(Status::Exited),
+            String::new(),
+        );
+        message.files.push(media);
+        message
+    }
+
+    fn refused(settings: &Settings, messages: &[Message], expected: &str) {
+        let error = urls(settings, messages).err().expect("refused");
+        assert_eq!(error.name(), expected, "{}", error.report(false));
+    }
+
+    #[test]
+    fn view_limit_never_attaches_partial_bytes_and_bounds_the_preview() {
+        let tmp = lh_testkit::tempdir();
+        let settings = settings(tmp.path());
+        let call = ShellCall {
+            tool_call_id: "file".into(),
+            command: Some("fixture".into()),
+            shell: lh_core::argv::Argv::read("sh\n-c").unwrap(),
+            timeout: 1,
+            view: true,
+            load: None,
+            store: None,
+        };
+        let bytes = vec![b'x'; 5000];
+        // Exercise the same result boundary without allocating 384 MiB.
+        let run = Run::of((Status::Exited, None, None), &bytes, (4999, 0));
+        let (result, text, media) = attach(
+            &settings,
+            &call,
+            run,
+            &bytes[..4999],
+            settings.clock.moment(),
+            0,
+        )
+        .unwrap();
+        assert_eq!(result.error.as_deref(), Some("FileLimit"));
+        assert!(
+            text.starts_with("stopped: the file passed 384 MiB"),
+            "{text}"
+        );
+        assert!(text.contains("no file attached: the command stopped"));
+        assert!(text.len() < 4300);
+        assert!(media.is_none() && result.value.is_none() && result.artifact.is_none());
+    }
+
+    #[test]
+    fn each_build_verifies_bytes_and_does_not_cache_across_requests() {
+        let tmp = lh_testkit::tempdir();
+        let mut settings = settings(tmp.path());
+        let bytes = b"%PDF-1.7\nbody\n%%EOF";
+        let media = media::detect(bytes, &[lh_core::media::Kind::Pdf], "stdout").unwrap();
+        media
+            .store(&Directory::open(tmp.path()).unwrap(), bytes)
+            .unwrap();
+        let messages = [message(media.clone())];
+        let expected = format!(
+            "data:application/pdf;base64,{}",
+            lh_core::base64::standard(bytes)
+        );
+        assert_eq!(
+            urls(&settings, &messages).unwrap().take(&media.sha256),
+            expected
+        );
+        // Same length, different hash: no metadata-only or request-global cache.
+        fs::write(tmp.path().join(media.file()), b"%PDF-1.7\nBODY\n%%EOF").unwrap();
+        refused(&settings, &messages, "MediaChanged");
+        fs::remove_file(tmp.path().join(media.file())).unwrap();
+        refused(&settings, &messages, "MissingMedia");
+        settings.config.profile.media.clear();
+        refused(&settings, &messages, "UnsupportedMedia");
+    }
+
+    #[test]
+    fn preflight_bounds_individual_and_combined_files_before_reading() {
+        let tmp = lh_testkit::tempdir();
+        let settings = settings(tmp.path());
+        let mut media = media::detect(
+            b"%PDF-1.7\nbody\n%%EOF",
+            &[lh_core::media::Kind::Pdf],
+            "stdout",
+        )
+        .unwrap();
+        let path = tmp.path().join(media.file());
+        fs::File::create(&path)
+            .unwrap()
+            .set_len(FILE_LIMIT as u64 + 1)
+            .unwrap();
+        refused(&settings, &[message(media.clone())], "FileLimit");
+        fs::File::create(&path)
+            .unwrap()
+            .set_len(300 * 1024 * 1024)
+            .unwrap();
+        let first = message(media.clone());
+        media.sha256 = "a".repeat(64);
+        fs::File::create(tmp.path().join(media.file()))
+            .unwrap()
+            .set_len(300 * 1024 * 1024)
+            .unwrap();
+        refused(&settings, &[first, message(media)], "RequestLimit");
+    }
+
+    #[test]
+    fn repeated_hashes_are_refused_instead_of_panicking_in_core_urls_take() {
+        let tmp = lh_testkit::tempdir();
+        let settings = settings(tmp.path());
+        let bytes = b"%PDF-1.7\nbody\n%%EOF";
+        let media = media::detect(bytes, &[lh_core::media::Kind::Pdf], "stdout").unwrap();
+        media
+            .store(&Directory::open(tmp.path()).unwrap(), bytes)
+            .unwrap();
+        refused(
+            &settings,
+            &[message(media.clone()), message(media)],
+            "UnsupportedMedia",
+        );
+    }
+
+    #[test]
+    fn provider_overflow_reports_count_and_size_without_an_unimplemented_hint() {
+        let media = media::detect(
+            b"%PDF-1.7\nbody\n%%EOF",
+            &[lh_core::media::Kind::Pdf],
+            "stdout",
+        )
+        .unwrap();
+        let messages = [message(media)];
+        let summary = summary(messages.iter()).unwrap();
+        for status in [400, 413, 422] {
+            let report = annotate(
+                Error::new("HttpStatus").with(Fact::Status(status)),
+                Some(&summary),
+            )
+            .report(false);
+            assert!(
+                report.contains("the conversation holds 1 file(s), 19 bytes"),
+                "{report}"
+            );
+            assert!(!report.contains("Esc"));
+        }
+        assert!(
+            annotate(
+                Error::new("ContextTooLarge").with(Fact::Status(400)),
+                Some(&summary)
+            )
+            .report(false)
+            .contains(&summary)
+        );
+        assert_eq!(
+            annotate(Error::new("Unrelated"), Some(&summary)).report(false),
+            "Unrelated"
+        );
+    }
+}

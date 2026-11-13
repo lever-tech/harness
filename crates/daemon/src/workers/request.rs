@@ -4,7 +4,6 @@ use crate::actor::Handle;
 use lh_core::{
     conversation::Message,
     error::{Error, Fact, Result},
-    media::Urls,
 };
 use lh_host::{
     auth,
@@ -47,6 +46,8 @@ pub(super) fn start(
     let spawned = thread::Builder::new()
         .name("provider".into())
         .spawn(move || {
+            let summary =
+                super::media::summary(request.messages.iter().map(|message| message.as_ref()));
             let mut exchange = empty(Error::new("WorkerPanicked"));
             let result = catch_unwind(AssertUnwindSafe(|| {
                 perform(&settings, id, request, &flag, &reply, &mut exchange)
@@ -56,6 +57,9 @@ pub(super) fn start(
                 Err(_) => exchange.result = Err(Error::new("WorkerPanicked")),
                 Ok(Ok(())) => {}
             }
+            exchange.result = exchange
+                .result
+                .map_err(|error| super::media::annotate(error, summary.as_deref()));
             if cancel::check(&flag).is_err() {
                 exchange.result = Err(Error::new(Error::CANCELLED));
             }
@@ -134,13 +138,8 @@ fn perform(
     {
         messages.insert(0, request.frame.system());
     }
-    let encoded = body(
-        &request.frame,
-        &messages,
-        &mut Urls::default(),
-        &key,
-        file::sha256,
-    )?;
+    let mut urls = super::media::urls(settings, &messages)?;
+    let encoded = body(&request.frame, &messages, &mut urls, &key, file::sha256)?;
     evidence.sent = Sent {
         body_sha256: encoded.sha256,
         prefix: encoded.prefix,
