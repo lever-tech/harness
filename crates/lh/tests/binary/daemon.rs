@@ -648,3 +648,61 @@ fn a_foreign_version_with_a_torn_tail_is_refused_without_changing_bytes() {
     owner.stop(libc::SIGTERM);
     assert!(provider.finish().is_empty());
 }
+
+#[test]
+fn a_run_hangup_detaches_but_interrupt_and_terminate_cancel() {
+    for signal in [libc::SIGHUP, libc::SIGINT, libc::SIGTERM] {
+        let root = tempdir();
+        let (started, observed) = mpsc::channel();
+        let (release, waiting) = mpsc::channel();
+        let provider = Peer::serve(1, move |_, stream| {
+            started.send(()).unwrap();
+            if signal == libc::SIGHUP {
+                waiting.recv_timeout(HANG).unwrap();
+                stream.write_all(&response(&chat(None))).unwrap();
+            } else {
+                use std::io::Read;
+                stream.set_read_timeout(Some(HANG)).unwrap();
+                assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+            }
+        });
+        settings(root.path(), &provider);
+        let (mut owner, mut connection) = Owner::start(root.path());
+        let session = create(&mut connection, true, false);
+        let mut run = crate::lh(root.path());
+        run.args(["run", "--state-dir"])
+            .arg(&owner.state)
+            .args(["--session", &session, "--prompt", "signal this work"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = crate::forked(&mut run);
+        observed.recv_timeout(HANG).unwrap();
+
+        // SAFETY: the test owns this live, unreaped run process, not the daemon.
+        assert_eq!(unsafe { libc::kill(child.id() as _, signal) }, 0);
+        if signal == libc::SIGHUP {
+            assert_eq!(lh_testkit::exited(&mut child), Some(130));
+            release.send(()).unwrap();
+        }
+        let expected = if signal == libc::SIGHUP {
+            Outcome::Completed
+        } else {
+            Outcome::Cancelled
+        };
+        assert_eq!(done(&connection, &mut Mirror::new(8)), expected);
+        if signal != libc::SIGHUP {
+            assert_eq!(lh_testkit::exited(&mut child), Some(130));
+        }
+        let directory = Directory::open(&owner.state.join("sessions").join(session)).unwrap();
+        let records = lh_daemon::log::read(&directory).unwrap();
+        assert!(
+            !records
+                .iter()
+                .any(|record| matches!(record, Record::Withdrawn { .. }))
+        );
+        assert!(owner.alive());
+        drop(connection);
+        owner.stop(libc::SIGTERM);
+        assert_eq!(provider.finish().len(), 1);
+    }
+}
