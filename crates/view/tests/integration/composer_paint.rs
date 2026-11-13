@@ -13,8 +13,8 @@ fn words(frame: &Painted) -> Vec<String> {
 /// Wide and narrow frame snapshots include the border, body, padding and cursor translation.
 #[test]
 fn snapshots_at_two_widths() {
-    let left = Line::new(Style::Accent, "session name");
-    let right = Line::new(Style::Name, "14:32");
+    let left = Line::new(Style::Ask, "session name");
+    let right = Line::new(Style::Notice, "14:32");
     let mut editor = Composer::new();
     editor.set("hello 世界\nnext".into()).unwrap();
     let wide = paint(&editor.lay(40, 3), 40, 3, &left, &right);
@@ -31,10 +31,10 @@ fn snapshots_at_two_widths() {
     let narrow = paint(&editor.lay(12, 3), 12, 3, &left, &right);
     assert_eq!(words(&narrow), ["sessi…─14:32", "hello 世界", "next", ""]);
     assert_eq!(narrow.cursor, Some((2, 4)));
-    assert_eq!(narrow.lines[0].0[0], (Style::Accent, "sessi".into()));
+    assert_eq!(narrow.lines[0].0[0], (Style::Ask, "sessi".into()));
     assert_eq!(
         narrow.lines[0].0.last().unwrap(),
-        &(Style::Name, "14:32".into())
+        &(Style::Notice, "14:32".into())
     );
 }
 
@@ -42,8 +42,8 @@ fn snapshots_at_two_widths() {
 #[test]
 fn badge_priority_and_clusters() {
     let mut editor = Composer::new();
-    let left = Line::new(Style::Bold, "世界e\u{301} abc");
-    let right = Line::new(Style::Accent, "R");
+    let left = Line::new(Style::Strong, "世界e\u{301} abc");
+    let right = Line::new(Style::Ask, "R");
     let frame = paint(&editor.lay(7, 1), 7, 1, &left, &right);
     assert_eq!(words(&frame), ["世界…─R", ""]);
     assert_eq!(frame.cursor, Some((1, 0)));
@@ -53,7 +53,7 @@ fn badge_priority_and_clusters() {
         2,
         1,
         &left,
-        &Line::new(Style::Name, "right"),
+        &Line::new(Style::Notice, "right"),
     );
     assert_eq!(frame.lines[0].text(), "ri");
     let frame = paint(&editor.lay(1, 1), 1, 1, &left, &Line(Vec::new()));
@@ -82,8 +82,8 @@ fn empty_and_zero_geometry() {
 fn scrolled_cursor_and_width_bounds() {
     let mut editor = Composer::new();
     editor.set("one\ntwo\nthree\nfour".into()).unwrap();
-    let left = Line::new(Style::Accent, "👩\u{200d}💻 session");
-    let right = Line::new(Style::Secondary, "世界");
+    let left = Line::new(Style::Ask, "👩\u{200d}💻 session");
+    let right = Line::new(Style::Muted, "世界");
     let laid = editor.lay(12, 2);
     assert_eq!(laid.scroll, 2);
     let frame = paint(&laid, 12, 2, &left, &right);

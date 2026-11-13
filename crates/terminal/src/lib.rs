@@ -2,7 +2,6 @@
 #![deny(unreachable_pub, clippy::pub_use)]
 
 mod base64;
-mod color;
 mod decoder;
 mod painter;
 mod palette;
@@ -12,8 +11,9 @@ use decoder::Decoder;
 use lh_core::error::{Error, Result};
 use lh_front::Line;
 use lh_front::keys::{Key, Mouse};
+use lh_front::theme::Theme;
 use painter::Frame;
-use palette::{Drawn, Env};
+use palette::Env;
 use signals::Signals;
 use std::{
     ffi::{CStr, OsStr},
@@ -67,7 +67,7 @@ pub struct Terminal {
     frame: Option<Frame>,
     /// The last title written during this entry into the terminal.
     title: Option<String>,
-    colors: Drawn,
+    theme: Theme,
     signals: Option<Signals>,
 }
 
@@ -123,7 +123,7 @@ impl Terminal {
             escape_at: None,
             frame: None,
             title: None,
-            colors: Env::from_env().colors(&crate::color::Colors::default(), ""),
+            theme: Env::from_env().theme(&Theme::default()),
             signals,
         };
         terminal.raw()?;
@@ -235,13 +235,18 @@ impl Terminal {
         }
     }
 
+    /// Draws from here on in `theme`, as far as this terminal can show it.
+    pub fn dress(&mut self, theme: &Theme) {
+        self.theme = Env::from_env().theme(theme);
+    }
+
     /// Paints rows top-to-bottom in one synchronized update, diffing the last flush.
     /// Rejects a row above min(16 * width, 16384) source characters, never silently truncating it.
     pub fn paint(&mut self, lines: &[Line], caret: Option<(u16, u16)>) -> Result<()> {
         if !self.active {
             return Err(Error::new("TerminalClosed"));
         }
-        let frame = Frame::new(self.size, lines, caret, &self.colors)?;
+        let frame = Frame::new(self.size, lines, caret, &self.theme)?;
         let bytes = frame.diff(self.frame.as_ref());
         if let Err(error) = self.write(&bytes) {
             self.frame = None;

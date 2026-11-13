@@ -112,6 +112,9 @@ pub fn check(
     } else {
         record(Error::new("MissingProfile"));
     }
+    if let Err(error) = crate::theme::theme(tree) {
+        record(error);
+    }
     if tree.find("default")?.is_some()
         && let Err(error) = read::select(tree, None)
     {

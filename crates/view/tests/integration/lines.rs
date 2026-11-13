@@ -44,12 +44,12 @@ fn user_and_answer() {
         prompt
             .iter()
             .flat_map(|line| &line.0)
-            .all(|(style, _)| *style == Style::User)
+            .all(|(style, _)| *style == Style::Prompt)
     );
 
     let answer = lines.head(&node(2, Part::Text), 40);
     assert_eq!(words(answer.clone()), ["bold and code", "", "- item"]);
-    assert!(answer[0].0.contains(&(Style::Bold, "bold".into())));
+    assert!(answer[0].0.contains(&(Style::Strong, "bold".into())));
     assert!(answer[0].0.contains(&(Style::Code, "code".into())));
 }
 
@@ -70,7 +70,7 @@ fn thought() {
     assert!(
         body.iter()
             .flat_map(|line| &line.0)
-            .all(|(style, _)| *style == Style::Secondary)
+            .all(|(style, _)| *style == Style::Muted)
     );
 }
 
@@ -506,13 +506,13 @@ fn session_screen() {
             "",
         ]
     );
-    assert_eq!(screen[5].0.last().unwrap().0, Style::Bold);
-    assert_eq!(screen[7].0[0], (Style::Secondary, "▾ ".into()));
+    assert_eq!(screen[5].0.last().unwrap().0, Style::Strong);
+    assert_eq!(screen[7].0[0], (Style::Chrome, "▾ ".into()));
     assert!(screen[7..10].iter().all(|line| {
         line.0
             .iter()
             .skip(1)
-            .all(|(style, _)| *style == Style::Badge)
+            .all(|(style, _)| *style == Style::Selection)
     }));
 
     outline.lay(&blocks, &lines, 40, 3);

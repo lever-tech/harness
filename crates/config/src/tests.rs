@@ -423,3 +423,5 @@ fn effort_allowlist_bounds_the_picker_and_overrides() {
 
 #[path = "tests/closed.rs"]
 mod closed;
+#[path = "tests/theme.rs"]
+mod theme;

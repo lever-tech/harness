@@ -2,7 +2,7 @@
 use crate::outline::{Glyph, Outline, Part};
 use lh_front::{Line, line::Style};
 
-/// Add secondary gutters, mark cursor text with Badge, and pad to exactly height.
+/// Add the gutters, mark the block under the cursor as the selection, and pad to exactly height.
 pub fn paint<K: Copy + Ord>(outline: &Outline<K, Line>, height: usize) -> Vec<Line> {
     let cursor = outline.cursor();
     let mut lines = Vec::with_capacity(height);
@@ -20,12 +20,12 @@ pub fn paint<K: Copy + Ord>(outline: &Outline<K, Line>, height: usize) -> Vec<Li
         let glyph_width = if glyph.is_empty() { 0 } else { 2 };
         let indent = row.gutter().saturating_sub(glyph_width);
         let gutter = format!("{}{glyph}", " ".repeat(indent));
-        let mut line = Line::new(Style::Secondary, &gutter);
+        let mut line = Line::new(Style::Chrome, &gutter);
 
         if let Some(content) = row.line() {
             let selected = cursor == Some(row.key) && row.part != Part::Gap;
             line.0.extend(content.0.iter().map(|(style, text)| {
-                let style = if selected { Style::Badge } else { *style };
+                let style = if selected { Style::Selection } else { *style };
                 (style, text.clone())
             }));
         }

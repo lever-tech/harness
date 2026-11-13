@@ -86,6 +86,32 @@ fields!(MOUNT {
     model: "read | none" => "Model access; default read.",
 });
 
+fields!(THEME {
+    text: "LOOK" => "What the model says; its colors are those of every role that names none.",
+    prompt: "LOOK" => "What you wrote: a prompt in the history, the draft.",
+    muted: "LOOK" => "Output, facts, times, hints.",
+    chrome: "LOOK" => "Tree marks, borders, rules.",
+    heading: "LOOK" => "A Markdown heading.",
+    marker: "LOOK" => "The mark that opens a list item.",
+    code: "LOOK" => "Inline code.",
+    link: "LOOK" => "A link.",
+    strong: "LOOK" => "Strong emphasis.",
+    emphasis: "LOOK" => "Emphasis.",
+    ask: "LOOK" => "What waits for your answer.",
+    notice: "LOOK" => "What the client tells you in passing.",
+    fault: "LOOK" => "What went wrong.",
+    selection: "LOOK" => "The block or menu row under the cursor.",
+});
+fields!(LOOK {
+    fg: "COLOR" => "The color of the text.",
+    bg: "COLOR" => "The color behind it.",
+    bold: "boolean" => "Default false.",
+    dim: "boolean" => "Default false.",
+    italic: "boolean" => "Default false.",
+    underline: "boolean" => "Default false.",
+    reverse: "boolean" => "The two colors swapped; default false.",
+});
+
 pub(crate) const RECORDS: &[(&str, &[Field])] = &[
     ("Profile", PROFILE),
     ("Model", MODEL),
@@ -95,6 +121,8 @@ pub(crate) const RECORDS: &[(&str, &[Field])] = &[
     ("Tool descriptions", TOOLS),
     ("MCP selection", SELECTION),
     ("Mount", MOUNT),
+    ("Theme", THEME),
+    ("Look", LOOK),
 ];
 
 pub(crate) struct Record<'a> {

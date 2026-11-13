@@ -14,5 +14,6 @@ pub mod settings;
 pub mod show;
 #[cfg(test)]
 mod tests;
+pub mod theme;
 pub mod tree;
 mod typed;

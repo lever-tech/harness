@@ -8,7 +8,7 @@ fn blocks_of(text: &str) -> Vec<Row> {
     let mut blocks = Blocks::default();
     let mut rows = Vec::new();
     for line in text.split('\n') {
-        rows.extend(blocks.push(line, Style::Plain).unwrap());
+        rows.extend(blocks.push(line, Style::Text).unwrap());
     }
     rows.extend(blocks.flush());
     rows
@@ -25,15 +25,15 @@ fn all_at(text: &str, width: usize) -> Vec<Line> {
             let line = match row.kind {
                 RowKind::List { depth, marker, .. } => {
                     let mut line = Line::raw(
-                        Style::Accent,
+                        Style::Marker,
                         format!("{}{marker}", "  ".repeat(usize::from(depth))),
                     );
-                    line = line.and(Style::Plain, " ".into());
+                    line = line.and(Style::Text, " ".into());
                     line.0.extend(row.line.0);
                     line
                 }
                 RowKind::Quote => {
-                    let mut line = Line::raw(Style::Secondary, "  ".into());
+                    let mut line = Line::raw(Style::Muted, "  ".into());
                     line.0.extend(row.line.0);
                     line
                 }
@@ -85,52 +85,52 @@ fn inline_markup_styles_its_text_and_drops_its_markers() {
         (
             "a **bold** *italic* `code` end",
             &[
-                (S::Plain, "a "),
-                (S::Bold, "bold"),
-                (S::Plain, " "),
-                (S::Italic, "italic"),
-                (S::Plain, " "),
+                (S::Text, "a "),
+                (S::Strong, "bold"),
+                (S::Text, " "),
+                (S::Emphasis, "italic"),
+                (S::Text, " "),
                 (S::Code, "code"),
-                (S::Plain, " end"),
+                (S::Text, " end"),
             ],
         ),
         (
             "__bold__ _italic_",
-            &[(S::Bold, "bold"), (S::Plain, " "), (S::Italic, "italic")],
+            &[(S::Strong, "bold"), (S::Text, " "), (S::Emphasis, "italic")],
         ),
-        ("***both***", &[(S::BoldItalic, "both")]),
+        ("***both***", &[(S::StrongEmphasis, "both")]),
         (
             "**bold _italic_ inside**",
             &[
-                (S::Bold, "bold "),
-                (S::BoldItalic, "italic"),
-                (S::Bold, " inside"),
+                (S::Strong, "bold "),
+                (S::StrongEmphasis, "italic"),
+                (S::Strong, " inside"),
             ],
         ),
         (
             "_italic **bold** inside_",
             &[
-                (S::Italic, "italic "),
-                (S::BoldItalic, "bold"),
-                (S::Italic, " inside"),
+                (S::Emphasis, "italic "),
+                (S::StrongEmphasis, "bold"),
+                (S::Emphasis, " inside"),
             ],
         ),
-        ("**a __b__ c**", &[(S::Bold, "a b c")]),
-        ("\\*not italic\\*", &[(S::Plain, "*not italic*")]),
-        ("a \\\\ b", &[(S::Plain, "a \\ b")]),
-        ("\\`not code\\`", &[(S::Plain, "`not code`")]),
-        ("\\d and \\n", &[(S::Plain, "\\d and \\n")]),
-        ("## Notes", &[(S::Accent, "## Notes")]),
-        ("## a **b**", &[(S::Accent, "## a "), (S::Bold, "b")]),
-        ("#notes", &[(S::Plain, "#notes")]),
-        ("####### seven", &[(S::Plain, "####### seven")]),
+        ("**a __b__ c**", &[(S::Strong, "a b c")]),
+        ("\\*not italic\\*", &[(S::Text, "*not italic*")]),
+        ("a \\\\ b", &[(S::Text, "a \\ b")]),
+        ("\\`not code\\`", &[(S::Text, "`not code`")]),
+        ("\\d and \\n", &[(S::Text, "\\d and \\n")]),
+        ("## Notes", &[(S::Heading, "## Notes")]),
+        ("## a **b**", &[(S::Heading, "## a "), (S::Strong, "b")]),
+        ("#notes", &[(S::Text, "#notes")]),
+        ("####### seven", &[(S::Text, "####### seven")]),
         ("``a `tick` inside``", &[(S::Code, "a `tick` inside")]),
         ("`` spaced ``", &[(S::Code, "spaced")]),
         ("`a`", &[(S::Code, "a")]),
         (
             "[the spec](https://spec.commonmark.org)",
             &[
-                (S::Plain, "the spec"),
+                (S::Text, "the spec"),
                 (S::Link, " (https://spec.commonmark.org)"),
             ],
         ),
@@ -138,7 +138,7 @@ fn inline_markup_styles_its_text_and_drops_its_markers() {
             "<https://commonmark.org>",
             &[(S::Link, "https://commonmark.org")],
         ),
-        ("**[a](u)**", &[(S::Bold, "a"), (S::Link, " (u)")]),
+        ("**[a](u)**", &[(S::Strong, "a"), (S::Link, " (u)")]),
     ];
     for (source, expected) in cases {
         assert_eq!(spans(source), owned(expected), "{source}");
@@ -189,24 +189,24 @@ fn rendered_text_is_the_source_without_its_markers_and_nothing_added() {
 #[test]
 fn link_ranges_count_literal_utf8_through_nesting_escapes_code_and_autolinks() {
     // The range covers the label alone: a page drops what no range covers.
-    let (line, links) = spans_with("[the spec](https://spec.commonmark.org)", Style::Plain);
+    let (line, links) = spans_with("[the spec](https://spec.commonmark.org)", Style::Text);
     assert_eq!(links, [link(0, 8, "https://spec.commonmark.org")]);
     assert_eq!(line.text(), "the spec (https://spec.commonmark.org)");
     let source = r"é **[中 _x_](u)** \* `😀` <https://例.test> [\*é `中` **x**](v)";
-    let (line, links) = spans_with(source, Style::Plain);
+    let (line, links) = spans_with(source, Style::Text);
     let expected = [
-        (S::Plain, "é "),
-        (S::Bold, "中 "),
-        (S::BoldItalic, "x"),
+        (S::Text, "é "),
+        (S::Strong, "中 "),
+        (S::StrongEmphasis, "x"),
         (S::Link, " (u)"),
-        (S::Plain, " * "),
+        (S::Text, " * "),
         (S::Code, "😀"),
-        (S::Plain, " "),
+        (S::Text, " "),
         (S::Link, "https://例.test"),
-        (S::Plain, " *é "),
+        (S::Text, " *é "),
         (S::Code, "中"),
-        (S::Plain, " "),
-        (S::Bold, "x"),
+        (S::Text, " "),
+        (S::Strong, "x"),
         (S::Link, " (v)"),
     ];
     assert_eq!(line.0, owned(&expected));
@@ -229,7 +229,7 @@ fn lawful_many_links_use_constant_time_length_accounting_and_literal_offsets() {
         let source = raw.repeat(LINKS);
         assert_eq!(source.len(), 60_000);
         assert!(source.len() <= RAW_BYTES);
-        let output = InlineOutput::parse(&source, Style::Plain);
+        let output = InlineOutput::parse(&source, Style::Text);
         assert_eq!(output.line.text(), rendered.repeat(LINKS));
         assert_eq!(output.bytes, stride * LINKS);
         // Counts the actual O(1) length updates and offset reads. It does
@@ -243,7 +243,7 @@ fn lawful_many_links_use_constant_time_length_accounting_and_literal_offsets() {
         if raw == "[a](u)" {
             assert_eq!(output.line.0.len(), 2 * LINKS);
             for pair in output.line.0.as_chunks::<2>().0 {
-                assert_eq!(pair[..], owned(&[(S::Plain, "a"), (S::Link, " (u)")]));
+                assert_eq!(pair[..], owned(&[(S::Text, "a"), (S::Link, " (u)")]));
             }
         } else {
             assert_eq!(output.line.0, [(Style::Link, "ab:u".repeat(LINKS))]);
@@ -254,53 +254,53 @@ fn lawful_many_links_use_constant_time_length_accounting_and_literal_offsets() {
 #[test]
 fn a_fence_keeps_its_rows_and_its_tag_one_to_one() {
     let mut blocks = Blocks::default();
-    let open = blocks.push("```json", Style::Plain).unwrap();
+    let open = blocks.push("```json", Style::Text).unwrap();
     assert_eq!(open.len(), 1);
     assert_eq!(open[0].kind, RowKind::FenceOpen { lang: 3..7 });
     assert_eq!(
         open[0].line,
-        Line::raw(Style::Secondary, "```".into()).and(Style::Plain, "json".into())
+        Line::raw(Style::Muted, "```".into()).and(Style::Text, "json".into())
     );
-    let body = blocks.push("let x = **raw**; `y`", Style::Plain).unwrap();
+    let body = blocks.push("let x = **raw**; `y`", Style::Text).unwrap();
     assert_eq!(body[0].kind, RowKind::FenceBody);
     assert_eq!(
         body[0].line,
-        Line::raw(Style::Plain, "let x = **raw**; `y`".into())
+        Line::raw(Style::Text, "let x = **raw**; `y`".into())
     );
-    let close = blocks.push("```", Style::Plain).unwrap();
+    let close = blocks.push("```", Style::Text).unwrap();
     assert_eq!(close[0].kind, RowKind::FenceClose);
-    assert_eq!(close[0].line, Line::raw(Style::Secondary, "```".into()));
+    assert_eq!(close[0].line, Line::raw(Style::Muted, "```".into()));
     assert!(blocks.pending().is_none());
-    assert_eq!(blocks.push("plain **text**", Style::Plain).unwrap(), []);
+    assert_eq!(blocks.push("plain **text**", Style::Text).unwrap(), []);
     let held = blocks.flush();
     assert_eq!(held[0].kind, RowKind::Paragraph);
     assert_eq!(
         held[0].line,
-        Line::raw(Style::Plain, "plain ".into()).and(Style::Bold, "text".into())
+        Line::raw(Style::Text, "plain ".into()).and(Style::Strong, "text".into())
     );
 }
 
 #[test]
 fn a_fence_left_open_ends_with_the_text_block() {
     let mut blocks = Blocks::default();
-    blocks.push("```", Style::Plain).unwrap();
-    blocks.push("still code", Style::Plain).unwrap();
+    blocks.push("```", Style::Text).unwrap();
+    blocks.push("still code", Style::Text).unwrap();
     assert!(blocks.flush().is_empty(), "nothing is added for a fence");
-    let pushed = blocks.push("plain", Style::Plain).unwrap();
+    let pushed = blocks.push("plain", Style::Text).unwrap();
     assert_eq!(pushed, [], "text waits for the row that would head it");
     let held = blocks.flush();
-    assert_eq!(held[0].line, Line::raw(Style::Plain, "plain".into()));
+    assert_eq!(held[0].line, Line::raw(Style::Text, "plain".into()));
 }
 
 #[test]
 fn bullets_and_quotes_keep_their_markers_and_indent() {
     let line = rendered("- one **two**");
     assert_eq!(line.text(), "- one two");
-    assert_eq!(line.0[0], (Style::Accent, "-".into()));
-    assert!(line.0.contains(&(Style::Bold, "two".into())));
+    assert_eq!(line.0[0], (Style::Marker, "-".into()));
+    assert!(line.0.contains(&(Style::Strong, "two".into())));
     assert_eq!(rendered("- `a`").0[2], (Style::Code, "a".into()));
     let quote = rendered("> a").0;
-    assert!(quote.iter().all(|(style, _)| *style == Style::Secondary));
+    assert!(quote.iter().all(|(style, _)| *style == Style::Muted));
     for (source, text) in [
         ("  - two", "  - two"),
         ("   - three", "  - three"),
@@ -347,7 +347,7 @@ fn a_heading_links_range_counts_the_hashes_it_keeps() {
 fn an_underline_turns_the_row_above_it_into_a_heading() {
     assert_eq!(
         all("Title\n==="),
-        [Line::raw(Style::Accent, "Title".into())]
+        [Line::raw(Style::Heading, "Title".into())]
     );
     assert_eq!(texts(&all("Sub\n---")), ["Sub"]);
     assert_eq!(texts(&all("one\ntwo\n===")), ["one", "two"]);
@@ -369,7 +369,7 @@ fn a_table_consumes_the_delimiter_and_preserves_cells_and_header_styles() {
             cells.iter().map(|c| c.line.text()).collect::<Vec<_>>(),
             expected
         );
-        let style = if *header { Style::Bold } else { Style::Plain };
+        let style = if *header { Style::Strong } else { Style::Text };
         assert!(
             cells
                 .iter()
@@ -389,8 +389,8 @@ fn an_indented_row_is_code_only_after_a_blank_row() {
     assert_eq!(
         all("text\n\n    **raw**"),
         [
-            Line::raw(Style::Plain, "text".into()),
-            Line::raw(Style::Secondary, "    **raw**".into()),
+            Line::raw(Style::Text, "text".into()),
+            Line::raw(Style::Muted, "    **raw**".into()),
         ]
     );
     // After a list item the indented row still belongs to the item, so it
@@ -403,15 +403,15 @@ fn an_indented_row_is_code_only_after_a_blank_row() {
 fn a_giant_first_cell_keeps_raw_lookahead_then_streams_the_header_and_body() {
     let raw = format!("|{}|", "\u{1b}".repeat(RAW_BYTES - 32));
     let mut blocks = Blocks::default();
-    assert!(blocks.push(&raw, Style::Plain).unwrap().is_empty());
+    assert!(blocks.push(&raw, Style::Text).unwrap().is_empty());
     assert!(blocks.retained_bytes() <= RAW_BYTES);
-    let header = blocks.push("|---|", Style::Plain).unwrap();
+    let header = blocks.push("|---|", Style::Text).unwrap();
     assert_eq!(header.len(), 1);
     assert!(matches!(&header[0].kind, RowKind::Table { header: true, cells } if cells.len() == 1));
     let retained = blocks.retained_bytes();
     assert_eq!(retained, 0, "no whole rendered giant cell at rest");
     for _ in 0..300 {
-        let rows = blocks.push("|literal cell|", Style::Plain).unwrap();
+        let rows = blocks.push("|literal cell|", Style::Text).unwrap();
         assert_eq!(
             rows.len(),
             1,
@@ -425,9 +425,9 @@ fn a_giant_first_cell_keeps_raw_lookahead_then_streams_the_header_and_body() {
 #[test]
 fn parser_refuses_invalid_oversize_before_changing_accepted_raw_lookahead() {
     let mut blocks = Blocks::default();
-    blocks.push("**accepted**", Style::Plain).unwrap();
+    blocks.push("**accepted**", Style::Text).unwrap();
     let retained = blocks.retained_bytes();
-    let refused = blocks.push(&"x".repeat(RAW_BYTES + 1), Style::Plain);
+    let refused = blocks.push(&"x".repeat(RAW_BYTES + 1), Style::Text);
     assert_eq!(refused.unwrap_err().name(), "ProjectionLimit");
     assert_eq!(blocks.retained_bytes(), retained);
     assert_eq!(blocks.flush()[0].text(), "accepted");

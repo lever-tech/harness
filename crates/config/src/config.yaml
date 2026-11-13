@@ -6,7 +6,7 @@
 # names a model, and a model names its provider. A name is a path in this
 # file: models/claude is the key `claude` under `models`. The keys
 # `providers`, `models` and `servers` are yours to name and arrange; only
-# `default`, `profiles` and `inputs` belong to lh.
+# `default`, `profiles`, `theme` and `inputs` belong to lh.
 default: claude
 providers:
   anthropic:
@@ -58,3 +58,23 @@ profiles:
 # fields once, anchor a map and take its fields with `<<`:
 #   base: &base {rules: [instructions.md], policy: {shell: {'rm .*': ask}}}
 #   profiles: {claude: {<<: *base, model: models/claude}}
+# How the terminal client looks: a look per role. A look is a color, or
+# {fg, bg, bold, dim, italic, underline, reverse}; a color is `default`, a
+# name (red, bright-blue), a palette index 0 to 255, or '#rrggbb'. Remove a
+# role, or all of `theme`, and your terminal's own colors are used; remove
+# `bg` from `text` to keep your terminal's background.
+theme:
+  text: {fg: '#d5d1c8', bg: '#15161b'}
+  prompt: {fg: '#f1eee6', bg: '#22242d'}
+  muted: '#817f7a'
+  chrome: '#4b4e5c'
+  heading: {fg: '#f1eee6', bold: true}
+  marker: '#817f7a'
+  code: '#9ccbbd'
+  link: {fg: '#8fb4e0', underline: true}
+  strong: {bold: true}
+  emphasis: {italic: true}
+  ask: {fg: '#f0b866', bold: true}
+  notice: '#f0b866'
+  fault: '#ec8573'
+  selection: {bg: '#2b2e3a'}

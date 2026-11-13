@@ -90,6 +90,14 @@ impl Config {
         settings::Config::offered(&tree(&path)?)
     }
 
+    /// How the file at `path` says a client looks.
+    pub fn theme(path: &Path) -> Result<lh_front::theme::Theme> {
+        let path = absolute(path)?;
+        let theme = tree(&path).and_then(|tree| lh_config::theme::theme(&tree));
+
+        theme.map_err(|error| root_place(error, &path))
+    }
+
     /// Read all listed and reachable profiles and prompts, aggregating failures.
     /// Loading and checking never run a shell, key command or server.
     pub fn check(path: &Path) -> Result<lh_config::check::Check> {

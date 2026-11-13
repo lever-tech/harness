@@ -98,6 +98,7 @@ name = "lh-config"
 version = "0.0.0"
 dependencies = [
  "lh-core",
+ "lh-front",
  "lh-wire",
  "lh-yaml",
  "serde",
@@ -146,6 +147,7 @@ dependencies = [
  "httparse",
  "lh-config",
  "lh-core",
+ "lh-front",
  "lh-testkit",
  "lh-wire",
  "libc",

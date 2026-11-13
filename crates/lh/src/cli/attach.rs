@@ -7,7 +7,11 @@
 use super::{Invocation, config_path};
 use lh_core::error::{Error, Fact, Result};
 use lh_daemon::client::{self, Connection, Launch};
-use lh_host::{clock::Clock, config};
+use lh_front::theme::Theme;
+use lh_host::{
+    clock::Clock,
+    config::{self, Config},
+};
 use lh_session::protocol::{Down, Up};
 use lh_terminal::{Input, Terminal};
 use lh_view::{
@@ -29,17 +33,19 @@ const CREATE: u64 = 0;
 pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u8> {
     // Refuse before starting a daemon or making a session for nobody.
     require_tty()?;
+    let theme = theme(invocation)?;
     let mut connection = connect(invocation)?;
     let session = match invocation.get("session") {
         Some(id) => known(&mut connection, id)?,
         None => create(&mut connection, invocation)?,
     };
 
-    open(invocation, connection, session)
+    open(invocation, connection, session, &theme)
 }
 
 /// Opens the first session that needs the person, without creating one.
 pub(super) fn next(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
+    let theme = theme(invocation)?;
     let mut connection = connect(invocation)?;
     let briefs = super::resolve::watch(&mut connection)?;
     let chosen = lh_session::roster::list(&briefs, None)
@@ -47,12 +53,23 @@ pub(super) fn next(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u
         .find(|(_, brief)| brief.attention() < lh_session::roster::Attention::Running);
 
     match chosen {
-        Some((_, brief)) => open(invocation, connection, brief.id.clone()),
+        Some((_, brief)) => open(invocation, connection, brief.id.clone(), &theme),
         None => {
             writeln!(out, "no session needs you")?;
             out.flush()?;
             Ok(0)
         }
+    }
+}
+
+/// How this client looks, read before anything is started for it: a theme
+/// that cannot be read is said while the screen is still the shell's. With
+/// no file there is no theme to read, and what is missing is the owner's
+/// to say.
+fn theme(invocation: &Invocation<'_>) -> Result<Theme> {
+    match Config::theme(&config_path(invocation)?) {
+        Err(error) if error.name() == Error::FILE_NOT_FOUND => Ok(Theme::default()),
+        read => read,
     }
 }
 
@@ -86,9 +103,15 @@ fn require_tty() -> Result<()> {
 }
 
 /// Opens one chosen session using the shared terminal loop.
-fn open(invocation: &Invocation<'_>, connection: Connection, session: String) -> Result<u8> {
+fn open(
+    invocation: &Invocation<'_>,
+    connection: Connection,
+    session: String,
+    theme: &Theme,
+) -> Result<u8> {
     require_tty()?;
     let mut terminal = Terminal::enter()?;
+    terminal.dress(theme);
     let (width, height) = terminal.size();
     let env = Env {
         utc_offset_seconds: utc_offset(),

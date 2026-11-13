@@ -1,29 +1,10 @@
-//! The colors the terminal draws: the config's, as this terminal shows them.
-//! NO_COLOR makes them all the terminal's own. Without truecolor, each
-//! `#rrggbb` becomes its nearest 256-color entry.
-use crate::color::{Color, Colors};
+//! A theme as this terminal can show it. NO_COLOR takes every color away;
+//! without truecolor, each `#rrggbb` becomes its nearest 256-color entry.
+use lh_front::{
+    line::Style,
+    theme::{Color, Look, Theme},
+};
 use std::ffi::OsStr;
-
-/// One frame's colors: the config's as this terminal shows them, with the session's accent picked
-/// from its pool.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Drawn {
-    pub(crate) background: Color,
-    pub(crate) foreground: Color,
-    pub(crate) secondary: Color,
-    pub(crate) accent: Color,
-}
-impl Default for Drawn {
-    fn default() -> Self {
-        let colors = Colors::default();
-        Self {
-            background: colors.background,
-            foreground: colors.foreground,
-            secondary: colors.secondary,
-            accent: (colors.accent.pool().first().copied()).unwrap_or(Color::Default),
-        }
-    }
-}
 
 /// Holds what the environment asks of colors, read as the UI starts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,29 +25,33 @@ impl Env {
             std::env::var_os("COLORTERM").as_deref(),
         )
     }
-    /// Draws `colors` as the terminal shows them, with the accent `seed` picks from the pool: a
-    /// session picks once and keeps it.
-    pub(crate) fn colors(self, colors: &Colors, seed: &str) -> Drawn {
-        let accent = colors.accent.pick(seed);
-        if self.no_color {
-            let none = Color::Default;
-            return Drawn {
-                background: none,
-                foreground: none,
-                secondary: none,
-                accent: none,
-            };
-        }
-        let map = |color| match color {
+
+    /// The theme as this terminal shows it. Without colors a role keeps its
+    /// attributes, and one a background of its own set apart is reversed.
+    pub(crate) fn theme(self, theme: &Theme) -> Theme {
+        let shown = |color| match color {
             Color::Rgb(r, g, b) if !self.truecolor => Color::Index(nearest([r, g, b])),
             color => color,
         };
-        Drawn {
-            background: map(colors.background),
-            foreground: map(colors.foreground),
-            secondary: map(colors.secondary),
-            accent: map(accent),
-        }
+
+        theme.map(|style, look| {
+            if self.no_color {
+                let apart = style != Style::Text && look.bg.is_some();
+
+                return Look {
+                    fg: None,
+                    bg: None,
+                    reverse: look.reverse || apart,
+                    ..look
+                };
+            }
+
+            Look {
+                fg: look.fg.map(shown),
+                bg: look.bg.map(shown),
+                ..look
+            }
+        })
     }
 }
 
@@ -110,153 +95,94 @@ mod tests {
     fn env(no_color: Option<&str>, colorterm: Option<&str>) -> Env {
         Env::new(no_color.map(OsStr::new), colorterm.map(OsStr::new))
     }
+
     fn rgb(hex: u32) -> Color {
         Color::Rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
     }
-    fn all(color: Color) -> Drawn {
-        Drawn {
-            background: color,
-            foreground: color,
-            secondary: color,
-            accent: color,
-        }
+
+    /// A theme whose text is `fg` on `bg`.
+    fn text(fg: Color, bg: Color) -> Theme {
+        let mut theme = Theme::default();
+        let look = Look {
+            fg: Some(fg),
+            bg: Some(bg),
+            ..Look::default()
+        };
+        theme.set(Style::Text, look);
+        theme
     }
-    /// A config of one color four times over, its accent pool a single entry, so the tests read the
-    /// mapping and not the pick.
-    fn every(color: Color) -> Colors {
-        Colors {
-            background: color,
-            foreground: color,
-            secondary: color,
-            accent: color.into(),
-        }
-    }
-    /// A config whose accent pool is one color, so the tests read the mapping and not the pick.
-    fn one(color: Color) -> Colors {
-        Colors {
-            accent: color.into(),
-            ..Colors::default()
-        }
+
+    /// The colors text is drawn with.
+    fn drawn(theme: &Theme) -> (Color, Color) {
+        let look = theme.look(Style::Text);
+
+        (look.fg.unwrap(), look.bg.unwrap())
     }
 
     #[test]
     fn without_truecolor_each_hex_color_is_its_nearest_palette_entry() {
-        let colors = env(None, None).colors(
-            &Colors {
-                background: rgb(0xff0000),
-                foreground: rgb(0x000000),
-                secondary: rgb(0x808080),
-                accent: rgb(0xffffff).into(),
-            },
-            "seed",
-        );
-        assert_eq!(colors.background, Color::Index(196));
-        assert_eq!(colors.foreground, Color::Index(16));
+        let theme = env(None, None).theme(&text(rgb(0x000000), rgb(0xff0000)));
+        assert_eq!(drawn(&theme), (Color::Index(16), Color::Index(196)));
+
         // 128 is on the ramp (244); the cube's nearest gray, 135, is farther.
-        assert_eq!(colors.secondary, Color::Index(244));
-        assert_eq!(colors.accent, Color::Index(231));
+        let theme = env(None, None).theme(&text(rgb(0x808080), rgb(0xffffff)));
+        assert_eq!(drawn(&theme), (Color::Index(244), Color::Index(231)));
     }
 
     #[test]
     fn every_palette_entry_maps_to_itself() {
         for index in 16..=255 {
             let [r, g, b] = entry(index).map(|channel| channel as u8);
-            let mapped = env(None, None).colors(&every(Color::Rgb(r, g, b)), "seed");
-            assert_eq!(mapped.accent, Color::Index(index), "{index}");
+            let theme = env(None, None).theme(&text(Color::Rgb(r, g, b), Color::Default));
+            assert_eq!(drawn(&theme).0, Color::Index(index), "{index}");
         }
     }
 
     #[test]
     fn truecolor_keeps_hex_colors_only_for_colorterm_truecolor_or_24bit() {
-        let hex = all(Color::Rgb(10, 11, 12));
-        let colors = || every(Color::Rgb(10, 11, 12));
+        let color = Color::Rgb(10, 11, 12);
+        let theme = text(color, color);
         for colorterm in [Some("truecolor"), Some("24bit")] {
-            assert_eq!(
-                env(None, colorterm).colors(&colors(), "seed"),
-                hex,
-                "{colorterm:?}"
-            );
+            let shown = env(None, colorterm).theme(&theme);
+            assert_eq!(drawn(&shown), (color, color), "{colorterm:?}");
         }
+
         // Nearest to (10, 11, 12) is the ramp's 8 (232), not the cube's black.
+        let near = Color::Index(232);
         for colorterm in [None, Some(""), Some("TrueColor"), Some("256color")] {
-            assert_eq!(
-                env(None, colorterm).colors(&colors(), "seed"),
-                all(Color::Index(232)),
-                "{colorterm:?}"
-            );
+            let shown = env(None, colorterm).theme(&theme);
+            assert_eq!(drawn(&shown), (near, near), "{colorterm:?}");
         }
     }
 
     #[test]
-    fn named_colors_pass_through_whatever_the_environment() {
-        let colors = Colors {
-            background: Color::Default,
-            foreground: Color::Index(7),
-            secondary: Color::Index(8),
-            accent: Color::Index(3).into(),
-        };
-        let drawn = Drawn {
-            background: Color::Default,
-            foreground: Color::Index(7),
-            secondary: Color::Index(8),
-            accent: Color::Index(3),
-        };
-        assert_eq!(env(None, None).colors(&colors, "seed"), drawn);
-        assert_eq!(
-            env(Some("1"), Some("24bit")).colors(&colors, "seed"),
-            all(Color::Default)
-        );
+    fn the_terminals_own_colors_pass_through_whatever_the_environment() {
+        let theme = text(Color::Index(7), Color::Default);
+
+        assert_eq!(env(None, None).theme(&theme), theme);
+        assert_eq!(env(None, Some("24bit")).theme(&theme), theme);
+        // Set but empty does not count.
+        assert_eq!(env(Some(""), None).theme(&theme), theme);
     }
 
     #[test]
-    fn a_pool_gives_each_session_its_own_accent_out_of_the_bright_ones() {
-        let colors = Colors::default();
-        let term = env(None, Some("truecolor"));
-        let pool = crate::color::ACCENTS;
-        assert_eq!(colors.accent.pool(), pool, "the bright entries by default");
-        let drawn = term.colors(&colors, "9ktdh6wa");
-        assert_eq!(drawn, term.colors(&colors, "9ktdh6wa"));
-        assert!(pool.contains(&drawn.accent));
-        let picked: std::collections::BTreeSet<u8> = (0..64)
-            .map(
-                |n| match term.colors(&colors, &format!("session-{n}")).accent {
-                    Color::Index(index) => index,
-                    other => panic!("{other:?}"),
-                },
-            )
-            .collect();
-        assert!(picked.len() > 1, "the pool is used");
-        assert!((picked.iter()).all(|index| (9..=14).contains(index)));
-        let fixed = one(Color::Index(3));
-        assert_eq!(term.colors(&fixed, "a").accent, Color::Index(3));
-        assert_eq!(term.colors(&fixed, "b").accent, Color::Index(3));
-        assert_eq!(one(Color::Default).accent.pick("a"), Color::Default);
-    }
+    fn no_color_leaves_attributes_and_reverses_what_a_background_set_apart() {
+        let theme = text(Color::Index(7), rgb(0x000000));
+        for colorterm in [None, Some("truecolor")] {
+            let shown = env(Some("1"), colorterm).theme(&theme);
 
-    #[test]
-    fn no_color_makes_all_four_colors_the_terminals_own() {
-        let colors = Colors {
-            background: rgb(0x000000),
-            foreground: Color::Index(7),
-            secondary: Color::Index(8),
-            accent: Color::Index(3).into(),
-        };
-        assert_eq!(
-            env(Some("1"), None).colors(&colors, "seed"),
-            all(Color::Default)
-        );
-        assert_eq!(
-            env(Some("anything"), Some("truecolor")).colors(&colors, "seed"),
-            all(Color::Default)
-        );
-        // Set but empty does not count, so the colors stay; without
-        // truecolor, the black background maps to the palette's 16.
-        let mapped = Drawn {
-            background: Color::Index(16),
-            foreground: Color::Index(7),
-            secondary: Color::Index(8),
-            accent: Color::Index(3),
-        };
-        assert_eq!(env(Some(""), None).colors(&colors, "seed"), mapped);
+            for (style, _) in Style::ROLES {
+                let (look, was) = (shown.stated(style), theme.stated(style));
+                assert_eq!((look.fg, look.bg), (None, None), "{style:?}");
+                assert_eq!(look.bold, was.bold, "{style:?}");
+                assert_eq!(look.underline, was.underline, "{style:?}");
+            }
+
+            // The selection stood on palette 8; text has the screen's
+            // background, which sets nothing apart.
+            assert!(shown.stated(Style::Selection).reverse);
+            assert!(!shown.stated(Style::Text).reverse);
+            assert!(!shown.stated(Style::Muted).reverse);
+        }
     }
 }

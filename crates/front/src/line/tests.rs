@@ -22,15 +22,12 @@ fn texts(lines: &[Line]) -> Vec<String> {
 #[test]
 fn a_tree_items_wrapped_rows_keep_the_stem_under_its_text() {
     let item = |glyph: &str| {
-        Line::raw(Style::Secondary, glyph.into()).and(Style::Plain, "$ aaa bbb ccc".into())
+        Line::raw(Style::Muted, glyph.into()).and(Style::Text, "$ aaa bbb ccc".into())
     };
     let rows = |line: Line| line.wrap(10).iter().map(Line::text).collect::<Vec<_>>();
     assert_eq!(rows(item(" ├ ")), [" ├ $ aaa", " │   bbb", " │   ccc"]);
     assert_eq!(rows(item(" └ ")), [" └ $ aaa", "     bbb", "     ccc"]);
-    assert_eq!(
-        item(" ├ ").wrap(10)[1].0[0],
-        (Style::Secondary, " │   ".into())
-    );
+    assert_eq!(item(" ├ ").wrap(10)[1].0[0], (Style::Muted, " │   ".into()));
     let narrow: Vec<_> = item(" ├ ").wrap(5).iter().map(Line::text).collect();
     assert!(
         narrow.iter().all(|row| !row.starts_with(" │   ")),
@@ -62,8 +59,8 @@ fn unchanged_display_text_is_borrowed_and_escapes_stay_exact() {
 
 #[test]
 fn wrap_ranges_share_gap_indent_cluster_and_style_policy() {
-    let cluster = Line::raw(Style::Accent, "e".into()).and(Style::Bold, "\u{301}x".into());
-    let plain = |text| Line::new(Style::Plain, text);
+    let cluster = Line::raw(Style::Heading, "e".into()).and(Style::Strong, "\u{301}x".into());
+    let plain = |text| Line::new(Style::Text, text);
     // Rows are `|`-separated, and row starts space-separated.
     let mut cases = vec![(cluster, 1, "e\u{301}|x", "0 3")];
     for (text, width, rows, starts) in [
@@ -107,42 +104,42 @@ fn overflowing_gaps_keep_styles_at_hanging_indent_and_cluster_boundaries() {
     let raw = |style, text: &str| Line::raw(style, text.into());
     for (line, width, expected, starts) in [
         (
-            raw(Style::Accent, "ab ")
-                .and(Style::Bold, "   c".into())
-                .and(Style::Italic, "d ef".into()),
+            raw(Style::Heading, "ab ")
+                .and(Style::Strong, "   c".into())
+                .and(Style::Emphasis, "d ef".into()),
             4,
             [
-                raw(Style::Accent, "ab"),
-                raw(Style::Bold, "c").and(Style::Italic, "d".into()),
-                raw(Style::Italic, "ef"),
+                raw(Style::Heading, "ab"),
+                raw(Style::Strong, "c").and(Style::Emphasis, "d".into()),
+                raw(Style::Emphasis, "ef"),
             ],
             [0, 6, 9],
         ),
         (
-            raw(Style::Plain, "  ")
-                .and(Style::Accent, "e".into())
-                .and(Style::Bold, "\u{301}    x ".into())
-                .and(Style::Italic, "y".into()),
+            raw(Style::Text, "  ")
+                .and(Style::Heading, "e".into())
+                .and(Style::Strong, "\u{301}    x ".into())
+                .and(Style::Emphasis, "y".into()),
             3,
             [
-                raw(Style::Plain, "  ")
-                    .and(Style::Accent, "e".into())
-                    .and(Style::Bold, "\u{301}".into()),
-                raw(Style::Plain, "  ").and(Style::Bold, "x".into()),
-                raw(Style::Plain, "  ").and(Style::Italic, "y".into()),
+                raw(Style::Text, "  ")
+                    .and(Style::Heading, "e".into())
+                    .and(Style::Strong, "\u{301}".into()),
+                raw(Style::Text, "  ").and(Style::Strong, "x".into()),
+                raw(Style::Text, "  ").and(Style::Emphasis, "y".into()),
             ],
             [0, 9, 11],
         ),
         (
-            raw(Style::Secondary, "  ")
-                .and(Style::Accent, "   e".into())
-                .and(Style::Bold, "\u{301} x ".into())
-                .and(Style::Italic, "y".into()),
+            raw(Style::Muted, "  ")
+                .and(Style::Heading, "   e".into())
+                .and(Style::Strong, "\u{301} x ".into())
+                .and(Style::Emphasis, "y".into()),
             1,
             [
-                raw(Style::Accent, "e").and(Style::Bold, "\u{301}".into()),
-                raw(Style::Bold, "x"),
-                raw(Style::Italic, "y"),
+                raw(Style::Heading, "e").and(Style::Strong, "\u{301}".into()),
+                raw(Style::Strong, "x"),
+                raw(Style::Emphasis, "y"),
             ],
             [5, 9, 11],
         ),
@@ -160,7 +157,7 @@ fn overflowing_gaps_keep_styles_at_hanging_indent_and_cluster_boundaries() {
 
 #[test]
 fn counting_a_long_word_owns_no_wrapped_lines() {
-    let line = Line::new(Style::Plain, &"x".repeat(64 * 1024));
+    let line = Line::new(Style::Text, &"x".repeat(64 * 1024));
     let mut count = 0;
     let (measured, height) = line.wrap_range(1, 0..0, |index, byte| {
         assert_eq!(index, count);
@@ -179,26 +176,26 @@ fn counting_a_long_word_owns_no_wrapped_lines() {
 #[test]
 fn clipping_counts_scalars_keeps_styles_and_complete_clusters() {
     let raw = |style, text: &str| Line::raw(style, text.into());
-    let scalars = raw(Style::Accent, "中").and(Style::Plain, "e\u{301}\u{17d8}x".into());
-    let shell = raw(Style::Accent, "$ ").and(Style::Plain, "ls -la".into());
-    let split = raw(Style::Plain, "♥").and(Style::Bold, "\u{fe0f}x".into());
+    let scalars = raw(Style::Heading, "中").and(Style::Text, "e\u{301}\u{17d8}x".into());
+    let shell = raw(Style::Heading, "$ ").and(Style::Text, "ls -la".into());
+    let split = raw(Style::Text, "♥").and(Style::Strong, "\u{fe0f}x".into());
     for (line, width, expected) in [
         (
             &scalars,
             3,
-            raw(Style::Accent, "中").and(Style::Plain, "e\u{301}".into()),
+            raw(Style::Heading, "中").and(Style::Text, "e\u{301}".into()),
         ),
         (
             &scalars,
             6,
-            raw(Style::Accent, "中").and(Style::Plain, "e\u{301}\u{17d8}".into()),
+            raw(Style::Heading, "中").and(Style::Text, "e\u{301}\u{17d8}".into()),
         ),
         (
             &shell,
             4,
-            raw(Style::Accent, "$ ").and(Style::Plain, "ls".into()),
+            raw(Style::Heading, "$ ").and(Style::Text, "ls".into()),
         ),
-        (&shell, 1, raw(Style::Accent, "$")),
+        (&shell, 1, raw(Style::Heading, "$")),
         (&shell, 20, shell.clone()),
     ] {
         assert_eq!(line.clone().clip(width), expected);
@@ -235,13 +232,13 @@ fn supported_display_clusters_wrap_whole_even_across_style_runs() {
         ("\u{16d63}\u{16d67}\u{16d67}", 1),
     ] {
         let split = atom.chars().next().unwrap().len_utf8();
-        let line = Line::raw(Style::Accent, atom[..split].into())
-            .and(Style::Bold, format!("{}x", &atom[split..]));
+        let line = Line::raw(Style::Heading, atom[..split].into())
+            .and(Style::Strong, format!("{}x", &atom[split..]));
         assert_eq!(line.clone().clip(width).text(), atom);
         assert_eq!(texts(&line.wrap(width)), [atom, "x"]);
         let text = format!("x{atom}y");
         assert_eq!(
-            texts(&Line::new(Style::Plain, &text).wrap(width)),
+            texts(&Line::new(Style::Text, &text).wrap(width)),
             ["x", atom, "y"]
         );
     }
@@ -253,7 +250,7 @@ fn oversized_scalars_stay_atomic_on_narrow_rows_with_or_without_indent() {
     let text = format!("{cell}a");
     for width in [1, 2] {
         assert_eq!(clip(cell, width), "");
-        let rows = Line::new(Style::Plain, &text).wrap(width);
+        let rows = Line::new(Style::Text, &text).wrap(width);
         assert_eq!(texts(&rows), [cell, "a"]);
         assert_eq!(columns(&rows[0].text()), 3);
     }
@@ -268,9 +265,9 @@ fn clipping_keeps_a_prefix_even_when_later_spans_would_fit() {
         ["\u{17d8}", "a", "b"],
         ["p\u{17d8}", "a", "\u{301}"],
     ] {
-        let line = Line::raw(Style::Accent, spans[0].into())
-            .and(Style::Plain, spans[1].into())
-            .and(Style::Secondary, spans[2].into());
+        let line = Line::raw(Style::Heading, spans[0].into())
+            .and(Style::Text, spans[1].into())
+            .and(Style::Muted, spans[2].into());
         let plain = spans.concat();
         for width in 0..=8 {
             let clipped = line.clone().clip(width);
@@ -282,25 +279,25 @@ fn clipping_keeps_a_prefix_even_when_later_spans_would_fit() {
 
 #[test]
 fn wrapping_keeps_every_style_and_breaks_between_words() {
-    let line = Line::raw(Style::Accent, "$ ".into())
-        .and(Style::Plain, "ls -la file".into())
-        .and(Style::Bold, " done".into());
+    let line = Line::raw(Style::Heading, "$ ".into())
+        .and(Style::Text, "ls -la file".into())
+        .and(Style::Strong, " done".into());
     let rows = line.wrap(8);
     assert_eq!(texts(&rows), ["$ ls -la", "file", "done"]);
-    assert_eq!(rows[0].0[0], (Style::Accent, "$ ".into()));
-    assert_eq!(rows[1].0, [(Style::Plain, "file".into())]);
-    assert_eq!(rows[2].0, [(Style::Bold, "done".into())]);
+    assert_eq!(rows[0].0[0], (Style::Heading, "$ ".into()));
+    assert_eq!(rows[1].0, [(Style::Text, "file".into())]);
+    assert_eq!(rows[2].0, [(Style::Strong, "done".into())]);
     assert_eq!(line.wrap(80), std::slice::from_ref(&line));
     assert_eq!(Line(Vec::new()).wrap(10), [Line(Vec::new())]);
     let wrapped = |style, text: &str, width| texts(&Line::raw(style, text.into()).wrap(width));
-    assert_eq!(wrapped(Style::Plain, "\u{17d8}a", 1), ["\u{17d8}", "a"]);
-    let url = wrapped(Style::Plain, "see https://example.com/a/b now", 10);
+    assert_eq!(wrapped(Style::Text, "\u{17d8}a", 1), ["\u{17d8}", "a"]);
+    let url = wrapped(Style::Text, "see https://example.com/a/b now", 10);
     assert_eq!(url, ["see", "https://ex", "ample.com/", "a/b now"]);
-    let code = wrapped(Style::Secondary, "    one two three", 9);
+    let code = wrapped(Style::Muted, "    one two three", 9);
     assert_eq!(code, ["    one", "    two", "    three"]);
-    let prose = wrapped(Style::Plain, "one two   three", 5);
+    let prose = wrapped(Style::Text, "one two   three", 5);
     assert_eq!(prose, ["one", "two", "three"]);
-    assert_eq!(wrapped(Style::Plain, "中文字 ab", 7), ["中文字", "ab"]);
+    assert_eq!(wrapped(Style::Text, "中文字 ab", 7), ["中文字", "ab"]);
 }
 
 #[test]

@@ -1,6 +1,7 @@
 use super::*;
 use lh_front::keys::Code;
 use lh_front::line::Style;
+use lh_front::theme::{Color, Look};
 use std::{
     io::{Read, Write},
     os::fd::{AsFd, FromRawFd},
@@ -153,9 +154,9 @@ fn overlong_sequence_drops_through_terminator() {
 fn frame(size: (u16, u16), texts: &[&str]) -> Frame {
     let lines: Vec<_> = texts
         .iter()
-        .map(|text| Line::new(Style::Plain, text))
+        .map(|text| Line::new(Style::Text, text))
         .collect();
-    Frame::new(size, &lines, None, &Drawn::default()).unwrap()
+    Frame::new(size, &lines, None, &Theme::default()).unwrap()
 }
 
 #[test]
@@ -180,8 +181,8 @@ fn painter_minimizes_rows_and_invalidates_on_resize() {
 
 #[test]
 fn painter_sanitizes_even_raw_lines_and_preserves_columns() {
-    let lines = [Line::raw(Style::Plain, "a\x1b[2J\n\r\t\u{009b}b".into())];
-    let frame = Frame::new((80, 1), &lines, None, &Drawn::default()).unwrap();
+    let lines = [Line::raw(Style::Text, "a\x1b[2J\n\r\t\u{009b}b".into())];
+    let frame = Frame::new((80, 1), &lines, None, &Theme::default()).unwrap();
     let text = String::from_utf8(frame.diff(None)).unwrap();
     assert!(!text.contains("\x1b[2J"));
     assert!(!text.contains(['\n', '\r', '\t', '\u{009b}']));
@@ -194,16 +195,18 @@ fn painter_sanitizes_even_raw_lines_and_preserves_columns() {
 
 #[test]
 fn painter_styles_use_palette_and_caret_is_row_column() {
-    let colors = Drawn {
-        foreground: crate::color::Color::Index(7),
-        background: crate::color::Color::Default,
-        accent: crate::color::Color::Rgb(1, 2, 3),
-        secondary: crate::color::Color::Index(8),
-    };
+    let mut colors = Theme::default();
+    colors.set(
+        Style::Heading,
+        Look {
+            fg: Some(Color::Rgb(1, 2, 3)),
+            ..Look::default()
+        },
+    );
     let lines = [Line(vec![
-        (Style::Secondary, "s".into()),
-        (Style::Accent, "a".into()),
-        (Style::BoldItalic, "b".into()),
+        (Style::Muted, "s".into()),
+        (Style::Heading, "a".into()),
+        (Style::StrongEmphasis, "b".into()),
     ])];
     let frame = Frame::new((8, 2), &lines, Some((1, 3)), &colors).unwrap();
     let text = String::from_utf8(frame.diff(None)).unwrap();
@@ -471,11 +474,11 @@ fn handled_termination_restores_before_forwarding_to_process() {
 #[test]
 fn painter_line_bound_is_explicit_not_silent_truncation() {
     let limit = 16 * 4;
-    let lines = [Line::new(Style::Plain, &"x".repeat(limit))];
-    assert!(Frame::new((4, 1), &lines, None, &Drawn::default()).is_ok());
-    let lines = [Line::new(Style::Plain, &"x".repeat(limit + 1))];
+    let lines = [Line::new(Style::Text, &"x".repeat(limit))];
+    assert!(Frame::new((4, 1), &lines, None, &Theme::default()).is_ok());
+    let lines = [Line::new(Style::Text, &"x".repeat(limit + 1))];
     assert!(
-        matches!(Frame::new((4, 1), &lines, None, &Drawn::default()), Err(error) if error.name() == "TerminalLineLimit")
+        matches!(Frame::new((4, 1), &lines, None, &Theme::default()), Err(error) if error.name() == "TerminalLineLimit")
     );
 }
 

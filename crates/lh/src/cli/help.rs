@@ -9,7 +9,7 @@ pub(super) const NOTES: &[&str] = &[
     "run prints the final reply, or every daemon Down message as NDJSON with --json. A new id is printed on stderr in text mode, or in Created in JSON mode. An attended tree's question stays open and run exits 4.",
     "next opens the first session that asks, failed, or finished unseen. With none it prints no session needs you. It never creates a session.",
     "sessions prints the list once, or each later change with --watch. --json prints one Brief per line.",
-    "--state-dir selects the daemon and its sessions. --config selects the configuration of a newly started daemon, not an already running one.",
+    "--state-dir selects the daemon and its sessions. --config selects the configuration of a newly started daemon, not an already running one; the terminal reads its theme from it each time it starts.",
     "A client starts the daemon when there is none. A daemon that is another lh than the client, after an update, leaves when no turn runs and it has no other client, and the client starts its own; --build says which lh a daemon is.",
     "Views share execution, queued prompts and approvals. Closing a client leaves accepted work running. A run signal withdraws its queued prompt or stops the turn that took it.",
     "Exit codes: 0 completed/allowed, 1 failure, 2 usage, 3 policy denied, 4 approval required, 5 auth needs login, 130 cancelled or signal.",
