@@ -314,12 +314,82 @@ fn stop_and_quit_are_reachable_from_the_draft_and_the_history() {
 }
 
 #[test]
-fn a_lost_connection_says_so_and_the_next_key_leaves() {
+fn a_lost_connection_is_asked_for_again_ever_later_and_the_draft_stays() {
     let mut app = following();
 
-    assert!(app.handle(Occurrence::Lost, 0).is_empty());
-    assert!(text(&mut app).contains("the connection to lh is gone"));
-    assert_eq!(press(&mut app, char('x')), [Intent::Quit]);
+    assert_eq!(app.handle(Occurrence::Lost(None), 0), [Intent::Connect]);
+    assert!(text(&mut app).contains("the connection to lh is gone: connecting again"));
+
+    // Nothing leaves the draft while nobody would take it.
+    kind(&mut app, "keep me");
+    assert!(enter(&mut app).is_empty());
+    assert!(text(&mut app).contains("keep me"));
+    assert!(text(&mut app).contains("not sent: there is no connection to lh yet"));
+
+    // Each failed attempt waits twice as long, up to eight seconds.
+    let mut now = 10_000;
+    for wait in [500, 1_000, 2_000, 4_000, 8_000, 8_000] {
+        let failed = Occurrence::Lost(Some("ConnectFailed".into()));
+        assert!(app.handle(failed, now).is_empty());
+        assert_eq!(app.due(now), Some(now + wait));
+
+        now += wait;
+        assert_eq!(app.handle(Occurrence::Due, now), [Intent::Connect]);
+    }
+    let shown = app
+        .screen(now)
+        .lines
+        .iter()
+        .map(Line::text)
+        .collect::<Vec<_>>();
+    assert!(
+        shown
+            .join("\n")
+            .contains("no connection to lh (ConnectFailed): trying again")
+    );
+}
+
+#[test]
+fn a_connection_found_again_follows_anew_and_sends_the_unanswered_prompt_again() {
+    let mut app = following();
+    kind(&mut app, "did it arrive");
+    let prompt = || {
+        Intent::Send(Up::Prompt {
+            session: "root".into(),
+            key: 1,
+            text: "did it arrive".into(),
+        })
+    };
+    assert_eq!(enter(&mut app), [prompt()]);
+
+    app.handle(Occurrence::Lost(None), 0);
+    let found = app.handle(Occurrence::Found, 10);
+    assert_eq!(
+        found,
+        [
+            Intent::Send(Up::Watch),
+            Intent::Send(Up::Subscribe {
+                session: "root".into()
+            }),
+            prompt(),
+        ]
+    );
+    assert!(!text(&mut app).contains("connection"));
+
+    // Once the session has the prompt, another loss sends nothing again.
+    app.handle(head(0), 10);
+    let input = serde_json::json!({"type":"input","id":1,"client":ME,"key":1,"text":"did it arrive","at_ms":0});
+    app.handle(recorded(0, input), 10);
+    app.handle(Occurrence::Lost(None), 20);
+    assert_eq!(
+        app.handle(Occurrence::Found, 30),
+        [
+            Intent::Send(Up::Watch),
+            Intent::Send(Up::Subscribe {
+                session: "root".into()
+            }),
+        ]
+    );
 }
 
 #[test]

@@ -432,6 +432,16 @@ impl Mirror {
         }
     }
 
+    /// The connection to the owner went. The records are kept; what only a
+    /// live connection tells is not, and nothing more is taken until the
+    /// next `Head`.
+    pub fn lose(&mut self) {
+        self.lost = true;
+        self.status = None;
+        self.stream = Stream::default();
+        self.question = None;
+    }
+
     fn set(&mut self, status: Option<Status>) {
         let asking = matches!(&status, Some(status) if status.phase == Phase::Approval);
         if !asking {

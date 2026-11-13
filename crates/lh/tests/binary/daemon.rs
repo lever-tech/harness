@@ -495,6 +495,7 @@ fn simultaneous_autostart_has_one_owner_and_two_live_connections() {
                         config: Some(config),
                         wait: HANG,
                         attended: false,
+                        client: None,
                     },
                 )
                 .unwrap()
@@ -523,9 +524,16 @@ fn simultaneous_autostart_has_one_owner_and_two_live_connections() {
         1
     );
     drop(clients);
+    end(&state, pid);
+}
+
+/// Ends the owner a client started, `pid` on the socket of `state`, and
+/// waits until it has left.
+pub(super) fn end(state: &Path, pid: libc::pid_t) {
     let watch = Watch::paths(&[state.join(".daemon.lock")]).unwrap();
     // SAFETY: this PID was just obtained from the owned daemon socket.
     assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+
     while state.join(".daemon.lock").exists() {
         let mut fd = libc::pollfd {
             fd: watch.fd(),

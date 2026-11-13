@@ -89,6 +89,12 @@ impl App {
                     return;
                 }
 
+                // Nobody would take it: the draft stays the person's.
+                if self.lost.is_some() {
+                    self.tell("not sent: there is no connection to lh yet".into());
+                    return;
+                }
+
                 let text = self.view.composer.take();
                 self.key += 1;
                 self.view.sent = Some((self.key, text.clone()));

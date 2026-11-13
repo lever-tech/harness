@@ -208,6 +208,9 @@ pub struct Launch {
     pub wait: Duration,
     /// Whether a person is at this connection.
     pub attended: bool,
+    /// The name to connect under, for a client that comes back as the one
+    /// it was. Without it a new one is made up.
+    pub client: Option<String>,
 }
 
 impl Launch {
@@ -218,6 +221,7 @@ impl Launch {
             config: None,
             wait: WAIT,
             attended: false,
+            client: None,
         })
     }
 }

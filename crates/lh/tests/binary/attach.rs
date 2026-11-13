@@ -17,7 +17,7 @@ use std::{
     path::Path,
     process::{Child, Stdio},
     sync::mpsc,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 const LEAVE: &[u8] = b"\x1b[?1049l";
@@ -424,26 +424,6 @@ impl Pty {
         self.send(b"\x11");
         self.exit();
     }
-
-    fn quiet(&mut self, interval: Duration) {
-        let count = self.output.len();
-        let deadline = Instant::now() + interval;
-        while Instant::now() < deadline {
-            self.poll(deadline);
-            self.read();
-            assert_eq!(
-                self.output.len(),
-                count,
-                "client kept painting after loss; screen:\n{}\nnew bytes: {:?}",
-                self.screen.text(),
-                String::from_utf8_lossy(&self.output[count..])
-            );
-            assert!(
-                self.child.try_wait().unwrap().is_none(),
-                "client exited before the next key"
-            );
-        }
-    }
 }
 
 impl Drop for Pty {
@@ -627,21 +607,35 @@ fn attach_pre_question_key_cannot_grant_approval() {
 }
 
 #[test]
-fn attach_owner_loss_is_quiet_until_the_next_key() {
-    let provider = Peer::start(vec![]);
+fn attach_goes_on_as_the_same_client_when_the_owner_is_replaced() {
+    let provider = Peer::start(vec![response(&chat(None)), response(&chat(None))]);
     let root = fixture(&provider);
     let (mut owner, connection) = Owner::start(root.path());
     drop(connection);
     let mut tty = Pty::attach(root.path(), &owner.state, None);
-    tty.session(&owner.state);
+    let session = tty.session(&owner.state);
 
+    tty.send(b"before the loss\r");
+    tty.finished(&owner.state, &session, 1);
+
+    // The owner goes. The client has another started and follows the
+    // session again, with nothing asked of the person.
     owner.stop(libc::SIGTERM);
-    tty.shown("the connection to lh is gone");
-    assert!(!owner.alive());
-    tty.quiet(Duration::from_millis(300));
-    tty.send(b"x");
-    tty.exit();
-    assert_eq!(provider.finish().len(), 0);
+    let socket = owner.state.join("daemon.sock");
+    let mut another = None;
+    tty.until("another owner", |tty| {
+        another = lh_testkit::runtime_pid(&socket);
+        another.is_some() && !tty.screen.text().contains("connection to lh")
+    });
+
+    tty.send(b"after the loss\r");
+    tty.finished(&owner.state, &session, 2);
+    tty.shown("before the loss");
+    tty.shown("after the loss");
+    tty.quit();
+
+    daemon::end(&owner.state, another.unwrap());
+    assert_eq!(provider.finish().len(), 2);
 }
 
 #[test]

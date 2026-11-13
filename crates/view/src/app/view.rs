@@ -40,7 +40,8 @@ pub(super) struct View {
     reading: Option<u64>,
     /// The person wants to see further back than the window goes.
     pub(super) further: bool,
-    /// The last prompt sent, to give back if the session refuses it.
+    /// The last prompt sent, until the session has it: to give back if
+    /// the session refuses it, and to send again if the connection went.
     pub(super) sent: Option<(u64, String)>,
     /// When the status last changed, on the clock `screen` is given.
     pub(super) status_ms: u64,
@@ -97,6 +98,14 @@ impl View {
             self.status_ms = now_ms;
         }
 
+        // The session has the prompt: it need not go again.
+        if let Event::Record { record, .. } = &event
+            && let Record::Input(input) = &**record
+            && input.client == client
+        {
+            self.sent.take_if(|(key, _)| *key == input.key);
+        }
+
         // The session went back: the prompt that stood there is the
         // person's to send again, unless they have begun another.
         let rewound = matches!(&event, Event::Record { record, .. }
@@ -136,6 +145,15 @@ impl View {
         if self.composer.is_empty() && self.composer.set(text).is_ok() {
             self.base = Focus::Composer;
         }
+    }
+
+    /// The connection to the owner went: what was asked of it will not be
+    /// answered, and the session is followed anew once there is one again.
+    pub(super) fn lose(&mut self) {
+        self.mirror.lose();
+        self.subscribing = false;
+        self.reading = None;
+        self.answered = None;
     }
 
     /// Whether the mirror is told what happens in the session: not before

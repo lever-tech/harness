@@ -28,10 +28,16 @@ pub(super) fn connect(state: &Path, launch: &Launch) -> Result<Connection> {
     let state = directory.path().canonicalize()?;
     lh_host::socket::safe_ancestors(&state)?;
     let path = state.join("daemon.sock");
-    let mut bytes = [0; 8];
-    file::fill(&mut bytes)?;
-    bytes[0] |= 1;
-    let identity = lh_core::digest::hex(&bytes);
+    let identity = match &launch.client {
+        Some(client) => client.clone(),
+        None => {
+            let mut bytes = [0; 8];
+            file::fill(&mut bytes)?;
+            bytes[0] |= 1;
+
+            lh_core::digest::hex(&bytes)
+        }
+    };
     match attach(&path, &identity, launch.attended, launch.wait) {
         Ok(connection) => return Ok(connection),
         Err(error) if unavailable(&error) => {}

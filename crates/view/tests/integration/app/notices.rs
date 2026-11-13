@@ -97,21 +97,19 @@ fn feedback_and_live_status_share_the_earliest_repaint_deadline() {
     assert_eq!(app.due(6_001), Some(7_000));
 }
 
-/// A disconnect replaces transient feedback and has no expiration, even at clock limits.
+/// A lost connection is said for as long as it lasts; feedback shows over it and leaves.
 #[test]
-fn the_lost_connection_notice_never_expires() {
+fn a_lost_connection_is_said_until_it_is_found_again() {
     let mut app = following();
-    failed(&mut app, 100);
-    app.handle(Occurrence::Lost, 200);
+    app.handle(Occurrence::Lost(None), 200);
+    assert!(shown(&mut app, u64::MAX).contains("the connection to lh is gone"));
 
-    assert_eq!(app.due(200), None);
-    assert!(shown(&mut app, u64::MAX).contains("the connection to lh is gone"));
-    assert_eq!(app.due(u64::MAX), None);
-    assert_eq!(
-        app.handle(Occurrence::Key(char('x')), u64::MAX),
-        [Intent::Quit]
-    );
-    assert!(shown(&mut app, u64::MAX).contains("the connection to lh is gone"));
+    failed(&mut app, 300);
+    assert!(!shown(&mut app, 300).contains("the connection to lh is gone"));
+    assert!(shown(&mut app, 300 + 6_000).contains("the connection to lh is gone"));
+
+    app.handle(Occurrence::Found, 7_000);
+    assert!(!shown(&mut app, 7_000).contains("connection"));
 }
 
 /// Expiration also happens while a menu, rather than history, is being painted.

@@ -3,6 +3,7 @@
 //! A surface hands in what happened and paints the screen that comes out.
 //! It never decides what a key means, what is asked of the owner, or when a
 //! question may be answered: a terminal and a page cannot differ in that.
+mod connection;
 mod copying;
 mod keys;
 mod menus;
@@ -60,8 +61,11 @@ pub enum Occurrence {
     Due,
     /// A message from the owner of the sessions.
     Down(Down),
-    /// The connection to the owner is gone.
-    Lost,
+    /// The connection to the owner went; or, with words, an attempt to
+    /// have one again failed for that reason.
+    Lost(Option<String>),
+    /// The surface is connected again, as the same client.
+    Found,
 }
 
 /// What the surface is to do.
@@ -75,6 +79,9 @@ pub enum Intent {
     Notify(String),
     /// Put the fully opened text of the selected block on the clipboard.
     Copy(String),
+    /// Connect to the owner again as the same client. `Found` answers, or
+    /// `Lost` with the reason.
+    Connect,
     /// End the client. The session goes on.
     Quit,
 }
@@ -137,14 +144,20 @@ pub struct App {
     badge: usize,
     /// The end of a turn that is in sight, and since when.
     regarded: Option<(Seq, u64)>,
-    /// One line the person should read: a refusal, a lost connection.
+    /// One line the person should read: a refusal, what a key did.
     notice: Option<String>,
-    /// When transient feedback leaves; a lost connection has no deadline.
+    /// When that line leaves.
     notice_until: Option<u64>,
     /// The notice on screen says that another Ctrl+C leaves, so the next
     /// one does: gone with that notice, whatever takes it away.
     quit_armed: bool,
-    lost: bool,
+    /// While there is no connection to the owner: what the person reads
+    /// of it.
+    lost: Option<String>,
+    /// When to try for a connection again.
+    again: Option<u64>,
+    /// How many attempts in a row failed.
+    tries: u32,
 }
 
 impl App {
@@ -181,7 +194,9 @@ impl App {
             notice: None,
             notice_until: None,
             quit_armed: false,
-            lost: false,
+            lost: None,
+            again: None,
+            tries: 0,
         })
     }
 
@@ -202,9 +217,6 @@ impl App {
         let asked = self.asking().map(str::to_owned);
 
         match occurrence {
-            // Nothing can be done here any more but leave.
-            Occurrence::Key(_) | Occurrence::Paste(_) if self.lost => intents.push(Intent::Quit),
-
             Occurrence::Key(key) => self.key(key, &mut intents),
 
             Occurrence::Paste(text) => {
@@ -239,20 +251,22 @@ impl App {
 
             Occurrence::Down(down) => self.down(down, now_ms, &mut intents),
 
-            Occurrence::Lost => {
-                self.lost = true;
-                self.tell(
-                    "the connection to lh is gone: any key leaves, and `lh` attaches again".into(),
-                );
-            }
+            Occurrence::Lost(why) => self.lose(why, now_ms),
+
+            Occurrence::Found => self.find(&mut intents),
         }
 
         // New feedback gets this occurrence's clock, even if its words repeat.
         if self.notice.is_none() {
             self.notice_until = None;
-        } else if !self.lost {
+        } else {
             self.notice_until
                 .get_or_insert(now_ms.saturating_add(NOTICE_MS));
+        }
+
+        if self.again.is_some_and(|at| now_ms >= at) {
+            self.again = None;
+            intents.push(Intent::Connect);
         }
 
         // A question that has just taken the keys takes none of those
@@ -311,7 +325,7 @@ impl App {
         // What is always in sight, between the history and the draft.
         let mut facts = Live::new(&self.view.mirror, self.view.status_ms).lines(now_ms, width);
         facts.extend(self.standing(width));
-        if let Some(notice) = &self.notice {
+        if let Some(notice) = self.notice.as_ref().or(self.lost.as_ref()) {
             facts.push(Line::new(Style::Accent, notice).clip(width));
         }
         facts.truncate(height / 3);
@@ -349,6 +363,7 @@ impl App {
             .due(now_ms)
             .into_iter()
             .chain(self.notice_until)
+            .chain(self.again)
             .chain(self.regarded_at())
             .min()
     }
@@ -360,7 +375,7 @@ impl App {
         self.quit_armed = false;
     }
 
-    /// Drops feedback once its time is up, never a lost-connection notice.
+    /// Drops feedback once its time is up.
     fn expire(&mut self, now_ms: u64) {
         if self.notice_until.is_some_and(|until| now_ms >= until) {
             self.notice = None;
@@ -519,7 +534,7 @@ impl App {
 
     /// Asks the owner for what the mirrors lack.
     fn want(&mut self, intents: &mut Vec<Intent>) {
-        if self.lost {
+        if self.lost.is_some() {
             return;
         }
 
