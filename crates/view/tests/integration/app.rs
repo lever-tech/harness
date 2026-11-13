@@ -137,6 +137,36 @@ fn it_opens_by_watching_and_following_once() {
 }
 
 #[test]
+fn what_was_asked_on_the_way_in_is_done_as_if_from_here() {
+    let mut app = app();
+    app.open();
+
+    let name = Some("errand".to_owned());
+    let asked = app.begin(name.clone(), Some(Effort::High), Some("go on".into()));
+    let (session, text) = ("root".to_owned(), "go on".to_owned());
+
+    assert_eq!(
+        asked,
+        [
+            Intent::Send(Up::Set {
+                session: session.clone(),
+                key: 1,
+                name,
+                effort: Some(Effort::High),
+            }),
+            Intent::Send(Up::Prompt {
+                session,
+                key: 2,
+                text,
+            }),
+        ]
+    );
+
+    // Nothing asked for is nothing done.
+    assert!(app.begin(None, None, None).is_empty());
+}
+
+#[test]
 fn enter_sends_the_draft_under_a_key_that_only_grows() {
     let mut app = following();
 

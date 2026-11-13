@@ -12,6 +12,7 @@ use help::*;
 use lh_config::roff;
 use lh_core::{
     error::{Class, Error, Fact, Result},
+    model::Effort,
     policy::{Action, Rules, Verdict},
 };
 use lh_host::{
@@ -41,7 +42,7 @@ type Handler = fn(&Invocation<'_>, &mut dyn Write) -> Result<u8>;
 const SPECS: &[Spec] = &[
     (
         "",
-        "[--config FILE] [--state-dir DIR] [--session ID] [--profile NAME] [--auto]",
+        "[--config FILE] [--state-dir DIR] [--session ID] [--profile NAME] [--auto] [--name NAME] [--effort EFFORT] [--prompt TEXT]",
         "open the terminal UI in a new session, or in the one --session names",
         attach::run,
     ),
@@ -59,7 +60,7 @@ const SPECS: &[Spec] = &[
     ),
     (
         "attach",
-        "[--config FILE] [--state-dir DIR] [--session ID] [--profile NAME] [--auto]",
+        "[--config FILE] [--state-dir DIR] [--session ID] [--profile NAME] [--auto] [--name NAME] [--effort EFFORT] [--prompt TEXT]",
         "open the terminal on a session the daemon holds, a new one unless --session names it",
         attach::run,
     ),
@@ -326,6 +327,21 @@ pub fn main() -> u8 {
         }
     })();
     result.unwrap_or_else(failure)
+}
+/// The effort `--effort` names, if it is given: one of `Effort::ALL`, by
+/// the word a config calls it.
+fn effort(invocation: &Invocation<'_>) -> Result<Option<Effort>> {
+    let Some(text) = invocation.get("effort") else {
+        return Ok(None);
+    };
+    let named = Effort::ALL
+        .into_iter()
+        .find(|effort| effort.label() == text);
+
+    match named {
+        Some(effort) => Ok(Some(effort)),
+        None => Err(invalid(&format!("--effort {text}"), Some(invocation.spec))),
+    }
 }
 /// The prompt from `--prompt` or `--prompt-file`, where `-` is stdin, if any.
 fn prompt(invocation: &Invocation<'_>) -> Result<Option<String>> {

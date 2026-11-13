@@ -360,7 +360,11 @@ impl App {
     }
 
     /// Sends what `up` makes under the next key, and says which it was.
-    fn keyed(&mut self, up: impl FnOnce(String, u64) -> Up, intents: &mut Vec<Intent>) -> u64 {
+    pub(super) fn keyed(
+        &mut self,
+        up: impl FnOnce(String, u64) -> Up,
+        intents: &mut Vec<Intent>,
+    ) -> u64 {
         self.key += 1;
         intents.push(Intent::Send(up(self.view.session.clone(), self.key)));
 

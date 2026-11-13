@@ -224,6 +224,35 @@ impl App {
         intents
     }
 
+    /// Does what the person asked for on the way in, as if they had done
+    /// it here first: the session gets a name or an effort, and a prompt.
+    pub fn begin(
+        &mut self,
+        name: Option<String>,
+        effort: Option<Effort>,
+        prompt: Option<String>,
+    ) -> Vec<Intent> {
+        let mut intents = Vec::new();
+
+        if name.is_some() || effort.is_some() {
+            let set = |session, key| Up::Set {
+                session,
+                key,
+                name,
+                effort,
+            };
+            self.keyed(set, &mut intents);
+        }
+
+        if let Some(prompt) = prompt {
+            match self.view.composer.set(prompt) {
+                Ok(()) => self.act(Action::Send, &mut intents),
+                Err(_) => self.tell("not sent: that is too long for a prompt".into()),
+            }
+        }
+        intents
+    }
+
     /// Takes what happened at `now_ms`, on the clock `screen` is given.
     pub fn handle(&mut self, occurrence: Occurrence, now_ms: u64) -> Vec<Intent> {
         self.expire(now_ms);
