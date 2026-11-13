@@ -95,10 +95,10 @@ pub enum Up {
         approval: Approval,
         note: Option<String>,
     },
-    /// Go back to the context as it was after record `to`; a point inside
-    /// a batch of calls is the start of its batch. The history keeps what
-    /// came after, and a later rewind can return to it. `Refused` answers
-    /// a session at work, and a point that changes nothing.
+    /// Go back to the context as it was after record `to`: what is up to
+    /// `to` is kept, and a batch of calls `to` is in is kept whole. The
+    /// history keeps what came after, and a later rewind can return to it.
+    /// `Refused` answers a session at work, and a point that changes nothing.
     Rewind {
         session: String,
         key: u64,
