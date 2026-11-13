@@ -14,7 +14,7 @@ use crate::{
     command::{Action, COMMANDS, Focus, Way},
     composer_paint,
     keys::{Fault, Keymap, Pending},
-    outline::Glyph,
+    outline::{Glyph, Shape},
     page::{
         self,
         lines::{Env, Lines, live::Live},
@@ -407,13 +407,14 @@ impl App {
         let Some(cursor) = self.view.outline.cursor() else {
             return false;
         };
-        let shows = |glyph: Glyph| {
-            let rows = self.view.outline.rows().iter();
-            rows.filter(|row| row.key == cursor)
-                .any(|row| row.glyph == glyph)
+        let blocks = page::blocks(&self.view.mirror);
+        let Some(block) = blocks.iter().find(|block| block.key == cursor) else {
+            return false;
         };
-
-        if when.is_some_and(|glyph| !shows(glyph)) {
+        if when.is_some_and(|glyph| {
+            matches!(block.shape, Shape::Plain)
+                || self.view.outline.is_open(block) != (glyph == Glyph::Open)
+        }) {
             return false;
         }
 

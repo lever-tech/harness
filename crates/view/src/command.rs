@@ -287,7 +287,7 @@ pub static COMMANDS: &[Command] = &[
     key(
         "open",
         Action::Open,
-        &[(H, "l"), (H, "enter"), (H, "right")],
+        &[(H, "l"), (H, "enter"), (H, "right"), (H, "z o")],
     ),
     key(
         "close, or step out",

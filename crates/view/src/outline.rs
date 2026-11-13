@@ -303,7 +303,8 @@ impl<K: Copy + Ord, L> Outline<K, L> {
         self.settle();
     }
 
-    fn is_open(&self, block: &Block<K>) -> bool {
+    /// Reports the block's own fold state, regardless of its parent's glyph.
+    pub fn is_open(&self, block: &Block<K>) -> bool {
         let default = match block.shape {
             Shape::Plain => return true,
             Shape::Leaf { open } | Shape::Group { open } => open,
