@@ -284,6 +284,7 @@ impl Pty {
         let deadline = Instant::now() + HANG;
         loop {
             self.read();
+            let status = self.child.try_wait().unwrap();
             if self.screen.complete() && predicate(self) {
                 return;
             }
@@ -293,7 +294,6 @@ impl Pty {
                 self.screen.text(),
                 String::from_utf8_lossy(&self.output)
             );
-            let status = self.child.try_wait().unwrap();
             assert!(
                 status.is_none(),
                 "client exited {status:?} before {what}; screen:\n{}",
