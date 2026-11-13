@@ -28,8 +28,7 @@ use std::{
     },
 };
 
-mod common;
-use common::*;
+use super::common::*;
 
 fn at(ms: u64) -> Moment {
     Moment::from_millis(ms)

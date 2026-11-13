@@ -11,7 +11,7 @@ use lh_session::record::{Record, VERSION};
 use lh_testkit::tempdir;
 use std::{fs, os::unix::fs::symlink, path::Path, sync::mpsc};
 
-mod common;
+use super::common;
 
 /// Writes a real current log, or an intentionally old header, into a private directory.
 fn session(path: &Path, old: bool) {

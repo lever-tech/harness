@@ -300,7 +300,7 @@ fn reopened_child_keeps_tree() {
     assert_eq!(reopened.len(), first.len() + 1);
 }
 
-mod common;
+use super::common;
 
 #[test]
 fn unreadable_mount_never_freezes() {

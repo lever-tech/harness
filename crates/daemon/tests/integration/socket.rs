@@ -17,8 +17,7 @@ use std::{
     thread,
 };
 
-mod common;
-use common::*;
+use super::common::*;
 
 fn hello(client: &mut Client) {
     client

@@ -15,8 +15,7 @@ use lh_session::{
 };
 use std::{fs, io::Write};
 
-mod common;
-use common::*;
+use super::common::*;
 
 /// Builds a valid finished turn through the actual portable machine.
 fn records() -> Vec<Record> {
