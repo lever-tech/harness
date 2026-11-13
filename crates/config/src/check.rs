@@ -4,7 +4,7 @@ use crate::{
     read,
     schema::{self, Record},
     settings::File,
-    tree::{Found, Tree},
+    tree::Tree,
 };
 use lh_core::error::{Error, Result};
 use std::{
@@ -14,7 +14,6 @@ use std::{
 
 pub struct Check {
     pub errors: Vec<Error>,
-    warnings: Vec<String>,
     checked: usize,
     listed: usize,
 }
@@ -23,7 +22,6 @@ impl Check {
     pub fn failed(error: Error) -> Self {
         Self {
             errors: vec![error],
-            warnings: Vec::new(),
             checked: 0,
             listed: 0,
         }
@@ -39,21 +37,13 @@ impl Check {
         if !out.is_empty() {
             out += "\n\n";
         }
-        for warning in &self.warnings {
-            out += warning;
-            out.push('\n');
-        }
         let count = |n, name| format!("{n} {name}{}", if n == 1 { "" } else { "s" });
         out += &format!(
-            "Checked {} ({} listed): {}",
+            "Checked {} ({} listed): {}.\n",
             count(self.checked, "profile"),
             self.listed,
             count(self.errors.len(), "error")
         );
-        if self.errors.is_empty() {
-            out += &format!(", {}", count(self.warnings.len(), "warning"));
-        }
-        out += ".\n";
         out
     }
 }
@@ -63,7 +53,6 @@ pub fn check(
     tree: &Tree,
     prompts: impl Fn(&File) -> Result<Prompts>,
 ) -> Result<Check> {
-    tree.reset_usage();
     let profiles = tree.profiles()?;
     let listed: BTreeMap<_, _> = profiles
         .iter()
@@ -71,7 +60,6 @@ pub fn check(
         .collect();
     let mut result = Check {
         errors: Vec::new(),
-        warnings: Vec::new(),
         checked: 0,
         listed: profiles.len(),
     };
@@ -87,7 +75,6 @@ pub fn check(
         todo.push((name.clone(), found.at, found.id.clone()));
     }
     while let Some((name, at, id)) = todo.pop() {
-        tree.remember(Found { at, id: id.clone() });
         if !checked.insert(id) {
             continue;
         }
@@ -131,13 +118,5 @@ pub fn check(
         record(error);
     }
     result.checked = checked.len();
-    if result.errors.is_empty() {
-        for (id, at) in tree.unused()? {
-            let (file, mark) = tree.origin(at);
-            result
-                .warnings
-                .push(format!("unused entry {id} ({file}:{})", mark.line));
-        }
-    }
     Ok(result)
 }

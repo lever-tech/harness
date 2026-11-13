@@ -6,11 +6,7 @@
 use crate::path::resolve;
 use lh_core::error::{Error, Fact, Result};
 use lh_yaml::{Limits, Mark, Node, Value};
-use std::{
-    cell::RefCell,
-    collections::BTreeSet,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 /// Files one configuration may bring in, counting each include apart.
 pub const INSTANCES: usize = 64;
@@ -30,7 +26,6 @@ pub type Read<'a> = dyn FnMut(&Path) -> Result<Source> + 'a;
 
 pub struct Tree {
     instances: Vec<Instance>,
-    used: RefCell<BTreeSet<String>>,
 }
 
 /// One file as one include brought it in. The same file included twice is
@@ -91,7 +86,6 @@ impl Tree {
     pub fn load(root: &Path, read: &mut Read<'_>) -> Result<Self> {
         let mut tree = Self {
             instances: Vec::new(),
-            used: RefCell::default(),
         };
         tree.instance(root, None, &mut Vec::new(), read)?;
 
@@ -286,7 +280,7 @@ impl Tree {
             .walk(at.scope, path, 0)
             .map_err(|error| error.with(self.place(at)))?;
 
-        found.map(|found| self.remember(found)).ok_or_else(|| {
+        found.ok_or_else(|| {
             let reason = format!("`{path}` is neither a key of this file nor one of its inputs");
             unknown(&reason)
         })
@@ -304,9 +298,7 @@ impl Tree {
                 }
                 let (prefix, name) = path.rsplit_once('/').unwrap_or(("", path));
                 let path = join(&join(prefix, "profiles"), name);
-                self.walk(at.scope, &path, 0)?
-                    .map(|found| self.remember(found))
-                    .ok_or(error)
+                self.walk(at.scope, &path, 0)?.ok_or(error)
             }
             Err(error) => Err(error),
         }
@@ -380,7 +372,7 @@ impl Tree {
         if let Some(path) = scalar(at.node)
             && let Some(found) = self.walk(at.scope, path, hops + 1)?
         {
-            return Ok(self.remember(found));
+            return Ok(found);
         }
 
         Ok(Found { at, id })
@@ -698,6 +690,3 @@ fn descriptor(node: &Node) -> Option<std::result::Result<Parts<'_>, Mark>> {
 #[cfg(test)]
 #[path = "tree_tests.rs"]
 mod tests;
-
-#[path = "tree_usage.rs"]
-mod usage;

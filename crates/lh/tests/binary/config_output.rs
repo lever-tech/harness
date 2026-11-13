@@ -27,10 +27,9 @@ fn error(output: &Output) -> String {
 }
 
 #[test]
-fn check_prints_separate_ordinary_errors_without_unused_warnings() {
-    let root = config(
-        "profiles:\n  first:\n    model: {}\n  second:\n    model: {id: m, provider: {}}\nunused: {}\n",
-    );
+fn check_prints_separate_ordinary_errors_then_summary() {
+    let root =
+        config("profiles:\n  first:\n    model: {}\n  second:\n    model: {id: m, provider: {}}\n");
     let first = "lh: InvalidConfig: missing required field `provider`\n  path: ~/config.yaml\n  line: 3, column 12\n";
     let second = "lh: InvalidConfig: missing required field `endpoint`\n  path: ~/config.yaml\n  line: 5, column 30\n";
     for (profile, expected) in [("first", first), ("second", second)] {
@@ -55,20 +54,6 @@ fn check_prints_separate_ordinary_errors_without_unused_warnings() {
     assert_eq!(
         text(&checked),
         format!("{first}\n{second}\nChecked 2 profiles (2 listed): 2 errors.\n")
-    );
-}
-
-#[test]
-fn unused_warnings_are_shallow_and_a_reached_worker_is_a_record() {
-    let root = config(
-        "models:\n  pool: {live: {id: m, provider: {endpoint: https://provider.invalid}}, dead: {}}\n  idle: {}\nuntouched: {nested: {field: true}}\nworker: {model: models/pool/live}\nprofiles: {lead: {model: models/pool/live, agents: [worker]}}\n",
-    );
-    let checked = run(root.path(), &["config", "check", "--config", "config.yaml"]);
-    assert_eq!(checked.status.code(), Some(0));
-    assert_eq!(error(&checked), "");
-    assert_eq!(
-        text(&checked),
-        "unused entry models/idle (~/config.yaml:3)\nunused entry untouched (~/config.yaml:4)\nChecked 2 profiles (1 listed): 0 errors, 2 warnings.\n"
     );
 }
 
@@ -113,7 +98,7 @@ model:
     wire: "chat_completions"  # default
     allow_http: false  # default
     proxy_env: false  # default
-rules: ["~/crew/rules.md"]  # crew/config.yaml:3
+rules: ["crew/rules.md"]  # crew/config.yaml:3
 agents: ["crew/worker"]  # crew/config.yaml:3
 "#;
     assert_eq!(
@@ -211,4 +196,15 @@ fn included_errors_name_only_the_file_that_wrote_the_field() {
             format!("{expected}\nChecked 1 profile (1 listed): 1 error.\n")
         );
     }
+}
+
+#[test]
+fn merge_only_bases_check_cleanly() {
+    let root = config(
+        "base: &base {model: {id: m, provider: {endpoint: https://provider.invalid}}, effort: low}\nprofiles:\n  a: {<<: *base}\n  b: {<<: *base, effort: high}\n",
+    );
+    let checked = run(root.path(), &["config", "check", "--config", "config.yaml"]);
+    assert_eq!(checked.status.code(), Some(0));
+    assert_eq!(error(&checked), "");
+    assert_eq!(text(&checked), "Checked 2 profiles (2 listed): 0 errors.\n");
 }

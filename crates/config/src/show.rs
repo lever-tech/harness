@@ -1,4 +1,4 @@
-//! Effective settings with writing-file origins, and an inert whole-tree check.
+//! Effective settings with writing-file origins and root-relative path values.
 use crate::{
     layer::McpTransport,
     read,
@@ -17,15 +17,18 @@ pub fn show(cfg: &Config, tree: &Tree, home: impl Fn(&Path) -> String) -> Result
     let p = Record::read(tree, selected.at, schema::PROFILE)?;
     let m = Record::read(tree, p.need("model")?, schema::MODEL)?;
     let provider = Record::read(tree, m.need("provider")?, schema::PROVIDER)?;
+    let root = home(&cfg.path);
+    let prefix = root.rfind('/').map_or("", |end| &root[..=end]);
+    let path_value = |path: &Path| short(&home(path), prefix).to_owned();
     let profile = &cfg.profile;
     let file = &cfg.file;
     let mut values = json!({
         "effort": profile.reasoning_effort,
-        "rules": file.rules.as_ref().map(|paths| paths.iter().map(|path| home(path)).collect::<Vec<_>>()), "compact": file.compact.as_ref().map(|paths| paths.iter().map(|path| home(path)).collect::<Vec<_>>()),
-        "tool_descriptions": {"shell":file.tool_descriptions.shell.as_ref().map(|path| home(path)), "mcp":file.tool_descriptions.mcp.as_ref().map(|path| home(path)), "agent":file.tool_descriptions.agent.as_ref().map(|path| home(path))},
+        "rules": file.rules.as_ref().map(|paths| paths.iter().map(|path| path_value(path)).collect::<Vec<_>>()), "compact": file.compact.as_ref().map(|paths| paths.iter().map(|path| path_value(path)).collect::<Vec<_>>()),
+        "tool_descriptions": {"shell":file.tool_descriptions.shell.as_ref().map(|path| path_value(path)), "mcp":file.tool_descriptions.mcp.as_ref().map(|path| path_value(path)), "agent":file.tool_descriptions.agent.as_ref().map(|path| path_value(path))},
         "mcp": [], "agents": profile.agents,
         "policy": serde_json::from_str::<Value>(&file.policy.json()).expect("policy JSON"),
-        "shell": profile.shell, "mounts": file.mounts.iter().map(|(name, mount)| (name, json!({"dir":home(&mount.dir),"model":mount.model}))).collect::<BTreeMap<_,_>>(),
+        "shell": profile.shell, "mounts": file.mounts.iter().map(|(name, mount)| (name, json!({"dir":path_value(&mount.dir),"model":mount.model}))).collect::<BTreeMap<_,_>>(),
         "compact_threshold": profile.compact_threshold, "compact_reserve": p.typed::<u32>("compact_reserve")?.unwrap_or(32000),
         "compaction": profile.compaction, "command_output_bytes": profile.command_output_bytes,
         "command_timeout_s": file.command_timeout_s, "max_running_agents":profile.max_running_agents,
@@ -35,7 +38,7 @@ pub fn show(cfg: &Config, tree: &Tree, home: impl Fn(&Path) -> String) -> Result
         let mut server_value = match &server.transport {
             McpTransport::Stdio(command) => {
                 let mut words = command.words();
-                if command.program.is_absolute() { words[0] = home(&command.program); }
+                if command.program.is_absolute() { words[0] = path_value(&command.program); }
                 json!({"command": words})
             },
             McpTransport::Http(remote) => json!({
@@ -51,8 +54,6 @@ pub fn show(cfg: &Config, tree: &Tree, home: impl Fn(&Path) -> String) -> Result
     }).collect();
     values["mcp"] = json!(selections);
     // Policy must retain rule order, unlike an ordinary JSON map.
-    let root = home(&cfg.path);
-    let prefix = root.rfind('/').map_or("", |end| &root[..=end]);
     let mut out = format!("# profile {} of {root}\n", cfg.name);
     out += "model:\n";
     let model_values = json!({
@@ -72,7 +73,7 @@ pub fn show(cfg: &Config, tree: &Tree, home: impl Fn(&Path) -> String) -> Result
     out += "  provider:\n";
     let provider_values = json!({
         "endpoint":profile.endpoint,"wire":profile.wire,"api_key_command":profile.api_key_command,
-        "ca_file":file.ca_file.as_ref().map(|path| home(path)),"allow_http":file.allow_http,"proxy_env":file.proxy_env,
+        "ca_file":file.ca_file.as_ref().map(|path| path_value(path)),"allow_http":file.allow_http,"proxy_env":file.proxy_env,
     });
     rows(
         &mut out,
@@ -98,12 +99,16 @@ pub fn show(cfg: &Config, tree: &Tree, home: impl Fn(&Path) -> String) -> Result
     let mut policy = file.policy.clone();
     for argv in policy.programs() {
         if argv.program.is_absolute() {
-            argv.program = home(&argv.program).into();
+            argv.program = path_value(&argv.program).into();
         }
     }
     let origin = origin(&p, "policy", prefix);
     out += &format!("policy: {}  # {origin}\n", policy.json());
     Ok(out)
+}
+
+fn short<'a>(label: &'a str, prefix: &str) -> &'a str {
+    label.strip_prefix(prefix).unwrap_or(label)
 }
 
 fn origin(record: &Record<'_>, name: &str, prefix: &str) -> String {
@@ -112,11 +117,7 @@ fn origin(record: &Record<'_>, name: &str, prefix: &str) -> String {
         .map(|at| {
             let at = record.tree.input(at).unwrap_or(at);
             let (file, mark) = record.tree.origin(at);
-            format!(
-                "{}:{}",
-                file.strip_prefix(prefix).unwrap_or(file),
-                mark.line
-            )
+            format!("{}:{}", short(file, prefix), mark.line)
         })
         .unwrap_or_else(|| "default".into())
 }

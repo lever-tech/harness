@@ -464,22 +464,6 @@ fn auto_allows_what_policy_denies_and_its_record_names_no_rule() {
     assert_eq!(last["decision"], json!("allow"), "{last}");
     assert!(last.get("rule").is_none(), "{last}");
 }
-/// Unselected root keys are entries, not inherited settings.
-#[test]
-fn unselected_root_entries_are_reported_unused_without_affecting_profiles() {
-    let tmp = lh_testkit::tempdir();
-    let config = r#"{"shell":"printf sh","profiles":{"fixture":{
-        "model":{"id":"fixture","provider":{"endpoint":"http://127.0.0.1:1"}}
-    }}}"#;
-    fs::write(tmp.path().join("config"), config).unwrap();
-    let checked = crate::command::output(lh(tmp.path()).args(["config","check","--config","config"]));
-    lh_testkit::succeeded(&checked);
-    assert!(stdout(&checked).contains("unused entry shell"), "{checked:?}");
-    let shown = crate::command::output(lh(tmp.path()).args(["config","show","--config","config"]));
-    lh_testkit::succeeded(&shown);
-    assert!(!stdout(&shown).contains("printf sh"));
-    assert!(!tmp.path().join("s").exists());
-}
 
 #[test]
 fn policy_check_names_the_rule_that_decides() {
