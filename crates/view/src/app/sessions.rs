@@ -195,7 +195,7 @@ impl App {
 
     /// What the draft's border says at its left: where the person is, and
     /// how many other sessions need them or run. What is zero is not said.
-    pub(super) fn place(&self, waiting: usize) -> (Line, Option<std::ops::Range<usize>>) {
+    pub(super) fn place(&self, waiting: usize) -> Line {
         let session = &self.view.session;
         let ends = session.match_indices('/').map(|(at, _)| at);
         let above: Vec<&str> = ends.map(|end| &session[..end]).collect();
@@ -205,11 +205,8 @@ impl App {
         if above.len() > 1 {
             crumbs.push_str("… › ");
         }
-        let mut parent_columns = None;
         if let Some(parent) = above.last() {
-            let start = 2 + lh_front::width::columns(&crumbs);
             crumbs.push_str(&self.label(parent));
-            parent_columns = Some(start..2 + lh_front::width::columns(&crumbs));
             crumbs.push_str(" › ");
         }
         crumbs.push_str(&self.label(session));
@@ -226,6 +223,6 @@ impl App {
         if running > 0 {
             line = line.and(Style::Secondary, format!("· {running} running "));
         }
-        (line, parent_columns)
+        line
     }
 }

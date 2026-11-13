@@ -122,11 +122,6 @@ impl<T> Menu<T> {
         };
     }
 
-    /// Gives the first item row on the last screen, after the query and its border.
-    pub fn first_row(&self) -> usize {
-        self.first
-    }
-
     /// Selects an item on a row of the last screen, ignoring query and empty rows.
     pub fn hit(&mut self, row: usize) -> bool {
         let Some(offset) = row

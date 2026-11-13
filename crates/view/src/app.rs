@@ -131,8 +131,10 @@ pub struct App {
     creating: Option<u64>,
     /// The person can see the surface.
     focused: bool,
-    /// The cell regions painted by the last screen.
-    places: mouse::Places,
+    /// The draft border's row on the last screen.
+    border: usize,
+    /// The left badge's visible display columns on the last screen.
+    badge: usize,
     /// The end of a turn that is in sight, and since when.
     regarded: Option<(Seq, u64)>,
     /// One line the person should read: a refusal, a lost connection.
@@ -173,7 +175,8 @@ impl App {
             now_ms: 0,
             creating: None,
             focused: true,
-            places: mouse::Places::default(),
+            border: 0,
+            badge: 0,
             regarded: None,
             notice: None,
             notice_until: None,
@@ -286,11 +289,6 @@ impl App {
 
         if let Some(stage) = self.menus.last_mut() {
             let (lines, caret) = stage.menu.screen(self.width, self.height);
-            self.places = mouse::Places::Menu {
-                width: usize::from(self.width),
-                height: usize::from(self.height),
-                first: stage.menu.first_row(),
-            };
 
             return Screen {
                 title,
@@ -307,7 +305,7 @@ impl App {
         let rows = u16::try_from(laid.total_rows)
             .unwrap_or(most)
             .clamp(1, most);
-        let ((left, mut parent), right) = self.badges(waiting);
+        let (left, right) = self.badges(waiting);
         let draft = composer_paint::paint(&laid, self.width, rows, &left, &right);
 
         // What is always in sight, between the history and the draft.
@@ -324,20 +322,8 @@ impl App {
         self.view.outline.lay(&blocks, &content, width, history);
         self.view.rows = history;
 
-        if let Some(parent) = &mut parent {
-            let truncated = lh_front::width::columns(&left.text()) > draft.badge;
-            parent.end = parent
-                .end
-                .min(draft.badge.saturating_sub(usize::from(truncated)));
-        }
-        self.places = mouse::Places::Page {
-            width,
-            height,
-            history,
-            border: history + facts.len(),
-            badge: draft.badge,
-            parent,
-        };
+        self.border = history + facts.len();
+        self.badge = draft.badge;
 
         let above = u16::try_from(history + facts.len()).unwrap_or(u16::MAX);
         let caret = draft
@@ -544,7 +530,7 @@ impl App {
 
     /// What stands on the draft's border: the session at the left; at the
     /// right its model, or the keys that answer a question.
-    fn badges(&self, waiting: usize) -> ((Line, Option<std::ops::Range<usize>>), Line) {
+    fn badges(&self, waiting: usize) -> (Line, Line) {
         let glance = &self.view.mirror.glance;
         let left = self.place(waiting);
 
