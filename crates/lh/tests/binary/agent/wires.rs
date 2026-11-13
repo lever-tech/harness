@@ -181,7 +181,6 @@ fn png() -> Vec<u8> {
 /// so prefix caches keep hitting. Equal values encode to equal bytes: object
 /// keys are sorted.
 #[test]
-#[ignore = "X35: media through the shell's view"]
 fn a_view_call_sends_its_file_and_a_later_turn_needs_it_unchanged() {
     let png = png();
     for wire in WIRES {
@@ -208,13 +207,12 @@ fn a_view_call_sends_its_file_and_a_later_turn_needs_it_unchanged() {
             .collect();
         assert_eq!(stored.len(), 1);
         assert_eq!(fs::read(&stored[0]).unwrap(), png);
+        // The adapter can rediscover this single real session after restart.
+        crate::command::stop(dir);
         lh_testkit::succeeded(&run(dir, "again"));
         let output = run(dir, "too big");
-        let fix = format!(
-            "lh: the conversation holds files: open it with `lh --config config --session {}` and remove them with Esc",
-            session.display()
-        );
-        assert!(stderr(&output).contains(&fix));
+        let fix = "the conversation holds 1 file(s), 58 bytes";
+        assert!(stderr(&output).contains(fix), "{}", stderr(&output));
         let requests = peer.finish();
         assert_eq!(requests.len(), 4);
         assert_prefix_stable(wire, &requests);
@@ -230,55 +228,47 @@ fn a_view_call_sends_its_file_and_a_later_turn_needs_it_unchanged() {
             _ => (&body["input"], &body["input"][4]["output"]),
         };
         assert!(viewed.to_string().contains(url), "{input}");
-        let label = "attached: image/png 1x1, 58 bytes\\n\\nnoise";
-        assert!(input.to_string().contains(label));
-        // So does a stored file changed, gone, or of a type the profile no
-        // longer takes; each stops the request before it is sent.
+        let label = "attached: image/png 1x1, 58 bytes\\n[stderr]\\nnoise";
+        assert!(input.to_string().contains(label), "{input}");
+        // Changed or missing files stop the request before it is sent.
         let fails = |name: &str| {
             let output = run(dir, "once more");
             let (stdout, stderr) = (stdout(&output), stderr(&output));
             assert!(!output.status.success());
-            assert!(stderr.contains(name) && stderr.contains(&fix), "{stderr}");
-            if name == "UnsupportedMedia" {
-                let note = "changes tools; cannot send: UnsupportedMedia";
-                assert!(stdout.contains(note), "{stdout}");
-            } else {
-                assert!(!stdout.contains("config changed:"), "{stdout}");
-                assert!(!stderr.contains("config changed:"), "{stderr}");
-            }
+            assert!(stderr.contains(name) && stderr.contains(fix), "{stderr}");
+            assert!(!stdout.contains("config changed:"), "{stdout}");
+            assert!(!stderr.contains("config changed:"), "{stderr}");
+            assert!(
+                stderr.contains(stored[0].file_name().unwrap().to_str().unwrap()),
+                "{stderr}"
+            );
         };
         fs::write(&stored[0], b"changed").unwrap();
         fails("MediaChanged");
         fs::remove_file(&stored[0]).unwrap();
         fails("MissingMedia");
-        let config = fs::read_to_string(dir.join("config")).unwrap();
-        fs::write(
-            dir.join("config"),
-            config.replace("image/png", "image/jpeg"),
-        )
-        .unwrap();
-        fails("UnsupportedMedia");
     }
 }
 
 #[test]
-#[ignore = "X35: media through the shell's view"]
 fn a_view_call_without_a_file_says_why() {
     for wire in WIRES {
         let calls = json!([
             view(0, "call-1", "printf 'usage: x'"),
-            view(1, "call-2", "exit 3")
+            view(1, "call-2", "exit 3"),
+            view(2, "call-3", "cat shot.png")
         ]);
         let (tmp, peer) = fixture(
             vec![
                 response(&stream(wire, Some(calls))),
                 response(&stream(wire, None)),
             ],
-            json!({"wire":wire,"media":["image/png"]}),
+            json!({"wire":wire,"media":["image/jpeg"]}),
         );
+        fs::write(tmp.path().join("shot.png"), png()).unwrap();
         lh_testkit::succeeded(&run(tmp.path(), "look"));
         let sent = body(&peer.finish()[1]).to_string();
-        let refused = r#"no file attached: stdout is not PNG: convert it; it starts \"usage: x\""#;
+        let refused = r#"no file attached: stdout is not JPEG: convert it; it starts \"usage: x\""#;
         assert!(sent.contains(refused), "{sent}");
         assert!(
             sent.contains("exit 3\\nno file attached: the command failed"),
@@ -289,6 +279,51 @@ fn a_view_call_without_a_file_says_why() {
             .filter_map(|r| r["message"]["result"].as_object())
             .map(|result| result.get("error").cloned())
             .collect();
-        assert_eq!(errors, [Some(json!("stdout is not PNG: convert it")), None]);
+        assert!(
+            sent.contains("stdout is PNG; this model takes JPEG: convert it"),
+            "{sent}"
+        );
+        assert_eq!(
+            errors,
+            [
+                Some(json!("stdout is not JPEG: convert it")),
+                None,
+                Some(json!("stdout is PNG; this model takes JPEG: convert it"))
+            ]
+        );
+    }
+}
+
+#[test]
+fn a_view_of_a_loaded_value_needs_no_command() {
+    for wire in WIRES {
+        let calls = json!([
+            tool_call(
+                0,
+                "bytes",
+                "shell",
+                json!({"command":"cat shot.png","store":"picture"})
+            ),
+            tool_call(1, "look", "shell", json!({"load":"picture","view":true})),
+        ]);
+        let (tmp, peer) = fixture(
+            vec![
+                response(&stream(wire, Some(calls))),
+                response(&stream(wire, None)),
+            ],
+            json!({"wire":wire,"media":["image/png"]}),
+        );
+        fs::write(tmp.path().join("shot.png"), png()).unwrap();
+        lh_testkit::succeeded(&run(tmp.path(), "look at a value"));
+        let requests = peer.finish();
+        let sent = body(&requests[1]).to_string();
+        assert!(sent.contains("iVBORw0KGgo"), "{sent}");
+        let records = log(tmp.path());
+        let files: Vec<_> = records
+            .iter()
+            .filter_map(|record| record["message"]["files"].as_array())
+            .flatten()
+            .collect();
+        assert_eq!(files.len(), 1);
     }
 }

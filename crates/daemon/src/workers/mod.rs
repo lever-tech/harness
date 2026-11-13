@@ -8,6 +8,7 @@ mod agent;
 mod consult;
 mod freeze;
 mod mcp;
+mod media;
 mod output;
 mod request;
 mod shell;

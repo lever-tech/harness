@@ -72,9 +72,6 @@ fn perform(
     if call.load.is_some() && input.is_none() {
         return Err(Error::new("MissingLoad"));
     }
-    if call.view {
-        return Err(Error::new("Unsupported"));
-    }
     let objects = Objects::open(&settings.directory)?;
     let mut output = objects.writer(VALUE_LIMIT)?;
     let mut diagnostic = objects.writer(DIAGNOSTIC_LIMIT)?;
@@ -82,12 +79,21 @@ fn perform(
     let started = settings.clock.moment();
     let keep = settings.config.profile.command_output_bytes.0 as usize;
     let mut viewed = Vec::new();
+    let sink: &mut dyn std::io::Write = if call.view { &mut viewed } else { &mut output };
     let ran = match call.command {
         Some(_) => executor::separate::execute(
             (call, input.as_ref()),
             settings.config.variables.as_slice(),
-            (&mut output, &mut diagnostic, &mut dropped),
-            (conversation::OUTPUT_LIMIT, keep, DIAGNOSTIC_LIMIT as usize),
+            (sink, &mut diagnostic, &mut dropped),
+            (
+                if call.view {
+                    lh_core::media::FILE_LIMIT
+                } else {
+                    conversation::OUTPUT_LIMIT
+                },
+                if call.view { 0 } else { keep },
+                DIAGNOSTIC_LIMIT as usize,
+            ),
             flag,
             &settings.clock,
         ),
@@ -95,7 +101,7 @@ fn perform(
             input.as_ref().ok_or(Error::new("MissingLoad"))?,
             &mut output,
             &mut viewed,
-            false,
+            call.view,
             keep,
             flag,
         ),
@@ -119,14 +125,22 @@ fn perform(
         }
     };
     let partial = run.status != Status::Exited || run.escaped;
-    let (mut result, mut text) = super::output::report(
-        settings,
-        run,
-        output,
-        (started, number),
-        (call.store.as_deref(), call.timeout),
-        None,
-    )?;
+    let mut files = Vec::new();
+    let (mut result, mut text) = if call.view {
+        let (result, text, media) =
+            super::media::attach(settings, call, run, &viewed, started, number)?;
+        files.extend(media);
+        (result, text)
+    } else {
+        super::output::report(
+            settings,
+            run,
+            output,
+            (started, number),
+            (call.store.as_deref(), call.timeout),
+            None,
+        )?
+    };
     let diagnostic = diagnostic.finish(Kind::Bytes, None, partial || dropped)?;
     if diagnostic.bytes > 0 {
         let bytes = std::fs::read(objects.path(&diagnostic.id))?;
@@ -151,5 +165,7 @@ fn perform(
             value: diagnostic,
         });
     }
-    Ok(Message::tool(call.tool_call_id.clone(), result, text))
+    let mut message = Message::tool(call.tool_call_id.clone(), result, text);
+    message.files = files;
+    Ok(message)
 }
