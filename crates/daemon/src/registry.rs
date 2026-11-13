@@ -144,6 +144,10 @@ pub enum Post {
     Watch(Sink<Vec<Brief>>),
     /// A wait's time may be up.
     Tick,
+    /// A client that would start another lh as the owner came, and nobody
+    /// else is here. With no turn running the owner leaves for it, as on
+    /// `Close`. The reply is whether it leaves.
+    Yield(Sink<bool>),
     /// Stops turns, waits for their synced completion, then closes all actors.
     Shutdown,
     Close,
@@ -324,6 +328,13 @@ impl<H: Host> Registry<H> {
             }
 
             Post::Tick => {}
+
+            Post::Yield(mut reply) => {
+                let rests = self.live.keys().all(|id| !self.busy(id));
+
+                let _ = reply.send(rests);
+                self.closing |= rests;
+            }
 
             Post::Shutdown => {
                 self.closing = true;

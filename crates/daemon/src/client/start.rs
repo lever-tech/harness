@@ -38,23 +38,27 @@ pub(super) fn connect(state: &Path, launch: &Launch) -> Result<Connection> {
             lh_core::digest::hex(&bytes)
         }
     };
-    match attach(&path, &identity, launch.attended, launch.wait) {
+    let attach = |wait| attach(&path, &identity, launch.attended, &launch.build, wait);
+    let left = match attach(launch.wait) {
         Ok(connection) => return Ok(connection),
-        Err(error) if unavailable(&error) => {}
+        Err(error) if unavailable(&error) => None,
+        Err(error) if hung_up(&error) => Some(error),
         Err(error) => return Err(error),
-    }
+    };
     // Serialize launchers on another stable directory inode, not a persistent
     // lock file. The daemon locks state itself; this gate covers only startup.
     let _starting = startup_lock(&state.join("sessions"), until)?;
-    match attach(
-        &path,
-        &identity,
-        launch.attended,
-        until.saturating_duration_since(Instant::now()),
-    ) {
+    let left = match attach(until.saturating_duration_since(Instant::now())) {
         Ok(connection) => return Ok(connection),
-        Err(error) if unavailable(&error) => {}
+        Err(error) if unavailable(&error) => left,
+        Err(error) if hung_up(&error) => Some(error),
         Err(error) => return Err(error),
+    };
+    // An owner that hung up unanswered makes way for this lh, and still
+    // holds the state until its sessions are closed: the one started here
+    // would find it taken. One that keeps it never left: it had no room.
+    if let Some(error) = left {
+        drop(startup_lock(&state, until).map_err(|_| error)?);
     }
     let mut log = directory.file("daemon.log", Open::Either)?;
     // Diagnostic output is append-only across competing launchers.
@@ -67,6 +71,11 @@ pub(super) fn connect(state: &Path, launch: &Launch) -> Result<Connection> {
     command.args(["daemon", "--state-dir"]).arg(&state);
     if let Some(config) = &launch.config {
         command.arg("--config").arg(config);
+    }
+    // The owner is called what this client calls it, whatever file runs:
+    // one that came to another name would leave for the client it serves.
+    if !launch.build.is_empty() {
+        command.arg("--build").arg(&launch.build);
     }
     command
         .stdin(Stdio::null())
@@ -95,7 +104,7 @@ pub(super) fn connect(state: &Path, launch: &Launch) -> Result<Connection> {
         if remaining.is_zero() {
             return Err(Error::new("DaemonStartupTimeout"));
         }
-        match attach(&path, &identity, launch.attended, remaining) {
+        match attach(remaining) {
             Ok(connection) => return Ok(connection),
             Err(error) if unavailable(&error) || error.name() == "UnsafePermissions" => {}
             Err(error) => return Err(error),
@@ -120,7 +129,18 @@ pub(super) fn connect(state: &Path, launch: &Launch) -> Result<Connection> {
 
 fn unavailable(error: &Error) -> bool {
     error.name() == Error::FILE_NOT_FOUND
-        || error.facts().iter().any(|fact| matches!(fact, Fact::Os(code) if matches!(*code, libc::ENOENT | libc::ECONNREFUSED | libc::EAGAIN)))
+        || os(error, &[libc::ENOENT, libc::ECONNREFUSED, libc::EAGAIN])
+}
+
+/// Whether the owner closed the connection without an answer.
+fn hung_up(error: &Error) -> bool {
+    error.name() == "DaemonClosed" || os(error, &[libc::EPIPE, libc::ECONNRESET])
+}
+
+fn os(error: &Error, codes: &[i32]) -> bool {
+    let named = |fact: &Fact| matches!(fact, Fact::Os(code) if codes.contains(code));
+
+    error.facts().iter().any(named)
 }
 
 // Waits on an unlock notification, then competes for the exclusive launch gate.

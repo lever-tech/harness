@@ -22,7 +22,28 @@ use std::{collections::VecDeque, sync::Arc};
 
 /// The version of what goes over a connection: `Up`, `Down` and all they
 /// hold. Owner and client must agree on it.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
+
+/// What every version reads of a first message, up or down, whatever else
+/// the message holds: a `Hello` only ever gains fields. It is how two of
+/// different versions still tell each other so.
+#[derive(Deserialize)]
+pub struct Greeting {
+    #[serde(rename = "type")]
+    kind: String,
+    pub version: u32,
+    #[serde(default)]
+    pub build: String,
+}
+
+impl Greeting {
+    /// The greeting in `line`, if it is a `Hello` of any version.
+    pub fn read(line: &[u8]) -> Option<Self> {
+        let greeting: Self = serde_json::from_slice(line).ok()?;
+
+        (greeting.kind == "hello").then_some(greeting)
+    }
+}
 
 /// What a client sends up to the owner of the sessions, over one
 /// connection. Nothing is answered unless it says so: what a client asked
@@ -40,6 +61,13 @@ pub enum Up {
         /// prompts, wait for that person with what they ask.
         #[serde(default)]
         attended: bool,
+        /// Which lh this client starts as the owner when there is none, in
+        /// words only it need understand: another lh, or that one replaced,
+        /// says something else. An owner that says something else and that
+        /// nobody uses leaves instead of answering, and the client starts
+        /// its own. Empty from a client that starts none.
+        #[serde(default)]
+        build: String,
     },
     /// List the sessions: all that are known, then each when it changes.
     Watch,

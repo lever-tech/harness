@@ -75,17 +75,24 @@ impl Owner {
     }
 
     pub(super) fn stop(&mut self, signal: i32) {
-        let mut child = self.child.take().unwrap();
+        let child = self.child.as_ref().unwrap();
         // SAFETY: the child is owned and unreaped, so this PID cannot be reused.
         assert_eq!(unsafe { libc::kill(child.id() as _, signal) }, 0);
+        self.left();
+        assert!(!self.state.join("daemon.sock").exists());
+        assert!(!self.state.join(".daemon.lock").exists());
+    }
+
+    /// Waits until the owner has left, which it did in good order.
+    fn left(&mut self) {
+        let mut child = self.child.take().unwrap();
+
         assert_eq!(
             lh_testkit::exited(&mut child),
             Some(0),
             "{}",
             fs::read_to_string(self.state.join("daemon.log")).unwrap()
         );
-        assert!(!self.state.join("daemon.sock").exists());
-        assert!(!self.state.join(".daemon.lock").exists());
     }
 }
 
@@ -478,45 +485,90 @@ fn reopened_root_keeps_the_saved_attended_tree() {
     assert_eq!(provider.finish().len(), 2);
 }
 
+/// How a client in this process starts the owner of `root`: the built lh
+/// under the test clock, which the client says is the lh `build`.
+fn launch(root: &Path, build: &str) -> Launch {
+    let program = root.join("lh-launch");
+    fs::write(
+        &program,
+        format!(
+            "#!/bin/sh\nexport LH_CLOCK='{}'\nexec '{}' \"$@\"\n",
+            lh_testkit::clock(root).display(),
+            env!("CARGO_BIN_EXE_lh")
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+
+    Launch {
+        program,
+        config: Some(root.join("config.json")),
+        wait: HANG,
+        attended: false,
+        client: None,
+        build: build.into(),
+    }
+}
+
+#[test]
+fn an_owner_nobody_uses_makes_way_for_a_client_of_another_lh() {
+    let root = tempdir();
+    let provider = Peer::start(vec![]);
+    settings(root.path(), &provider);
+    let (mut owner, connection) = Owner::start(root.path());
+    let state = owner.state.clone();
+    let launch = launch(root.path(), "next");
+    let pid = || lh_testkit::runtime_pid(&state.join("daemon.sock")).unwrap();
+    let first = pid();
+
+    // Somebody is here: it stays, and serves the newcomer as well.
+    let mut other = client::connect_or_start_with(&state, &launch).unwrap();
+    other.send(&Up::Watch).unwrap();
+    assert!(matches!(next(&other), Down::Briefs { .. }));
+    assert_eq!(pid(), first);
+    assert!(owner.alive());
+
+    // Nobody is, once it has seen the two go: it leaves, and the client
+    // starts the owner it serves from then on.
+    drop(other);
+    drop(connection);
+    let mut other = loop {
+        let other = client::connect_or_start_with(&state, &launch).unwrap();
+
+        if pid() != first {
+            break other;
+        }
+    };
+    owner.left();
+    other.send(&Up::Watch).unwrap();
+    assert!(matches!(next(&other), Down::Briefs { .. }));
+
+    // Which is the lh that client says, and so stays for the next like it.
+    let second = pid();
+    drop(other);
+    let other = client::connect_or_start_with(&state, &launch).unwrap();
+    assert_eq!(pid(), second);
+    let ready = fs::read_to_string(state.join("daemon.log")).unwrap();
+    assert_eq!(ready.matches("daemon ready").count(), 2, "{ready}");
+
+    drop(other);
+    end(&state, second);
+}
+
 #[test]
 fn simultaneous_autostart_has_one_owner_and_two_live_connections() {
     let root = tempdir();
     let provider = Peer::start(vec![]);
     settings(root.path(), &provider);
-    let wrapper = root.path().join("lh-launch");
-    fs::write(
-        &wrapper,
-        format!(
-            "#!/bin/sh\nexport LH_CLOCK='{}'\nexec '{}' \"$@\"\n",
-            lh_testkit::clock(root.path()).display(),
-            env!("CARGO_BIN_EXE_lh")
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
     let state = root.path().join("daemon");
     let barrier = Arc::new(Barrier::new(2));
     let clients: Vec<_> = (0..2)
         .map(|_| {
-            let (state, barrier, wrapper, config) = (
-                state.clone(),
-                barrier.clone(),
-                wrapper.clone(),
-                root.path().join("config.json"),
-            );
+            let (state, barrier) = (state.clone(), barrier.clone());
+            let launch = launch(root.path(), "");
             thread::spawn(move || {
                 barrier.wait();
-                client::connect_or_start_with(
-                    &state,
-                    &Launch {
-                        program: wrapper,
-                        config: Some(config),
-                        wait: HANG,
-                        attended: false,
-                        client: None,
-                    },
-                )
-                .unwrap()
+                client::connect_or_start_with(&state, &launch).unwrap()
             })
         })
         .collect();
@@ -597,6 +649,7 @@ fn a_client_that_never_reads_cannot_delay_another_turn() {
             attended: false,
             version: VERSION,
             client: "1111111111111111".into(),
+            build: String::new(),
         })
         .unwrap();
 

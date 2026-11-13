@@ -52,7 +52,7 @@ const SPECS: &[Spec] = &[
     ),
     (
         "daemon",
-        "[--config FILE] [--state-dir DIR]",
+        "[--config FILE] [--state-dir DIR] [--build NAME]",
         "own sessions on a private socket until terminated",
         daemon::run,
     ),

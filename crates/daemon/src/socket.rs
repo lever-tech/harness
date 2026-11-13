@@ -2,7 +2,7 @@
 //! per client. Sinks encode without waiting; only socket threads do I/O.
 use crate::{
     actor::Sink,
-    connection::Connection,
+    connection::{Connection, House},
     log::RECORD_LIMIT,
     registry::Post,
     transport::{encode, read_line},
@@ -49,12 +49,16 @@ pub struct Server {
     lock_identity: (u64, u64),
     path: PathBuf,
     active: Arc<AtomicUsize>,
+    house: Arc<House>,
 }
 
 impl Server {
     /// Creates a 0700 directory if absent; unsafe existing paths are refused.
     /// Binding/ownership/stale cleanup and peer checks reuse host's leaves.
-    pub fn bind(path: &Path) -> Result<Self> {
+    ///
+    /// `build` is which lh this owner is, as its clients say theirs: see
+    /// `Up::Hello`. An owner with an empty one leaves for no client.
+    pub fn bind(path: &Path, build: String) -> Result<Self> {
         let _directory = if path.exists() {
             Directory::open(path)?
         } else {
@@ -80,6 +84,7 @@ impl Server {
             lock_identity,
             path: path.join(NAME),
             active: Arc::new(AtomicUsize::new(0)),
+            house: House::new(build),
         })
     }
 
@@ -113,7 +118,7 @@ impl Server {
         host::peer(&stream)?;
         let permit =
             reserve(self.active.clone()).ok_or_else(|| Error::new("ConnectionCapacity"))?;
-        Peer::start(stream, registry, permit)
+        Peer::start(stream, registry, self.house.clone(), permit)
     }
 }
 
@@ -172,6 +177,7 @@ impl Peer {
     fn start(
         stream: UnixStream,
         registry: std::sync::mpsc::Sender<Post>,
+        house: Arc<House>,
         permit: Permit,
     ) -> Result<Self> {
         // A local discovery probe can close before accept. On macOS the
@@ -211,12 +217,9 @@ impl Peer {
             thread::Builder::new()
                 .name("connection-read".into())
                 .spawn(move || {
-                    let mut connection = Connection::new(registry, down);
+                    let mut connection = Connection::new(registry, house, down);
                     while let Ok(Some(line)) = read_line(&mut reader, RECORD_LIMIT) {
-                        let Ok(up) = serde_json::from_slice::<Up>(&line) else {
-                            break;
-                        };
-                        connection.take(up);
+                        connection.read(&line);
                         if connection.is_closed() {
                             break;
                         }

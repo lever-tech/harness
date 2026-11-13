@@ -34,6 +34,7 @@ fn every_message_up_reads_back_as_it_was() {
             attended: false,
             version: VERSION,
             client: "00000000000000aa".into(),
+            build: String::new(),
         },
         Up::Watch,
         Up::Create {
