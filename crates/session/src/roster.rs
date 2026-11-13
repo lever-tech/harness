@@ -6,7 +6,7 @@
 use crate::record::{Outcome, Seq};
 use lh_core::{status::Phase, usage::UsageTotal};
 use serde::{Deserialize, Serialize};
-use std::cmp::Reverse;
+use std::{cmp::Reverse, collections::BTreeMap};
 
 /// How a session's last turn ended.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -93,10 +93,75 @@ impl Brief {
     }
 }
 
-/// The order of the list: what needs the person, then what runs, then the
-/// rest; within each, the most recently active first.
-pub fn order(briefs: &mut [Brief]) {
-    briefs.sort_by(|a, b| a.rank().cmp(&b.rank()).then_with(|| a.id.cmp(&b.id)));
+/// The sessions in the order of the list, each with how far beneath its
+/// root it is.
+///
+/// The list is a tree: a session stands right above those beneath it, and
+/// among its siblings where the most pressing of all it holds puts it.
+/// What needs the person comes first, then what runs, then the rest by
+/// when each was last active.
+///
+/// Of the agents, those at work or in need are listed, and all of the tree
+/// `near` is in: the others are found from their parent.
+pub fn list<'a>(
+    briefs: impl IntoIterator<Item = &'a Brief>,
+    near: Option<&str>,
+) -> Vec<(usize, &'a Brief)> {
+    let briefs: Vec<&Brief> = briefs.into_iter().collect();
+
+    // How each session stands with all beneath it.
+    let mut ranks: BTreeMap<&str, Rank> = BTreeMap::new();
+
+    for brief in &briefs {
+        let own = brief.rank();
+        let mut above = Some(brief.id.as_str());
+
+        while let Some(id) = above {
+            let rank = ranks.entry(id).or_insert(own);
+            *rank = (*rank).min(own);
+
+            above = id.rsplit_once('/').map(|(parent, _)| parent);
+        }
+    }
+
+    let near = near.map(root);
+    let mut listed: Vec<&Brief> = briefs
+        .into_iter()
+        .filter(|brief| {
+            let quiet = ranks[brief.id.as_str()].0 == Attention::Idle;
+
+            brief.parent().is_none() || Some(root(&brief.id)) == near || !quiet
+        })
+        .collect();
+    listed.sort_by_cached_key(|brief| path(&ranks, brief));
+
+    let depth = |brief: &Brief| brief.id.matches('/').count();
+    listed
+        .into_iter()
+        .map(|brief| (depth(brief), brief))
+        .collect()
+}
+
+/// Where a session stands: see `Brief::rank`.
+type Rank = (Attention, Reverse<u64>);
+
+/// The session a person began, of which `session` is one or an agent.
+fn root(session: &str) -> &str {
+    session.split('/').next().unwrap_or(session)
+}
+
+/// What a session is sorted by: how each session from its root down to it
+/// stands, with the id that tells apart two that stand alike.
+fn path<'a>(ranks: &BTreeMap<&str, Rank>, brief: &'a Brief) -> Vec<(Rank, &'a str)> {
+    let ends = brief.id.match_indices('/').map(|(at, _)| at);
+
+    ends.chain([brief.id.len()])
+        .map(|end| {
+            let id = &brief.id[..end];
+
+            (ranks[id], id)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -179,13 +244,30 @@ mod tests {
         let mut asking = brief("parent/asking", 1);
         asking.phase = Some(Phase::Approval);
 
-        let mut briefs = vec![idle_old, idle_new, running, unseen, failed, asking];
-        order(&mut briefs);
+        let mut resting = brief("new/resting", 9);
+        resting.ended = ended(3, Outcome::Completed);
 
-        let ids: Vec<_> = briefs.iter().map(|brief| brief.id.as_str()).collect();
+        let briefs = [idle_old, idle_new, running, unseen, failed, asking, resting];
+        let ids = |near| {
+            let listed = list(&briefs, near).into_iter();
+            listed.map(|(depth, brief)| (depth, brief.id.as_str()))
+        };
+
+        // An agent that needs nobody is found from its parent.
         assert_eq!(
-            ids,
-            ["parent/asking", "failed", "unseen", "running", "new", "old"]
+            ids(None).collect::<Vec<_>>(),
+            [
+                (1, "parent/asking"),
+                (0, "failed"),
+                (0, "unseen"),
+                (0, "running"),
+                (0, "new"),
+                (0, "old")
+            ]
         );
+
+        // From within its tree it is listed, right beneath its parent.
+        let near: Vec<_> = ids(Some("new")).collect();
+        assert_eq!(near[4..], [(0, "new"), (1, "new/resting"), (0, "old")]);
     }
 }

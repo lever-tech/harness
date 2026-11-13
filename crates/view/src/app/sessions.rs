@@ -12,21 +12,17 @@ use super::{
 use crate::{
     command::Way,
     menu::{Item, Menu},
+    roster,
 };
-use lh_core::status::Phase;
 use lh_front::{Line, line::Style};
 use lh_session::{
     protocol::Up,
-    record::{Outcome, Seq},
+    record::Seq,
     roster::{Attention, Brief},
 };
-use std::{cmp::Reverse, collections::BTreeMap};
 
 /// How long the end of a turn is in sight before it counts as looked at.
 const DWELL_MS: u64 = 1_000;
-
-/// How a session stands among the others: see `Brief::rank`.
-type Rank = (Attention, Reverse<u64>);
 
 impl App {
     /// Puts `session` on screen. The one that was there stays as it was
@@ -128,65 +124,17 @@ impl App {
         );
     }
 
-    /// Every session to list, in order: what needs the person, then what
-    /// runs, then the rest by when it was last active. A session stands
-    /// right above those beneath it, and where the most pressing of them
-    /// puts it. Of another session's agents only those at work or in need
-    /// are listed: the rest are found from their parent.
+    /// Every session to list, as `roster::rows` orders and words them.
     fn listing(&self) -> Vec<Item<Choice>> {
-        let mut ranks: BTreeMap<&str, Rank> = BTreeMap::new();
+        let now = self.origin.started_unix_ms.saturating_add(self.now_ms);
+        let rows = roster::rows(&self.briefs, Some(&self.view.session), now);
 
-        for brief in self.briefs.values() {
-            let own = brief.rank();
-            let mut above = Some(brief.id.as_str());
+        let listed = rows.into_iter().map(|row| {
+            let session = Choice::Session(row.id);
 
-            while let Some(id) = above {
-                let rank = ranks.entry(id).or_insert(own);
-                *rank = (*rank).min(own);
-
-                above = id.rsplit_once('/').map(|(parent, _)| parent);
-            }
-        }
-
-        let tree = root(&self.view.session);
-        let mut listed: Vec<&Brief> = (self.briefs.values())
-            .filter(|brief| {
-                let quiet = ranks[brief.id.as_str()].0 == Attention::Idle;
-
-                brief.parent().is_none() || root(&brief.id) == tree || !quiet
-            })
-            .collect();
-        listed.sort_by_cached_key(|brief| path(&ranks, brief));
-
-        let row = |brief: &Brief| {
-            let depth = brief.id.matches('/').count();
-            let name = format!("{}{}", "  ".repeat(depth), self.label(&brief.id));
-
-            let unseen = matches!(brief.attention(), Attention::Failed | Attention::Unseen)
-                && brief.fault.is_none();
-            let here = (brief.id == self.view.session).then_some("here");
-            let about: Vec<&str> = [here, Some(state(brief)), unseen.then_some("unseen")]
-                .into_iter()
-                .flatten()
-                .collect();
-
-            // How long it has run, or has been at rest.
-            let now = self.origin.started_unix_ms.saturating_add(self.now_ms);
-            let since = since(now.saturating_sub(brief.active_ms));
-            let aside = match brief.name {
-                Some(_) => format!("{} · {since}", self.short(&brief.id)),
-                None => since,
-            };
-
-            item(
-                &name,
-                &about.join(" · "),
-                aside,
-                Choice::Session(brief.id.clone()),
-            )
-        };
-
-        listed.into_iter().map(row).collect()
+            item(&row.name, &row.about, row.aside, session)
+        });
+        listed.collect()
     }
 
     /// Says that the end of the shown session's last turn was looked at,
@@ -235,38 +183,15 @@ impl App {
         (news && shown && looking).then_some(seq)
     }
 
-    /// What a session is called: its name, or as much of its id as tells
-    /// it from the others.
+    /// What a session is called. Of the one on screen the view knows it
+    /// before the list does.
     pub(super) fn label(&self, session: &str) -> String {
-        let name = match session == self.view.session {
-            true => self.view.mirror.glance.name.as_ref(),
-            false => self
-                .briefs
-                .get(session)
-                .and_then(|brief| brief.name.as_ref()),
-        };
+        let shown = &self.view.mirror.glance.name;
 
-        name.cloned()
-            .unwrap_or_else(|| self.short(session).to_owned())
-    }
-
-    /// A session's id as it is shown: an agent's own part of it, and of
-    /// any other the first six symbols, or more where two begin alike.
-    fn short<'a>(&self, session: &'a str) -> &'a str {
-        if let Some((_, own)) = session.rsplit_once('/') {
-            return own;
+        match shown {
+            Some(name) if session == self.view.session => name.clone(),
+            _ => roster::label(&self.briefs, session),
         }
-
-        let alone = |begins: &str| {
-            let mut others = self.briefs.keys().filter(|id| *id != session);
-
-            !others.any(|id| id.starts_with(begins))
-        };
-        let ends = (6..session.len()).filter(|end| session.is_char_boundary(*end));
-
-        ends.map(|end| &session[..end])
-            .find(|begins| alone(begins))
-            .unwrap_or(session)
     }
 
     /// What the draft's border says at its left: where the person is, and
@@ -304,54 +229,4 @@ impl App {
         }
         line
     }
-}
-
-/// How a session stands, in a word or two.
-pub(super) fn state(brief: &Brief) -> &'static str {
-    match (&brief.fault, brief.phase, &brief.ended) {
-        (Some(_), _, _) => "failed",
-
-        (None, Some(Phase::Approval), _) => "asks you",
-        (None, Some(phase), _) => phase.label(),
-
-        (None, None, Some(ended)) => match ended.outcome {
-            Outcome::Completed => "done",
-            Outcome::ApprovalRequired => "needs approval",
-            Outcome::Cancelled => "stopped",
-            Outcome::Failed => "failed",
-        },
-
-        (None, None, None) => "idle",
-    }
-}
-
-/// A length of time as the list says it: to the minute, the hour, the day.
-fn since(ms: u64) -> String {
-    let minutes = ms / 60_000;
-
-    match minutes {
-        0 => "now".into(),
-        1..60 => format!("{minutes}m"),
-        60..2_880 => format!("{}h", minutes / 60),
-        _ => format!("{}d", minutes / 1_440),
-    }
-}
-
-/// The session a person began, of which `session` is one or an agent.
-fn root(session: &str) -> &str {
-    session.split('/').next().unwrap_or(session)
-}
-
-/// What a session is sorted by: how each session from its root down to it
-/// stands, with the id that tells apart two that stand alike.
-fn path<'a>(ranks: &BTreeMap<&str, Rank>, brief: &'a Brief) -> Vec<(Rank, &'a str)> {
-    let ends = brief.id.match_indices('/').map(|(at, _)| at);
-
-    ends.chain([brief.id.len()])
-        .map(|end| {
-            let id = &brief.id[..end];
-
-            (ranks[id], id)
-        })
-        .collect()
 }
