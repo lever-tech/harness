@@ -8,7 +8,7 @@ description = "Lever Harness: a small native agent — streaming inference, rule
 # `spawn`, not a target of its own.
 autotests = false
 
-# Bin-only keeps the CLI and control unit tests in the native bin harness.
+# Bin-only keeps CLI unit tests in the native bin harness.
 [[bin]]
 name = "lh"
 path = "src/main.rs"
@@ -29,7 +29,6 @@ harness = false
 
 [dependencies]
 libc = "0.2"
-serde = { workspace = true }
 serde_json = { workspace = true }
 lh-config = { path = "../config" }
 lh-core = { path = "../core" }

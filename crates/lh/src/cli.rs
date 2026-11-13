@@ -267,7 +267,6 @@ fn parse(args: &[String]) -> Result<Invocation<'_>> {
     Ok(invocation)
 }
 pub fn main() -> u8 {
-    // The config named, for a hint that reopens the session.
     let result = (|| {
         let raw: Vec<_> = std::env::args_os().skip(1).collect();
         let args = raw

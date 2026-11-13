@@ -1,4 +1,4 @@
-//! Shared configuration, session preparation and error presentation.
+//! Shared configuration lookup and error presentation.
 use super::*;
 
 pub(super) fn config_path(invocation: &Invocation<'_>) -> Result<PathBuf> {

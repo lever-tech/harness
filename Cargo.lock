@@ -111,7 +111,6 @@ dependencies = [
  "lh-view",
  "libc",
  "rustls",
- "serde",
  "serde_json",
 ]
 
