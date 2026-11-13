@@ -239,6 +239,36 @@ fn later_answers_nothing_and_a_paste_cannot_answer() {
 }
 
 #[test]
+fn a_question_put_off_is_come_back_to_from_the_draft_and_the_history() {
+    let mut app = following();
+    let waiting = Key::parse("alt+]").unwrap();
+
+    // With nothing asked there is nothing to come back to.
+    press(&mut app, waiting);
+    assert_eq!(app.focus(), Focus::Composer);
+
+    ask(&mut app, "c1");
+    press(&mut app, Key::new(Code::Esc));
+    assert!(text(&mut app).contains("alt+] answer"));
+
+    press(&mut app, waiting);
+    assert_eq!(app.focus(), Focus::Question);
+
+    // Put off again, it gives the keys back to where they were.
+    press(&mut app, Key::new(Code::Esc));
+    press(&mut app, Key::new(Code::Esc));
+    assert_eq!(app.focus(), Focus::History);
+    assert!(text(&mut app).contains("] a answer"));
+
+    press(&mut app, char(']'));
+    press(&mut app, char('a'));
+    assert_eq!(app.focus(), Focus::Question);
+
+    press(&mut app, Key::new(Code::Esc));
+    assert_eq!(app.focus(), Focus::History);
+}
+
+#[test]
 fn a_question_that_goes_away_gives_the_keys_back() {
     let mut app = following();
     press(&mut app, Key::new(Code::Esc));

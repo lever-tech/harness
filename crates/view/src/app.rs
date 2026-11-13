@@ -345,6 +345,13 @@ impl App {
             Action::Deny => self.answer(Approval::Deny, intents),
             Action::Later => self.focus = self.before,
 
+            // This session is the first that needs the person: a question
+            // put off is come back to as any other session's would be.
+            Action::Waiting(_) if self.mirror.question.is_some() => {
+                self.before = self.focus;
+                self.focus = Focus::Question;
+            }
+
             _ => self.notice = Some("this client cannot do that yet".into()),
         }
     }
@@ -534,6 +541,20 @@ impl App {
                     .collect();
 
                 Line::new(Style::Accent, &format!(" {} ─", keys.join(" · ")))
+            }
+
+            // A question put off: how to come back to it.
+            _ if self.mirror.question.is_some() => {
+                let keys = COMMANDS
+                    .iter()
+                    .find(|command| command.action == Action::Waiting(Way::On))
+                    .map(|command| self.keymap.keys(command, self.focus))
+                    .unwrap_or_default();
+
+                match keys.first() {
+                    Some(key) => Line::new(Style::Accent, &format!(" {key} answer ─")),
+                    None => Line(Vec::new()),
+                }
             }
 
             _ if glance.model.is_empty() => Line(Vec::new()),
