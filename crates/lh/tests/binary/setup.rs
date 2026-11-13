@@ -27,31 +27,26 @@ fn sent(peer: Peer) -> Value {
 }
 
 #[test]
-fn init_writes_the_default_starter_and_keeps_what_it_replaces() {
+fn the_printed_default_is_a_configuration_once_it_is_a_file() {
     let tmp = lh_testkit::tempdir();
     let dir = tmp.path().join("config/lh");
     let config = dir.join("config.yaml");
-    let init = |force: bool| {
-        let mut command = lh(tmp.path());
-        command.arg("init");
-        if force {
-            command.arg("--force");
-        }
-        output(&mut command)
-    };
-    let first = init(false);
-    lh_testkit::succeeded(&first);
-    let stdout = String::from_utf8_lossy(&first.stdout);
-    let next = "profile claude is the default; it reads its key with: printenv ANTHROPIC_API_KEY";
-    assert!(stdout.contains(next), "{stdout}");
-    let written = fs::read(&config).unwrap();
-    let mode = fs::metadata(&config).unwrap().permissions().mode();
-    assert_eq!(mode & 0o777, 0o600);
-    let names: Vec<_> = (fs::read_dir(&dir).unwrap())
-        .map(|e| e.unwrap().file_name().into_string().unwrap())
-        .collect();
-    assert_eq!(names, ["config.yaml"]);
-    assert_eq!(stdout.matches("Wrote ").count(), 1, "{stdout}");
+
+    // With none, the error says where one comes from, and nothing is written.
+    let missing = output(lh(tmp.path()).args(["config", "show"]));
+    assert_eq!(missing.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(
+        stderr.ends_with("\"lh config default\" prints one to start from\n"),
+        "{stderr}"
+    );
+    assert!(!dir.exists());
+
+    let printed = output(lh(tmp.path()).args(["config", "default"]));
+    lh_testkit::succeeded(&printed);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(&config, &printed.stdout).unwrap();
+
     // An `agent` call is checked as the child's profile, which the default allows.
     for (call, code, decision) in [("shell pwd", 4, "ask"), ("agent cheap", 0, "allow")] {
         let mut check = lh(tmp.path());
@@ -81,23 +76,6 @@ fn init_writes_the_default_starter_and_keeps_what_it_replaces() {
         shown.contains(r#"policy: {"agent": "allow"}  # default"#),
         "{shown}"
     );
-
-    let again = init(false);
-    lh_testkit::succeeded(&again);
-    assert!(String::from_utf8_lossy(&again.stdout).contains("is the default already"));
-    fs::write(&config, "{}").unwrap();
-    let second = init(false);
-    assert_eq!(second.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&second.stderr).contains("PathAlreadyExists"));
-    assert_eq!(fs::read(&config).unwrap(), b"{}");
-    lh_testkit::succeeded(&init(true));
-    assert_eq!(fs::read(&config).unwrap(), written);
-    assert_eq!(fs::read(dir.join("config.yaml.old")).unwrap(), b"{}");
-    fs::write(&config, "{ }").unwrap();
-    let kept = init(true);
-    assert_eq!(kept.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&kept.stderr).contains("PathAlreadyExists"));
-    assert_eq!(fs::read(dir.join("config.yaml.old")).unwrap(), b"{}");
 }
 
 #[test]

@@ -1,5 +1,5 @@
 use super::*;
-use lh_config::settings::frame;
+use lh_config::{layer::DEFAULT, settings::frame};
 use lh_testkit::{TempDir, tempdir};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -125,12 +125,10 @@ fn model_override_does_not_rebind_configured_rates() {
 
 
 #[test]
-fn the_default_is_a_config_and_init_writes_it_alone() {
+fn the_default_is_a_config_that_runs_as_written() {
     let tmp = tempdir();
-    let path = tmp.path().join("lh/config.yaml");
-    let read = |path: &Path| std::fs::read_to_string(path).unwrap();
-    assert!(init(&path, false).unwrap());
-    assert_eq!(std::fs::read_dir(tmp.path().join("lh")).unwrap().count(), 1);
+    let path = tmp.path().join("config.yaml");
+    std::fs::write(&path, DEFAULT).unwrap();
     let cfg = Config::load(&path, None).unwrap();
     assert_eq!(cfg.name, "claude");
     assert_eq!(cfg.profiles, ["claude", "openrouter", "chatgpt"]);
@@ -140,38 +138,4 @@ fn the_default_is_a_config_and_init_writes_it_alone() {
     // ChatGPT ships without a model: the placeholder is refused.
     let error = Config::load(&path, Some("chatgpt")).err().unwrap();
     assert!(error.report(false).contains("model id"), "{error}");
-    // The same file again is kept.
-    assert!(!init(&path, false).unwrap());
-    // A changed one is kept unless forced, and then saved once.
-    put(&path, "mine");
-    fails(init(&path, false), "PathAlreadyExists", "");
-    assert!(init(&path, true).unwrap());
-    assert_eq!(read(&tmp.path().join("lh/config.yaml.old")), "mine");
-    assert_eq!(read(&path), DEFAULT);
-    put(&path, "again");
-    fails(init(&path, true), "PathAlreadyExists", "config.yaml.old");
-    assert_eq!(read(&path), "again");
-}
-
-#[test]
-fn a_forced_init_that_fails_keeps_the_old_config_and_a_retry_saves_it() {
-    use std::os::unix::fs::PermissionsExt;
-    let tmp = tempdir();
-    let (dir, path) = (tmp.path().join("lh"), tmp.path().join("lh/config.yaml"));
-    init(&path, false).unwrap();
-    put(&path, "{\"default\": \"mine\"}\n");
-    // The config's directory takes no new file: saving the config fails
-    // before it is touched.
-    let mode = |mode| std::fs::Permissions::from_mode(mode);
-    std::fs::set_permissions(&dir, mode(0o500)).unwrap();
-    let failed = init(&path, true);
-    std::fs::set_permissions(&dir, mode(0o700)).unwrap();
-    assert!(failed.is_err());
-    let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
-    assert_eq!(read("config.yaml"), "{\"default\": \"mine\"}\n");
-    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
-    // A retry finishes, and the old config is saved.
-    assert!(init(&path, true).unwrap());
-    assert_eq!(read("config.yaml.old"), "{\"default\": \"mine\"}\n");
-    Config::load(&path, None).unwrap();
 }

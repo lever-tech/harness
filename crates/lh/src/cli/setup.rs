@@ -18,7 +18,7 @@ pub(super) fn missing<T>(loaded: Result<T>, path: &Path, invocation: &Invocation
         {
             Err(
                 Error::new("MissingConfiguration").with(Fact::Reason(format!(
-                    "no configuration at {}: run \"lh init\" to write a starter",
+                    "no configuration at {}: \"lh config default\" prints one to start from",
                     lh_host::error::home(path)
                 ))),
             )
