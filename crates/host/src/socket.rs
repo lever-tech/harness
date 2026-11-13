@@ -179,8 +179,6 @@ pub fn peer(stream: &UnixStream) -> Result<()> {
     }
 }
 
-// One Linux credential read implementation serves both the production UID
-// permission check and the test-only process identity query.
 #[cfg(target_os = "linux")]
 fn credentials(stream: &UnixStream) -> Result<libc::ucred> {
     // SAFETY: ucred is a plain C integer struct with a valid zero value.
@@ -201,46 +199,6 @@ fn credentials(stream: &UnixStream) -> Result<libc::ucred> {
         return Err(Error::new("InvalidPeer"));
     }
     Ok(credentials)
-}
-
-/// The current process serving an owned same-user runtime socket, for native
-/// test cleanup/measurement only. Never trusts a PID file or cached identity;
-/// connection failure, unsupported credentials and PID0/1 return none.
-#[cfg(any(test, feature = "testing"))]
-pub fn runtime_pid(path: &Path) -> Option<libc::pid_t> {
-    owned(path).ok()?;
-    let stream = connect(path, Duration::from_secs(1)).ok()?;
-    peer(&stream).ok()?;
-    #[cfg(target_os = "linux")]
-    let pid = credentials(&stream).ok()?.pid;
-    #[cfg(target_os = "macos")]
-    let pid = {
-        let mut pid: libc::pid_t = 0;
-        let mut length = std::mem::size_of_val(&pid) as libc::socklen_t;
-        // SAFETY: connected owned socket and correctly sized PID storage.
-        if unsafe {
-            libc::getsockopt(
-                stream.as_raw_fd(),
-                libc::SOL_LOCAL,
-                libc::LOCAL_PEERPID,
-                (&mut pid as *mut libc::pid_t).cast(),
-                &mut length,
-            )
-        } != 0
-            || length as usize != std::mem::size_of_val(&pid)
-        {
-            return None;
-        }
-        pid
-    };
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        (pid > 1).then_some(pid)
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        None
-    }
 }
 
 /// A blocking stream connected to `path` within `wait`: a full listener
@@ -460,6 +418,7 @@ mod tests {
     #[test]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn runtime_pid_uses_the_live_peer_not_a_file_or_stale_socket() {
+        use lh_testkit::runtime_pid;
         let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("runtime.sock");
         assert_eq!(runtime_pid(&path), None);
@@ -523,6 +482,11 @@ mod tests {
         assert!(
             full && !clients.is_empty(),
             "the owned backlog did not fill"
+        );
+        assert_eq!(
+            lh_testkit::runtime_pid(&path),
+            None,
+            "full backlog is bounded"
         );
         let error = connect(&path, Duration::from_secs(1)).unwrap_err();
         assert!(error.facts().contains(&Fact::Os(libc::EAGAIN)));

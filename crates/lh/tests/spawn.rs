@@ -635,7 +635,7 @@ fn fd_output(dir: &Path, command: &mut Command) -> Output {
 struct FdOwner(PathBuf);
 impl Drop for FdOwner {
     fn drop(&mut self) {
-        if let Some(pid) = lh_host::socket::runtime_pid(&self.0.join("daemon.sock")) {
+        if let Some(pid) = lh_testkit::runtime_pid(&self.0.join("daemon.sock")) {
             // SAFETY: the owned test socket identifies this fixture's daemon.
             let _ = unsafe { libc::kill(pid, libc::SIGTERM) };
             assert!(lh_testkit::until(|| !self.0.join(".daemon.lock").exists()));

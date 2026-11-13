@@ -1161,3 +1161,151 @@ pub fn sha256(bytes: &[u8]) -> [u8; 32] {
     }
     out
 }
+
+/// The live same-user process serving an owned socket, for test cleanup and
+/// measurement. Never trusts PID files, symlinks or stale socket names. A full
+/// backlog cannot block cleanup; the nonblocking connect has a one-second cap.
+pub fn runtime_pid(path: &Path) -> Option<libc::pid_t> {
+    use std::os::{
+        fd::AsRawFd,
+        unix::fs::{FileTypeExt, MetadataExt},
+    };
+    // SAFETY: geteuid has no arguments or memory effects.
+    let uid = unsafe { libc::geteuid() };
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_socket() || meta.uid() != uid {
+        return None;
+    }
+    let stream = runtime_connection(path).ok()?;
+    let fd = stream.as_raw_fd();
+    #[cfg(target_os = "linux")]
+    let (peer_uid, pid) = {
+        // SAFETY: ucred is a plain C integer struct with a valid zero value.
+        let mut credentials: libc::ucred = unsafe { std::mem::zeroed() };
+        let mut length = std::mem::size_of_val(&credentials) as libc::socklen_t;
+        // SAFETY: connected socket and correctly sized writable credential storage.
+        if unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&mut credentials as *mut libc::ucred).cast(),
+                &mut length,
+            )
+        } != 0
+            || length as usize != std::mem::size_of_val(&credentials)
+        {
+            return None;
+        }
+        (credentials.uid, credentials.pid)
+    };
+    #[cfg(target_os = "macos")]
+    let (peer_uid, pid) = {
+        let (mut peer_uid, mut gid) = (0, 0);
+        // SAFETY: connected socket and writable uid/gid values.
+        if unsafe { libc::getpeereid(fd, &mut peer_uid, &mut gid) } != 0 {
+            return None;
+        }
+        let mut pid: libc::pid_t = 0;
+        let mut length = std::mem::size_of_val(&pid) as libc::socklen_t;
+        // SAFETY: connected socket and correctly sized writable PID storage.
+        if unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_LOCAL,
+                libc::LOCAL_PEERPID,
+                (&mut pid as *mut libc::pid_t).cast(),
+                &mut length,
+            )
+        } != 0
+            || length as usize != std::mem::size_of_val(&pid)
+        {
+            return None;
+        }
+        (peer_uid, pid)
+    };
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        (peer_uid == uid && pid > 1).then_some(pid)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = fd;
+        None
+    }
+}
+
+fn runtime_connection(path: &Path) -> std::io::Result<std::os::unix::net::UnixStream> {
+    use std::{
+        io,
+        os::{fd::FromRawFd, unix::ffi::OsStrExt},
+    };
+    // SAFETY: socket returns a fresh descriptor and takes no pointers.
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: socket succeeded; this is its sole owning Rust wrapper.
+    let stream = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) };
+    // SAFETY: fcntl changes only this valid socket's descriptor flags.
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    stream.set_nonblocking(true)?;
+    // SAFETY: sockaddr_un is a plain C address struct, initialized below.
+    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.len() >= address.sun_path.len() || bytes.contains(&0) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    for (to, from) in address.sun_path.iter_mut().zip(bytes) {
+        *to = *from as libc::c_char;
+    }
+    let length =
+        (std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1) as libc::socklen_t;
+    #[cfg(target_os = "macos")]
+    {
+        address.sun_len = length as u8;
+    }
+    // SAFETY: initialized AF_UNIX address with its exact in-bounds length.
+    let status =
+        unsafe { libc::connect(fd, (&address as *const libc::sockaddr_un).cast(), length) };
+    if status == 0 {
+        return Ok(stream);
+    }
+    let error = io::Error::last_os_error();
+    // Linux EAGAIN on a full backlog did not start a connection.
+    if error.raw_os_error() != Some(libc::EINPROGRESS) {
+        return Err(error);
+    }
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let mut poll = libc::pollfd {
+            fd,
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        let millis = remaining.as_millis().clamp(1, 1000) as libc::c_int;
+        // SAFETY: initialized writable pollfd with a bounded wait.
+        let status = unsafe { libc::poll(&mut poll, 1, millis) };
+        if status < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        if status == 0 {
+            continue;
+        }
+        if let Some(error) = stream.take_error()? {
+            return Err(error);
+        }
+        return Ok(stream);
+    }
+}

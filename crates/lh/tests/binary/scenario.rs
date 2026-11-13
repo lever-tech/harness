@@ -334,7 +334,7 @@ fn a_played_scenario_reaps_its_owner_before_returning_to_the_runner() {
     let table: Value = serde_json::from_str(include_str!("scenarios/prompt-done.json")).unwrap();
     let played = play("owner-lifetime", &table);
     let socket = played.dir.path().join("daemon/daemon.sock");
-    let pid = lh_host::socket::runtime_pid(&socket).unwrap();
+    let pid = lh_testkit::runtime_pid(&socket).unwrap();
     drop(played);
 
     assert_eq!(
