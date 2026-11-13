@@ -34,6 +34,9 @@ const PAGE: usize = 4;
 /// The most a count repeats a motion.
 const REPEAT: u32 = 10_000;
 
+/// How long transient feedback stays on the screen.
+const NOTICE_MS: u64 = 6_000;
+
 /// What happened, as a surface saw it.
 pub enum Occurrence {
     Key(Key),
@@ -113,6 +116,8 @@ pub struct App {
     children: BTreeMap<String, Brief>,
     /// One line the person should read: a refusal, a lost connection.
     notice: Option<String>,
+    /// When transient feedback leaves; a lost connection has no deadline.
+    notice_until: Option<u64>,
     /// An idle stop asks to leave only if the next key is another Ctrl+C.
     quit_armed: bool,
     lost: bool,
@@ -153,6 +158,7 @@ impl App {
             status_ms: 0,
             children: BTreeMap::new(),
             notice: None,
+            notice_until: None,
             quit_armed: false,
             lost: false,
         })
@@ -168,6 +174,8 @@ impl App {
 
     /// Takes what happened at `now_ms`, on the clock `screen` is given.
     pub fn handle(&mut self, occurrence: Occurrence, now_ms: u64) -> Vec<Intent> {
+        self.expire(now_ms);
+
         let mut intents = Vec::new();
         let asked = self.asking().map(str::to_owned);
 
@@ -188,8 +196,7 @@ impl App {
                         self.base = Focus::Composer;
 
                         if self.composer.paste(&text).is_err() {
-                            self.notice =
-                                Some("that would put the draft over its size limit".into());
+                            self.tell("that would put the draft over its size limit".into());
                         }
                     }
                 }
@@ -204,10 +211,18 @@ impl App {
 
             Occurrence::Lost => {
                 self.lost = true;
-                self.notice = Some(
+                self.tell(
                     "the connection to lh is gone: any key leaves, and `lh` attaches again".into(),
                 );
             }
+        }
+
+        // New feedback gets this occurrence's clock, even if its words repeat.
+        if self.notice.is_none() {
+            self.notice_until = None;
+        } else if !self.lost {
+            self.notice_until
+                .get_or_insert(now_ms.saturating_add(NOTICE_MS));
         }
 
         // A question that has just taken the keys takes none of those
@@ -224,6 +239,8 @@ impl App {
 
     /// The screen at `now_ms`.
     pub fn screen(&mut self, now_ms: u64) -> Screen {
+        self.expire(now_ms);
+
         if let Some(stage) = self.menus.last_mut() {
             let (lines, caret) = stage.menu.screen(self.width, self.height);
 
@@ -271,7 +288,25 @@ impl App {
 
     /// When the screen next changes with nothing happening, if it does.
     pub fn due(&self, now_ms: u64) -> Option<u64> {
-        Live::new(&self.mirror, self.status_ms).due(now_ms)
+        Live::new(&self.mirror, self.status_ms)
+            .due(now_ms)
+            .into_iter()
+            .chain(self.notice_until)
+            .min()
+    }
+
+    /// Replaces feedback; `handle` gives it the occurrence's deadline.
+    fn tell(&mut self, text: String) {
+        self.notice = Some(text);
+        self.notice_until = None;
+    }
+
+    /// Drops feedback once its time is up, never a lost-connection notice.
+    fn expire(&mut self, now_ms: u64) {
+        if self.notice_until.is_some_and(|until| now_ms >= until) {
+            self.notice = None;
+            self.notice_until = None;
+        }
     }
 
     /// Where the keys go now: to the menu while one is open, then to a
@@ -315,7 +350,7 @@ impl App {
     /// Says so when the last key did not fit the draft.
     fn full(&mut self) {
         if self.composer.refusal().is_some() {
-            self.notice = Some("the draft is at its size limit".into());
+            self.tell("the draft is at its size limit".into());
         }
     }
 
@@ -363,7 +398,7 @@ impl App {
                     self.reading = None;
                     self.further = false;
                 }
-                self.notice = Some(error);
+                self.tell(error);
             }
 
             Down::Briefs { briefs } => {
@@ -422,10 +457,10 @@ impl App {
 
         match self.sent.take_if(|(sent, _)| *sent == key) {
             Some((_, text)) => {
-                self.notice = Some(format!("not sent: {error}"));
+                self.tell(format!("not sent: {error}"));
                 self.restore(text);
             }
-            None => self.notice = Some(format!("not done: {error}")),
+            None => self.tell(format!("not done: {error}")),
         }
     }
 

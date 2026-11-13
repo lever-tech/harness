@@ -101,7 +101,7 @@ impl App {
                     }));
                 } else {
                     self.quit_armed = true;
-                    self.notice = Some("ctrl+c again leaves; the session goes on".into());
+                    self.tell("ctrl+c again leaves; the session goes on".into());
                 }
             }
 
@@ -211,7 +211,7 @@ impl App {
 
             // These say what they need in the menu, and run from there. A
             // rewind that is offered no menu has no point to go back to.
-            Action::Rewind => self.notice = Some("there is no prompt to go back to yet".into()),
+            Action::Rewind => self.tell("there is no prompt to go back to yet".into()),
             Action::Compact | Action::Name | Action::Effort | Action::Explain => {}
         }
     }
