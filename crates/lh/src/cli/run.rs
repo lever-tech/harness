@@ -302,7 +302,7 @@ fn create(
             } => return Ok(session),
 
             Down::Failed { tag: CREATE, error } => {
-                return Err(Error::new("SessionNotCreated").with(Fact::Reason(error)));
+                return Err(Error::new("SessionNotCreated").with(Fact::Told(error)));
             }
 
             _ => {}

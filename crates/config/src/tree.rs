@@ -175,7 +175,12 @@ impl Tree {
                 })?;
                 continue;
             }
-            if !component(&name) || name == "include" {
+            if name == "include" {
+                let reason =
+                    "include is not a key: a value includes a file, as NAME: {include: PATH}";
+                return Err(fail(key.mark, "InvalidKey", reason));
+            }
+            if !component(&name) {
                 return Err(fail(key.mark, "InvalidKey", "a key here is a plain name"));
             }
 
