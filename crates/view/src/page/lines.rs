@@ -44,6 +44,44 @@ impl<'a> Lines<'a> {
         }
     }
 
+    /// Returns recorded text without wrapping, clipping, markdown rendering or display facts.
+    pub fn source(&self, key: &Key) -> String {
+        let id = match key {
+            Key::Thinking => return self.mirror.stream.reasoning.clone(),
+            Key::Saying => return self.mirror.stream.text.clone(),
+            Key::Queued(id) => return self.queued.get(id).copied().unwrap_or_default().into(),
+            Key::Footer(_) => {
+                return self
+                    .head(key, 200)
+                    .into_iter()
+                    .chain(self.body(key, 200))
+                    .map(|line| line.text())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+            }
+            Key::Node(id) => id,
+        };
+        let Some(entry) = self.nodes.get(id) else {
+            return String::new();
+        };
+
+        match &entry.node.kind {
+            Kind::User(said) | Kind::Text(said) => said.content.clone().unwrap_or_default(),
+            Kind::Thought(said) => said.reasoning.clone().unwrap_or_default(),
+            Kind::Edit(edited) => edited.summary().unwrap_or_default().into(),
+            Kind::Failure(tried) => {
+                let mut text = tried.error.clone().unwrap_or_default();
+                if let Some(detail) = tried.detail.as_ref().filter(|detail| !detail.is_empty()) {
+                    text.push('\n');
+                    text.push_str(detail);
+                }
+                text
+            }
+            Kind::Call(called) => calls::source(called),
+            Kind::Work | Kind::Rewind { .. } | Kind::Turn(_) => String::new(),
+        }
+    }
+
     /// Render the recorded node's head without searching its ancestry.
     fn node(&self, id: &Id, width: usize) -> Vec<Line> {
         let Some(entry) = self.nodes.get(id) else {

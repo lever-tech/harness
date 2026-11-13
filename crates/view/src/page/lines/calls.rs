@@ -16,18 +16,41 @@ pub(super) fn failed(called: &Called) -> bool {
     })
 }
 
-/// Clip the command, keeping recorded facts on the right or wrapped below it.
-pub(super) fn head(called: &Called, width: usize) -> Vec<Line> {
-    let label = match called.call().tool(true, true, true) {
-        Ok(Tool::Shell(args)) => args.command.unwrap_or_else(|| "shell".into()),
-        Ok(Tool::Agent(args)) => {
-            return format::text(&conversation::agent_text(&args.action), Style::Plain, width);
-        }
-        Ok(Tool::Mcp(args)) => args.tool.map_or(args.server.clone(), |tool| {
+/// Returns the whole tool label without display clipping or execution facts.
+fn label(tool: Tool) -> String {
+    match tool {
+        Tool::Shell(args) => args.command.unwrap_or_else(|| "shell".into()),
+        Tool::Agent(args) => conversation::agent_text(&args.action),
+        Tool::Mcp(args) => args.tool.map_or(args.server.clone(), |tool| {
             format!("{} {tool}", args.server)
         }),
-        Err(_) => called.call().function.name.clone(),
-    };
+    }
+}
+
+/// Returns the full call label and recorded result, without policy or timing facts.
+pub(super) fn source(called: &Called) -> String {
+    let mut text = called
+        .call()
+        .tool(true, true, true)
+        .map(label)
+        .unwrap_or_else(|_| called.call().function.name.clone());
+    if let Some(result) = &called.result {
+        text.push('\n');
+        text.push_str(result.content.as_deref().unwrap_or_default());
+    }
+    text
+}
+
+/// Clip the command, keeping recorded facts on the right or wrapped below it.
+pub(super) fn head(called: &Called, width: usize) -> Vec<Line> {
+    let tool = called.call().tool(true, true, true);
+    let agent = matches!(&tool, Ok(Tool::Agent(_)));
+    let label = tool
+        .map(label)
+        .unwrap_or_else(|_| called.call().function.name.clone());
+    if agent {
+        return format::text(&label, Style::Plain, width);
+    }
     let first = label.split('\n').next().unwrap_or_default();
     let facts = facts(called);
     let fact_line = Line::new(Style::Secondary, &facts);
