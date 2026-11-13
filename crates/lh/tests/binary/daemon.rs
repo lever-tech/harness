@@ -139,7 +139,7 @@ pub(super) fn next(connection: &Connection) -> Down {
     message
 }
 
-fn create(connection: &mut Connection, auto: bool, attended: bool) -> String {
+pub(super) fn create(connection: &mut Connection, auto: bool, attended: bool) -> String {
     connection
         .send(&Up::Create {
             tag: 1,
@@ -181,7 +181,7 @@ fn prompt(connection: &mut Connection, session: &str, key: u64) {
         .unwrap();
 }
 
-fn done(connection: &Connection, mirror: &mut Mirror) -> Outcome {
+pub(super) fn done(connection: &Connection, mirror: &mut Mirror) -> Outcome {
     loop {
         let Down::Event { event, .. } = next(connection) else {
             continue;

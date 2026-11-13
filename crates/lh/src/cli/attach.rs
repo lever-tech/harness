@@ -180,26 +180,7 @@ fn create(connection: &mut Connection, invocation: &Invocation<'_>) -> Result<St
 /// The session `id`, once the owner has shown it has one: a name it does
 /// not know is said before the screen is taken.
 fn known(connection: &mut Connection, id: &str) -> Result<String> {
-    connection.send(&Up::Read {
-        tag: CREATE,
-        session: id.into(),
-        from: 0,
-        limit: 1,
-    })?;
-
-    loop {
-        match connection.events.recv_timeout(client::WAIT) {
-            Ok(Down::Page { tag: CREATE, .. }) => return Ok(id.to_owned()),
-
-            Ok(Down::Failed { tag: CREATE, error }) => {
-                return Err(Error::new("SessionNotOpened").with(Fact::Reason(error)));
-            }
-
-            Ok(_) => {}
-
-            Err(_) => return Err(Error::new("DaemonClosed")),
-        }
-    }
+    super::resolve::session(connection, id)
 }
 
 /// Where the person stands: the session works from there.

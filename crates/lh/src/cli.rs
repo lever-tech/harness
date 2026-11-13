@@ -3,6 +3,7 @@ mod attach;
 mod daemon;
 mod help;
 mod mcp;
+mod resolve;
 mod run;
 mod setup;
 use help::*;
