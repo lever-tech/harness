@@ -75,7 +75,7 @@ impl Stdio {
         let (written_tx, written) = mpsc::sync_channel(1);
         // Own the child before any helper can fail. Every partial start then
         // follows the same group cleanup and reap path as an initialized one.
-        let child = command.spawn().map_err(|error| {
+        let child = executor::spawn(&mut command).map_err(|error| {
             Failure::Failed(format!(
                 "{} did not start: {error}",
                 launch.program.display()

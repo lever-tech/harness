@@ -74,7 +74,7 @@ pub(super) fn connect(state: &Path, launch: &Launch) -> Result<Connection> {
             Ok(())
         });
     }
-    let mut child = command.spawn()?;
+    let mut child = lh_host::executor::spawn(&mut command)?;
     std::thread::Builder::new()
         .name("daemon-reap".into())
         .spawn(move || {
