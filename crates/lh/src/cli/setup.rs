@@ -29,6 +29,9 @@ pub(super) fn missing<T>(loaded: Result<T>, path: &Path, invocation: &Invocation
 /// The error's name and the facts that locate it; with `LH_DEBUG` set, also
 /// where in lh it was made.
 pub(super) fn failure(error: Error) -> u8 {
+    if error.name() == "BrokenPipe" && output::Stdout::closed() {
+        return exit_code(error.name());
+    }
     let debug = std::env::var_os("LH_DEBUG").is_some();
     let _ = writeln!(std::io::stderr(), "lh: {}", error.report(debug));
     if cancel::check(&cancel::CANCELLED).is_err() {
