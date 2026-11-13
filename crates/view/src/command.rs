@@ -74,6 +74,10 @@ pub enum Action {
     /// Close what the cursor is on, or step out of the list it is in.
     Close,
     Toggle,
+    /// Close every fold in the loaded history.
+    FoldAll,
+    /// Open every fold in the loaded history.
+    UnfoldAll,
 
     // The menu.
     Move(Way),
@@ -261,6 +265,8 @@ pub static COMMANDS: &[Command] = &[
         &[(H, "h"), (H, "left")],
     ),
     key("open or close", Action::Toggle, &[(H, "z a")]),
+    key("close everything", Action::FoldAll, &[(H, "z M")]),
+    key("open everything", Action::UnfoldAll, &[(H, "z R")]),
     // The menu.
     key(
         "down",

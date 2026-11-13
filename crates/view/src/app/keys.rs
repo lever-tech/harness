@@ -196,6 +196,11 @@ impl App {
                 }
             }
 
+            Action::FoldAll | Action::UnfoldAll => {
+                let blocks = page::blocks(&self.mirror);
+                self.outline.fold_all(&blocks, action == Action::UnfoldAll);
+            }
+
             Action::Allow => self.answer(Approval::AllowOnce, None, intents),
             Action::Deny => self.answer(Approval::Deny, None, intents),
             Action::Later => self.deferred = self.question().map(str::to_owned),

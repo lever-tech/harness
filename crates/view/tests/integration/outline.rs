@@ -363,3 +363,27 @@ fn go_selects_a_known_block_and_ignores_an_unknown_one() {
     assert_eq!(tree.outline.cursor(), Some(5));
     assert_eq!(tree.screen(), before);
 }
+
+/// Closing a list hides its children, but never loses the selected place.
+#[test]
+fn folding_all_keeps_a_childs_group_selected_then_reveals_a_child_again() {
+    let mut tree = turn(4);
+    tree.toggle(4);
+    tree.outline.go(4);
+    tree.lay();
+
+    tree.outline.fold_all(&tree.blocks, false);
+    tree.lay();
+    assert_eq!(tree.outline.cursor(), Some(2));
+    assert!(tree.screen().iter().any(|line| line == "▸ 3 calls <"));
+
+    // Children were closed too, even though their group hid them.
+    tree.toggle(2);
+    assert!(!tree.screen().iter().any(|line| line.contains("/tmp")));
+    tree.outline.go(4);
+    tree.outline.fold_all(&tree.blocks, true);
+    tree.lay();
+    assert_eq!(tree.outline.cursor(), Some(4));
+    assert!(tree.screen().iter().any(|line| line == "├ pwd <"));
+    assert!(tree.screen().iter().any(|line| line == "│ /tmp <"));
+}

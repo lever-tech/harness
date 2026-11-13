@@ -3,7 +3,7 @@ use super::*;
 use lh_front::line::Style;
 
 /// Read the content the screen paints as selected, without inspecting the outline.
-fn selected(app: &mut App) -> Vec<String> {
+pub(super) fn selected(app: &mut App) -> Vec<String> {
     app.screen(0)
         .lines
         .into_iter()
