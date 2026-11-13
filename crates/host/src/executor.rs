@@ -136,15 +136,11 @@ fn shell_execute(
     let timeout = Duration::from_secs(call.timeout.into());
     let mut run = supervise(command, streams, sink, (limit, keep), timeout, flag, clock)?;
     // The system's reason names no program, so a shell it could not start is
-    // named here, with the command that changes it.
+    // named here as the session's shell.
     if run.error == Some(SPAWN_FAILED) {
         let program = &call.shell.program;
-        let shell = |reason: String| {
-            format!(
-                "{}: {reason} (the session's shell; /shell changes it)",
-                program.display()
-            )
-        };
+        let shell =
+            |reason: String| format!("{}: {reason} (the session's shell)", program.display());
         run.spawn_error = run.spawn_error.map(shell);
     }
     Ok(run)

@@ -543,8 +543,7 @@ pub fn shell_schema(text: &str, timeout: u32, media: &[Kind], mounted: &str) -> 
     }})
 }
 /// The tools a request carries, with the shell tool's description naming
-/// the shell its commands run through: the session's, which a frame never
-/// holds, so the model knows where it works and `/shell` reaches it.
+/// the session's shell so the model knows where its commands run.
 pub fn placed(tools: &[Value], shell: &crate::argv::Argv) -> Vec<Value> {
     let mut tools = tools.to_vec();
     for tool in &mut tools {

@@ -67,7 +67,7 @@ of truth, not the conversation.
 | id | status | item |
 |----|--------|------|
 | F1 | design | Everything keyboard-driven; the frequent actions a few keystrokes away (neovim as north star). |
-| F2 | doing | Ctrl+P shares the slash menu, so with text in the input no command argument can be typed. Separate the palette from the composer. |
+| F2 | doing | Ctrl+P opens the command palette independently of the draft. Command arguments are entered in the menu, not the composer. |
 | F3 | doing | Remove perpetual tips (`press enter again to send the queue`). Add an AGENTS.md section forbidding the category: UI that keeps teaching, for a lifetime, what a user learns in the first few uses. |
 
 ## G. Clients
@@ -178,7 +178,7 @@ Slice definitions are in each child's conversation and summarized in `docs/overh
 | X11 | doing (runtime S2) | Provider explanations and warnings are ephemeral: 143 `ProviderError` attempts on disk carry no cause. |
 | X12 | doing (runtime S6) | Tool artifacts are not synced before the durable result that references them. |
 | X13 | doing (runtime S5) | 27 MCP server failures, 23 stderr logs, all empty. |
-| X14 | doing (history H3) | Compaction trigger uses the previous response's usage only; a failed compaction continues with an oversized request; `/compact TEXT` replaces the base prompt. |
+| X14 | doing (history H3) | Compaction trigger uses the previous response's usage only; a failed compaction continues with an oversized request; `/compact TEXT` appends the focus text to the configured compaction prompt. |
 | X15 | todo | All 620 sessions on disk are log versions 9-16 and do not open (version 17, no converters). Greenfield says accept; a read-only viewer for old logs is out of scope unless asked. |
-| X16 | todo | `/session` help promises lookup by profile; the resolver does not do it. |
+| X16 | todo | Session lookup accepts an exact id or a unique prefix with the same number of `/` parts, not a profile name. |
 | X17 | todo | Disk growth: stored outputs and live sidecars have no retention policy or visibility. |

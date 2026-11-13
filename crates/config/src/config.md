@@ -57,8 +57,10 @@ view, not a credential backup or an export of the whole delegation graph.
 `lh config check` reads every listed profile and its reachable agents, including
 prompts and skills, and reports independent failures together. Neither command runs a key command, shell launcher, policy program or server.
 
-A session keeps its model, prompts and tools until `/profile` applies a changed
-file. It keeps its shell; only `/shell` changes that.
+A running session keeps the profile it started with; attaching does not reread
+the file. When a stopped session starts again, it rereads the profile, but
+rejects changes to its saved model, prompts or tools with `FrameChanged`.
+It reuses its saved shell. No command changes an existing session's shell.
 
 A command's `--session` accepts an id or any unique beginning with the same
 number of `/` parts. An exact id wins over longer ids that begin alike.
@@ -111,12 +113,10 @@ A new session's commands run through the words `shell` prints, one per line,
 each command appended last. It runs once, in `/bin/sh`, with the variables and
 directory of the `lh` that starts the session, for at most `command_timeout_s`;
 a failure, or output that names no program, starts no session. The session
-keeps what it printed, shows it in its banner, and names it in the shell
-tool's description, so the model knows where it works: it holds no secret.
-Commands start in `/`, so only the shell says where they run. `/new` and
-children keep the shell of the session they come from, and `/profile` keeps
-it. `/shell` with words, one per line, replaces it; alone, it puts the words
-in the prompt to edit.
+keeps what it printed and names it in the shell tool's description, so the
+model knows where it works: it holds no secret. Commands start in `/`, so
+only the shell says where they run. Child agents inherit their parent's
+shell. A session created with `/new` runs its own profile's shell launcher.
 
 ## MCP servers
 
@@ -241,16 +241,6 @@ as one JSON object of at most 16 MiB. On `agent`, it appends text to the prompt.
 A direct `load` is bounded by 16 MiB, also with `view`. A command may produce
 up to 16 MiB of text or 384 MiB with `view`.
 `timeout` needs `command`.
-
-Tab on a `$word` in the prompt inserts a mount entry's text: a file, or a
-directory's `SKILL.md`. Both mount modes are searched, in mount-name order;
-a duplicate name keeps the first mount's file. Hidden entries are skipped.
-Bare `$` lists distinct names from all mounts; an exact name inserts its
-file even when an earlier mount has a longer prefix match. A partial name
-completes before another Tab inserts it.
-`$./FILE`, `$~/FILE`, and `$/FILE` also insert text. Nothing is executed.
-Completion examines at most 4096 entries per mount and 256 matching candidates
-in all, and lists at most 64 distinct names; inserted text must fit the 256 KiB prompt.
 
 A read mount's `DIR/SKILL.md` is a skill; so is a top-level `.md` file whose
 YAML front matter has a `description`. A plain file without one is not a
