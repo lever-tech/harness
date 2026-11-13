@@ -122,6 +122,8 @@ pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u
 
                 Input::Paste(text) => happened.push_back(Occurrence::Paste(text)),
 
+                Input::Focused(focused) => happened.push_back(Occurrence::Focused(focused)),
+
                 Input::Resize { width, height } => {
                     happened.push_back(Occurrence::Resize { width, height });
                 }

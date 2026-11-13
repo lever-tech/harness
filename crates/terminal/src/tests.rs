@@ -2,7 +2,7 @@ use super::*;
 use lh_front::keys::Code;
 use lh_front::line::Style;
 use std::{
-    io::Write,
+    io::{Read, Write},
     os::fd::{AsFd, FromRawFd},
     panic::{AssertUnwindSafe, catch_unwind},
 };
@@ -255,6 +255,23 @@ impl Pty {
         }
     }
 
+    /// Takes the bytes already written to this terminal, with a fixed output bound.
+    fn output(&self) -> String {
+        // SAFETY: the master is live; nonblocking reads never wait for future output.
+        assert_ne!(
+            unsafe { libc::fcntl(self.master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) },
+            -1
+        );
+        let mut bytes = Vec::new();
+        let result = (&self.master).take(65_537).read_to_end(&mut bytes);
+        if let Err(error) = result {
+            assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        }
+        assert!(bytes.len() <= 65_536);
+
+        String::from_utf8(bytes).unwrap()
+    }
+
     fn modes(&self) -> libc::termios {
         // SAFETY: storage is filled by tcgetattr before use.
         let mut modes = unsafe { std::mem::zeroed() };
@@ -284,6 +301,27 @@ fn same_modes(a: libc::termios, b: libc::termios) {
     assert_eq!(a.c_cc, b.c_cc);
 }
 
+/// Each entered mode is left once, in order, including after failed entry or a signal.
+fn modes_balanced(pty: &Pty, cycles: usize) {
+    let output = pty.output();
+    for (enter, leave) in [
+        ("\x1b[?1049h", "\x1b[?1049l"),
+        ("\x1b[?2004h", "\x1b[?2004l"),
+        ("\x1b[?1004h", "\x1b[?1004l"),
+        ("\x1b[>1u", "\x1b[<1u"),
+    ] {
+        assert_eq!(output.matches(enter).count(), cycles, "{output:?}");
+        assert_eq!(output.matches(leave).count(), cycles, "{output:?}");
+        let mut rest = output.as_str();
+        for _ in 0..cycles {
+            let (_, after_enter) = rest.split_once(enter).unwrap();
+            let (active, after_leave) = after_enter.split_once(leave).unwrap();
+            assert!(!active.contains(enter), "{output:?}");
+            rest = after_leave;
+        }
+    }
+}
+
 #[test]
 fn drop_and_unwind_restore_pty_modes() {
     let pty = Pty::new();
@@ -300,6 +338,7 @@ fn drop_and_unwind_restore_pty_modes() {
         .is_err()
     );
     same_modes(before, pty.modes());
+    modes_balanced(&pty, 2);
 }
 
 #[test]
@@ -313,6 +352,7 @@ fn halfway_enter_failure_restores_pty_modes() {
     });
     assert!(matches!(result, Err(error) if error.name() == "InjectedEnterFailure"));
     same_modes(before, pty.modes());
+    modes_balanced(&pty, 1);
 }
 
 #[test]
@@ -418,6 +458,7 @@ fn handled_termination_restores_before_forwarding_to_process() {
         assert_eq!(FORWARDED.load(Ordering::SeqCst), signal);
         same_modes(before, pty.modes());
         drop(terminal);
+        modes_balanced(&pty, 1);
         drop(previous);
     }
 }
@@ -431,4 +472,42 @@ fn painter_line_bound_is_explicit_not_silent_truncation() {
     assert!(
         matches!(Frame::new((4, 1), &lines, None, &Drawn::default()), Err(error) if error.name() == "TerminalLineLimit")
     );
+}
+
+/// Focus reports survive read boundaries and do not become keys or escape from a paste.
+#[test]
+fn focus_reports_are_decoded_as_occurrences_across_every_byte_boundary() {
+    let bytes = b"\x1b[Ia\x1b[O\x1b[200~\x1b[I\x1b[O\x1b[201~";
+    let expected = vec![
+        Input::Focused(true),
+        Input::Key(Key::new(Code::Char('a'))),
+        Input::Focused(false),
+        Input::Paste("\x1b[I\x1b[O".into()),
+    ];
+
+    for split in 0..=bytes.len() {
+        let mut decoder = Decoder::default();
+        decoder.push(&bytes[..split]);
+        let mut inputs: Vec<_> = std::iter::from_fn(|| decoder.next(false)).collect();
+        decoder.push(&bytes[split..]);
+        inputs.extend(std::iter::from_fn(|| decoder.next(false)));
+
+        assert_eq!(inputs, expected, "split {split}");
+    }
+}
+
+/// Resuming reenters focus reporting and leaving balances both entries.
+#[test]
+fn resumed_terminal_modes_are_balanced_after_leaving() {
+    let pty = Pty::new();
+    let before = pty.modes();
+    let mut terminal = pty.terminal();
+    terminal.restore();
+    same_modes(before, pty.modes());
+    terminal.resume().unwrap();
+    assert_eq!(pty.modes().c_lflag & libc::ICANON, 0);
+    drop(terminal);
+
+    same_modes(before, pty.modes());
+    modes_balanced(&pty, 2);
 }
