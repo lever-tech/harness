@@ -94,8 +94,11 @@ pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u
         let screen = app.screen(at);
         terminal.paint(&screen.lines, screen.caret)?;
 
+        // On a clock that stands, a time due never comes: waiting for it
+        // would return at once, for ever.
         let deadline = app
             .due(at)
+            .filter(|_| clock.runs())
             .and_then(|due| started.checked_add(Duration::from_millis(due)));
         let wake = connection.as_ref().map(Connection::wake_fd);
 

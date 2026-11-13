@@ -218,6 +218,11 @@ fn a_new_question_takes_the_keys_and_none_typed_before_it() {
     );
     assert_eq!(app.focus(), Focus::Composer);
 
+    // Answered, it is not come back to while the owner still shows it.
+    assert!(!text(&mut app).contains("answer"));
+    press(&mut app, Key::parse("alt+]").unwrap());
+    assert_eq!(app.focus(), Focus::Composer);
+
     assert_eq!(ask(&mut app, "c2"), [Intent::DiscardInput]);
     assert_eq!(press(&mut app, char('n')), answer("c2", Approval::Deny));
 }
