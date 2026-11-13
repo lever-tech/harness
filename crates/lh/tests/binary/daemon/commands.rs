@@ -15,7 +15,15 @@ impl Drop for Commands {
 fn started(path: &Path) -> libc::pid_t {
     // The command renames a complete PID file into place. Register first,
     // then inspect it, so neither creation nor its notification can be missed.
-    for _ in 0..8 {
+    // Ancestor watches also see other parallel fixtures. Bound the whole
+    // wait by the hang diagnostic, not by an arbitrary number of events.
+    let deadline = std::time::Instant::now() + HANG;
+    loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "command never published {}",
+            path.display()
+        );
         let watch = Watch::paths(&[path.to_path_buf()]).unwrap();
         if let Ok(text) = fs::read_to_string(path) {
             let pid = text.trim().parse().unwrap();
@@ -32,13 +40,21 @@ fn started(path: &Path) -> libc::pid_t {
         };
         assert_eq!(
             // SAFETY: one initialized descriptor for the live filesystem watch.
-            unsafe { libc::poll(&mut fd, 1, HANG.as_millis() as _) },
+            unsafe {
+                libc::poll(
+                    &mut fd,
+                    1,
+                    deadline
+                        .saturating_duration_since(std::time::Instant::now())
+                        .as_millis()
+                        .max(1) as _,
+                )
+            },
             1,
             "the command never published {}",
             path.display()
         );
     }
-    panic!("PID file kept changing: {}", path.display());
 }
 
 #[test]
