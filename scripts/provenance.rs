@@ -1,4 +1,4 @@
-//! Source provenance shared by the binary and the native runtime crate.
+//! Source provenance captured by the native binary.
 use std::{path::Path, process::Command};
 
 fn git(root: &Path, args: &[&str]) -> Option<String> {
@@ -16,14 +16,7 @@ fn git(root: &Path, args: &[&str]) -> Option<String> {
 }
 
 pub fn capture(root: &Path) {
-    let sources = [
-        "crates",
-        "web",
-        "Cargo.toml",
-        "Cargo.lock",
-        "scripts",
-        "flake.nix",
-    ];
+    let sources = ["crates", "Cargo.toml", "Cargo.lock", "scripts", "flake.nix"];
     for path in sources {
         println!("cargo:rerun-if-changed={}", root.join(path).display());
     }

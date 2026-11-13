@@ -151,17 +151,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "lh-engine"
-version = "0.0.0"
-dependencies = [
- "lh-config",
- "lh-core",
- "lh-engine",
- "lh-testkit",
- "serde_json",
-]
-
-[[package]]
 name = "lh-fields"
 version = "0.0.0"
 dependencies = [
@@ -198,38 +187,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "lh-runtime"
-version = "0.0.0"
-dependencies = [
- "lh-config",
- "lh-core",
- "lh-engine",
- "lh-host",
- "lh-runtime",
- "lh-testkit",
- "libc",
- "rustls",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "lh-serve"
-version = "0.0.0"
-dependencies = [
- "httparse",
- "lh-config",
- "lh-core",
- "lh-front",
- "lh-host",
- "lh-runtime",
- "lh-testkit",
- "libc",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "lh-session"
 version = "0.0.0"
 dependencies = [
@@ -255,37 +212,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "lh-tui"
-version = "0.0.0"
-dependencies = [
- "lh-config",
- "lh-core",
- "lh-engine",
- "lh-front",
- "lh-host",
- "lh-runtime",
- "lh-testkit",
- "libc",
- "serde_json",
-]
-
-[[package]]
 name = "lh-view"
 version = "0.0.0"
 dependencies = [
  "lh-core",
  "lh-front",
  "lh-session",
- "serde_json",
-]
-
-[[package]]
-name = "lh-wasm"
-version = "0.0.0"
-dependencies = [
- "lh-core",
- "lh-front",
- "serde",
  "serde_json",
 ]
 
