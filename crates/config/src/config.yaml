@@ -54,4 +54,7 @@ profiles:
 #   policy: {shell: {'rm .*': ask}}   what needs your approval
 # Share a setup between files or people with an include:
 #   crew: {include: ../crew, with: {strong: models/claude}}
-# Nothing is merged or inherited. An alias (&name, *name) repeats a whole value.
+# A record holds what is written in it: nothing is inherited. To write shared
+# fields once, anchor a map and take its fields with `<<`:
+#   base: &base {rules: [instructions.md], policy: {shell: {'rm .*': ask}}}
+#   profiles: {claude: {<<: *base, model: models/claude}}

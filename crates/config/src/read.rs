@@ -104,7 +104,6 @@ pub(crate) fn graph<'a>(
         if nodes.contains_key(&found.id) {
             continue;
         }
-        let found = tree.remember(found);
         let profile = Record::read(tree, found.at, schema::PROFILE)?;
         let mut children = Vec::new();
         if let Some(at) = profile.get("agents") {
@@ -172,7 +171,6 @@ pub(crate) fn parse(
         if !read.insert(found.id.clone()) {
             continue;
         }
-        let found = tree.remember(found);
         let profile = Record::read(tree, found.at, schema::PROFILE)?;
         if let Some(at) = profile.get("agents") {
             for at in named_items(tree, at)? {

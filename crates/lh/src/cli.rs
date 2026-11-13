@@ -105,7 +105,7 @@ const SPECS: &[Spec] = &[
     (
         "config check",
         "[--config FILE]",
-        "check all profiles and report unused entries without running commands",
+        "check every listed profile and the agents it reaches, running nothing",
         config_check,
     ),
     (

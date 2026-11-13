@@ -209,6 +209,7 @@ fn all_starter_footer_examples_load_together_without_running_anything() {
     let mut profile = String::new();
     let mut entries = String::new();
     let mut count = 0;
+    let mut merge = String::new();
     for line in footer.lines() {
         let Some(example) = line.strip_prefix("#   ") else {
             continue;
@@ -216,14 +217,16 @@ fn all_starter_footer_examples_load_together_without_running_anything() {
         // The footer aligns prose after the YAML snippet. Only the snippet
         // is uncommented; each one is inserted at the scope it demonstrates.
         let example = example.trim_start().split("  ").next().unwrap();
-        if example.starts_with("crew:") || example.starts_with("servers:") {
+        if example.starts_with("base:") || example.starts_with("profiles:") {
+            merge += &format!("{example}\n");
+        } else if example.starts_with("crew:") || example.starts_with("servers:") {
             entries += &format!("{example}\n");
         } else {
             profile += &format!("    {example}\n");
         }
         count += 1;
     }
-    assert_eq!(count, 6);
+    assert_eq!(count, 8);
     let source = DEFAULT.replace(
         "  claude: {model: models/claude}\n",
         &format!("  claude:\n    model: models/claude\n{profile}"),
@@ -233,4 +236,13 @@ fn all_starter_footer_examples_load_together_without_running_anything() {
     assert_eq!(cfg.prompts.instructions, "Example instructions.");
     assert_eq!(cfg.profile.servers(), ["slack"]);
     assert_eq!(cfg.profile.agents, ["openrouter"]);
+
+    let source = DEFAULT.split("profiles:\n").next().unwrap().to_owned() + &merge;
+    std::fs::write(root.join("lh/config.yaml"), source).unwrap();
+    let cfg = Config::load(&root.join("lh/config.yaml"), None).unwrap();
+    assert_eq!(cfg.prompts.instructions, "Example instructions.");
+    assert_eq!(
+        lh_core::policy::Rules::verdict(cfg.file.policy.shell.decide("rm x")),
+        &lh_core::policy::Verdict::Action(lh_core::policy::Action::Ask)
+    );
 }

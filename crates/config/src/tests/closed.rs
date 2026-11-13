@@ -238,7 +238,7 @@ fn the_manual_uses_the_readers_complete_field_tables() {
 #[test]
 fn checking_aggregates_independent_failures_and_reads_unlisted_agents() {
     let body = format!(
-        "models: {{unused: {INLINE}}}\nprofiles:\n  a: {{model: {INLINE}, agents: [helper]}}\n  b: {{model: {{id: MODEL, provider: {{endpoint: https://provider.invalid/x}}}}}}\nhelper: {{model: {INLINE}, shell: ''}}\n"
+        "profiles:\n  a: {{model: {INLINE}, agents: [helper]}}\n  b: {{model: {{id: MODEL, provider: {{endpoint: https://provider.invalid/x}}}}}}\nhelper: {{model: {INLINE}, shell: ''}}\n"
     );
     let tree = files(&[("/home/config.yaml", &body)]).unwrap();
     let error = crate::check::check(Path::new("/home/config.yaml"), &tree, |_| {
@@ -250,29 +250,9 @@ fn checking_aggregates_independent_failures_and_reads_unlisted_agents() {
     .unwrap();
     let report = error.report(false);
     assert!(
-        report.contains("model id")
-            && report.contains("invalid shell")
-            && !report.contains("unused entry"),
+        report.contains("model id") && report.contains("invalid shell"),
         "{report}"
     );
-}
-
-#[test]
-fn checking_reports_unused_siblings_but_never_interprets_extra_json_as_names() {
-    let body = format!(
-        "models:\n  used: {{id: m, provider: {{endpoint: https://provider.invalid/x}}, extra_body: {{metadata: {{model: models/spare}}}}}}\n  spare: {INLINE}\nprofiles: {{a: {{model: models/used}}}}\n"
-    );
-    let tree = files(&[("/home/config.yaml", &body)]).unwrap();
-    let report = crate::check::check(Path::new("/home/config.yaml"), &tree, |_| {
-        Ok(Prompts {
-            compact: "Summarize.".into(),
-            ..Default::default()
-        })
-    })
-    .unwrap()
-    .report(false);
-    assert!(report.contains("unused entry models/spare"), "{report}");
-    assert!(!report.contains("unused entry models/used"), "{report}");
 }
 
 #[test]
@@ -342,26 +322,6 @@ fn replacing_an_entry_has_no_field_fallback_and_uses_the_receivers_names() {
 }
 
 #[test]
-fn unused_diagnostics_follow_whole_entry_replacements() {
-    let root = format!(
-        "models: {{mine: {INLINE}}}\ncrew: {{include: crew.yaml, replace: {{models/local: models/mine}}}}\n"
-    );
-    let crew =
-        "models: {local: {id: old, provider: missing}}\nprofiles: {lead: {model: models/local}}\n";
-    let tree = files(&[("/home/config.yaml", &root), ("/home/crew.yaml", crew)]).unwrap();
-    let report = crate::check::check(Path::new("/home/config.yaml"), &tree, |_| {
-        Ok(Prompts {
-            compact: "Summarize.".into(),
-            ..Default::default()
-        })
-    })
-    .unwrap()
-    .report(false);
-    assert!(report.contains("unused entry crew/models"), "{report}");
-    assert!(!report.contains("/provider"), "{report}");
-}
-
-#[test]
 fn reading_one_profile_ignores_unrelated_mistakes_and_cycles() {
     let source = format!(
         "profiles:\n  good: {{model: {INLINE}}}\n  bad: {{typo: true}}\n  cycle: {{model: {INLINE}, agents: [cycle]}}\n"
@@ -372,49 +332,6 @@ fn reading_one_profile_ignores_unrelated_mistakes_and_cycles() {
     assert_eq!(
         parse(&tree, Some("cycle")).err().unwrap().name(),
         "AgentCycle"
-    );
-}
-
-#[test]
-fn unused_candidates_stop_at_root_records_or_one_namespace_level() {
-    let source = format!(
-        "models:\n  pool: {{live: {INLINE}, dead: {{}}}}\n  idle: {{}}\nuntouched: {{nested: {{field: true}}}}\nworker: {{model: models/pool/live}}\nprofiles: {{lead: {{model: models/pool/live, agents: [worker]}}}}\n"
-    );
-    let tree = files(&[("/home/config.yaml", &source)]).unwrap();
-    let report = crate::check::check(Path::new("/home/config.yaml"), &tree, |_| {
-        Ok(Prompts {
-            compact: "Summarize.".into(),
-            ..Default::default()
-        })
-    })
-    .unwrap()
-    .report(false);
-    assert_eq!(
-        report,
-        "unused entry models/idle (/home/config.yaml:3)\nunused entry untouched (/home/config.yaml:4)\nChecked 2 profiles (1 listed): 0 errors, 2 warnings.\n"
-    );
-}
-
-#[test]
-fn profiles_in_an_included_profile_map_are_used_records() {
-    let root = "profiles: {include: profiles.yaml}\n";
-    let profiles = format!("lead: {{model: {INLINE}}}\n");
-    let tree = files(&[
-        ("/home/config.yaml", root),
-        ("/home/profiles.yaml", &profiles),
-    ])
-    .unwrap();
-    let report = crate::check::check(Path::new("/home/config.yaml"), &tree, |_| {
-        Ok(Prompts {
-            compact: "Summarize.".into(),
-            ..Default::default()
-        })
-    })
-    .unwrap()
-    .report(false);
-    assert_eq!(
-        report,
-        "Checked 1 profile (1 listed): 0 errors, 0 warnings.\n"
     );
 }
 
@@ -451,4 +368,117 @@ fn show_keeps_origins_outside_the_roots_directory_full() {
         shown.contains("effort: \"high\"  # /foreign/crew.yaml:1\n"),
         "{shown}"
     );
+}
+
+#[test]
+fn merged_profile_fields_keep_their_origins_and_explicit_fields_replace_whole() {
+    let source = format!(
+        "base: &base\n  effort: low\n  rules: [notes.md]\n  mcp: [missing]\nprofiles:\n  a: {{<<: *base, model: {INLINE}, mcp: []}}\n"
+    );
+    let tree = files(&[("/home/config.yaml", &source)]).unwrap();
+    let cfg = parse(&tree, None).unwrap();
+    assert!(cfg.profile.mcp.is_empty());
+    assert_eq!(cfg.file.rules, Some(vec!["/home/notes.md".into()]));
+    let shown = crate::show::show(&cfg, &tree, |path| path.display().to_string()).unwrap();
+    assert!(
+        shown.contains("effort: \"low\"  # config.yaml:2\n"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("rules: [\"notes.md\"]  # config.yaml:3\n"),
+        "{shown}"
+    );
+    assert!(shown.contains("id: \"m\"  # config.yaml:6\n"), "{shown}");
+}
+
+#[test]
+fn merges_work_inside_includes_but_anchors_never_cross_files() {
+    let root = "crew: {include: crew.yaml}\n";
+    let crew = format!(
+        "base: &base {{model: {INLINE}, effort: low}}\nprofiles: {{lead: {{<<: *base}}}}\n"
+    );
+    let tree = files(&[("/home/config.yaml", root), ("/home/crew.yaml", &crew)]).unwrap();
+    assert_eq!(parse(&tree, None).unwrap().name, "crew/lead");
+
+    for (root, crew, label) in [
+        (
+            "base: &base {}\ncrew: {include: crew.yaml}\n",
+            "profiles: {lead: {<<: *base}}\n",
+            "/home/crew.yaml",
+        ),
+        (
+            "crew: {include: crew.yaml}\nprofiles: {lead: {<<: *base}}\n",
+            "base: &base {}\n",
+            "/home/config.yaml",
+        ),
+    ] {
+        let error = files(&[("/home/config.yaml", root), ("/home/crew.yaml", crew)])
+            .err()
+            .unwrap();
+        assert_eq!(error.name(), "UnknownAnchor");
+        assert!(
+            error.report(false).contains(&format!("path: {label}\n")),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn merged_policy_rules_precede_written_rules_so_the_later_match_wins() {
+    use lh_core::policy::{Action, Rules, Verdict};
+    let source = format!(
+        "rules: &rules {{'.*': deny, 'ls.*': allow}}\nprofiles: {{a: {{model: {INLINE}, policy: {{shell: {{<<: *rules, 'rm .*': ask}}}}}}}}\n"
+    );
+    let tree = files(&[("/home/config.yaml", &source)]).unwrap();
+    let cfg = parse(&tree, None).unwrap();
+    let rules = &cfg.file.policy.shell;
+    assert_eq!(
+        Rules::verdict(rules.decide("rm x")),
+        &Verdict::Action(Action::Ask)
+    );
+    assert_eq!(
+        Rules::verdict(rules.decide("ls x")),
+        &Verdict::Action(Action::Allow)
+    );
+    assert_eq!(
+        Rules::verdict(rules.decide("pwd")),
+        &Verdict::Action(Action::Deny)
+    );
+}
+
+#[test]
+fn show_path_values_share_origin_shortening_and_keep_outside_home_labels() {
+    let source = "profiles:\n  a:\n    model: {id: m, provider: {endpoint: https://provider.invalid, ca_file: ca.pem}}\n    rules: [rules.md, /home/outside.md, /home/project-other/rule.md]\n    compact: [compact.md]\n    tool_descriptions: {shell: shell.md, mcp: /home/other.md}\n    mounts: {data: data}\n    mcp: [{name: local, server: {command: [./bin/mcp]}}]\n    policy: {shell: [./bin/approve]}\n";
+    let root = Path::new("/home/project/config.yaml");
+    let tree = Tree::load(root, &mut |path| {
+        Ok(Source {
+            path: path.to_owned(),
+            label: "~/project/config.yaml".into(),
+            text: source.into(),
+        })
+    })
+    .unwrap();
+    let cfg = Config::parse(root, &tree, None, |_| {
+        Ok(Prompts {
+            compact: "Summarize.".into(),
+            ..Default::default()
+        })
+    })
+    .unwrap();
+    let shown = crate::show::show(&cfg, &tree, |path| {
+        path.to_str().unwrap().replacen("/home/", "~/", 1)
+    })
+    .unwrap();
+    for expected in [
+        "rules: [\"rules.md\",\"~/outside.md\",\"~/project-other/rule.md\"]  # config.yaml:4",
+        "compact: [\"compact.md\"]  # config.yaml:5",
+        "\"shell\":\"shell.md\"",
+        "\"mcp\":\"~/other.md\"",
+        "\"dir\":\"data\"",
+        "ca_file: \"ca.pem\"  # config.yaml:3",
+        "\"command\":[\"bin/mcp\"]",
+        "policy: {\"shell\": [\"bin/approve\"]}  # config.yaml:9",
+    ] {
+        assert!(shown.contains(expected), "{expected}:\n{shown}");
+    }
 }

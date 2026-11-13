@@ -12,13 +12,14 @@ a typo that passes silently.
 lh config help      # this manual
 lh config default   # the built-in file `lh init` writes, comments and all
 lh config show      # effective fields and their file:line origins
-lh config check     # every listed/reachable profile, prompt, and unused entry
+lh config check     # every listed profile and the agents it reaches, running nothing
 ```
 
 A file is a closed unit. Entries have names from that file's root, and fields
 that take records accept either a name or an inline record. An unknown field
 is refused at its key's line; required fields are refused at the record's line.
-Nothing is inherited or merged. Omitted fields use constants, not the starter.
+lh inherits and merges nothing: a record is complete as written.
+Omitted fields use constants, not the starter.
 
 ```yaml
 providers:
@@ -43,8 +44,10 @@ A given value keeps the path base and confinement of the file that wrote it.
 Paths in a foreign include stay inside its directory, including symlink targets.
 Root-owned files may reach elsewhere in the root directory tree.
 Names never reach outside their file.
-YAML anchors copy whole values; merge keys, tags, duplicate keys and multiple
-documents are refused. Scalars stay text until a field asks for a number,
+Inside one file an alias (`*name`) repeats a whole value, and `<<` takes a map's
+fields: `{<<: *base, model: models/small}` reads as if the fields of `base` were
+written where `<<` stands, except those the record writes itself. A field is taken
+or replaced whole. Tags, duplicate keys and multiple documents are refused. Scalars stay text until a field asks for a number,
 boolean or JSON. Map order is preserved, including policy rule order.
 
 `lh config show` prints one closed profile record, with a root-file header and origins
@@ -52,8 +55,7 @@ relative to its directory (full labels outside it); constants use `# default`.
 Header values and credential-command arguments are redacted. It is an inspection
 view, not a credential backup or an export of the whole delegation graph.
 `lh config check` reads every listed profile and its reachable agents, including
-prompts and skills, reports independent failures together and warns about unused
-entries. Neither command runs a key command, shell launcher, policy program or server.
+prompts and skills, and reports independent failures together. Neither command runs a key command, shell launcher, policy program or server.
 
 A session keeps its model, prompts and tools until `/profile` applies a changed
 file. It keeps its shell; only `/shell` changes that.
@@ -297,7 +299,7 @@ policies:
 ## Checking a file
 
 ```text
-lh config check                    # all listed profiles, reachable agents, unused entries
+lh config check                    # all listed profiles and reachable agents
 lh config show                     # what applies, and where it came from
 lh config show --profile srv       # the same for one profile
 lh policy check shell "ls -l"      # which rule decides one call
