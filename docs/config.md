@@ -3,8 +3,9 @@
 A person's configuration is one YAML file, `~/.config/lh/config.yaml`, and the files it includes.
 The whole idea: **a file is a closed unit with declared inputs, and `include` is the one
 operation.** It splits a person's file into several, shares a crew between people, and stamps a
-pattern out several times. Nothing merges two maps, nothing is inherited, and nothing is looked up
-outside the file a name is written in.
+pattern out several times. lh merges nothing and inherits nothing: every record it reads is
+complete as written, and nothing is looked up outside the file a name is written in. Writing a
+shared part once is YAML's own business, inside one file (rule 9).
 
 ```yaml
 default: home
@@ -67,9 +68,21 @@ crew: {include: ../crew, with: {strong: models/strong, servers/slack: servers/sl
 8. **Scalars are text until a field asks.** A string field takes `no`, `1.0` and `true` as
    written; a number field parses its digits; only a field that takes any JSON (`extra_body`)
    reads an unquoted `true`, `false`, `null` or number as that. Maps keep their written order.
-9. **YAML.** Block and flow style, quoted and multi-line strings. An alias (`*name`) repeats a
-   whole value inside one file, as a copy. Merge keys (`<<`), tags, duplicate keys and several
-   documents are errors, and a file is bounded in bytes, values and depth.
+9. **YAML.** Block and flow style, quoted and multi-line strings. Inside one file an alias
+   (`*name`) repeats a whole value, as a copy, and a merge key takes a map's fields:
+   `{<<: *base, model: models/strong}` reads as if the fields of `base` were written where `<<`
+   stands, except those the map writes itself. It is one level deep, so a field is taken or
+   replaced whole; `<<: [*a, *b]` takes from several, the first that has a field giving it. Both
+   are text repeated before lh reads a record: each field keeps the line it was written on, and
+   neither reaches into another file. Tags, duplicate keys and several documents are errors, and
+   a file is bounded in bytes, values and depth.
+
+   ```yaml
+   base: &base {rules: [rules.md], mcp: [servers/slack], policy: {shell: allow}}
+   profiles:
+     home: {<<: *base, model: models/strong}
+     fast: {<<: *base, model: models/small, mcp: []}
+   ```
 10. **Files.** A rule file, skill directory or script is a path relative to the file that names
     it. The person's own files are those under the directory of their root file. A file included
     from outside it is foreign, and confined to its own directory: its paths and its includes
