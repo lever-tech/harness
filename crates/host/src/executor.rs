@@ -173,6 +173,16 @@ pub fn spawn(command: &mut Command) -> std::io::Result<Child> {
     command.spawn()
 }
 
+/// A connected pair no child gets by accident. Where a descriptor cannot
+/// be made close-on-exec as it is made (macOS), a spawn between the two
+/// steps would hand the child a copy for its whole life: the other end
+/// would not end while that child lives. So no spawn runs beside this.
+pub fn pair() -> std::io::Result<(UnixStream, UnixStream)> {
+    let _alone = SPAWNING.write().unwrap_or_else(PoisonError::into_inner);
+
+    UnixStream::pair()
+}
+
 /// Runs `command` in its own process group, with `stdin` if given, else an
 /// empty one, and copies at most `limit` bytes of its text (see `Streams`)
 /// to `sink`, keeping the first quarter of `keep` and the last of the rest.
@@ -188,7 +198,7 @@ pub fn supervise(
     clock: &Clock,
 ) -> Result<Run> {
     cancel::check(flag)?;
-    let (input, output) = UnixStream::pair()?;
+    let (input, output) = pair()?;
     input.set_nonblocking(true)?;
     let mut capture = Capture {
         text: Stream::new(input, sink, Output::new(limit, keep), "OutputLimit"),
@@ -209,7 +219,7 @@ pub fn supervise(
             command.stdout(Stdio::null());
         }
         Streams::Separate(sink, most, dropped) => {
-            let (input, stderr) = UnixStream::pair()?;
+            let (input, stderr) = pair()?;
             input.set_nonblocking(true)?;
             command.stdout(Stdio::from(OwnedFd::from(output)));
             command.stderr(Stdio::from(OwnedFd::from(stderr)));
@@ -218,7 +228,7 @@ pub fn supervise(
             capture.file = Some(stream);
         }
         Streams::Apart(file, most) => {
-            let (input, stdout) = UnixStream::pair()?;
+            let (input, stdout) = pair()?;
             input.set_nonblocking(true)?;
             command.stderr(Stdio::from(OwnedFd::from(output)));
             command.stdout(Stdio::from(OwnedFd::from(stdout)));

@@ -105,8 +105,8 @@ fn shell_call(program: &str) -> ShellCall {
 /// open one, or on its 5 ms tick, instead of spinning.
 #[test]
 fn an_ended_pipe_is_neither_moved_nor_waited_on() {
-    let (open, _writer) = UnixStream::pair().unwrap();
-    let (ended, closed) = UnixStream::pair().unwrap();
+    let (open, _writer) = pair().unwrap();
+    let (ended, closed) = pair().unwrap();
     // Shut down, not dropped: a child another test forks meanwhile may
     // inherit the descriptor, but never the socket's ended state.
     closed.shutdown(std::net::Shutdown::Write).unwrap();
@@ -388,14 +388,14 @@ fn a_spawning_siblings_descriptor_copy_does_not_escape_or_lose_output() {
             clock: clock.clone(),
         };
         let mut unused = Vec::new();
-        let (input, output) = UnixStream::pair().unwrap();
+        let (input, output) = pair().unwrap();
         input.set_nonblocking(true).unwrap();
         let mut copy = output.try_clone().unwrap();
         drop(output);
         copy.write_all(b"before").unwrap();
 
         let stream = Stream::new(input, &mut sink, Output::new(64, 64), "OutputLimit");
-        let (closed, other) = UnixStream::pair().unwrap();
+        let (closed, other) = pair().unwrap();
         closed.set_nonblocking(true).unwrap();
         drop(other);
         let mut capture = if separate {
@@ -430,4 +430,52 @@ fn a_spawning_siblings_descriptor_copy_does_not_escape_or_lose_output() {
         assert_eq!(end, EXITED);
         assert_eq!(sink.bytes, b"beforeafter");
     }
+}
+
+#[test]
+fn a_pair_made_beside_spawns_is_in_no_child() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let done = AtomicBool::new(false);
+
+    thread::scope(|scope| {
+        // Children that live on, started as fast as four threads can.
+        for _ in 0..4 {
+            scope.spawn(|| {
+                let mut children: Vec<Child> = Vec::new();
+
+                while !done.load(Ordering::Relaxed) {
+                    let mut command = Command::new("/bin/sleep");
+                    command.arg("30").stdin(Stdio::null());
+                    children.push(spawn(&mut command).unwrap());
+
+                    if children.len() == 16 || done.load(Ordering::Relaxed) {
+                        for mut child in children.drain(..) {
+                            child.kill().unwrap();
+                            child.wait().unwrap();
+                        }
+                    }
+                }
+                for mut child in children {
+                    child.kill().unwrap();
+                    child.wait().unwrap();
+                }
+            });
+        }
+
+        // An end that is dropped ends the other, unless a child holds a
+        // copy of it. A child that is being started may, until its exec:
+        // with no start in flight, only one that keeps it does.
+        let leaked = (0..400).any(|_| {
+            let (mut input, output) = pair().unwrap();
+            input.set_nonblocking(true).unwrap();
+            drop(output);
+
+            let _idle = SPAWNING.write().unwrap_or_else(PoisonError::into_inner);
+            input.read(&mut [0u8; 1]).ok() != Some(0)
+        });
+        done.store(true, Ordering::Relaxed);
+
+        assert!(!leaked, "a child holds the other end of a pair");
+    });
 }

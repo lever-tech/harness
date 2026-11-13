@@ -56,7 +56,7 @@ const TICK: Duration = Duration::from_millis(50);
 /// A socket that turns readable when child `pid` exits, or is reaped: a
 /// thread waits for the exit, without reaping, and then closes its end.
 fn exit_signal(pid: libc::pid_t) -> Option<UnixStream> {
-    let (exit, signal) = UnixStream::pair().ok()?;
+    let (exit, signal) = pair().ok()?;
     let waiter = move || {
         // SAFETY: zero-initialized siginfo storage and an exact owned child ID;
         // WNOWAIT leaves the reaping to the supervisor.
