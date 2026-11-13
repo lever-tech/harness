@@ -61,6 +61,7 @@ task("test", seq(
   tests(4, "-p", "lh", "--test", "spawn"),
   tests(4, "-p", "lh-host", "--lib"),
   tests(3, "-p", "lh-core"),
+  tests(2, "-p", "lh-yaml"),
   tests(2, "-p", "lh-config"),
   tests(2, "-p", "lh-engine"),
   tests(3, "-p", "lh-front"),
@@ -76,7 +77,7 @@ end
 task("test-client-js", step(20, "node", "--test", unpack(client_tests)))
 -- The portable crates build for the browser target. With Cargo's edges and
 -- their `clippy.toml` lists of host calls, this is their fence.
-task("wasm-core", warmed(30, "check", "--offline", "--locked", "-p", "lh-core", "-p", "lh-config", "-p", "lh-engine", "-p", "lh-front", "--target", "wasm32-unknown-unknown"))
+task("wasm-core", warmed(30, "check", "--offline", "--locked", "-p", "lh-core", "-p", "lh-yaml", "-p", "lh-config", "-p", "lh-engine", "-p", "lh-front", "--target", "wasm32-unknown-unknown"))
 -- The page's guard, after its own fixtures: it parses no HTML, evaluates no
 -- string, keeps no command list of its own, and its sheet's colours keep
 -- their contrast.

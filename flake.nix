@@ -142,7 +142,7 @@
           clippy = lint system "clippy" [] "cargo clippy --offline --locked --workspace --all-targets -- -D warnings";
           # The portable crates must build for the browser target, as
           # `mk wasm-core` runs it.
-          wasm-core = lint system "wasm-core" [] "cargo check --offline --locked -p lh-core -p lh-config -p lh-engine -p lh-front --target wasm32-unknown-unknown";
+          wasm-core = lint system "wasm-core" [] "cargo check --offline --locked -p lh-core -p lh-yaml -p lh-config -p lh-engine -p lh-front --target wasm32-unknown-unknown";
           # The page's guard, after its own fixtures, as `mk lint`.
           lint = pkgs.runCommand "lh-lint-check" {
             nativeBuildInputs = [ pkgs.nodejs ];

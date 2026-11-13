@@ -1,0 +1,12 @@
+[package]
+name = "lh-yaml"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Bounded, marked YAML trees without implicit typing"
+
+[dependencies]
+saphyr-parser = "=0.3.4"
+
+[lints]
+workspace = true
