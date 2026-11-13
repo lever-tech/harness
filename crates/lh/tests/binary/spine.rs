@@ -1,8 +1,8 @@
-//! The opt-in actor persists a shell turn and reopens its exact context.
+//! A headless client of the daemon keeps a shell turn and comes back to its exact context.
 use lh_testkit::{Peer, body, call, chat, config, output, response, sh, succeeded, tempdir, write};
 use serde_json::json;
 
-/// Two independent invocations reuse the log, including the first turn's tools.
+/// Two invocations, one session: the second sees the first turn, tools included.
 #[test]
 fn shell_turn_then_resume_has_first_turn_context() {
     let root = tempdir();
@@ -17,19 +17,29 @@ fn shell_turn_then_resume_has_first_turn_context() {
             "endpoint":peer.url,"model":"m","wire":"chat_completions","shell":sh()
         })),
     );
+    let (owner, _connection) = crate::daemon::Owner::start(root.path());
+    let mut session = String::from("new");
+
     for prompt in ["first prompt", "second prompt"] {
-        let result = output(crate::lh(root.path()).env("LH_SPINE", "1").args([
-            "run",
-            "--config",
-            "config.json",
-            "--session",
-            "./session",
-            "--auto",
-            "--prompt",
-            prompt,
-        ]));
+        let mut command = crate::lh(root.path());
+        command
+            .env("LH_SPINE", "1")
+            .args(["run", "--state-dir"])
+            .arg(&owner.state)
+            .args(["--session", &session, "--prompt", prompt]);
+        if session == "new" {
+            command.arg("--auto");
+        }
+
+        let result = output(&mut command);
         succeeded(&result);
         assert_eq!(String::from_utf8(result.stdout).unwrap(), "finished\n");
+
+        // A new session's id is said apart from the reply.
+        if session == "new" {
+            let said = String::from_utf8(result.stderr).unwrap();
+            session = said.trim().strip_prefix("session ").unwrap().into();
+        }
     }
     let requests = peer.finish();
     let messages = body(&requests[2])["messages"].as_array().unwrap().clone();
@@ -45,5 +55,12 @@ fn shell_turn_then_resume_has_first_turn_context() {
     );
     assert!(messages.iter().any(|message| message["role"] == "tool"
         && message["content"].as_str().unwrap().contains("first-shell")));
-    assert!(root.path().join("session/log.jsonl").is_file());
+    assert!(
+        owner
+            .state
+            .join("sessions")
+            .join(&session)
+            .join("log.jsonl")
+            .is_file()
+    );
 }
