@@ -12,7 +12,7 @@ use lh_config::{
     layer::DEFAULT,
     path::base,
     prompts::{self, AGENT, INSTRUCTIONS, MCP, Prompts, SHELL},
-    settings::{self, File, LIMIT},
+    settings::{self, LIMIT, Profile},
     tree::{Source, Tree},
 };
 use lh_core::argv::Argv;
@@ -74,11 +74,9 @@ impl Config {
 
     /// The default profile's host settings, without reading prompts or requiring
     /// its model to be usable yet; authentication can precede model setup.
-    pub fn file(path: &Path) -> Result<File> {
+    pub fn authentication(path: &Path) -> Result<(Option<PathBuf>, bool)> {
         let path = absolute(path)?;
-        let file = File::read(&tree(&path)?)?;
-        confined(&file)?;
-        Ok(file)
+        settings::authentication(&tree(&path)?, confined)
     }
 
     pub fn names(path: &Path) -> Result<Vec<String>> {
@@ -124,7 +122,7 @@ pub fn shell(cfg: &Config, directory: &Path, clock: &Clock) -> Result<Argv> {
             .field("shell")
             .path(&cfg.path)
     };
-    let timeout = std::time::Duration::from_secs(cfg.file.command_timeout_s.0.into());
+    let timeout = std::time::Duration::from_secs(cfg.profile.command_timeout_s.0.into());
     let flag = crate::cancel::Flag::new(false);
     let bytes = crate::auth::printed(
         &cfg.profile.shell,
@@ -154,8 +152,8 @@ fn root_place(error: Error, path: &Path) -> Error {
 
 /// Check every confined target before any prompt or mount is read. The stored
 /// paths keep the giver's reach through inputs and replacements.
-fn confined(file: &File) -> Result<()> {
-    for (path, reach) in &file.confined {
+fn confined(paths: &[(PathBuf, PathBuf)]) -> Result<()> {
+    for (path, reach) in paths {
         let real = std::fs::canonicalize(path).map_err(|error| Error::from(error).path(path))?;
         if !real.starts_with(reach) {
             return Err(Error::new("PathEscapes")
@@ -170,8 +168,8 @@ fn confined(file: &File) -> Result<()> {
 }
 
 /// The prompts the shared settings name, each from its files, else built in.
-fn read_prompts(file: &File) -> Result<Prompts> {
-    confined(file)?;
+fn read_prompts(file: &Profile) -> Result<Prompts> {
+    confined(&file.confined)?;
 
     let joined = |paths: &Option<Vec<PathBuf>>, field, built: &str| match paths {
         Some(paths) => prompt(paths, field),

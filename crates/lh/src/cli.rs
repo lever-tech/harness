@@ -329,13 +329,13 @@ fn prompt(invocation: &Invocation<'_>) -> Result<Option<String>> {
 /// is no default config, and the client has neither.
 fn client(invocation: &Invocation<'_>) -> Result<Client> {
     let file = match invocation.get("config") {
-        Some(path) => Some(Config::file(Path::new(path))?),
+        Some(path) => Some(Config::authentication(Path::new(path))?),
         None => match Paths::discover() {
-            Ok(paths) if paths.config.try_exists()? => Some(Config::file(&paths.config)?),
+            Ok(paths) if paths.config.try_exists()? => Some(Config::authentication(&paths.config)?),
             _ => None,
         },
     };
-    let (ca, proxy_env) = file.map_or((None, false), |f| (f.ca_file, f.proxy_env));
+    let (ca, proxy_env) = file.unwrap_or((None, false));
     Client::new(ca.as_deref(), proxy_env, Clock::from_env())
 }
 fn auth_dir(invocation: &Invocation<'_>) -> Result<PathBuf> {
@@ -384,7 +384,7 @@ fn check(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
         unreachable!("required by grammar")
     };
     let tools = Fact::Detail("tools", "shell, mcp, agent".into());
-    let rules = (cfg.file.policy.rules(tool)).ok_or(Error::new("UnknownTool").with(tools))?;
+    let rules = (cfg.profile.policy.rules(tool)).ok_or(Error::new("UnknownTool").with(tools))?;
     let decided = rules.decide(text);
     let source = invocation
         .get("config")

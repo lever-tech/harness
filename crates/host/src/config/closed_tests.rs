@@ -64,10 +64,10 @@ fn authentication_settings_do_not_require_a_usable_model_or_read_prompts() {
         "rules":["not-created.md"],"shell":"exit 99"
     }}});
     std::fs::write(&path, source.to_string()).unwrap();
-    let file = Config::file(&path).unwrap();
-    assert!(file.proxy_env);
+    let (ca, proxy) = Config::authentication(&path).unwrap();
+    assert!(proxy);
     assert_eq!(
-        file.ca_file.unwrap(),
+        ca.unwrap(),
         tmp.path().canonicalize().unwrap().join("ca.pem")
     );
     assert!(Config::load(&path, None).is_err());
@@ -151,7 +151,7 @@ fn every_foreign_path_kind_is_confined_before_prompt_reading() {
     }
     std::fs::write(root.join("crew/config.yaml"), "profiles: {lead: {model: {id: m, provider: {endpoint: https://provider.invalid, ca_file: out/file}}}}\n").unwrap();
     assert_eq!(
-        Config::file(&root.join("home/config.yaml"))
+        Config::authentication(&root.join("home/config.yaml"))
             .err()
             .unwrap()
             .name(),
@@ -242,7 +242,7 @@ fn all_starter_footer_examples_load_together_without_running_anything() {
     let cfg = Config::load(&root.join("lh/config.yaml"), None).unwrap();
     assert_eq!(cfg.prompts.instructions, "Example instructions.");
     assert_eq!(
-        lh_core::policy::Rules::verdict(cfg.file.policy.shell.decide("rm x")),
+        lh_core::policy::Rules::verdict(cfg.profile.policy.shell.decide("rm x")),
         &lh_core::policy::Verdict::Action(lh_core::policy::Action::Ask)
     );
 }

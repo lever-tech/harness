@@ -105,14 +105,14 @@ fn model_override_does_not_rebind_configured_rates() {
     .unwrap();
     cfg.variables = Arc::new(Variables::new(Vec::new()));
     let configured = frame(&cfg, &[]);
-    cfg.profile.model = "different-model".into();
+    cfg.profile.id = "different-model".into();
     let requested = frame(&cfg, &[]);
     assert_eq!(requested.model, "different-model");
     assert!(cfg.profile.rates(&requested.model).is_none());
     assert!(cfg.profile.cost.is_some(), "keep the UI's price preference");
     let restored = cfg.clone();
     let profile = &restored.profile;
-    assert_eq!(profile.model, "different-model");
+    assert_eq!(profile.id, "different-model");
     assert!(profile.rates(&requested.model).is_none());
     let rates = profile.rates(&configured.model).unwrap();
     assert_eq!(rates.input_usd_per_million, 1.0);

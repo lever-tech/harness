@@ -99,10 +99,10 @@ fn claude(fields: Value) -> Value {
 
 #[test]
 fn a_file_that_sets_no_policy_gets_the_default_which_allows_agent_calls() {
-    assert_eq!(ok(json!({})).file.policy.json(), r#"{"agent": "allow"}"#);
+    assert_eq!(ok(json!({})).profile.policy.json(), r#"{"agent": "allow"}"#);
     // A policy the file sets replaces the default's whole.
     let cfg = ok(json!({"policy": {"shell": "allow"}}));
-    assert_eq!(cfg.file.policy.json(), r#"{"shell": "allow"}"#);
+    assert_eq!(cfg.profile.policy.json(), r#"{"shell": "allow"}"#);
 }
 
 #[test]
@@ -241,10 +241,10 @@ fn reasoning_effort_is_typed_and_optional() {
     ] {
         assert_eq!(Effort::parse(text), Some(effort));
         let cfg = ok(json!({"effort": text}));
-        assert_eq!(cfg.profile.reasoning_effort, Some(effort));
+        assert_eq!(cfg.profile.effort, Some(effort));
     }
     assert_eq!(Effort::parse("extreme"), None);
-    assert_eq!(ok(json!({})).profile.reasoning_effort, None);
+    assert_eq!(ok(json!({})).profile.effort, None);
 }
 
 #[test]
@@ -275,12 +275,12 @@ fn cost_rates_are_optional() {
 fn mounts_resolve_and_modes_are_strict() {
     use crate::layer::ModelAccess;
     let cfg = top(json!({"mounts": {"z": "skills", "a": {"dir": "mine", "model": "none"}, "b": {"dir": "/abs"}}})).unwrap();
-    assert_eq!(cfg.file.mounts["z"].dir, Path::new("/tmp/skills"));
-    assert_eq!(cfg.file.mounts["a"].dir, Path::new("/tmp/mine"));
-    assert_eq!(cfg.file.mounts["a"].model, ModelAccess::None);
-    assert_eq!(cfg.file.mounts["b"].model, ModelAccess::Read);
-    assert_eq!(cfg.file.mounts["z"].model, ModelAccess::Read);
-    assert!(ok(json!({})).file.mounts.is_empty());
+    assert_eq!(cfg.profile.mounts["z"].dir, Path::new("/tmp/skills"));
+    assert_eq!(cfg.profile.mounts["a"].dir, Path::new("/tmp/mine"));
+    assert_eq!(cfg.profile.mounts["a"].model, ModelAccess::None);
+    assert_eq!(cfg.profile.mounts["b"].model, ModelAccess::Read);
+    assert_eq!(cfg.profile.mounts["z"].model, ModelAccess::Read);
+    assert!(ok(json!({})).profile.mounts.is_empty());
     for value in [
         json!(["dir"]),
         json!({}),
@@ -341,12 +341,12 @@ fn compaction_policy_is_one_bounded_value_with_opt_in_variants() {
 
 #[test]
 fn retry_budget_defaults_to_five_minutes_and_has_explicit_bounds() {
-    assert_eq!(ok(json!({})).file.retry_budget_s, 300);
+    assert_eq!(ok(json!({})).profile.retry_budget_s, 300);
     for seconds in [0, 1, 300, 1800] {
         assert_eq!(
             top(json!({"retry_budget_s": seconds}))
                 .unwrap()
-                .file
+                .profile
                 .retry_budget_s,
             seconds
         );
@@ -407,7 +407,7 @@ fn effort_allowlist_bounds_the_picker_and_overrides() {
     assert_eq!(cfg.efforts(), &[Effort::Default, Effort::Low, Effort::High]);
     cfg.set_effort(Effort::High).unwrap();
     assert_eq!(cfg.reasoning_effort(), Some(Effort::High));
-    let file = cfg.profile.reasoning_effort;
+    let file = cfg.profile.effort;
     assert_eq!(file, Some(Effort::Low), "the file's stays");
     let refused = cfg.set_effort(Effort::Max).unwrap_err();
     assert_eq!(refused.name(), "InvalidEffort");

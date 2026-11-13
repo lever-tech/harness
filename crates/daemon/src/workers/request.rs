@@ -161,8 +161,8 @@ fn perform(
         None,
     );
     let client = Client::new(
-        config.file.ca_file.as_deref(),
-        config.file.proxy_env,
+        config.profile.ca_file.as_deref(),
+        config.profile.proxy_env,
         settings.clock.clone(),
     )?;
     let started = settings.clock.moment();

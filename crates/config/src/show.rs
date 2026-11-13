@@ -21,20 +21,19 @@ pub fn show(cfg: &Config, tree: &Tree, home: impl Fn(&Path) -> String) -> Result
     let prefix = root.rfind('/').map_or("", |end| &root[..=end]);
     let path_value = |path: &Path| short(&home(path), prefix).to_owned();
     let profile = &cfg.profile;
-    let file = &cfg.file;
     let mut values = json!({
-        "effort": profile.reasoning_effort,
-        "rules": file.rules.as_ref().map(|paths| paths.iter().map(|path| path_value(path)).collect::<Vec<_>>()), "compact": file.compact.as_ref().map(|paths| paths.iter().map(|path| path_value(path)).collect::<Vec<_>>()),
-        "tool_descriptions": {"shell":file.tool_descriptions.shell.as_ref().map(|path| path_value(path)), "mcp":file.tool_descriptions.mcp.as_ref().map(|path| path_value(path)), "agent":file.tool_descriptions.agent.as_ref().map(|path| path_value(path))},
+        "effort": profile.effort,
+        "rules": profile.rules.as_ref().map(|paths| paths.iter().map(|path| path_value(path)).collect::<Vec<_>>()), "compact": profile.compact.as_ref().map(|paths| paths.iter().map(|path| path_value(path)).collect::<Vec<_>>()),
+        "tool_descriptions": {"shell":profile.tool_descriptions.shell.as_ref().map(|path| path_value(path)), "mcp":profile.tool_descriptions.mcp.as_ref().map(|path| path_value(path)), "agent":profile.tool_descriptions.agent.as_ref().map(|path| path_value(path))},
         "mcp": [], "agents": profile.agents,
-        "policy": serde_json::from_str::<Value>(&file.policy.json()).expect("policy JSON"),
-        "shell": profile.shell, "mounts": file.mounts.iter().map(|(name, mount)| (name, json!({"dir":path_value(&mount.dir),"model":mount.model}))).collect::<BTreeMap<_,_>>(),
+        "policy": serde_json::from_str::<Value>(&profile.policy.json()).expect("policy JSON"),
+        "shell": profile.shell, "mounts": profile.mounts.iter().map(|(name, mount)| (name, json!({"dir":path_value(&mount.dir),"model":mount.model}))).collect::<BTreeMap<_,_>>(),
         "compact_threshold": profile.compact_threshold, "compact_reserve": p.typed::<u32>("compact_reserve")?.unwrap_or(32000),
         "compaction": profile.compaction, "command_output_bytes": profile.command_output_bytes,
-        "command_timeout_s": file.command_timeout_s, "max_running_agents":profile.max_running_agents,
-        "retry_budget_s":file.retry_budget_s,
+        "command_timeout_s": profile.command_timeout_s, "max_running_agents":profile.max_running_agents,
+        "retry_budget_s":profile.retry_budget_s,
     });
-    let selections: Vec<_> = file.mcp_servers.iter().map(|(name, server)| {
+    let selections: Vec<_> = profile.mcp_servers.iter().map(|(name, server)| {
         let mut server_value = match &server.transport {
             McpTransport::Stdio(command) => {
                 let mut words = command.words();
@@ -57,9 +56,9 @@ pub fn show(cfg: &Config, tree: &Tree, home: impl Fn(&Path) -> String) -> Result
     let mut out = format!("# profile {} of {root}\n", cfg.name);
     out += "model:\n";
     let model_values = json!({
-        "id":profile.model,"context_tokens":profile.context_tokens,"max_tokens":profile.max_tokens,
+        "id":profile.id,"context_tokens":profile.context_tokens,"max_tokens":profile.max_tokens,
         "cost":profile.cost,"media":profile.media,"cache_ttl":profile.cache_ttl,
-        "extra_body":profile.extra_body,"efforts":profile.reasoning_efforts,
+        "extra_body":profile.extra_body,"efforts":profile.efforts,
     });
     rows(
         &mut out,
@@ -73,7 +72,7 @@ pub fn show(cfg: &Config, tree: &Tree, home: impl Fn(&Path) -> String) -> Result
     out += "  provider:\n";
     let provider_values = json!({
         "endpoint":profile.endpoint,"wire":profile.wire,"api_key_command":profile.api_key_command,
-        "ca_file":file.ca_file.as_ref().map(|path| path_value(path)),"allow_http":file.allow_http,"proxy_env":file.proxy_env,
+        "ca_file":profile.ca_file.as_ref().map(|path| path_value(path)),"allow_http":profile.allow_http,"proxy_env":profile.proxy_env,
     });
     rows(
         &mut out,
@@ -93,10 +92,10 @@ pub fn show(cfg: &Config, tree: &Tree, home: impl Fn(&Path) -> String) -> Result
         &["model", "policy"],
         prefix,
     );
-    for server in &file.absent_servers {
+    for server in &profile.absent_servers {
         out += &format!("# {server}: absent\n");
     }
-    let mut policy = file.policy.clone();
+    let mut policy = profile.policy.clone();
     for argv in policy.programs() {
         if argv.program.is_absolute() {
             argv.program = path_value(&argv.program).into();

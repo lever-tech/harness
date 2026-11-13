@@ -76,7 +76,7 @@ fn snapshot(settings: &Settings, sources: Vec<Outside>, grant: &Grant) -> Result
                         lh_core::conversation::mounted(&name).ok_or(Error::new("UnknownMount"))?;
                     let root = settings
                         .config
-                        .file
+                        .profile
                         .mounts
                         .get(mount_name)
                         .filter(|mount| {

@@ -26,11 +26,11 @@ pub const LIMIT: usize = 1024 * 1024;
 /// The longest silence allowed while waiting for a response or its next
 /// chunk, in seconds.
 pub const IDLE_TIMEOUT_S: u32 = 120;
-/// Provider and model fields of the selected profile, resolved.
+/// The selected profile, including its resolved model, provider and host paths.
 #[derive(Clone)]
 pub struct Profile {
     pub endpoint: String,
-    pub model: String,
+    pub id: String,
     /// Model-specific metadata names the configured model, not a later
     /// `--model` override of the effective request model.
     pub(crate) configured_model: String,
@@ -38,8 +38,8 @@ pub struct Profile {
     pub api_key_command: Option<String>,
     pub max_tokens: Option<Int<1, { u32::MAX }>>,
     pub cache_ttl: Option<CacheTtl>,
-    pub reasoning_effort: Option<Effort>,
-    pub reasoning_efforts: Option<Vec<Effort>>,
+    pub effort: Option<Effort>,
+    pub efforts: Option<Vec<Effort>>,
     pub cost: Option<Cost>,
     pub context_tokens: Option<Int<1, 1_000_000_000>>,
     pub compact_threshold: Option<Int<1, 1_000_000_000>>,
@@ -51,11 +51,6 @@ pub struct Profile {
     pub max_running_agents: Int<1, 64>,
     pub extra_body: Option<Map<String, Value>>,
     pub shell: String,
-}
-
-/// The profile's prompts, selected servers, host paths, policy and limits.
-#[derive(Clone)]
-pub struct File {
     /// Each prompt's files; unset, the built-in prompt.
     pub rules: Option<Vec<PathBuf>>,
     pub compact: Option<Vec<PathBuf>>,
@@ -74,12 +69,13 @@ pub struct File {
     pub command_timeout_s: Int<1, { lh_core::conversation::TIMEOUT_LIMIT }>,
     pub retry_budget_s: u32,
 }
-impl File {
-    /// The default profile's host settings, without reading prompts or requiring
-    /// a usable model id. Authentication must work before MODEL is filled in.
-    pub fn read(tree: &Tree) -> Result<Self> {
-        crate::read::shared(tree)
-    }
+
+/// CA and proxy settings for authentication, before a model is usable.
+pub fn authentication(
+    tree: &Tree,
+    confined: impl FnOnce(&[(PathBuf, PathBuf)]) -> Result<()>,
+) -> Result<(Option<PathBuf>, bool)> {
+    crate::read::authentication(tree, confined)
 }
 
 impl Profile {
@@ -115,10 +111,10 @@ impl Profile {
             return Err(Error::new("InvalidConfig").field("cache_ttl"));
         }
         let offered = |effort: &Effort| self.wire.efforts().contains(effort);
-        if !self.reasoning_effort.iter().all(offered) {
+        if !self.effort.iter().all(offered) {
             return Err(Error::new("InvalidConfig").field("reasoning_effort"));
         }
-        if !self.reasoning_efforts.iter().flatten().all(offered) {
+        if !self.efforts.iter().flatten().all(offered) {
             return Err(Error::new("InvalidConfig").field("reasoning_efforts"));
         }
 
@@ -127,14 +123,14 @@ impl Profile {
     /// The model's name, the effort allowlist, and the rates; a failure
     /// names its field.
     fn validate(&self) -> Result<()> {
-        let efforts = self.reasoning_efforts.as_deref();
+        let efforts = self.efforts.as_deref();
         let invalid = |field| Err(Error::new("InvalidConfig").field(field));
-        if !text::valid(&self.model, 256) {
+        if !text::valid(&self.id, 256) {
             return invalid("model");
         }
         // The default config's ChatGPT profile ships without a model: one
         // the provider would refuse is refused here, before any request.
-        if self.model == "MODEL" {
+        if self.id == "MODEL" {
             let fix = "set model to the provider's model id".into();
             return Err(Error::new("InvalidConfig")
                 .field("model")
@@ -146,7 +142,7 @@ impl Profile {
         {
             return invalid("max_tokens");
         }
-        if !efforts.is_none_or(|efforts| valid_efforts(efforts, self.reasoning_effort)) {
+        if !efforts.is_none_or(|efforts| valid_efforts(efforts, self.effort)) {
             return invalid("reasoning_efforts");
         }
         if !self.cost.is_none_or(|cost| cost.valid()) {
@@ -156,9 +152,9 @@ impl Profile {
     }
     /// One credential source; plain HTTP only to a loopback host, unless
     /// allowed.
-    fn validate_auth(&self, file: &File) -> Result<()> {
+    fn validate_auth(&self) -> Result<()> {
         let url = Url::endpoint(&self.endpoint).map_err(|e| e.field("endpoint"))?;
-        if url.scheme == "http" && !file.allow_http && !loopback(&url) {
+        if url.scheme == "http" && !self.allow_http && !loopback(&url) {
             return Err(Error::new("InvalidTransport").field("endpoint"));
         }
         let command = self.api_key_command.as_deref();
@@ -198,7 +194,6 @@ pub struct Config {
     /// The effort chosen over the profile's, if any: `/effort`, `--effort`,
     /// or a session's settings. [`Config::reasoning_effort`] is the one sent.
     pub effort: Option<Effort>,
-    pub file: File,
     pub prompts: Prompts,
     /// The configuration file, which an error names.
     pub path: PathBuf,
@@ -214,7 +209,7 @@ impl Config {
         path: &Path,
         tree: &Tree,
         profile: Option<&str>,
-        prompts: impl Fn(&File) -> Result<Prompts>,
+        prompts: impl Fn(&Profile) -> Result<Prompts>,
     ) -> Result<Self> {
         crate::read::parse(path, tree, profile, prompts)
     }
@@ -225,15 +220,15 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
-        let (file, profile) = (&self.file, &self.profile);
+        let profile = &self.profile;
         profile.validate()?;
-        profile.validate_auth(file)?;
+        profile.validate_auth()?;
         profile.validate_wire()?;
         let media = &profile.media;
         if (media.iter().enumerate()).any(|(index, kind)| media[..index].contains(kind)) {
             return Err(Error::new("InvalidConfig").field("media"));
         }
-        let (servers, mcp) = (&file.mcp_servers, &profile.mcp);
+        let (servers, mcp) = (&profile.mcp_servers, &profile.mcp);
         if let Some(entry) = mcp
             .iter()
             .find(|entry| !servers.contains_key(&*entry.server))
@@ -259,7 +254,7 @@ impl Config {
     /// takes.
     pub fn efforts(&self) -> &[Effort] {
         self.profile
-            .reasoning_efforts
+            .efforts
             .as_deref()
             .unwrap_or(self.profile.wire.efforts())
     }
@@ -276,7 +271,7 @@ impl Config {
 
     /// The effort requests carry: the override, else the profile's.
     pub fn reasoning_effort(&self) -> Option<Effort> {
-        self.effort.or(self.profile.reasoning_effort)
+        self.effort.or(self.profile.effort)
     }
 }
 fn loopback(url: &Url) -> bool {
@@ -295,7 +290,7 @@ pub fn frame(cfg: &Config, messages: &[Message]) -> Frame {
 /// conversation into a view. Edits reset those facts in the sole History.
 pub(crate) fn frame_with_tools(cfg: &Config, used_mcp: bool, used_agent: bool) -> Frame {
     let profile = &cfg.profile;
-    let timeout = cfg.file.command_timeout_s.0;
+    let timeout = cfg.profile.command_timeout_s.0;
     let mut tools = vec![lh_core::conversation::shell_schema(
         &cfg.prompts.shell,
         timeout,
@@ -320,7 +315,7 @@ pub(crate) fn frame_with_tools(cfg: &Config, used_mcp: bool, used_agent: bool) -
     Frame {
         endpoint: profile.endpoint.clone(),
         wire: profile.wire,
-        model: profile.model.clone(),
+        model: profile.id.clone(),
         effort: cfg.reasoning_effort(),
         max_tokens: profile.max_tokens.map(|n| n.0),
         instructions: cfg.prompts.instructions.clone(),

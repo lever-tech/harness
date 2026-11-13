@@ -109,7 +109,7 @@ fn credential_executable_paths_keep_the_declaring_files_base() {
             })
         })
         .unwrap();
-        let McpTransport::Http(remote) = &cfg.file.mcp_servers["remote"].transport else {
+        let McpTransport::Http(remote) = &cfg.profile.mcp_servers["remote"].transport else {
             panic!("remote");
         };
         assert_eq!(

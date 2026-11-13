@@ -126,7 +126,7 @@ fn mounts_list_their_skills_and_refuse_what_they_cannot_bound() {
             "private": {"dir": "does-not-exist", "model": "none"}});
     put(&path, &file);
     let cfg = Config::load(&path, None).unwrap();
-    assert_eq!(cfg.file.mounts["skills"].dir, root);
+    assert_eq!(cfg.profile.mounts["skills"].dir, root);
     let mounted = "Mounts for `load` as MOUNT/PATH: notes, skills.\n\
             Skills (load the file before a task it covers; paths inside one are relative to its directory):\n\
             - skills/a-plan/SKILL.md: Plans.\n\

@@ -3,7 +3,7 @@ use crate::{
     prompts::Prompts,
     read,
     schema::{self, Record},
-    settings::File,
+    settings::Profile,
     tree::Tree,
 };
 use lh_core::error::{Error, Result};
@@ -51,7 +51,7 @@ impl Check {
 pub fn check(
     path: &Path,
     tree: &Tree,
-    prompts: impl Fn(&File) -> Result<Prompts>,
+    prompts: impl Fn(&Profile) -> Result<Prompts>,
 ) -> Result<Check> {
     let profiles = tree.profiles()?;
     let listed: BTreeMap<_, _> = profiles

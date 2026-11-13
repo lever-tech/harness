@@ -104,16 +104,16 @@ fn inline_and_named_records_resolve_to_the_same_settings() {
     let tree = files(&[("/home/config.yaml", &body)]).unwrap();
     let a = parse(&tree, Some("a")).unwrap();
     let b = parse(&tree, Some("b")).unwrap();
-    assert_eq!(a.profile.model, b.profile.model);
+    assert_eq!(a.profile.id, b.profile.id);
     assert_eq!(a.profile.endpoint, b.profile.endpoint);
-    assert_eq!(a.file.policy, b.file.policy);
+    assert_eq!(a.profile.policy, b.profile.policy);
     assert_eq!(
-        a.file.tool_descriptions.shell,
-        b.file.tool_descriptions.shell
+        a.profile.tool_descriptions.shell,
+        b.profile.tool_descriptions.shell
     );
     assert_eq!(a.profile.max_running_agents.0, 4);
-    assert_eq!(a.file.command_timeout_s.0, 60);
-    assert_eq!(a.file.retry_budget_s, 300);
+    assert_eq!(a.profile.command_timeout_s.0, 60);
+    assert_eq!(a.profile.retry_budget_s, 300);
     assert_eq!(a.profile.command_output_bytes.0, 32768);
 }
 
@@ -125,7 +125,7 @@ fn server_selections_name_present_servers_once_and_absent_servers_grant_nothing(
     let tree = files(&[("/home/config.yaml", &body)]).unwrap();
     let cfg = parse(&tree, None).unwrap();
     assert_eq!(cfg.profile.servers(), ["visible"]);
-    assert_eq!(cfg.file.mcp_servers.len(), 1);
+    assert_eq!(cfg.profile.mcp_servers.len(), 1);
     assert!(cfg.profile.shows("visible", "get_x"));
     assert!(cfg.profile.shows("visible", "put"));
     assert!(!cfg.profile.shows("visible", "delete"));
@@ -156,10 +156,7 @@ fn agents_use_the_writing_files_names_and_report_cycles_without_recursion() {
         parse(&tree, Some("crew/lead")).unwrap().profile.agents,
         ["crew/helper"]
     );
-    assert_eq!(
-        parse(&tree, Some("crew/helper")).unwrap().profile.model,
-        "m"
-    );
+    assert_eq!(parse(&tree, Some("crew/helper")).unwrap().profile.id, "m");
     let cycle = crew.replace("helper: {model: m}", "helper: {model: m, agents: [lead]}");
     let tree = files(&[("/home/config.yaml", &root), ("/home/crew.yaml", &cycle)]).unwrap();
     let error = parse(&tree, Some("home")).err().unwrap();
@@ -175,9 +172,9 @@ fn case_s_inputs_and_replace_keep_the_givers_paths_and_confine_the_crew() {
     let crew = "inputs: [strong, extra, servers/slack]\nprofiles:\n  lead:\n    model: strong\n    rules: [rules/lead.md, extra]\n    mcp: [servers/slack]\n";
     let tree = files(&[("/home/config.yaml", &root), ("/crew/config.yaml", crew)]).unwrap();
     let cfg = parse(&tree, Some("crew/lead")).unwrap();
-    assert!(cfg.file.mcp_servers.is_empty() && cfg.profile.mcp.is_empty());
+    assert!(cfg.profile.mcp_servers.is_empty() && cfg.profile.mcp.is_empty());
     assert_eq!(
-        cfg.file.rules.unwrap(),
+        cfg.profile.rules.unwrap(),
         ["/crew/rules/lead.md", "/home/mine.md"].map(std::path::PathBuf::from)
     );
     let escaping = crew.replace("rules/lead.md", "../secret.md");
@@ -319,7 +316,7 @@ fn replacing_an_entry_has_no_field_fallback_and_uses_the_receivers_names() {
     let cfg = parse(&tree, None).unwrap();
     assert_eq!(cfg.name, "crew/lead");
     assert_eq!(cfg.profile.max_running_agents.0, 4);
-    assert!(cfg.file.rules.is_none());
+    assert!(cfg.profile.rules.is_none());
 }
 
 #[test]
@@ -379,7 +376,7 @@ fn merged_profile_fields_keep_their_origins_and_explicit_fields_replace_whole() 
     let tree = files(&[("/home/config.yaml", &source)]).unwrap();
     let cfg = parse(&tree, None).unwrap();
     assert!(cfg.profile.mcp.is_empty());
-    assert_eq!(cfg.file.rules, Some(vec!["/home/notes.md".into()]));
+    assert_eq!(cfg.profile.rules, Some(vec!["/home/notes.md".into()]));
     let shown = crate::show::show(&cfg, &tree, |path| path.display().to_string()).unwrap();
     assert!(
         shown.contains("effort: \"low\"  # config.yaml:2\n"),
@@ -432,7 +429,7 @@ fn merged_policy_rules_precede_written_rules_so_the_later_match_wins() {
     );
     let tree = files(&[("/home/config.yaml", &source)]).unwrap();
     let cfg = parse(&tree, None).unwrap();
-    let rules = &cfg.file.policy.shell;
+    let rules = &cfg.profile.policy.shell;
     assert_eq!(
         Rules::verdict(rules.decide("rm x")),
         &Verdict::Action(Action::Ask)
