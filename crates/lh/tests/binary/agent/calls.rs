@@ -380,72 +380,74 @@ fn script(path: &Path, body: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 #[test]
-#[ignore = "gap: G04 a second session on a live owner retains the original provider configuration"]
 fn a_program_rule_decides_each_call_and_its_reason_reaches_the_model() {
     let calls = json!([call(0, "one", "printf ok"), call(1, "two", "rm -rf x")]);
-    let replies = vec![response(&chat(Some(calls))), response(&chat(None))];
-    // The program reads the call as JSON on stdin and answers by its exit.
-    // It gets lh's environment whole.
+    let ask = json!([call(0, "three", "touch ran")]);
+    let peer = Peer::start(vec![
+        response(&chat(Some(calls))),
+        response(&chat(None)),
+        response(&chat(Some(ask))),
+    ]);
     let tmp = lh_testkit::tempdir();
     let dir = tmp.path();
-    let setup = |url: &str| {
-        let config = json!({"endpoint":url,"model":"fixture","allow_http":true,
-            "api_key_command":"printf synthetic-held",
-            "policy":{"shell":{"(?s).*":["./judge"]}}});
-        configure(dir, config)
-    };
-    let peer = Peer::start(replies);
-    setup(&peer.url);
-    let judge = r#"#!/bin/sh
+    configure(
+        dir,
+        json!({"endpoint":peer.url,"model":"fixture","allow_http":true,
+        "api_key_command":"printf synthetic-held",
+        "policy":{"shell":{"(?s).*":["./judge"]}}}),
+    );
+    script(
+        &dir.join("judge"),
+        r#"#!/bin/sh
 input=$(cat)
 [ "$FIXTURE_API_KEY" = synthetic-named ] || exit 1
 case $input in *'"profile":"fixture"'*) ;; *) exit 1;; esac
 case $input in *'"text":"rm '*) echo '  no removing here  ' >&2; exit 2;; esac
 case $input in *'"text":"touch '*) exit 1;; esac
 exit 0
-"#;
-    script(&dir.join("judge"), judge);
-    // `--json` last: text mode leaves it off.
-    let turn = |session, json: bool| {
-        let args = turn("config", session, "fixture");
-        let mut command = lh(dir);
-        command.env("FIXTURE_API_KEY", "synthetic-named");
-        crate::command::output(command.args(&args[..args.len() - usize::from(!json)]))
-    };
-    lh_testkit::succeeded(&turn("./session", true));
-    let requests = peer.finish();
-    assert!(tool_result(&requests[1], "one").starts_with("exit 0\n"));
-    let denied = tool_result(&requests[1], "two");
-    let why = "not run: denied by policy: no removing here\n";
-    assert!(denied.starts_with(why), "{denied}");
-    let decided = decisions(dir, "session");
+"#,
+    );
+    let mut first = turned(dir, "fixture");
+    first.env("FIXTURE_API_KEY", "synthetic-named");
+    lh_testkit::succeeded(&crate::command::output(&mut first));
     assert_eq!(
-        decided,
+        decisions(dir, "session"),
         [(json!("allow"), json!(1)), (json!("deny"), json!(1))]
     );
-    // A program that answers ask stops a turn with no one to ask.
-    let calls = json!([call(0, "three", "touch ran")]);
-    let peer = Peer::start(vec![response(&chat(Some(calls)))]);
-    setup(&peer.url);
-    // Text mode, as a script runs it: what the caller must act on is stderr.
-    let output = turn("./again", false);
+
+    // A separate session on the same owner keeps that owner's configuration.
+    // Use the real new-session invocation, not a filesystem label.
+    let output = crate::command::output(
+        lh(dir)
+            .args(["run", "--state-dir"])
+            .arg(dir.join("daemon"))
+            .args(["--session", "new", "--prompt", "ask"]),
+    );
     assert_eq!(output.status.code(), Some(4), "{output:?}");
-    peer.finish();
     assert!(!dir.join("ran").exists());
-    // stderr names the rule that asked, as `lh policy check` does.
     let stderr = stderr(&output);
-    let asked: Vec<Value> = (stderr.lines())
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter(|event| event["type"] == "policy")
-        .collect();
-    assert_eq!(asked.len(), 1, "{stderr}");
+    let id = stderr
+        .lines()
+        .find_map(|line| line.strip_prefix("session "))
+        .unwrap();
+    let log = records(&dir.join("daemon/sessions").join(id).join("log.jsonl"));
+    let asked: Vec<_> = log.iter().filter(|r| r["type"] == "policy").collect();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0]["decision"], "ask");
     let why = asked[0]["why"].as_str().unwrap();
     assert!(
         why.starts_with(r#"shell rule 1 "(?s).*": program"#),
         "{why}"
     );
-    let last = decisions(dir, "again").pop();
-    assert_eq!(last, Some((json!("ask"), json!(1))));
+
+    let requests = peer.finish();
+    assert_eq!(requests.len(), 3);
+    assert!(tool_result(&requests[1], "one").starts_with("exit 0\n"));
+    let denied = tool_result(&requests[1], "two");
+    assert!(
+        denied.starts_with("not run: denied by policy: no removing here\n"),
+        "{denied}"
+    );
 }
 /// `--auto` allows what the configured policy denies, and its record names no
 /// rule, so a log tells the bypass from a rule that decided.

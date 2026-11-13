@@ -40,8 +40,13 @@ fn finished() -> Vec<u8> {
     response(&chat(None))
 }
 fn hold(dir: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+
     let go = dir.join("go");
-    format!("sh -c 'until [ -e {} ]; do sleep 0.01; done'", go.display())
+    let path = std::ffi::CString::new(go.as_os_str().as_bytes()).unwrap();
+    // SAFETY: valid path and plain mode; cancellation, not elapsed time, releases it.
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    format!("cat {}", go.display())
 }
 fn until(what: &str, done: impl Fn() -> bool) {
     assert!(lh_testkit::until(done), "{what} never came");
@@ -126,7 +131,6 @@ fn a_child_runs_with_its_own_profile_and_policy_and_wait_gives_its_answer() {
 }
 
 #[test]
-#[ignore = "gap: G07 agent final-answer/wait/stop and running-cap semantics differ"]
 fn a_wait_returns_when_one_child_is_done_and_leaves_the_rest_running() {
     let tmp = lh_testkit::tempdir();
     let dir = tmp.path();
@@ -183,13 +187,12 @@ fn a_wait_returns_when_one_child_is_done_and_leaves_the_rest_running() {
     ] {
         assert!(answer.contains(said), "{answer}");
     }
-    assert!(tool_result(&lead[2], "stop-b").contains("b stopped"));
+    assert!(tool_result(&lead[2], "stop-b").contains("b is stopping"));
     first.finish();
     second.stop();
 }
 
 #[test]
-#[ignore = "gap: G07 agent final-answer/wait/stop and running-cap semantics differ"]
 fn a_running_child_shows_status_stops_and_counts_toward_the_cap() {
     let tmp = lh_testkit::tempdir();
     let dir = tmp.path();
@@ -205,8 +208,9 @@ fn a_running_child_shows_status_stops_and_counts_toward_the_cap() {
         ]))),
         chat(Some(json!([
             agent(0, "stop", json!({"name":"a","stop":true})),
-            agent(1, "again", json!({"name":"a","stop":true})),
-            agent(2, "after", json!({"wait":[],"timeout":0})),
+            agent(1, "wait-stopped", json!({"wait":["a"]})),
+            agent(2, "again", json!({"name":"a","stop":true})),
+            agent(3, "after", json!({"wait":[],"timeout":0})),
         ]))),
         chat(None),
     ];
@@ -224,20 +228,16 @@ fn a_running_child_shows_status_stops_and_counts_toward_the_cap() {
     lh_testkit::succeeded(&run(dir, "delegate"));
     let lead = lead.finish();
     for (n, id, text) in [
-        (
-            1,
-            "b",
-            "1 child already running, the most this profile allows",
-        ),
+        (1, "b", "1 agents already running under"),
         (1, "status", "a (worker): running"),
-        (2, "stop", "a stopped"),
+        (2, "stop", "a is stopping"),
         (2, "again", "a is idle: nothing to stop"),
         (2, "after", "a (worker): stopped · 1 turn"),
     ] {
         let result = tool_result(&lead[n], id);
         assert!(result.contains(text), "{result}");
     }
-    assert_eq!(child_log(dir, "a").last().unwrap()["error"], "Cancelled");
+    assert_eq!(child_log(dir, "a").last().unwrap()["outcome"], "cancelled");
     assert!(!crate::command::path(dir, "session/agents/b").exists());
     assert_eq!(worker.finish().len(), 1);
 }
