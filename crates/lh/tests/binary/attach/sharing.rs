@@ -137,6 +137,9 @@ fn another_view_explicitly_cancels_the_same_provider_request() {
     let mut b = Pty::attach(root.path(), &owner.state, Some(&session));
     b.session(&owner.state);
     b.send(b"\x03");
+    // A terminal nobody reads takes nothing more, and its client waits for
+    // it: the one typed in is read until its key has done its work.
+    b.until("the cancelled turn", |_| turns(&owner.state, &session) == 1);
     ended(&connection, Outcome::Cancelled, 1);
     a.shown("cancelled");
     b.shown("cancelled");
