@@ -290,6 +290,8 @@ fn a_question_that_goes_away_gives_the_keys_back() {
 #[test]
 fn stop_and_quit_are_reachable_from_the_draft_and_the_history() {
     let mut app = following();
+    let [status, _] = asking("pending");
+    app.handle(status, 0);
     let stop = vec![Intent::Send(Up::Stop {
         session: "root".into(),
     })];
@@ -716,3 +718,6 @@ fn help_lists_every_key_by_where_it_is_one() {
     assert!(enter(&mut app).is_empty());
     assert_eq!(app.focus(), Focus::History);
 }
+
+/// Stop means clear, cancel, or ask to leave, depending on what is here.
+mod stopping;
