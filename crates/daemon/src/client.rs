@@ -22,10 +22,11 @@ mod start;
 
 /// Maximum time spent connecting, greeting or writing one request.
 pub const WAIT: Duration = Duration::from_secs(3);
-/// A lagging consumer is disconnected, never allowed to stall the owner.
-pub const QUEUE: usize = 4;
+/// Buffered messages before the reader waits for the consumer to catch up.
+pub const QUEUE: usize = 64;
 
-/// One attachment. Dropping it detaches; it does not stop any session.
+/// One attachment. A slow consumer backpressures the reader, never loses messages.
+/// Dropping it closes the socket and receiver before joining; sessions keep running.
 pub struct Connection {
     writer: UnixStream,
     wake: OwnedFd,
@@ -101,7 +102,7 @@ fn attach(path: &Path, client: &str, wait: Duration) -> Result<Connection> {
     // single blocking reader until newline or disconnection.
     writer.set_read_timeout(None)?;
     writer.set_write_timeout(Some(WAIT))?;
-    let (wake, mut notify) = pipe()?;
+    let (wake, mut wake_writer) = pipe()?;
     let (delivery, events) = mpsc::sync_channel(QUEUE);
     let reader = thread::Builder::new()
         .name("daemon-client-read".into())
@@ -110,14 +111,14 @@ fn attach(path: &Path, client: &str, wait: Duration) -> Result<Connection> {
                 let Ok(down) = serde_json::from_slice::<Down>(&line) else {
                     break;
                 };
-                if delivery.try_send(down).is_err() || notify.write_all(&[1]).is_err() {
+                if delivery.send(down).is_err() || notify(&mut wake_writer).is_err() {
                     break;
                 }
             }
             let _ = input.get_ref().shutdown(Shutdown::Both);
             // Close the channel before the pipe: EOF wakes the UI even on failure.
             drop(delivery);
-            drop(notify);
+            drop(wake_writer);
         })?;
     Ok(Connection {
         writer,
@@ -139,8 +140,9 @@ impl Connection {
         Ok(())
     }
 
-    /// One byte per message; drain bytes along with messages. EOF means closure.
-    /// The descriptor is nonblocking and remains owned by this connection.
+    /// Readable when messages arrive; a full pipe coalesces wake bytes.
+    /// Drain the nonblocking pipe and then the channel, not one message per byte.
+    /// EOF means closure; this connection owns the descriptor.
     pub fn wake_fd(&self) -> BorrowedFd<'_> {
         self.wake.as_fd()
     }
@@ -154,9 +156,22 @@ impl Connection {
 impl Drop for Connection {
     fn drop(&mut self) {
         let _ = self.writer.shutdown(Shutdown::Both);
+
+        // Release a reader waiting in send before joining it. Keep the wake
+        // read end alive until then so its final notification is safe too.
+        let (_, empty) = mpsc::channel();
+        drop(std::mem::replace(&mut self.events, empty));
+
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
         }
+    }
+}
+
+fn notify(writer: &mut impl Write) -> std::io::Result<()> {
+    match writer.write_all(&[1]) {
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(()),
+        result => result,
     }
 }
 
@@ -206,4 +221,23 @@ impl Launch {
 /// Like connect_or_start, with explicit process configuration for embedders/tests.
 pub fn connect_or_start_with(state_dir: &Path, launch: &Launch) -> Result<Connection> {
     start::connect(state_dir, launch)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_wake_pipe_is_already_a_notification() {
+        let (_read, mut write) = pipe().unwrap();
+        let bytes = [1];
+        loop {
+            match write.write(&bytes) {
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) => panic!("{error}"),
+            }
+        }
+        notify(&mut write).unwrap();
+    }
 }

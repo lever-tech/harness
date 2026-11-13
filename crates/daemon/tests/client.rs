@@ -1,4 +1,4 @@
-//! The reader owns partial frames; socket and wake failures end its channel.
+//! Blocking delivery preserves bursts; closing an attachment cancels its reader.
 use lh_daemon::client;
 use lh_session::protocol::{Down, Up, VERSION};
 use std::{
@@ -118,16 +118,17 @@ fn each_complete_message_wakes_and_eof_closes_the_channel() {
     lh_testkit::joined(peer);
 }
 
-#[test]
-fn a_full_client_queue_closes_without_blocking_its_reader_or_drop() {
-    let root = lh_testkit::tempdir();
-    let path = root.path().join("client.sock");
-    let listener = UnixListener::bind(&path).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-    let (closed, observed) = mpsc::channel();
+// The peer writes the entire burst before the consumer starts. It remains
+// connected and answers a later request, rather than mistaking backpressure
+// for a broken attachment.
+fn burst(path: &std::path::Path) -> (std::sync::mpsc::Receiver<()>, thread::JoinHandle<()>) {
+    let listener = UnixListener::bind(path).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    let (sent, observed) = mpsc::channel();
     let peer = thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         stream.set_read_timeout(Some(lh_testkit::HANG)).unwrap();
+        stream.set_write_timeout(Some(lh_testkit::HANG)).unwrap();
         let mut reader = BufReader::new(stream.try_clone().unwrap());
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
@@ -137,20 +138,106 @@ fn a_full_client_queue_closes_without_blocking_its_reader_or_drop() {
             serde_json::to_string(&Down::Hello { version: VERSION }).unwrap()
         )
         .unwrap();
-        for _ in 0..=client::QUEUE {
+        let mut bytes = Vec::new();
+        for tag in 0..100 {
+            writeln!(
+                &mut bytes,
+                "{}",
+                serde_json::to_string(&Down::Failed {
+                    tag,
+                    error: "test".into()
+                })
+                .unwrap()
+            )
+            .unwrap();
+        }
+        stream.write_all(&bytes).unwrap();
+        sent.send(()).unwrap();
+
+        line.clear();
+        if reader.read_line(&mut line).unwrap() != 0 {
+            assert!(matches!(
+                serde_json::from_str::<Up>(&line).unwrap(),
+                Up::Watch
+            ));
             stream
                 .write_all(b"{\"type\":\"briefs\",\"briefs\":[]}\n")
                 .unwrap();
+            line.clear();
+            assert_eq!(reader.read_line(&mut line).unwrap(), 0);
         }
-        line.clear();
-        assert_eq!(reader.read_line(&mut line).unwrap(), 0);
-        closed.send(()).unwrap();
     });
-    let connection = client::open(&path).unwrap();
-    // Do not consume until the peer sees the reader's overflow disconnection.
-    observed.recv_timeout(lh_testkit::HANG).unwrap();
-    assert_eq!(connection.events.iter().count(), client::QUEUE);
+    (observed, peer)
+}
+
+fn wakes(connection: &client::Connection, count: usize) {
+    let mut received = 0;
+    while received < count {
+        let mut fd = libc::pollfd {
+            fd: connection.wake_fd().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert_eq!(
+            // SAFETY: one live descriptor and initialized poll storage.
+            unsafe { libc::poll(&mut fd, 1, lh_testkit::HANG.as_millis() as _) },
+            1
+        );
+        let mut bytes = [0u8; client::QUEUE];
+        // SAFETY: a live pipe read end and an in-bounds writable byte slice.
+        let read = unsafe {
+            libc::read(
+                fd.fd,
+                bytes.as_mut_ptr().cast(),
+                (count - received).min(bytes.len()),
+            )
+        };
+        assert!(read > 0, "reader disconnected before filling the queue");
+        received += read as usize;
+    }
+}
+
+#[test]
+fn a_consumer_one_hundred_messages_behind_loses_nothing_and_stays_connected() {
+    let root = lh_testkit::tempdir();
+    let path = root.path().join("client.sock");
+    let (sent, peer) = burst(&path);
+    let mut connection = client::open(&path).unwrap();
+    sent.recv_timeout(lh_testkit::HANG).unwrap();
+    wakes(&connection, client::QUEUE);
+
+    for expected in 0..100 {
+        assert!(
+            matches!(connection.events.recv_timeout(lh_testkit::HANG).unwrap(), Down::Failed { tag, .. } if tag == expected)
+        );
+    }
+    connection.send(&Up::Watch).unwrap();
+    assert!(matches!(
+        connection.events.recv_timeout(lh_testkit::HANG).unwrap(),
+        Down::Briefs { .. }
+    ));
     drop(connection);
+    lh_testkit::joined(peer);
+}
+
+#[test]
+fn dropping_a_connection_with_a_full_queue_returns_without_waiting_for_a_consumer() {
+    let root = lh_testkit::tempdir();
+    let path = root.path().join("client.sock");
+    let (sent, peer) = burst(&path);
+    let connection = client::open(&path).unwrap();
+    sent.recv_timeout(lh_testkit::HANG).unwrap();
+    wakes(&connection, client::QUEUE);
+
+    let (finished, observed) = mpsc::channel();
+    let dropping = thread::spawn(move || {
+        drop(connection);
+        finished.send(()).unwrap();
+    });
+    observed
+        .recv_timeout(lh_testkit::HANG)
+        .expect("Drop waited on the full queue");
+    lh_testkit::joined(dropping);
     lh_testkit::joined(peer);
 }
 
