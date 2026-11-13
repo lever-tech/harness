@@ -105,7 +105,7 @@ pub(super) fn tools(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<
                 args: &command.args,
                 environment: cfg.variables.as_slice().to_vec(),
 
-                directory: None,
+                directory: cfg.path.parent(),
                 logs: None,
             }),
             lh_config::layer::McpTransport::Http(_) => None,

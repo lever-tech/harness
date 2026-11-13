@@ -307,3 +307,33 @@ fn a_tool_the_catalog_left_out_is_not_refused() {
     let left = format!("… {} more tools were too large to keep", 600 - kept);
     assert!(listed.trim_end().ends_with(&left), "{listed}");
 }
+
+#[test]
+fn mcp_tools_starts_stdio_in_the_configs_directory() {
+    let tmp = lh_testkit::tempdir();
+    let dir = tmp.path();
+    let setup = dir.join("setup");
+    fs::create_dir(&setup).unwrap();
+    let (_, fake) = fake_mcp(dir);
+    let shell = ["/bin/sh", "-c", "pwd > server-dir; exec \"$@\"", "sh"].map(String::from);
+    let command = [shell.to_vec(), fake].concat();
+    let source = json!({
+        "servers": {"fake": {"command": command}},
+        "profiles": {"a": {
+            "model": {"id": "fixture", "provider": {"endpoint": "https://provider.invalid"}},
+            "mcp": ["servers/fake"]
+        }}
+    });
+    fs::write(setup.join("config.yaml"), source.to_string()).unwrap();
+    let output = lh_testkit::output(
+        lh_testkit::lh(env!("CARGO_BIN_EXE_lh"), dir)
+            .args(["mcp", "tools", "--config", "setup/config.yaml"])
+    );
+    lh_testkit::succeeded(&output);
+    assert!(String::from_utf8_lossy(&output.stdout).contains("fake echo"));
+    assert_eq!(
+        fs::read_to_string(setup.join("server-dir")).unwrap().trim(),
+        setup.canonicalize().unwrap().to_str().unwrap()
+    );
+    assert!(!dir.join("server-dir").exists());
+}
