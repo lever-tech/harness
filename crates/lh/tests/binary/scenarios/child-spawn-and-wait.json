@@ -1,0 +1,57 @@
+{
+  "config": {
+    "policy": {
+      "agent": "allow",
+      "shell": "allow"
+    }
+  },
+  "profile": {
+    "agents": [
+      "worker"
+    ]
+  },
+  "profiles": {
+    "worker": {
+      "model": "worker-model",
+      "hidden": true,
+      "agents": []
+    }
+  },
+  "replies": [
+    {
+      "raw": "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"send-1\",\"type\":\"function\",\"function\":{\"name\":\"agent\",\"arguments\":\"{\\\"name\\\":\\\"w\\\",\\\"profile\\\":\\\"worker\\\",\\\"prompt\\\":\\\"do the part\\\"}\"}},{\"index\":1,\"id\":\"wait-1\",\"type\":\"function\",\"function\":{\"name\":\"agent\",\"arguments\":\"{\\\"wait\\\":[\\\"w\\\"]}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+    },
+    {},
+    {}
+  ],
+  "steps": [
+    {
+      "run": "delegate",
+      "exit": 0
+    }
+  ],
+  "requests": 3,
+  "records": [
+    "session",
+    "frame",
+    "settings",
+    "grant",
+    "input",
+    "started",
+    "message:user",
+    "attempt:200",
+    "message:assistant",
+    "policy:allow",
+    "child:w",
+    "message:tool",
+    "policy:allow",
+    "message:tool",
+    "attempt:200",
+    "message:assistant",
+    "done:completed"
+  ],
+  "results": [
+    "",
+    "finished"
+  ]
+}

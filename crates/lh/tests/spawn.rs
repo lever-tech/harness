@@ -630,6 +630,19 @@ fn fd_output(dir: &Path, command: &mut Command) -> Output {
     }
 }
 
+/// This inheritance fixture intentionally autostarts: the tested descriptors
+/// must cross the real lh entry, not a separately prestarted authority.
+struct FdOwner(PathBuf);
+impl Drop for FdOwner {
+    fn drop(&mut self) {
+        if let Some(pid) = lh_host::socket::runtime_pid(&self.0.join("daemon.sock")) {
+            // SAFETY: the owned test socket identifies this fixture's daemon.
+            let _ = unsafe { libc::kill(pid, libc::SIGTERM) };
+            assert!(lh_testkit::until(|| !self.0.join(".daemon.lock").exists()));
+        }
+    }
+}
+
 /// The closed probe uses real inheritable descriptors through the actual
 /// built lh. Open is the unprotected positive control; marked also proves
 /// the helper leaves descriptors usable in-process. Clean supplies CLOEXEC.
@@ -637,6 +650,7 @@ fn inherited_fd_case(mode: &str, probe: &str) {
     let protected = probe == "closed";
     let dir = tempdir();
     let path = dir.path();
+    let owner = FdOwner(path.join("daemon"));
     let socket = path.join("fd-socket");
     let listener = UnixListener::bind(&socket).unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -664,7 +678,10 @@ fn inherited_fd_case(mode: &str, probe: &str) {
         config["shell"] = lh_testkit::shell(&shell);
         lh_testkit::write(&path.join("config"), lh_testkit::config(config));
         command.arg(crate::lh(path).get_program());
-        command.args("run --config config --session ./session --prompt-file -".split(' '));
+        command
+            .args(["run", "--config", "config", "--state-dir"])
+            .arg(&owner.0)
+            .args(["--session", "new", "--prompt-file", "-"]);
         Some(peer)
     } else {
         command
@@ -705,9 +722,26 @@ fn inherited_fd_case(mode: &str, probe: &str) {
     if let Some(peer) = peer {
         assert!(bytes.is_empty(), "inherited socket received {bytes:?}");
         assert_eq!(output.stdout, b"finished\n");
-        assert!(output.stderr.is_empty(), "{output:?}");
-        let saved = fs::read(path.join("session/tool-0.bin")).unwrap();
-        assert_eq!(saved, b"fd-probe: closed\nfd-probe: stderr\n");
+        let stderr = std::str::from_utf8(&output.stderr).unwrap();
+        let id = stderr.trim().strip_prefix("session ").expect("created id");
+        assert!(lh_host::session::id::valid_id(id));
+        let session = owner.0.join("sessions").join(id);
+        let records = lh_testkit::records(&session.join("log.jsonl"));
+        let tool = records
+            .iter()
+            .find(|r| r["message"]["role"] == "tool")
+            .unwrap();
+        let value = tool["message"]["result"]["value"]["id"].as_str().unwrap();
+        let saved = fs::read(session.join("objects").join(value)).unwrap();
+        assert_eq!(saved, b"fd-probe: closed\n");
+        let parts = tool["message"]["result"]["parts"].as_array().unwrap();
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0]["name"], "stderr");
+        let diagnostic = parts[0]["value"]["id"].as_str().unwrap();
+        assert_eq!(
+            fs::read(session.join("objects").join(diagnostic)).unwrap(),
+            b"fd-probe: stderr\n"
+        );
         let requests = peer.finish();
         assert_eq!(requests.len(), 2);
         assert!(String::from_utf8_lossy(&requests[1].body).contains("fd-probe: closed"));

@@ -29,18 +29,37 @@ pub(super) struct Owner {
 
 impl Owner {
     pub(super) fn start(root: &Path) -> (Self, Connection) {
+        let mut command = crate::lh(root);
+        command
+            .args(["daemon", "--state-dir"])
+            .arg(root.join("daemon"))
+            .args(["--config", "config.json"]);
+        Self::launch(root, command)
+    }
+
+    pub(super) fn configured(root: &Path, config: &Path, source: &std::process::Command) -> Self {
+        let mut command = crate::lh(root);
+        command
+            .args(["daemon", "--state-dir"])
+            .arg(root.join("daemon"))
+            .arg("--config")
+            .arg(config);
+        for (key, value) in source.get_envs() {
+            if let Some(value) = value {
+                command.env(key, value);
+            } else {
+                command.env_remove(key);
+            }
+        }
+        Self::launch(root, command).0
+    }
+
+    fn launch(root: &Path, mut command: crate::command::Command) -> (Self, Connection) {
         let state = root.join("daemon");
         if !state.exists() {
             Directory::create(&state).unwrap();
         }
-        let child = crate::forked(
-            crate::lh(root)
-                .args(["daemon", "--state-dir"])
-                .arg(&state)
-                .args(["--config", "config.json"])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null()),
-        );
+        let child = crate::forked(command.stdout(Stdio::null()).stderr(Stdio::null()));
         let owner = Self {
             child: Some(child),
             state,
@@ -59,7 +78,12 @@ impl Owner {
         let mut child = self.child.take().unwrap();
         // SAFETY: the child is owned and unreaped, so this PID cannot be reused.
         assert_eq!(unsafe { libc::kill(child.id() as _, signal) }, 0);
-        assert_eq!(lh_testkit::exited(&mut child), Some(0));
+        assert_eq!(
+            lh_testkit::exited(&mut child),
+            Some(0),
+            "{}",
+            fs::read_to_string(self.state.join("daemon.log")).unwrap()
+        );
         assert!(!self.state.join("daemon.sock").exists());
         assert!(!self.state.join(".daemon.lock").exists());
     }
@@ -254,7 +278,7 @@ fn second_daemon_fails_plainly_and_missing_session_prompt_is_refused() {
     let provider = Peer::start(vec![]);
     settings(root.path(), &provider);
     let (mut owner, mut connection) = Owner::start(root.path());
-    let duplicate = lh_testkit::output(
+    let duplicate = crate::command::output(
         crate::lh(root.path())
             .args(["daemon", "--state-dir"])
             .arg(&owner.state)
@@ -425,7 +449,13 @@ fn simultaneous_autostart_has_one_owner_and_two_live_connections() {
     assert_eq!(unsafe { libc::getsid(pid) }, pid, "launcher must detach");
     for client in &mut clients {
         client.send(&Up::Watch).unwrap();
-        assert!(matches!(next(client), Down::Briefs { .. }));
+        let down = client.events.recv_timeout(HANG).unwrap_or_else(|error| {
+            panic!(
+                "watch failed: {error}; owner log: {}",
+                fs::read_to_string(state.join("daemon.log")).unwrap()
+            );
+        });
+        assert!(matches!(down, Down::Briefs { .. }), "{down:?}");
     }
     assert_eq!(
         fs::read_to_string(state.join("daemon.log"))
@@ -539,4 +569,45 @@ fn termination_stops_a_live_turn_and_syncs_its_done_before_exit() {
         )
     );
     assert_eq!(provider.finish().len(), 1);
+}
+
+/// An unauthenticated discovery probe may leave before the accept loop runs.
+#[test]
+fn a_closed_probe_cannot_shut_down_existing_connections() {
+    use std::os::unix::net::UnixStream;
+    let root = tempdir();
+    let provider = Peer::start(vec![]);
+    settings(root.path(), &provider);
+    let mut launch = crate::lh(root.path());
+    launch
+        .args(["daemon", "--state-dir"])
+        .arg(root.path().join("daemon"))
+        .args(["--config", "config.json"])
+        .env("LH_DEBUG", "1");
+    let (mut owner, mut connection) = Owner::launch(root.path(), launch);
+    let pid = owner.child.as_ref().unwrap().id() as libc::pid_t;
+    // SAFETY: this test owns the unreaped child. Wait only for its stop report.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+    let mut status = 0;
+    assert!(lh_testkit::until(|| {
+        // SAFETY: query only the stop status of this owned, unreaped child.
+        unsafe { libc::waitpid(pid, &mut status, libc::WUNTRACED | libc::WNOHANG) == pid }
+    }));
+    assert!(libc::WIFSTOPPED(status));
+    let probe = UnixStream::connect(owner.state.join("daemon.sock")).unwrap();
+    drop(probe);
+    // SAFETY: resume the same owned, stopped child.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGCONT) }, 0);
+    connection.send(&Up::Watch).unwrap();
+    let down = connection.events.recv_timeout(HANG);
+    if down.is_err() {
+        assert!(lh_testkit::until(|| !owner.alive()), "owner is still alive");
+        panic!(
+            "closed probe lost existing connection: {down:?}; owner log: {}",
+            fs::read_to_string(owner.state.join("daemon.log")).unwrap()
+        );
+    }
+    assert!(matches!(down.unwrap(), Down::Briefs { .. }));
+    drop(connection);
+    owner.stop(libc::SIGTERM);
 }

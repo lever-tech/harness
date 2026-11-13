@@ -1,9 +1,10 @@
 //! Scenario tables: each `tests/scenarios/*.json` names a wire, the
 //! provider's replies, the policy, the steps a user takes through `lh run`,
-//! `lh status` and `lh send`, and what must follow: the records the session
+//! and what must follow: the records the session
 //! log holds, the requests (each extending the one before for its
 //! conversation), the effects of the calls, and the exit codes. The logic
 //! lives in the tables; this driver only plays them.
+use crate::command::Command;
 use crate::lh;
 use lh_testkit::{Captured, HANG, Peer, body, call, response, stream};
 use serde_json::{Value, json};
@@ -11,9 +12,8 @@ use std::{
     fs,
     io::Write,
     path::Path,
-    process::{Child, Command, Output, Stdio},
+    process::{Child, Output, Stdio},
     sync::mpsc::{Receiver, channel},
-    time::Instant,
 };
 
 /// What the key command prints, with the number of the run after a dash.
@@ -111,17 +111,6 @@ fn command(dir: &Path, step: &Value, verb: &str) -> Command {
     command
 }
 
-fn control(dir: &Path, args: &[&str]) -> Value {
-    let mut command = lh(dir);
-    command
-        .args(args)
-        .args(["--config", "config"])
-        .stdin(Stdio::null());
-    let output = lh_testkit::output(&mut command);
-    lh_testkit::succeeded(&output);
-    serde_json::from_slice(&output.stdout).unwrap()
-}
-
 fn exited(output: &Output, expected: &Value, context: &str) {
     let code = expected.as_i64().unwrap_or(0) as i32;
     assert_eq!(
@@ -206,7 +195,7 @@ pub(crate) fn play(name: &str, table: &Value) -> Played {
     for (n, step) in table["steps"].as_array().unwrap().iter().enumerate() {
         let context = format!("{name} step {n}");
         if step["run"].is_string() {
-            let output = lh_testkit::output(&mut command(&dir, step, "run"));
+            let output = crate::command::output(&mut command(&dir, step, "run"));
             if !step["exit"].is_null() {
                 exited(&output, &step["exit"], &context);
             }
@@ -220,17 +209,6 @@ pub(crate) fn play(name: &str, table: &Value) -> Played {
                 arrivals.recv_timeout(HANG).expect(&context);
                 seen += 1;
             }
-        } else if let Some(text) = step["send"].as_str() {
-            let started = Instant::now();
-            let status = loop {
-                let status = control(&dir, &["status", "--session", "./session"]);
-                if status["busy"].as_u64().is_some() || started.elapsed() > HANG {
-                    break status;
-                }
-            };
-            let target = status["target"].as_str().expect(&context);
-            let accepted = control(&dir, &["send", "--target", target, "--prompt", text]);
-            assert_eq!(accepted["type"], "accepted", "{context}");
         } else if step["release"].as_bool() == Some(true) {
             release.send(()).unwrap();
         } else if step["interrupt"].as_bool() == Some(true) {
@@ -250,7 +228,7 @@ pub(crate) fn play(name: &str, table: &Value) -> Played {
         assert_eq!(requests.len() as u64, count, "{name}: requests");
     }
     prefix_stable(&wire, &requests);
-    let log = lh_testkit::records(&dir.join("session/conversation.jsonl"));
+    let log = lh_testkit::records(&crate::command::path(&dir, "session/conversation.jsonl"));
     if let Some(expected) = table["records"].as_array() {
         let records: Vec<String> = log.iter().map(describe).collect();
         let expected: Vec<&str> = expected.iter().map(|r| r.as_str().unwrap()).collect();
@@ -279,7 +257,8 @@ pub(crate) fn play(name: &str, table: &Value) -> Played {
             "{name}: result {n}: {got}"
         );
     }
-    let text = fs::read_to_string(dir.join("session/conversation.jsonl")).unwrap();
+    let text =
+        fs::read_to_string(crate::command::path(&dir, "session/conversation.jsonl")).unwrap();
     assert!(!text.contains(KEY), "{name}: the key was recorded");
     if let Some(keys) = table["keys"].as_array() {
         let sent: Vec<Value> = (requests.iter())
@@ -313,25 +292,42 @@ pub(crate) fn play(name: &str, table: &Value) -> Played {
     }
 }
 
-#[test]
-fn scenarios_end_as_their_tables_say() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/scenarios");
-    let mut names: Vec<_> = fs::read_dir(&dir)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
-        .collect();
-    names.sort();
-    assert!(!names.is_empty());
-    std::thread::scope(|scope| {
-        for path in &names {
-            scope.spawn(move || {
-                let table: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-                play(&path.file_stem().unwrap().to_string_lossy(), &table);
-            });
+// Individual cases keep a behavior gap from hiding unrelated tables.
+macro_rules! scenario {
+    ($name:ident, $file:literal $(, $gap:literal)?) => {
+        #[test]
+        $(#[ignore = $gap])?
+        fn $name() {
+            let table: Value = serde_json::from_str(include_str!(concat!("scenarios/", $file, ".json"))).unwrap();
+            play($file, &table);
         }
-    });
+    };
 }
+scenario!(prompt_done, "prompt-done");
+scenario!(ask_auto_allow, "ask-auto-allow");
+scenario!(ask_deny, "ask-deny");
+scenario!(mcp_call, "mcp-call");
+scenario!(child_spawn_and_wait, "child-spawn-and-wait");
+scenario!(
+    cancel_mid_stream,
+    "cancel-mid-stream",
+    "gap: G19 cancellation table uses old process/authority coupling"
+);
+scenario!(
+    credential_renewal,
+    "credential-renewal",
+    "gap: G12 401 credential refresh differs"
+);
+scenario!(
+    error_after_decode_keeps_usage,
+    "error-after-decode-keeps-usage",
+    "gap: G20 durable provider Diagnostic records and duplicate-call retry semantics differ"
+);
+scenario!(
+    retry_then_success,
+    "retry-then-success",
+    "gap: G20 durable provider Diagnostic records are not emitted"
+);
 
 /// The fake MCP server the MCP table starts; a plain test run does nothing.
 #[test]

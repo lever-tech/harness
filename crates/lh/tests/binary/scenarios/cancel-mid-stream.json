@@ -1,0 +1,34 @@
+{
+  "replies": [
+    {
+      "hold": true
+    }
+  ],
+  "steps": [
+    {
+      "start": "wait for it"
+    },
+    {
+      "arrived": 1
+    },
+    {
+      "interrupt": true
+    },
+    {
+      "exit": 130
+    }
+  ],
+  "requests": 1,
+  "records": [
+    "session",
+    "frame",
+    "settings",
+    "grant",
+    "input",
+    "started",
+    "message:user",
+    "diagnostic",
+    "attempt:Cancelled",
+    "done:Cancelled"
+  ]
+}

@@ -1,0 +1,34 @@
+{
+  "replies": [
+    {
+      "status": 503,
+      "retry_after": 0
+    },
+    {}
+  ],
+  "steps": [
+    {
+      "run": "try again",
+      "exit": 0
+    }
+  ],
+  "requests": 2,
+  "keys": [
+    0,
+    0
+  ],
+  "records": [
+    "session",
+    "frame",
+    "settings",
+    "grant",
+    "input",
+    "started",
+    "message:user",
+    "diagnostic",
+    "attempt:HttpStatus",
+    "attempt:200",
+    "message:assistant",
+    "done:completed"
+  ]
+}

@@ -94,7 +94,11 @@ pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u
         if fds[0].revents & libc::POLLIN != 0 {
             match server.accept(inbox.clone()) {
                 Ok(peer) => peers.push(peer),
-                Err(error) if error.name() == "ConnectionCapacity" => {}
+                Err(error)
+                    if matches!(
+                        error.name(),
+                        "ConnectionCapacity" | "ConnectionRejected" | "InvalidPeer"
+                    ) => {}
                 Err(error)
                     if error
                         .facts()
