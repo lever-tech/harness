@@ -1,5 +1,6 @@
 //! A headless client of the daemon keeps a shell turn and comes back to its exact context.
-use lh_testkit::{Peer, body, call, chat, config, output, response, sh, succeeded, tempdir, write};
+use crate::command::output;
+use lh_testkit::{Peer, body, call, chat, config, response, sh, succeeded, tempdir, write};
 use serde_json::json;
 
 /// Two invocations, one session: the second sees the first turn, tools included.
@@ -23,7 +24,6 @@ fn shell_turn_then_resume_has_first_turn_context() {
     for prompt in ["first prompt", "second prompt"] {
         let mut command = crate::lh(root.path());
         command
-            .env("LH_SPINE", "1")
             .args(["run", "--state-dir"])
             .arg(&owner.state)
             .args(["--session", &session, "--prompt", prompt]);

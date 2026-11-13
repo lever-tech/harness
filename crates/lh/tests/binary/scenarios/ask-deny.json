@@ -1,0 +1,44 @@
+{
+  "wire": "anthropic_messages",
+  "config": {
+    "policy": {
+      "shell": {
+        "touch( .*)?": "ask"
+      }
+    }
+  },
+  "replies": [
+    {
+      "calls": [
+        [
+          "call-1",
+          "touch effect"
+        ]
+      ]
+    }
+  ],
+  "steps": [
+    {
+      "run": "make it",
+      "exit": 4
+    }
+  ],
+  "requests": 1,
+  "records": [
+    "session",
+    "frame",
+    "settings",
+    "grant",
+    "input",
+    "started",
+    "message:user",
+    "attempt:200",
+    "message:assistant",
+    "policy:ask",
+    "message:tool",
+    "done:approval_required"
+  ],
+  "files": {
+    "effect": false
+  }
+}

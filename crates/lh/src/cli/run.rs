@@ -92,6 +92,7 @@ pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8
     })?;
 
     let mut mine = Mine::default();
+    let mut printing = true;
 
     loop {
         let down = match connection.events.recv_timeout(LOOK) {
@@ -111,8 +112,30 @@ pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8
             Err(RecvTimeoutError::Disconnected) => return Err(Error::new("DaemonClosed")),
         };
 
-        if json {
-            line(out, &down)?;
+        // A busy stream must not starve signals. A cancelled stdout write
+        // still has to withdraw/stop our work, not merely detach its client.
+        if !mine.stopping && cancel::CANCELLED.load(Ordering::Acquire) {
+            mine.stopping = true;
+            printing = false;
+            if !stop(&mut connection, &session, &mine)? {
+                return Ok(130);
+            }
+        }
+
+        if json
+            && printing
+            && let Err(error) = line(out, &down)
+        {
+            if !cancel::CANCELLED.load(Ordering::Acquire) {
+                return Err(error);
+            }
+            printing = false;
+            if !mine.stopping {
+                mine.stopping = true;
+                if !stop(&mut connection, &session, &mine)? {
+                    return Ok(130);
+                }
+            }
         }
 
         let Down::Event { session: of, event } = down else {
@@ -123,10 +146,12 @@ pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8
         }
 
         if let Some(code) = mine.follow(event, connection.identity(), &session)? {
-            if !json && !mine.answer.is_empty() {
+            if !json && !mine.stopping && !mine.answer.is_empty() {
                 writeln!(out, "{}", mine.answer)?;
             }
-            out.flush()?;
+            if !mine.stopping {
+                out.flush()?;
+            }
 
             return Ok(code);
         }

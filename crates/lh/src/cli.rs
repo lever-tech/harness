@@ -1,50 +1,31 @@
 //! A small explicit grammar: help and validation share one command table.
 mod attach;
-mod control;
 mod daemon;
 mod help;
 mod mcp;
 mod run;
-mod scripted;
 mod setup;
 use help::*;
 use lh_config::roff;
-use lh_core::error::{Error, Fact, Result};
-use lh_core::event::{Event, Task};
-use lh_core::record::Failure;
-use lh_core::{conversation::Role, error::Class, text};
 use lh_core::{
-    policy::Action, policy::Rules, policy::Verdict, record::Attempt, record::Outcome,
-    record::PolicyRecord, record::Record, wire::Effort,
+    error::{Class, Error, Fact, Result},
+    policy::{Action, Rules, Verdict},
 };
-use lh_host::view;
 use lh_host::{
     auth,
     cancel::{self, Signals},
-    client::Admit,
-    clock::{Clock, Wake},
+    clock::Clock,
     config::{self, Config, Paths},
     file,
     http::Client,
-    output, session,
+    output,
 };
-use lh_tui as ui;
-use scripted::Run;
-use setup::*;
-/// The binary's own detached `__runtime`; unit tests, which have none, serve
-/// from a thread. Cargo unifies dev features into the integration-test binary,
-/// so `testing` must not choose this.
-#[cfg(not(test))]
-const START: lh_host::client::Start = lh_host::client::spawn;
-#[cfg(test)]
-const START: lh_host::client::Start = lh_runtime::START;
 use serde_json::json;
+use setup::*;
 use std::{
     collections::BTreeMap,
     io::Write,
-    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
-    time::Duration,
 };
 
 type Spec = (&'static str, &'static str, &'static str, Handler);
@@ -57,15 +38,15 @@ type Handler = fn(&Invocation<'_>, &mut dyn Write) -> Result<u8>;
 const SPECS: &[Spec] = &[
     (
         "",
-        "[--config FILE] [--session ID|DIR|NAME] [--prompt TEXT | --prompt-file FILE] [--profile NAME] [--model ID] [--effort VALUE] [--name TEXT] [--auto]",
+        "[--config FILE] [--state-dir DIR] [--session ID] [--profile NAME] [--auto]",
         "open the terminal UI in a new session, or in the one --session names",
-        tui,
+        attach::run,
     ),
     (
         "run",
-        "[--config FILE] [--state-dir DIR] --session ID|DIR|NAME (--prompt TEXT | --prompt-file FILE) [--profile NAME] [--model ID] [--effort VALUE] [--name TEXT] [--auto] [--json]",
+        "[--config FILE] [--state-dir DIR] --session ID|new (--prompt TEXT | --prompt-file FILE) [--profile NAME] [--auto] [--json]",
         "print one reply, stopping at approval; --session new creates a session",
-        headless,
+        run::run,
     ),
     (
         "daemon",
@@ -78,30 +59,6 @@ const SPECS: &[Spec] = &[
         "[--config FILE] [--state-dir DIR] [--session ID] [--profile NAME] [--auto]",
         "open the terminal on a session the daemon holds, a new one unless --session names it",
         attach::run,
-    ),
-    (
-        "status",
-        "[--config FILE | --no-config] --session ID|DIR|NAME",
-        "print a live-session snapshot and an exact busy target as JSON",
-        control::status,
-    ),
-    (
-        "send",
-        "[--config FILE] --target TOKEN (--prompt TEXT | --prompt-file FILE)",
-        "queue text to the observed run and print its admission receipt as JSON",
-        control::send,
-    ),
-    (
-        "cancel",
-        "[--config FILE | --no-config] --target TOKEN",
-        "request cancellation of the observed run and print JSON",
-        control::cancel,
-    ),
-    (
-        "serve",
-        "[--config FILE] [--session ID|DIR|NAME] [--profile NAME] [--model ID] [--effort VALUE] [--name TEXT] [--auto] [--bind ADDR] [--port N] [--socket PATH] [--origin URL]",
-        "print a private startup link and keep browser or phone entry available",
-        serve,
     ),
     (
         "policy check",
@@ -180,7 +137,9 @@ fn groups(usage: &str) -> Vec<(bool, Vec<(&str, bool)>)> {
             let valued = !closed
                 && tokens.peek().is_some_and(|next| {
                     let next = next.trim_end_matches([']', ')']);
-                    !next.is_empty() && next.bytes().all(|b| b.is_ascii_uppercase() || b == b'|')
+                    next == "ID|new"
+                        || (!next.is_empty()
+                            && next.bytes().all(|b| b.is_ascii_uppercase() || b == b'|'))
                 });
             options.push((name, valued));
         }
@@ -205,7 +164,6 @@ struct Invocation<'a> {
     spec: &'static Spec,
     options: BTreeMap<&'a str, &'a str>,
     values: Vec<&'a str>,
-    listen: SocketAddr,
 }
 impl<'a> Invocation<'a> {
     fn get(&self, key: &str) -> Option<&'a str> {
@@ -227,45 +185,10 @@ impl<'a> Invocation<'a> {
                 return Err(invalid(&names, Some(self.spec)));
             }
         }
-        for (key, valid) in [
-            (
-                "model",
-                self.get("model")
-                    .is_none_or(|value| text::valid(value, 256)),
-            ),
-            (
-                "effort",
-                self.get("effort")
-                    .is_none_or(|value| Effort::parse(value).is_some()),
-            ),
-            (
-                "session",
-                self.get("session").is_none_or(session::id::valid_argument),
-            ),
-            ("name", self.get("name").is_none_or(text::valid_label)),
-            (
-                "prompt-file",
-                !(self.spec.0.is_empty() && self.get("prompt-file") == Some("-")),
-            ),
-        ] {
-            if !valid {
-                return Err(invalid(
-                    &format!("--{key} {}", self.get(key).unwrap_or_default()),
-                    Some(self.spec),
-                ));
-            }
-        }
-        if self.has("socket") != self.has("origin") {
-            return Err(invalid(
-                "--socket and --origin must be paired",
-                Some(self.spec),
-            ));
-        }
-        if self.has("socket") && (self.has("bind") || self.has("port")) {
-            return Err(invalid(
-                "--socket conflicts with --bind/--port",
-                Some(self.spec),
-            ));
+        if let Some(id) = self.get("session")
+            && (!lh_host::session::id::valid_id(id) || id.starts_with("~/"))
+        {
+            return Err(invalid(&format!("--session {id}"), Some(self.spec)));
         }
         Ok(())
     }
@@ -301,7 +224,6 @@ fn parse(args: &[String]) -> Result<Invocation<'_>> {
         spec,
         options: BTreeMap::new(),
         values: Vec::new(),
-        listen: SocketAddr::from(([127, 0, 0, 1], lh_serve::PORT)),
     };
     let groups = groups(spec.1);
     let options = groups.iter().flat_map(|(_, options)| options);
@@ -342,34 +264,12 @@ fn parse(args: &[String]) -> Result<Invocation<'_>> {
     if invocation.values.len() < required {
         return Err(invalid(positionals[invocation.values.len()].0, Some(spec)));
     }
-    if let Some(host) = invocation.get("bind") {
-        invocation.listen.set_ip(
-            host.parse()
-                .map_err(|_| invalid(&format!("--bind {host}"), Some(spec)))?,
-        );
-    }
-    if let Some(port) = invocation.get("port") {
-        invocation.listen.set_port(
-            port.parse()
-                .map_err(|_| invalid(&format!("--port {port}"), Some(spec)))?,
-        );
-    }
     Ok(invocation)
 }
 pub fn main() -> u8 {
     // The config named, for a hint that reopens the session.
-    let mut config = None;
     let result = (|| {
         let raw: Vec<_> = std::env::args_os().skip(1).collect();
-        // Private host paths are Unix bytes: a state root must not go through the
-        // user-facing UTF-8 command grammar.
-        if let [command, option, root] = raw.as_slice()
-            && command == "__runtime"
-            && option == "--root"
-        {
-            lh_runtime::main(Path::new(root))?;
-            return Ok(0);
-        }
         let args = raw
             .into_iter()
             .map(|a| {
@@ -395,12 +295,11 @@ pub fn main() -> u8 {
             }
             _ => {
                 let invocation = parse(&args)?;
-                config = invocation.get("config").map(str::to_owned);
                 (invocation.spec.3)(&invocation, &mut out)
             }
         }
     })();
-    result.unwrap_or_else(|error| failure(error, config.as_deref()))
+    result.unwrap_or_else(failure)
 }
 /// The prompt from `--prompt` or `--prompt-file`, where `-` is stdin, if any.
 fn prompt(invocation: &Invocation<'_>) -> Result<Option<String>> {
@@ -419,51 +318,6 @@ fn prompt(invocation: &Invocation<'_>) -> Result<Option<String>> {
         return Err(Error::new("InvalidPrompt"));
     }
     Ok(Some(text))
-}
-fn tui(invocation: &Invocation<'_>, _: &mut dyn Write) -> Result<u8> {
-    ui::require_terminal()?;
-    // Read before anything is recorded: a prompt that cannot be read
-    // changes nothing.
-    let prompt = prompt(invocation)?;
-    let paths = Paths::discover()?;
-    let path = config_path(invocation)?;
-    let session = session(invocation)?;
-    // A missing config fails before the screen is taken; its other checks
-    // overlap the first frame.
-    if !path.try_exists()? {
-        missing::<()>(Err(Error::new(Error::FILE_NOT_FOUND)), &path, invocation)?;
-    }
-    let _signals = Signals::install()?;
-    let name = invocation.get("name").map(str::to_owned);
-    let clock = Clock::from_env();
-    ui::run(
-        || prepare(&path, session.as_deref(), &paths, invocation, false),
-        &path,
-        &paths,
-        session.as_deref(),
-        name,
-        prompt,
-        clock,
-    )?;
-    Ok(0)
-}
-/// The session `--session` names, if any: a directory when the value is a
-/// path, else the id of one under the sessions root.
-fn session(invocation: &Invocation<'_>) -> Result<Option<PathBuf>> {
-    let Some(argument) = invocation.get("session") else {
-        return Ok(None);
-    };
-    let sessions = config::state_root()?.join("sessions");
-    if invocation.spec.0 == "run" && argument == "new" {
-        for _ in 0..16 {
-            let path = sessions.join(session::id::new_id()?);
-            if !path.try_exists()? {
-                return Ok(Some(path));
-            }
-        }
-        return Err(Error::new("SessionIdLimit"));
-    }
-    session::id::locate(&sessions, argument).map(Some)
 }
 /// A client with the proxy and CA of `--config`, else of the default config.
 /// A login may come before `lh init` or with no home directory: then there
@@ -492,7 +346,7 @@ fn token(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     let dir = auth_dir(invocation)?;
     let token = match auth::chatgpt::credential(&client(invocation)?, &dir, &cancel::CANCELLED) {
         Err(error) if auth::chatgpt::relogin(&error) => {
-            failure(error, invocation.get("config"));
+            failure(error);
             return Ok(auth::RELOGIN);
         }
         token => token?,
@@ -510,101 +364,6 @@ fn login(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
         &cancel::CANCELLED,
     )?;
     Ok(0)
-}
-/// `run`: exit 0 when done, 4 when a call awaits approval.
-fn headless(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
-    if std::env::var_os("LH_SPINE").is_some_and(|value| value == "1") {
-        return run::run(invocation, out);
-    }
-    let json = invocation.has("json");
-    let mut run = Run::default();
-    let result = run.execute(invocation, out, json);
-    if json
-        && !run.done
-        && let Err(error) = &result
-    {
-        if run.may_run {
-            output::json(
-                out,
-                &Event::Warning {
-                    content: format!(
-                        "{}: view detached; shared work may still run. Inspect the session before retrying.",
-                        error.name()
-                    ),
-                },
-            )?;
-        } else {
-            output::json(out, &Event::Record(Record::done(&Err(error.clone()), 0)))?;
-        }
-    }
-    let Record::Done { outcome, error, .. } = result? else {
-        return Err(Error::new(Error::RUNTIME_PROTOCOL));
-    };
-    if let Some(error) = error {
-        return Ok(match cancel::check(&cancel::CANCELLED) {
-            Err(_) => 130,
-            Ok(()) => exit_code(&error),
-        });
-    }
-    Ok(match outcome.ok_or(Error::new(Error::RUNTIME_PROTOCOL))? {
-        Outcome::ApprovalRequired => 4,
-        Outcome::Completed => 0,
-    })
-}
-/// `serve`: persistent browser entry. TCP stays loopback-only; protected
-/// ingress uses a private Unix socket and an explicit HTTPS origin.
-fn serve(invocation: &Invocation<'_>, _: &mut dyn Write) -> Result<u8> {
-    // Validate/acquire either ingress before any persistent session change.
-    enum Ingress {
-        Local(lh_serve::Local),
-        Private(lh_serve::Private),
-    }
-    let paths = Paths::discover()?;
-    let ingress = match (invocation.get("socket"), invocation.get("origin")) {
-        (Some(socket), Some(origin)) => {
-            Ingress::Private(lh_serve::Private::bind(Path::new(socket), origin)?)
-        }
-        _ => Ingress::Local(lh_serve::Local::bind(
-            paths.sessions.parent().ok_or(Error::new("InvalidPath"))?,
-            bind(invocation)?,
-        )?),
-    };
-    let path = config_path(invocation)?;
-    let session = session(invocation)?;
-    let (cfg, inspection) = prepare(&path, session.as_deref(), &paths, invocation, false)?;
-    let name = invocation.get("name").map(str::to_owned);
-    let clock = Clock::from_env();
-    let server = lh_serve::Serve::new(
-        cfg,
-        &path,
-        &paths.sessions,
-        session.as_deref(),
-        name,
-        clock,
-        START,
-    )?;
-    drop(inspection);
-    match ingress {
-        Ingress::Private(private) => server.run_socket(private)?,
-        Ingress::Local(local) => server.run(local)?,
-    }
-    Ok(0)
-}
-/// Where `serve` listens: `--bind` and `--port`, loopback without them.
-fn bind(invocation: &Invocation<'_>) -> Result<SocketAddr> {
-    let host = invocation.listen.ip();
-    let standard = match host {
-        IpAddr::V4(ip) => ip == std::net::Ipv4Addr::LOCALHOST,
-        IpAddr::V6(ip) => ip == std::net::Ipv6Addr::LOCALHOST,
-    };
-    if !standard {
-        return Err(Error::new("UnsafeBind"));
-    }
-    let port = invocation.listen.port();
-    if port == 80 {
-        return Err(Error::new("InvalidArgument"));
-    }
-    Ok(SocketAddr::new(host, port))
 }
 /// `policy check`: which rule decides `TEXT` for `TOOL` (`shell`, `mcp` or
 /// `agent`), with the profile's policy. Exit 0 for allow, 3 for deny, 4 for ask

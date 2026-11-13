@@ -7,7 +7,7 @@ use crate::{
     registry::Post,
     transport::{encode, read_line},
 };
-use lh_core::error::{Error, Result};
+use lh_core::error::{Error, Fact, Result};
 use lh_host::{file::Directory, socket as host};
 use lh_session::protocol::{Down, Up};
 use std::{
@@ -171,7 +171,14 @@ impl Peer {
         registry: std::sync::mpsc::Sender<Post>,
         permit: Permit,
     ) -> Result<Self> {
-        stream.set_write_timeout(Some(WRITE_WAIT))?;
+        // A local discovery probe can close before accept. On macOS the
+        // accepted socket then rejects SO_SNDTIMEO with EINVAL: reject only
+        // this peer, not the listener and every existing connection.
+        stream
+            .set_write_timeout(Some(WRITE_WAIT))
+            .map_err(|error| {
+                Error::new("ConnectionRejected").with(Fact::Reason(error.to_string()))
+            })?;
         let mut writer = stream.try_clone()?;
         let mut reader = BufReader::new(stream.try_clone()?);
         let control = Arc::new(Control {

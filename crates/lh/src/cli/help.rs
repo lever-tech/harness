@@ -4,43 +4,14 @@ use super::*;
 /// The facts help adds before the commands: what a reader needs first, and
 /// where the rest is.
 pub(super) const NOTES: &[&str] = &[
-    "Bare lh opens the terminal UI in a new session; --session resumes one, by \
-     id, unique recorded name, or a path that starts with /, ./, ../ or ~/.",
-    "run sends one message through the shared authority and stops at the \
-     first approval; a busy session is refused. --session new selects a new id \
-     under the state root and prints it on stderr. Tty stderr shows progress. \
-     --prompt-file - reads stdin.",
-    "status, send and cancel control existing local sessions only. Pass the \
-     opaque busy target from status unchanged to send or cancel; stale targets \
-     refuse, never start work. A receipt means durable prompt admission, not \
-     task completion. Never retry an uncertain send automatically.",
-    "status/cancel --no-config skips config only against an already-live \
-     compatible authority. It creates no runtime, session or file. Unflagged \
-     controls require config; send always requires config.",
-    "Efforts: default, none, minimal, low, medium, high, xhigh, max; only the \
-     selected profile's offered values are accepted.",
-    "Exit codes: 0 completed/allowed, 1 failure or uncertain outcome, 2 usage, \
-     3 policy denied, 4 approval required, 5 auth needs login, 6 stale target \
-     (RuntimeChanged/RuntimeIncarnation), 130 cancelled or signal.",
-    "Views of one session share its execution, queued input, approvals and \
-     cancellation, through one private local runtime. Closing a view does \
-     not cancel accepted work. A cancel stops the turn's own work; children \
-     it started run on and the turn ends with them, unless another cancel \
-     stops them too.",
-    "In run or a UI, SIGINT and SIGTERM request cancellation; HUP or lost \
-     output detach without one, and the work goes on. An uncertain shared \
-     status is not a task-done claim, and is never retried.",
-    "serve --bind/--port takes only 127.0.0.1 or ::1, and prints a private \
-     startup link to open in desktop Chrome or Brave. --socket PATH --origin \
-     URL is for the phone, behind authenticated TLS.",
-    "--auto on lh, run or serve allows every call without consulting the \
-     policy, including its programs, and records no rule; the terminal shows \
-     it in the status line. policy check still reports the configured policy.",
-    "Policy rules are regexes over a call's whole text: the last match wins, \
-     and a call none matches asks. Rules are not a sandbox.",
-    "A new session runs its profile's shell command once, here, and keeps the \
-     shell it prints, not a working directory; /shell changes it. Older logs \
-     are not converted.",
+    "Bare lh and attach open a terminal client of the daemon. --session names an id, including a child id; otherwise a session is created.",
+    "run submits one prompt and follows the turn that takes it. --session new creates an unattended session; --profile and --auto apply only to new sessions. --prompt-file - reads stdin.",
+    "run prints the final reply, or every daemon Down message as NDJSON with --json. A new id is printed on stderr in text mode, or in Created in JSON mode. An attended tree's question stays open and run exits 4.",
+    "--state-dir selects the daemon and its sessions. --config selects the configuration of a newly started daemon, not an already running one.",
+    "Views share execution, queued prompts and approvals. Closing a client leaves accepted work running. A run signal withdraws its queued prompt or stops the turn that took it.",
+    "Exit codes: 0 completed/allowed, 1 failure, 2 usage, 3 policy denied, 4 approval required, 5 auth needs login, 130 cancelled or signal.",
+    "--auto allows every call in a new session tree without consulting policy. policy check still reports the configured policy. Rules are not a sandbox.",
+    "A new session runs its profile's shell command in the creating client's directory and keeps the shell it prints. Older logs are not converted.",
 ];
 /// The row above the commands and the row naming the rest of the reference,
 /// each wrapped with its prose.
@@ -98,7 +69,7 @@ pub(super) fn help(out: &mut dyn Write) -> Result<()> {
             writeln!(out, "{lead}{row}")?;
         }
     }
-    writeln!(out, "  Session format: {}.", session::VERSION)?;
+    writeln!(out, "  Session format: {}.", lh_session::record::VERSION)?;
     writeln!(out)?;
     for row in wrap(DETAILS, HELP_WIDTH) {
         writeln!(out, "{row}")?;
@@ -157,28 +128,7 @@ pub(super) fn man_page(out: &mut dyn Write) -> Result<()> {
         writeln!(out, ".IP \\[bu] 2")?;
         writeln!(out, "{}", roff::inline(note))?;
     }
-    writeln!(out, "Session format: {}.", session::VERSION)?;
-    // Default bindings use the same action data as configured UI help;
-    // producing a manual never loads the user's configuration.
-    writeln!(out, ".SH KEYS AND COMMANDS")?;
-    writeln!(out, ".SS keys")?;
-    for (key, what) in lh_core::keys::Bindings::default().help(|_| true) {
-        writeln!(
-            out,
-            ".IP \"{}\" 2\n{}",
-            roff::text(&key.name()),
-            roff::text(&what)
-        )?;
-    }
-    writeln!(out, ".SS commands")?;
-    for (_, usage, what) in lh_core::command::entries() {
-        writeln!(
-            out,
-            ".IP \"/{}\" 2\n{}",
-            roff::text(usage),
-            roff::text(what)
-        )?;
-    }
+    writeln!(out, "Session format: {}.", lh_session::record::VERSION)?;
     out.write_all(lh_config::manual::man().as_bytes())?;
     out.flush()?;
     Ok(())

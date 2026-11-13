@@ -1,8 +1,8 @@
 //! The tests that run the built binary, as one test crate: one build and one
 //! link for all of them. `spawn.rs` keeps its own binary, as it says why.
 /// The `lh` binary this package built, run in `dir` on its test clock.
-fn lh(dir: &std::path::Path) -> std::process::Command {
-    lh_testkit::lh(env!("CARGO_BIN_EXE_lh"), dir)
+fn lh(dir: &std::path::Path) -> command::Command {
+    command::Command::new(lh_testkit::lh(env!("CARGO_BIN_EXE_lh"), dir), dir)
 }
 
 /// Spawns that fork this process, as a `pre_exec` hook makes them: between
@@ -11,7 +11,7 @@ fn lh(dir: &std::path::Path) -> std::process::Command {
 /// takes this exclusively, so no copy of that reader outlives the close.
 static FORKING: std::sync::RwLock<()> = std::sync::RwLock::new(());
 /// `command` spawned, by fork, under [`FORKING`].
-fn forked(command: &mut std::process::Command) -> std::process::Child {
+fn forked(command: &mut command::Command) -> std::process::Child {
     let _forking = FORKING
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -20,16 +20,14 @@ fn forked(command: &mut std::process::Command) -> std::process::Child {
 
 mod agent;
 mod faults;
-mod local;
-mod phone;
 mod scenario;
 mod setup;
 mod tui;
-
-mod control;
 
 mod spine;
 
 mod daemon;
 
 mod attach;
+
+mod command;
