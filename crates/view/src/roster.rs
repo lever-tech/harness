@@ -76,8 +76,11 @@ pub fn short<'a>(briefs: &BTreeMap<String, Brief>, session: &'a str) -> &'a str 
         return own;
     }
 
+    // Its own agents begin as it does, and are never shown by this part.
     let alone = |begins: &str| {
-        let mut others = briefs.keys().filter(|id| *id != session);
+        let mut others = briefs
+            .keys()
+            .filter(|id| *id != session && !id.contains('/'));
 
         !others.any(|id| id.starts_with(begins))
     };

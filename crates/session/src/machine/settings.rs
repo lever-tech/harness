@@ -160,6 +160,20 @@ impl Machine {
         Ok((settings, frame))
     }
 
+    /// Makes `frame` the one in force, as a line of the log, unless it is.
+    /// The owner read the profile again: the session goes on with the
+    /// model, the prompts and the tools the profile names now.
+    pub fn reframe(&mut self, frame: Frame) -> Result<()> {
+        if self.state.frame() == Some(&frame) {
+            return Ok(());
+        }
+
+        self.write_settings(SettingsChange {
+            frame: Some(frame),
+            ..SettingsChange::default()
+        })
+    }
+
     pub(super) fn settle_settings(&mut self) -> Result<()> {
         if self.pending_settings.empty() {
             return Ok(());

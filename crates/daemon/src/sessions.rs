@@ -171,12 +171,6 @@ impl RegistryHost for Host {
                 .and_then(|settings| settings.name.clone())
                 .or_else(|| options.and_then(|options| options.name.clone()));
         }
-        if let Some(state) = &saved
-            && let Record::Frame(frame) = &opening[1]
-            && state.frame() != Some(frame)
-        {
-            return Err(Error::new("FrameChanged"));
-        }
         let workers = workers::Host::new(config, start.dir.path(), self.clock.clone())
             .with_registry(start.id.into(), start.registry);
         let now = Now {
@@ -184,7 +178,15 @@ impl RegistryHost for Host {
             wall: self.clock.wall(),
         };
         let (mut actor, mailbox) = match existing {
-            Some((log, records)) => Actor::resume(log, records, machine, workers, now)?,
+            // A session read back goes on with what its profile asks for now.
+            Some((log, records)) => {
+                let frame = opening.into_iter().find_map(|record| match record {
+                    Record::Frame(frame) => Some(frame),
+                    _ => None,
+                });
+
+                Actor::resume(log, records, machine, frame, workers, now)?
+            }
             None => Actor::create(start.dir, &opening, machine, workers)?,
         };
         actor.watch(start.watcher, now);

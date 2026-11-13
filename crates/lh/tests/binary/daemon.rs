@@ -10,7 +10,7 @@ use lh_session::{
     protocol::{Down, Event, Mirror, Up, Want},
     record::{Outcome, Record},
 };
-use lh_testkit::{HANG, Peer, call, chat, config, response, sh, tempdir, write};
+use lh_testkit::{HANG, Peer, body, call, chat, config, response, sh, tempdir, write};
 use serde_json::json;
 use std::{
     fs,
@@ -361,6 +361,42 @@ fn attended_answer_runs_the_call_but_unattended_ends_the_turn() {
     let requests = provider.finish();
     assert_eq!(requests.len(), 3);
     assert!(String::from_utf8_lossy(&requests[1].body).contains("approved"));
+}
+
+#[test]
+fn a_reopened_session_goes_on_with_its_profile_as_it_is_now() {
+    let root = tempdir();
+    let provider = Peer::start(vec![response(&chat(None)), response(&chat(None))]);
+    settings(root.path(), &provider);
+    let (mut owner, mut connection) = Owner::start(root.path());
+    let session = create(&mut connection, true);
+    prompt(&mut connection, &session, 1);
+    assert_eq!(done(&connection, &mut Mirror::new(4)), Outcome::Completed);
+    drop(connection);
+    owner.stop(libc::SIGTERM);
+
+    // The person edits the profile while the session rests.
+    write(
+        &root.path().join("config.json"),
+        config(json!({
+            "endpoint":provider.url,"model":"another","wire":"chat_completions","shell":sh(),
+            "policy":{"shell":["ask .*"]}
+        })),
+    );
+    let (mut owner, mut connection) = Owner::start(root.path());
+    connection
+        .send(&Up::Subscribe {
+            session: session.clone(),
+        })
+        .unwrap();
+    prompt(&mut connection, &session, 2);
+    assert_eq!(done(&connection, &mut Mirror::new(4)), Outcome::Completed);
+    drop(connection);
+    owner.stop(libc::SIGTERM);
+
+    let requests = provider.finish();
+    assert_eq!(body(&requests[0])["model"], "m");
+    assert_eq!(body(&requests[1])["model"], "another");
 }
 
 #[test]
