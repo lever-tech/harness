@@ -76,6 +76,18 @@ const SPECS: &[Spec] = &[
         sessions::run,
     ),
     (
+        "archive",
+        "[--state-dir DIR] [--config FILE] SESSION",
+        "put a session and its agents away: out of the list, kept on disk",
+        sessions::archive,
+    ),
+    (
+        "restore",
+        "[--state-dir DIR] [--config FILE] ID",
+        "bring back a session that was put away",
+        sessions::restore,
+    ),
+    (
         "policy check",
         "[--config FILE] [--profile NAME] TOOL TEXT",
         "say which rule decides one call: shell, mcp, or agent",

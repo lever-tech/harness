@@ -528,8 +528,8 @@ fn watch_replaces_its_sink_and_subscription_capacity_is_bounded() {
     let Post::Watch(mut second) = posts.try_recv().unwrap() else {
         panic!("watch")
     };
-    assert!(!first.send(vec![]));
-    assert!(second.send(vec![]));
+    assert!(!first.send(Down::Briefs { briefs: vec![] }));
+    assert!(second.send(Down::Briefs { briefs: vec![] }));
     assert!(matches!(down.try_recv().unwrap(), Down::Briefs { briefs } if briefs.is_empty()));
     for index in 0..SUBSCRIPTIONS {
         connection.take(Up::Subscribe {
@@ -547,7 +547,7 @@ fn watch_replaces_its_sink_and_subscription_capacity_is_bounded() {
         session: "overflow".into(),
     });
     assert!(connection.is_closed());
-    assert!(!second.send(vec![]));
+    assert!(!second.send(Down::Briefs { briefs: vec![] }));
 }
 
 #[test]

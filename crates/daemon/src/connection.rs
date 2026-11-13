@@ -189,10 +189,12 @@ impl Connection {
                 let watching = Arc::new(AtomicBool::new(true));
                 self.watching = watching.clone();
                 let output = self.output.clone();
-                self.post(Post::Watch(Sink::new(move |briefs| {
-                    watching.load(Ordering::Acquire) && output.send(Down::Briefs { briefs })
+                self.post(Post::Watch(Sink::new(move |down| {
+                    watching.load(Ordering::Acquire) && output.send(down)
                 })));
             }
+            Up::Archive { tag, session } => self.archive(tag, session, false),
+            Up::Restore { tag, session } => self.archive(tag, session, true),
             Up::Create {
                 tag,
                 profile,
@@ -374,6 +376,22 @@ impl Connection {
                 }),
             },
         );
+    }
+
+    /// Asks for the session `id` to be put away, or brought `back`.
+    fn archive(&self, tag: u64, id: String, back: bool) {
+        let output = self.output.clone();
+        let reply = Sink::new(move |result: lh_core::error::Result<()>| {
+            output.send(match result {
+                Ok(()) => Down::Done { tag },
+                Err(error) => Down::Failed {
+                    tag,
+                    error: error.report(false),
+                },
+            })
+        });
+
+        self.post(Post::Archive { id, back, reply });
     }
 
     fn mail(&self, id: String, mail: Mail) {

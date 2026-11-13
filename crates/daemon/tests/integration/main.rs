@@ -2,6 +2,7 @@
 mod common;
 
 mod actor;
+mod archive;
 mod authority;
 mod client;
 mod connection;

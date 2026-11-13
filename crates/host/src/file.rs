@@ -98,6 +98,15 @@ pub fn create_dir(path: &Path) -> Result<()> {
         .create(path);
     created.map_err(|error| Error::from(error).path(path))
 }
+/// Moves the directory `from` to `to`, where nothing is: a move never
+/// takes the place of what is there. Fails naming the one that is in the way,
+/// or `from`.
+pub fn move_dir(from: &Path, to: &Path) -> Result<()> {
+    if fs::symlink_metadata(to).is_ok() {
+        return Err(Error::new("AlreadyThere").path(to));
+    }
+    fs::rename(from, to).map_err(|error| Error::from(error).path(from))
+}
 /// A new private file holding `bytes`. Never replaces an existing one.
 pub fn create_file(path: &Path, bytes: &[u8]) -> Result<()> {
     let create = || -> Result<()> {

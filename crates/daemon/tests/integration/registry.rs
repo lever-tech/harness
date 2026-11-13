@@ -16,7 +16,7 @@ use lh_daemon::{
 };
 use lh_session::{
     machine::Input,
-    protocol::{Event, Glance},
+    protocol::{Down, Event, Glance},
     record::Outcome,
     roster::{Attention, Brief, Ended},
 };
@@ -34,8 +34,16 @@ fn at(ms: u64) -> Moment {
     Moment::from_millis(ms)
 }
 
+/// The briefs a list was sent last.
+fn listed(list: &Receiver<Down>) -> Vec<Brief> {
+    match list.try_recv() {
+        Ok(Down::Briefs { briefs }) => briefs,
+        other => panic!("briefs, not {other:?}"),
+    }
+}
+
 /// A reply that lands in a channel.
-fn reply() -> (Reply, Receiver<std::result::Result<String, String>>) {
+pub(super) fn reply() -> (Reply, Receiver<std::result::Result<String, String>>) {
     let (sender, receiver) = channel();
     let reply: Reply = Box::new(move |text| {
         let _ = sender.send(text.map(|answer| answer.text));
@@ -44,7 +52,14 @@ fn reply() -> (Reply, Receiver<std::result::Result<String, String>>) {
     (reply, receiver)
 }
 
-fn send(parent: &str, name: &str, prompt: &str, record: u64, limit: usize, reply: Reply) -> Post {
+pub(super) fn send(
+    parent: &str,
+    name: &str,
+    prompt: &str,
+    record: u64,
+    limit: usize,
+    reply: Reply,
+) -> Post {
     let call = format!("call-{record}");
 
     Post::Agent {
@@ -73,7 +88,13 @@ fn send(parent: &str, name: &str, prompt: &str, record: u64, limit: usize, reply
     }
 }
 
-fn wait(parent: &str, call: &str, names: &[&str], timeout_s: Option<u32>, reply: Reply) -> Post {
+pub(super) fn wait(
+    parent: &str,
+    call: &str,
+    names: &[&str],
+    timeout_s: Option<u32>,
+    reply: Reply,
+) -> Post {
     Post::Agent {
         parent: parent.into(),
         call: call.into(),
@@ -528,10 +549,10 @@ fn a_brief_goes_to_the_lists_when_it_changes_and_seen_is_kept_on_disk() {
     let mut stage = Stage::new(8);
     let root = stage.root.clone();
 
-    let (list, briefs) = sync_channel::<Vec<Brief>>(8);
+    let (list, briefs) = sync_channel::<Down>(8);
     stage.post(Post::Watch(list.into()));
 
-    let all = briefs.try_recv().unwrap();
+    let all = listed(&briefs);
     assert_eq!(all.len(), 1);
     assert_eq!(
         (all[0].id.as_str(), all[0].attention()),
@@ -539,23 +560,20 @@ fn a_brief_goes_to_the_lists_when_it_changes_and_seen_is_kept_on_disk() {
     );
 
     stage.says(&root, running(0));
-    assert_eq!(
-        briefs.try_recv().unwrap()[0].attention(),
-        Attention::Running
-    );
+    assert_eq!(listed(&briefs)[0].attention(), Attention::Running);
 
     // The same again is no news.
     stage.says(&root, running(0));
     assert!(briefs.try_recv().is_err());
 
     stage.says(&root, done(0, 6, "fine"));
-    assert_eq!(briefs.try_recv().unwrap()[0].attention(), Attention::Unseen);
+    assert_eq!(listed(&briefs)[0].attention(), Attention::Unseen);
 
     stage.post(Post::Seen {
         id: root.clone(),
         seq: 6,
     });
-    let brief = briefs.try_recv().unwrap().remove(0);
+    let brief = listed(&briefs).remove(0);
     assert_eq!((brief.seen, brief.attention()), (Some(6), Attention::Idle));
 
     let mark = stage.dir.0.path().join(&root).join(SEEN);
@@ -575,9 +593,41 @@ fn a_brief_goes_to_the_lists_when_it_changes_and_seen_is_kept_on_disk() {
         at(0),
     );
 
-    let (list, briefs) = sync_channel::<Vec<Brief>>(8);
+    let (list, briefs) = sync_channel::<Down>(8);
     registry.deliver(Post::Watch(list.into()), at(0));
-    assert_eq!(briefs.try_recv().unwrap()[0].seen, Some(6));
+    assert_eq!(listed(&briefs)[0].seen, Some(6));
+}
+
+#[test]
+fn a_session_stays_where_it_is_while_anything_runs_in_it() {
+    let mut stage = Stage::new(8);
+    let (root, review) = (stage.root.clone(), stage.child("review"));
+
+    let away = |stage: &mut Stage, id: &str| {
+        let (sender, done) = channel();
+        stage.post(Post::Archive {
+            id: id.into(),
+            back: false,
+            reply: sender.into(),
+        });
+
+        let failed: Error = done.recv().unwrap().unwrap_err();
+        failed.report(false)
+    };
+
+    // Its agent runs, though the session itself is idle.
+    let (told, _said) = reply();
+    stage.post(send(&root, "review", "look", 7, 4, told));
+
+    assert_eq!(away(&mut stage, &root), "SessionRuns: stop it first");
+    assert_eq!(
+        away(&mut stage, &review),
+        "NotARootSession: an agent goes with the session that began it"
+    );
+    assert!(away(&mut stage, "nobody").starts_with("UnknownSession"));
+
+    assert!(stage.dir.0.path().join(&root).is_dir());
+    assert!(stage.mailed(&root).is_empty());
 }
 
 #[test]

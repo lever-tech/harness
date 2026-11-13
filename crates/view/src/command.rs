@@ -76,6 +76,11 @@ pub enum Action {
     Before,
     /// The next or previous session that needs the person.
     Waiting(Way),
+    /// Put a session away: the one `listed` under the cursor, or the one
+    /// on screen.
+    Archive {
+        listed: bool,
+    },
 
     // Where the keys go.
     Palette,
@@ -221,6 +226,18 @@ pub static COMMANDS: &[Command] = &[
         Action::Before,
         Argument::None,
         &[(C, "ctrl+o"), (H, "ctrl+o")],
+    ),
+    named(
+        "archive",
+        "put the session away: out of the list, kept on disk",
+        Action::Archive { listed: false },
+        Argument::None,
+        &[],
+    ),
+    key(
+        "put the session under the cursor away",
+        Action::Archive { listed: true },
+        &[(M, "ctrl+x")],
     ),
     key(
         "the next session that needs you",

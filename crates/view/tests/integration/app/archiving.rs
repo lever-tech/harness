@@ -1,0 +1,166 @@
+//! Sessions put away: asked for from the palette or the list, and what
+//! the app does once the owner says they are gone.
+use super::{
+    sessions::{brief, choose, known},
+    *,
+};
+
+fn gone(app: &mut App, sessions: &[&str]) -> Vec<Intent> {
+    let sessions = sessions.iter().map(|id| (*id).to_owned()).collect();
+
+    app.handle(Occurrence::Down(Down::Gone { sessions }), 0)
+}
+
+/// The session an `Archive` among `intents` asks for.
+fn archived(intents: &[Intent]) -> Option<&str> {
+    intents.iter().find_map(|intent| match intent {
+        Intent::Send(Up::Archive { session, .. }) => Some(session.as_str()),
+        _ => None,
+    })
+}
+
+fn leave(session: &str) -> Intent {
+    Intent::Send(Up::Leave {
+        session: session.into(),
+    })
+}
+
+#[test]
+fn the_session_on_screen_is_put_away_and_the_one_before_it_is_shown() {
+    let mut app = following();
+    known(&mut app, vec![brief("root", 2), brief("other", 1)], 0);
+    kind(&mut app, "kept");
+    choose(&mut app, "other");
+
+    kind(&mut app, "/archive");
+    assert_eq!(archived(&enter(&mut app)), Some("other"));
+
+    // Nothing changes until the owner says it is gone.
+    assert_eq!(app.focus(), Focus::Composer);
+    assert!(!text(&mut app).contains("kept"));
+
+    assert_eq!(gone(&mut app, &["other"]), [leave("other")]);
+
+    let screen = text(&mut app);
+    assert!(screen.contains("kept"), "{screen}");
+    assert!(
+        screen.contains("archived other: \"lh restore other\" brings it back"),
+        "{screen}"
+    );
+
+    // It is not one to go back to.
+    press(&mut app, control('o'));
+    assert!(text(&mut app).contains("no other session was shown yet"));
+}
+
+#[test]
+fn in_the_list_the_session_under_the_cursor_goes_and_the_list_stays() {
+    let mut app = following();
+    let briefs = vec![brief("root", 3), brief("other", 2), brief("third", 1)];
+    known(&mut app, briefs, 0);
+
+    // The key is the list's alone.
+    kind(&mut app, "/");
+    assert!(press(&mut app, control('x')).is_empty());
+    press(&mut app, Key::new(Code::Esc));
+
+    press(&mut app, control('s'));
+    assert!(text(&mut app).contains("sessions · ctrl+x archives"));
+
+    kind(&mut app, "third");
+    let asked = press(&mut app, control('x'));
+    assert_eq!(archived(&asked), Some("third"));
+
+    // It was never shown here, so there is nothing to leave.
+    assert!(gone(&mut app, &["third", "third/helper"]).is_empty());
+    assert_eq!(app.focus(), Focus::Menu);
+
+    // The query leaves nothing now; without it the others are listed.
+    for _ in "third".chars() {
+        press(&mut app, Key::new(Code::Backspace));
+    }
+    let screen = text(&mut app);
+    assert!(
+        screen.contains("other") && !screen.contains("third"),
+        "{screen}"
+    );
+
+    // The one on screen goes from the list too, and the list stays open
+    // over the first of what is left.
+    kind(&mut app, "root");
+    assert_eq!(archived(&press(&mut app, control('x'))), Some("root"));
+    assert_eq!(
+        gone(&mut app, &["root"]),
+        [
+            leave("root"),
+            Intent::Send(Up::Subscribe {
+                session: "other".into()
+            })
+        ]
+    );
+    assert_eq!(app.focus(), Focus::Menu);
+
+    press(&mut app, Key::new(Code::Esc));
+    assert!(text(&mut app).contains("─ other "), "{}", text(&mut app));
+}
+
+#[test]
+fn what_keeps_a_session_is_said_under_the_list() {
+    let mut app = following();
+    known(&mut app, vec![brief("root", 2), brief("other", 1)], 0);
+    kind(&mut app, "half a thought");
+
+    // A draft is not put away under the person.
+    press(&mut app, control('s'));
+    kind(&mut app, "root");
+    assert!(press(&mut app, control('x')).is_empty());
+
+    let screen = text(&mut app);
+    let last = screen.lines().last().unwrap();
+    assert_eq!(last, "root holds a draft: send it or clear it first");
+
+    // The owner keeps one in which something runs, and says so.
+    for _ in "root".chars() {
+        press(&mut app, Key::new(Code::Backspace));
+    }
+    kind(&mut app, "other");
+    let asked = press(&mut app, control('x'));
+    let [Intent::Send(Up::Archive { tag, .. })] = asked[..] else {
+        panic!("an archive, not {asked:?}");
+    };
+
+    let error = "SessionRuns: stop it first".to_owned();
+    app.handle(Occurrence::Down(Down::Failed { tag, error }), 0);
+
+    let screen = text(&mut app);
+    assert_eq!(screen.lines().last().unwrap(), "SessionRuns: stop it first");
+    assert!(screen.contains("other"), "{screen}");
+}
+
+#[test]
+fn with_no_session_left_a_new_one_is_made_and_shown() {
+    let mut app = following();
+    known(&mut app, vec![brief("root", 1), brief("root/helper", 1)], 0);
+
+    let asked = gone(&mut app, &["root", "root/helper"]);
+    let [first, Intent::Send(Up::Create { tag, profile, .. })] = &asked[..] else {
+        panic!("a leave and a create, not {asked:?}");
+    };
+    assert_eq!(*first, leave("root"));
+    assert_eq!(profile, "");
+
+    let made = Down::Created {
+        tag: *tag,
+        session: "fresh".into(),
+    };
+    assert_eq!(
+        app.handle(Occurrence::Down(made), 0),
+        [Intent::Send(Up::Subscribe {
+            session: "fresh".into()
+        })]
+    );
+
+    // The one that went is not kept behind the new one.
+    press(&mut app, control('o'));
+    assert!(text(&mut app).contains("no other session was shown yet"));
+}
