@@ -1,7 +1,7 @@
 //! lh's native host: everything that touches the operating system on behalf
 //! of the engine and the views. Files, the clock, cancellation and signals,
 //! supervised processes, MCP servers, HTTPS, credentials, the session log on
-//! disk, the config loader, private Unix sockets and the runtime's client.
+//! disk, the config loader and private Unix sockets.
 //! Modules are listed bottom up: each uses only modules listed before it.
 #![cfg(unix)]
 #![deny(unreachable_pub, clippy::pub_use)]
@@ -51,23 +51,14 @@ pub mod mcp;
 // HTTPS exchanges over pooled connections.
 pub mod http;
 
-// One cache refresh, metered and never retried.
-pub mod warm;
-
 // The configuration file and its profiles.
 pub mod config;
 
-// The conversation log on disk.
+// Session ids and the legacy read-only regression loader.
 pub mod session;
 
 // API key commands and ChatGPT login.
 pub mod auth;
-
-// The runtime client: discovery, autostart and the protocol.
-pub mod client;
-
-// Shared native view preparation, never a second fold.
-pub mod view;
 
 // Bounded native program-rule consultation.
 pub mod policy;

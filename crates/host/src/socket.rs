@@ -526,7 +526,6 @@ mod tests {
         );
         let error = connect(&path, Duration::from_secs(1)).unwrap_err();
         assert!(error.facts().contains(&Fact::Os(libc::EAGAIN)));
-        assert!(crate::client::retry_startup(&error));
         assert!(
             !refused(&path).unwrap(),
             "backlog pressure is not staleness"
