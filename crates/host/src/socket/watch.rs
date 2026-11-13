@@ -506,7 +506,7 @@ mod tests {
     }
     fn ready(fd: RawFd) {
         assert!(
-            Wake::new().unwrap().wait(Some(fd), Some(lh_testkit::HANG)),
+            Wake::new().unwrap().wait_on(&[fd], Some(lh_testkit::HANG)),
             "missing kernel event"
         );
     }

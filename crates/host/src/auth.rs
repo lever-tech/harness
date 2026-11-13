@@ -49,7 +49,7 @@ pub fn command_key(
 /// Like `command_key`, with only the supplied host variables. Held key
 /// values are remembered only here, shared by delegated children;
 /// no registry or fetched-key state crosses a process boundary.
-pub fn command_key_with_environment(
+pub(crate) fn command_key_with_environment(
     command: &str,
     cwd: &Path,
     variables: &Variables,
@@ -119,7 +119,7 @@ pub fn api_key(cfg: &Config, command: &str, flag: &Flag, clock: &Clock) -> Resul
 }
 /// `error` of the profile's key command, located: the profile, then the
 /// field of the configuration file, and how to log in again when `relogin`.
-pub fn key_failure(cfg: &Config, error: Error, relogin: bool) -> Error {
+pub(crate) fn key_failure(cfg: &Config, error: Error, relogin: bool) -> Error {
     let mut error = error.with(Fact::Detail("profile", cfg.name.clone()));
     if relogin {
         error = error.with(Fact::Detail("fix", "run `lh auth login`".into()));

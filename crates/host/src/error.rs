@@ -24,7 +24,7 @@ pub fn home(path: &Path) -> String {
 
 /// `Error::path` for the host's places: `path` becomes a `Fact::Path` label, with
 /// `$HOME` shown as `~`.
-pub trait PathLabel {
+pub(crate) trait PathLabel {
     fn path(self, path: impl AsRef<Path>) -> Self;
 }
 impl PathLabel for Error {

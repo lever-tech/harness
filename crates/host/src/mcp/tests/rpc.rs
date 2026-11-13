@@ -258,39 +258,6 @@ fn servers_that_ignore_term_stop_together_in_one_grace_period() {
 }
 
 #[test]
-fn retired_sets_batch_stop_once_without_advancing_the_model_clock() {
-    let fake = fixture("2025-06-18");
-    let sets = [
-        Arc::new(Servers::new(fake.clock.clone())),
-        Arc::new(Servers::new(fake.clock.clone())),
-    ];
-    let (flag, arguments) = (Flag::new(false), Map::new());
-    for servers in &sets {
-        for name in ["a", "b"] {
-            let until = (fake.until(), &flag);
-            let result = servers.call(name, &fake.launch(), ("stubborn", &arguments), until);
-            assert_eq!(content(&result.unwrap()).0, "stubborn");
-        }
-    }
-    let model_start = fake.clock.now();
-    let lifecycle = Clock::test(None);
-    let cleanup_start = lifecycle.now();
-    Servers::stop_batch(&sets, &lifecycle);
-    assert_eq!(lifecycle.since(cleanup_start), GRACE);
-    assert_eq!(fake.clock.since(model_start), Duration::ZERO);
-    assert!(
-        sets.iter()
-            .all(|servers| servers.running.lock().unwrap().is_empty())
-    );
-    Servers::stop_batch(&sets, &lifecycle);
-    assert_eq!(
-        lifecycle.since(cleanup_start),
-        GRACE,
-        "retired maps must not stop twice"
-    );
-}
-
-#[test]
 fn a_tool_list_is_bounded_in_tools_and_pages() {
     let fake = fixture("2025-06-18");
     let failed = |why: &str| Err(Failure::Failed(why.into()));

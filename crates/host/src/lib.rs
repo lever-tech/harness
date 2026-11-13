@@ -34,7 +34,6 @@ pub mod mounts;
 pub mod objects;
 
 // Image types and sizes, read from their structure.
-pub mod media;
 
 // Stdout writes that stay cancelable.
 pub mod output;
@@ -62,8 +61,6 @@ pub mod auth;
 
 // Bounded native program-rule consultation.
 pub mod policy;
-
-pub mod diagnostic;
 
 pub mod inference;
 

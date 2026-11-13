@@ -76,7 +76,7 @@ pub fn replace(dir: &Directory, name: &str, bytes: &[u8]) -> Result<()> {
 }
 /// Replace `name` inside `dir` with `parts`, atomically: a temporary file is
 /// written and synced, then renamed over the old one.
-pub fn replace_with(dir: &Directory, name: &str, parts: &[&[u8]]) -> Result<()> {
+pub(crate) fn replace_with(dir: &Directory, name: &str, parts: &[&[u8]]) -> Result<()> {
     let temporary = format!("{name}-{}.tmp", random()?);
     let mut file = dir.file(&temporary, Open::New)?;
     let result: Result<()> = (|| {
@@ -128,7 +128,7 @@ pub fn sha256(bytes: &[u8]) -> [u8; 32] {
 
 /// The SHA-256 of everything `reader` yields, read in bounded chunks: the
 /// digest of a file too large to hold, such as this executable.
-pub fn sha256_reader(mut reader: impl Read) -> Result<[u8; 32]> {
+pub(crate) fn sha256_reader(mut reader: impl Read) -> Result<[u8; 32]> {
     let mut context = ring::digest::Context::new(&ring::digest::SHA256);
     let mut chunk = [0u8; 64 * 1024];
     loop {
@@ -172,7 +172,7 @@ pub fn read(path: &Path, limit: usize) -> Result<String> {
     String::from_utf8(bytes).map_err(|_| Error::new("InvalidUtf8").path(path))
 }
 /// A regular file of at most `limit` bytes, such as an image the user adds.
-pub fn read_bytes(path: &Path, limit: usize) -> Result<Vec<u8>> {
+pub(crate) fn read_bytes(path: &Path, limit: usize) -> Result<Vec<u8>> {
     read_all(regular(path)?, limit).map_err(|error| error.path(path))
 }
 /// A regular file, opened to read: never a FIFO or a device, which could
@@ -308,10 +308,6 @@ impl Directory {
     pub fn remove(&self, name: &str) -> Result<()> {
         self.unlink(name, 0)
     }
-    /// Removes the empty subdirectory `name`.
-    pub fn remove_dir(&self, name: &str) -> Result<()> {
-        self.unlink(name, libc::AT_REMOVEDIR)
-    }
     fn unlink(&self, name: &str, flags: libc::c_int) -> Result<()> {
         let remove = || -> Result<()> {
             let name = name_c(name)?;
@@ -359,7 +355,7 @@ pub fn sync(file: &File) -> std::io::Result<()> {
 }
 /// Makes the entries of the directory at `path` durable; it may be any
 /// directory the user names, private or not.
-pub fn sync_directory(path: &Path) -> Result<()> {
+pub(crate) fn sync_directory(path: &Path) -> Result<()> {
     (File::open(path).and_then(|dir| sync(&dir))).map_err(|error| Error::from(error).path(path))
 }
 fn name_c(name: &str) -> Result<CString> {

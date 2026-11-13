@@ -102,16 +102,6 @@ impl Drop for Publication<'_> {
 pub static CANCELLED: Flag = Flag::new(false);
 /// HUP sets the low bit; each INT/TERM adds 2.
 static RECEIVED: AtomicU32 = AtomicU32::new(0);
-/// The wake pipe a caught signal pokes, or -1.
-static WAKE: AtomicI32 = AtomicI32::new(-1);
-/// The wake pipe a terminal resize pokes, or -1.
-static RESIZE: AtomicI32 = AtomicI32::new(-1);
-
-/// A caught signal also pokes this wake pipe (`clock::Wake::fd`), so a loop
-/// sleeping until its next due moment sees it at once.
-pub fn wake_on_signal(fd: std::os::fd::RawFd) {
-    WAKE.store(fd, Ordering::Release);
-}
 
 pub fn check(flag: &Flag) -> Result<()> {
     if flag.load(Ordering::Relaxed) {
@@ -170,7 +160,6 @@ extern "C" fn on_signal(signal: libc::c_int) {
         RECEIVED.fetch_add(2, Ordering::Release);
     }
     CANCELLED.store(true, Ordering::Release);
-    crate::clock::poke(WAKE.load(Ordering::Acquire));
 }
 /// A one-shot caller can request cancellation on INT/TERM, but a HUP alone
 /// means its terminal disappeared. Remember both if signals interleave.
@@ -191,49 +180,6 @@ impl Signals {
             _terminate: Swap::install(libc::SIGTERM, on_signal, 0)?,
             _hangup: Swap::install(libc::SIGHUP, on_signal, 0)?,
         })
-    }
-}
-
-/// While a child program owns the terminal, Ctrl-C is its alone. The handler
-/// is not inherited: exec resets caught signals to their defaults.
-pub struct Lent {
-    _interrupt: Swap,
-}
-extern "C" fn ignore(_: libc::c_int) {}
-impl Lent {
-    pub fn install() -> Result<Self> {
-        Ok(Self {
-            _interrupt: Swap::install(libc::SIGINT, ignore, 0)?,
-        })
-    }
-}
-
-/// While held, a terminal resize pokes a wake pipe (`clock::Wake::fd`), so a
-/// view that sleeps until something happens redraws at the new size. Other
-/// system calls the resize interrupts restart.
-pub struct Resize {
-    _resize: Swap,
-}
-static RESIZED: AtomicBool = AtomicBool::new(false);
-/// Consume the SIGWINCH notification, without polling the terminal size.
-pub fn take_resize() -> bool {
-    RESIZED.swap(false, Ordering::AcqRel)
-}
-extern "C" fn on_resize(_: libc::c_int) {
-    RESIZED.store(true, Ordering::Release);
-    crate::clock::poke(RESIZE.load(Ordering::Acquire));
-}
-impl Resize {
-    pub fn install(fd: std::os::fd::RawFd) -> Result<Self> {
-        RESIZE.store(fd, Ordering::Release);
-        Ok(Self {
-            _resize: Swap::install(libc::SIGWINCH, on_resize, libc::SA_RESTART)?,
-        })
-    }
-}
-impl Drop for Resize {
-    fn drop(&mut self) {
-        RESIZE.store(-1, Ordering::Release);
     }
 }
 

@@ -53,7 +53,7 @@ impl Variables {
 /// differ in them, so whether a process started for one serves the other
 /// leaves them out. The shell, not `PWD`, says where commands run.
 const VOLATILE: [&str; 5] = ["PWD", "OLDPWD", "TERM_SESSION_ID", "SHLVL", "_"];
-pub fn volatile(name: &OsStr) -> bool {
+pub(crate) fn volatile(name: &OsStr) -> bool {
     VOLATILE.iter().any(|volatile| name == *volatile)
 }
 impl Variables {
@@ -274,7 +274,7 @@ pub fn output(
     run.whole().ok_or(Error::new(failed))
 }
 /// `failed`, with the exit code when there is one.
-pub fn exit_error(failed: &'static str, exit: Option<ExitStatus>) -> Error {
+pub(crate) fn exit_error(failed: &'static str, exit: Option<ExitStatus>) -> Error {
     match exit.and_then(|exit| exit.code()) {
         Some(code) => Error::new(failed).with(Fact::Detail("exit", code.to_string())),
         None => Error::new(failed),
@@ -373,21 +373,6 @@ pub fn saved(dir: &crate::file::Directory, number: usize) -> Option<String> {
     let name = conversation::artifact(number);
     dir.file(&name, crate::file::Open::Read).ok()?;
     Some(name)
-}
-/// The one failed-output envelope for shell, MCP and child effects.
-pub fn output_failed(
-    dir: &crate::file::Directory,
-    number: usize,
-    id: String,
-    error: Error,
-) -> (conversation::Message, Option<Error>) {
-    let result = ToolResult {
-        artifact: saved(dir, number),
-        error: Some(error.name().into()),
-        ..ToolResult::new(Status::Failed)
-    };
-    let text = result.headline();
-    (conversation::Message::tool(id, result, text), Some(error))
 }
 /// What a supervised child did, and the start and end of its output.
 pub struct Run {

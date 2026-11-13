@@ -17,27 +17,6 @@ impl Servers {
         servers
     }
 
-    /// Retired owners close together under one lifecycle-clock grace period.
-    pub fn stop_batch(sets: &[Arc<Self>], clock: &Clock) {
-        let mut maps: Vec<_> = sets
-            .iter()
-            .map(|servers| {
-                std::mem::take(
-                    &mut *servers
-                        .running
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner),
-                )
-            })
-            .collect();
-        let slots: Vec<_> = maps.iter_mut().flat_map(|map| map.values_mut()).collect();
-        let mut guards: Vec<_> = slots
-            .iter()
-            .map(|slot| slot.lock().unwrap_or_else(PoisonError::into_inner))
-            .collect();
-        shutdown(guards.iter_mut().filter_map(|slot| slot.as_mut()), clock);
-    }
-
     pub fn tools<'a>(
         &self,
         name: &str,

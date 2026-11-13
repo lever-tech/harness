@@ -48,7 +48,7 @@ use std::{
 };
 
 /// The protocol version lh asks for, then the older ones it takes.
-pub const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+pub(crate) const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 /// Lines in a row lh skips before it calls the stream broken.
 const NOISE_LIMIT: usize = 8;
 /// Lines waiting each way. A server that sends more than lh takes waits
@@ -188,14 +188,14 @@ impl Incompatibility {
 pub type Until<'a> = (Instant, &'a Flag);
 
 /// One server's wire: whole JSON-RPC messages out and in. Knows pipes, not tools.
-pub trait Transport: Send {
+pub(crate) trait Transport: Send {
     fn send(&mut self, message: &[u8], until: Until<'_>) -> Result<(), Failure>;
     fn receive(&mut self, until: Until<'_>) -> Result<Vec<u8>, Failure>;
     fn close(&mut self);
 }
 
 /// What proves us to one server. Knows credentials, not messages.
-pub trait Credentials: Send {
+pub(crate) trait Credentials: Send {
     fn headers(&mut self, until: Until<'_>) -> Result<Vec<(String, String)>, Failure>;
     fn refused(&mut self, challenge: &str);
 }
