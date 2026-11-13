@@ -66,9 +66,10 @@ impl Urls {
     pub fn insert(&mut self, sha256: String, url: String) {
         self.0.insert(sha256, url);
     }
-    /// The URL for one place that sends `sha256`.
-    pub fn take(&mut self, sha256: &str) -> String {
-        self.0.remove(sha256).expect("each place has a URL")
+    /// The URL for a place that sends `sha256`: a file may be sent in
+    /// several, so each takes a copy.
+    pub fn url(&self, sha256: &str) -> String {
+        self.0.get(sha256).expect("each file has a URL").clone()
     }
 }
 

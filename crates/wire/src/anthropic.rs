@@ -493,7 +493,7 @@ fn blocks<'a>(
         .collect();
     for (prefix, file) in files {
         blocks.push(block(&(prefix + &file.label())));
-        let url = urls.take(&file.sha256);
+        let url = urls.url(&file.sha256);
         let data = url
             .split_once(";base64,")
             .map_or(url.as_str(), |(_, data)| data);
