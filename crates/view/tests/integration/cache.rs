@@ -39,7 +39,7 @@ fn policy_content_invalidates_lines() {
         ("deny", "refused", "denied"),
     ] {
         policy(&mut mirror, decision, why);
-        let blocks = page::blocks(&mirror);
+        let blocks = page::blocks(&mirror, page::Zoom::Steps);
         let stamp = blocks.iter().find(|block| block.key == key).unwrap().stamp;
         assert_ne!(previous, Some(stamp));
         previous = Some(stamp);
@@ -145,7 +145,7 @@ fn invalidate_preserves_place() {
 #[test]
 fn timezone_invalidates_footer() {
     let mirror = mirror(vec![started(1), done(1)]);
-    let blocks = page::blocks(&mirror);
+    let blocks = page::blocks(&mirror, page::Zoom::Steps);
     let key = blocks[0].key;
     let mut outline = Outline::default();
     outline.toggle(key);

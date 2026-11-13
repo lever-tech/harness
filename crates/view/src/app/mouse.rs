@@ -40,7 +40,10 @@ impl App {
         }
         if row < self.view.rows {
             match self.view.outline.hit(column, row) {
-                Some(Hit::Fold(key)) => self.view.outline.toggle(key),
+                Some(Hit::Fold(key)) => {
+                    self.view.outline.toggle(key);
+                    self.lay();
+                }
                 Some(Hit::Block { key, .. }) => {
                     self.view.outline.go(key);
                     self.view.base = Focus::History;

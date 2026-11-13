@@ -260,11 +260,11 @@ fn groups() {
     );
     assert_eq!(
         words(lines.head(&node(6, Part::Work(0)), 40)),
-        ["0 calls · 1 thoughts"]
+        ["1 thought"]
     );
     assert_eq!(
         words(lines.head(&node(11, Part::Rewind), 40)),
-        ["rewound · 1 turns left behind"]
+        ["rewound · 1 turn left behind"]
     );
 }
 
@@ -381,7 +381,7 @@ fn width_bound() {
     let lines = Lines::new(&mirror, &env);
 
     for width in [40, 12, 1, 0] {
-        for block in page::blocks(&mirror) {
+        for block in page::blocks(&mirror, page::Zoom::Steps) {
             for line in lines
                 .head(&block.key, width)
                 .into_iter()
@@ -477,7 +477,7 @@ fn session_screen() {
     ]);
     let env = Env::default();
     let lines = Lines::new(&mirror, &env);
-    let blocks = page::blocks(&mirror);
+    let blocks = page::blocks(&mirror, page::Zoom::Steps);
     let mut outline = Outline::default();
     let footer = Key::Footer(Id {
         seq: 0,

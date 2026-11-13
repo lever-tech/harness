@@ -19,6 +19,8 @@ pub(super) struct View {
     pub(super) session: String,
     pub(super) mirror: Mirror,
     pub(super) outline: Outline<page::Key, Line>,
+    /// The zoom its folds were made at.
+    pub(super) zoom: page::Zoom,
     pub(super) composer: Composer,
     /// Where the keys go when no menu and no question takes them: the
     /// draft or the history.
@@ -55,6 +57,7 @@ impl View {
             session,
             mirror: Mirror::new(PAGE),
             outline: Outline::default(),
+            zoom: page::Zoom::default(),
             composer: Composer::new(),
             base: Focus::Composer,
             deferred: None,

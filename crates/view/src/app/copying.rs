@@ -11,7 +11,7 @@ impl App {
         let Some(key) = self.view.outline.cursor() else {
             return;
         };
-        let blocks = page::blocks(&self.view.mirror);
+        let blocks = page::blocks(&self.view.mirror, self.zoom);
         let Some(at) = blocks.iter().position(|block| block.key == key) else {
             return;
         };
@@ -37,7 +37,10 @@ impl App {
             return;
         }
 
-        self.tell(format!("copied {} lines", text.lines().count()));
+        self.tell(format!(
+            "copied {}",
+            page::count(text.lines().count(), "line")
+        ));
         intents.push(Intent::Copy(text.into()));
     }
 }

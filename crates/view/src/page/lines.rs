@@ -25,16 +25,20 @@ pub struct Lines<'a> {
     mirror: &'a Mirror,
     env: &'a Env,
     nodes: BTreeMap<Id, index::Entry<'a>>,
+    between: BTreeMap<Id, index::Counts>,
     queued: BTreeMap<u64, &'a str>,
 }
 
 impl<'a> Lines<'a> {
     /// Index nodes and queued prompts once, before the outline asks for lines.
     pub fn new(mirror: &'a Mirror, env: &'a Env) -> Self {
+        let index = index::nodes(mirror.history().nodes());
+
         Self {
             mirror,
             env,
-            nodes: index::nodes(mirror.history().nodes()),
+            nodes: index.nodes,
+            between: index.between,
             queued: mirror
                 .glance
                 .queue
@@ -50,6 +54,8 @@ impl<'a> Lines<'a> {
             Key::Thinking => return self.mirror.stream.reasoning.clone(),
             Key::Saying => return self.mirror.stream.text.clone(),
             Key::Queued(id) => return self.queued.get(id).copied().unwrap_or_default().into(),
+            // A list is copied as what is in it.
+            Key::Between(_) => return String::new(),
             Key::Footer(_) => {
                 return self
                     .head(key, 200)
@@ -112,18 +118,11 @@ impl<'a> Lines<'a> {
                 facts.join(" · ")
             }
             Kind::Edit(edited) => format::edit(edited),
-            Kind::Work => {
-                let counts = &entry.counts;
-                let mut text = format!("{} calls", counts.calls);
-                if counts.failed > 0 {
-                    text += &format!(" · {} failed", counts.failed);
-                }
-                if counts.calls == 0 && counts.thoughts > 0 {
-                    text += &format!(" · {} thoughts", counts.thoughts);
-                }
-                text
+            Kind::Work => entry.counts.summary(),
+            Kind::Rewind { .. } => {
+                let turns = crate::page::count(entry.counts.turns, "turn");
+                format!("rewound · {turns} left behind")
             }
-            Kind::Rewind { .. } => format!("rewound · {} turns left behind", entry.counts.turns),
             Kind::Turn(_) => return Vec::new(),
         };
 
@@ -151,6 +150,9 @@ impl Content<Key> for Lines<'_> {
             Key::Saying => format::markdown(&self.mirror.stream.text, width),
             Key::Queued(id) => self.queued.get(id).map_or_else(Vec::new, |text| {
                 format::text(&format!("queued · {text}"), Style::Muted, width)
+            }),
+            Key::Between(id) => self.between.get(id).map_or_else(Vec::new, |counts| {
+                format::text(&counts.summary(), Style::Muted, width)
             }),
         }
     }

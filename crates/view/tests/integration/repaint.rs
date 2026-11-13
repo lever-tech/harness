@@ -63,7 +63,7 @@ fn ticks_do_not_lay_history() {
         }),
         call: None,
     });
-    let blocks = page::blocks(&mirror);
+    let blocks = page::blocks(&mirror, page::Zoom::Steps);
     let env = Env::default();
     let content = Counted {
         content: Lines::new(&mirror, &env),
@@ -120,7 +120,12 @@ fn critical_status_survives_history_scrolling() {
     mirror.fault = Some("LogWriteFailed".into());
     let env = Env::default();
     let mut outline = Outline::default();
-    outline.lay(&page::blocks(&mirror), &Lines::new(&mirror, &env), 40, 1);
+    outline.lay(
+        &page::blocks(&mirror, page::Zoom::Steps),
+        &Lines::new(&mirror, &env),
+        40,
+        1,
+    );
     outline.scroll(-100);
     let mut frame = Frame::new(&outline, Live::new(&mirror, 1000), 1000, 12, 0);
     frame.tick(2000);

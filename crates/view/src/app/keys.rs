@@ -1,7 +1,7 @@
 //! Keys and commands change the app, never the terminal directly.
 use super::{App, Intent, REPEAT, menus};
 use crate::{
-    command::{Action, Focus, Scroll, Way},
+    command::{Action, Focus, Scroll, Way, Zooming},
     keys::Press,
     outline::{Glyph, Part, Step},
     page,
@@ -211,14 +211,18 @@ impl App {
             Action::Close => {
                 if !self.fold(Some(Glyph::Open)) {
                     self.view.outline.step(Step::Out);
+                    self.lay();
                 }
             }
 
-            Action::FoldAll | Action::UnfoldAll => {
-                let blocks = page::blocks(&self.view.mirror);
-                self.view
-                    .outline
-                    .fold_all(&blocks, action == Action::UnfoldAll);
+            Action::Zoom(zooming) => {
+                self.zoom = match zooming {
+                    Zooming::Next => self.zoom.next(),
+                    Zooming::Step(way) => self.zoom.step(way == Way::On),
+                    Zooming::To(zoom) => zoom,
+                };
+                self.tell(format!("{}: {}", self.zoom.name(), self.zoom.about()));
+                self.lay();
             }
 
             Action::Allow => self.answer(Approval::AllowOnce, None, intents),

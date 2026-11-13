@@ -366,24 +366,37 @@ fn go_selects_a_known_block_and_ignores_an_unknown_one() {
 
 /// Closing a list hides its children, but never loses the selected place.
 #[test]
-fn folding_all_keeps_a_childs_group_selected_then_reveals_a_child_again() {
+fn a_cursor_hidden_by_a_closed_list_is_on_the_list_and_comes_back_into_it() {
     let mut tree = turn(4);
     tree.toggle(4);
     tree.outline.go(4);
     tree.lay();
 
-    tree.outline.fold_all(&tree.blocks, false);
-    tree.lay();
+    // The list closes around the cursor: the list has it.
+    tree.toggle(2);
     assert_eq!(tree.outline.cursor(), Some(2));
     assert!(tree.screen().iter().any(|line| line == "▸ 3 calls <"));
 
-    // Children were closed too, even though their group hid them.
+    // It opens again: the cursor is on the first thing it shows.
     tree.toggle(2);
-    assert!(!tree.screen().iter().any(|line| line.contains("/tmp")));
+    assert_eq!(tree.outline.cursor(), Some(3));
+    assert!(tree.screen().iter().any(|line| line == "├ ls <"));
+}
+
+/// Forgetting the folds puts every block back as its shape says, in place.
+#[test]
+fn forgetting_the_folds_keeps_the_cursor_on_its_screen_row() {
+    let mut tree = turn(4);
+    tree.toggle(4);
     tree.outline.go(4);
-    tree.outline.fold_all(&tree.blocks, true);
+    tree.lay();
+    let row = |tree: &Tree| tree.screen().iter().position(|line| line.ends_with(" <"));
+    let at = row(&tree);
+    assert!(tree.screen().iter().any(|line| line == "│ /tmp <"));
+
+    tree.outline.unfold();
     tree.lay();
     assert_eq!(tree.outline.cursor(), Some(4));
-    assert!(tree.screen().iter().any(|line| line == "├ pwd <"));
-    assert!(tree.screen().iter().any(|line| line == "│ /tmp <"));
+    assert_eq!(row(&tree), at);
+    assert!(!tree.screen().iter().any(|line| line.contains("/tmp")));
 }

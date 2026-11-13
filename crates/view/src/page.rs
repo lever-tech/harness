@@ -11,6 +11,9 @@
 //! - after the history comes what is no record yet: the reply as it streams,
 //!   then the prompts that wait.
 //!
+//! How much of it shows is the person's [`Zoom`]: the same tree, with other
+//! folds closed until they open them.
+//!
 //! What a block's lines say is the renderer's business ([`Key`] names what
 //! to draw); which blocks there are, how deep, and when their lines change
 //! is decided here, once, for every surface.
@@ -18,7 +21,7 @@ pub mod lines;
 
 use crate::outline::{Block, Shape};
 use lh_session::{
-    history::{End, Id, Kind, Node},
+    history::{End, Id, Kind, Node, Turn},
     protocol::Mirror,
 };
 use std::{
@@ -40,15 +43,93 @@ pub enum Key {
     Saying,
     /// A prompt that waits for a turn, by its number.
     Queued(u64),
+    /// In the story: what a turn did before it answered, from node `Id` on.
+    Between(Id),
 }
 
-const LEAF: Shape = Shape::Leaf { open: false };
+/// A number of things in words: `1 call`, `3 calls`.
+pub(crate) fn count(number: usize, what: &str) -> String {
+    match number {
+        1 => format!("1 {what}"),
+        _ => format!("{number} {what}s"),
+    }
+}
 
-/// The blocks of everything `mirror` holds.
-pub fn blocks(mirror: &Mirror) -> Vec<Block<Key>> {
+/// How much of a session shows before the person opens anything.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Zoom {
+    /// What was asked and what was answered. Everything a turn did in
+    /// between is one line.
+    Story,
+    /// And a line for each thing done: a call, a thought, a note.
+    #[default]
+    Steps,
+    /// And what each of them holds: output, reasoning, the turn's ledger.
+    All,
+}
+
+impl Zoom {
+    pub const LEVELS: [Self; 3] = [Self::Story, Self::Steps, Self::All];
+
+    /// The level one step from this, towards everything or the story;
+    /// the last stays.
+    pub fn step(self, closer: bool) -> Self {
+        match (self, closer) {
+            (Self::Story, true) | (Self::All, false) => Self::Steps,
+            (Self::Steps, true) | (Self::All, true) => Self::All,
+            (Self::Steps, false) | (Self::Story, false) => Self::Story,
+        }
+    }
+
+    /// The next level, around: one key reaches all three.
+    pub fn next(self) -> Self {
+        match self {
+            Self::All => Self::Story,
+            other => other.step(true),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Story => "story",
+            Self::Steps => "steps",
+            Self::All => "everything",
+        }
+    }
+
+    /// What shows at this level, for whoever just chose it.
+    pub fn about(self) -> &'static str {
+        match self {
+            Self::Story => "prompts and answers",
+            Self::Steps => "a line for each call",
+            Self::All => "every output and thought",
+        }
+    }
+}
+
+/// What a turn told the person: a prompt of theirs, and the answer it
+/// ended with. The rest is what it did in between.
+fn told(turn: &Turn, children: &[Node], child: &Node) -> bool {
+    let last = children.last().is_some_and(|last| last.id == child.id);
+    let answer = last && matches!(turn.end, End::Done(_)) && matches!(child.kind, Kind::Text(_));
+
+    answer || matches!(child.kind, Kind::User(_))
+}
+
+/// A turn's children in runs: `true` with what it told, `false` with what
+/// it did in between.
+pub(crate) fn story<'a>(turn: &Turn, children: &'a [Node]) -> Vec<(bool, &'a [Node])> {
+    children
+        .chunk_by(|a, b| told(turn, children, a) == told(turn, children, b))
+        .map(|run| (told(turn, children, &run[0]), run))
+        .collect()
+}
+
+/// The blocks of everything `mirror` holds, as `zoom` folds them.
+pub fn blocks(mirror: &Mirror, zoom: Zoom) -> Vec<Block<Key>> {
     let mut blocks = Vec::new();
 
-    nodes(mirror.history().nodes(), 0, &mut blocks);
+    nodes(mirror.history().nodes(), 0, zoom, &mut blocks);
 
     let stream = &mirror.stream;
     if !stream.reasoning.is_empty() {
@@ -81,7 +162,12 @@ pub fn blocks(mirror: &Mirror) -> Vec<Block<Key>> {
     blocks
 }
 
-fn nodes(nodes: &[Node], depth: usize, blocks: &mut Vec<Block<Key>>) {
+fn nodes(nodes: &[Node], depth: usize, zoom: Zoom, blocks: &mut Vec<Block<Key>>) {
+    // What holds detail is open only when everything shows.
+    let leaf = Shape::Leaf {
+        open: zoom == Zoom::All,
+    };
+
     for node in nodes {
         let key = Key::Node(node.id);
         let block = |shape, stamp| Block {
@@ -92,21 +178,25 @@ fn nodes(nodes: &[Node], depth: usize, blocks: &mut Vec<Block<Key>>) {
         };
 
         match &node.kind {
-            Kind::Turn(turn) => {
-                self::nodes(&node.children, depth, blocks);
-
-                if let End::Done(_) = turn.end {
-                    blocks.push(Block {
-                        key: Key::Footer(node.id),
-                        depth,
-                        shape: LEAF,
-                        stamp: 0,
-                    });
+            Kind::Turn(turn) if zoom == Zoom::Story => {
+                for (told, run) in story(turn, &node.children) {
+                    match run {
+                        // One thing done stands for itself, as a lone call does.
+                        _ if told => self::nodes(run, depth, zoom, blocks),
+                        [only] => self::nodes(std::slice::from_ref(only), depth, zoom, blocks),
+                        _ => between(run, depth, zoom, blocks),
+                    }
                 }
+                footer(node, turn, depth, leaf, blocks);
+            }
+
+            Kind::Turn(turn) => {
+                self::nodes(&node.children, depth, zoom, blocks);
+                footer(node, turn, depth, leaf, blocks);
             }
 
             Kind::Work => match node.children.as_slice() {
-                [only] => self::nodes(std::slice::from_ref(only), depth, blocks),
+                [only] => self::nodes(std::slice::from_ref(only), depth, zoom, blocks),
                 steps => {
                     // Its summary counts its steps and says how they stand.
                     let mut revision = DefaultHasher::new();
@@ -116,23 +206,57 @@ fn nodes(nodes: &[Node], depth: usize, blocks: &mut Vec<Block<Key>>) {
                     }
                     let stamp = revision.finish();
 
-                    blocks.push(block(Shape::Group { open: true }, stamp));
-                    self::nodes(steps, depth + 1, blocks);
+                    let open = zoom != Zoom::Story;
+                    blocks.push(block(Shape::Group { open }, stamp));
+                    self::nodes(steps, depth + 1, zoom, blocks);
                 }
             },
 
             Kind::Rewind { .. } => {
-                blocks.push(block(Shape::Group { open: false }, 0));
-                self::nodes(&node.children, depth + 1, blocks);
+                let open = zoom == Zoom::All;
+                blocks.push(block(Shape::Group { open }, 0));
+                self::nodes(&node.children, depth + 1, zoom, blocks);
             }
 
             Kind::User(_) | Kind::Text(_) => blocks.push(block(Shape::Plain, 0)),
 
             Kind::Thought(_) | Kind::Call(_) | Kind::Failure(_) | Kind::Edit(_) => {
-                blocks.push(block(LEAF, stamp(node)));
+                blocks.push(block(leaf, stamp(node)));
             }
         }
     }
+}
+
+/// How the turn `node` is ended, once it has.
+fn footer(node: &Node, turn: &Turn, depth: usize, shape: Shape, blocks: &mut Vec<Block<Key>>) {
+    if let End::Done(_) = turn.end {
+        blocks.push(Block {
+            key: Key::Footer(node.id),
+            depth,
+            shape,
+            stamp: 0,
+        });
+    }
+}
+
+/// What a turn did between two things it told, as one closed group.
+fn between(run: &[Node], depth: usize, zoom: Zoom, blocks: &mut Vec<Block<Key>>) {
+    let mut within = Vec::new();
+    nodes(run, depth + 1, zoom, &mut within);
+
+    // Its summary counts what is in it and says how it stands.
+    let mut revision = DefaultHasher::new();
+    for block in &within {
+        (block.key, block.stamp).hash(&mut revision);
+    }
+
+    blocks.push(Block {
+        key: Key::Between(run[0].id),
+        depth,
+        shape: Shape::Group { open: false },
+        stamp: revision.finish(),
+    });
+    blocks.append(&mut within);
 }
 
 /// A number that changes whenever the node's lines would.
