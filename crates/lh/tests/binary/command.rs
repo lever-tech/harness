@@ -82,11 +82,6 @@ impl Command {
         self
     }
 
-    pub(crate) fn current_dir(&mut self, dir: impl AsRef<Path>) -> &mut Self {
-        self.native.current_dir(dir);
-        self
-    }
-
     pub(crate) fn stdin(&mut self, stdio: impl Into<Stdio>) -> &mut Self {
         self.native.stdin(stdio);
         self

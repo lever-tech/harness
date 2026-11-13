@@ -242,11 +242,10 @@ fn a_running_child_shows_status_stops_and_counts_toward_the_cap() {
     assert_eq!(worker.finish().len(), 1);
 }
 
-/// Two interrupts cancel the linked tree; a hangup only detaches the caller
+/// One interrupt cancels the linked tree; a hangup only detaches the caller
 /// until a terminal cancels the parent and its children. After an explicit
 /// cancellation, neither the command nor either turn survives.
 #[test]
-#[ignore = "gap: G14 cross-process child cancellation and detach scenario needs new attach orchestration"]
 fn a_hangup_detaches_until_a_terminal_cancels_and_an_interrupt_stops_the_tree() {
     for signal in [libc::SIGHUP, libc::SIGINT] {
         stopped_by(signal);
@@ -275,11 +274,6 @@ fn stopped_by(signal: libc::c_int) {
     let alive = || unsafe { libc::kill(pid, 0) } == 0;
     // A closed terminal or killed tmux pane hangs up; Ctrl-C interrupts.
     self::signal(&parent.child, signal);
-    if signal == libc::SIGINT {
-        // A second cancel stops the children the first left running. A
-        // different signal is never merged with the first one pending.
-        self::signal(&parent.child, libc::SIGTERM);
-    }
     assert_eq!(exited(&mut parent.child), Some(130));
     if signal == libc::SIGHUP {
         // The caller exited, but its accepted tree must still be live and
@@ -290,37 +284,17 @@ fn stopped_by(signal: libc::c_int) {
             assert!(!of_type(&active, "started").is_empty(), "{log}");
             assert!(of_type(&active, "done").is_empty(), "hangup ended {log}");
         }
-        let (config, session) = (dir.join("config"), crate::command::path(dir, "session"));
-        let args = [
-            "--config",
-            config.to_str().unwrap(),
-            "--session",
-            session.to_str().unwrap(),
-        ];
-        let mut terminal = crate::tui::Pty::start(dir, &args);
-        // The child's own row, with what it does and how long: the parent
-        // shows no request of its own while it waits.
-        terminal.until("w · tool · ");
-        // A child wait is busy but has no model request/activity row; the
-        // new real view attached to this exact still-running session.
-        assert!(alive());
-        // The first cancel ends the parent's wait, never its child; the
-        // second stops the child too.
-        terminal.send(b"\x03");
-        terminal.until("stopping · 1 child still running · cancel again to stop them");
-        assert!(alive());
-        terminal.send(b"\x03");
-        terminal.until("cancelled · ");
-        terminal.idle();
-        terminal.quit();
+        let session = crate::command::session(dir);
+        let id = session.file_name().unwrap().to_str().unwrap();
+        crate::attach::stop_tree(dir, &dir.join("daemon"), id);
     }
     assert!(gone(pid), "the grandchild's command outlived the tree");
     for log in ["session", "session/agents/w"] {
         let last = records(&crate::command::path(dir, log).join("log.jsonl"))
             .pop()
             .unwrap();
-        let ended = [&last["type"], &last["error"]];
-        assert_eq!(ended, ["done", "Cancelled"], "{log}");
+        let ended = [&last["type"], &last["outcome"]];
+        assert_eq!(ended, ["done", "cancelled"], "{log}");
     }
     assert_eq!(lead.finish().len(), 1);
     assert_eq!(worker.finish().len(), 1);

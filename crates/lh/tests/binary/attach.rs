@@ -38,7 +38,12 @@ fn fixture(provider: &Peer) -> TempDir {
 
 /// Only complete physical records: a concurrent append may end halfway through its last line.
 fn journal(state: &Path, session: &str) -> Vec<Record> {
-    let bytes = fs::read(state.join("sessions").join(session).join("log.jsonl")).unwrap();
+    let mut parts = session.split('/');
+    let mut path = state.join("sessions").join(parts.next().unwrap());
+    for child in parts {
+        path = path.join("agents").join(child);
+    }
+    let bytes = fs::read(path.join("log.jsonl")).unwrap();
     bytes
         .split_inclusive(|byte| *byte == b'\n')
         .filter(|line| line.ends_with(b"\n"))
@@ -166,6 +171,10 @@ struct Pty {
 
 impl Pty {
     fn attach(root: &Path, state: &Path, session: Option<&str>) -> Self {
+        Self::with_env(root, state, session, &[])
+    }
+
+    fn with_env(root: &Path, state: &Path, session: Option<&str>, env: &[(&str, &str)]) -> Self {
         let (mut master, mut slave) = (-1, -1);
         let mut size = libc::winsize {
             ws_row: 24,
@@ -207,6 +216,7 @@ impl Pty {
             .arg(state)
             .args(["--config", "config.json"])
             .env("TERM", "xterm-256color")
+            .envs(env.iter().copied())
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave.try_clone().unwrap()));
@@ -650,4 +660,28 @@ fn attach_screen_reads_fragmented_frames_without_stale_suffixes() {
     assert_eq!(screen.rows[22], "─ session ─");
     assert_eq!(screen.rows[23], "é");
     assert!(screen.complete());
+}
+
+#[path = "attach/appearance.rs"]
+mod appearance;
+
+#[path = "attach/sharing.rs"]
+mod sharing;
+
+/// The independent terminal issues one stop for the whole accepted tree.
+pub(crate) fn stop_tree(root: &Path, state: &Path, session: &str) {
+    let mut tty = Pty::attach(root, state, Some(session));
+    assert_eq!(tty.session(state), session);
+    tty.send(b"\x03");
+    tty.until("parent and child cancelled", |_| {
+        [session.to_owned(), format!("{session}/w")]
+            .iter()
+            .all(|id| {
+                journal(state, id).iter().any(|record| {
+                    matches!(record,
+                Record::Done(done) if done.outcome == lh_session::record::Outcome::Cancelled)
+                })
+            })
+    });
+    tty.quit();
 }

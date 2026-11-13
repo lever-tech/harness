@@ -1,6 +1,6 @@
 //! Scripted roots are another real view of the same authority as a terminal.
-//! Nested under tui.rs solely to reuse its PTY and gated offline provider.
-use super::{Pty, chat, configure, gate, rules, shared};
+use crate::gated_provider as shared;
+use lh_testkit::{events, response, write};
 use serde_json::{Value, json};
 use std::{
     fs::{self, File, OpenOptions},
@@ -21,19 +21,10 @@ struct Script {
     stdout: Option<File>,
     output: Vec<u8>,
     stderr: PathBuf,
-    root: PathBuf,
+    owner: crate::daemon::Owner,
 }
 impl Script {
-    fn start(root: &Path, session: &Path, prompt: &str, name: &str, tag: &str) -> Self {
-        Self::start_in(root, root, session, (prompt, name), tag)
-    }
-    fn start_in(
-        root: &Path,
-        dir: &Path,
-        session: &Path,
-        (prompt, name): (&str, &str),
-        tag: &str,
-    ) -> Self {
+    fn start(root: &Path, prompt: &str, tag: &str) -> Self {
         let stderr = root.join(format!("{tag}.stderr"));
         let fifo = root.join(format!("{tag}.stdout"));
         let path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
@@ -45,24 +36,23 @@ impl Script {
             .open(&fifo)
             .unwrap();
         let writer = OpenOptions::new().write(true).open(&fifo).unwrap();
-        let child = crate::lh(root)
-            .current_dir(dir)
-            .args(["run", "--json", "--session"])
-            .arg(session)
-            .args(["--prompt", prompt, "--name", name])
-            .env("XDG_CACHE_HOME", root.join("cache"))
-            .env("XDG_RUNTIME_DIR", root)
+        let mut command = crate::lh(root);
+        command
+            .args(["run", "--json", "--state-dir"])
+            .arg(root.join("daemon"))
+            .args(["--session", "new", "--prompt", prompt])
             .stdin(Stdio::null())
             .stdout(Stdio::from(writer))
-            .stderr(File::create(&stderr).unwrap())
-            .spawn()
-            .unwrap();
+            .stderr(File::create(&stderr).unwrap());
+        let owner =
+            crate::daemon::Owner::configured(root, &root.join("config/lh/config.yaml"), &command);
+        let child = command.spawn().unwrap();
         Self {
             child,
             stdout: Some(stdout),
             output: Vec::new(),
             stderr,
-            root: root.into(),
+            owner,
         }
     }
     /// Close the only reader of stdout: no forking spawn holds a copy past
@@ -92,13 +82,10 @@ impl Script {
             }
         }
     }
-    fn until_text(&mut self, text: &str, views: &mut [&mut Pty]) {
+    fn until_text(&mut self, text: &str) {
         assert!(
             lh_testkit::until(|| {
                 self.drain();
-                for view in views.iter_mut() {
-                    view.read();
-                }
                 String::from_utf8_lossy(&self.output).contains(text)
             }),
             "scripted stdout missing {text:?}: {}; stderr: {}",
@@ -106,14 +93,11 @@ impl Script {
             fs::read_to_string(&self.stderr).unwrap()
         );
     }
-    fn wait(&mut self, views: &mut [&mut Pty]) -> ExitStatus {
+    fn wait(&mut self) -> ExitStatus {
         let mut status = None;
         assert!(
             lh_testkit::until(|| {
                 self.drain();
-                for view in views.iter_mut() {
-                    view.read();
-                }
                 status = self.child.try_wait().unwrap();
                 status.is_some()
             }),
@@ -134,9 +118,6 @@ impl Script {
 }
 impl Drop for Script {
     fn drop(&mut self) {
-        if std::thread::panicking() {
-            crate::command::stop(&self.root);
-        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -159,40 +140,45 @@ fn assert_requests(requests: &[lh_testkit::Captured], prompt: &str, expected: us
         assert_eq!(users, [prompt]);
     }
 }
-fn idle(root: &Path) {
-    assert!(
-        lh_testkit::until(|| lh_testkit::runtime_socket(root).is_none()),
-        "scripted root retained an idle runtime"
-    );
-}
-
 #[test]
-#[ignore = "gap: G19 scripted cancellation/detach/busy/preflight scenarios depend on old authority/PTY coupling"]
 fn scripted_interrupt_and_terminate_cancel_the_accepted_root_not_just_its_view() {
     for (signal, tag) in [(libc::SIGINT, "interrupt"), (libc::SIGTERM, "terminate")] {
         let tmp = lh_testkit::tempdir();
         let provider = shared::Provider::start(vec![chat(None, "must not complete")]);
         configure(tmp.path(), &provider.url());
-        let session = tmp.path().join("state/lh/sessions/scripted-signal");
         let prompt = "cancel this accepted scripted root on an explicit signal";
-        let mut script = Script::start(tmp.path(), &session, prompt, "signalled script", tag);
-        provider.arrived(0, &mut []);
+        let mut script = Script::start(tmp.path(), prompt, tag);
+        provider.arrived(0);
+        let session = fs::read_dir(tmp.path().join("daemon/sessions"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
         provider.stream_text(0, "scripted signal request is live");
-        script.until_text("scripted signal request is live", &mut []);
+        script.until_text("scripted signal request is live");
         // SAFETY: only this owned, unreaped CLI child is signalled, after
         // its own output positively identified the accepted live request.
         assert_eq!(unsafe { libc::kill(script.child.id() as i32, signal) }, 0);
-        assert_eq!(script.wait(&mut []).code(), Some(130), "{tag}");
+        assert_eq!(script.wait().code(), Some(130), "{tag}");
         provider.expect_closed();
-        idle(tmp.path());
-        let events = script.events();
+        assert!(script.owner.alive());
+        let events: Vec<Value> = script
+            .events()
+            .into_iter()
+            .filter_map(|down| {
+                down["event"]["data"]["record"]
+                    .is_object()
+                    .then(|| down["event"]["data"]["record"].clone())
+            })
+            .collect();
         let done: Vec<_> = events
             .iter()
             .filter(|event| event["type"] == "done")
             .collect();
         assert_eq!(done.len(), 1, "{tag}");
-        assert_eq!(done[0]["error"], "Cancelled", "{tag}");
-        let records = lh_testkit::records(&session.join("conversation.jsonl"));
+        assert_eq!(done[0]["outcome"], "cancelled", "{tag}");
+        let records = lh_testkit::records(&session.join("log.jsonl"));
         assert_eq!(
             records
                 .iter()
@@ -206,13 +192,12 @@ fn scripted_interrupt_and_terminate_cancel_the_accepted_root_not_just_its_view()
             .filter(|record| record["type"] == "done")
             .collect();
         assert_eq!(done.len(), 1, "{tag}");
-        assert_eq!(done[0]["error"], "Cancelled", "{tag}");
+        assert_eq!(done[0]["outcome"], "cancelled", "{tag}");
         assert_requests(&provider.finish(), prompt, 1);
     }
 }
 
 #[test]
-#[ignore = "gap: G19 scripted cancellation/detach/busy/preflight scenarios depend on old authority/PTY coupling"]
 fn scripted_stdout_loss_or_hangup_detaches_while_accepted_work_finishes_without_views() {
     if !Path::new("/bin/sh").is_file() {
         eprintln!("skipping scripted output-loss/hangup fixture: /bin/sh is missing");
@@ -263,11 +248,16 @@ fn scripted_stdout_loss_or_hangup_detaches_while_accepted_work_finishes_without_
             root: tmp.path().into(),
             dispatched: false,
         };
-        let session = tmp.path().join("state/lh/sessions/scripted-detached");
         let prompt = "finish accepted scripted work after its output view disappears";
-        let mut script = Script::start(tmp.path(), &session, prompt, "detached script", "detached");
+        let mut script = Script::start(tmp.path(), prompt, "detached");
         script.drain();
-        provider.arrived(0, &mut []);
+        provider.arrived(0);
+        let session = fs::read_dir(tmp.path().join("daemon/sessions"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
         script.drain();
         if loss == "stdout" {
             script.lose();
@@ -287,7 +277,7 @@ fn scripted_stdout_loss_or_hangup_detaches_while_accepted_work_finishes_without_
             let sent = unsafe { libc::kill(script.child.id() as i32, libc::SIGHUP) };
             assert_eq!(sent, 0);
         }
-        let status = script.wait(&mut []);
+        let status = script.wait();
         if loss == "hangup" {
             assert_eq!(status.code(), Some(130));
         }
@@ -295,7 +285,7 @@ fn scripted_stdout_loss_or_hangup_detaches_while_accepted_work_finishes_without_
             !tmp.path().join("scripted-call-finished").exists(),
             "work finished before the output-loss barrier: {loss}"
         );
-        let log = session.join("conversation.jsonl");
+        let log = session.join("log.jsonl");
         let waiting = lh_testkit::records(&log);
         assert!(
             !waiting.iter().any(|record| record["type"] == "done"),
@@ -307,7 +297,7 @@ fn scripted_stdout_loss_or_hangup_detaches_while_accepted_work_finishes_without_
             .join("scripted-call-finished")
             .is_file()));
         release.dispatched = false;
-        provider.arrived(1, &mut []);
+        provider.arrived(1);
         provider.reply();
         assert!(
             lh_testkit::until(|| fs::read_to_string(&log).is_ok_and(|text| text
@@ -316,7 +306,7 @@ fn scripted_stdout_loss_or_hangup_detaches_while_accepted_work_finishes_without_
                 .any(|record| record["type"] == "done" && record["outcome"] == "completed"))),
             "accepted work did not complete after {loss}"
         );
-        idle(tmp.path());
+        assert!(script.owner.alive());
         assert_eq!(
             fs::read(tmp.path().join("scripted-detached-effect")).unwrap(),
             b"x"
@@ -341,4 +331,61 @@ fn scripted_stdout_loss_or_hangup_detaches_while_accepted_work_finishes_without_
                 == "accepted script finished after losing its only output view"));
         assert_requests(&provider.finish(), prompt, 2);
     }
+}
+
+pub(super) fn configure(root: &Path, endpoint: &str) {
+    let dir = root.join("config/lh");
+    fs::create_dir_all(&dir).unwrap();
+    write(
+        &dir.join("config.yaml"),
+        lh_testkit::config(
+            json!({"version":1,"endpoint":endpoint,"model":"fixture","allow_http":true,
+                   // Commands run through the POSIX shell, as in agent.rs:
+                   // only a test that says so needs bash.
+                   "shell":lh_testkit::sh(),
+                   "policy":{"shell":{(ALLOW):"allow"}},
+                   // The status line measures against the threshold, not the
+                   // window: 1.1k of 8k here, a reply this fixture never
+                   // reaches, so no compaction runs; the compaction tests set
+                   // their own.
+                   "context_tokens":10000,"compact_threshold":8000,
+                   "cost":{"input_usd_per_million":1.0,"output_usd_per_million":2.0},
+                   "colors":{"background":"#000000"}}),
+        ),
+    );
+}
+/// A rule for the commands these tests send: a plain command with plain
+/// arguments, or one `sh -c` script in quotes.
+const ALLOW: &str = r"(mkdir|touch|printf|cat|sleep|pwd|true)( [^;&|<>$`()\n]*)?|sh -c '[^']*'";
+fn rules(root: &Path, policy: Value) {
+    let (path, mut config) = config_file(root);
+    config["policy"] = policy;
+    write(&path, config);
+}
+pub(super) fn chat(command: Option<&str>, text: &str) -> Vec<u8> {
+    let delta = match command {
+        Some(command) => {
+            json!({"content":text,"tool_calls":[{"index":0,"id":"tool-1","type":"function","function":{"name":"shell","arguments":json!({"command":command}).to_string()}}]})
+        }
+        None => json!({"content":text}),
+    };
+    response(
+        &(events(&[
+            json!({"choices":[{"index":0,"delta":delta,"finish_reason":if command.is_some(){"tool_calls"}else{"stop"}}]}),
+            json!({"choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":100,"total_tokens":1100}}),
+        ]) + "data: [DONE]\n\n"),
+    )
+}
+
+/// A pipe a command waits on: `cat gate`, run in `dir`, blocks until stopped.
+fn gate(dir: &Path) {
+    let path = std::ffi::CString::new(dir.join("gate").as_os_str().as_bytes()).unwrap();
+    // SAFETY: a valid C string and a plain mode.
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+}
+
+pub(super) fn config_file(root: &Path) -> (PathBuf, Value) {
+    let path = root.join("config/lh/config.yaml");
+    let config = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    (path, config)
 }

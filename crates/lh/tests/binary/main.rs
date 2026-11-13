@@ -20,9 +20,11 @@ fn forked(command: &mut command::Command) -> std::process::Child {
 
 mod agent;
 mod faults;
+mod gated_provider;
 mod scenario;
+mod scripted;
 mod setup;
-mod tui;
+mod terminal_frames;
 
 mod spine;
 

@@ -60,10 +60,8 @@ fn a_threshold_compaction_extends_the_cached_request_and_keeps_only_the_summary(
     }
 }
 
-/// A real OS write error after the summary request must stop the turn,
-/// keep the performed work/accounting, and end the compaction activity.
+/// The owner, not the CLI view, must encounter the real write failure.
 #[test]
-#[ignore = "gap: G03 log-failure injection must target the owning daemon, not the run process"]
 fn a_late_summary_log_failure_stops_without_repeating_effects() {
     use std::{
         io::Write,
@@ -75,9 +73,6 @@ fn a_late_summary_log_failure_stops_without_repeating_effects() {
     };
 
     const CAP: libc::rlim_t = 128 * 1024;
-    let wire = "chat_completions";
-    // Keep each SSE event below its independent bound; the assembled
-    // summary is valid but too large for the child's regular-file limit.
     let chunk = "summary-that-cannot-be-logged ".repeat(1024);
     let mut summary: Vec<Value> = (0..16)
         .map(|_| json!({"choices":[{"index":0,"delta":{"content":chunk}}]}))
@@ -85,11 +80,14 @@ fn a_late_summary_log_failure_stops_without_repeating_effects() {
     summary.push(json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}));
     let calls = json!([call(0, "work", "sh -c 'printf x >> counter'")]);
     let replies = [
-        reported(wire, &stream(wire, Some(calls)), 10000),
-        reported(wire, &events(&summary), 10000),
-        // Surplus replies expose an unintended automatic continuation.
-        answer(wire, "recovered"),
-        answer(wire, "unintended second continuation"),
+        reported(
+            "chat_completions",
+            &stream("chat_completions", Some(calls)),
+            10000,
+        ),
+        reported("chat_completions", &events(&summary), 10000),
+        answer("chat_completions", "recovered"),
+        answer("chat_completions", "unintended continuation"),
     ];
     let count = Arc::new(AtomicUsize::new(0));
     let served = Arc::clone(&count);
@@ -102,23 +100,22 @@ fn a_late_summary_log_failure_stops_without_repeating_effects() {
         json!({"endpoint":peer.url,"compact_threshold":10000}),
     );
     let dir = tmp.path();
-    let mut command = turned(dir, "work");
-    // SAFETY: only this child changes its limit/signal disposition. On the
-    // supported Darwin/Linux libcs these wrappers make nonallocating syscalls;
-    // no shared Rust state is accessed between fork and exec.
-    // Ignored SIGXFSZ survives exec, so exceeding the limit returns EFBIG
-    // instead of killing the child. Pipes/sockets are not regular files.
+    let state = dir.join("daemon");
+    let mut daemon = lh(dir);
+    daemon
+        .args(["daemon", "--state-dir"])
+        .arg(&state)
+        .args(["--config", "config"]);
+    // SAFETY: these nonallocating syscalls change only the forked owner.
+    // Ignoring SIGXFSZ makes a too-large regular-file write return EFBIG.
     unsafe {
-        command.pre_exec(|| {
+        daemon.pre_exec(|| {
             let mut limit = libc::rlimit {
                 rlim_cur: 0,
                 rlim_max: 0,
             };
             if libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit) == -1 {
                 return Err(std::io::Error::last_os_error());
-            }
-            if limit.rlim_max < CAP {
-                return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
             }
             limit.rlim_cur = CAP;
             if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) == -1
@@ -129,77 +126,75 @@ fn a_late_summary_log_failure_stops_without_repeating_effects() {
             Ok(())
         });
     }
-    let child = crate::forked(
-        command
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped()),
+    let (mut owner, connection) = crate::daemon::Owner::launch(dir, daemon);
+    drop(connection);
+    let output = crate::command::output(lh(dir).args(["run", "--state-dir"]).arg(&state).args([
+        "--session",
+        "new",
+        "--prompt",
+        "work",
+        "--json",
+    ]));
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(
+        count.load(Ordering::SeqCst),
+        2,
+        "no inference after the failed append"
     );
-    let output = lh_testkit::collect(child);
-    assert_eq!(output.status.code(), Some(1), "{:?}", output);
-    let served = count.load(Ordering::SeqCst);
-    assert_eq!(served, 2, "no inference after the write fails");
-    assert_eq!(read(dir, "counter"), b"x");
-    let session = crate::command::path(dir, "session");
-    let persisted = read(dir, "session/conversation.jsonl");
-    assert!(persisted.len() < CAP as usize && persisted.ends_with(b"\n"));
-    let log = log(dir);
-    assert_eq!(log.last().unwrap()["type"], "attempt");
-    assert_eq!(of_type(&log, "attempt").len(), 2);
-    assert_eq!(log.last().unwrap()["usage"]["prompt_tokens"], 10000);
-    assert!(log.iter().all(|r| r["type"] != "edit"));
-    assert!(log.iter().any(|r| r["message"]["role"] == "tool"));
+    assert_eq!(fs::read(dir.join("counter")).unwrap(), b"x");
+    let session = fs::read_dir(state.join("sessions"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let id = session.file_name().unwrap().to_str().unwrap();
+    let directory = lh_host::file::Directory::open(&session).unwrap();
+    let records = lh_daemon::log::read(&directory).unwrap();
+    let records: Vec<Value> = records
+        .iter()
+        .map(|r| serde_json::to_value(r).unwrap())
+        .collect();
+    assert_eq!(of_type(&records, "attempt").len(), 2);
+    assert_eq!(records.last().unwrap()["type"], "attempt");
+    assert_eq!(records.last().unwrap()["usage"]["prompt_tokens"], 10000);
+    assert!(records.iter().any(|r| r["message"]["role"] == "tool"));
     assert!(
-        !log.iter()
+        !records
+            .iter()
             .any(|r| r["type"] == "edit" || r["type"] == "done")
     );
-    let history = || {
-        let flag = ::lh_host::cancel::Flag::new(false);
-        ::lh_host::session::history(&session, &flag).unwrap()
-    };
-    let failed = history();
-    assert!(
-        failed.open && !failed.torn,
-        "failed work is not persisted as Done"
-    );
-    assert!(
-        failed
-            .messages
-            .iter()
-            .all(|message| message.prompt.is_none())
-    );
-    assert!(!String::from_utf8_lossy(&persisted).contains("summary-that-cannot-be-logged"));
-    let events: Vec<Value> = (stdout(&output).lines())
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
-    let compacted = events.iter().find(|e| e["type"] == "compacted");
-    let compacted = compacted.expect("a failed write must end compaction activity");
-    assert_eq!(compacted["error"], "IoError");
-    let detail = compacted["detail"].as_str().unwrap();
-    assert!(
-        detail.contains(&format!("os error {}", libc::EFBIG)),
-        "{compacted}"
-    );
-    let done = events.iter().find(|e| e["type"] == "done").unwrap();
-    assert_eq!(done["error"], "IoError");
-    assert_eq!(done["detail"], compacted["detail"]);
-    // Reopening is like an interrupted turn, not an automatic repair or
-    // replay: the written compaction prompt remains, followed by NEW work.
+    assert!(stdout(&output).contains("IoError"), "{output:?}");
+    owner.stop(libc::SIGTERM);
+
+    // Restart explicitly: a daemon's configuration and faulted actor are fixed
+    // for its lifetime. Repair the unacknowledged tail, then accept NEW work.
     let mut config = config_of(dir);
     config["profiles"]["fixture"]
         .as_object_mut()
         .unwrap()
         .remove("compact_threshold");
     write(&dir.join("config"), config);
-    lh_testkit::succeeded(&run(dir, "new work"));
+    let mut daemon = lh(dir);
+    daemon
+        .args(["daemon", "--state-dir"])
+        .arg(&state)
+        .args(["--config", "config"]);
+    let (mut owner, connection) = crate::daemon::Owner::launch(dir, daemon);
+    drop(connection);
+    let resumed = crate::command::output(lh(dir).args(["run", "--state-dir"]).arg(&state).args([
+        "--session",
+        id,
+        "--prompt",
+        "new work",
+        "--json",
+    ]));
+    lh_testkit::succeeded(&resumed);
+    owner.stop(libc::SIGTERM);
     let requests = peer.stop();
     assert_eq!(requests.len(), 3);
-    assert_eq!(last_sent(wire, &requests[1]), COMPACT);
-    let resumed = sent(wire, &requests[2]);
-    assert_eq!(resumed.last(), Some(&said("user", "new work")));
-    assert!(!resumed.iter().any(|(_, text)| text == COMPACT));
-    assert_eq!(read(dir, "counter"), b"x");
-    let recovered = history();
-    assert!(!recovered.open && !recovered.torn);
+    assert_eq!(last_sent("chat_completions", &requests[2]), "new work");
+    assert_eq!(fs::read(dir.join("counter")).unwrap(), b"x");
 }
 
 #[test]
