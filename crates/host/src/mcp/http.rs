@@ -65,6 +65,10 @@ impl Http {
         })
     }
 
+    pub(super) fn credentials(&mut self, credentials: Box<dyn Credentials>) {
+        self.credentials = credentials;
+    }
+
     fn prepare(
         &mut self,
         bytes: &[u8],
@@ -322,7 +326,7 @@ impl Http {
             let version = result["protocolVersion"]
                 .as_str()
                 .filter(|v| VERSIONS.contains(v))
-                .ok_or_else(|| Failure::Incompatible(Incompatibility::Version))?;
+                .ok_or(Failure::Incompatible(Incompatibility::Version))?;
             self.version = version.into();
         }
         if request["method"] == "tools/list" {

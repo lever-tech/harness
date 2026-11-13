@@ -203,7 +203,7 @@ impl Client {
         flag: &'a Flag,
         operation: &'a Flag,
     ) -> Result<Response<'a>> {
-        self.connect_inner(url, options, (flag, Some(operation)))?
+        self.connect_inner("POST", url, options, (flag, Some(operation)))?
             .send()
     }
     /// Connects for one POST, through any proxy and the TLS handshake, and
@@ -214,10 +214,21 @@ impl Client {
         options: Request<'_>,
         flag: &'a Flag,
     ) -> Result<Unsent<'a>> {
-        self.connect_inner(url, options, (flag, None))
+        self.connect_inner("POST", url, options, (flag, None))
     }
+    pub fn get<'a>(
+        &'a self,
+        url: &str,
+        options: Request<'_>,
+        flag: &'a Flag,
+    ) -> Result<Response<'a>> {
+        self.connect_inner("GET", url, options, (flag, None))?
+            .send()
+    }
+
     fn connect_inner<'a>(
         &'a self,
+        method: &str,
         url: &str,
         options: Request<'_>,
         flags: (&'a Flag, Option<&'a Flag>),
@@ -253,7 +264,7 @@ impl Client {
             }
             _ => url.target(),
         };
-        let mut bytes = format!("POST {target} HTTP/1.1\r\n").into_bytes();
+        let mut bytes = format!("{method} {target} HTTP/1.1\r\n").into_bytes();
         bytes.extend_from_slice(&head);
         bytes.extend_from_slice(options.body);
         stream.check()?;
