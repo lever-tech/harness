@@ -1,0 +1,184 @@
+//! One session as this client holds it.
+//!
+//! The app shows one and keeps the others as they were left: the draft,
+//! the place in the history, a question put off. Each follows its session
+//! whether it is shown or not, so coming back asks the owner for nothing.
+use super::Intent;
+use crate::{command::Focus, composer::Composer, outline::Outline, page};
+use lh_front::Line;
+use lh_session::{
+    protocol::{Event, Mirror, Up, Want},
+    record::{Record, Seq},
+};
+use std::sync::Arc;
+
+/// Records read back at a time: the most the owner gives in one page.
+const PAGE: usize = 4;
+
+pub(super) struct View {
+    pub(super) session: String,
+    pub(super) mirror: Mirror,
+    pub(super) outline: Outline<page::Key, Line>,
+    pub(super) composer: Composer,
+    /// Where the keys go when no menu and no question takes them: the
+    /// draft or the history.
+    pub(super) base: Focus,
+    /// The call whose question the person put off.
+    pub(super) deferred: Option<String>,
+    /// The call whose question the person answered, until the owner takes
+    /// the question away: it is not theirs to answer again.
+    pub(super) answered: Option<String>,
+    /// A rewind asked for under this key, and the prompt that comes back
+    /// to the draft once the session has gone back.
+    pub(super) rewinding: Option<(u64, String)>,
+    /// The rows the history had on the last screen: what a page of
+    /// scrolling is.
+    pub(super) rows: usize,
+    /// A subscription was asked for and has not begun.
+    subscribing: bool,
+    /// The page asked for and not answered yet.
+    reading: Option<u64>,
+    /// The person wants to see further back than the window goes.
+    pub(super) further: bool,
+    /// The last prompt sent, to give back if the session refuses it.
+    pub(super) sent: Option<(u64, String)>,
+    /// When the status last changed, on the clock `screen` is given.
+    pub(super) status_ms: u64,
+    /// The last end of a turn this client said was looked at.
+    pub(super) seen: Option<Seq>,
+}
+
+impl View {
+    pub(super) fn new(session: String) -> Self {
+        Self {
+            session,
+            mirror: Mirror::new(PAGE),
+            outline: Outline::default(),
+            composer: Composer::new(),
+            base: Focus::Composer,
+            deferred: None,
+            answered: None,
+            rewinding: None,
+            rows: 0,
+            subscribing: false,
+            reading: None,
+            further: false,
+            sent: None,
+            status_ms: 0,
+            seen: None,
+        }
+    }
+
+    /// The call of the question that waits on this person: one they have
+    /// answered only waits on the owner.
+    pub(super) fn question(&self) -> Option<&str> {
+        let call = self.mirror.question.as_ref()?.call.as_str();
+
+        (self.answered.as_deref() != Some(call)).then_some(call)
+    }
+
+    /// Takes what the owner says of the session, at `now_ms`. What comes
+    /// back is for the person to read: something of `client`'s was refused.
+    pub(super) fn event(&mut self, event: Event, client: &str, now_ms: u64) -> Option<String> {
+        let told = match &event {
+            Event::Refused {
+                client: from,
+                key,
+                error,
+            } if from == client => Some(self.refused(*key, error)),
+
+            _ => None,
+        };
+
+        if matches!(event, Event::Head { .. }) {
+            self.subscribing = false;
+        }
+        if matches!(event, Event::Head { .. } | Event::Status(_)) {
+            self.status_ms = now_ms;
+        }
+
+        // The session went back: the prompt that stood there is the
+        // person's to send again, unless they have begun another.
+        let rewound = matches!(&event, Event::Record { record, .. }
+            if matches!(**record, Record::Rewind { .. }));
+        if rewound && let Some((_, draft)) = self.rewinding.take() {
+            self.restore(draft);
+        }
+
+        self.mirror.apply(event);
+
+        // A later call may bear the same name: only the question still
+        // standing is the one answered or put off.
+        if self.mirror.question.is_none() {
+            self.answered = None;
+            self.deferred = None;
+        }
+
+        told
+    }
+
+    /// The session did not take what was sent under `key`. A prompt comes
+    /// back to the person.
+    fn refused(&mut self, key: u64, error: &str) -> String {
+        self.rewinding.take_if(|(asked, _)| *asked == key);
+
+        match self.sent.take_if(|(sent, _)| *sent == key) {
+            Some((_, text)) => {
+                self.restore(text);
+                format!("not sent: {error}")
+            }
+            None => format!("not done: {error}"),
+        }
+    }
+
+    /// Gives a prompt back to the draft, unless another was begun.
+    fn restore(&mut self, text: String) {
+        if self.composer.is_empty() && self.composer.set(text).is_ok() {
+            self.base = Focus::Composer;
+        }
+    }
+
+    /// Takes the records asked for with `tag`.
+    pub(super) fn page(&mut self, tag: u64, from: Seq, records: Vec<Arc<Record>>) {
+        if self.settle(tag) {
+            self.mirror.page(from, records);
+        }
+    }
+
+    /// Whether `tag` was this view's request, which is then answered.
+    pub(super) fn settle(&mut self, tag: u64) -> bool {
+        let own = self.reading == Some(tag);
+
+        if own {
+            self.reading = None;
+            self.further = false;
+        }
+        own
+    }
+
+    /// Asks the owner for what the mirror lacks, one request at a time,
+    /// under the next of the client's tags.
+    pub(super) fn want(&mut self, tag: &mut u64, intents: &mut Vec<Intent>) {
+        match self.mirror.want(self.further) {
+            Some(Want::Subscribe) if !self.subscribing => {
+                self.subscribing = true;
+                intents.push(Intent::Send(Up::Subscribe {
+                    session: self.session.clone(),
+                }));
+            }
+
+            Some(Want::Read { from, limit }) if self.reading.is_none() => {
+                *tag += 1;
+                self.reading = Some(*tag);
+                intents.push(Intent::Send(Up::Read {
+                    tag: *tag,
+                    session: self.session.clone(),
+                    from,
+                    limit,
+                }));
+            }
+
+            _ => {}
+        }
+    }
+}

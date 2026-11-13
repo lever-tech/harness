@@ -11,7 +11,7 @@ use lh_host::{clock::Clock, config};
 use lh_session::protocol::{Down, Up};
 use lh_terminal::{Input, Terminal};
 use lh_view::{
-    app::{App, Intent, Occurrence},
+    app::{App, Intent, Occurrence, Origin},
     page::lines::Env,
 };
 use std::{
@@ -52,12 +52,19 @@ pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u
     let env = Env {
         utc_offset_seconds: utc_offset(),
     };
-    let mut app = App::new(session, connection.identity().into(), env, width, height)
-        .map_err(|fault| Error::new("Keymap").with(Fact::Reason(format!("{fault:?}"))))?;
-
     // The view's clock: only differences of it are ever shown.
     let clock = Clock::from_env();
     let started = clock.now();
+
+    // A session the person makes from here starts as this one did.
+    let origin = Origin {
+        directory: here()?,
+        auto: invocation.has("auto"),
+        started_unix_ms: clock.wall_ms(),
+    };
+    let client = connection.identity().into();
+    let mut app = App::new(session, client, origin, env, width, height)
+        .map_err(|fault| Error::new("Keymap").with(Fact::Reason(format!("{fault:?}"))))?;
     let now = || u64::try_from(clock.since(started).as_millis()).unwrap_or(u64::MAX);
 
     let mut connection = Some(connection);
@@ -102,7 +109,14 @@ pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u
             .and_then(|due| started.checked_add(Duration::from_millis(due)));
         let wake = connection.as_ref().map(Connection::wake_fd);
 
-        for input in terminal.wait(wake, deadline)? {
+        let inputs = terminal.wait(wake, deadline)?;
+
+        // Nothing came: the time the view named did.
+        if inputs.is_empty() {
+            happened.push_back(Occurrence::Due);
+        }
+
+        for input in inputs {
             match input {
                 Input::Key(key) => happened.push_back(Occurrence::Key(key)),
 

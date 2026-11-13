@@ -21,12 +21,15 @@ pub(super) struct Stage {
     pub(super) menu: Menu<Choice>,
     /// The command that what is typed is for, when the text is the choice.
     pub(super) text: Option<Action>,
+    /// It lists the sessions, and is kept up to what is known of them.
+    pub(super) sessions: bool,
 }
 
 #[derive(Clone)]
 pub(super) enum Choice {
     Run(&'static Command),
     Effort(Effort),
+    Session(String),
     /// Go back to the context after record `to`. `draft` is the prompt that
     /// stood right after it, which comes back to be sent again. Nothing
     /// that loses work is one key away: only a point the person is `sure`
@@ -38,7 +41,7 @@ pub(super) enum Choice {
     },
 }
 
-fn item(name: &str, about: &str, aside: String, value: Choice) -> Item<Choice> {
+pub(super) fn item(name: &str, about: &str, aside: String, value: Choice) -> Item<Choice> {
     Item {
         name: name.into(),
         about: about.into(),
@@ -51,6 +54,7 @@ fn listed(title: &str, items: Vec<Item<Choice>>) -> Stage {
     Stage {
         menu: Menu::new(title, items),
         text: None,
+        sessions: false,
     }
 }
 
@@ -61,7 +65,7 @@ impl App {
         let named = COMMANDS.iter().filter(|command| !command.name.is_empty());
 
         let items = named.map(|command| {
-            let keys = self.keymap.keys(command, self.base).join(" · ");
+            let keys = self.keymap.keys(command, self.view.base).join(" · ");
 
             item(command.name, command.about, keys, Choice::Run(command))
         });
@@ -98,14 +102,15 @@ impl App {
         let typed = |title: &str, text: &str| Stage {
             menu: Menu::new(title, Vec::new()).typed(text),
             text: Some(command.action),
+            sessions: false,
         };
-        let glance = &self.mirror.glance;
+        let glance = &self.view.mirror.glance;
 
         Some(match (command.argument, command.action) {
             (Argument::None, _) => return None,
 
             // There is nobody to tell.
-            (_, Action::Explain) if self.question().is_none() => return None,
+            (_, Action::Explain) if self.view.question().is_none() => return None,
 
             (Argument::Text, Action::Name) => typed("name", glance.name.as_deref().unwrap_or("")),
             (Argument::Text, Action::Explain) => typed("deny · what to do instead", ""),
@@ -127,7 +132,7 @@ impl App {
                 Some((to, draft)) => confirm(to, draft),
                 None => {
                     let mut items = Vec::new();
-                    prompts(self.mirror.history().nodes(), &mut items);
+                    prompts(self.view.mirror.history().nodes(), &mut items);
                     items.reverse();
 
                     if items.is_empty() {
@@ -142,15 +147,15 @@ impl App {
     /// The point the history's cursor stands for: before a prompt, which
     /// comes back to the draft, and after anything else.
     fn point(&self) -> Option<(Seq, Option<String>)> {
-        if self.base != Focus::History {
+        if self.view.base != Focus::History {
             return None;
         }
 
-        let id = match self.outline.cursor()? {
+        let id = match self.view.outline.cursor()? {
             page::Key::Node(id) | page::Key::Footer(id) => id,
             _ => return None,
         };
-        let node = find(self.mirror.history().nodes(), id)?;
+        let node = find(self.view.mirror.history().nodes(), id)?;
 
         let to = match &node.kind {
             Kind::User(said) => return Some((id.seq.checked_sub(1)?, said.content.clone())),
@@ -226,6 +231,8 @@ impl App {
                 self.keyed(set, intents);
             }
 
+            Some(Choice::Session(session)) => self.show(&session),
+
             Some(Choice::Point {
                 to,
                 draft,
@@ -240,7 +247,7 @@ impl App {
                 self.menus.clear();
 
                 let key = self.keyed(|session, key| Up::Rewind { session, key, to }, intents);
-                self.rewinding = draft.map(|draft| (key, draft));
+                self.view.rewinding = draft.map(|draft| (key, draft));
             }
 
             // The query leaves nothing to choose.
@@ -290,6 +297,9 @@ impl App {
 
             Action::Explain => self.answer(Approval::Deny, text, intents),
 
+            // No profile is the owner's default.
+            Action::New => self.create(text.unwrap_or_default(), intents),
+
             _ => {}
         }
     }
@@ -297,7 +307,7 @@ impl App {
     /// Sends what `up` makes under the next key, and says which it was.
     fn keyed(&mut self, up: impl FnOnce(String, u64) -> Up, intents: &mut Vec<Intent>) -> u64 {
         self.key += 1;
-        intents.push(Intent::Send(up(self.session.clone(), self.key)));
+        intents.push(Intent::Send(up(self.view.session.clone(), self.key)));
 
         self.key
     }
