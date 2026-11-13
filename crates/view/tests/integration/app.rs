@@ -1,7 +1,6 @@
 //! The controller, driven the way a surface drives it: occurrences in,
 //! intents and screens out.
-mod common;
-use common::*;
+use super::common::*;
 use lh_core::{
     model::Effort,
     policy::Approval,

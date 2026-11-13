@@ -1,6 +1,5 @@
 //! Which blocks a session is, from a log written by hand.
-mod common;
-use common::*;
+use super::common::*;
 use lh_session::{
     history::Part,
     machine::{Delta, Live},

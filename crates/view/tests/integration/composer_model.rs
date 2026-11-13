@@ -1,7 +1,5 @@
 //! The old prompt's plain-edit model, with a deterministic local generator and no host state.
-#[path = "composer/common.rs"]
-mod common;
-use common::*;
+use super::common::*;
 use lh_view::composer::Composer;
 
 /// Advance a deterministic generator; no clock or random device participates.
