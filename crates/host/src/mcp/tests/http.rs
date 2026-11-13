@@ -660,3 +660,6 @@ fn a_tool_401_is_only_sign_in_and_session_headers_are_unambiguous() {
         assert_eq!(sent.lock().unwrap().len(), 1);
     }
 }
+
+#[path = "qualification.rs"]
+mod qualification;

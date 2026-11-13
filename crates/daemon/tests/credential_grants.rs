@@ -1,0 +1,80 @@
+//! No credential effects for an unoffered configured remote server.
+use lh_core::conversation::McpArguments;
+use lh_daemon::{
+    actor::{Actor, Mail, Workers},
+    open,
+    workers::Host,
+};
+use lh_host::{clock::Clock, config::Config, executor::Variables, file::Directory};
+use lh_session::machine::{Input, Job, McpCall, ToolRequest};
+use lh_testkit::{config, tempdir, write};
+use serde_json::json;
+use std::sync::Arc;
+
+#[test]
+fn profile_grant_precedes_the_first_credential_or_remote_effect() {
+    for source in [
+        json!({"credential_command":["must-not-run"]}),
+        json!({"oauth":{"issuer":"https://issuer.invalid","client_id":"registered"}}),
+    ] {
+        let root = tempdir();
+        let path = root.path().join("config.json");
+        let mut remote = json!({"url":"https://resource.invalid/rpc"});
+        remote
+            .as_object_mut()
+            .unwrap()
+            .extend(source.as_object().unwrap().clone());
+        write(
+            &path,
+            config(
+                json!({"endpoint":"https://provider.invalid","model":"m", "mcp_servers":{"private":remote}}),
+            ),
+        );
+        let mut config = Config::load(&path, None).unwrap();
+        config.shell =
+            Some(lh_core::argv::Argv::try_from(vec!["/bin/sh".into(), "-c".into()]).unwrap());
+        config.variables = Arc::new(Variables::new(vec![(
+            "XDG_STATE_HOME".into(),
+            root.path().join("state").into_os_string(),
+        )]));
+        let clock = Clock::test(None);
+        let (opening, machine) = open::configured(&config, &clock).unwrap();
+        let host = Host::new(config, root.path(), clock);
+        assert!(!root.path().join("state").exists());
+        let (mut actor, mailbox) = Actor::create(
+            &Directory::open(root.path()).unwrap(),
+            &opening,
+            machine,
+            host,
+        )
+        .unwrap();
+        let grant = actor.machine().state().grant().unwrap().clone();
+        let request = ToolRequest::Mcp(McpCall {
+            tool_call_id: "private-call".into(),
+            arguments: Arc::new(McpArguments {
+                server: "private".into(),
+                tool: None,
+                arguments: None,
+                load: None,
+                timeout: None,
+                store: None,
+            }),
+        });
+        let back = actor.handle();
+        actor.workers().run(
+            Job {
+                grant,
+                request,
+                ordinal: 0,
+                loads: vec![],
+            },
+            back,
+        );
+        let Mail::Input(Input::Ran { ran, .. }) = mailbox.recv_timeout(lh_testkit::HANG).unwrap()
+        else {
+            panic!("one terminal refusal");
+        };
+        assert!(ran.unwrap_err().contains("unknown server"));
+        assert!(!root.path().join("state").exists());
+    }
+}
