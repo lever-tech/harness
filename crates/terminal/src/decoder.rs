@@ -19,6 +19,8 @@ pub(crate) struct Decoder {
 }
 enum Step {
     Key(Key, usize),
+    /// A focus report consumes a whole sequence, never an editor key.
+    Focused(bool, usize),
     PasteStart(usize),
     Skip(usize),
     More,
@@ -63,6 +65,7 @@ impl Decoder {
             }
             let (input, used) = match step(&self.bytes, end) {
                 Step::Key(key, used) => (Some(Input::Key(key)), used),
+                Step::Focused(focused, used) => (Some(Input::Focused(focused)), used),
                 Step::PasteStart(used) => {
                     self.pasting = true;
                     (None, used)
@@ -206,6 +209,8 @@ fn csi(bytes: &[u8], end: bool) -> Step {
         return key(code);
     }
     match (last, first) {
+        (b'I', _) if text.is_empty() => Step::Focused(true, used),
+        (b'O', _) if text.is_empty() => Step::Focused(false, used),
         (b'~', Some(200)) if text == "200" => Step::PasteStart(used),
         (b'~', Some(5)) => key(Code::PageUp),
         (b'~', Some(6)) => key(Code::PageDown),
