@@ -36,3 +36,5 @@ mod attach;
 mod command;
 
 mod config_output;
+
+mod sessions;

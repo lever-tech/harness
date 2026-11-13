@@ -60,6 +60,9 @@ prompts and skills, and reports independent failures together. Neither command r
 A session keeps its model, prompts and tools until `/profile` applies a changed
 file. It keeps its shell; only `/shell` changes that.
 
+A command's `--session` accepts an id or any unique beginning with the same
+number of `/` parts. An exact id wins over longer ids that begin alike.
+
 ## Fields
 
 These tables are the same closed field lists used by the reader. `[X...]` is a

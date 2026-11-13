@@ -752,3 +752,5 @@ fn an_unknown_session_on_a_pty_fails_before_changing_terminal_modes() {
     owner.stop(libc::SIGTERM);
     assert!(provider.finish().is_empty());
 }
+
+include!("sessions_tty.rs");

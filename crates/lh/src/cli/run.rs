@@ -86,7 +86,7 @@ pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8
             }
             session
         }
-        id => id.to_owned(),
+        id => super::resolve::session(&mut connection, id)?,
     };
 
     connection.send(&Up::Subscribe {
