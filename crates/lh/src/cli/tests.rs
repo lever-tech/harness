@@ -187,6 +187,7 @@ fn usage_lines_are_the_grammar() {
         groups(SPECS[1].1),
         [
             (false, one("config", true)),
+            (false, one("state-dir", true)),
             (true, one("session", true)),
             (true, vec![("prompt", true), ("prompt-file", true)]),
             (false, one("profile", true)),
