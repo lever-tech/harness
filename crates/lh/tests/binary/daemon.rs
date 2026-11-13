@@ -452,13 +452,31 @@ fn simultaneous_autostart_has_one_owner_and_two_live_connections() {
 
 #[test]
 fn a_client_that_never_reads_cannot_delay_another_turn() {
+    use lh_core::conversation::PROMPT_LIMIT;
     use lh_daemon::socket::Client;
     use lh_session::protocol::VERSION;
+
     let root = tempdir();
-    let provider = Peer::start(vec![response(&chat(None))]);
+    let provider = Peer::start(vec![response(&chat(None)), response(&chat(None))]);
     settings(root.path(), &provider);
     let (mut owner, mut connection) = Owner::start(root.path());
     let session = create(&mut connection, true, false);
+    connection
+        .send(&Up::Prompt {
+            session: session.clone(),
+            key: 1,
+            text: "x".repeat(PROMPT_LIMIT),
+        })
+        .unwrap();
+    assert_eq!(done(&connection, &mut Mirror::new(4)), Outcome::Completed);
+
+    let directory = Directory::open(&owner.state.join("sessions").join(&session)).unwrap();
+    let records = lh_daemon::log::read(&directory).unwrap();
+    let from = records
+        .iter()
+        .position(|record| matches!(record, Record::Input(_)))
+        .unwrap() as u64;
+    let other = create(&mut connection, true, false);
     let mut blocked = Client::connect(&owner.state.join("daemon.sock"), HANG).unwrap();
     blocked
         .send(&Up::Hello {
@@ -466,14 +484,16 @@ fn a_client_that_never_reads_cannot_delay_another_turn() {
             client: "1111111111111111".into(),
         })
         .unwrap();
-    // The peer never receives its Hello or any of these replies. Its bounded
-    // writer must disconnect it rather than waiting in a registry callback.
-    for _ in 0..128 {
+
+    // Never read Hello or any page. Each page includes the maximum-size
+    // prompt, so the offered backlog exceeds the byte bound, not merely the
+    // old message count. A stalled writer must not hold up another actor.
+    for _ in 0..(2 * lh_daemon::socket::LINE_LIMIT / PROMPT_LIMIT + 16) {
         if blocked
             .send(&Up::Read {
                 tag: 8,
                 session: session.clone(),
-                from: 0,
+                from,
                 limit: PAGE_RECORDS,
             })
             .is_err()
@@ -481,12 +501,12 @@ fn a_client_that_never_reads_cannot_delay_another_turn() {
             break;
         }
     }
-    prompt(&mut connection, &session, 1);
+    prompt(&mut connection, &other, 1);
     assert_eq!(done(&connection, &mut Mirror::new(4)), Outcome::Completed);
     drop(blocked);
     drop(connection);
     owner.stop(libc::SIGTERM);
-    assert_eq!(provider.finish().len(), 1);
+    assert_eq!(provider.finish().len(), 2);
 }
 
 #[test]

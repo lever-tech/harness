@@ -499,13 +499,7 @@ fn attach_approval_allow_then_later_return_and_deny() {
     assert_eq!(provider.finish().len(), 4);
 }
 
-// Observed before releasing the provider: CSI 22;1H followed by
-// "the connection to lh is gone: any key leaves, and `lh` attaches again".
-// The early y then exited the client (output ended in CSI ?1049l), rather
-// than entering the draft. No approval response had yet left the provider.
-// Keep the real scenario intact; do not throttle the daemon's normal message burst.
 #[test]
-#[ignore = "normal prompt burst disconnects attach before gated approval; screen says the connection to lh is gone"]
 fn attach_pre_question_key_cannot_grant_approval() {
     let (started, arrived) = mpsc::channel();
     let (release, waiting) = mpsc::channel();
