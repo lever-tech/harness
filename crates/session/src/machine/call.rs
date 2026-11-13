@@ -14,12 +14,13 @@ use crate::{
     record::{Outcome, Record},
 };
 use lh_core::{
-    conversation::{Call, Message, Skip, ToolResult, mounted},
+    conversation::{Call, Message, PROMPT_LIMIT, Skip, ToolResult, mounted},
     error::{Error, Result},
     grant::Gate,
     policy::{self, Action, Approval},
     record::PolicyRecord,
     status::Phase,
+    text,
     value::{LOADED_LIMIT, LOADS_LIMIT, Load, Ref, valid_loads},
 };
 use std::collections::BTreeSet;
@@ -68,7 +69,8 @@ struct Decided {
     rule: Option<u32>,
     why: Option<String>,
     approval: Option<Approval>,
-    /// A program's reason for a deny, which the model reads.
+    /// A program's reason for a deny, or the user's words with a decline:
+    /// the model reads it.
     reason: Option<String>,
 }
 
@@ -419,9 +421,22 @@ impl Machine {
         self.decide(reply, now)
     }
 
-    pub(super) fn answer(&mut self, call: &str, approval: Approval, now: Now) -> Result<()> {
+    pub(super) fn answer(
+        &mut self,
+        call: &str,
+        approval: Approval,
+        note: Option<String>,
+        now: Now,
+    ) -> Result<()> {
         match std::mem::replace(&mut self.stage, Stage::Idle) {
-            Stage::Approval(reply) if reply.current() == call => {
+            Stage::Approval(mut reply) if reply.current() == call => {
+                // Words with a decline are for the model, as a prompt's
+                // are, and within a prompt's bounds.
+                if approval == Approval::Deny {
+                    let note = note.filter(|note| text::valid(note, PROMPT_LIMIT));
+                    reply.planned().decided.reason = note;
+                }
+
                 self.answered(reply, approval, now)
             }
             other => {
@@ -592,7 +607,8 @@ fn invalid(id: String, why: &str) -> Message {
 }
 
 /// A call that did not run. What the model reads says why, and what to do
-/// about it; a deny may carry its program's reason.
+/// about it; a deny may carry its program's reason. A user who declined in
+/// words has said what to do.
 pub(super) fn skipped(id: String, reason: Skip, why: Option<String>) -> Message {
     let mut result = ToolResult::skipped(reason);
     result.error = why;
@@ -602,6 +618,7 @@ pub(super) fn skipped(id: String, reason: Skip, why: Option<String>) -> Message 
             "the user's policy forbids this call: do not work around it; \
              tell the user if the task needs it"
         }
+        Skip::Declined if result.error.is_some() => "",
         Skip::Declined => "do not run it another way without asking the user",
         Skip::NotRun => "the turn stopped before this call ran",
         _ => "",

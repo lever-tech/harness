@@ -585,6 +585,7 @@ fn mcp_and_agent_share_approval_program_and_stop_paths() {
         session.feed(Input::Answer {
             call: "one".into(),
             approval: Approval::AllowOnce,
+            note: None,
         });
         assert!(session.runs("one"));
         session.feed(Input::Stop);

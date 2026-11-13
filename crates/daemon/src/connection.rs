@@ -6,7 +6,7 @@ use crate::{
 };
 use lh_core::record::InputOrigin;
 use lh_session::{
-    machine::Input,
+    machine::{Input, settings::SettingsChange},
     protocol::{Down, Event, Up, VERSION},
 };
 use std::{
@@ -218,13 +218,47 @@ impl Connection {
                 session,
                 call,
                 approval,
-            } => self.input(session, Input::Answer { call, approval }),
+                note,
+            } => self.input(
+                session,
+                Input::Answer {
+                    call,
+                    approval,
+                    note,
+                },
+            ),
+            Up::Rewind { session, key, to } => {
+                self.input(session, Input::Rewind { client, key, to });
+            }
+            Up::Set {
+                session,
+                key,
+                name,
+                effort,
+            } => {
+                let change = SettingsChange {
+                    name: name.map(|name| Some(name).filter(|name| !name.is_empty())),
+                    effort: effort.map(Some),
+                    ..SettingsChange::default()
+                };
+                let change = Box::new(change);
+
+                self.input(
+                    session,
+                    Input::Settings {
+                        client,
+                        key,
+                        change,
+                    },
+                );
+            }
             Up::Seen { session, seq } => self.post(Post::Seen { id: session, seq }),
         }
     }
 
     fn input(&self, id: String, input: Input) {
-        if !matches!(input, Input::Prompt { .. } | Input::Compact { .. }) {
+        // Only a keyed input has a sender to tell of a refusal.
+        if input.sender().is_none() {
             self.mail(id, Mail::Input(input));
             return;
         }

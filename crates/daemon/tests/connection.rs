@@ -1,4 +1,4 @@
-use lh_core::{policy::Approval, record::InputOrigin, time::Moment};
+use lh_core::{model::Effort, policy::Approval, record::InputOrigin, time::Moment};
 use lh_daemon::{
     actor::{Mail, Sink},
     connection::{Connection, PAGE_RECORDS, SUBSCRIPTIONS},
@@ -230,6 +230,24 @@ fn every_input_and_seen_goes_by_session_to_the_registry() {
         session: session.clone(),
         call: "call".into(),
         approval: Approval::Deny,
+        note: Some("not this".into()),
+    });
+    stage.take(Up::Rewind {
+        session: session.clone(),
+        key: 9,
+        to: 4,
+    });
+    stage.take(Up::Set {
+        session: session.clone(),
+        key: 10,
+        name: Some(String::new()),
+        effort: Some(Effort::High),
+    });
+    stage.take(Up::Set {
+        session: session.clone(),
+        key: 11,
+        name: Some("review".into()),
+        effort: None,
     });
     let inputs: Vec<_> = stage.registry.host().mail[&session]
         .try_iter()
@@ -246,9 +264,32 @@ fn every_input_and_seen_goes_by_session_to_the_registry() {
     );
     assert!(matches!(&inputs[2], Input::Withdraw { inputs } if inputs == &[7]));
     assert!(matches!(&inputs[3], Input::Stop));
-    assert!(
-        matches!(&inputs[4], Input::Answer { call, approval: Approval::Deny } if call == "call")
-    );
+    assert!(matches!(
+        &inputs[4],
+        Input::Answer { call, approval: Approval::Deny, note: Some(note) }
+            if call == "call" && note == "not this"
+    ));
+    assert!(matches!(&inputs[5], Input::Rewind { client, key: 9, to: 4 } if client == CLIENT));
+
+    // An empty name clears it; what is absent stays.
+    let changes = [
+        (10, Some(None), Some(Some(Effort::High))),
+        (11, Some(Some("review")), None),
+    ];
+    for (input, (wanted, name, effort)) in inputs[6..].iter().zip(changes) {
+        let Input::Settings {
+            client,
+            key,
+            change,
+        } = input
+        else {
+            panic!("a change of settings");
+        };
+        assert_eq!((client.as_str(), *key), (CLIENT, wanted));
+        assert_eq!(change.name.as_ref().map(Option::as_deref), name);
+        assert_eq!(change.effort, effort);
+    }
+    assert_eq!(inputs.len(), 8);
     stage.connection.take(Up::Seen {
         session: session.clone(),
         seq: 17,

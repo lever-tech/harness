@@ -1,6 +1,7 @@
 //! What goes over a connection reads back as it was sent, in a form that
 //! is written down here so that it does not change by accident.
 use lh_core::{
+    model::Effort,
     policy::Approval,
     status::{Phase, Status},
     usage::UsageTotal,
@@ -63,6 +64,7 @@ fn every_message_up_reads_back_as_it_was() {
             session: session(),
             call: "call-1".into(),
             approval: Approval::AllowOnce,
+            note: None,
         },
         Up::Compact {
             session: session(),
@@ -72,6 +74,17 @@ fn every_message_up_reads_back_as_it_was() {
         Up::Seen {
             session: session(),
             seq: 77,
+        },
+        Up::Rewind {
+            session: session(),
+            key: 8,
+            to: 40,
+        },
+        Up::Set {
+            session: session(),
+            key: 9,
+            name: Some(String::new()),
+            effort: Some(Effort::Default),
         },
     ];
 
@@ -88,8 +101,22 @@ fn every_message_up_reads_back_as_it_was() {
     assert_eq!(
         to_value(&ups[9]).unwrap(),
         json!({"type": "answer", "session": "abcd1234/review", "call": "call-1",
-               "approval": "allow_once"})
+               "approval": "allow_once", "note": null})
     );
+    assert_eq!(
+        to_value(&ups[13]).unwrap(),
+        json!({"type": "set", "session": "abcd1234/review", "key": 9, "name": "",
+               "effort": "default"})
+    );
+
+    // What a client leaves out is absent.
+    let brief = [
+        json!({"type": "answer", "session": "a", "call": "c", "approval": "deny"}),
+        json!({"type": "set", "session": "a", "key": 1, "effort": "high"}),
+    ];
+    for up in brief {
+        assert!(from_value::<Up>(up).is_ok());
+    }
 
     let more = json!({"type": "stop", "session": "a", "force": true});
     assert!(from_value::<Up>(more).is_err());

@@ -17,12 +17,13 @@
 mod call;
 mod compact;
 mod request;
+mod rewind;
 pub mod settings;
 mod tools;
 
 use crate::{
     fold::State,
-    record::{Accepted, Done, Outcome, Record},
+    record::{Accepted, Done, Outcome, Record, Seq},
     retry::Budget,
 };
 use lh_core::{
@@ -102,12 +103,20 @@ pub enum Input {
     /// No agent this session started runs, and none ended a turn it was
     /// not told of: the answer to the `Rest` of the same key.
     Rested { key: u64 },
+    /// Go back to the context as it was after record `to`, in a session
+    /// that is idle.
+    Rewind { client: String, key: u64, to: Seq },
     /// A sender takes queued prompts back.
     Withdraw { inputs: Vec<u64> },
     /// The user stops the turn.
     Stop,
-    /// The user's answer about the call the machine asked of.
-    Answer { call: String, approval: Approval },
+    /// The user's answer about the call the machine asked of. With a
+    /// decline, `note` is what the user tells the model instead.
+    Answer {
+        call: String,
+        approval: Approval,
+        note: Option<String>,
+    },
 
     /// More of a reply arrived.
     Delta { request: u64, delta: Delta },
@@ -134,6 +143,20 @@ pub enum Input {
     },
     /// The deadline passed.
     Tick,
+}
+
+impl Input {
+    /// Who sent it and under which key, for an input whose sender hears of
+    /// a refusal.
+    pub fn sender(&self) -> Option<(&str, u64)> {
+        match self {
+            Self::Settings { client, key, .. }
+            | Self::Compact { client, key, .. }
+            | Self::Prompt { client, key, .. }
+            | Self::Rewind { client, key, .. } => Some((client, *key)),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -457,7 +480,12 @@ impl Machine {
             Input::Rested { key } => self.rested(key, now),
             Input::Withdraw { inputs } => self.withdraw(inputs),
             Input::Stop => self.stop(now),
-            Input::Answer { call, approval } => self.answer(&call, approval, now),
+            Input::Rewind { client, key, to } => self.rewind(client, key, to),
+            Input::Answer {
+                call,
+                approval,
+                note,
+            } => self.answer(&call, approval, note, now),
             Input::Delta { request, delta } => self.delta(request, delta, now),
             Input::Replied { request, exchange } => self.replied(request, *exchange, now),
             Input::Frozen { call, frozen } => self.frozen(&call, frozen, now),

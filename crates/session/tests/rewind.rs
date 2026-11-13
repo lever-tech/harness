@@ -1,0 +1,150 @@
+//! Going back to an earlier context, and forward again.
+mod common;
+use common::*;
+use lh_core::conversation::Status;
+use lh_session::{
+    fold::State,
+    machine::{Effect, Input},
+    record::{Record, Seq},
+};
+
+const KEY: u64 = 90;
+
+fn rewind(session: &mut Session, to: Seq) {
+    session.feed(Input::Rewind {
+        client: CLIENT.into(),
+        key: KEY,
+        to,
+    });
+}
+
+/// The number of the record that holds this text, or this call's result.
+fn at(session: &Session, wanted: &str) -> Seq {
+    let found = session.log.iter().position(|record| match record {
+        Record::Message { message, .. } => {
+            message.content.as_deref() == Some(wanted)
+                || message.tool_call_id.as_deref() == Some(wanted)
+        }
+        _ => false,
+    });
+
+    found.expect("the log holds it") as Seq
+}
+
+fn context(session: &Session) -> Vec<&str> {
+    let slots = session.machine.state().context().iter();
+
+    slots
+        .map(|slot| slot.message.content.as_deref().unwrap_or_default())
+        .collect()
+}
+
+/// The refusal by name, with nothing written since `records`.
+fn refused(session: &mut Session, name: &str, records: usize) {
+    let mut refusals = Vec::new();
+
+    session.effects.retain(|effect| match effect {
+        Effect::Refused { client, key, error } => {
+            refusals.push((client.clone(), *key, error.name()));
+            false
+        }
+        _ => true,
+    });
+
+    assert_eq!(refusals, [(CLIENT.to_owned(), KEY, name)]);
+    assert_eq!(session.log.len(), records);
+}
+
+fn talked() -> Session {
+    let mut session = Session::new(auto());
+
+    session.prompt("one");
+    session.reply(answer("first"));
+    session.prompt("two");
+    session.reply(answer("second"));
+
+    session
+}
+
+#[test]
+fn a_rewind_restores_an_earlier_context_and_a_later_one_goes_forward_again() {
+    let mut session = talked();
+    let (first, second) = (at(&session, "first"), at(&session, "second"));
+
+    rewind(&mut session, first);
+
+    assert!(matches!(session.log.last(), Some(Record::Rewind { to }) if *to == first));
+    assert!(matches!(session.effects.last(), Some(Effect::Sync)));
+    assert_eq!(context(&session), ["one", "first"]);
+
+    // The next prompt goes on from there, and the log still replays.
+    session.prompt("three");
+    let (request, body) = session.request_body();
+    let sent: Vec<_> = (body.messages.iter())
+        .map(|message| message.content.as_deref().unwrap())
+        .collect();
+    assert_eq!(sent, ["one", "first", "three"]);
+
+    session.feed(Input::Replied {
+        request,
+        exchange: Box::new(answer("third")),
+    });
+    assert!(State::replay(&session.log).is_ok());
+
+    // What was left behind is still in the log: a rewind returns to it.
+    rewind(&mut session, second);
+    assert_eq!(context(&session), ["one", "first", "two", "second"]);
+
+    // The beginning is a point too.
+    rewind(&mut session, 0);
+    assert!(context(&session).is_empty());
+    assert!(State::replay(&session.log).is_ok());
+}
+
+#[test]
+fn a_point_inside_a_batch_of_calls_is_the_start_of_its_batch() {
+    let mut session = Session::new(auto());
+
+    session.prompt("go");
+    session.reply(calls(&[("a", "one"), ("b", "two")]));
+    session.ran("a", Status::Exited);
+    session.ran("b", Status::Exited);
+    session.reply(answer("done"));
+
+    let (prompt, inside) = (at(&session, "go"), at(&session, "a"));
+    rewind(&mut session, inside);
+
+    let Some(Record::Rewind { to }) = session.log.last() else {
+        panic!("it went back");
+    };
+    assert!((prompt..inside).contains(to));
+    assert_eq!(context(&session), ["go"]);
+}
+
+#[test]
+fn a_rewind_that_cannot_be_or_changes_nothing_is_refused_and_writes_nothing() {
+    let mut session = talked();
+    let records = session.log.len();
+    let (first, last) = (at(&session, "first"), records as Seq - 1);
+
+    // Past the log, and the context in force.
+    for to in [last + 1, Seq::MAX, last, at(&session, "second")] {
+        rewind(&mut session, to);
+        refused(&mut session, "NothingToRewind", records);
+    }
+
+    // A session at work is not rewound under its turn.
+    session.prompt("three");
+    let records = session.log.len();
+    rewind(&mut session, first);
+    refused(&mut session, "SessionBusy", records);
+
+    session.reply(answer("third"));
+    rewind(&mut session, first);
+    assert_eq!(context(&session), ["one", "first"]);
+
+    // There already.
+    let records = session.log.len();
+    rewind(&mut session, first);
+    refused(&mut session, "NothingToRewind", records);
+}

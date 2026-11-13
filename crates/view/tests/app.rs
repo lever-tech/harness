@@ -210,6 +210,7 @@ fn a_new_question_takes_the_keys_and_none_typed_before_it() {
             session: "root".into(),
             call: call.into(),
             approval,
+            note: None,
         })]
     };
     assert_eq!(

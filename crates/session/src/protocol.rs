@@ -86,11 +86,32 @@ pub enum Up {
     Stop {
         session: String,
     },
-    /// The answer to the question about `call`.
+    /// The answer to the question about `call`. With a decline, `note` is
+    /// what the user tells the model instead: it reads the words in the
+    /// call's result.
     Answer {
         session: String,
         call: String,
         approval: Approval,
+        note: Option<String>,
+    },
+    /// Go back to the context as it was after record `to`; a point inside
+    /// a batch of calls is the start of its batch. The history keeps what
+    /// came after, and a later rewind can return to it. `Refused` answers
+    /// a session at work, and a point that changes nothing.
+    Rewind {
+        session: String,
+        key: u64,
+        to: Seq,
+    },
+    /// Change the session's name or its effort; what is absent stays. An
+    /// empty name clears it, and the effort `default` leaves the choice to
+    /// the provider. During a turn the change waits for its end.
+    Set {
+        session: String,
+        key: u64,
+        name: Option<String>,
+        effort: Option<Effort>,
     },
     /// Summarize the context now.
     Compact {
