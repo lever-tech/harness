@@ -536,3 +536,35 @@ fn a_row_says_what_its_session_asks_about_runs_ran_into_or_said() {
     let screen = text(&mut app);
     assert!(screen.contains("runs") && !screen.contains("asks you"));
 }
+
+#[test]
+fn only_the_sessions_left_last_are_followed_and_the_others_keep_their_draft() {
+    let mut app = following();
+    let ids: Vec<String> = (0..20).map(|n| format!("s{n:02}")).collect();
+    let mut briefs = vec![brief("root", 0)];
+    briefs.extend(ids.iter().map(|id| brief(id, 0)));
+    known(&mut app, briefs, 0);
+
+    kind(&mut app, "left in the first");
+
+    let mut asked = Vec::new();
+    for id in &ids {
+        asked.extend(choose(&mut app, id));
+        app.handle(head_of(id, 0), 0);
+    }
+
+    // Twenty were left; the four left first are let go, in that order.
+    let left: Vec<&Intent> = asked
+        .iter()
+        .filter(|intent| matches!(intent, Intent::Send(Up::Leave { .. })))
+        .collect();
+    let leave = |id: &str| Intent::Send(Up::Leave { session: id.into() });
+    assert_eq!(
+        left,
+        [&leave("root"), &leave("s00"), &leave("s01"), &leave("s02")]
+    );
+
+    // Coming back follows it anew, and the draft is as it was left.
+    assert_eq!(choose(&mut app, "root"), [leave("s03"), subscribe("root")]);
+    assert!(text(&mut app).contains("left in the first"));
+}

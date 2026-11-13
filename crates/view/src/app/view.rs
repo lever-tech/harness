@@ -49,6 +49,11 @@ pub(super) struct View {
     pub(super) status_ms: u64,
     /// The last end of a turn this client said was looked at.
     pub(super) seen: Option<Seq>,
+    /// When the person last left it, as the app counts its leavings.
+    pub(super) left: u64,
+    /// It was left long ago and is not followed until it is shown again:
+    /// the owner serves only so many sessions to one client.
+    resting: bool,
 }
 
 impl View {
@@ -70,6 +75,8 @@ impl View {
             sent: None,
             status_ms: 0,
             seen: None,
+            left: 0,
+            resting: false,
         }
     }
 
@@ -159,6 +166,20 @@ impl View {
         self.answered = None;
     }
 
+    /// Whether the owner is asked about the session at all.
+    pub(super) fn followed(&self) -> bool {
+        !self.resting
+    }
+
+    /// Stops following the session, or follows it again. What the person
+    /// left here stays: the draft, the place, what is open.
+    pub(super) fn rest(&mut self, resting: bool) {
+        if resting {
+            self.lose();
+        }
+        self.resting = resting;
+    }
+
     /// Whether the mirror is told what happens in the session: not before
     /// its subscription begins, nor after a record was missed.
     pub(super) fn follows(&self) -> bool {
@@ -186,6 +207,10 @@ impl View {
     /// Asks the owner for what the mirror lacks, one request at a time,
     /// under the next of the client's tags.
     pub(super) fn want(&mut self, tag: &mut u64, intents: &mut Vec<Intent>) {
+        if self.resting {
+            return;
+        }
+
         match self.mirror.want(self.further) {
             Some(Want::Subscribe) if !self.subscribing => {
                 self.subscribing = true;

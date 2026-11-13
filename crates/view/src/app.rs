@@ -125,6 +125,9 @@ pub struct App {
     before: Option<String>,
     /// The session on screen was put away: it is left for good.
     orphan: bool,
+    /// How many times a session was left for another: the order in which
+    /// those not on screen were left.
+    leavings: u64,
     /// Every session the owner has, by id.
     briefs: BTreeMap<String, Brief>,
     origin: Origin,
@@ -186,6 +189,7 @@ impl App {
             hidden: BTreeMap::new(),
             before: None,
             orphan: false,
+            leavings: 0,
             briefs: BTreeMap::new(),
             origin,
             client,
@@ -509,10 +513,12 @@ impl App {
         match down {
             Down::Event { session, event } => {
                 let shown = session == self.view.session;
+                // What was on its way to a session no longer followed is
+                // not taken: it is read anew when the session is shown.
                 let view = match self.hidden.get_mut(&session) {
                     _ if shown => &mut self.view,
-                    Some(view) => view,
-                    None => return,
+                    Some(view) if view.followed() => view,
+                    _ => return,
                 };
                 let told = view.event(event, &self.client, now_ms);
 
@@ -604,6 +610,7 @@ impl App {
         if self.lost.is_some() {
             return;
         }
+        self.rest(intents);
 
         for view in std::iter::once(&mut self.view).chain(self.hidden.values_mut()) {
             view.want(&mut self.tag, intents);
