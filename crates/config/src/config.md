@@ -209,8 +209,70 @@ metadata; configuration views redact their values. HTTPS is required except for
 literal loopback HTTP, unless `allow_http: true` explicitly permits plaintext.
 Headers cannot override framing or protocol fields. HTTP never follows redirects,
 reconnects a stream, or replays a dispatched call. A lost response means the remote
-outcome is unknown. A 401 says `sign in`; OAuth and login are not implemented yet.
+outcome is unknown. A 401 says `sign in`; it never opens a browser or replays the request.
 Remote servers run through the daemon or `lh mcp tools`, not the legacy runtime.
+
+### MCP credentials
+
+Choose at most one of static `headers.Authorization`, `credential_command` or
+`oauth`. Other static headers, such as tenant metadata, accompany the configured
+resource's requests but are never forwarded to discovered metadata/token URLs.
+Configuration views redact header values and credential-command argv; they are
+not credential backups. Config loading and dormant profiles run nothing.
+
+```yaml
+mcp_servers:
+  vault:
+    url: https://mcp.example/rpc
+    credential_command: [my-vault, read, mcp-token]
+  account:
+    url: https://mcp.example/rpc
+    oauth:
+      issuer: https://identity.example/tenant
+      client_id: your-registered-public-client
+      scopes: [tools]
+      callback_port: 3210
+```
+
+`credential_command` is argv, not an implicit shell command. It runs in the
+config's directory with the host's complete supplied environment. An executable
+path containing `/` resolves against the file declaring it, including an include.
+Stdout is a
+trimmed bearer token, at most 8 KiB, and stderr is discarded. The command and its
+process group share the operation deadline/cancellation. Exit 5 means `sign in`;
+other failures never expose the command's output. A token is cached until refused.
+A command that explicitly invokes an interpreter owns that interpreter's startup.
+Vault login/logout remains the vault's own operation; lh never invents one.
+
+```text
+lh mcp login --profile NAME account
+lh mcp logout --profile NAME account
+```
+
+Both commands require the selected profile to offer the server. Login writes the
+authorization URL only to the person's controlling terminal (`/dev/tty`), not
+captured stdout, and never starts a browser child. Open it yourself. On SSH, forward
+the chosen callback port from browser localhost to the same port on the host,
+for example `ssh -L 3210:127.0.0.1:3210 HOST`. An omitted/zero `callback_port` selects
+an ephemeral port; a fixed one must match the public client's registration.
+
+OAuth pins the configured HTTPS issuer and exact resource, discovers protected
+resource and AS/OIDC metadata, and uses authorization code + S256 PKCE and refresh.
+Omit `client_id` only if that issuer permits public dynamic registration. There is
+no client secret, CIMD, device flow, Keychain or installed helper. Each server's
+record is `$XDG_STATE_HOME/lh/mcp/credentials/NAME.json`, by default
+`~/.local/state/lh/mcp/credentials/NAME.json`, mode 0600 under a checked 0700 parent.
+Writes are atomic and synced; a per-server lock serializes refresh. Refresh first
+persists a login-required tombstone, then performs one exchange and saves before
+using its answer. Failed/ambiguous refresh does not reuse the spent token. Logout
+writes a tombstone and supersedes pending login rather than reviving old tokens.
+
+Credentials remain pinned across discovery/catalog/dispatch; a change ends the
+operation before any further MCP request. Start a new explicit operation to use
+the refreshed identity. Secret inspection withholds a response on credential/session
+echoes, including escaped strings, without repairing or rewriting result members.
+Plaintext remote access remains an explicit user risk even when OAuth endpoints
+are HTTPS. Sign-in grants no authority to a profile or tool it did not already have.
 
 A tool pattern is a tool name of 1 to 128 of `A-Z a-z 0-9 _ . -`, or a start
 ending in `*`.

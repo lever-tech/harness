@@ -4,6 +4,7 @@ mod catalog;
 mod credentials;
 mod describe;
 mod dialect;
+mod guard;
 mod http;
 mod oauth;
 pub mod raw;

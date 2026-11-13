@@ -12,6 +12,7 @@ pub(super) struct Http {
     version: String,
     session: Option<String>,
     credentials: Box<dyn Credentials>,
+    pinned: Option<Vec<(String, String)>>,
     routing: BTreeMap<String, Result<Vec<routing::Annotation>, Failure>>,
     incoming: VecDeque<Vec<u8>>,
     routing_bytes: usize,
@@ -56,6 +57,7 @@ impl Http {
             .into(),
             session: None,
             credentials: Box::new(credentials),
+            pinned: None,
             routing: BTreeMap::new(),
             incoming: VecDeque::new(),
             routing_bytes: 0,
@@ -109,11 +111,12 @@ impl Http {
         until: Until<'_>,
     ) -> Result<Vec<(String, String)>, Failure> {
         let mut headers = self.credentials.headers(until)?;
-        let static_headers = headers.iter().cloned().collect();
-        mcp_headers(&static_headers).map_err(|_| protocol("invalid credential headers"))?;
-        // A custom implementation must not hide case-folded or exact duplicates.
-        if headers.len() != static_headers.len() {
-            return Err(protocol("duplicate credential headers"));
+        credential_headers(&headers)?;
+        if self.pinned.as_ref().is_some_and(|held| held != &headers) {
+            return Err(protocol("credentials changed; start a new operation"));
+        }
+        if self.pinned.is_none() {
+            self.pinned = Some(headers.clone());
         }
         if method == "tools/call" {
             let name = message["params"]["name"]
@@ -148,6 +151,9 @@ impl Http {
         }
         if let Some(session) = &self.session {
             headers.push(("mcp-session-id".into(), session.clone()));
+        }
+        if headers.len() > 59 {
+            return Err(protocol("request header count limit"));
         }
         if headers
             .iter()
@@ -238,7 +244,7 @@ impl Http {
         if let Some(stop) = stopped(self.client.clock(), until) {
             return Err(stop);
         }
-        if !self.publish(request, bytes)? {
+        if !self.publish(request, bytes, until)? {
             return Err(protocol("JSON response was only a notification"));
         }
         Ok(())
@@ -273,7 +279,7 @@ impl Http {
             if let Some(stop) = stopped(self.client.clock(), until) {
                 return Err(stop);
             }
-            if self.publish(request, event.data)? {
+            if self.publish(request, event.data, until)? {
                 return Ok(());
             }
         }
@@ -282,9 +288,34 @@ impl Http {
         ))
     }
 
-    fn publish(&mut self, request: &Value, bytes: Vec<u8>) -> Result<bool, Failure> {
+    fn publish(
+        &mut self,
+        request: &Value,
+        bytes: Vec<u8>,
+        until: Until<'_>,
+    ) -> Result<bool, Failure> {
         let message: Value =
             serde_json::from_slice(&bytes).map_err(|_| protocol("invalid JSON response"))?;
+        let secrets = self.pinned.iter().flatten().filter_map(|(name, value)| {
+            if value.is_empty() {
+                return None;
+            }
+            let value = if name.eq_ignore_ascii_case("authorization") {
+                value
+                    .split_once(' ')
+                    .map_or(value.as_str(), |(_, token)| token)
+            } else {
+                value.as_str()
+            };
+            Some(Some(value))
+        });
+        let mut secrets: Vec<_> = secrets.collect();
+        secrets.push(self.session.as_deref());
+        guard::check(&bytes, &message, &secrets, self.client.clock(), until).map_err(|error| match error.name() {
+            Error::CANCELLED => Failure::Cancelled,
+            "RequestTimeout" => Failure::Timeout,
+            _ => protocol("response withheld because it contains a credential or passed inspection limits"),
+        })?;
         let object = message
             .as_object()
             .ok_or_else(|| protocol("invalid response envelope"))?;
@@ -367,8 +398,11 @@ impl Http {
 
 impl Transport for Http {
     fn send(&mut self, bytes: &[u8], until: Until<'_>) -> Result<(), Failure> {
-        self.exchange(bytes, until)
-            .inspect_err(|_| self.incoming.clear())
+        let result = self.exchange(bytes, until);
+        if result.is_err() {
+            self.close();
+        }
+        result
     }
 
     fn receive(&mut self, until: Until<'_>) -> Result<Vec<u8>, Failure> {
@@ -384,6 +418,7 @@ impl Transport for Http {
     fn close(&mut self) {
         self.closed = true;
         self.incoming.clear();
+        self.client.close();
     }
 }
 
@@ -431,6 +466,29 @@ impl Http {
         self.accept(&message, reply, &mut response, until)
             .map_err(|error| after_dispatch(error, &message))
     }
+}
+
+/// Static metadata may occupy 32 fields, plus the acquired bearer credential.
+fn credential_headers(headers: &[(String, String)]) -> Result<(), Failure> {
+    let mut fields: BTreeMap<_, _> = headers.iter().cloned().collect();
+    if fields.len() != headers.len() {
+        return Err(protocol("duplicate credential headers"));
+    }
+    let auth: Vec<_> = fields
+        .keys()
+        .filter(|n| n.eq_ignore_ascii_case("authorization"))
+        .cloned()
+        .collect();
+    if auth.len() > 1 {
+        return Err(protocol("duplicate credential headers"));
+    }
+    if let Some(name) = auth.first() {
+        let value = fields.remove(name).expect("present");
+        if value.len() > 8199 || !value.bytes().all(|b| (32..127).contains(&b)) {
+            return Err(protocol("invalid credential headers"));
+        }
+    }
+    mcp_headers(&fields).map_err(|_| protocol("invalid credential headers"))
 }
 
 fn before_dispatch(error: Error) -> Failure {

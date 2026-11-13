@@ -663,7 +663,11 @@ impl Layer {
                 .try_for_each(at("tool_descriptions"))?;
         }
         for server in self.mcp_servers.iter_mut().flat_map(BTreeMap::values_mut) {
-            let McpTransport::Stdio(command) = &mut server.transport else {
+            let command = match &mut server.transport {
+                McpTransport::Stdio(command) => Some(command),
+                McpTransport::Http(remote) => remote.credential_command.as_mut(),
+            };
+            let Some(command) = command else {
                 continue;
             };
             let program = &mut command.program;

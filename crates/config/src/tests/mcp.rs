@@ -86,3 +86,22 @@ fn remote_credentials_choose_exactly_one_auth_source_and_pin_https_issuers() {
         assert!(serde_json::from_value::<McpServer>(value).is_err());
     }
 }
+
+#[test]
+fn credential_executable_paths_keep_the_declaring_files_base() {
+    for (program, expected) in [("./vault", "/included/vault"), ("vault", "vault")] {
+        let mut layer: Layer = serde_json::from_value(json!({"mcp_servers":{"remote":{
+            "url":"https://mcp.invalid/rpc", "credential_command":[program,"read"]
+        }}}))
+        .unwrap();
+        layer.resolve(std::path::Path::new("/included")).unwrap();
+        let McpTransport::Http(remote) = &layer.mcp_servers.as_ref().unwrap()["remote"].transport
+        else {
+            panic!("remote");
+        };
+        assert_eq!(
+            remote.credential_command.as_ref().unwrap().program,
+            std::path::Path::new(expected)
+        );
+    }
+}

@@ -60,11 +60,12 @@ struct Job<K> {
 impl Host {
     /// Binds effects to immutable resolved configuration and a session directory.
     pub fn new(config: Config, directory: &Path, clock: Clock) -> Self {
+        let servers = Servers::configured(clock.clone(), &config);
         Self {
             settings: Arc::new(Settings {
                 config,
                 directory: directory.into(),
-                servers: Servers::new(clock.clone()),
+                servers,
                 clock,
             }),
             request: None,

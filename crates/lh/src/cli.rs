@@ -3,6 +3,7 @@ mod attach;
 mod control;
 mod daemon;
 mod help;
+mod mcp;
 mod run;
 mod scripted;
 mod setup;
@@ -25,7 +26,6 @@ use lh_host::{
     config::{self, Config, Paths},
     file,
     http::Client,
-    mcp::{Failure as McpFailure, Launch, Servers},
     output, session,
 };
 use lh_tui as ui;
@@ -113,7 +113,19 @@ const SPECS: &[Spec] = &[
         "mcp tools",
         "[--config FILE] [SERVER]",
         "list each MCP tool and its state per profile",
-        tools,
+        mcp::tools,
+    ),
+    (
+        "mcp login",
+        "[--config FILE] [--profile NAME] NAME",
+        "sign in to an offered MCP server through a private terminal",
+        mcp::login,
+    ),
+    (
+        "mcp logout",
+        "[--config FILE] [--profile NAME] NAME",
+        "discard an offered MCP server's stored OAuth tokens",
+        mcp::logout,
     ),
     (
         "auth login",
@@ -633,102 +645,6 @@ fn check(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     }
     output::json(out, &report)?;
     Ok(code)
-}
-/// `mcp tools`: each tool of each server a profile offers, or of `SERVER`,
-/// and what every profile does with a call to it: hidden, or its policy's
-/// decision. A server no profile offers is never started.
-fn tools(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
-    let path = config_path(invocation)?;
-    let names = missing(Config::names(&path), &path, invocation)?;
-    let cfgs = (names.iter())
-        .map(|name| Config::load(&path, Some(name)))
-        .collect::<Result<Vec<_>>>()?;
-    let first = cfgs.first().ok_or(Error::new("MissingProfile"))?;
-    let offering = |name: &str| {
-        cfgs.iter()
-            .find(|cfg| cfg.profile.servers().contains(&name))
-    };
-    let offered = (first.file.mcp_servers.iter()).filter(|(name, _)| offering(name).is_some());
-    let wanted = invocation.values.first();
-    if let Some(name) = wanted
-        && offering(name).is_none()
-    {
-        let names = offered.map(|(name, _)| name.to_string());
-        let names = Fact::Detail("servers", names.collect::<Vec<_>>().join(", "));
-        let server = Fact::Detail("server", (*name).into());
-        return Err(Error::new("UnknownServer").with(server).with(names));
-    }
-    let servers: Vec<_> = offered
-        .filter(|(name, _)| wanted.is_none_or(|wanted| **wanted == ***name))
-        .collect();
-    let _signals = Signals::install()?;
-    let clock = Clock::from_env();
-    let running = Servers::new(clock.clone());
-    for (name, server) in servers {
-        let cfg = offering(name).expect("offered");
-        let launch = match &server.transport {
-            lh_config::layer::McpTransport::Stdio(command) => Some(Launch {
-                program: &command.program,
-                args: &command.args,
-                environment: cfg.variables.as_slice().to_vec(),
-
-                directory: None,
-                logs: None,
-            }),
-            lh_config::layer::McpTransport::Http(_) => None,
-        };
-        let target = match (&launch, &server.transport) {
-            (Some(launch), _) => lh_host::mcp::Target::Stdio(launch),
-            (_, lh_config::layer::McpTransport::Http(remote)) => lh_host::mcp::Target::Http(remote),
-            _ => unreachable!("transport and launch agree"),
-        };
-        // A list of this server runs for its own deadline, as one in a turn.
-        let seconds = server
-            .timeout_s
-            .map_or(cfg.file.command_timeout_s.0, |own| own.0);
-        let timeout = Duration::from_secs(seconds.into());
-        let until = (clock.now() + timeout, &cancel::CANCELLED);
-        let listed = running.tools(name, target, true, until);
-        let tools = listed.map_err(|failure| {
-            let why = match failure {
-                McpFailure::Cancelled => return Error::new(Error::CANCELLED),
-                McpFailure::Timeout => format!("no list within {}s", timeout.as_secs()),
-                McpFailure::Oversized(_) => "its answer was past the size lh keeps".into(),
-                McpFailure::Failed(why) => why,
-                McpFailure::Incompatible(kind) => kind.message(),
-            };
-            let server = Fact::Detail("server", name.to_string());
-            Error::new("ServerFailed")
-                .with(server)
-                .with(Fact::Detail("because", why))
-        })?;
-        // A catalog that did not fit says so, as a turn's list does.
-        if tools.dropped > 0 {
-            let (word, verb) = match tools.dropped {
-                1 => ("tool", "was"),
-                _ => ("tools", "were"),
-            };
-            let left = format!("{} more {word} {verb} too large to keep", tools.dropped);
-            output::text(out, &format!("{} · {left}\n", &**name))?;
-        }
-        for tool in tools.tools.iter() {
-            let states = cfgs.iter().map(|cfg| {
-                let text = format!("{} {}", &**name, tool.name);
-                let state = match cfg.profile.shows(name, &tool.name) {
-                    false => "hidden".into(),
-                    true => match Rules::verdict(cfg.file.policy.mcp.decide(&text)) {
-                        Verdict::Program(_) => "program".into(),
-                        verdict => verdict.to_string(),
-                    },
-                };
-                format!("{} {state}", cfg.name)
-            });
-            let states = states.collect::<Vec<_>>().join(", ");
-            output::text(out, &format!("{} {} · {states}\n", &**name, tool.name))?;
-        }
-    }
-    out.flush()?;
-    Ok(0)
 }
 /// `init`: the default config; `--force` keeps one that differs as
 /// `NAME.old`.
