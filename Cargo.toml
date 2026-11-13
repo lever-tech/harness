@@ -3,19 +3,14 @@ members = [
     "crates/config",
     "crates/core",
     "crates/daemon",
-    "crates/engine",
     "crates/fields",
     "crates/front",
     "crates/host",
     "crates/lh",
-    "crates/runtime",
     "crates/session",
-    "crates/serve",
     "crates/testkit",
     "crates/terminal",
-    "crates/tui",
     "crates/view",
-    "crates/wasm",
     "crates/yaml",
 ]
 default-members = ["crates/lh"]
@@ -56,10 +51,3 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = "debuginfo"
-
-[profile.wasm]
-inherits = "release"
-opt-level = "z"
-panic = "abort"
-lto = true
-strip = true
