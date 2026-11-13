@@ -1,5 +1,5 @@
-//! Local Up/Down: private Unix sockets, newline JSON, one bounded writer
-//! queue per client. Socket threads, never registry/actor threads, do I/O.
+//! Local Up/Down: private Unix sockets, newline JSON, a byte-bounded backlog
+//! per client. Sinks encode without waiting; only socket threads do I/O.
 use crate::{
     actor::Sink,
     connection::Connection,
@@ -24,7 +24,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        mpsc::{Receiver, SyncSender, sync_channel},
+        mpsc::{Receiver, Sender, channel},
     },
     thread::{self, JoinHandle},
     time::Duration,
@@ -34,7 +34,9 @@ pub const NAME: &str = "daemon.sock";
 /// JSON bytes, not counting the newline. Four maximum log lines plus an
 /// envelope fit without encoding records as strings and escaping them twice.
 pub const LINE_LIMIT: usize = crate::transport::LINE_LIMIT;
-pub const WRITER_QUEUE: usize = 4;
+/// Queued bytes include the line currently being written. An empty queue
+/// accepts even a maximum line with its newline, which exceeds this by one.
+const BACKLOG: usize = LINE_LIMIT;
 pub const CONNECTIONS: usize = 16;
 const WRITE_WAIT: Duration = Duration::from_secs(5);
 
@@ -145,6 +147,7 @@ impl Drop for Permit {
 struct Control {
     stream: UnixStream,
     alive: AtomicBool,
+    queued: AtomicUsize,
     _permit: Permit,
 }
 
@@ -157,7 +160,7 @@ impl Control {
 
 pub struct Peer {
     control: Arc<Control>,
-    queue: SyncSender<Option<Down>>,
+    queue: Sender<Option<Vec<u8>>>,
     reader: Option<JoinHandle<()>>,
     writer: Option<JoinHandle<()>>,
 }
@@ -174,9 +177,10 @@ impl Peer {
         let control = Arc::new(Control {
             stream,
             alive: AtomicBool::new(true),
+            queued: AtomicUsize::new(0),
             _permit: permit,
         });
-        let (queue, replies) = sync_channel(WRITER_QUEUE);
+        let (queue, replies) = channel();
         let mut peer = Self {
             control: control.clone(),
             queue: queue.clone(),
@@ -208,9 +212,8 @@ impl Peer {
                         }
                     }
                     drop(connection);
-                    // Queue the close after any Hello/refusal already accepted. A full
-                    // writer is too far behind and must not hold up this reader either.
-                    if queue.try_send(None).is_err() {
+                    // Close follows all accepted lines and costs no backlog bytes.
+                    if queue.send(None).is_err() {
                         control.stop();
                     }
                 })?,
@@ -226,7 +229,7 @@ impl Peer {
 impl Drop for Peer {
     fn drop(&mut self) {
         self.control.stop();
-        let _ = self.queue.try_send(None);
+        let _ = self.queue.send(None);
         for thread in [&mut self.reader, &mut self.writer] {
             if let Some(thread) = thread.take() {
                 let _ = thread.join();
@@ -235,7 +238,7 @@ impl Drop for Peer {
     }
 }
 
-fn queue_sink(control: &Arc<Control>, delivery: SyncSender<Option<Down>>) -> Sink<Down> {
+fn queue_sink(control: &Arc<Control>, delivery: Sender<Option<Vec<u8>>>) -> Sink<Down> {
     let weak = Arc::downgrade(control);
     Sink::new(move |down| {
         let Some(control) = weak.upgrade() else {
@@ -244,7 +247,26 @@ fn queue_sink(control: &Arc<Control>, delivery: SyncSender<Option<Down>>) -> Sin
         if !control.alive.load(Ordering::Acquire) {
             return false;
         }
-        if delivery.try_send(Some(down)).is_err() {
+        let Ok(line) = encode(&down, LINE_LIMIT) else {
+            control.stop();
+            return false;
+        };
+        let length = line.len();
+        if control
+            .queued
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |queued| {
+                queued
+                    .checked_add(length)
+                    .filter(|total| queued == 0 || *total <= BACKLOG)
+            })
+            .is_err()
+        {
+            control.stop();
+            return false;
+        }
+
+        if delivery.send(Some(line)).is_err() {
+            control.queued.fetch_sub(length, Ordering::AcqRel);
             control.stop();
             return false;
         }
@@ -252,17 +274,15 @@ fn queue_sink(control: &Arc<Control>, delivery: SyncSender<Option<Down>>) -> Sin
     })
 }
 
-fn write_replies(writer: &mut impl Write, replies: Receiver<Option<Down>>, control: &Control) {
-    while let Ok(Some(down)) = replies.recv() {
+fn write_replies(writer: &mut impl Write, replies: Receiver<Option<Vec<u8>>>, control: &Control) {
+    while let Ok(Some(line)) = replies.recv() {
         if !control.alive.load(Ordering::Acquire) {
             break;
         }
-        let Ok(line) = encode(&down, LINE_LIMIT) else {
-            break;
-        };
         if writer.write_all(&line).is_err() {
             break;
         }
+        control.queued.fetch_sub(line.len(), Ordering::AcqRel);
     }
 }
 
@@ -342,26 +362,103 @@ mod tests {
         assert!(reserve(count.clone()).is_some());
     }
 
-    #[test]
-    fn a_full_writer_drops_the_peer_instead_of_waiting() {
-        let (stream, mut remote) = UnixStream::pair().unwrap();
+    fn control() -> (Arc<Control>, UnixStream) {
+        let (stream, remote) = UnixStream::pair().unwrap();
+        stream.set_write_timeout(Some(lh_testkit::HANG)).unwrap();
+        remote.set_read_timeout(Some(lh_testkit::HANG)).unwrap();
         let control = Arc::new(Control {
             stream,
             alive: AtomicBool::new(true),
+            queued: AtomicUsize::new(0),
             _permit: reserve(Arc::new(AtomicUsize::new(0))).unwrap(),
         });
-        let (queue, replies) = sync_channel(WRITER_QUEUE);
-        let mut down = queue_sink(&control, queue);
-        for _ in 0..WRITER_QUEUE {
-            assert!(down.send(Down::Hello { version: 1 }));
-        }
+        (control, remote)
+    }
+
+    fn sized_down(length: usize) -> Down {
+        let mut down = Down::Failed {
+            tag: 0,
+            error: String::new(),
+        };
+        let overhead = encode(&down, LINE_LIMIT).unwrap().len();
+        let Down::Failed { error, .. } = &mut down else {
+            unreachable!();
+        };
+        *error = "x".repeat(length - overhead);
+        down
+    }
+
+    #[test]
+    fn backlog_accepts_the_byte_boundary_then_cuts_without_waiting() {
+        use std::io::Read;
+
+        let (control, mut remote) = control();
+        let (queue, replies) = channel();
+        let mut down = queue_sink(&control, queue.clone());
+        assert!(down.send(sized_down(BACKLOG / 2)));
+        assert!(down.send(sized_down(BACKLOG / 2)));
+        assert_eq!(control.queued.load(Ordering::Acquire), BACKLOG);
         assert!(!down.send(Down::Hello { version: 1 }));
         assert!(!control.alive.load(Ordering::Acquire));
-        assert_eq!(replies.try_iter().count(), WRITER_QUEUE);
         assert!(!down.send(Down::Hello { version: 1 }));
+        // Even at the bound, closing is always accepted and ordered last.
+        queue.send(None).unwrap();
+        assert!(replies.recv().unwrap().is_some());
+        assert!(replies.recv().unwrap().is_some());
+        assert!(replies.recv().unwrap().is_none());
+        assert_eq!(remote.read(&mut [0]).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_maximum_line_is_accepted_on_an_empty_queue_but_one_over_closes() {
+        let (control, _remote) = control();
+        let (queue, replies) = channel();
+        let mut down = queue_sink(&control, queue);
+        assert!(down.send(sized_down(LINE_LIMIT + 1)));
+        assert_eq!(control.queued.load(Ordering::Acquire), LINE_LIMIT + 1);
+        assert_eq!(replies.recv().unwrap().unwrap().len(), LINE_LIMIT + 1);
+
+        let (other, _remote) = self::control();
+        let (queue, replies) = channel();
+        let mut down = queue_sink(&other, queue);
+        assert!(!down.send(sized_down(LINE_LIMIT + 2)));
+        assert!(!other.alive.load(Ordering::Acquire));
+        assert_eq!(other.queued.load(Ordering::Acquire), 0);
+        assert!(replies.try_recv().is_err());
+    }
+
+    #[test]
+    fn ten_thousand_small_lines_reach_a_slow_reader_in_order_and_clear_the_counter() {
         use std::io::Read;
-        let mut byte = [0];
-        assert_eq!(remote.read(&mut byte).unwrap(), 0);
+
+        let (control, mut remote) = control();
+        let (queue, replies) = channel();
+        let mut down = queue_sink(&control, queue.clone());
+        // Offer the entire burst before either transport half can run.
+        for version in 0..10_000 {
+            assert!(down.send(Down::Hello { version }));
+        }
+        assert!(control.queued.load(Ordering::Acquire) < BACKLOG);
+        queue.send(None).unwrap();
+
+        let output = control.clone();
+        let writer = thread::spawn(move || {
+            let mut stream = output.stream.try_clone().unwrap();
+            write_replies(&mut stream, replies, &output);
+            output.stop();
+        });
+        // One byte per read forces slow, fragmented consumption without sleeps.
+        for version in 0..10_000 {
+            let expected = encode(&Down::Hello { version }, LINE_LIMIT).unwrap();
+            for byte in expected {
+                let mut received = [0];
+                remote.read_exact(&mut received).unwrap();
+                assert_eq!(received[0], byte);
+            }
+        }
+        writer.join().unwrap();
+        assert_eq!(control.queued.load(Ordering::Acquire), 0);
+        assert_eq!(remote.read(&mut [0]).unwrap(), 0);
     }
 
     #[test]
