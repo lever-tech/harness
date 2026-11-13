@@ -6,7 +6,11 @@
 use crate::path::resolve;
 use lh_core::error::{Error, Fact, Result};
 use lh_yaml::{Limits, Mark, Node, Value};
-use std::path::{Path, PathBuf};
+use std::{
+    cell::RefCell,
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
 
 /// Files one configuration may bring in, counting each include apart.
 pub const INSTANCES: usize = 64;
@@ -26,6 +30,7 @@ pub type Read<'a> = dyn FnMut(&Path) -> Result<Source> + 'a;
 
 pub struct Tree {
     instances: Vec<Instance>,
+    used: RefCell<BTreeSet<String>>,
 }
 
 /// One file as one include brought it in. The same file included twice is
@@ -86,6 +91,7 @@ impl Tree {
     pub fn load(root: &Path, read: &mut Read<'_>) -> Result<Self> {
         let mut tree = Self {
             instances: Vec::new(),
+            used: RefCell::default(),
         };
         tree.instance(root, None, &mut Vec::new(), read)?;
 
@@ -280,7 +286,7 @@ impl Tree {
             .walk(at.scope, path, 0)
             .map_err(|error| error.with(self.place(at)))?;
 
-        found.ok_or_else(|| {
+        found.map(|found| self.remember(found)).ok_or_else(|| {
             let reason = format!(
                 "`{path}` is neither a key of this file nor one of its inputs; \
                  a model's id belongs under `id`"
@@ -301,7 +307,9 @@ impl Tree {
                 }
                 let (prefix, name) = path.rsplit_once('/').unwrap_or(("", path));
                 let path = join(&join(prefix, "profiles"), name);
-                self.walk(at.scope, &path, 0)?.ok_or(error)
+                self.walk(at.scope, &path, 0)?
+                    .map(|found| self.remember(found))
+                    .ok_or(error)
             }
             Err(error) => Err(error),
         }
@@ -375,7 +383,7 @@ impl Tree {
         if let Some(path) = scalar(at.node)
             && let Some(found) = self.walk(at.scope, path, hops + 1)?
         {
-            return Ok(found);
+            return Ok(self.remember(found));
         }
 
         Ok(Found { at, id })
@@ -451,31 +459,9 @@ impl Tree {
         Ok(())
     }
 
-    /// Named values in each included file, for unused-entry diagnostics.
-    /// Only namespace maps are descended; the schema decides what is used.
-    pub fn entries(&self) -> Result<Vec<(String, At<'_>)>> {
-        let mut out = Vec::new();
-        for (scope, instance) in self.instances.iter().enumerate() {
-            let mut todo = Vec::new();
-            for (key, _, slot) in instance.slots.iter().rev() {
-                if let Slot::Value(node) = slot {
-                    todo.push((join(&instance.prefix, key), At { node, scope }));
-                }
-            }
-            while let Some((id, at)) = todo.pop() {
-                if let Value::Map(members) = &at.node.value {
-                    for (key, node) in members.iter().rev() {
-                        if let Some(key) = scalar(key) {
-                            todo.push((join(&id, key), at.inside(node)));
-                        }
-                    }
-                }
-                if let Some(found) = self.find(&id)? {
-                    out.push((id, found.at));
-                }
-            }
-        }
-        Ok(out)
+    /// The directory confining a value's writing file, if it is foreign.
+    pub fn reach(&self, at: At<'_>) -> Option<&Path> {
+        self.instances[at.scope].confine.as_deref()
     }
 
     /// The file a path written at `at` names: relative to the file it was
@@ -715,3 +701,6 @@ fn descriptor(node: &Node) -> Option<std::result::Result<Parts<'_>, Mark>> {
 #[cfg(test)]
 #[path = "tree_tests.rs"]
 mod tests;
+
+#[path = "tree_usage.rs"]
+mod usage;

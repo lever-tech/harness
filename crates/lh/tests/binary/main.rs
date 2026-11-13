@@ -34,3 +34,5 @@ mod daemon;
 mod attach;
 
 mod command;
+
+mod config_output;

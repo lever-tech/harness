@@ -2,6 +2,7 @@
 //! Names, paths and typed reading preserve the writing file's origin. The host
 //! supplies text and prompt reading; loading, showing and checking execute nothing.
 #![deny(unreachable_pub, clippy::pub_use)]
+pub mod check;
 pub mod layer;
 pub mod manual;
 pub mod path;

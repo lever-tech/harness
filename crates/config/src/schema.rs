@@ -111,19 +111,43 @@ impl<'a> Record<'a> {
             at
         };
         let mut values = BTreeMap::new();
+        let mut unknown = Vec::new();
         for (key, value) in tree.members(at)? {
             let name = scalar(key).unwrap_or_default();
             if !fields.iter().any(|field| field.name == name) {
-                let allowed = fields
-                    .iter()
-                    .map(|field| field.name)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let reason = format!("unknown field `{name}`; allowed fields: {allowed}");
-                return Err(tree.fail(at.inside(key), "InvalidConfig", &reason));
+                unknown.push((at.inside(key), name));
+                continue;
             }
             values.insert(name, value);
         }
+        if let Some((first, _)) = unknown.first() {
+            let allowed = fields
+                .iter()
+                .map(|field| field.name)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let reason = if unknown.len() == 1 {
+                format!(
+                    "unknown field `{}`; allowed fields: {allowed}",
+                    unknown[0].1
+                )
+            } else {
+                let fields = unknown
+                    .iter()
+                    .map(|(at, name)| {
+                        let (_, mark) = tree.origin(*at);
+                        format!(
+                            "unknown field `{name}` at line {}, column {}",
+                            mark.line, mark.column
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                format!("{fields}; allowed fields: {allowed}")
+            };
+            return Err(tree.fail(*first, "InvalidConfig", &reason));
+        }
+
         Ok(Self {
             tree,
             at,
@@ -147,22 +171,6 @@ impl<'a> Record<'a> {
             .map(|at| self.tree.typed(at).map_err(|error| error.field(name)))
             .transpose()
     }
-    pub(crate) fn path(&self, name: &str) -> Result<Option<std::path::PathBuf>> {
-        self.get(name)
-            .map(|at| self.tree.path(self.tree.input(at)?))
-            .transpose()
-    }
-    pub(crate) fn paths(&self, name: &str) -> Result<Option<Vec<std::path::PathBuf>>> {
-        self.get(name)
-            .map(|at| {
-                self.tree
-                    .items(at)?
-                    .into_iter()
-                    .map(|at| self.tree.path(at))
-                    .collect()
-            })
-            .transpose()
-    }
     pub(crate) fn locate(&self, error: Error) -> Error {
         let field = error.facts().iter().find_map(|fact| match fact {
             Fact::Field(name) => Some(*name),
@@ -177,10 +185,13 @@ impl<'a> Record<'a> {
             None => "",
         };
         let at = self.get(name).unwrap_or(self.at);
-        let mut located = self.tree.fail(at, error.name(), &error.report(false));
-        for fact in error.facts() {
-            located = located.with(fact.clone());
+        let location = self.tree.fail(at, error.name(), "");
+        let mut error = error;
+        for fact in location.facts() {
+            if !matches!(fact, Fact::Reason(_)) {
+                error = error.with(fact.clone());
+            }
         }
-        located
+        error
     }
 }

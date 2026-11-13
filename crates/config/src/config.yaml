@@ -1,7 +1,12 @@
-# Closed records: names count from the file where they are written.
-# lh config help lists the fields; lh config show gives their file:line origins.
-# Split a file with crew: {include: crew.yaml, with: {model: models/claude}}.
-# Aliases repeat a whole value; fields are never merged or inherited.
+# lh configuration. `lh config help` lists every field, `lh config check`
+# checks this file without running anything, and `lh config show` prints what
+# a profile gets and the line each value comes from.
+#
+# A profile is what you start: `lh --profile NAME`, or `default` below. It
+# names a model, and a model names its provider. A name is a path in this
+# file: models/claude is the key `claude` under `models`. The keys
+# `providers`, `models` and `servers` are yours to name and arrange; only
+# `default`, `profiles` and `inputs` belong to lh.
 default: claude
 providers:
   anthropic:
@@ -41,12 +46,12 @@ profiles:
   claude: {model: models/claude}
   openrouter: {model: models/openrouter}
   chatgpt: {model: models/chatgpt}
-# Optional profile fields, each replacing only a constant default:
-# rules: [instructions.md]
-# compact: [compact.md]
-# tool_descriptions: {shell: shell.md, mcp: mcp.md, agent: agent.md}
-# mounts: {skills: skills, mine: {dir: prompts, model: none}}
-# shell: printf '%s\n' ssh -T host
-# policy: {agent: allow}
-# mcp: [servers/slack, {server: servers/git, tools: [read*], name: git}]
-# agents: [crew/lead]
+# More that a profile may set; `lh config help` has the rest:
+#   rules: [instructions.md]      the system prompt, in place of the built-in
+#   mcp: [servers/slack]          MCP servers it may use, defined under any key:
+#                                 servers: {slack: {command: [mcp-slack]}}
+#   agents: [openrouter]          profiles it may start as children
+#   policy: {shell: {'rm .*': ask}}   what needs your approval
+# Share a setup between files or people with an include:
+#   crew: {include: ../crew, with: {strong: models/claude}}
+# Nothing is merged or inherited. An alias (&name, *name) repeats a whole value.
