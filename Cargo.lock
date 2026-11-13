@@ -82,6 +82,7 @@ dependencies = [
  "lh-config",
  "lh-core",
  "lh-daemon",
+ "lh-front",
  "lh-host",
  "lh-session",
  "lh-terminal",

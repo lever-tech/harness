@@ -32,6 +32,7 @@ libc = "0.2"
 serde_json = { workspace = true }
 lh-config = { path = "../config" }
 lh-core = { path = "../core" }
+lh-front = { path = "../front" }
 lh-host = { path = "../host" }
 lh-daemon = { path = "../daemon" }
 lh-session = { path = "../session" }
