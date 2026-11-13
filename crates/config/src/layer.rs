@@ -11,7 +11,7 @@ use std::{
     path::PathBuf,
 };
 
-/// The starter written by `lh init`; never a layer of defaults.
+/// The starter `lh config default` prints; never a layer of defaults.
 pub const DEFAULT: &str = include_str!("config.yaml");
 /// The shell command used when a profile names none.
 pub const SHELL: &str = "printf '%s\\n' env -C \"$PWD\" bash -c";
@@ -349,27 +349,6 @@ impl TryFrom<String> for McpEntry {
             tools: tools.to_owned().try_into()?,
         })
     }
-}
-
-/// The starter's default profile and key command, read through the schema.
-pub fn starter() -> (String, Option<String>) {
-    let path = std::path::Path::new("/config.yaml");
-    let tree = crate::tree::Tree::load(path, &mut |path| {
-        Ok(crate::tree::Source {
-            path: path.to_owned(),
-            label: "starter".into(),
-            text: DEFAULT.into(),
-        })
-    })
-    .expect("the starter tree loads");
-    let config = crate::settings::Config::parse(path, &tree, None, |_| {
-        Ok(crate::prompts::Prompts {
-            compact: "Summarize.".into(),
-            ..Default::default()
-        })
-    })
-    .expect("the starter default reads");
-    (config.name, config.profile.api_key_command)
 }
 
 #[cfg(test)]

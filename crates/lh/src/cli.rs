@@ -17,7 +17,7 @@ use lh_host::{
     auth,
     cancel::{self, Signals},
     clock::Clock,
-    config::{self, Config, Paths},
+    config::{Config, Paths},
     file,
     http::Client,
     output,
@@ -111,12 +111,6 @@ const SPECS: &[Spec] = &[
         token,
     ),
     (
-        "init",
-        "[--config FILE] [--force]",
-        "write the default config",
-        init,
-    ),
-    (
         "config check",
         "[--config FILE]",
         "check every listed profile and the agents it reaches, running nothing",
@@ -137,7 +131,7 @@ const SPECS: &[Spec] = &[
     (
         "config default",
         "",
-        "print the built-in config `lh init` writes",
+        "print the built-in config, to start a file from",
         default_config,
     ),
 ];
@@ -339,7 +333,7 @@ fn prompt(invocation: &Invocation<'_>) -> Result<Option<String>> {
     Ok(Some(text))
 }
 /// A client with the proxy and CA of `--config`, else of the default config.
-/// A login may come before `lh init` or with no home directory: then there
+/// A login may come before a config or with no home directory: then there
 /// is no default config, and the client has neither.
 fn client(invocation: &Invocation<'_>) -> Result<Client> {
     let file = match invocation.get("config") {
@@ -423,29 +417,6 @@ fn check(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     }
     output::json(out, &report)?;
     Ok(code)
-}
-/// `init`: the default config; `--force` keeps one that differs as
-/// `NAME.old`.
-fn init(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
-    let path = config_path(invocation)?;
-    match config::init(&path, invocation.has("force"))? {
-        true => writeln!(out, "Wrote {}", path.display())?,
-        false => writeln!(out, "{} is the default already.", path.display())?,
-    }
-    let (profile, key) = lh_config::layer::starter();
-    match key {
-        Some(key) => writeln!(
-            out,
-            "Next: profile {profile} is the default; it reads its key with: {key}"
-        )?,
-        None => writeln!(out, "Next: profile {profile} is the default.")?,
-    }
-    writeln!(
-        out,
-        "For ChatGPT, run lh auth login and set the chatgpt profile's model."
-    )?;
-    out.flush()?;
-    Ok(0)
 }
 fn config_check(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     let path = config_path(invocation)?;

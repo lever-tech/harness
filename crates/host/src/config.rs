@@ -1,7 +1,7 @@
 //! The configuration on disk: the files a configuration reads, the prompts
 //! its fields name, and the host's variables.
 //! What the text says is `lh-config`'s; this module reads the files, names
-//! them in its errors, and writes the default with `lh init`.
+//! them in its errors. It never writes one: the file is the person's.
 use crate::clock::Clock;
 use crate::{
     error::PathLabel,
@@ -9,8 +9,6 @@ use crate::{
     file::{self, absolute, read},
 };
 use lh_config::{
-    layer::DEFAULT,
-    path::base,
     prompts::{self, AGENT, INSTRUCTIONS, MCP, Prompts, SHELL},
     settings::{self, LIMIT, Profile},
     tree::{Source, Tree},
@@ -332,66 +330,6 @@ impl Paths {
             auth: state.join("chatgpt"),
         })
     }
-}
-
-/// Write the default configuration to `path`, and whether it did: one
-/// there as written is kept. One that differs fails, or with
-/// `force` moves to `NAME.old`, which must not exist yet; it is replaced
-/// only once its old bytes are on disk there, and a failed write leaves it
-/// as it was.
-pub fn init(path: &Path, force: bool) -> Result<bool> {
-    let dir = base(path)?;
-    let old = match file::missing(file::read_bytes(path, LIMIT))? {
-        Some(old) if old == DEFAULT.as_bytes() => return Ok(false),
-        Some(_) if !force => return Err(Error::new(Error::PATH_ALREADY_EXISTS).path(path)),
-        old => old,
-    };
-    file::create_dir(dir)?;
-    let Some(old) = old else {
-        durable(path, DEFAULT.as_bytes())?;
-        sync(dir)?;
-        return Ok(true);
-    };
-    let mut saved = path.to_owned().into_os_string();
-    saved.push(".old");
-    let saved = PathBuf::from(saved);
-    if saved.symlink_metadata().is_ok() {
-        return Err(Error::new(Error::PATH_ALREADY_EXISTS).path(&saved));
-    }
-    durable(&saved, &old)?;
-    let mut temporary = path.to_owned().into_os_string();
-    temporary.push(format!("-{}.tmp", file::random()?));
-    let temporary = PathBuf::from(temporary);
-    let replaced = durable(&temporary, DEFAULT.as_bytes())
-        .and_then(|()| sync(dir))
-        .and_then(|()| std::fs::rename(&temporary, path).map_err(|e| Error::from(e).path(path)));
-    if let Err(error) = replaced {
-        // The file stays as it was: drop the copy and the temporary.
-        let _ = std::fs::remove_file(&temporary);
-        let _ = std::fs::remove_file(&saved);
-        return Err(error);
-    }
-    sync(dir)?;
-    Ok(true)
-}
-/// A new private file at `path` holding `bytes`, on disk once this returns;
-/// one that fails partway is removed.
-fn durable(path: &Path, bytes: &[u8]) -> Result<()> {
-    use std::{io::Write, os::unix::fs::OpenOptionsExt};
-    let mut options = std::fs::OpenOptions::new();
-    let opened = options.write(true).create_new(true).mode(0o600).open(path);
-    let mut created = opened.map_err(|error| Error::from(error).path(path))?;
-    let written = created.write_all(bytes).and_then(|()| created.sync_all());
-    written.map_err(|error| {
-        let _ = std::fs::remove_file(path);
-        Error::from(error).path(path)
-    })
-}
-/// Put `dir`'s entries on disk: a rename after this cannot outlive the files
-/// it depends on.
-fn sync(dir: &Path) -> Result<()> {
-    let synced = std::fs::File::open(dir).and_then(|dir| dir.sync_all());
-    synced.map_err(|error| Error::from(error).path(dir))
 }
 
 /// The host reader follows links and reports the canonical file identity.

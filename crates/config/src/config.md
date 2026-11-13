@@ -1,8 +1,15 @@
 # Configuring lh
 
 lh reads one YAML file: `$XDG_CONFIG_HOME/lh/config.yaml`, by default
-`~/.config/lh/config.yaml`, or the file `--config FILE` names. `lh init`
-writes it as a commented default that runs as written. `#` starts a comment.
+`~/.config/lh/config.yaml`, or the file `--config FILE` names. lh never
+writes it: the file is yours, to keep with your other dotfiles. `lh config
+default` prints a commented one that runs as written, to start from:
+
+```text
+mkdir -p ~/.config/lh && lh config default > ~/.config/lh/config.yaml
+```
+
+`#` starts a comment.
 
 The file is read when a command needs it. A malformed one is refused at the
 line that broke it, and a field the tables below do not list is an error, not
@@ -10,7 +17,7 @@ a typo that passes silently.
 
 ```text
 lh config help      # this manual
-lh config default   # the built-in file `lh init` writes, comments and all
+lh config default   # the built-in file, comments and all
 lh config show      # effective fields and their file:line origins
 lh config check     # every listed profile and the agents it reaches, running nothing
 ```
