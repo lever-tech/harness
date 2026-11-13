@@ -253,6 +253,20 @@ impl Terminal {
         Ok(())
     }
 
+    /// Rings the bell and sends a desktop notification with bounded, control-free text.
+    pub fn notify(&mut self, text: &str) -> Result<()> {
+        if !self.active {
+            return Err(Error::new("TerminalClosed"));
+        }
+        let text: String = text
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .take(200)
+            .collect();
+
+        self.write(format!("\x07\x1b]9;{text}\x1b\\").as_bytes())
+    }
+
     /// Discards decoded and kernel-buffered input at this instant.
     pub fn discard_input(&mut self) -> Result<()> {
         if !self.active {

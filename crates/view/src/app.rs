@@ -25,7 +25,7 @@ use lh_front::{Line, line::Style};
 use lh_session::{
     protocol::{Down, Up},
     record::Seq,
-    roster::Brief,
+    roster::{Attention, Brief},
 };
 use std::collections::BTreeMap;
 use view::View;
@@ -63,6 +63,8 @@ pub enum Intent {
     /// A question has just come up. Forget what was typed before it is
     /// shown: no key pressed earlier may answer it.
     DiscardInput,
+    /// Tell the person that a session began to need them while they looked away.
+    Notify(String),
     /// End the client. The session goes on.
     Quit,
 }
@@ -213,7 +215,7 @@ impl App {
 
             Occurrence::Due => {}
 
-            Occurrence::Down(down) => self.down(down, now_ms),
+            Occurrence::Down(down) => self.down(down, now_ms, &mut intents),
 
             Occurrence::Lost => {
                 self.lost = true;
@@ -380,7 +382,8 @@ impl App {
         self.view.answered = Some(call);
     }
 
-    fn down(&mut self, down: Down, now_ms: u64) {
+    /// Takes owner updates and asks the surface to announce new needs out of focus.
+    fn down(&mut self, down: Down, now_ms: u64, intents: &mut Vec<Intent>) {
         match down {
             Down::Event { session, event } => {
                 let shown = session == self.view.session;
@@ -434,7 +437,24 @@ impl App {
 
             Down::Briefs { briefs } => {
                 for brief in briefs {
-                    self.briefs.insert(brief.id.clone(), brief);
+                    let id = brief.id.clone();
+                    let needs = matches!(
+                        brief.attention(),
+                        Attention::Asking | Attention::Failed | Attention::Unseen
+                    );
+                    let old = self.briefs.insert(id.clone(), brief);
+                    let began = old.is_some_and(|old| {
+                        matches!(old.attention(), Attention::Running | Attention::Idle)
+                    });
+
+                    if !self.focused && began && needs {
+                        let brief = &self.briefs[&id];
+                        intents.push(Intent::Notify(format!(
+                            "{}: {}",
+                            self.label(&id),
+                            roster::state(brief)
+                        )));
+                    }
                 }
                 self.relist();
             }

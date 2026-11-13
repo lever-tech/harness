@@ -88,6 +88,8 @@ pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u
 
                     Intent::DiscardInput => terminal.discard_input()?,
 
+                    Intent::Notify(text) => terminal.notify(&text)?,
+
                     Intent::Quit => return Ok(0),
                 }
             }

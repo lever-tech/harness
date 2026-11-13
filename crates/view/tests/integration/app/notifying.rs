@@ -1,0 +1,119 @@
+//! New attention is announced once, only beyond the focused screen.
+use super::sessions::{at, brief, done, known};
+use super::*;
+
+/// Each newly urgent state announces itself from either quiet state, once per transition.
+#[test]
+fn an_unfocused_session_notifies_once_when_work_or_idleness_becomes_a_need() {
+    let idle = brief("other", 1);
+    let running = at(idle.clone(), Phase::Tool);
+    let asking = at(idle.clone(), Phase::Approval);
+    let unseen = done(idle.clone(), 4);
+    let failed = Brief {
+        fault: Some("broken".into()),
+        ..idle.clone()
+    };
+
+    for old in [idle, running] {
+        for (new, state) in [
+            (&asking, "asks you"),
+            (&failed, "failed"),
+            (&unseen, "done"),
+        ] {
+            let mut app = following();
+            app.handle(Occurrence::Focused(false), 0);
+            assert!(known(&mut app, vec![old.clone()], 0).is_empty());
+
+            assert_eq!(
+                known(&mut app, vec![new.clone()], 1),
+                [Intent::Notify(format!("other: {state}"))]
+            );
+            assert!(known(&mut app, vec![new.clone()], 2).is_empty());
+        }
+    }
+}
+
+/// Attaching out of focus does not ring for questions, failures or results already waiting.
+#[test]
+fn first_sight_of_a_session_never_notifies() {
+    let mut app = following();
+    app.handle(Occurrence::Focused(false), 0);
+    let failed = Brief {
+        fault: Some("broken".into()),
+        ..brief("failed", 1)
+    };
+
+    assert!(
+        known(
+            &mut app,
+            vec![
+                at(brief("asks", 1), Phase::Approval),
+                failed,
+                done(brief("ended", 1), 4),
+            ],
+            1,
+        )
+        .is_empty()
+    );
+    assert!(text(&mut app).contains("3 waiting"));
+}
+
+/// A focused screen uses its border, both by default and after focus returns.
+#[test]
+fn focused_transitions_update_the_border_without_notifying() {
+    let mut app = following();
+    assert!(known(&mut app, vec![brief("other", 1)], 0).is_empty());
+    assert!(known(&mut app, vec![at(brief("other", 1), Phase::Approval)], 1).is_empty());
+    assert!(text(&mut app).contains("1 waiting"));
+
+    app.handle(Occurrence::Focused(false), 2);
+    assert!(known(&mut app, vec![brief("other", 1)], 2).is_empty());
+    app.handle(Occurrence::Focused(true), 3);
+    assert!(known(&mut app, vec![done(brief("other", 1), 4)], 3).is_empty());
+    assert!(text(&mut app).contains("1 waiting"));
+}
+
+/// Already needing the person is not another arrival, even when the kind of need changes.
+#[test]
+fn changes_between_needs_and_changes_back_to_work_do_not_notify() {
+    let mut app = following();
+    app.handle(Occurrence::Focused(false), 0);
+    known(&mut app, vec![at(brief("other", 1), Phase::Approval)], 0);
+    let failed = Brief {
+        fault: Some("broken".into()),
+        ..brief("other", 1)
+    };
+
+    for update in [
+        failed,
+        done(brief("other", 1), 4),
+        at(brief("other", 1), Phase::Tool),
+    ] {
+        assert!(known(&mut app, vec![update], 1).is_empty());
+    }
+    assert!(!text(&mut app).contains("waiting"));
+    assert_eq!(
+        known(&mut app, vec![at(brief("other", 1), Phase::Approval)], 2),
+        [Intent::Notify("other: asks you".into())]
+    );
+}
+
+/// A batch announces each new need under its updated label, including the shown session.
+#[test]
+fn each_new_need_in_a_batch_notifies_with_the_sessions_current_name() {
+    let mut app = following();
+    app.handle(Occurrence::Focused(false), 0);
+    known(&mut app, vec![brief("root", 1), brief("other", 1)], 0);
+    let renamed = Brief {
+        name: Some("fix-login".into()),
+        ..at(brief("other", 1), Phase::Approval)
+    };
+
+    assert_eq!(
+        known(&mut app, vec![done(brief("root", 1), 4), renamed], 1),
+        [
+            Intent::Notify("root: done".into()),
+            Intent::Notify("fix-login: asks you".into()),
+        ]
+    );
+}

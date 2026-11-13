@@ -511,3 +511,21 @@ fn resumed_terminal_modes_are_balanced_after_leaving() {
     same_modes(before, pty.modes());
     modes_balanced(&pty, 2);
 }
+
+/// A notification rings once and cannot inject terminal controls or exceed 200 characters.
+#[test]
+fn notifications_emit_a_bell_and_a_bounded_control_free_osc_message() {
+    let pty = Pty::new();
+    let mut terminal = pty.terminal();
+    pty.output();
+    let text = format!("fix\x07\x1b\r\n\t\u{009b}\u{009c}-{}tail", "界".repeat(196));
+
+    terminal.notify(&text).unwrap();
+
+    assert_eq!(
+        pty.output(),
+        format!("\x07\x1b]9;fix-{}\x1b\\", "界".repeat(196))
+    );
+    terminal.notify("next").unwrap();
+    assert_eq!(pty.output(), "\x07\x1b]9;next\x1b\\");
+}
