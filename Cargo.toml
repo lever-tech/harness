@@ -12,6 +12,7 @@ members = [
     "crates/session",
     "crates/serve",
     "crates/testkit",
+    "crates/terminal",
     "crates/tui",
     "crates/view",
     "crates/wasm",
