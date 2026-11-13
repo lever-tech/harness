@@ -76,7 +76,7 @@ fn alt(ch: char) -> Key {
 }
 
 /// Opens the list and chooses the session whose row holds `words`.
-fn choose(app: &mut App, words: &str) -> Vec<Intent> {
+pub(super) fn choose(app: &mut App, words: &str) -> Vec<Intent> {
     assert!(press(app, control('s')).is_empty());
     kind(app, words);
 

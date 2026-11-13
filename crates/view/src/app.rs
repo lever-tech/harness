@@ -71,6 +71,8 @@ pub enum Intent {
 
 /// What to show: one line a row, top to bottom, and where the caret is.
 pub struct Screen {
+    /// The shown session and how it stands, including other sessions that need attention.
+    pub title: String,
     pub lines: Vec<Line>,
     /// Row and column, from 0.
     pub caret: Option<(u16, u16)>,
@@ -250,10 +252,29 @@ impl App {
     pub fn screen(&mut self, now_ms: u64) -> Screen {
         self.expire(now_ms);
 
+        let session = &self.view.session;
+        let waiting = self
+            .briefs
+            .values()
+            .filter(|brief| brief.id != *session && brief.attention() < Attention::Running)
+            .count();
+        let label = self.label(session);
+        let mut title = match self.briefs.get(session) {
+            Some(brief) => format!("{label} · {}", roster::state(brief)),
+            None => label,
+        };
+        if waiting > 0 {
+            title = format!("({waiting}) {title}");
+        }
+
         if let Some(stage) = self.menus.last_mut() {
             let (lines, caret) = stage.menu.screen(self.width, self.height);
 
-            return Screen { lines, caret };
+            return Screen {
+                title,
+                lines,
+                caret,
+            };
         }
 
         let (width, height) = (usize::from(self.width), usize::from(self.height));
@@ -264,7 +285,7 @@ impl App {
         let rows = u16::try_from(laid.total_rows)
             .unwrap_or(most)
             .clamp(1, most);
-        let (left, right) = self.badges();
+        let (left, right) = self.badges(waiting);
         let draft = composer_paint::paint(&laid, self.width, rows, &left, &right);
 
         // What is always in sight, between the history and the draft.
@@ -292,7 +313,11 @@ impl App {
         lines.extend(draft.lines);
         lines.truncate(height);
 
-        Screen { lines, caret }
+        Screen {
+            title,
+            lines,
+            caret,
+        }
     }
 
     /// When the screen next changes with nothing happening, if it does.
@@ -481,9 +506,9 @@ impl App {
 
     /// What stands on the draft's border: the session at the left; at the
     /// right its model, or the keys that answer a question.
-    fn badges(&self) -> (Line, Line) {
+    fn badges(&self, waiting: usize) -> (Line, Line) {
         let glance = &self.view.mirror.glance;
-        let left = self.place();
+        let left = self.place(waiting);
 
         let right = match self.focus() {
             Focus::Question => {

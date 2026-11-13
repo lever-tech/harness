@@ -25,9 +25,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-const ENTER: &[u8] = b"\x1b[?1049h\x1b[?2004h\x1b[?1004h\x1b[>1u";
+const ENTER: &[u8] = b"\x1b[22;0t\x1b[?1049h\x1b[?2004h\x1b[?1004h\x1b[>1u";
 const LEAVE: &[u8] =
-    b"\x1b[0m\x1b[?25h\x1b[?7h\x1b[?2026l\x1b[?2004l\x1b[?1004l\x1b[<1u\x1b[?1049l";
+    b"\x1b[0m\x1b[?25h\x1b[?7h\x1b[?2026l\x1b[?2004l\x1b[?1004l\x1b[<1u\x1b[?1049l\x1b[23;0t";
 const ESC_WAIT: Duration = Duration::from_millis(30);
 const WRITE_WAIT: Duration = Duration::from_secs(1);
 const MAX_BATCH: usize = 256;
@@ -61,6 +61,8 @@ pub struct Terminal {
     decoder: Decoder,
     escape_at: Option<Instant>,
     frame: Option<Frame>,
+    /// The last title written during this entry into the terminal.
+    title: Option<String>,
     colors: Drawn,
     signals: Option<Signals>,
 }
@@ -116,6 +118,7 @@ impl Terminal {
             decoder: Decoder::default(),
             escape_at: None,
             frame: None,
+            title: None,
             colors: Env::from_env().colors(&crate::color::Colors::default(), ""),
             signals,
         };
@@ -253,16 +256,27 @@ impl Terminal {
         Ok(())
     }
 
+    /// Writes a bounded, control-free window title only when it changes.
+    pub fn title(&mut self, text: &str) -> Result<()> {
+        if !self.active {
+            return Err(Error::new("TerminalClosed"));
+        }
+        let text = osc_text(text);
+        if self.title.as_ref() == Some(&text) {
+            return Ok(());
+        }
+
+        self.write(format!("\x1b]2;{text}\x1b\\").as_bytes())?;
+        self.title = Some(text);
+        Ok(())
+    }
+
     /// Rings the bell and sends a desktop notification with bounded, control-free text.
     pub fn notify(&mut self, text: &str) -> Result<()> {
         if !self.active {
             return Err(Error::new("TerminalClosed"));
         }
-        let text: String = text
-            .chars()
-            .filter(|ch| !ch.is_control())
-            .take(200)
-            .collect();
+        let text = osc_text(text);
 
         self.write(format!("\x07\x1b]9;{text}\x1b\\").as_bytes())
     }
@@ -357,6 +371,7 @@ impl Terminal {
             return;
         }
         self.active = false;
+        self.title = None;
         // Restore the driver even when the output is broken or blocked.
         // SAFETY: cooked and original_flags were saved from this live tty.
         unsafe {
@@ -404,6 +419,14 @@ impl Drop for Terminal {
     fn drop(&mut self) {
         self.restore();
     }
+}
+
+/// Keeps OSC payloads within 200 characters and removes terminal control characters.
+fn osc_text(text: &str) -> String {
+    text.chars()
+        .filter(|ch| !ch.is_control())
+        .take(200)
+        .collect()
 }
 
 fn check(value: i32) -> Result<i32> {
