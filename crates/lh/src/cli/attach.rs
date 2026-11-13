@@ -43,7 +43,7 @@ pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u
 
     let mut connection = client::connect_or_start_with(&state, &launch)?;
     let session = match invocation.get("session") {
-        Some(id) => id.to_owned(),
+        Some(id) => known(&mut connection, id)?,
         None => create(&mut connection, invocation)?,
     };
 
@@ -149,6 +149,31 @@ fn create(connection: &mut Connection, invocation: &Invocation<'_>) -> Result<St
 
             Ok(Down::Failed { tag: CREATE, error }) => {
                 return Err(Error::new("SessionNotCreated").with(Fact::Reason(error)));
+            }
+
+            Ok(_) => {}
+
+            Err(_) => return Err(Error::new("DaemonClosed")),
+        }
+    }
+}
+
+/// The session `id`, once the owner has shown it has one: a name it does
+/// not know is said before the screen is taken.
+fn known(connection: &mut Connection, id: &str) -> Result<String> {
+    connection.send(&Up::Read {
+        tag: CREATE,
+        session: id.into(),
+        from: 0,
+        limit: 1,
+    })?;
+
+    loop {
+        match connection.events.recv_timeout(client::WAIT) {
+            Ok(Down::Page { tag: CREATE, .. }) => return Ok(id.to_owned()),
+
+            Ok(Down::Failed { tag: CREATE, error }) => {
+                return Err(Error::new("SessionNotOpened").with(Fact::Reason(error)));
             }
 
             Ok(_) => {}
