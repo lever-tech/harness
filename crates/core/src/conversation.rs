@@ -196,7 +196,7 @@ impl Call {
             return Err("load and arguments do not go together: load holds the arguments".into());
         }
         if load.is_some() && tool.is_none() {
-            return Err("load needs a tool to call: give tool too".into());
+            return Err("load holds a tool's arguments here: give tool too. To read a stored output, give shell only load".into());
         }
         Ok(McpArguments {
             server,
