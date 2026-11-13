@@ -68,3 +68,19 @@ fn global_folding_keeps_the_selected_call_or_its_group_in_a_small_screen() {
     assert!(selected(&mut app)[0].starts_with("shell"));
     assert_eq!(app.focus(), Focus::History);
 }
+
+/// Opening and closing a call use its state, not the branch glyph of its open group.
+#[test]
+fn opening_a_call_in_an_open_group_reveals_its_body_without_toggling_twice() {
+    let mut app = worked();
+    kind(&mut app, "j");
+    assert!(!text(&mut app).contains("ok"));
+
+    kind(&mut app, "zo");
+    assert_eq!(selected(&mut app).last().unwrap(), "ok");
+    kind(&mut app, "zo");
+    assert_eq!(selected(&mut app).last().unwrap(), "ok");
+    kind(&mut app, "h");
+    assert!(!text(&mut app).contains("ok"));
+    assert!(!text(&mut app).contains("2 calls"));
+}
