@@ -6,7 +6,8 @@ use lh_session::{
     roster::{Brief, Ended},
 };
 
-fn brief(id: &str, active_ms: u64) -> Brief {
+/// Makes an idle session brief for surface-driven tests.
+pub(super) fn brief(id: &str, active_ms: u64) -> Brief {
     Brief {
         id: id.into(),
         name: None,
@@ -22,13 +23,14 @@ fn brief(id: &str, active_ms: u64) -> Brief {
     }
 }
 
-fn at(mut brief: Brief, phase: Phase) -> Brief {
+/// Puts a session in the phase reported by its owner.
+pub(super) fn at(mut brief: Brief, phase: Phase) -> Brief {
     brief.phase = Some(phase);
     brief
 }
 
 /// A session whose last turn ended well with the record `seq`.
-fn done(mut brief: Brief, seq: u64) -> Brief {
+pub(super) fn done(mut brief: Brief, seq: u64) -> Brief {
     brief.ended = Some(Ended {
         seq,
         outcome: Outcome::Completed,
@@ -37,7 +39,8 @@ fn done(mut brief: Brief, seq: u64) -> Brief {
     brief
 }
 
-fn known(app: &mut App, briefs: Vec<Brief>, now_ms: u64) -> Vec<Intent> {
+/// Delivers the owner's session updates to the app.
+pub(super) fn known(app: &mut App, briefs: Vec<Brief>, now_ms: u64) -> Vec<Intent> {
     app.handle(Occurrence::Down(Down::Briefs { briefs }), now_ms)
 }
 

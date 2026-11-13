@@ -742,3 +742,6 @@ mod notices;
 
 /// One screen shows one session, and the others stay as they were left.
 mod sessions;
+
+/// Session transitions notify only when the person is looking away.
+mod notifying;
