@@ -10,33 +10,33 @@ use lh_host::{
     executor,
     objects::{Objects, Writer},
 };
-use std::{os::unix::process::ExitStatusExt, process::ExitStatus};
+use std::process::ExitStatus;
 
-/// Saves an asynchronous tool's answer with the shell's limits, store and truncation path.
-pub(super) fn text(
+/// Keeps the registry's wording verbatim and publishes only an actual child answer.
+pub(super) fn agent(
     settings: &Settings,
-    number: usize,
     id: String,
-    store: Option<&str>,
     started: Moment,
-    given: std::result::Result<String, String>,
+    given: std::result::Result<crate::registry::agents::Answer, String>,
 ) -> Result<Message> {
-    let objects = Objects::open(&settings.directory)?;
-    let capture = Capture::new(
-        settings,
-        &objects,
-        number,
-        id,
-        store,
-        settings.config.file.command_timeout_s.0,
-        started,
-    )?;
-    let (code, text) = match given {
-        Ok(text) => (0, text),
-        Err(error) => (1, error),
+    let (code, text, answer) = match given {
+        Ok(answer) => (0, answer.text, answer.value),
+        Err(error) => (1, error, None),
     };
-    let end = (Status::Exited, None, Some(ExitStatus::from_raw(code << 8)));
-    capture.finish(end, text.as_bytes(), None)
+    let objects = Objects::open(&settings.directory)?;
+    let value = answer
+        .map(|answer| objects.put(answer.as_bytes(), VALUE_LIMIT, Kind::Bytes))
+        .transpose()?;
+    let elapsed = settings.clock.since_moment(started);
+    let result = lh_core::conversation::ToolResult {
+        output_bytes: value.as_ref().map_or(0, |value| value.bytes as usize),
+        value,
+        exit_code: Some(code),
+        elapsed_ms: Some(elapsed),
+        started_ms: Some(settings.clock.wall_ms().saturating_sub(elapsed)),
+        ..lh_core::conversation::ToolResult::new(Status::Exited)
+    };
+    Ok(Message::tool(id, result, text))
 }
 
 /// A non-streaming effect's output, opened before the effect and synced before publication.

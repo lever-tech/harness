@@ -2,6 +2,7 @@
 //! cleanup. The leader is not reaped until group cleanup. Startup protection
 //! keeps inherited descriptors out of these children.
 pub mod inherited;
+pub mod separate;
 
 use crate::{
     cancel::{self, Flag},
@@ -100,6 +101,30 @@ pub fn execute(
     flag: &Flag,
     clock: &Clock,
 ) -> Result<Run> {
+    let streams = match call.view {
+        true => Streams::Apart(file, lh_core::media::FILE_LIMIT),
+        false => Streams::Merged,
+    };
+    shell_execute(
+        (call, stdin),
+        variables,
+        streams,
+        sink,
+        (limit, keep),
+        flag,
+        clock,
+    )
+}
+
+fn shell_execute(
+    (call, stdin): (&ShellCall, Option<&File>),
+    variables: &[(OsString, OsString)],
+    streams: Streams<'_>,
+    sink: &mut dyn Write,
+    (limit, keep): (usize, usize),
+    flag: &Flag,
+    clock: &Clock,
+) -> Result<Run> {
     let mut command = Command::new(&call.shell.program);
     command
         .args(&call.shell.args)
@@ -109,10 +134,6 @@ pub fn execute(
         .envs(variables.iter().cloned());
     let command = (command, stdin.map(File::try_clone).transpose()?);
     let timeout = Duration::from_secs(call.timeout.into());
-    let streams = match call.view {
-        true => Streams::Apart(file, lh_core::media::FILE_LIMIT),
-        false => Streams::Merged,
-    };
     let mut run = supervise(command, streams, sink, (limit, keep), timeout, flag, clock)?;
     // The system's reason names no program, so a shell it could not start is
     // named here, with the command that changes it.
@@ -139,6 +160,8 @@ pub enum Streams<'a> {
     Stderr,
     /// Stderr as the text; stdout into the `Vec`, up to the limit.
     Apart(&'a mut Vec<u8>, usize),
+    /// Stdout as text; stderr bounded separately, draining excess without stopping.
+    Separate(&'a mut dyn Write, usize, &'a mut bool),
 }
 
 /// Runs `command` in its own process group, with `stdin` if given, else an
@@ -175,6 +198,15 @@ pub fn supervise(
         Streams::Stderr => {
             command.stderr(Stdio::from(OwnedFd::from(output)));
             command.stdout(Stdio::null());
+        }
+        Streams::Separate(sink, most, dropped) => {
+            let (input, stderr) = UnixStream::pair()?;
+            input.set_nonblocking(true)?;
+            command.stdout(Stdio::from(OwnedFd::from(output)));
+            command.stderr(Stdio::from(OwnedFd::from(stderr)));
+            let mut stream = Stream::new(input, sink, Output::new(most, 0), "");
+            stream.dropped = Some(dropped);
+            capture.file = Some(stream);
         }
         Streams::Apart(file, most) => {
             let (input, stdout) = UnixStream::pair()?;
@@ -420,70 +452,7 @@ impl Run {
         number: usize,
         note: Option<&str>,
     ) -> (ToolResult, String) {
-        let count = |count: usize, word: &str| match count {
-            1 => format!("1 {word}"),
-            _ => format!("{count} {word}s"),
-        };
-        let saved = store.map(|name| {
-            let (bytes, lines) = (count(self.total, "byte"), count(self.lines, "line"));
-            format!("stored as {name:?}: {bytes}, {lines}")
-        });
-        if saved.is_some() {
-            (self.head, self.tail) = (Vec::new(), Vec::new());
-        }
-        let mut gap = String::new();
-        if saved.is_none() && self.head.len() + self.tail.len() < self.total {
-            // Cut at line ends if one is near, else between characters.
-            let near = self.head.len().saturating_sub(CUT_SEARCH);
-            let end = match self.head[near..].iter().rposition(|&b| b == b'\n') {
-                Some(at) => near + at + 1,
-                None => whole_chars(&self.head),
-            };
-            self.head.truncate(end);
-            let near = self.tail.len().min(CUT_SEARCH);
-            let start = match self.tail[..near].iter().position(|&b| b == b'\n') {
-                Some(at) => at + 1,
-                None => self
-                    .tail
-                    .iter()
-                    .take(3)
-                    .take_while(|&&b| b & 0xc0 == 0x80)
-                    .count(),
-            };
-            self.tail.drain(..start);
-            let newlines = |bytes: &[u8]| bytes.iter().filter(|&&b| b == b'\n').count();
-            let lines = self.lines - newlines(&self.head) - newlines(&self.tail);
-            let bytes = self.total - self.head.len() - self.tail.len();
-            let omitted = match lines {
-                0 => format!("{bytes} bytes"),
-                1 => "1 line".into(),
-                _ => format!("{lines} lines"),
-            };
-            let newline = if self.head.ends_with(b"\n") || self.head.is_empty() {
-                ""
-            } else {
-                "\n"
-            };
-            // Past the limit, only its first bytes were stored.
-            let stored = match (self.status, self.total % (1 << 20)) {
-                (Status::Limit, 0) => format!("its first {} MiB", self.total >> 20),
-                (Status::Limit, _) => format!("its first {} bytes", self.total),
-                _ => "the whole output".into(),
-            };
-            gap = format!("{newline}[{omitted} omitted; load \"{number}\" for {stored}]\n");
-        }
-        // Output that fits is decoded whole: the split between head and tail
-        // may fall inside a character.
-        let (head, tail) = if gap.is_empty() {
-            ([self.head, self.tail].concat(), Vec::new())
-        } else {
-            (self.head, self.tail)
-        };
-        let (head, tail) = (
-            String::from_utf8_lossy(&head),
-            String::from_utf8_lossy(&tail),
-        );
-        let lossy = matches!(head, Cow::Owned(_)) || matches!(tail, Cow::Owned(_));
+        let (saved, lossy, output) = self.display(store, &number.to_string());
         let result = ToolResult {
             exit_code: self.exit.and_then(|e| e.code()),
             signal: self.exit.and_then(|e| e.signal()),
@@ -519,7 +488,6 @@ impl Run {
         if let Some(note) = note {
             text = text + "\n" + note;
         }
-        let output = head + gap.as_str() + tail;
         if !output.is_empty() {
             text += "\n\n";
             text += &output;
@@ -596,6 +564,7 @@ struct Stream<'a> {
     eof: bool,
     /// The error once the output passes its limit.
     full: &'static str,
+    dropped: Option<&'a mut bool>,
 }
 impl<'a> Stream<'a> {
     fn new(input: UnixStream, sink: &'a mut dyn Write, output: Output, full: &'static str) -> Self {
@@ -605,6 +574,7 @@ impl<'a> Stream<'a> {
             output,
             eof: false,
             full,
+            dropped: None,
         }
     }
     /// Reads until the pipe is empty, it ends, or a megabyte has come in, so
@@ -628,7 +598,10 @@ impl<'a> Stream<'a> {
                     self.sink.write_all(fits)?;
                     self.output.add(fits);
                     if fits.len() != count {
-                        return Err(Error::new(self.full));
+                        match self.dropped.as_mut() {
+                            Some(dropped) => **dropped = true,
+                            None => return Err(Error::new(self.full)),
+                        }
                     }
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}

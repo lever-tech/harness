@@ -41,7 +41,14 @@ pub enum Ask {
 }
 
 /// Takes the text of a call's result: `Err` when the call did nothing.
-pub type Reply = Box<dyn FnOnce(std::result::Result<String, String>) + Send>;
+pub type Reply = Box<dyn FnOnce(std::result::Result<Answer, String>) + Send>;
+
+/// Registry wording and, only for an explicit one-child idle wait, its exact answer.
+#[derive(Debug)]
+pub struct Answer {
+    pub text: String,
+    pub value: Option<Arc<str>>,
+}
 
 pub(super) struct Wait {
     parent: String,
@@ -81,7 +88,10 @@ impl<H: Host> Registry<H> {
                     shell: Some(shell),
                     grant: Some(grant.clone()),
                 };
-                reply(self.send(&parent, &name, birth, prompt, dispatch, grant));
+                reply(
+                    self.send(&parent, &name, birth, prompt, dispatch, grant)
+                        .map(|text| Answer { text, value: None }),
+                );
             }
 
             Ask::Wait { names, timeout_s } => {
@@ -103,7 +113,10 @@ impl<H: Host> Registry<H> {
                 });
             }
 
-            Ask::Stop { name } => reply(Ok(self.stop(&parent, &name))),
+            Ask::Stop { name } => reply(Ok(Answer {
+                text: self.stop(&parent, &name),
+                value: None,
+            })),
         }
     }
 
@@ -225,7 +238,7 @@ impl<H: Host> Registry<H> {
 
     /// How the children `names` stand: a section each. A wait that ended on
     /// one child first says how to wait for the rest.
-    fn standing(&mut self, parent: &str, names: &[String], finished: Option<&str>) -> String {
+    fn standing(&mut self, parent: &str, names: &[String], finished: Option<&str>) -> Answer {
         let mut text = String::new();
 
         if let Some(name) = finished {
@@ -249,7 +262,14 @@ impl<H: Host> Registry<H> {
         }
 
         text.push('\n');
-        text
+        let value = match names {
+            [name] if !self.busy(&child(parent, name)) => self
+                .known
+                .get(&child(parent, name))
+                .and_then(|known| known.answer.clone()),
+            _ => None,
+        };
+        Answer { text, value }
     }
 
     /// How one child stands, in a line; then its last answer when it is

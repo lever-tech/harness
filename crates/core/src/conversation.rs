@@ -318,6 +318,13 @@ impl Call {
                 load: self::load(load)?,
             }
         };
+        if store.is_some()
+            && !matches!(&action, AgentAction::Wait { names, .. } if names.len() == 1)
+        {
+            return Err(
+                r#"store needs a wait on one child: {"wait": ["NAME"], "store": "…"}"#.into(),
+            );
+        }
         Ok(AgentArguments { action, store })
     }
     fn fields(&self, known: &[&str]) -> std::result::Result<Map<String, Value>, String> {
@@ -1312,6 +1319,18 @@ mod tests {
             Ok(_) => panic!("not agent"),
             Err(why) => Err(why),
         };
+        for arguments in [
+            r#"{"name":"a","prompt":"work","store":"answer"}"#,
+            r#"{"name":"a","stop":true,"store":"answer"}"#,
+            r#"{"wait":[],"store":"answer"}"#,
+            r#"{"wait":["a","b"],"store":"answer"}"#,
+        ] {
+            assert_eq!(
+                agent(arguments).unwrap_err(),
+                r#"store needs a wait on one child: {"wait": ["NAME"], "store": "…"}"#
+            );
+        }
+        assert!(agent(r#"{"wait":["a"],"store":"answer"}"#).is_ok());
         let send = agent(r#"{"name":"rev-1","profile":"cheap","prompt":"look","load":"3"}"#);
         let action = AgentAction::Send {
             name: "rev-1".into(),
@@ -1320,7 +1339,7 @@ mod tests {
             load: Some("3".into()),
         };
         assert_eq!(send.unwrap(), (action, "rev-1 (cheap): look".into()));
-        let wait = agent(r#"{"wait":["a","b"],"timeout":0,"store":"w"}"#).unwrap();
+        let wait = agent(r#"{"wait":["a","b"],"timeout":0}"#).unwrap();
         let names = vec!["a".into(), "b".into()];
         let action = AgentAction::Wait {
             names,

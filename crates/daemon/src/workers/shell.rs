@@ -5,7 +5,7 @@ use lh_core::{
     conversation::{self, Message, Status, ToolResult},
     error::{Error, Result},
     tool::ShellCall,
-    value::{Load, VALUE_LIMIT},
+    value::{DIAGNOSTIC_LIMIT, Kind, Load, Part, VALUE_LIMIT},
 };
 use lh_host::{cancel::Flag, executor, objects::Objects};
 use lh_session::machine::Input;
@@ -77,16 +77,17 @@ fn perform(
     }
     let objects = Objects::open(&settings.directory)?;
     let mut output = objects.writer(VALUE_LIMIT)?;
+    let mut diagnostic = objects.writer(DIAGNOSTIC_LIMIT)?;
+    let mut dropped = false;
     let started = settings.clock.moment();
     let keep = settings.config.profile.command_output_bytes.0 as usize;
     let mut viewed = Vec::new();
     let ran = match call.command {
-        Some(_) => executor::execute(
+        Some(_) => executor::separate::execute(
             (call, input.as_ref()),
             settings.config.variables.as_slice(),
-            &mut output,
-            &mut viewed,
-            (conversation::OUTPUT_LIMIT, keep),
+            (&mut output, &mut diagnostic, &mut dropped),
+            (conversation::OUTPUT_LIMIT, keep, DIAGNOSTIC_LIMIT as usize),
             flag,
             &settings.clock,
         ),
@@ -117,7 +118,8 @@ fn perform(
             return Ok(Message::tool(call.tool_call_id.clone(), result, text));
         }
     };
-    let (result, text) = super::output::report(
+    let partial = run.status != Status::Exited || run.escaped;
+    let (mut result, mut text) = super::output::report(
         settings,
         run,
         output,
@@ -125,5 +127,29 @@ fn perform(
         (call.store.as_deref(), call.timeout),
         None,
     )?;
+    let diagnostic = diagnostic.finish(Kind::Bytes, None, partial || dropped)?;
+    if diagnostic.bytes > 0 {
+        let bytes = std::fs::read(objects.path(&diagnostic.id))?;
+        let shown = executor::Run::of(
+            (Status::Exited, None, None),
+            &bytes,
+            (DIAGNOSTIC_LIMIT as usize, keep),
+        );
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text += "[stderr]\n";
+        text += &shown.view(&format!("{number}/stderr"));
+        if dropped {
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text += "[stderr past 64 KiB was dropped]";
+        }
+        result.parts.push(Part {
+            name: "stderr".into(),
+            value: diagnostic,
+        });
+    }
     Ok(Message::tool(call.tool_call_id.clone(), result, text))
 }

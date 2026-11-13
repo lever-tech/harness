@@ -953,6 +953,15 @@ pub fn mcp_server() {
                 result
             }
             "tools/call" => {
+                if let Ok(raw) = std::env::var("LH_TEST_MCP_RESULT") {
+                    let mut out = fs::OpenOptions::new()
+                        .write(true)
+                        .open("/dev/fd/3")
+                        .unwrap();
+                    writeln!(out, "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{raw}}}").unwrap();
+                    out.flush().unwrap();
+                    continue;
+                }
                 let text = |text: String| json!({"content": [{"type": "text", "text": text}]});
                 match params["name"].as_str().unwrap() {
                     "echo" => text(params["arguments"].to_string()),
