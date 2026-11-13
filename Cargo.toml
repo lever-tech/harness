@@ -15,6 +15,7 @@ members = [
     "crates/tui",
     "crates/view",
     "crates/wasm",
+    "crates/yaml",
 ]
 default-members = ["crates/lh"]
 resolver = "3"

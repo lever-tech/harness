@@ -1,0 +1,300 @@
+# An offline example: data only, never executed by tests.
+include: [shared/settings.yaml, shared/policy.yaml]
+default: agent-0
+policy:
+  shell:
+    allow: [git status, git diff]
+    ask: [nix develop]
+  mcp:
+    allow: [docs.read]
+colors:
+  background: '#101010'
+  foreground: '#eeeeee'
+retry:
+  attempts: 3
+  delays: [1.0, 2.0, 4.0]
+limits:
+  bytes: 1048576
+  nodes: 100000
+  depth: 64
+metadata:
+  owner: example
+  description: 'A shared agent bundle'
+# Profiles can also be split by the loader; the reader only sees data.
+# Keep source order and positions when a loader splits this bundle.
+# Keep source order and positions when a loader splits this bundle.
+# Keep source order and positions when a loader splits this bundle.
+# Keep source order and positions when a loader splits this bundle.
+# Keep source order and positions when a loader splits this bundle.
+# Keep source order and positions when a loader splits this bundle.
+# Keep source order and positions when a loader splits this bundle.
+# Keep source order and positions when a loader splits this bundle.
+# Keep source order and positions when a loader splits this bundle.
+# Keep source order and positions when a loader splits this bundle.
+# Keep source order and positions when a loader splits this bundle.
+# Keep source order and positions when a loader splits this bundle.
+# Keep source order and positions when a loader splits this bundle.
+# Keep source order and positions when a loader splits this bundle.
+# Keep source order and positions when a loader splits this bundle.
+# Keep source order and positions when a loader splits this bundle.
+# Keep source order and positions when a loader splits this bundle.
+# Keep source order and positions when a loader splits this bundle.
+# Keep source order and positions when a loader splits this bundle.
+# Keep source order and positions when a loader splits this bundle.
+profiles:
+  agent-0:
+    # Provider and policy are data, not test-time effects.
+    endpoint: https://provider.example.invalid/v1
+    wire: example
+    model: "example-model"
+    hidden: false
+    rules:
+      - prompts/common.md
+      - prompts/review.md
+    agents: [worker-a, worker-b]
+    max_tokens: 32000
+    context_tokens: 200000
+    compact_threshold: 0.8
+    media: [image/png, application/pdf]
+    cost:
+      input: 1.0
+      output: 5.0
+    extra_body:
+      enabled: true
+      thinking: {type: adaptive, display: summarized}
+    instructions: |
+      Inspect the change.
+      Report the evidence.
+    description: >-
+      A careful agent
+      that preserves evidence.
+    skills:
+      research:
+        path: skills/research
+        enabled: true
+    notes: 'Do not hide errors'
+    tags: [review, evidence]
+  agent-1:
+    # Provider and policy are data, not test-time effects.
+    endpoint: https://provider.example.invalid/v1
+    wire: example
+    model: "example-model"
+    hidden: false
+    rules:
+      - prompts/common.md
+      - prompts/review.md
+    agents: [worker-a, worker-b]
+    max_tokens: 32000
+    context_tokens: 200000
+    compact_threshold: 0.8
+    media: [image/png, application/pdf]
+    cost:
+      input: 1.0
+      output: 5.0
+    extra_body:
+      enabled: true
+      thinking: {type: adaptive, display: summarized}
+    instructions: |
+      Inspect the change.
+      Report the evidence.
+    description: >-
+      A careful agent
+      that preserves evidence.
+    skills:
+      research:
+        path: skills/research
+        enabled: true
+    notes: 'Do not hide errors'
+    tags: [review, evidence]
+  agent-2:
+    # Provider and policy are data, not test-time effects.
+    endpoint: https://provider.example.invalid/v1
+    wire: example
+    model: "example-model"
+    hidden: false
+    rules:
+      - prompts/common.md
+      - prompts/review.md
+    agents: [worker-a, worker-b]
+    max_tokens: 32000
+    context_tokens: 200000
+    compact_threshold: 0.8
+    media: [image/png, application/pdf]
+    cost:
+      input: 1.0
+      output: 5.0
+    extra_body:
+      enabled: true
+      thinking: {type: adaptive, display: summarized}
+    instructions: |
+      Inspect the change.
+      Report the evidence.
+    description: >-
+      A careful agent
+      that preserves evidence.
+    skills:
+      research:
+        path: skills/research
+        enabled: true
+    notes: 'Do not hide errors'
+    tags: [review, evidence]
+  agent-3:
+    # Provider and policy are data, not test-time effects.
+    endpoint: https://provider.example.invalid/v1
+    wire: example
+    model: "example-model"
+    hidden: false
+    rules:
+      - prompts/common.md
+      - prompts/review.md
+    agents: [worker-a, worker-b]
+    max_tokens: 32000
+    context_tokens: 200000
+    compact_threshold: 0.8
+    media: [image/png, application/pdf]
+    cost:
+      input: 1.0
+      output: 5.0
+    extra_body:
+      enabled: true
+      thinking: {type: adaptive, display: summarized}
+    instructions: |
+      Inspect the change.
+      Report the evidence.
+    description: >-
+      A careful agent
+      that preserves evidence.
+    skills:
+      research:
+        path: skills/research
+        enabled: true
+    notes: 'Do not hide errors'
+    tags: [review, evidence]
+  agent-4:
+    # Provider and policy are data, not test-time effects.
+    endpoint: https://provider.example.invalid/v1
+    wire: example
+    model: "example-model"
+    hidden: false
+    rules:
+      - prompts/common.md
+      - prompts/review.md
+    agents: [worker-a, worker-b]
+    max_tokens: 32000
+    context_tokens: 200000
+    compact_threshold: 0.8
+    media: [image/png, application/pdf]
+    cost:
+      input: 1.0
+      output: 5.0
+    extra_body:
+      enabled: true
+      thinking: {type: adaptive, display: summarized}
+    instructions: |
+      Inspect the change.
+      Report the evidence.
+    description: >-
+      A careful agent
+      that preserves evidence.
+    skills:
+      research:
+        path: skills/research
+        enabled: true
+    notes: 'Do not hide errors'
+    tags: [review, evidence]
+  agent-5:
+    # Provider and policy are data, not test-time effects.
+    endpoint: https://provider.example.invalid/v1
+    wire: example
+    model: "example-model"
+    hidden: false
+    rules:
+      - prompts/common.md
+      - prompts/review.md
+    agents: [worker-a, worker-b]
+    max_tokens: 32000
+    context_tokens: 200000
+    compact_threshold: 0.8
+    media: [image/png, application/pdf]
+    cost:
+      input: 1.0
+      output: 5.0
+    extra_body:
+      enabled: true
+      thinking: {type: adaptive, display: summarized}
+    instructions: |
+      Inspect the change.
+      Report the evidence.
+    description: >-
+      A careful agent
+      that preserves evidence.
+    skills:
+      research:
+        path: skills/research
+        enabled: true
+    notes: 'Do not hide errors'
+    tags: [review, evidence]
+  agent-6:
+    # Provider and policy are data, not test-time effects.
+    endpoint: https://provider.example.invalid/v1
+    wire: example
+    model: "example-model"
+    hidden: false
+    rules:
+      - prompts/common.md
+      - prompts/review.md
+    agents: [worker-a, worker-b]
+    max_tokens: 32000
+    context_tokens: 200000
+    compact_threshold: 0.8
+    media: [image/png, application/pdf]
+    cost:
+      input: 1.0
+      output: 5.0
+    extra_body:
+      enabled: true
+      thinking: {type: adaptive, display: summarized}
+    instructions: |
+      Inspect the change.
+      Report the evidence.
+    description: >-
+      A careful agent
+      that preserves evidence.
+    skills:
+      research:
+        path: skills/research
+        enabled: true
+    notes: 'Do not hide errors'
+    tags: [review, evidence]
+  agent-7:
+    # Provider and policy are data, not test-time effects.
+    endpoint: https://provider.example.invalid/v1
+    wire: example
+    model: "example-model"
+    hidden: false
+    rules:
+      - prompts/common.md
+      - prompts/review.md
+    agents: [worker-a, worker-b]
+    max_tokens: 32000
+    context_tokens: 200000
+    compact_threshold: 0.8
+    media: [image/png, application/pdf]
+    cost:
+      input: 1.0
+      output: 5.0
+    extra_body:
+      enabled: true
+      thinking: {type: adaptive, display: summarized}
+    instructions: |
+      Inspect the change.
+      Report the evidence.
+    description: >-
+      A careful agent
+      that preserves evidence.
+    skills:
+      research:
+        path: skills/research
+        enabled: true
+    notes: 'Do not hide errors'
+    tags: [review, evidence]
