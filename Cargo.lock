@@ -121,6 +121,7 @@ dependencies = [
  "lh-core",
  "lh-fields",
  "lh-wire",
+ "lh-yaml",
  "serde",
  "serde_json",
  "serde_yaml",
