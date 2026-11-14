@@ -7,8 +7,10 @@
 use super::{Invocation, config_path, resolve::Wanted};
 use lh_core::error::{Error, Fact, Result};
 use lh_daemon::client::{self, Connection};
-use lh_front::theme::Theme;
-use lh_host::{clock::Clock, config::Config};
+use lh_host::{
+    clock::Clock,
+    config::{Config, Looks},
+};
 use lh_session::protocol::{Down, Up};
 use lh_terminal::{Input, Terminal};
 use lh_view::{
@@ -86,7 +88,7 @@ pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u
 
     // Refuse before starting a daemon or making a session for nobody.
     require_tty()?;
-    let theme = theme(invocation)?;
+    let looks = looks(invocation)?;
 
     let mut connection = connect(invocation)?;
     let (session, made) = match invocation.get("session") {
@@ -98,12 +100,12 @@ pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u
     // screen is still the shell's.
     wanted.settle(&mut connection, &session, made, &mut |_| Ok(()))?;
 
-    open(invocation, connection, session, &theme, prompt)
+    open(invocation, connection, session, looks, prompt)
 }
 
 /// Opens the first session that needs the person, without creating one.
 pub(super) fn next(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
-    let theme = theme(invocation)?;
+    let looks = looks(invocation)?;
     let mut connection = connect(invocation)?;
     let briefs = super::resolve::watch(&mut connection)?;
     let chosen = lh_session::roster::list(&briefs, None)
@@ -114,7 +116,7 @@ pub(super) fn next(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u
         Some((_, brief)) => {
             let session = brief.id.clone();
 
-            open(invocation, connection, session, &theme, None)
+            open(invocation, connection, session, looks, None)
         }
         None => {
             writeln!(out, "no session needs you")?;
@@ -124,13 +126,16 @@ pub(super) fn next(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u
     }
 }
 
-/// How this client looks, read before anything is started for it: a theme
+/// How this client looks, read before anything is started for it: a file
 /// that cannot be read is said while the screen is still the shell's. With
 /// no file there is no theme to read, and what is missing is the owner's
 /// to say.
-fn theme(invocation: &Invocation<'_>) -> Result<Theme> {
-    match Config::theme(&config_path(invocation)?) {
-        Err(error) if error.name() == Error::FILE_NOT_FOUND => Ok(Theme::default()),
+fn looks(invocation: &Invocation<'_>) -> Result<Looks> {
+    match Config::looks(&config_path(invocation)?) {
+        Err(error) if error.name() == Error::FILE_NOT_FOUND => Ok(Looks {
+            theme: Default::default(),
+            border: lh_front::border::Part::all(),
+        }),
         read => read,
     }
 }
@@ -158,12 +163,12 @@ fn open(
     invocation: &Invocation<'_>,
     connection: Connection,
     session: String,
-    theme: &Theme,
+    looks: Looks,
     prompt: Option<String>,
 ) -> Result<u8> {
     require_tty()?;
     let mut terminal = Terminal::enter()?;
-    terminal.dress(theme);
+    terminal.dress(&looks.theme);
     let (width, height) = terminal.size();
     let env = Env {
         utc_offset_seconds: utc_offset(),
@@ -177,6 +182,7 @@ fn open(
         directory: here()?,
         auto: invocation.has("auto"),
         program: format!("{} v{}", lh_host::TITLE, lh_host::VERSION),
+        border: looks.border,
         started_unix_ms: clock.wall_ms(),
     };
     let client: String = connection.identity().into();

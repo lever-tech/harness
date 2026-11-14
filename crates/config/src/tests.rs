@@ -432,6 +432,8 @@ fn effort_allowlist_bounds_the_picker_and_overrides() {
     assert_eq!(refused.name(), "InvalidEffort");
 }
 
+#[path = "tests/border.rs"]
+mod border;
 #[path = "tests/closed.rs"]
 mod closed;
 #[path = "tests/theme.rs"]

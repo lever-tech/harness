@@ -32,7 +32,7 @@ use crate::{
 };
 use lh_core::policy::Approval;
 use lh_front::keys::{Key, MouseKind};
-use lh_front::{Line, line::Style};
+use lh_front::{Line, border::Part, line::Style};
 use lh_session::{
     protocol::{Down, Up},
     record::Seq,
@@ -122,6 +122,8 @@ pub struct Origin {
     /// What the program calls itself, with its version: shown with its
     /// mark where a session has not begun. Empty, neither is.
     pub program: String,
+    /// What the border of the draft says of the session, in this order.
+    pub border: Vec<Part>,
     /// The time, in milliseconds since 1970, at which the clock `handle`
     /// and `screen` are given read 0.
     pub started_unix_ms: u64,

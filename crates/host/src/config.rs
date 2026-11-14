@@ -28,6 +28,13 @@ use std::{
 /// which a field may replace: the engine's, not the configuration's.
 pub const COMPACT: &str = include_str!("prompts/compact.md");
 
+/// What a file says of a client: how it looks, and what the border of the
+/// draft says of a session.
+pub struct Looks {
+    pub theme: lh_front::theme::Theme,
+    pub border: Vec<lh_front::border::Part>,
+}
+
 /// One selected profile and the shared settings, as `lh-config` resolved them
 /// from the files read here, with the host's variables beside them.
 #[derive(Clone)]
@@ -85,12 +92,18 @@ impl Config {
         settings::Config::offered(&tree(&path)?)
     }
 
-    /// How the file at `path` says a client looks.
-    pub fn theme(path: &Path) -> Result<lh_front::theme::Theme> {
+    /// How the file at `path` says a client looks, and what the border of
+    /// the draft says of a session.
+    pub fn looks(path: &Path) -> Result<Looks> {
         let path = absolute(path)?;
-        let theme = tree(&path).and_then(|tree| lh_config::theme::theme(&tree));
+        let looks = tree(&path).and_then(|tree| {
+            let theme = lh_config::theme::theme(&tree)?;
+            let border = lh_config::border::border(&tree)?;
 
-        theme.map_err(|error| root_place(error, &path))
+            Ok(Looks { theme, border })
+        });
+
+        looks.map_err(|error| root_place(error, &path))
     }
 
     /// Read all listed and reachable profiles and prompts, aggregating failures.

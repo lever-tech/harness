@@ -30,6 +30,7 @@ fn origin() -> Origin {
         directory: "/work".into(),
         auto: false,
         program: String::new(),
+        border: lh_front::border::Part::all(),
         started_unix_ms: 10 * DAY_MS,
     }
 }

@@ -414,6 +414,28 @@ theme:
   not empty no color is used; attributes stay, and a role with a background
   of its own is shown reversed.
 
+## Border
+
+`border` lists what the border of the draft says of the session, at its
+right, in the order written. A part with nothing to say is left out, and
+where the columns run short the last parts are: the order is also what
+matters most to you.
+
+```yaml
+border: [profile, model, effort, context, cache, cost]
+```
+
+- `zoom`: how the history is shown, when not the usual way.
+- `profile`, `model`, `effort`: what the session runs on; the effort only
+  when you or the profile chose one.
+- `context`: how many tokens the provider last counted for the context.
+- `cache`: for how long the provider still has it, or that it has let go
+  and what the next request costs for it; see `cache_ttl` under Cost.
+- `cost`: what the session has cost.
+
+A file with no `border` has them all, in this order; `border: []` says
+nothing. Like `theme`, the client reads it from its own file when it starts.
+
 ## Checking a file
 
 ```text

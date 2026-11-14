@@ -1,5 +1,6 @@
 //! Portable styled lines, Markdown parsing and display-column measurement.
 #![deny(unreachable_pub, clippy::pub_use)]
+pub mod border;
 pub mod keys;
 pub mod line;
 pub mod markdown;
