@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use std::{
     fs::{self, File, OpenOptions},
     io::{ErrorKind, Read, Write},
-    os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
+    os::unix::{ffi::OsStrExt, fs::OpenOptionsExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, ExitStatus, Stdio},
 };
@@ -25,11 +25,25 @@ pub(super) struct Script {
 }
 impl Script {
     fn start(root: &Path, prompt: &str, tag: &str) -> Self {
+        Self::begin(root, prompt, tag, false)
+    }
+
+    /// A run of one prompt in a new session: at the daemon's socket, or
+    /// `through` the command that reaches it, as the leader of a process
+    /// group of its own, which a terminal's Ctrl-C would signal whole.
+    fn begin(root: &Path, prompt: &str, tag: &str, through: bool) -> Self {
+        let state = root.join("daemon");
         let mut command = crate::lh(root);
-        command
-            .args(["run", "--json", "--state-dir"])
-            .arg(root.join("daemon"))
-            .args(["--session", "new", "--prompt", prompt]);
+        command.args(["run", "--json"]);
+
+        if through {
+            command.arg("--host").arg(crate::reach(&state));
+            command.process_group(0);
+        } else {
+            command.arg("--state-dir").arg(&state);
+        }
+        command.args(["--session", "new", "--prompt", prompt]);
+
         let owner =
             crate::daemon::Owner::configured(root, &root.join("config/lh/config.yaml"), &command);
         Self::spawn(root, &mut command, tag, owner)
@@ -156,12 +170,18 @@ fn assert_requests(requests: &[lh_testkit::Captured], prompt: &str, expected: us
 }
 #[test]
 fn scripted_interrupt_and_terminate_cancel_the_accepted_root_not_just_its_view() {
-    for (signal, tag) in [(libc::SIGINT, "interrupt"), (libc::SIGTERM, "terminate")] {
+    // The last is Ctrl-C at a client of a daemon elsewhere: the command
+    // that reaches it gets the signal too, and still carries the request.
+    for (signal, tag, through) in [
+        (libc::SIGINT, "interrupt", false),
+        (libc::SIGTERM, "terminate", false),
+        (libc::SIGINT, "interrupt-through", true),
+    ] {
         let tmp = lh_testkit::tempdir();
         let provider = shared::Provider::start(vec![chat(None, "must not complete")]);
         configure(tmp.path(), &provider.url());
         let prompt = "cancel this accepted scripted root on an explicit signal";
-        let mut script = Script::start(tmp.path(), prompt, tag);
+        let mut script = Script::begin(tmp.path(), prompt, tag, through);
         provider.arrived(0);
         let session = fs::read_dir(tmp.path().join("daemon/sessions"))
             .unwrap()
@@ -171,9 +191,12 @@ fn scripted_interrupt_and_terminate_cancel_the_accepted_root_not_just_its_view()
             .path();
         provider.stream_text(0, "scripted signal request is live");
         script.until_text("scripted signal request is live");
-        // SAFETY: only this owned, unreaped CLI child is signalled, after
-        // its own output positively identified the accepted live request.
-        assert_eq!(unsafe { libc::kill(script.child.id() as i32, signal) }, 0);
+        let id = script.child.id() as i32;
+        let whom = if through { -id } else { id };
+        // SAFETY: only this owned, unreaped CLI child is signalled, or the
+        // group it leads, after its own output positively identified the
+        // accepted live request.
+        assert_eq!(unsafe { libc::kill(whom, signal) }, 0);
         assert_eq!(script.wait().code(), Some(130), "{tag}");
         provider.expect_closed();
         assert!(script.owner.alive());

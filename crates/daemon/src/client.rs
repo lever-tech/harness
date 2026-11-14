@@ -1,10 +1,14 @@
 //! Two blocking socket halves. Only the reader runs on a background thread.
 //!
+//! The owner is on this machine, behind its socket, or anywhere a command
+//! reaches: `through` runs one and talks to its stdin and stdout, which
+//! `lh pipe` at the other end joins to the owner's socket there.
+//!
 //! Disable the default `server` feature to omit registry, actors and workers.
 use crate::transport::{LINE_LIMIT, RECORD_LIMIT, encode, read_line, read_line_checked};
 use lh_core::error::{Error, Fact, Result};
 use lh_host::{
-    file,
+    cancel, file,
     socket::{self, reader::Reader},
 };
 use lh_session::protocol::{Down, Greeting, Up, VERSION};
@@ -16,9 +20,11 @@ use std::{
         unix::{
             fs::{MetadataExt, PermissionsExt},
             net::UnixStream,
+            process::CommandExt,
         },
     },
     path::Path,
+    process::{Child, Command, Stdio},
     sync::mpsc::{self, Receiver},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -28,6 +34,11 @@ mod start;
 
 /// Maximum time spent connecting, greeting or writing one request.
 pub const WAIT: Duration = Duration::from_secs(3);
+/// How long a command may take to reach an owner elsewhere and be greeted.
+const FAR_WAIT: Duration = Duration::from_secs(30);
+/// Why an owner elsewhere answered as another version.
+const FAR_OTHER: &str = "the lh the command reaches is of another version than this one: \
+    have the same lh at both ends";
 /// Why an owner of another version answered at all.
 const OTHER: &str = "the sessions here are owned by an lh of another version that is in use: \
     close its other clients and let its turns end, or end it, then come again";
@@ -43,18 +54,110 @@ pub struct Connection {
     /// Every complete message, in order. Closure means disconnected or invalid input.
     pub events: Receiver<Down>,
     client: String,
+    /// The command the connection goes through, when the owner is elsewhere.
+    through: Option<Child>,
+}
+
+/// A prompt identity nobody has had: sixteen hex digits, not all zero.
+fn identity() -> Result<String> {
+    let mut bytes = [0; 8];
+    file::fill(&mut bytes)?;
+    bytes[0] |= 1;
+
+    Ok(lh_core::digest::hex(&bytes))
 }
 
 /// Opens an attachment with a fresh prompt identity and checks the protocol version.
 pub fn open(path: &Path, attended: bool) -> Result<Connection> {
-    let mut bytes = [0; 8];
-    loop {
-        file::fill(&mut bytes)?;
-        if bytes != [0; 8] {
-            break;
+    open_as(path, &identity()?, attended)
+}
+
+/// Connects to an owner wherever `command` reaches one: `/bin/sh` runs the
+/// line, and its stdin and stdout are the connection, as `ssh HOST lh pipe`
+/// makes them. Nothing is started here and no state of this machine is
+/// read. What the command writes to stderr is the person's to read, and it
+/// may ask them at the terminal, as `ssh` does for a passphrase.
+pub fn through(command: &str, attended: bool, client: Option<String>) -> Result<Connection> {
+    let client = match client {
+        Some(client) => client,
+        None => identity()?,
+    };
+    let (near, far) = lh_host::executor::pair()?;
+
+    let mut shell = Command::new("/bin/sh");
+    shell.arg("-c").arg(command);
+    shell.stdin(Stdio::from(OwnedFd::from(far.try_clone()?)));
+    shell.stdout(Stdio::from(OwnedFd::from(far)));
+
+    if caught(libc::SIGINT) {
+        // Ctrl-C reaches the command as it reaches this client, which
+        // catches it to stop a turn: the request to stop has to pass
+        // through the command. An exec makes a caught signal the default
+        // again, so the command is told to ignore it, and is ended by this
+        // client when it leaves.
+        // SAFETY: signal is async-signal-safe; nothing else runs after fork.
+        unsafe {
+            shell.pre_exec(|| {
+                libc::signal(libc::SIGINT, libc::SIG_IGN);
+                Ok(())
+            });
         }
     }
-    open_as(path, &lh_core::digest::hex(&bytes), attended)
+
+    let mut child = lh_host::executor::spawn(&mut shell)?;
+    // Its far end is the command's alone now: when the command ends, so
+    // does the wait for an answer.
+    drop(shell);
+
+    match greet(near, &client, attended, "", FAR_WAIT) {
+        Ok(mut connection) => {
+            connection.through = Some(child);
+
+            Ok(connection)
+        }
+
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+
+            Err(match error.name() {
+                "ProtocolVersion" => {
+                    Error::new("ProtocolVersion").with(Fact::Reason(FAR_OTHER.into()))
+                }
+                // The command said why on stderr, if it knew.
+                "DaemonClosed" => Error::new("HostUnreachable"),
+                _ => error,
+            }
+            .with(Fact::Detail("through", command.into())))
+        }
+    }
+}
+
+/// Whether this process handles `signal` itself, neither left as it was nor
+/// ignored.
+fn caught(signal: libc::c_int) -> bool {
+    // SAFETY: sigaction is plain C storage, and only read here.
+    let action = unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(signal, std::ptr::null(), &mut action);
+
+        action.sa_sigaction
+    };
+
+    action != libc::SIG_DFL && action != libc::SIG_IGN
+}
+
+/// The owner's socket as it is, before any greeting, for a client elsewhere
+/// that greets for itself: `lh pipe` joins it to its stdin and stdout. An
+/// owner is started if there is none.
+pub fn socket(state_dir: &Path, launch: &Launch) -> Result<UnixStream> {
+    drop(connect_or_start_with(state_dir, launch)?);
+
+    let path = state_dir.canonicalize()?.join("daemon.sock");
+    let stream = socket::connect(&path, WAIT)?;
+    socket::peer(&stream)?;
+
+    Ok(stream)
 }
 
 /// Which lh the file at `program` is, for `Up::Hello`: another file, or
@@ -98,6 +201,32 @@ fn attach(
     if meta.permissions().mode() & 0o7777 != 0o600 {
         return Err(Error::new("UnsafePermissions"));
     }
+    let writer = socket::connect(path, wait)?;
+    socket::peer(&writer)?;
+
+    greet(writer, client, attended, build, remaining()?)
+}
+
+/// Greets the owner at the other end of `writer` within `wait`, and reads
+/// what it sends from then on.
+fn greet(
+    mut writer: UnixStream,
+    client: &str,
+    attended: bool,
+    build: &str,
+    wait: Duration,
+) -> Result<Connection> {
+    let until = Instant::now()
+        .checked_add(wait)
+        .ok_or(Error::new("InvalidStartupWait"))?;
+    let remaining = || {
+        let wait = until.saturating_duration_since(Instant::now());
+        if wait.is_zero() {
+            Err(Error::new("DaemonStartupTimeout"))
+        } else {
+            Ok(wait)
+        }
+    };
     if client.len() != 16
         || client == "0000000000000000"
         || !client
@@ -106,8 +235,6 @@ fn attach(
     {
         return Err(Error::new("InvalidClient"));
     }
-    let mut writer = socket::connect(path, wait)?;
-    socket::peer(&writer)?;
     writer.set_write_timeout(Some(remaining()?))?;
     // Its reads are ended by a `shutdown` of `writer`, from the thread that
     // owns the connection.
@@ -124,7 +251,27 @@ fn attach(
     let greeting = read_line_checked(&mut input, 1024, |reader| {
         let stream = reader.get_ref().stream();
         stream.set_read_timeout(Some(remaining()?))?;
-        Ok(())
+
+        // An answer, or the signal of a client that is asked to leave
+        // while it waits for one: a command may take its time to reach an
+        // owner elsewhere.
+        let mut waited = [
+            libc::pollfd {
+                fd: stream.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: cancel::CANCELLED.wake_fd()?,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let ms = remaining()?.as_millis().min(i32::MAX as u128) as i32;
+        // SAFETY: two initialized pollfds; both descriptors outlive the call.
+        unsafe { libc::poll(waited.as_mut_ptr(), 2, ms) };
+
+        cancel::check(&cancel::CANCELLED)
     })?
     .ok_or(Error::new("DaemonClosed"))?;
     match Greeting::read(&greeting) {
@@ -160,6 +307,7 @@ fn attach(
         reader: Some(reader),
         events,
         client: client.into(),
+        through: None,
     })
 }
 
@@ -198,6 +346,13 @@ impl Drop for Connection {
 
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
+        }
+
+        // The command has nothing left to carry. The sessions are the
+        // owner's, wherever it is, and go on.
+        if let Some(mut command) = self.through.take() {
+            let _ = command.kill();
+            let _ = command.wait();
         }
     }
 }

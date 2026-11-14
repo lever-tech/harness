@@ -101,7 +101,7 @@ impl Command {
         assert!(!self.prepared, "a command is spawned only once");
         self.prepared = true;
         if self.args.first().is_some_and(|arg| arg == "run")
-            && !self.args.iter().any(|arg| arg == "--state-dir")
+            && !(self.args.iter()).any(|arg| arg == "--state-dir" || arg == "--host")
         {
             let option = |name| {
                 self.args

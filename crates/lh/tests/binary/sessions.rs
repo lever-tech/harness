@@ -150,6 +150,53 @@ fn sessions_prints_the_same_state_as_text_and_json() {
 }
 
 #[test]
+fn a_client_is_one_of_the_daemon_the_command_of_host_reaches() {
+    let provider = Peer::start(vec![response(&chat(None))]);
+    let (root, mut owner, connection) = inventory(&provider, &["alpha001", "beta0001"]);
+    let reach = crate::reach(&owner.state);
+    let through = |words: &[&str], host: &str| {
+        let mut command = crate::lh(root.path());
+        // Nothing of this machine is read: it has no state to find.
+        command.env("XDG_STATE_HOME", "/dev/null/none");
+        command.args(words).args(["--host", host]);
+
+        super::command::output(&mut command)
+    };
+    let said = |output: &Output| String::from_utf8(output.stderr.clone()).unwrap();
+
+    let listed = through(&["sessions"], &reach);
+    lh_testkit::succeeded(&listed);
+    assert_eq!(
+        String::from_utf8(listed.stdout).unwrap(),
+        "alpha0  idle  now\nbeta00  idle  now\n"
+    );
+
+    // A turn there, followed from here to its end.
+    let run = ["run", "--session", "bet", "--prompt", "go", "--json"];
+    let ran = through(&run, &reach);
+    lh_testkit::succeeded(&ran);
+    let ran = String::from_utf8(ran.stdout).unwrap();
+    assert!(ran.contains("\"session\":\"beta0001\""), "{ran}");
+    assert!(ran.contains("\"type\":\"done\""), "{ran}");
+
+    // A command that reaches nothing says why itself, and is named.
+    let nowhere = through(&["sessions"], "echo no route >&2; exit 3");
+    assert_eq!(nowhere.status.code(), Some(1));
+    assert_eq!(
+        said(&nowhere),
+        "no route\nlh: HostUnreachable\n  through: echo no route >&2; exit 3\n"
+    );
+
+    // A place is named one way.
+    let both = through(&["sessions", "--state-dir", "daemon"], &reach);
+    assert_eq!(both.status.code(), Some(2), "{}", said(&both));
+
+    drop(connection);
+    owner.stop(libc::SIGTERM);
+    assert_eq!(provider.finish().len(), 1);
+}
+
+#[test]
 fn watch_prints_one_changed_row_and_exits_quietly_on_a_closed_pipe_write() {
     let provider = Peer::start(vec![]);
     let (root, owner, mut connection) = inventory(&provider, &["alpha001"]);

@@ -6,12 +6,9 @@
 //! session.
 use super::{Invocation, config_path};
 use lh_core::error::{Error, Fact, Result};
-use lh_daemon::client::{self, Connection, Launch};
+use lh_daemon::client::{self, Connection};
 use lh_front::theme::Theme;
-use lh_host::{
-    clock::Clock,
-    config::{self, Config},
-};
+use lh_host::{clock::Clock, config::Config};
 use lh_session::protocol::{Down, Up};
 use lh_terminal::{Input, Terminal};
 use lh_view::{
@@ -22,7 +19,6 @@ use std::{
     collections::VecDeque,
     io::{IsTerminal, Write},
     os::fd::AsRawFd,
-    path::PathBuf,
     sync::mpsc::TryRecvError,
     time::Duration,
 };
@@ -102,26 +98,15 @@ fn theme(invocation: &Invocation<'_>) -> Result<Theme> {
     }
 }
 
-/// Connects each terminal entry with the same launch options.
+/// Connects each terminal entry the same way, as a client a person is at.
 fn connect(invocation: &Invocation<'_>) -> Result<Connection> {
     connect_as(invocation, None)
 }
 
 /// Connects under `client`, the name of a client that comes back; under a
-/// new name without one. The daemon is started if there is none.
+/// new name without one.
 fn connect_as(invocation: &Invocation<'_>, client: Option<String>) -> Result<Connection> {
-    let state = invocation
-        .get("state-dir")
-        .map(PathBuf::from)
-        .map_or_else(config::state_root, Ok)?;
-    let mut launch = Launch::current()?;
-    launch.attended = true;
-    launch.client = client;
-    if invocation.has("config") {
-        launch.config = Some(config_path(invocation)?);
-    }
-
-    client::connect_or_start_with(&state, &launch)
+    super::connect(invocation, true, client)
 }
 
 fn require_tty() -> Result<()> {

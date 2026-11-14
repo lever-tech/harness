@@ -1,16 +1,16 @@
 //! The owner's list, printed once or followed without taking a terminal,
 //! and the sessions put away from it or brought back.
-use super::{Invocation, config_path, resolve};
+use super::{Invocation, resolve};
 use lh_core::error::{Error, Fact, Result};
-use lh_daemon::client::{self, Connection, Launch};
+use lh_daemon::client::{self, Connection};
 use lh_front::{line::safe, width::columns};
-use lh_host::{clock::Clock, config, output};
+use lh_host::{clock::Clock, output};
 use lh_session::{
     protocol::{Down, Up},
     roster::{self, Brief},
 };
 use serde_json::json;
-use std::{collections::BTreeMap, io::Write, path::PathBuf};
+use std::{collections::BTreeMap, io::Write};
 
 /// The tag of the one request `archive` and `restore` make.
 const SHELVE: u64 = 1;
@@ -74,16 +74,7 @@ fn shelve(connection: &mut Connection, up: Up) -> std::result::Result<u8, String
 /// A client nobody attends, of the owner `--state-dir` names; one is
 /// started if there is none.
 fn connect(invocation: &Invocation<'_>) -> Result<Connection> {
-    let state = invocation
-        .get("state-dir")
-        .map(PathBuf::from)
-        .map_or_else(config::state_root, Ok)?;
-    let mut launch = Launch::current()?;
-    if invocation.has("config") {
-        launch.config = Some(config_path(invocation)?);
-    }
-
-    client::connect_or_start_with(&state, &launch)
+    super::connect(invocation, false, None)
 }
 
 /// Keeps one current brief per id; updates never accumulate a history.

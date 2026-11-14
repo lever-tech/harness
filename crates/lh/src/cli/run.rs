@@ -8,11 +8,8 @@ use lh_core::{
     conversation::Role,
     error::{Error, Fact, Result},
 };
-use lh_daemon::client::{self, Connection, Launch};
-use lh_host::{
-    cancel::{self, Signals},
-    config,
-};
+use lh_daemon::client::{self, Connection};
+use lh_host::cancel::{self, Signals};
 use lh_session::{
     machine::Live,
     protocol::{Down, Event, Up},
@@ -20,7 +17,6 @@ use lh_session::{
 };
 use std::{
     io::Write,
-    path::PathBuf,
     sync::{atomic::Ordering, mpsc::RecvTimeoutError},
     time::Duration,
 };
@@ -66,22 +62,19 @@ pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8
     }
 
     let _signals = Signals::install()?;
-    let state = invocation
-        .get("state-dir")
-        .map(PathBuf::from)
-        .map_or_else(config::state_root, Ok)?;
-    if named == "new" && !state.join(lh_daemon::socket::NAME).try_exists()? {
+    // An owner started here for a new session needs a configuration: one
+    // elsewhere has its own.
+    let here = !invocation.has("host");
+    let state = super::state_dir(invocation)?;
+
+    if here && named == "new" && !state.join(lh_daemon::socket::NAME).try_exists()? {
         let path = config_path(invocation)?;
         if !path.try_exists()? {
             return super::missing(Err(Error::new(Error::FILE_NOT_FOUND)), &path, invocation);
         }
     }
 
-    let mut launch = Launch::current()?;
-    if invocation.has("config") {
-        launch.config = Some(config_path(invocation)?);
-    }
-    let mut connection = client::connect_or_start_with(&state, &launch)?;
+    let mut connection = super::connect(invocation, false, None)?;
 
     let session = match named {
         "new" => {
