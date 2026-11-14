@@ -417,12 +417,35 @@ fn a_wait_is_answered_by_the_report_that_holds_the_send() {
         "review (reviewer): done · 1 turn\nit is fine\n"
     );
 
-    // Nothing runs now: a wait reads how they stand.
+    // Nothing runs now: a wait reads how they stand. Among others, an
+    // answer that was given is not said again.
     let (told, said) = reply();
     stage.post(wait(&root, "w", &["review", "ghost"], None, told));
     assert_eq!(
         said.try_recv().unwrap().unwrap(),
-        "review (reviewer): done · 1 turn\nit is fine\n\nghost: not started\n"
+        "review (reviewer): done · 1 turn\n\
+         answer given before; {\"wait\": [\"review\"]} repeats it\n\n\
+         ghost: not started\n"
+    );
+
+    // A wait for that child alone says it as often as it is asked.
+    let (told, said) = reply();
+    stage.post(wait(&root, "w", &["review"], None, told));
+    assert_eq!(
+        said.try_recv().unwrap().unwrap(),
+        "review (reviewer): done · 1 turn\nit is fine\n"
+    );
+
+    // Its next answer is new to its parent, among others too.
+    let (told, _said) = reply();
+    stage.post(send(&root, "review", "and this", 9, 4, told));
+    stage.says(&review, done(2, 12, "that too"));
+
+    let (told, said) = reply();
+    stage.post(wait(&root, "w", &["review", "ghost"], None, told));
+    assert_eq!(
+        said.try_recv().unwrap().unwrap(),
+        "review (reviewer): done · 1 turn\nthat too\n\nghost: not started\n"
     );
 }
 

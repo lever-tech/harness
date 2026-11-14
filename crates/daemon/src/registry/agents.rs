@@ -397,7 +397,7 @@ impl<H: Host> Registry<H> {
             if index > 0 {
                 text.push_str("\n\n");
             }
-            text.push_str(&self.section(parent, name));
+            text.push_str(&self.section(parent, name, names.len() == 1));
         }
 
         text.push('\n');
@@ -412,16 +412,32 @@ impl<H: Host> Registry<H> {
     }
 
     /// How one child stands, in a line; then its last answer when it is
-    /// idle.
-    fn section(&mut self, parent: &str, name: &str) -> String {
+    /// idle. Among others, an answer its parent was given already is not
+    /// said again: a wait for that child `alone` says it.
+    fn section(&mut self, parent: &str, name: &str, alone: bool) -> String {
         let mut section = self.line(parent, name);
         let id = child(parent, name);
 
-        let idle = !self.busy(&id);
-        let answer = self.known.get(&id).and_then(|known| known.answer.as_ref());
+        if self.busy(&id) {
+            return section;
+        }
+        let Some(known) = self.known.get_mut(&id) else {
+            return section;
+        };
+        let Some(answer) = &known.answer else {
+            return section;
+        };
 
-        if let Some(answer) = answer.filter(|_| idle) {
-            section.push('\n');
+        let ended = known.brief.ended.as_ref().map(|ended| ended.seq);
+        let given = known.given.is_some() && known.given >= ended;
+
+        section.push('\n');
+        if given && !alone {
+            let again = format!("answer given before; {{\"wait\": [\"{name}\"]}} repeats it");
+
+            section.push_str(&again);
+        } else {
+            known.given = ended;
             section.push_str(answer);
         }
         section

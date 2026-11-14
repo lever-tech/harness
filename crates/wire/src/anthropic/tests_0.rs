@@ -154,6 +154,26 @@ fn a_reply_keeps_its_blocks_verbatim_and_shows_its_thinking() {
     validate_replay(&message).unwrap();
     assert_eq!(summary(state).as_deref(), Some("Let me look."));
 }
+/// A block sent whole in its start, as a gateway that does not stream
+/// sends it, keeps what the deltas would have brought.
+#[test]
+fn a_thought_that_begins_signed_keeps_its_signature() {
+    let whole = json!({"type":"thinking","thinking":"Let me look.","signature":"c2ln"});
+    let mut values = vec![start(json!([]))];
+    values.extend(block(0, whole.clone(), &[]));
+    values.extend(block(1, json!({"type":"text","text":"Done."}), &[]));
+    values.extend(end("end_turn"));
+
+    let reply = decoded(&values).unwrap();
+    let state = reply.message.provider_state.as_ref().unwrap();
+
+    assert_eq!(
+        json!(state.output),
+        json!([whole, {"type":"text","text":"Done."}])
+    );
+    validate_replay(&reply.message).unwrap();
+}
+
 #[test]
 fn observed_semantic_stops_are_final_before_message_stop() {
     for (reason, expected, rejected) in [
