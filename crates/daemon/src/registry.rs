@@ -253,6 +253,8 @@ impl<H: Host> Registry<H> {
     pub fn new(root: PathBuf, host: H, budget: usize) -> (Self, Receiver<Post>) {
         let (inbox, mailbox) = channel();
 
+        fork::sweep(&root);
+
         let registry = Self {
             root,
             host,

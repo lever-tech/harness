@@ -109,6 +109,21 @@ fn listed(list: &Receiver<Down>, count: usize) -> Vec<String> {
 }
 
 #[test]
+fn half_a_copy_left_by_a_daemon_that_died_is_gone_at_the_next_start() {
+    let dir = Dir::new();
+    let (half, other) = (dir.0.path().join(".fork-abc"), dir.0.path().join("auth"));
+
+    std::fs::create_dir_all(half.join("agents")).unwrap();
+    std::fs::write(half.join("agents/log"), "{}").unwrap();
+    std::fs::create_dir(&other).unwrap();
+
+    let _inbox = owner(&dir);
+
+    assert!(!half.exists());
+    assert!(other.is_dir());
+}
+
+#[test]
 fn a_session_is_put_away_with_its_agents_and_comes_back_as_it_was() {
     let dir = Dir::new();
     let inbox = owner(&dir);

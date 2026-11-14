@@ -82,6 +82,16 @@ impl<T> Menu<T> {
         self
     }
 
+    /// The menu with nothing typed: all of it is listed again, the cursor
+    /// on the item it was on.
+    pub fn clear(&mut self) {
+        let was = self.left.get(self.at).copied();
+        let _ = self.query.set(String::new());
+
+        self.filter();
+        self.at = (self.left.iter().position(|item| Some(*item) == was)).unwrap_or(0);
+    }
+
     pub fn title(&self) -> &str {
         &self.title
     }

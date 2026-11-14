@@ -121,6 +121,7 @@ impl App {
         self.menus.push(Stage {
             menu: Menu::new("send along · a file of a mount", items(&self.along.files)),
             text: Some(Action::Load),
+            held: None,
             sessions: false,
             search: None,
         });
