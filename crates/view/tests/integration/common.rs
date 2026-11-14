@@ -18,7 +18,7 @@ pub fn user(text: &str) -> Value {
 
 /// Record what lh told the model in a prompt's place.
 pub fn note(text: &str) -> Value {
-    message(json!({"role": "user", "content": text}))
+    message(json!({"role": "user", "content": text, "prompt": "note"}))
 }
 
 /// Record a shell batch with the named calls.

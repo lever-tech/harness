@@ -53,6 +53,7 @@ pub struct Message {
     pub result: Option<ToolResult>,
     /// Harness framing, never user authority. Compaction checkpoints are
     /// assistant messages; their continuation framing is added only on wire.
+    /// A note is a user message nobody sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<Prompt>,
     /// Tool and user messages only: files the model looks at, stored in the
@@ -70,6 +71,8 @@ pub struct Message {
 pub enum Prompt {
     /// A summary-only checkpoint, framed for continuation on the wire.
     Checkpoint,
+    /// What the conversation works with, said in it by the harness (`told`).
+    Note,
 }
 impl Message {
     pub fn text(role: Role, content: String) -> Self {
@@ -86,6 +89,14 @@ impl Message {
             own: None,
         }
     }
+    /// What the harness says in the conversation of what it works with.
+    pub fn note(text: String) -> Self {
+        Self {
+            prompt: Some(Prompt::Note),
+            ..Self::text(Role::User, text)
+        }
+    }
+    /// Whether somebody sent it: a prompt, and no note.
     pub fn typed(&self) -> bool {
         self.role == Role::User && self.prompt.is_none()
     }
@@ -453,12 +464,20 @@ impl Transcript {
             Role::Tool => 1,
             _ => 0,
         };
+        let framed = match message.prompt {
+            None => true,
+            Some(Prompt::Checkpoint) => {
+                message.role == Role::Assistant
+                    && message.tool_calls.is_empty()
+                    && message.reasoning.is_none()
+                    && message.provider_state.is_none()
+            }
+            Some(Prompt::Note) => {
+                message.role == Role::User && message.files.is_empty() && message.own.is_none()
+            }
+        };
         if (message.reasoning.is_some() && message.role != Role::Assistant)
-            || (message.prompt.is_some()
-                && (message.role != Role::Assistant
-                    || !message.tool_calls.is_empty()
-                    || message.reasoning.is_some()
-                    || message.provider_state.is_some()))
+            || !framed
             || (message.result.is_some() != (message.role == Role::Tool))
             || message.files.len() > files
             || !message.files.iter().all(Media::valid)
@@ -559,39 +578,36 @@ pub fn shell_schema(
         "type":"object","properties":properties,"required":[],"additionalProperties":false
     }})
 }
-/// The tools a request carries, with each shell's description naming what
-/// its commands run through now, so the model knows where they run.
-pub fn placed(tools: &[Value], shells: &[Shell]) -> Vec<Value> {
-    let mut tools = tools.to_vec();
+/// What a conversation is told of the tool `name`, in one line: for a
+/// shell, what its commands run through; for `mcp`, its servers; for
+/// `agent`, the profiles a child may run with. `before` is what the
+/// conversation said of it last, when that holds no longer.
+///
+/// No description says any of this. A description is its profile's alone,
+/// the same bytes for every conversation of the profile and for as long as
+/// one lasts; what a conversation works with is said in it, where it
+/// begins and where it changes, and what the model made before a change is
+/// still where it was made.
+///
+/// Measured for a shell that changed (X100, when a session had one shell
+/// and the line began "the session's shell changed"): without the line no
+/// run of eight began in the right place and three of five left a file in
+/// the wrong one; with it five of ten began right, one left a file, and a
+/// task took 2.5 requests for 4.1.
+pub fn told(name: &str, before: Option<&str>, now: &str) -> String {
+    match (name, before) {
+        ("mcp", None) => format!("[`mcp` servers: {now}]"),
+        ("mcp", Some(_)) => format!("[`mcp` servers from now on: {now}]"),
 
-    for tool in &mut tools {
-        let shell = shells.iter().find(|shell| tool["name"] == *shell.name);
+        ("agent", None) => format!("[`agent` profiles: {now}]"),
+        ("agent", Some(_)) => format!("[`agent` profiles from now on: {now}]"),
 
-        if let Some(shell) = shell
-            && let Some(Value::String(text)) = tool.get_mut("description")
-        {
-            let line = shell.launcher.line();
-            *text += &format!(" Commands run as the last argument of `{line}`.");
-        }
+        (_, None) => format!("[`{name}`: commands run as the last argument of `{now}`]"),
+        (_, Some(before)) => format!(
+            "[the tool `{name}` changed: commands ran as the last argument of `{before}` \
+             until now, and run as the last argument of `{now}` from now on]"
+        ),
     }
-
-    tools
-}
-/// What the conversation says when the person changed what the shell
-/// `name` runs through since the model last worked. The tool's description
-/// names only what is in force, and what the model made through the other
-/// is still where that one ran. Without this line no run of eight began in
-/// the right place and three of five left a file in the wrong one; with it
-/// five of ten began right, one left a file, and a task took 2.5 requests
-/// for 4.1 (measured, X100, when a session had one shell and the line
-/// began "the session's shell changed").
-pub fn moved(name: &str, before: &Argv, after: &Argv) -> String {
-    format!(
-        "[the tool `{name}` changed: commands ran as the last argument of `{}` until now, \
-         and run as the last argument of `{}` from now on]",
-        before.line(),
-        after.line()
-    )
 }
 /// The fields every tool shares: `timeout` and `store`. `default` ends the
 /// timeout's description, saying what leaving it out means, which differs by
@@ -605,14 +621,10 @@ fn shared(properties: &mut Value, default: Option<&str>) {
     }
     properties["store"] = json!({"type":"string","maxLength":NAME_LIMIT,"description":store});
 }
-/// The `mcp` tool: `text`, then the MCP `servers` the profile names; with
-/// none, it says so, for a conversation that already called it.
-pub fn mcp_schema(text: &str, servers: &[&str], timeout: u32) -> Value {
-    let servers = match servers {
-        [] => "No servers available.".into(),
-        servers => format!("Servers: {}.", servers.join(", ")),
-    };
-    let description = format!("{} {servers}", text.trim_end());
+/// The `mcp` tool: `text`. Which servers there are is the conversation's
+/// to say (`told`).
+pub fn mcp_schema(text: &str, timeout: u32) -> Value {
+    let description = text.trim_end();
     let mut properties = json!({
         "server":{"type":"string","description":"Server name."},
         "tool":{"type":"string","description":"Tool name."},
@@ -629,18 +641,12 @@ pub fn mcp_schema(text: &str, servers: &[&str], timeout: u32) -> Value {
         "type":"object","properties":properties,"required":["server"],"additionalProperties":false
     }})
 }
-/// The `agent` tool: `text`, then the `profiles` a child may run with and
-/// how many sessions of its whole tree may be in a turn at once, `cap`.
-/// `shell` is the tool whose `load` it reads as: the profile's first.
-pub fn agent_schema(text: &str, profiles: &[String], cap: u32, shell: &str) -> Value {
-    let profiles = match profiles {
-        [] => "No profiles available.".into(),
-        profiles => format!(
-            "Profiles: {}. At most {cap} run at once.",
-            profiles.join(", ")
-        ),
-    };
-    let description = format!("{} {profiles}", text.trim_end());
+/// The `agent` tool: `text`, then how many sessions of its whole tree may
+/// be in a turn at once, `cap`. Which profiles a child may run with is the
+/// conversation's to say (`told`). `shell` is the tool whose `load` it
+/// reads as: the profile's first.
+pub fn agent_schema(text: &str, cap: u32, shell: &str) -> Value {
+    let description = format!("{} At most {cap} run at once.", text.trim_end());
     let mut properties = json!({
         "name":{"type":"string","maxLength":64,"description":"Child name: a new one starts a child, a known one gets the message."},
         "profile":{"type":"string","description":"Profile for a new child."},

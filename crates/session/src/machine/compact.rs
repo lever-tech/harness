@@ -73,7 +73,8 @@ impl Machine {
     }
 
     /// New work has a source after the latest checkpoint. A retained tail
-    /// predates that checkpoint and must not trigger summaries of itself.
+    /// predates that checkpoint and must not trigger summaries of itself;
+    /// nor is a note work.
     fn has_new_work(&self) -> bool {
         let context = self.state.context();
         let checkpoints = context
@@ -84,6 +85,7 @@ impl Machine {
 
         context
             .iter()
+            .filter(|slot| slot.message.prompt != Some(Prompt::Note))
             .any(|slot| checkpoint.is_none_or(|seq| slot.source.seq > seq))
     }
 
@@ -271,6 +273,9 @@ impl Machine {
 
     /// Writes one checkpoint edit after a valid summary, discarding its
     /// reasoning and provider state, then completes or continues the turn.
+    /// The context it begins says what the session works with as a
+    /// conversation's first does, before its first prompt: of all that
+    /// what it keeps does not say.
     pub(super) fn summarized(&mut self, summary: Message, now: Now) -> Result<()> {
         let content_valid = summary
             .content
@@ -287,7 +292,14 @@ impl Machine {
         let mut checkpoint = Message::text(Role::Assistant, summary.content.unwrap());
         checkpoint.prompt = Some(Prompt::Checkpoint);
 
+        let kept = compacting.kept.iter().filter_map(|entry| match entry {
+            Entry::Keep(source) => Some(*source),
+            Entry::New(_) => None,
+        });
+        let note = self.state.note_in(kept).map(Message::note);
+
         let mut entries = vec![Entry::New(Box::new(checkpoint))];
+        entries.extend(note.map(|note| Entry::New(Box::new(note))));
         entries.extend(compacting.kept);
 
         let edit = Edit {

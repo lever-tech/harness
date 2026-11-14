@@ -6,6 +6,7 @@
 //! A record it refuses changes nothing, so the same function guards the
 //! writer and validates a log read back from disk.
 mod names;
+mod notes;
 
 use crate::input::{PENDING_LIMIT, valid_client};
 use crate::{
@@ -15,7 +16,7 @@ use crate::{
 use lh_core::{
     argv::{self, Argv, Shell},
     conversation::{
-        Call, Message, PROMPT_LIMIT, Skip, Status, ToolResult, Transcript, child_named,
+        Call, Message, PROMPT_LIMIT, Prompt, Skip, Status, ToolResult, Transcript, child_named,
     },
     error::{Error, Result},
     grant::Grant,
@@ -86,8 +87,8 @@ pub struct State {
     measured_len: usize,
     names: names::Names,
 
-    /// The shells the latest message was written under.
-    spoken: Vec<Shell>,
+    /// What each note told the model, by the tool it is of.
+    notes: BTreeMap<Source, Vec<(String, String)>>,
 
     /// The last request for a reply failed, and nothing was said since.
     after_failure: bool,
@@ -117,7 +118,7 @@ impl Default for State {
             children: BTreeMap::new(),
             measured_len: 0,
             names: names::Names::default(),
-            spoken: Vec::new(),
+            notes: BTreeMap::new(),
             after_failure: false,
             broken: BTreeSet::new(),
         }
@@ -188,17 +189,6 @@ impl State {
         self.header
             .as_ref()
             .map(|header| header.directory.as_path())
-    }
-
-    /// The shells the model last worked under that run through something
-    /// else now, each with what that was: the person changed them, and the
-    /// conversation does not say so yet.
-    pub fn moved(&self) -> impl Iterator<Item = (&Shell, &Argv)> {
-        self.spoken.iter().filter_map(|spoken| {
-            let now = self.shell(&spoken.name)?;
-
-            (*now != spoken.launcher).then_some((spoken, now))
-        })
     }
 
     /// The messages the next request sends, after the frame's instructions.
@@ -425,10 +415,11 @@ impl State {
                 };
                 require(message.own == prompt)?;
 
-                self.transcript.commit(message);
-                if self.spoken != self.shells() {
-                    self.spoken = self.shells().to_vec();
+                if message.prompt == Some(Prompt::Note) {
+                    self.noted(Source::record(seq));
                 }
+
+                self.transcript.commit(message);
 
                 if let Some(call) = &message.tool_call_id {
                     if self.decision(call).is_some() {
@@ -575,7 +566,19 @@ impl State {
             self.frame = Some(frame.clone());
         }
         self.names.edited(&slots);
+
+        // A note the edit wrote: a context a checkpoint begins says what
+        // the session works with before anything it keeps.
+        let wrote =
+            |slot: &Slot| slot.source.seq == seq && slot.message.prompt == Some(Prompt::Note);
+        let notes: Vec<_> = slots.iter().filter(|slot| wrote(slot)).collect();
+        let notes: Vec<_> = notes.into_iter().map(|slot| slot.source).collect();
+
         self.begin(seq, slots);
+
+        for note in notes {
+            self.noted(note);
+        }
 
         Ok(())
     }

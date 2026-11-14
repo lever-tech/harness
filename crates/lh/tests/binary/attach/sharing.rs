@@ -43,11 +43,7 @@ fn users(records: &[Record]) -> Vec<&str> {
     records
         .iter()
         .filter_map(|record| match record {
-            Record::Message { message, .. }
-                if message.role == lh_core::conversation::Role::User =>
-            {
-                message.content.as_deref()
-            }
+            Record::Message { message, .. } if message.typed() => message.content.as_deref(),
             _ => None,
         })
         .collect()

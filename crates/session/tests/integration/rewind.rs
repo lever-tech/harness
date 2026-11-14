@@ -30,12 +30,10 @@ fn at(session: &Session, wanted: &str) -> Seq {
     found.expect("the log holds it") as Seq
 }
 
-fn context(session: &Session) -> Vec<&str> {
+fn context(session: &Session) -> Vec<String> {
     let slots = session.machine.state().context().iter();
 
-    slots
-        .map(|slot| slot.message.content.as_deref().unwrap_or_default())
-        .collect()
+    texts(slots.map(|slot| &*slot.message))
 }
 
 /// The refusal by name, with nothing written since `records`.
@@ -79,9 +77,7 @@ fn a_rewind_restores_an_earlier_context_and_a_later_one_goes_forward_again() {
     // The next prompt goes on from there, and the log still replays.
     session.prompt("three");
     let (request, body) = session.request_body();
-    let sent: Vec<_> = (body.messages.iter())
-        .map(|message| message.content.as_deref().unwrap())
-        .collect();
+    let sent = texts(body.messages.iter().map(|message| &**message));
     assert_eq!(sent, ["one", "first", "three"]);
 
     session.feed(Input::Replied {
@@ -94,9 +90,11 @@ fn a_rewind_restores_an_earlier_context_and_a_later_one_goes_forward_again() {
     rewind(&mut session, second);
     assert_eq!(context(&session), ["one", "first", "two", "second"]);
 
-    // The beginning is a point too.
+    // The beginning is a point too: nothing is said there, the note of
+    // what the session works with neither, so the next turn says it again.
     rewind(&mut session, 0);
-    assert!(context(&session).is_empty());
+    assert!(session.machine.state().context().is_empty());
+    assert!(session.machine.state().note().is_some());
     assert!(State::replay(&session.log).is_ok());
 }
 
@@ -120,7 +118,7 @@ fn a_batch_of_calls_the_point_is_in_is_kept_whole() {
         rewind(&mut session, inside);
 
         assert!(matches!(session.log.last(), Some(Record::Rewind { to }) if *to == last));
-        assert_eq!(session.machine.state().context().len(), 4);
+        assert_eq!(context(&session).len(), 4);
 
         rewind(&mut session, prompt);
         assert_eq!(context(&session), ["go"]);

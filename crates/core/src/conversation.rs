@@ -1,7 +1,6 @@
 //! The conversation: messages, the shell calls in them, and their results, in
 //! an order the transcript checks.
 use crate::{
-    argv::{Argv, Shell},
     error::{Error, Result},
     json,
     media::{self, Kind, Media},

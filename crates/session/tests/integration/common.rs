@@ -1,5 +1,5 @@
 use lh_core::{
-    conversation::{Call, Message, Role, Status, ToolResult},
+    conversation::{Call, Message, Prompt, Role, Status, ToolResult},
     error::{Error, Fact},
     grant::{Grant, Layer, Tree},
     model::ModelResult,
@@ -232,10 +232,23 @@ impl Session {
         self.has(|effect| matches!(effect, Effect::Run(request) if request.request.call() == call))
     }
 
-    /// The log after its opening, one word per record.
+    /// The log after its opening, one word per record. The notes are left
+    /// out: a first turn begins with one, which says what the session
+    /// works with, and `settings` checks what they say and when.
     pub fn kinds(&self) -> Vec<String> {
-        self.log[OPENING..].iter().map(kind).collect()
+        let kinds = self.log[OPENING..].iter().map(kind);
+
+        kinds.filter(|kind| kind != "note").collect()
     }
+}
+
+/// What `messages` say, a text each. The notes are left out: see `kinds`.
+pub fn texts<'a>(messages: impl IntoIterator<Item = &'a Message>) -> Vec<String> {
+    let said = messages.into_iter();
+    let said = said.filter(|message| message.prompt != Some(Prompt::Note));
+
+    said.map(|message| message.content.clone().unwrap_or_default())
+        .collect()
 }
 
 pub fn kind(record: &Record) -> String {
@@ -243,6 +256,10 @@ pub fn kind(record: &Record) -> String {
     let name = value["type"].as_str().unwrap();
 
     let detail = match record {
+        // What the conversation works with, said by nobody.
+        Record::Message { message, .. } if message.prompt == Some(Prompt::Note) => {
+            return "note".to_owned();
+        }
         Record::Message { message, .. } => {
             let role = value["message"]["role"].as_str().unwrap().to_owned();
             match &message.result {

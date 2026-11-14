@@ -1,0 +1,103 @@
+//! What a conversation is told of what its session works with.
+//!
+//! No tool's description says where a shell's commands run, which MCP
+//! servers there are or which profiles a child may run with: a description
+//! is its profile's alone. A note says it in the conversation, a user
+//! message nobody sent: all of it where a context begins, and what changed
+//! since it was said. What a context says is what its notes told, so an
+//! edit or a rewind that drops a note leaves it to be said again.
+use super::State;
+use crate::record::Source;
+use lh_core::{argv::Argv, conversation::told};
+use std::collections::BTreeMap;
+
+impl State {
+    /// What the session works with now that no description says, by the
+    /// tool it is of, for each tool the frame offers: what a shell's
+    /// commands run through, the MCP servers and the profiles for an agent
+    /// that the grant holds.
+    fn standing(&self) -> Vec<(&str, String)> {
+        let tools = self.frame.iter().flat_map(|frame| &frame.tools);
+        let names = tools.filter_map(|tool| tool["name"].as_str());
+        let listed = |names: Vec<&str>| match names.as_slice() {
+            [] => "none".into(),
+            names => names.join(", "),
+        };
+
+        let mut facts = Vec::new();
+
+        for name in names {
+            let now = match (name, &self.grant) {
+                ("mcp", Some(grant)) => Some(listed(grant.servers())),
+                ("agent", Some(grant)) => Some(listed(grant.profiles())),
+                ("mcp" | "agent", None) => None,
+                (shell, _) => self.shell(shell).map(Argv::line),
+            };
+
+            facts.extend(now.map(|now| (name, now)));
+        }
+
+        facts
+    }
+
+    /// What a context of `sources` says of each tool: what the last note
+    /// in it that spoke of the tool told.
+    fn said(&self, sources: impl IntoIterator<Item = Source>) -> BTreeMap<&str, &str> {
+        let sources = sources.into_iter();
+        let notes = sources.filter_map(|source| self.notes.get(&source));
+        let facts = notes.flatten();
+
+        facts
+            .map(|(tool, told)| (tool.as_str(), told.as_str()))
+            .collect()
+    }
+
+    /// What a context of `sources` does not say of what the session works
+    /// with: each such tool, what the context says of it, and what holds
+    /// now. A context says nothing where it begins, and after a change
+    /// says what was so before.
+    fn untold(
+        &self,
+        sources: impl IntoIterator<Item = Source>,
+    ) -> Vec<(&str, Option<&str>, String)> {
+        let said = self.said(sources);
+        let mut untold = Vec::new();
+
+        for (tool, now) in self.standing() {
+            let before = said.get(tool).copied();
+
+            if before != Some(now.as_str()) {
+                untold.push((tool, before, now));
+            }
+        }
+
+        untold
+    }
+
+    /// The note that brings a context of `sources` up to date, when it is
+    /// not: a line for each tool it does not say the truth of.
+    pub fn note_in(&self, sources: impl IntoIterator<Item = Source>) -> Option<String> {
+        let line = |(tool, before, now): &(&str, Option<&str>, String)| told(tool, *before, now);
+        let lines: Vec<_> = self.untold(sources).iter().map(line).collect();
+
+        (!lines.is_empty()).then(|| lines.join("\n"))
+    }
+
+    /// The note that brings the conversation up to date, when it is not.
+    pub fn note(&self) -> Option<String> {
+        self.note_in(self.sources())
+    }
+
+    fn sources(&self) -> impl Iterator<Item = Source> {
+        self.context().iter().map(|slot| slot.source)
+    }
+
+    /// A note says all that its context does not: the context as it is
+    /// without what this note says.
+    pub(super) fn noted(&mut self, source: Source) {
+        let told = |(tool, _, now): (&str, _, String)| (tool.to_owned(), now);
+        let facts = self.untold(self.sources()).into_iter().map(told).collect();
+
+        self.notes.insert(source, facts);
+    }
+}

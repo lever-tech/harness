@@ -28,9 +28,9 @@ use crate::{
     retry::Budget,
 };
 use lh_core::{
-    argv::{Argv, Shell},
+    argv::Argv,
     conversation::{
-        AgentArguments, McpArguments, Message, Role, Skip, Status as CallStatus, ToolResult, moved,
+        AgentArguments, McpArguments, Message, Role, Skip, Status as CallStatus, ToolResult,
     },
     error::{Error, Fact, Result},
     grant::Grant,
@@ -649,27 +649,18 @@ impl Machine {
     /// Starts a prompt-driven turn and enters its request loop.
     fn begin(&mut self, now: Now) -> Result<()> {
         self.start_turn(now)?;
-        self.relocate()?;
 
         self.step(now)
     }
 
-    /// Says in the conversation that the person changed what a shell runs
-    /// through since the model last worked: once, before anything else of
-    /// the turn.
-    fn relocate(&mut self) -> Result<()> {
-        let said = |(was, now): (&Shell, &Argv)| moved(&was.name, &was.launcher, now);
-        let lines: Vec<_> = self.state.moved().map(said).collect();
-
-        if lines.is_empty() {
-            return Ok(());
+    /// Says in the conversation what it works with, where it does not say
+    /// so: all of it where a context begins, and what changed since it was
+    /// said. One user message nobody sent, before the next request.
+    fn tell(&mut self) -> Result<()> {
+        match self.state.note() {
+            Some(note) => self.message(Message::note(note)),
+            None => Ok(()),
         }
-        let note = Message::text(Role::User, lines.join("\n"));
-
-        self.append(Record::Message {
-            message: Box::new(note),
-            input: None,
-        })
     }
 
     /// Opens a durable turn and resets its timing and compaction guard.
@@ -688,13 +679,15 @@ impl Machine {
         Ok(())
     }
 
-    /// The top of a turn's loop: what waits in the queue enters the context,
-    /// then the model is asked.
+    /// The top of a turn's loop: what the conversation works with is said
+    /// where it is not, what waits in the queue enters the context, then
+    /// the model is asked.
     fn step(&mut self, now: Now) -> Result<()> {
         if self.stopping {
             return self.finish(Outcome::Cancelled, None, now);
         }
 
+        self.tell()?;
         self.deliver()?;
 
         if self.should_compact() {

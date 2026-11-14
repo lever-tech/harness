@@ -43,10 +43,12 @@ fn a_threshold_compaction_extends_the_cached_request_and_keeps_only_the_summary(
         let edit = of_type(&log, "edit")[0];
         assert_eq!(edit["kind"], "compaction");
         let kept = edit["entries"].as_array().unwrap();
-        assert!(kept.len() >= 3);
+        assert!(kept.len() >= 4);
         assert_eq!(kept[0]["content"], "the summary");
         assert_eq!(kept[0]["prompt"], "checkpoint");
-        assert!(kept[1].is_u64(), "a kept message is named by its record: {}", kept[1]);
+        // What the session works with is said anew, before what is kept.
+        assert_eq!(kept[1]["prompt"], "note");
+        assert!(kept[2].is_u64(), "a kept message is named by its record: {}", kept[2]);
         assert!(
             log.iter()
                 .any(|r| r["type"] == "edit" && r["kind"] == "compaction")

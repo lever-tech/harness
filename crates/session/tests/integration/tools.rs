@@ -588,8 +588,9 @@ fn all_tool_kinds_recover_a_cut_log_to_sendable_context() {
     }
     assert_eq!(outcome(&recovered), Outcome::Failed);
     assert!(State::replay(&recovered.log).is_ok());
+    // The note, the prompt, the reply, its three results and the prompt.
     recovered.prompt("continue");
-    assert_eq!(recovered.request_body().1.messages.len(), 6);
+    assert_eq!(recovered.request_body().1.messages.len(), 7);
 }
 
 #[test]
@@ -736,13 +737,19 @@ fn each_shell_is_a_tool_of_its_name_with_its_own_launcher_and_rules() {
     let rules = json!({"db": ["judge"], "shell": {"ls": "allow"}});
     let mut session = Session::resumed(config(rules), log);
 
-    // Each says what its own commands run through.
+    // The conversation says what each one's commands run through, in the
+    // order the frame offers them; no description does.
     session.prompt("go");
     let (id, request) = session.request_body();
-    let described = request.frame.tools[1]["description"].as_str().unwrap();
+    assert_eq!(request.frame.tools[1]["description"], "Run a query.");
     assert_eq!(
-        described,
-        "Run a query. Commands run as the last argument of `psql -c`."
+        request.messages[0].content.as_deref(),
+        Some(
+            "[`shell`: commands run as the last argument of `sh -c`]\n\
+             [`db`: commands run as the last argument of `psql -c`]\n\
+             [`mcp` servers: none]\n\
+             [`agent` profiles: none]"
+        )
     );
 
     let mut message = Message::text(Role::Assistant, String::new());

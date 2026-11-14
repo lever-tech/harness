@@ -26,9 +26,7 @@ fn sent(session: &Session) -> Vec<String> {
     });
     let messages = request.expect("a request is out").messages.iter();
 
-    messages
-        .map(|message| message.content.clone().unwrap_or_default())
-        .collect()
+    texts(messages.map(|message| &**message))
 }
 
 fn refusal(session: &mut Session) -> Option<&'static str> {

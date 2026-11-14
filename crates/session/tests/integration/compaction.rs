@@ -53,12 +53,13 @@ fn a_summary_is_one_stable_edit_and_continues_through_step() {
     cfg.compaction.summary_model = Some("summarizer".into());
     let mut session = Session::new(cfg);
     session.prompt("task");
-    let original = session.machine.state().context()[0].source;
+    // The context begins with the note of what the session works with.
+    let original = session.machine.state().context()[1].source;
     let (id, request) = session.request_body();
     assert_eq!(request.purpose, Purpose::Summary);
     assert_eq!(request.frame.model, "summarizer");
     assert_eq!(session.machine.state().frame().unwrap().model, "m");
-    assert_eq!(request.messages.len(), 2);
+    assert_eq!(request.messages.len(), 3);
     assert_eq!(session.phase(), Some(Phase::Compacting));
     session.pass(70);
     session.feed(Input::Delta {
@@ -81,7 +82,9 @@ fn a_summary_is_one_stable_edit_and_continues_through_step() {
     };
     assert_eq!(edit.kind, EditKind::Compaction);
     assert!(edit.frame.is_none());
-    assert_eq!(edit.entries[1], Entry::Keep(original));
+    // The edit writes the checkpoint and the note, and keeps the prompt.
+    assert_eq!(edit.entries.len(), 3);
+    assert_eq!(edit.entries[2], Entry::Keep(original));
     let Entry::New(checkpoint) = &edit.entries[0] else {
         panic!("checkpoint first")
     };
@@ -95,7 +98,13 @@ fn a_summary_is_one_stable_edit_and_continues_through_step() {
     // The wire frames a checkpoint for the provider; the request carries it as stored.
     assert_eq!(reply.messages[0].content.as_deref(), Some("summary only"));
     assert_eq!(reply.messages[0].prompt, Some(Prompt::Checkpoint));
-    assert_eq!(reply.messages.len(), 2);
+    // The note went with what was summarized: the context the checkpoint
+    // begins says it again before the prompt it keeps, as the first did,
+    // and that is no new work to summarize.
+    assert_eq!(reply.messages.len(), 3);
+    assert_eq!(reply.messages[1].prompt, Some(Prompt::Note));
+    assert_eq!(reply.messages[1].content, request.messages[0].content);
+    assert_eq!(reply.messages[2].content.as_deref(), Some("task"));
     send(&mut session, reply_id, answer("done"));
     assert_eq!(outcome(&session), Outcome::Completed);
     let done = session.log.last().unwrap();
@@ -105,11 +114,12 @@ fn a_summary_is_one_stable_edit_and_continues_through_step() {
     assert!(done.timing.valid());
     let state = State::replay(&session.log).unwrap();
     assert_eq!(state.context()[0].source.seq, edit_seq as u64);
-    assert_eq!(state.context_at(edit_seq as u64).unwrap().len(), 2);
+    assert_eq!(state.context_at(edit_seq as u64).unwrap().len(), 3);
     let mut rewound = state;
     rewound.apply(&Record::Rewind { to: original.seq }).unwrap();
-    assert_eq!(rewound.context().len(), 1);
-    assert_eq!(rewound.context()[0].source, original);
+    assert_eq!(rewound.context().len(), 2);
+    assert_eq!(rewound.context()[1].source, original);
+    assert_eq!(rewound.note(), None);
 }
 
 #[test]
@@ -128,7 +138,7 @@ fn provider_measurement_plus_batch_additions_triggers_compaction() {
         .unwrap(),
     );
     send(&mut session, id, reply);
-    assert_eq!(session.machine.state().measured_len(), 1);
+    assert_eq!(session.machine.state().measured_len(), 2);
     assert_eq!(edits(&session), 0);
     session.ran("one", Status::Exited);
     assert_eq!(session.request_body().1.purpose, Purpose::Summary);
@@ -156,7 +166,7 @@ fn invalid_summaries_leave_context_unchanged_and_fitting_context_can_continue() 
         session.prompt("task");
         session.reply(summary);
         assert_eq!(edits(&session), 0);
-        assert_eq!(session.machine.state().context().len(), 1);
+        assert_eq!(session.machine.state().context().len(), 2);
         assert_eq!(session.request_body().1.purpose, Purpose::Reply);
     }
 }
@@ -170,7 +180,7 @@ fn known_oversized_context_never_goes_back_to_the_model() {
     assert!(!session.has(|effect| matches!(effect, Effect::Request { .. })));
     assert_eq!(outcome(&session), Outcome::Failed);
     assert_eq!(edits(&session), 0);
-    assert_eq!(session.machine.state().context().len(), 3);
+    assert_eq!(session.machine.state().context().len(), 4);
 }
 
 #[test]
@@ -213,8 +223,17 @@ fn overflow_reduces_once_then_stops_without_an_edit() {
 
 #[test]
 fn irreducible_overflow_never_repeats_identical_input() {
-    let mut session = Session::new(compact_config());
+    // A frame that offers no tool has nothing to say of one: the prompt is
+    // all the context holds.
+    let mut bare = opening();
+    let Record::Frame(frame) = &mut bare[1] else {
+        panic!("the frame comes second");
+    };
+    frame.tools.clear();
+
+    let mut session = Session::resumed(compact_config(), bare);
     session.prompt("task");
+    assert_eq!(session.machine.state().context().len(), 1);
     session.reply(failed("ContextTooLarge", 400));
     assert_eq!(outcome(&session), Outcome::Failed);
     assert!(!session.has(|effect| matches!(effect, Effect::Request { .. })));
@@ -267,7 +286,7 @@ fn manual_busy_is_unkeyed_and_stop_cancels_without_mutation() {
     session.reply(cancelled("summary fragment"));
     assert_eq!(outcome(&session), Outcome::Cancelled);
     assert_eq!(edits(&session), 0);
-    assert_eq!(session.machine.state().context().len(), 1);
+    assert_eq!(session.machine.state().context().len(), 2);
 }
 
 #[test]

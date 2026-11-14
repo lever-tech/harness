@@ -1,7 +1,7 @@
 //! One session's actor over a real file, with workers that only take notes.
 use lh_core::{
     argv::Argv,
-    conversation::{Call, Message, Role},
+    conversation::{Call, Message, Prompt, Role},
     error::{Error, Result},
 };
 use lh_daemon::{
@@ -61,6 +61,11 @@ fn kind(record: &Record) -> String {
     let name = value["type"].as_str().unwrap().to_owned();
 
     let detail = match record {
+        // What the session works with, said by nobody: a first turn's
+        // first record.
+        Record::Message { message, .. } if message.prompt == Some(Prompt::Note) => {
+            return "note".to_owned();
+        }
         Record::Message { message, .. } => match &message.result {
             Some(result) => {
                 let status = serde_json::to_value(result.status).unwrap();
@@ -279,13 +284,13 @@ fn nothing_leaves_before_it_is_written() {
 
     assert!(actor.deliver(prompt(1, "hello"), now(1_000)));
 
-    // The request saw the prompt's three records in the file already.
+    // The request saw the turn's four records in the file already.
     assert_eq!(
         actor.workers().asked,
         [Asked::Request {
             id: 1,
-            messages: 1,
-            on_disk: 6
+            messages: 2,
+            on_disk: 7
         }]
     );
     assert_eq!(
@@ -294,7 +299,8 @@ fn nothing_leaves_before_it_is_written() {
             "head:3:idle",
             "3:input",
             "4:started",
-            "5:message:user",
+            "5:note",
+            "6:message:user",
             "status:requested"
         ]
     );
@@ -304,13 +310,13 @@ fn nothing_leaves_before_it_is_written() {
     assert_eq!(
         seen(&events),
         [
-            "6:attempt",
-            "7:message:assistant",
-            "8:done:completed",
+            "7:attempt",
+            "8:message:assistant",
+            "9:done:completed",
             "status:idle"
         ]
     );
-    assert_eq!(lines(&dir.log()), 9);
+    assert_eq!(lines(&dir.log()), 10);
 }
 
 #[test]
@@ -323,10 +329,10 @@ fn a_view_pages_the_history() {
 
     assert_eq!(read(&mut actor, 0, 2), ["session", "frame"]);
     assert_eq!(
-        read(&mut actor, 7, 100),
+        read(&mut actor, 8, 100),
         ["message:assistant", "done:completed"]
     );
-    assert_eq!(read(&mut actor, 9, 100), [] as [&str; 0]);
+    assert_eq!(read(&mut actor, 10, 100), [] as [&str; 0]);
     assert_eq!(read(&mut actor, 900, 100), [] as [&str; 0]);
 }
 
@@ -343,14 +349,15 @@ fn a_reopened_session_goes_on() {
     assert_eq!(actor.workers().asked, []);
     assert!(actor.machine().status(now(9_000).at).is_none());
 
-    // The second turn sends the first one's two messages and its own.
+    // The second turn sends the first one's three messages and its own,
+    // and says again nothing of what the session works with.
     actor.deliver(prompt(2, "again"), now(9_100));
     assert_eq!(
         actor.workers().asked,
         [Asked::Request {
             id: 1,
-            messages: 3,
-            on_disk: 12
+            messages: 4,
+            on_disk: 13
         }]
     );
 }
@@ -383,7 +390,7 @@ fn a_torn_last_line_is_cut_off() {
     // And the next record starts on a line of its own.
     actor.deliver(prompt(1, "hello"), now(1_000));
     drop(actor);
-    assert_eq!(Log::open(&dir.0).unwrap().1.len(), 6);
+    assert_eq!(Log::open(&dir.0).unwrap().1.len(), 7);
 }
 
 #[test]
@@ -416,7 +423,7 @@ fn a_crash_inside_a_command_is_told_to_the_model() {
         actor.workers().asked[1..],
         [Asked::Run {
             call: "a".into(),
-            on_disk: 9
+            on_disk: 10
         }]
     );
     // The process dies here: the command's fate is unknown.
@@ -425,7 +432,7 @@ fn a_crash_inside_a_command_is_told_to_the_model() {
     let mut actor = open(&dir, 60_000);
     assert_eq!(actor.workers().asked, [], "a recovered turn runs nothing");
     assert_eq!(
-        read(&mut actor, 8, 100),
+        read(&mut actor, 9, 100),
         [
             "policy",
             "message:interrupted",
@@ -454,10 +461,10 @@ fn a_view_that_falls_behind_is_dropped() {
 
     // The slow view holds its head and one record, and hears no more.
     assert_eq!(seen(&slow), ["head:3:idle", "3:input"]);
-    assert_eq!(seen(&fast).len(), 9);
+    assert_eq!(seen(&fast).len(), 10);
 
     // It comes back from the record after the last one it holds.
-    assert_eq!(read(&mut actor, 4, 2), ["started", "message:user"]);
+    assert_eq!(read(&mut actor, 4, 2), ["started", "note"]);
 }
 
 #[test]
@@ -481,7 +488,7 @@ fn a_thread_runs_the_session_until_it_is_closed() {
         Event::Record { seq, record } if matches!(*record, Record::Done(_)) => Some(seq),
         _ => None,
     });
-    assert_eq!(done, Some(8));
+    assert_eq!(done, Some(9));
 
     assert!(handle.mail(Mail::Close).is_ok());
     session.join().unwrap();
@@ -558,7 +565,7 @@ fn a_view_that_joins_late_holds_what_one_there_from_the_start_does() {
     catch_up(&mut actor, &late_events, &mut late, false);
 
     // A page of four was enough to show the turn that runs.
-    assert_eq!(late.history().first(), 9);
+    assert_eq!(late.history().first(), 10);
     assert_eq!(late.history().nodes().len(), 1);
     assert_eq!(late.stream.text, "hello");
 
@@ -815,7 +822,9 @@ fn a_prompt_sent_with_files_is_kept_with_their_text_or_refused() {
     let texts: Vec<_> = (records.iter())
         .filter_map(|record| match record {
             Record::Input(input) => Some((input.text.as_str(), input.own)),
-            Record::Message { message, .. } => Some((message.content.as_deref()?, message.own)),
+            Record::Message { message, .. } if message.typed() => {
+                Some((message.content.as_deref()?, message.own))
+            }
             _ => None,
         })
         .collect();
