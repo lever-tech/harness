@@ -28,6 +28,8 @@ pub struct Lines<'a> {
     nodes: BTreeMap<Id, index::Entry<'a>>,
     between: BTreeMap<Id, index::Counts>,
     queued: BTreeMap<u64, &'a str>,
+    /// What the block of the sessions beneath this one says.
+    agents: &'a str,
 }
 
 impl<'a> Lines<'a> {
@@ -46,7 +48,14 @@ impl<'a> Lines<'a> {
                 .iter()
                 .map(|input| (input.id, Message::written(&input.text, input.own)))
                 .collect(),
+            agents: "",
         }
+    }
+
+    /// With what [`Key::Agents`] says.
+    pub fn beneath(mut self, agents: &'a str) -> Self {
+        self.agents = agents;
+        self
     }
 
     /// What a block is, in a word: who said it, or what was done.
@@ -55,6 +64,7 @@ impl<'a> Lines<'a> {
             Key::Thinking => return "thought",
             Key::Saying => return "answer",
             Key::Queued(_) => return "queued",
+            Key::Agents => return "agents",
             Key::Between(_) | Key::Footer(_) => return "",
             Key::Node(id) => id,
         };
@@ -76,6 +86,7 @@ impl<'a> Lines<'a> {
             Key::Thinking => return self.mirror.stream.reasoning.clone(),
             Key::Saying => return self.mirror.stream.text.clone(),
             Key::Queued(id) => return self.queued.get(id).copied().unwrap_or_default().into(),
+            Key::Agents => return self.agents.into(),
             // A list is copied as what is in it.
             Key::Between(_) => return String::new(),
             Key::Footer(_) => {
@@ -194,6 +205,7 @@ impl Content<Key> for Lines<'_> {
             Key::Between(id) => self.between.get(id).map_or_else(Vec::new, |counts| {
                 format::text(&counts.summary(), Style::Muted, width)
             }),
+            Key::Agents => format::text(self.agents, Style::Muted, width),
         }
     }
 

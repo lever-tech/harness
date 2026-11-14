@@ -207,6 +207,15 @@ fn open(
                         happened.push_back(resized(&terminal));
                     }
 
+                    Intent::Read(text) => {
+                        let read = super::editor::edit(&mut terminal, &text);
+
+                        if let Err(error) = read {
+                            happened.push_back(Occurrence::Edited(Err(error.report(false))));
+                        }
+                        happened.push_back(resized(&terminal));
+                    }
+
                     Intent::Quit => return Ok(0),
                 }
             }

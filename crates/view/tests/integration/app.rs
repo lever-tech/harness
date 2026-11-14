@@ -564,8 +564,11 @@ fn the_sessions_beneath_stand_in_one_line() {
         0,
     );
 
-    assert!(text(&mut app).contains("agents: dev requested · dev/test idle"));
-    assert!(!text(&mut app).contains("other"));
+    // After the history, and the border counts those at work.
+    let shown = text(&mut app);
+    assert!(shown.contains("agents: dev requested · dev/test idle"));
+    assert!(shown.contains("─ root · 1 agent at work ─"));
+    assert!(!shown.contains("other"));
 }
 
 /// An app that follows a session of two turns: records 0 to 7.

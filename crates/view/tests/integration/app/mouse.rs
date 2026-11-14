@@ -121,21 +121,37 @@ fn pressing_a_draft_row_returns_focus_to_the_composer() {
     assert!(text(&mut app).contains("keep editing here"));
 }
 
-/// Every part of the left badge opens sessions, including the parent's name.
+/// The parent's name on the left badge goes to the parent, and every
+/// other part of the badge lists the sessions.
 #[test]
-fn a_press_on_the_parent_name_opens_the_sessions_menu() {
-    let mut app = App::new(
-        "top/leaf".into(),
-        ME.into(),
-        origin(),
-        Env::default(),
-        60,
-        18,
-    )
-    .unwrap();
-    let border = row(&mut app, "top › leaf");
-    point(&mut app, MouseKind::Press, 3, border);
-    assert_eq!(app.focus(), Focus::Menu);
+fn a_press_on_the_parent_name_shows_the_parent_and_the_rest_lists_sessions() {
+    let leaf = || {
+        let session = "top/middle/leaf".to_owned();
+
+        App::new(session, ME.into(), origin(), Env::default(), 60, 18).unwrap()
+    };
+
+    // `─ … › middle › leaf`: the name begins after the mark at column 6.
+    let mut app = leaf();
+    let border = row(&mut app, "… › middle › leaf");
+
+    let asked = point(&mut app, MouseKind::Press, 6, border);
+    let parent = Intent::Send(Up::Subscribe {
+        session: "top/middle".into(),
+    });
+
+    assert!(asked.contains(&parent));
+    assert_eq!(app.focus(), Focus::Composer);
+    assert!(text(&mut app).contains("─ top › middle "));
+
+    // The mark before the name and the session's own name list them all.
+    for column in [3, 5, 12, 16] {
+        let mut app = leaf();
+        let border = row(&mut app, "… › middle › leaf");
+
+        point(&mut app, MouseKind::Press, column, border);
+        assert_eq!(app.focus(), Focus::Menu, "column {column}");
+    }
 }
 
 /// Menu wheels step once and presses choose only item rows, ignoring query and blank rows.

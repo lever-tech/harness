@@ -45,6 +45,35 @@ fn a_line_is_found_by_its_words_and_gone_to() {
 }
 
 #[test]
+fn what_was_searched_for_is_gone_to_again_up_and_down() {
+    let mut app = talked();
+    let copied = |app: &mut App| match &press(app, char('y'))[..] {
+        [Intent::Copy(text)] => text.clone(),
+        other => panic!("{other:?}"),
+    };
+
+    // With nothing searched for yet, the key asks for it.
+    press(&mut app, Key::new(Code::Esc));
+    kind(&mut app, "n");
+    assert!(text(&mut app).starts_with("─ search ─"));
+
+    kind(&mut app, "you");
+    enter(&mut app);
+    assert_eq!(copied(&mut app), "two\nlines");
+
+    kind(&mut app, "N");
+    assert_eq!(copied(&mut app), "one");
+    kind(&mut app, "N");
+    assert!(text(&mut app).contains("no more above"));
+    assert_eq!(copied(&mut app), "one");
+
+    kind(&mut app, "n");
+    assert_eq!(copied(&mut app), "two\nlines");
+    kind(&mut app, "n");
+    assert!(text(&mut app).contains("no more below"));
+}
+
+#[test]
 fn what_is_found_in_a_closed_list_is_opened_to() {
     let mut app = following();
     let call = |id: &str, command: &str| {

@@ -45,6 +45,22 @@ fn a_call_copies_every_command_line_and_its_recorded_result() {
     assert!(!text(&mut app).contains("ok"));
 }
 
+/// The editor is given what the clipboard would be, and the draft stays.
+#[test]
+fn a_block_is_read_in_the_editor_as_it_would_be_copied() {
+    let command = "printf first\nprintf second";
+    let mut app = history(vec![
+        started(1),
+        call("shell", json!({"command": command})),
+        result("a"),
+    ]);
+
+    assert_eq!(
+        press(&mut app, char('e')),
+        [Intent::Read(format!("{command}\nok"))]
+    );
+}
+
 /// A closed group's own empty source is skipped while its children's sources are separated.
 #[test]
 fn a_closed_group_copies_children_not_its_summary() {

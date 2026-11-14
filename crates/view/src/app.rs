@@ -22,7 +22,7 @@ use crate::{
     keys::{Fault, Keymap, Pending},
     outline::{Glyph, Shape},
     page::{
-        self, Zoom,
+        Zoom,
         lines::{
             Env, Lines,
             live::{self, Fact, Live, Weight},
@@ -93,6 +93,9 @@ pub enum Intent {
     Copy(String),
     /// Give the draft to the person's own editor. `Edited` answers.
     Edit(String),
+    /// Show a text in the person's own editor. What they do to it there
+    /// is not kept; `Edited` answers only when the editor failed.
+    Read(String),
     /// Connect to the owner again as the same client. `Found` answers, or
     /// `Lost` with the reason.
     Connect,
@@ -181,8 +184,12 @@ pub struct App {
     tries: u32,
     /// The files a prompt can be sent with.
     along: along::Along,
+    /// How the sessions beneath the one shown stood at the last layout.
+    agents: String,
     /// The prompts written before in any session, the oldest first.
     written: Vec<String>,
+    /// What a line was last searched for and gone to by.
+    sought: String,
 }
 
 impl App {
@@ -226,7 +233,9 @@ impl App {
             again: None,
             tries: 0,
             along: along::Along::default(),
+            agents: String::new(),
             written: Vec::new(),
+            sought: String::new(),
         })
     }
 
@@ -399,7 +408,6 @@ impl App {
         // What is always in sight, between the history and the draft.
         let mut facts = Live::new(&self.view.mirror, self.view.status_ms).facts(now_ms, width);
         facts.extend(self.start(width));
-        facts.extend(self.standing(width));
         if let Some(notice) = self.notice.as_ref().or(self.lost.as_ref()) {
             let lines = Line::new(Style::Notice, notice).wrap(width);
 
@@ -447,8 +455,10 @@ impl App {
             self.view.outline.unfold();
         }
 
-        let blocks = page::blocks(&self.view.mirror, self.zoom);
-        let content = Lines::new(&self.view.mirror, &self.env);
+        self.agents = self.beneath();
+
+        let blocks = self.blocks();
+        let content = Lines::new(&self.view.mirror, &self.env).beneath(&self.agents);
         let width = usize::from(self.width);
 
         self.view
@@ -507,7 +517,7 @@ impl App {
         let Some(cursor) = self.view.outline.cursor() else {
             return false;
         };
-        let blocks = page::blocks(&self.view.mirror, self.zoom);
+        let blocks = self.blocks();
         let Some(block) = blocks.iter().find(|block| block.key == cursor) else {
             return false;
         };
@@ -687,23 +697,5 @@ impl App {
         let command = COMMANDS.iter().find(|command| command.action == action)?;
 
         self.keymap.keys(command, focus).into_iter().next()
-    }
-
-    /// How the sessions beneath this one stand, in one line.
-    fn standing(&self, width: usize) -> Option<Fact> {
-        let beneath = format!("{}/", self.view.session);
-
-        let each: Vec<String> = (self.briefs.values())
-            .filter(|brief| brief.id.starts_with(&beneath))
-            .map(|brief| format!("{} {}", &brief.id[beneath.len()..], roster::state(brief)))
-            .collect();
-
-        if each.is_empty() {
-            return None;
-        }
-
-        let line = Line::new(Style::Muted, &format!("agents: {}", each.join(" · ")));
-
-        Some(Fact::new(Weight::Aside, vec![line.clip(width)]))
     }
 }

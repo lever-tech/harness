@@ -101,8 +101,13 @@ pub enum Action {
     // The history.
     /// Copy the selected block with all of its details open.
     Copy,
+    /// Read the selected block, all of its details open, in the person's
+    /// own editor.
+    Read,
     /// Find a line of the session.
     Search,
+    /// The next block that holds what was last searched for.
+    Again(Way),
     Step(Step),
     Scroll(Scroll),
     /// Move between the prompts the model received.
@@ -382,12 +387,23 @@ pub static COMMANDS: &[Command] = &[
         &[(H, "h"), (H, "left")],
     ),
     key("copy", Action::Copy, &[(H, "y")]),
+    key("read in your editor", Action::Read, &[(H, "e")]),
     named(
         "search",
         "find a line of the session, and go to it",
         Action::Search,
         Argument::None,
         &[(H, "/"), (H, "ctrl+r"), (C, "ctrl+r")],
+    ),
+    key(
+        "the next that holds what was searched for",
+        Action::Again(Way::On),
+        &[(H, "n")],
+    ),
+    key(
+        "the previous that holds it",
+        Action::Again(Way::Back),
+        &[(H, "N")],
     ),
     key("open or close", Action::Toggle, &[(H, "z a")]),
     named(

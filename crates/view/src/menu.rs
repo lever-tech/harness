@@ -26,6 +26,20 @@ pub struct Item<T> {
     pub value: T,
 }
 
+impl<T> Item<T> {
+    /// Its three texts as one, whatever their case.
+    fn text(&self) -> String {
+        format!("{} {} {}", self.name, self.about, self.aside).to_lowercase()
+    }
+
+    /// It holds every one of `words`, which are in lower case.
+    pub fn holds(&self, words: &[&str]) -> bool {
+        let text = self.text();
+
+        words.iter().all(|word| text.contains(word))
+    }
+}
+
 pub struct Menu<T> {
     title: String,
     query: Composer,
@@ -171,14 +185,10 @@ impl<T> Menu<T> {
         let (mut begins, mut holds) = (Vec::new(), Vec::new());
 
         for (index, item) in self.items.iter().enumerate() {
-            let name = item.name.to_lowercase();
-            let rest = format!("{} {}", item.about, item.aside).to_lowercase();
-            let text = format!("{name} {rest}");
-
-            if !words.iter().all(|word| text.contains(word)) {
+            if !item.holds(&words) {
                 continue;
             }
-            match name.starts_with(first) {
+            match item.name.to_lowercase().starts_with(first) {
                 true => begins.push(index),
                 false => holds.push(index),
             }

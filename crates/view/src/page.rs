@@ -45,6 +45,8 @@ pub enum Key {
     Queued(u64),
     /// In the story: what a turn did before it answered, from node `Id` on.
     Between(Id),
+    /// How the sessions beneath this one stand: the last block of all.
+    Agents,
 }
 
 /// A number of things in words: `1 call`, `3 calls`.
@@ -160,6 +162,21 @@ pub fn blocks(mirror: &Mirror, zoom: Zoom) -> Vec<Block<Key>> {
     }
 
     blocks
+}
+
+/// The block that says `agents`, how the sessions beneath this one stand,
+/// when there are any. It comes after everything `blocks` gives: a mirror
+/// holds one session, and whoever holds them all knows the rest.
+pub fn beneath(agents: &str) -> Option<Block<Key>> {
+    let mut hasher = DefaultHasher::new();
+    agents.hash(&mut hasher);
+
+    (!agents.is_empty()).then(|| Block {
+        key: Key::Agents,
+        depth: 0,
+        shape: Shape::Plain,
+        stamp: hasher.finish(),
+    })
 }
 
 fn nodes(nodes: &[Node], depth: usize, zoom: Zoom, blocks: &mut Vec<Block<Key>>) {

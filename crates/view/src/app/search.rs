@@ -12,12 +12,13 @@ use super::{
     menus::{Choice, Stage, item},
 };
 use crate::{
-    command::Focus,
+    command::{Focus, Way},
     menu::{Item, Menu},
     outline::Shape,
-    page::{self, lines::Lines},
+    page,
 };
 use lh_session::record::Seq;
+use std::collections::BTreeSet;
 
 impl App {
     /// The lines of the session on screen, as a stage of the menu.
@@ -64,8 +65,8 @@ impl App {
     /// Every line of the session that says something, the latest block
     /// first: what is looked for is most often what was just there.
     fn lines(&self) -> Vec<Item<Choice>> {
-        let blocks = page::blocks(&self.view.mirror, self.zoom);
-        let content = Lines::new(&self.view.mirror, &self.env);
+        let blocks = self.blocks();
+        let content = self.content();
         let mut items = Vec::new();
 
         for block in blocks.iter().rev() {
@@ -90,11 +91,53 @@ impl App {
         items
     }
 
+    /// Goes to the next block, `way` from the cursor, that holds what was
+    /// last searched for. With nothing searched for yet, asks for it.
+    pub(super) fn again(&mut self, way: Way) {
+        if self.sought.trim().is_empty() {
+            let stage = self.search();
+
+            return self.menus.push(stage);
+        }
+
+        let query = self.sought.to_lowercase();
+        let words: Vec<&str> = query.split_whitespace().collect();
+
+        let holding: BTreeSet<page::Key> = (self.lines().into_iter())
+            .filter(|item| item.holds(&words))
+            .filter_map(|item| match item.value {
+                Choice::Line { key, .. } => Some(key),
+                _ => None,
+            })
+            .collect();
+
+        let blocks = self.blocks();
+        let cursor = self.view.outline.cursor();
+        let at = blocks.iter().position(|block| Some(block.key) == cursor);
+        let holds = |block: &&crate::outline::Block<page::Key>| holding.contains(&block.key);
+
+        let next = match (way, at) {
+            (Way::On, Some(at)) => blocks[at + 1..].iter().find(holds),
+            (Way::Back, Some(at)) => blocks[..at].iter().rev().find(holds),
+            (_, None) => blocks.iter().rev().find(holds),
+        };
+
+        match (next, way) {
+            (Some(block), _) => self.reveal(block.key),
+            (None, Way::On) => self.tell("no more below".into()),
+            (None, Way::Back) => self.tell("no more above".into()),
+        }
+    }
+
     /// Puts the cursor on the block `key`, opening every list it is in and
-    /// the block itself, and brings the first of its rows that holds
-    /// `word` in sight.
-    pub(super) fn reveal(&mut self, key: page::Key, word: &str) {
-        let blocks = page::blocks(&self.view.mirror, self.zoom);
+    /// the block itself, and brings in sight the first of its rows that
+    /// holds what was searched for: its longest word, the likeliest to be
+    /// the one meant.
+    pub(super) fn reveal(&mut self, key: page::Key) {
+        let word = self.sought.split_whitespace().max_by_key(|word| word.len());
+        let word = word.unwrap_or_default().to_lowercase();
+
+        let blocks = self.blocks();
         let Some(at) = blocks.iter().position(|block| block.key == key) else {
             return;
         };
@@ -119,7 +162,6 @@ impl App {
 
         // The block may be taller than the screen: its head is in sight
         // now, and the row looked for may be far below it.
-        let word = word.to_lowercase();
         let rows = self.view.outline.rows();
         let holds = |row: &crate::outline::Row<page::Key, lh_front::Line>| {
             let text = row.line().map(lh_front::Line::text);
