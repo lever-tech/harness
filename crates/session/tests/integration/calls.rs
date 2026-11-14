@@ -33,6 +33,7 @@ fn value(byte: u8) -> Ref {
         bytes: byte.into(),
         media: None,
         partial: false,
+        lines: None,
     }
 }
 
@@ -393,6 +394,54 @@ fn a_mounted_file_is_frozen_by_its_spelling_and_a_failed_snapshot_runs_nothing()
 
     // It was that call's mistake: the reply goes on.
     assert_eq!(job(&mut session).request.call(), "next");
+}
+
+#[test]
+fn the_root_loads_as_the_list_of_what_a_load_can_name_now() {
+    let mut session = Session::new(auto());
+    session.prompt("go");
+    reply(
+        &mut session,
+        vec![
+            call("made", json!({"command": "make\nall", "store": "build"})),
+            call("none", json!({"command": "true"})),
+            call("list", json!({"load": "/"})),
+        ],
+    );
+
+    let text = Ref {
+        lines: Some(2),
+        ..value(7)
+    };
+    job(&mut session);
+    exited(&mut session, "made", Some(text));
+    job(&mut session);
+    exited(&mut session, "none", None);
+
+    // What produced a value by its number and what the call was, the name
+    // it was stored under, the mounts: the text is the session's, and the
+    // host only keeps it.
+    let list = "0  7 bytes, 2 lines  shell {\"command\":\"make\\nall\",\"store\":\"build\"}\n\
+                build  7 bytes, 2 lines\n\
+                ROOT/\n";
+    assert_eq!(sources(&session), [Outside::Listing(list.into())]);
+
+    session.feed(Input::Frozen {
+        call: "list".into(),
+        frozen: Ok(vec![value(9)]),
+    });
+    let loads = job(&mut session).loads;
+    assert_eq!((loads[0].name.as_str(), &loads[0].value), ("/", &value(9)));
+    assert!(State::replay(&session.log).is_ok());
+
+    // A directory of a mount is the host's to list, by its spelling.
+    for name in ["ROOT/", "ROOT/skill/"] {
+        let mut session = Session::new(auto());
+        session.prompt("go");
+        reply(&mut session, vec![call("c", json!({"load": name}))]);
+
+        assert_eq!(sources(&session), [Outside::Mounted(name.into())]);
+    }
 }
 
 #[test]

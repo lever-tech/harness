@@ -87,10 +87,16 @@ fn store_is_a_name_and_load_a_name_number_or_mounted_path() {
     let skill = args(r#"{"command":"cat","load":"skills/x/SKILL.md"}"#);
     assert_eq!(skill, Ok((Some("skills/x/SKILL.md".into()), None)));
 
+    // A list is asked for by a name too: a directory's, or everything's.
+    for list in ["/", "s/", "s/x/"] {
+        let arguments = json!({"load": list}).to_string();
+        assert_eq!(args(&arguments), Ok((Some(list.into()), None)), "{list}");
+    }
+
     let bad = |name: &str| {
         format!(
             "load must be a stored output's name or number, an attachment's name, \
-                 or MOUNT/PATH, not {name}"
+                 MOUNT/PATH, or / for a list of them, not {name}"
         )
     };
     for (arguments, error) in cases(
@@ -105,7 +111,7 @@ fn store_is_a_name_and_load_a_name_number_or_mounted_path() {
     }
     // A path never leaves its mount by its spelling.
     for name in [
-        "../x", "s/../x", "s/./x", "s//x", "s/x/", "/x", "a b/x", "s/x\n",
+        "../x", "s/../x", "s/./x", "s//x", "s/x//", "//", "/x", "a b/x", "s/x\n",
     ] {
         let arguments = json!({"command": "ls", "load": name}).to_string();
         assert_eq!(

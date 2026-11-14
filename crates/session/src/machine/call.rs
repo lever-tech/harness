@@ -14,7 +14,7 @@ use crate::{
     record::{Outcome, Record},
 };
 use lh_core::{
-    conversation::{Call, Message, PROMPT_LIMIT, Skip, ToolResult, mounted},
+    conversation::{Call, Message, PROMPT_LIMIT, Skip, ToolResult, listed, mounted},
     error::{Error, Result},
     grant::Gate,
     policy::{self, Action, Approval},
@@ -229,8 +229,13 @@ impl Machine {
                     outside.push(Outside::Attachment(file));
                     None
                 }
+                Some(Meaning::Listing) => {
+                    outside.push(Outside::Listing(self.state.listing(&grant.mounts())));
+                    None
+                }
                 Some(Meaning::Mounted) => {
-                    let (mount, _) = mounted(name).expect("a mounted name has a mount");
+                    let found = mounted(name).or_else(|| listed(name));
+                    let (mount, _) = found.expect("a mounted name has a mount");
 
                     if !grant.reads(mount) {
                         let mounts = match grant.mounts().as_slice() {
@@ -246,7 +251,8 @@ impl Machine {
                 None => {
                     return Err(format!(
                         "nothing is named {name:?}: load takes a stored name, the number of \
-                         a call that produced a value, an attachment's name, or MOUNT/PATH"
+                         a call that produced a value, an attachment's name, or MOUNT/PATH; \
+                         / lists them"
                     ));
                 }
             };

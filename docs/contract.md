@@ -23,7 +23,7 @@ What is not built yet is marked (later).
 A **value** is immutable bytes in the session's object store, named by the SHA-256 of those bytes.
 A **reference** to it is what records carry:
 
-    {id: <64 hex>, kind: bytes | json, bytes: N, media?: "image/png", partial?: true}
+    {id: <64 hex>, kind: bytes | json, bytes: N, media?: "image/png", partial?: true, lines?: N}
 
 - `id` is the digest of the stored bytes and nothing else. Kind and media are facts of the
   reference, not of the object: the same bytes may be text to one call and JSON to another.
@@ -31,6 +31,8 @@ A **reference** to it is what records carry:
   re-serialized, sorted or coerced.
 - `partial` means the capture stopped early (limit, timeout, kill, lost stream). A partial value can
   be read and loaded; nothing may present it as the whole.
+- `lines` is the number of line feeds among the bytes, present when the bytes are UTF-8 from the
+  first to the last, or to where a partial value was cut. Without it the value is not text.
 - Empty bytes are a value. No value is the absence of the reference.
 - Limits: 16 MiB per value, 64 KiB for a diagnostic part, 16 parts per result, 16 loads per call,
   64 MiB loaded per call. Each is tested at the limit and one over.

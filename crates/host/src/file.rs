@@ -206,19 +206,65 @@ pub fn regular(path: &Path) -> Result<File> {
 /// Links are followed, the root's own too, but none out of it: a directory
 /// that is shown gives what is in it, not what something in it points at.
 pub fn within(root: &Path, path: &Path) -> Result<File> {
+    regular(&inside(root, path)?)
+}
+
+/// Where `path` under the directory `root` leads, which is in `root`.
+fn inside(root: &Path, path: &Path) -> Result<PathBuf> {
     let real = |path: &Path| fs::canonicalize(path).map_err(|error| Error::from(error).path(path));
 
     let named = root.join(path);
     let root = real(root)?;
-    let file = real(&named)?;
+    let found = real(&named)?;
 
-    if !file.starts_with(&root) {
+    if !found.starts_with(&root) {
         let directory = Fact::Detail("directory", crate::error::home(&root));
 
         return Err(Error::new("PathEscapes").with(directory).path(&named));
     }
 
-    regular(&file)
+    Ok(found)
+}
+
+/// The most entries a directory's list names.
+const LISTED: usize = 1024;
+
+/// The list of the directory `path` names under `root`, when it names one:
+/// a line an entry, by name, a directory's name ending in `/` and a file's
+/// followed by its size. Links as for `within`.
+pub fn listing(root: &Path, path: &Path) -> Result<Option<String>> {
+    let directory = inside(root, path)?;
+    let failed = |error: std::io::Error| Error::from(error).path(&directory);
+
+    if !fs::metadata(&directory).map_err(failed)?.is_dir() {
+        return Ok(None);
+    }
+
+    let mut rows = Vec::new();
+
+    for entry in fs::read_dir(&directory).map_err(failed)? {
+        let entry = entry.map_err(failed)?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+
+        rows.push(match fs::metadata(entry.path()) {
+            Ok(found) if found.is_dir() => format!("{name}/"),
+            Ok(found) if found.len() == 1 => format!("{name}  1 byte"),
+            Ok(found) => format!("{name}  {} bytes", found.len()),
+            Err(_) => name,
+        });
+    }
+    rows.sort();
+
+    let more = rows.len().saturating_sub(LISTED);
+    rows.truncate(LISTED);
+
+    if more > 0 {
+        rows.push(format!("({more} more are not listed)"));
+    }
+
+    Ok(Some(rows.join("\n") + "\n"))
 }
 
 /// `Ok` for an existing directory; else `InvalidDirectory`, naming the path
@@ -475,6 +521,37 @@ pub(crate) mod store_wait {
         if let Some(hook) = hook {
             hook();
         }
+    }
+}
+
+#[cfg(test)]
+mod listing {
+    use super::*;
+
+    #[test]
+    fn a_directory_under_a_root_is_listed_by_name_and_nothing_outside_it() {
+        let dir = lh_testkit::tempdir();
+        let root = dir.path().join("root");
+
+        fs::create_dir_all(root.join("skill/review")).unwrap();
+        fs::write(root.join("skill/SKILL.md"), "how\n").unwrap();
+        fs::write(root.join("skill/a"), "x").unwrap();
+        fs::write(dir.path().join("secret"), "no").unwrap();
+        std::os::unix::fs::symlink(dir.path(), root.join("out")).unwrap();
+
+        let list = |path: &str| listing(&root, Path::new(path));
+
+        assert_eq!(
+            list("skill").unwrap().as_deref(),
+            Some("SKILL.md  4 bytes\na  1 byte\nreview/\n")
+        );
+        assert_eq!(list("").unwrap().as_deref(), Some("out/\nskill/\n"));
+        assert_eq!(list("skill/review").unwrap().as_deref(), Some("\n"));
+
+        // A file is not a list, and a link out of the root shows nothing.
+        assert_eq!(list("skill/a").unwrap(), None);
+        assert_eq!(list("out").err().unwrap().name(), "PathEscapes");
+        assert_eq!(list("none").err().unwrap().name(), Error::FILE_NOT_FOUND);
     }
 }
 

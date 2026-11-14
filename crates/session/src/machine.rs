@@ -284,8 +284,11 @@ pub enum ToolRequest {
 pub enum Outside {
     /// An attachment's file in the session directory.
     Attachment(String),
-    /// A file under a mount, as `MOUNT/PATH`.
+    /// A file under a mount, as `MOUNT/PATH`, or a directory there, whose
+    /// list it is.
     Mounted(String),
+    /// A text the session made of what it holds: the list `/` loads.
+    Listing(String),
 }
 
 /// Everything a target needs to run one call. It resolves no name and reads
