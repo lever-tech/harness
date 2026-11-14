@@ -233,16 +233,8 @@ fn refuse(mail: Mail, error: &Error) {
         Mail::Read { mut reply, .. } => {
             reply.send(Err(error.clone()));
         }
-        Mail::Submit {
-            input, mut refused, ..
-        } => {
-            if let Some((client, key)) = input.sender() {
-                refused.send(Event::Refused {
-                    client: client.into(),
-                    key,
-                    error: error.report(false),
-                });
-            }
+        Mail::Submit { mut taken, .. } => {
+            taken.send(Err(error.report(false)));
         }
         // Unkeyed internal inputs have no remote sender.
         _ => {}

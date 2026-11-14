@@ -269,26 +269,16 @@ fn a_hello_of_another_version_is_read_for_what_every_version_says() {
 }
 
 #[test]
-fn subscriptions_are_tagged_replaced_left_and_filtered_by_client() {
+fn subscriptions_are_tagged_replaced_and_left() {
     let mut stage = Stage::new();
     stage.hello();
     let session = stage.create();
     let mut first = stage.subscriber(&session);
     let mut second = stage.subscriber(&session);
     assert!(!first.send(Event::Status(None)));
-    assert!(second.send(Event::Refused {
-        client: "another".into(),
-        key: 3,
-        error: "private".into()
-    }));
-    assert!(stage.down.try_recv().is_err());
-    assert!(second.send(Event::Refused {
-        client: CLIENT.into(),
-        key: 4,
-        error: "mine".into()
-    }));
+    assert!(second.send(Event::Status(None)));
     assert!(
-        matches!(stage.down.try_recv().unwrap(), Down::Event { session: id, event: Event::Refused { key: 4, .. } } if id == session)
+        matches!(stage.down.try_recv().unwrap(), Down::Event { session: id, event: Event::Status(None) } if id == session)
     );
     stage.take(Up::Leave {
         session: session.clone(),

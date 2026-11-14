@@ -6,7 +6,7 @@ use lh_core::{
     record::Frame,
 };
 use lh_daemon::{
-    actor::{Actor, Handle, Mail, Workers},
+    actor::{Actor, Handle, Mail, Taken, Workers},
     log::Log,
 };
 use lh_session::{
@@ -613,46 +613,48 @@ fn reopening_sweeps_only_unfinished_objects() {
 fn a_profile_is_read_by_the_workers_and_taken_up_only_once_the_session_has_it() {
     let dir = Dir::new();
     let mut actor = create(&dir);
-    let events = subscribe(&mut actor, 64);
+    let (taken, events) = channel();
     let profile = |key, name: &str| {
         let change = SettingsChange {
             profile: Some(name.into()),
             ..SettingsChange::default()
         };
-
-        Mail::Input(Input::Settings {
+        let input = Input::Settings {
             client: CLIENT.into(),
             key,
             change: Box::new(change),
-        })
+        };
+
+        Mail::Submit {
+            input,
+            load: Vec::new(),
+            taken: taken.clone().into(),
+        }
     };
     let asked = |actor: &mut Actor<Notes>| std::mem::take(&mut actor.workers().asked);
-    let refused = |events: &Receiver<Event>| {
-        let seen = seen(events);
-        let refusal = seen.iter().find(|event| event.starts_with("refused:"));
 
-        refusal.cloned()
-    };
+    // Whoever sent a change hears what came of it.
+    let refused = |events: &Receiver<Taken>| events.try_recv().unwrap().err();
 
     // A session at work is refused before anything is read.
     actor.deliver(prompt(1, "hello"), now(1_000));
     asked(&mut actor);
     actor.deliver(profile(2, "other"), now(1_100));
     assert_eq!(asked(&mut actor), [Asked::Adopt(false)]);
-    assert_eq!(refused(&events).as_deref(), Some("refused:SessionBusy"));
+    assert_eq!(refused(&events).as_deref(), Some("SessionBusy"));
     actor.deliver(replied(1, answer("hi")), now(1_500));
 
     // What the workers cannot read is refused in their words.
     actor.deliver(profile(3, "nosuch"), now(2_000));
     assert_eq!(asked(&mut actor), [Asked::Remake("nosuch".into())]);
-    assert_eq!(refused(&events).as_deref(), Some("refused:UnknownProfile"));
+    assert_eq!(refused(&events).as_deref(), Some("UnknownProfile"));
 
     // What the session does not take, the workers do not take up.
     let end = lines(&dir.log());
     actor.deliver(profile(4, "broken"), now(2_100));
     let broken = [Asked::Remake("broken".into()), Asked::Adopt(false)];
     assert_eq!(asked(&mut actor), broken);
-    assert_eq!(refused(&events).as_deref(), Some("refused:InvalidRecord"));
+    assert_eq!(refused(&events).as_deref(), Some("InvalidRecord"));
     assert_eq!(lines(&dir.log()), end);
 
     actor.deliver(profile(5, "other"), now(2_200));
@@ -679,11 +681,52 @@ fn a_profile_is_read_by_the_workers_and_taken_up_only_once_the_session_has_it() 
 }
 
 #[test]
+fn a_parent_hears_that_its_message_was_not_taken() {
+    let dir = Dir::new();
+    let mut actor = create(&dir);
+    let events = subscribe(&mut actor, 64);
+    let (sender, taken) = channel();
+
+    let Mail::Input(Input::Prompt { text, .. }) = prompt(1, "work") else {
+        panic!("a prompt")
+    };
+    let dispatch = lh_core::record::Dispatch {
+        turn: 1,
+        tool_call_id: "call".into(),
+        parent_bytes: 7,
+    };
+
+    // A parent that brings no grant may start nothing here.
+    let input = Input::Prompt {
+        own: None,
+        attended: false,
+        client: lh_daemon::registry::PARENT.into(),
+        key: 7,
+        text,
+        origin: lh_core::record::InputOrigin::Parent { dispatch },
+        grant: None,
+    };
+    let mail = Mail::Submit {
+        input,
+        load: Vec::new(),
+        taken: sender.into(),
+    };
+
+    let end = lines(&dir.log());
+    actor.deliver(mail, now(1_000));
+
+    let why = taken.try_recv().unwrap().unwrap_err();
+    assert!(why.starts_with("NotStartable"), "{why}");
+    assert_eq!(lines(&dir.log()), end);
+    assert_eq!(seen(&events), ["head:3:idle"]);
+}
+
+#[test]
 fn a_prompt_sent_with_files_is_kept_with_their_text_or_refused() {
     let dir = Dir::new();
     let mut actor = create(&dir);
     let events = subscribe(&mut actor, 64);
-    let (nobody, _refusals) = channel();
+    let (sender, taken) = channel();
     let sent = |actor: &mut Actor<Notes>, key, load: &[&str]| {
         let Mail::Input(input) = prompt(key, "hello") else {
             panic!("a prompt")
@@ -691,7 +734,7 @@ fn a_prompt_sent_with_files_is_kept_with_their_text_or_refused() {
         let mail = Mail::Submit {
             input,
             load: load.iter().map(|name| (*name).to_owned()).collect(),
-            refused: nobody.clone().into(),
+            taken: sender.clone().into(),
         };
 
         actor.deliver(mail, now(1_000 * key));
@@ -701,11 +744,14 @@ fn a_prompt_sent_with_files_is_kept_with_their_text_or_refused() {
     let end = lines(&dir.log());
     sent(&mut actor, 1, &["a/b", "nosuch"]);
     assert_eq!(lines(&dir.log()), end);
-    assert_eq!(seen(&events), ["head:3:idle", "refused:UnknownMount"]);
+    // Only the sender hears of it: a view is told what happened.
+    assert_eq!(seen(&events), ["head:3:idle"]);
+    assert_eq!(taken.try_recv().unwrap(), Err("UnknownMount".into()));
     assert!(actor.workers().asked.is_empty());
 
     // What is kept is what the model reads.
     sent(&mut actor, 2, &["a/b", "c/d"]);
+    assert_eq!(taken.try_recv().unwrap(), Ok(()));
     let (_log, records) = {
         drop(actor);
         Log::open(&dir.0).unwrap()

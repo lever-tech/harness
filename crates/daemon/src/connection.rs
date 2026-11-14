@@ -1,7 +1,7 @@
 //! One client's protocol, independent of the way its bytes travel. Every
 //! reply is a callback; taking an Up never waits for a session or a thread.
 use crate::{
-    actor::{Mail, Sink},
+    actor::{Mail, Sink, Taken},
     journal::Journal,
     registry::{PARENT, Post},
 };
@@ -13,7 +13,7 @@ use lh_session::{
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::Sender,
     },
@@ -27,6 +27,9 @@ pub const PAGE_RECORDS: usize = crate::transport::PAGE_RECORDS;
 struct Output {
     down: Mutex<Sink<Down>>,
     alive: AtomicBool,
+    house: Arc<House>,
+    /// Who is at the other end, once it said so.
+    client: OnceLock<String>,
 }
 
 impl Output {
@@ -37,6 +40,9 @@ impl Output {
         };
         if !self.alive.load(Ordering::Acquire) {
             return false;
+        }
+        if let Some(client) = self.client.get() {
+            self.house.journal.told(client, &down);
         }
         if !sink.send(down) {
             self.close();
@@ -76,7 +82,6 @@ pub struct Connection {
     registry: Sender<Post>,
     house: Arc<House>,
     output: Arc<Output>,
-    client: Option<String>,
     attended: bool,
     watching: Arc<AtomicBool>,
     subscriptions: BTreeMap<String, Arc<AtomicBool>>,
@@ -87,12 +92,13 @@ impl Connection {
     pub fn new(registry: Sender<Post>, house: Arc<House>, down: Sink<Down>) -> Self {
         Self {
             registry,
-            house,
             output: Arc::new(Output {
                 down: Mutex::new(down),
                 alive: AtomicBool::new(true),
+                house: house.clone(),
+                client: OnceLock::new(),
             }),
-            client: None,
+            house,
             attended: false,
             watching: Arc::new(AtomicBool::new(false)),
             subscriptions: BTreeMap::new(),
@@ -108,14 +114,14 @@ impl Connection {
     /// not a message closes the connection.
     pub fn read(&mut self, line: &[u8]) {
         if let Ok(up) = serde_json::from_slice(line) {
-            if let Some(client) = &self.client {
+            if let Some(client) = self.output.client.get() {
                 self.house.journal.took(client, &up, line);
             }
             return self.take(up);
         }
 
         match Greeting::read(line) {
-            Some(other) if self.client.is_none() && other.version != VERSION => {
+            Some(other) if self.output.client.get().is_none() && other.version != VERSION => {
                 self.greet(&other.build, false);
             }
             _ => self.output.close(),
@@ -162,7 +168,7 @@ impl Connection {
         if self.is_closed() {
             return;
         }
-        let Some(client) = self.client.clone() else {
+        let Some(client) = self.output.client.get().cloned() else {
             let Up::Hello {
                 version,
                 client,
@@ -182,7 +188,7 @@ impl Connection {
             let serve = version == VERSION && valid;
 
             if serve {
-                self.client = Some(client);
+                let _ = self.output.client.set(client);
                 self.attended = attended;
             }
             self.greet(&build, serve);
@@ -267,9 +273,6 @@ impl Connection {
                 let sink = Sink::new(move |event| {
                     if !active.load(Ordering::Acquire) || !output.alive.load(Ordering::Acquire) {
                         return false;
-                    }
-                    if matches!(&event, Event::Refused { client: other, .. } if other != &client) {
-                        return true;
                     }
                     output.send(Down::Event {
                         session: id.clone(),
@@ -414,32 +417,40 @@ impl Connection {
         }
     }
 
+    /// An input with no files. Only a keyed one has a sender to tell of
+    /// a refusal.
     fn input(&self, id: String, input: Input) {
-        // Only a keyed input has a sender to tell of a refusal.
-        if input.sender().is_none() {
-            self.mail(id, Mail::Input(input));
-            return;
-        }
         self.submit(id, input, Vec::new());
     }
 
-    /// A keyed input, and the files a prompt is sent with.
+    /// A keyed input, and the files a prompt is sent with. A refusal
+    /// comes back to this client alone, whether it follows the session or
+    /// not.
     fn submit(&self, id: String, input: Input, load: Vec<String>) {
+        let Some((client, key)) = input.sender() else {
+            return self.mail(id, Mail::Input(input));
+        };
+        let client = client.to_owned();
+
         let output = self.output.clone();
         let session = id.clone();
-        self.mail(
-            id,
-            Mail::Submit {
-                input,
-                load,
-                refused: Sink::new(move |event| {
-                    output.send(Down::Event {
-                        session: session.clone(),
-                        event,
-                    })
-                }),
-            },
-        );
+        let taken = Sink::new(move |taken: Taken| {
+            let Err(error) = taken else {
+                return true;
+            };
+            let event = Event::Refused {
+                client: client.clone(),
+                key,
+                error,
+            };
+
+            output.send(Down::Event {
+                session: session.clone(),
+                event,
+            })
+        });
+
+        self.mail(id, Mail::Submit { input, load, taken });
     }
 
     /// Asks for the session `id` to be put away, or brought `back`.
@@ -473,7 +484,7 @@ impl Drop for Connection {
     fn drop(&mut self) {
         self.output.close();
 
-        if self.client.is_some() {
+        if self.output.client.get().is_some() {
             self.house.clients.fetch_sub(1, Ordering::AcqRel);
         }
     }

@@ -201,12 +201,21 @@ impl Stage {
         self.pump(0);
     }
 
-    /// What the session `id` was mailed since the last look.
+    /// What the session `id` was mailed since the last look. It takes
+    /// what it is sent.
     fn mailed(&mut self, id: &str) -> Vec<String> {
         let mail = self.registry.host().mail[id].try_iter();
 
         mail.map(|mail| match mail {
             Mail::Input(Input::Prompt { text, .. }) => format!("prompt {text}"),
+            Mail::Submit {
+                input: Input::Prompt { text, .. },
+                mut taken,
+                ..
+            } => {
+                taken.send(Ok(()));
+                format!("prompt {text}")
+            }
             Mail::Input(Input::Stop) => "stop".into(),
             Mail::Input(Input::Rested { key }) => format!("rested {key}"),
             Mail::Input(_) | Mail::Submit { .. } => "input".into(),
@@ -283,6 +292,42 @@ fn mail_starts_its_session_and_a_view_of_none_is_told() {
 }
 
 #[test]
+fn a_send_is_answered_by_the_child_or_for_it_when_it_is_gone() {
+    let mut stage = Stage::new(8);
+    let root = stage.root.clone();
+
+    // Only the child can say that it may not be started so.
+    let (told, said) = reply();
+    stage.post(send(&root, "review", "look", 7, 4, told));
+
+    let review = stage.child("review");
+    for mail in stage.registry.host().mail[&review].try_iter() {
+        if let Mail::Submit { mut taken, .. } = mail {
+            taken.send(Err("NotStartable".into()));
+        }
+    }
+    assert_eq!(
+        said.try_recv().unwrap().unwrap_err(),
+        "review did not take the message: NotStartable"
+    );
+
+    // A message nobody took is answered all the same.
+    let (told, said) = reply();
+    stage.post(send(&root, "other", "look", 9, 4, told));
+
+    let other = stage.child("other");
+    drop(
+        stage.registry.host().mail[&other]
+            .try_iter()
+            .collect::<Vec<_>>(),
+    );
+    assert_eq!(
+        said.try_recv().unwrap().unwrap_err(),
+        "other did not take the message: SessionGone"
+    );
+}
+
+#[test]
 fn a_send_makes_the_child_and_keys_its_prompt_by_the_parents_record() {
     let mut stage = Stage::new(8);
     let (root, review) = (stage.root.clone(), stage.child("review"));
@@ -290,33 +335,42 @@ fn a_send_makes_the_child_and_keys_its_prompt_by_the_parents_record() {
     let (told, said) = reply();
     stage.post(send(&root, "review", "look", 7, 4, told));
 
-    assert_eq!(
-        said.try_recv().unwrap().unwrap(),
-        "review (reviewer) is on it; {\"wait\": [\"review\"]} waits for its answer\n"
-    );
     assert_eq!(stage.starts(&review), 1);
     assert_eq!(
         stage.registry.host().started[1].1.as_deref(),
         Some("reviewer")
     );
 
-    let mail: Vec<_> = stage.registry.host().mail[&review].try_iter().collect();
+    let mut mail: Vec<_> = stage.registry.host().mail[&review].try_iter().collect();
     let [
-        Mail::Input(Input::Prompt {
-            attended: false,
-            grant: Some(_),
-            client,
-            key,
-            origin,
+        Mail::Submit {
+            input:
+                Input::Prompt {
+                    attended: false,
+                    grant: Some(_),
+                    client,
+                    key,
+                    origin,
+                    ..
+                },
+            taken,
             ..
-        }),
+        },
         Mail::Mark(1),
-    ] = &mail[..]
+    ] = &mut mail[..]
     else {
         panic!("a prompt and its mark");
     };
     assert_eq!((client.as_str(), *key), (PARENT, 7));
     assert!(matches!(origin, InputOrigin::Parent { dispatch } if dispatch.parent_bytes == 7));
+
+    // The call is answered once the child has taken the message.
+    assert!(said.try_recv().is_err());
+    taken.send(Ok(()));
+    assert_eq!(
+        said.try_recv().unwrap().unwrap(),
+        "review (reviewer) is on it; {\"wait\": [\"review\"]} waits for its answer\n"
+    );
 
     // Until the child says it is done with that, it takes no other.
     let (told, said) = reply();
@@ -747,7 +801,7 @@ fn a_start_that_fails_is_the_sends_answer() {
 
     let error = said.try_recv().unwrap().unwrap_err();
     assert!(
-        error.starts_with("review could not start: SessionBusy"),
+        error.starts_with("review did not take the message: SessionBusy"),
         "{error}"
     );
 }
@@ -777,7 +831,7 @@ fn a_prompt_held_during_retirement_keeps_its_open_failure_reply() {
         mail: Mail::Submit {
             input,
             load: Vec::new(),
-            refused: reply.into(),
+            taken: reply.into(),
         },
     });
     assert!(refused.try_recv().is_err());
@@ -785,7 +839,5 @@ fn a_prompt_held_during_retirement_keeps_its_open_failure_reply() {
     let mut gone = idle(0);
     gone.gone = true;
     stage.says(&root, gone);
-    assert!(
-        matches!(refused.try_recv().unwrap(), Event::Refused { client, key: 9, .. } if client == CLIENT)
-    );
+    assert!(refused.try_recv().unwrap().is_err());
 }

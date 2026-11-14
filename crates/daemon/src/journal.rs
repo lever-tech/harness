@@ -1,11 +1,13 @@
-//! What people did, as it came.
+//! What people did, as it came, and what they were told could not be.
 //!
 //! Each message that asks the owner for more than a look is kept as one
 //! line of `journal.jsonl` in the state directory: when it came, from which
-//! client, and the message itself, unchanged. A session's log is what the
-//! session went through; this is what the person did, across all of them.
-//! The prompts written before are recalled from it, and how a person works
-//! can be read from it.
+//! client, and the message itself, unchanged, as `up`. So is each answer
+//! that says no, as `down`: what was refused, what failed, a session that
+//! stopped on a fault. A session's log is what the session went through;
+//! this is what the person did, across all of them, and what came of it
+//! that no log holds. The prompts written before are recalled from it,
+//! and how a person works can be read from it.
 //!
 //! Nothing waits on it or fails for it: a line that cannot be written is
 //! not, and one that no longer reads as a message is passed over.
@@ -13,7 +15,7 @@ use lh_host::{
     clock::Clock,
     file::{Directory, Open},
 };
-use lh_session::protocol::Up;
+use lh_session::protocol::{Down, Event, Up};
 use serde::Deserialize;
 use std::{
     collections::BTreeSet,
@@ -64,16 +66,21 @@ impl Journal {
             return;
         }
 
-        let head = format!(r#"{{"at":{},"client":"{client}","up":"#, clock.wall_ms());
-        let mut entry = head.into_bytes();
-        entry.extend_from_slice(line);
-        entry.extend_from_slice(b"}\n");
+        keep(file, clock, client, "up", line);
+    }
 
-        // Whole or not at all: one write, at the end.
-        if let Ok(mut file) = file.lock()
-            && file.seek(SeekFrom::End(0)).is_ok()
-        {
-            let _ = file.write_all(&entry);
+    /// Keeps `down`, what `client` is told, when it says that something
+    /// could not be done.
+    pub fn told(&self, client: &str, down: &Down) {
+        let Some((file, clock)) = &self.kept else {
+            return;
+        };
+        if !refuses(down) {
+            return;
+        }
+
+        if let Ok(line) = serde_json::to_vec(down) {
+            keep(file, clock, client, "down", &line);
         }
     }
 
@@ -126,6 +133,34 @@ impl Journal {
         }
         tail
     }
+}
+
+/// Writes one line: when, who, and the message `line` under `name`.
+fn keep(file: &Mutex<File>, clock: &Clock, client: &str, name: &str, line: &[u8]) {
+    let at = clock.wall_ms();
+    let head = format!(r#"{{"at":{at},"client":"{client}","{name}":"#);
+
+    let mut entry = head.into_bytes();
+    entry.extend_from_slice(line);
+    entry.extend_from_slice(b"}\n");
+
+    // Whole or not at all: one write, at the end.
+    if let Ok(mut file) = file.lock()
+        && file.seek(SeekFrom::End(0)).is_ok()
+    {
+        let _ = file.write_all(&entry);
+    }
+}
+
+/// Whether `down` says that something could not be done.
+fn refuses(down: &Down) -> bool {
+    let event = match down {
+        Down::Failed { .. } => return true,
+        Down::Event { event, .. } => event,
+        _ => return false,
+    };
+
+    matches!(event, Event::Refused { .. } | Event::Fault(_))
 }
 
 /// Whether `up` only looks: it asks to be shown something, and nothing is
