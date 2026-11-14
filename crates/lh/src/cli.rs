@@ -4,6 +4,7 @@ mod daemon;
 mod editor;
 mod help;
 mod mcp;
+mod pipe;
 mod resolve;
 mod run;
 mod sessions;
@@ -42,13 +43,13 @@ type Handler = fn(&Invocation<'_>, &mut dyn Write) -> Result<u8>;
 const SPECS: &[Spec] = &[
     (
         "",
-        "[--config FILE] [--state-dir DIR] [--session ID] [--profile NAME] [--auto] [--name NAME] [--effort EFFORT] [--prompt TEXT]",
+        "[--config FILE] [--state-dir DIR | --host COMMAND] [--session ID] [--profile NAME] [--auto] [--name NAME] [--effort EFFORT] [--prompt TEXT]",
         "open the terminal UI in a new session, or in the one --session names",
         attach::run,
     ),
     (
         "run",
-        "[--config FILE] [--state-dir DIR] --session ID|new (--prompt TEXT | --prompt-file FILE | --continue) [--profile NAME] [--auto] [--json]",
+        "[--config FILE] [--state-dir DIR | --host COMMAND] --session ID|new (--prompt TEXT | --prompt-file FILE | --continue) [--profile NAME] [--auto] [--json]",
         "print one reply, stopping at approval; --session new creates a session",
         run::run,
     ),
@@ -60,31 +61,37 @@ const SPECS: &[Spec] = &[
     ),
     (
         "attach",
-        "[--config FILE] [--state-dir DIR] [--session ID] [--profile NAME] [--auto] [--name NAME] [--effort EFFORT] [--prompt TEXT]",
+        "[--config FILE] [--state-dir DIR | --host COMMAND] [--session ID] [--profile NAME] [--auto] [--name NAME] [--effort EFFORT] [--prompt TEXT]",
         "open the terminal on a session the daemon holds, a new one unless --session names it",
         attach::run,
     ),
     (
-        "next",
+        "pipe",
         "[--config FILE] [--state-dir DIR]",
+        "be the daemon's socket on stdin and stdout, for a client elsewhere: its --host",
+        pipe::run,
+    ),
+    (
+        "next",
+        "[--config FILE] [--state-dir DIR | --host COMMAND]",
         "open the first session that needs you",
         attach::next,
     ),
     (
         "sessions",
-        "[--state-dir DIR] [--config FILE] [--json] [--watch]",
+        "[--state-dir DIR | --host COMMAND] [--config FILE] [--json] [--watch]",
         "print the sessions; --watch prints each later change",
         sessions::run,
     ),
     (
         "archive",
-        "[--state-dir DIR] [--config FILE] SESSION",
+        "[--state-dir DIR | --host COMMAND] [--config FILE] SESSION",
         "put a session and its agents away: out of the list, kept on disk",
         sessions::archive,
     ),
     (
         "restore",
-        "[--state-dir DIR] [--config FILE] ID",
+        "[--state-dir DIR | --host COMMAND] [--config FILE] ID",
         "bring back a session that was put away",
         sessions::restore,
     ),

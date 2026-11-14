@@ -1,5 +1,45 @@
-//! Shared configuration lookup and error presentation.
+//! Shared configuration lookup, the way to the owner, and error presentation.
 use super::*;
+use lh_daemon::client::{self, Connection, Launch};
+
+/// The state directory `--state-dir` names, or lh's own.
+pub(super) fn state_dir(invocation: &Invocation<'_>) -> Result<PathBuf> {
+    let named = invocation.get("state-dir").map(PathBuf::from);
+
+    named.map_or_else(lh_host::config::state_root, Ok)
+}
+
+/// How an owner here is started if there is none: by this lh, with the
+/// configuration `--config` names.
+pub(super) fn launch(invocation: &Invocation<'_>) -> Result<Launch> {
+    let mut launch = Launch::current()?;
+
+    if invocation.has("config") {
+        launch.config = Some(config_path(invocation)?);
+    }
+
+    Ok(launch)
+}
+
+/// The connection of every client command: to the owner the command of
+/// `--host` reaches, with nothing started and no state read here, or to
+/// the one that holds the state here, started if there is none. `client`
+/// is the name of a client that comes back as the one it was.
+pub(super) fn connect(
+    invocation: &Invocation<'_>,
+    attended: bool,
+    client: Option<String>,
+) -> Result<Connection> {
+    if let Some(command) = invocation.get("host") {
+        return client::through(command, attended, client);
+    }
+
+    let mut launch = launch(invocation)?;
+    launch.attended = attended;
+    launch.client = client;
+
+    client::connect_or_start_with(&state_dir(invocation)?, &launch)
+}
 
 pub(super) fn config_path(invocation: &Invocation<'_>) -> Result<PathBuf> {
     match invocation.get("config") {

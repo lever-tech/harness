@@ -30,13 +30,7 @@ pub(super) fn connect(state: &Path, launch: &Launch) -> Result<Connection> {
     let path = state.join("daemon.sock");
     let identity = match &launch.client {
         Some(client) => client.clone(),
-        None => {
-            let mut bytes = [0; 8];
-            file::fill(&mut bytes)?;
-            bytes[0] |= 1;
-
-            lh_core::digest::hex(&bytes)
-        }
+        None => super::identity()?,
     };
     let attach = |wait| attach(&path, &identity, launch.attended, &launch.build, wait);
     let left = match attach(launch.wait) {

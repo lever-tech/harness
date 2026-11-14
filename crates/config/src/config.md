@@ -81,6 +81,12 @@ line; `--watch` keeps printing changes. `--state-dir DIR` selects the daemon;
 with `--config FILE` and `--state-dir DIR`. With none it prints
 `no session needs you` and leaves the terminal alone.
 
+`--host COMMAND`, in place of `--state-dir DIR`, makes any client command
+one of a daemon elsewhere: the one `COMMAND` reaches, whose stdin and stdout
+are the connection. `lh pipe` is the other end, so `--host 'ssh box lh pipe'`
+opens the sessions on `box`, with the configuration there. Who may reach a
+daemon is whoever may run the command.
+
 ## Fields
 
 These tables are the same closed field lists used by the reader. `[X...]` is a
