@@ -208,6 +208,9 @@ impl Connection {
             }
             Up::Archive { tag, session } => self.archive(tag, session, false),
             Up::Restore { tag, session } => self.archive(tag, session, true),
+
+            // The journal has it already, and nothing else is to be done.
+            Up::Did { .. } => {}
             Up::Create {
                 tag,
                 profile,

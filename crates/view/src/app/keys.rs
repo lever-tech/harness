@@ -1,7 +1,7 @@
 //! Keys and commands change the app, never the terminal directly.
 use super::{App, Intent, REPEAT, along, menus, menus::Change, view::Sent};
 use crate::{
-    command::{Action, Focus, Scroll, Way, Zooming},
+    command::{Action, Command, Focus, Scroll, Way, Zooming},
     keys::Press,
     outline::{Glyph, Part, Step},
     page,
@@ -29,6 +29,8 @@ impl App {
 
         match self.keymap.press(&mut self.pending, focus, key) {
             Press::Run { command, count } => {
+                self.did(command, intents);
+
                 // What a command needs first, the menu asks for.
                 if let Some(stage) = self.argument(command) {
                     return self.menus.push(stage);
@@ -70,6 +72,23 @@ impl App {
                 Focus::History | Focus::Question => {}
             },
         }
+    }
+
+    /// Tells the owner that the person ran `command` here: it keeps how
+    /// they work, to look back on. How they read and type is not told.
+    pub(super) fn did(&self, command: &Command, intents: &mut Vec<Intent>) {
+        if command.action.passes() {
+            return;
+        }
+
+        let what = match command.name {
+            "" => command.about,
+            name => name,
+        };
+        intents.push(Intent::Send(Up::Did {
+            session: self.view.session.clone(),
+            what: what.into(),
+        }));
     }
 
     /// Scrolls history without changing focus, asking for an earlier page at the top.

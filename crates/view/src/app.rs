@@ -287,6 +287,7 @@ impl App {
 
         let mut intents = Vec::new();
         let asked = self.asking().map(str::to_owned);
+        let shown = self.view.session.clone();
 
         match occurrence {
             Occurrence::Key(key) => self.key(key, &mut intents),
@@ -341,6 +342,15 @@ impl App {
         if self.again.is_some_and(|at| now_ms >= at) {
             self.again = None;
             intents.push(Intent::Connect);
+        }
+
+        // Another session is on screen: where the person looks is part
+        // of how they work.
+        if self.view.session != shown {
+            intents.push(Intent::Send(Up::Did {
+                session: self.view.session.clone(),
+                what: "shown".into(),
+            }));
         }
 
         // A question that has just taken the keys takes none of those

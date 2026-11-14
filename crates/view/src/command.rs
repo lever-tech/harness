@@ -132,6 +132,26 @@ pub enum Action {
     Later,
 }
 
+impl Action {
+    /// Whether it is only how a person reads, types and chooses: moving
+    /// about what is there, a line break, a step in the menu. Nothing was
+    /// done by it that is worth looking back on.
+    pub fn passes(self) -> bool {
+        matches!(
+            self,
+            Self::Step(_)
+                | Self::Scroll(_)
+                | Self::Prompt(_)
+                | Self::Again(_)
+                | Self::Newline
+                | Self::Move(_)
+                | Self::Choose
+                | Self::Complete
+                | Self::Back
+        )
+    }
+}
+
 pub struct Command {
     /// What the palette lists and runs. Empty for what only keys reach: a
     /// motion, an answer.

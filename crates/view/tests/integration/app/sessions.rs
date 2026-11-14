@@ -297,7 +297,8 @@ fn a_new_session_is_made_where_the_client_stands_and_shown_once_made() {
         tag: 3,
         session: "fresh".into(),
     };
-    assert_eq!(app.handle(Occurrence::Down(made), 0), [subscribe("fresh")]);
+    let sent = asked(app.handle(Occurrence::Down(made), 0));
+    assert_eq!(sent, [subscribe("fresh")]);
     assert!(text(&mut app).contains("─ fresh "));
 }
 

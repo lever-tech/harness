@@ -6,7 +6,7 @@ use lh_front::keys::MouseKind;
 
 /// Sends a pointer occurrence on the test surface's clock.
 fn point(app: &mut App, kind: MouseKind, column: u16, row: u16) -> Vec<Intent> {
-    app.handle(Occurrence::Mouse { kind, column, row }, 0)
+    asked(app.handle(Occurrence::Mouse { kind, column, row }, 0))
 }
 
 /// Finds a painted row without inspecting the app's stored geometry.

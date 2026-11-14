@@ -122,6 +122,10 @@ fn every_message_up_reads_back_as_it_was() {
             profile: "review".into(),
         },
         Up::Recall,
+        Up::Did {
+            session: session(),
+            what: "zoom".into(),
+        },
     ];
 
     for up in &ups {
@@ -160,6 +164,10 @@ fn every_message_up_reads_back_as_it_was() {
         json!({"type": "loadable", "tag": 16, "profile": "review"})
     );
     assert_eq!(to_value(&ups[21]).unwrap(), json!({"type": "recall"}));
+    assert_eq!(
+        to_value(&ups[22]).unwrap(),
+        json!({"type": "did", "session": "abcd1234/review", "what": "zoom"})
+    );
 
     assert_eq!(
         to_value(&ups[14]).unwrap(),

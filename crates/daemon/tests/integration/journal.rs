@@ -53,6 +53,7 @@ fn what_was_asked_is_kept_as_it_came_and_the_prompts_come_back() {
         json!({"type": "stop", "session": "abcd1234"}),
         prompt(3, "fix the login"),
         json!({"type": "read", "tag": 1, "session": "abcd1234", "from": 0, "limit": 1}),
+        json!({"type": "did", "session": "abcd1234", "what": "zoom"}),
     ];
     for line in &came {
         connection.read(line.to_string().as_bytes());
@@ -68,7 +69,8 @@ fn what_was_asked_is_kept_as_it_came_and_the_prompts_come_back() {
         .collect();
     let ups: Vec<&Value> = kept.iter().map(|entry| &entry["up"]).collect();
 
-    assert_eq!(ups, [&came[0], &came[2], &came[3], &came[4]]);
+    // So is what the person did in the client that asked for nothing.
+    assert_eq!(ups, [&came[0], &came[2], &came[3], &came[4], &came[6]]);
     assert_eq!(kept[0]["client"], CLIENT);
     assert!(kept[0]["at"].as_u64().unwrap() > 0);
 

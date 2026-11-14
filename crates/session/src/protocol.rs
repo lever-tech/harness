@@ -23,7 +23,7 @@ use std::{collections::VecDeque, sync::Arc};
 
 /// The version of what goes over a connection: `Up`, `Down` and all they
 /// hold. Owner and client must agree on it.
-pub const VERSION: u32 = 10;
+pub const VERSION: u32 = 11;
 
 /// What every version reads of a first message, up or down, whatever else
 /// the message holds: a `Hello` only ever gains fields. It is how two of
@@ -208,6 +208,14 @@ pub enum Up {
     Restore {
         tag: u64,
         session: String,
+    },
+    /// The person did `what` in the client, with `session` on screen: a
+    /// command that asks the owner for nothing, a session shown. It
+    /// changes nothing and is answered by nothing: the owner keeps it
+    /// with what it was asked, as how the person works.
+    Did {
+        session: String,
+        what: String,
     },
 }
 
