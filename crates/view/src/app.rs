@@ -10,6 +10,7 @@ mod copying;
 mod keys;
 mod menus;
 mod mouse;
+mod recall;
 mod search;
 mod sessions;
 mod view;
@@ -179,6 +180,8 @@ pub struct App {
     tries: u32,
     /// The files a prompt can be sent with.
     along: along::Along,
+    /// The prompts written before in any session, the oldest first.
+    written: Vec<String>,
 }
 
 impl App {
@@ -222,12 +225,13 @@ impl App {
             again: None,
             tries: 0,
             along: along::Along::default(),
+            written: Vec::new(),
         })
     }
 
     /// What to ask of the owner first.
     pub fn open(&mut self) -> Vec<Intent> {
-        let mut intents = vec![Intent::Send(Up::Watch)];
+        let mut intents = vec![Intent::Send(Up::Watch), Intent::Send(Up::Recall)];
 
         self.want(&mut intents);
         intents
@@ -613,6 +617,8 @@ impl App {
             // A profile whose files cannot be listed has none to mention:
             // sending one says why.
             Down::Failed { tag, .. } if self.listed(tag, Vec::new()) => {}
+
+            Down::Recall { prompts } => self.recalled(prompts),
 
             Down::Gone { sessions } => self.gone(&sessions, intents),
 

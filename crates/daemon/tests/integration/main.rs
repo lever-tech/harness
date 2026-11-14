@@ -7,6 +7,7 @@ mod authority;
 mod client;
 mod connection;
 mod credential_grants;
+mod journal;
 mod mcp;
 mod registry;
 mod reports;

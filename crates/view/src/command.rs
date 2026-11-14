@@ -75,6 +75,8 @@ pub enum Action {
     Shell,
     /// Name a file of a mount in the draft, to send along with it.
     Load,
+    /// Put a prompt written before in the draft.
+    Recall,
 
     // The sessions.
     Sessions,
@@ -240,6 +242,13 @@ pub static COMMANDS: &[Command] = &[
         Action::Load,
         Argument::None,
         &[],
+    ),
+    named(
+        "recall",
+        "a prompt written before, in any session, into the draft",
+        Action::Recall,
+        Argument::None,
+        &[(C, "alt+r")],
     ),
     // The sessions.
     named(

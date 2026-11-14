@@ -3,6 +3,7 @@
 use crate::{
     actor::Sink,
     connection::{Connection, House},
+    journal::Journal,
     log::RECORD_LIMIT,
     registry::Post,
     transport::{encode, read_line},
@@ -58,7 +59,7 @@ impl Server {
     ///
     /// `build` is which lh this owner is, as its clients say theirs: see
     /// `Up::Hello`. An owner with an empty one leaves for no client.
-    pub fn bind(path: &Path, build: String) -> Result<Self> {
+    pub fn bind(path: &Path, build: String, journal: Journal) -> Result<Self> {
         let _directory = if path.exists() {
             Directory::open(path)?
         } else {
@@ -84,7 +85,7 @@ impl Server {
             lock_identity,
             path: path.join(NAME),
             active: Arc::new(AtomicUsize::new(0)),
-            house: House::new(build),
+            house: House::new(build, journal),
         })
     }
 

@@ -39,6 +39,7 @@ impl App {
         self.tries = 0;
 
         intents.push(Intent::Send(Up::Watch));
+        intents.push(Intent::Send(Up::Recall));
         self.want(intents);
 
         // A prompt may have gone with the connection. The session takes a

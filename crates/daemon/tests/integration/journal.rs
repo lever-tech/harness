@@ -1,0 +1,108 @@
+//! What people asked to be done is kept as it came, and the prompts they
+//! wrote are recalled from it.
+use super::common::*;
+use lh_daemon::{
+    connection::{Connection, House},
+    journal::Journal,
+};
+use lh_host::{clock::Clock, file::Open};
+use lh_session::protocol::{Down, VERSION};
+use serde_json::{Value, json};
+use std::{
+    io::Write,
+    sync::mpsc::{Receiver, channel},
+};
+
+/// A connection to an owner that keeps its journal in `dir`, greeted.
+fn connected(dir: &Dir) -> (Connection, Receiver<Down>, impl Sized) {
+    let (registry, posts) = channel();
+    let (send, down) = channel();
+    let journal = Journal::open(&dir.0, Clock::test(None));
+    let house = House::new(String::new(), journal);
+    let mut connection = Connection::new(registry, house, send.into());
+
+    let hello = json!({"type": "hello", "version": VERSION, "client": CLIENT});
+    connection.read(hello.to_string().as_bytes());
+    assert!(matches!(down.try_recv(), Ok(Down::Hello { .. })));
+
+    (connection, down, posts)
+}
+
+fn prompt(key: u64, text: &str) -> Value {
+    json!({"type": "prompt", "session": "abcd1234", "key": key, "text": text})
+}
+
+fn recalled(connection: &mut Connection, down: &Receiver<Down>) -> Vec<String> {
+    connection.read(br#"{"type":"recall"}"#);
+
+    match down.try_iter().last() {
+        Some(Down::Recall { prompts }) => prompts,
+        _ => panic!("recall"),
+    }
+}
+
+#[test]
+fn what_was_asked_is_kept_as_it_came_and_the_prompts_come_back() {
+    let dir = Dir::new();
+    let (mut connection, down, _posts) = connected(&dir);
+
+    let came = [
+        prompt(1, "fix the login"),
+        json!({"type": "watch"}),
+        prompt(2, "go on"),
+        json!({"type": "stop", "session": "abcd1234"}),
+        prompt(3, "fix the login"),
+        json!({"type": "read", "tag": 1, "session": "abcd1234", "from": 0, "limit": 1}),
+    ];
+    for line in &came {
+        connection.read(line.to_string().as_bytes());
+    }
+
+    // The newest first, each once.
+    assert_eq!(recalled(&mut connection, &down), ["fix the login", "go on"]);
+
+    // What only looks is not kept. The rest is, with when and from whom.
+    let kept = std::fs::read_to_string(dir.0.path().join("journal.jsonl")).unwrap();
+    let kept: Vec<Value> = (kept.lines())
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let ups: Vec<&Value> = kept.iter().map(|entry| &entry["up"]).collect();
+
+    assert_eq!(ups, [&came[0], &came[2], &came[3], &came[4]]);
+    assert_eq!(kept[0]["client"], CLIENT);
+    assert!(kept[0]["at"].as_u64().unwrap() > 0);
+
+    // Another start of the owner recalls the same.
+    let (mut connection, down, _posts) = connected(&dir);
+    assert_eq!(recalled(&mut connection, &down), ["fix the login", "go on"]);
+}
+
+#[test]
+fn a_line_that_is_no_message_now_is_passed_over() {
+    let dir = Dir::new();
+    let old = concat!(
+        r#"{"at":1,"client":"00000000000000aa","up":{"type":"prompt","words":"of another version"}}"#,
+        "\n",
+        "not a line of it at all\n",
+        r#"{"at":2,"client":"00000000000000aa","up":{"type":"prompt","session":"s","key":1,"text":"kept"}}"#,
+        "\n",
+    );
+    let mut file = dir.0.file("journal.jsonl", Open::Either).unwrap();
+    file.write_all(old.as_bytes()).unwrap();
+
+    let (mut connection, down, _posts) = connected(&dir);
+    assert_eq!(recalled(&mut connection, &down), ["kept"]);
+}
+
+#[test]
+fn an_owner_that_keeps_none_recalls_none() {
+    let (registry, _posts) = channel();
+    let (send, down) = channel();
+    let house = House::new(String::new(), Journal::default());
+    let mut connection = Connection::new(registry, house, send.into());
+
+    let hello = json!({"type": "hello", "version": VERSION, "client": CLIENT});
+    connection.read(hello.to_string().as_bytes());
+
+    assert!(recalled(&mut connection, &down).is_empty());
+}

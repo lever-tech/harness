@@ -2,6 +2,7 @@ use lh_core::{model::Effort, policy::Approval, record::InputOrigin, time::Moment
 use lh_daemon::{
     actor::{Mail, Sink},
     connection::{Connection, House, PAGE_RECORDS, SUBSCRIPTIONS},
+    journal::Journal,
     registry::{PARENT, Post, Registry},
 };
 use lh_session::{
@@ -42,7 +43,7 @@ impl Stage {
     fn new() -> Self {
         let dir = Dir::new();
         let (registry, posts) = Registry::new(dir.0.path().to_owned(), Played::default(), 128);
-        let house = House::new(BUILD.into());
+        let house = House::new(BUILD.into(), Journal::default());
         let (send, down) = channel();
         let connection = Connection::new(registry.inbox(), house.clone(), send.into());
         Self {
@@ -306,7 +307,7 @@ fn one_down_refusal_closes_every_subscription_and_future_action() {
     let flag = available.clone();
     let mut connection = Connection::new(
         registry,
-        House::new(String::new()),
+        House::new(String::new(), Journal::default()),
         Sink::new(move |_| flag.load(Ordering::Acquire)),
     );
     connection.take(Up::Hello {
@@ -521,7 +522,11 @@ fn reads_and_creation_reply_without_waiting_and_keep_their_tags() {
 
     let (registry, posts) = channel();
     let (send, down) = channel();
-    let mut connection = Connection::new(registry, House::new(String::new()), send.into());
+    let mut connection = Connection::new(
+        registry,
+        House::new(String::new(), Journal::default()),
+        send.into(),
+    );
     connection.take(Up::Hello {
         attended: false,
         version: VERSION,
@@ -554,7 +559,11 @@ fn reads_and_creation_reply_without_waiting_and_keep_their_tags() {
 fn watch_replaces_its_sink_and_subscription_capacity_is_bounded() {
     let (registry, posts) = channel();
     let (send, down) = channel();
-    let mut connection = Connection::new(registry, House::new(String::new()), send.into());
+    let mut connection = Connection::new(
+        registry,
+        House::new(String::new(), Journal::default()),
+        send.into(),
+    );
     connection.take(Up::Hello {
         attended: false,
         version: VERSION,
@@ -597,7 +606,11 @@ fn a_connection_mirrors_a_turn_from_real_actors() {
     let dir = Dir::new();
     let registry = daemon(&dir, 8);
     let (send, down) = channel();
-    let mut connection = Connection::new(registry.clone(), House::new(String::new()), send.into());
+    let mut connection = Connection::new(
+        registry.clone(),
+        House::new(String::new(), Journal::default()),
+        send.into(),
+    );
     connection.take(Up::Hello {
         attended: false,
         version: VERSION,
@@ -678,7 +691,11 @@ fn hello_attendance_creates_and_promotes_roots() {
 fn attendance(attended: bool) {
     let (registry, posts) = channel();
     let (send, down) = channel();
-    let mut connection = Connection::new(registry, House::new(String::new()), send.into());
+    let mut connection = Connection::new(
+        registry,
+        House::new(String::new(), Journal::default()),
+        send.into(),
+    );
     connection.take(Up::Hello {
         version: VERSION,
         client: CLIENT.into(),

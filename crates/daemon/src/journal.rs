@@ -1,0 +1,146 @@
+//! What people did, as it came.
+//!
+//! Each message that asks the owner for more than a look is kept as one
+//! line of `journal.jsonl` in the state directory: when it came, from which
+//! client, and the message itself, unchanged. A session's log is what the
+//! session went through; this is what the person did, across all of them.
+//! The prompts written before are recalled from it, and how a person works
+//! can be read from it.
+//!
+//! Nothing waits on it or fails for it: a line that cannot be written is
+//! not, and one that no longer reads as a message is passed over.
+use lh_host::{
+    clock::Clock,
+    file::{Directory, Open},
+};
+use lh_session::protocol::Up;
+use serde::Deserialize;
+use std::{
+    collections::BTreeSet,
+    fs::File,
+    io::{Read, Seek, SeekFrom, Write},
+    sync::Mutex,
+};
+
+const NAME: &str = "journal.jsonl";
+
+/// How far back from its end the journal is read for prompts.
+const TAIL: u64 = 8 * 1024 * 1024;
+
+/// The most prompts recalled, and the most bytes of them.
+pub const PROMPTS: usize = 512;
+const BYTES: usize = 256 * 1024;
+
+/// One line, as far as recall reads it.
+#[derive(Deserialize)]
+struct Entry {
+    up: Up,
+}
+
+/// The journal of one owner. The default keeps nothing.
+#[derive(Default)]
+pub struct Journal {
+    kept: Option<(Mutex<File>, Clock)>,
+}
+
+impl Journal {
+    /// The journal in the state directory, begun if there is none. Where
+    /// it cannot be opened nothing is kept, and nothing else changes.
+    pub fn open(state: &Directory, clock: Clock) -> Self {
+        let file = state.file(NAME, Open::Either).ok();
+
+        Self {
+            kept: file.map(|file| (Mutex::new(file), clock)),
+        }
+    }
+
+    /// Keeps `line`, the message `up` as `client` sent it, when it asks
+    /// for something to be done.
+    pub fn took(&self, client: &str, up: &Up, line: &[u8]) {
+        let Some((file, clock)) = &self.kept else {
+            return;
+        };
+        if looks(up) {
+            return;
+        }
+
+        let head = format!(r#"{{"at":{},"client":"{client}","up":"#, clock.wall_ms());
+        let mut entry = head.into_bytes();
+        entry.extend_from_slice(line);
+        entry.extend_from_slice(b"}\n");
+
+        // Whole or not at all: one write, at the end.
+        if let Ok(mut file) = file.lock()
+            && file.seek(SeekFrom::End(0)).is_ok()
+        {
+            let _ = file.write_all(&entry);
+        }
+    }
+
+    /// The prompts written before, the newest first, each once.
+    pub fn prompts(&self) -> Vec<String> {
+        let mut seen = BTreeSet::new();
+        let mut bytes = 0;
+
+        let lines = self.tail();
+        let lines = lines.split(|byte| *byte == b'\n').rev();
+        let prompts = lines.filter_map(|line| match serde_json::from_slice(line) {
+            Ok(Entry {
+                up: Up::Prompt { text, .. },
+            }) => Some(text),
+            _ => None,
+        });
+
+        prompts
+            .filter(|text| seen.insert(text.clone()))
+            .take(PROMPTS)
+            .take_while(|text| {
+                bytes += text.len();
+                bytes <= BYTES
+            })
+            .collect()
+    }
+
+    /// The end of the journal, from where a line begins.
+    fn tail(&self) -> Vec<u8> {
+        let mut tail = Vec::new();
+        let Some((file, _)) = &self.kept else {
+            return tail;
+        };
+        let Ok(mut file) = file.lock() else {
+            return tail;
+        };
+
+        let length = file.seek(SeekFrom::End(0)).unwrap_or(0);
+        let from = length.saturating_sub(TAIL);
+
+        if file.seek(SeekFrom::Start(from)).is_err() || file.read_to_end(&mut tail).is_err() {
+            return Vec::new();
+        }
+
+        // Begun in the middle of a line, that line is not one.
+        if from > 0 {
+            let whole = tail.iter().position(|byte| *byte == b'\n');
+
+            tail.drain(..whole.map_or(tail.len(), |at| at + 1));
+        }
+        tail
+    }
+}
+
+/// Whether `up` only looks: it asks to be shown something, and nothing is
+/// different for it. What a later version adds is kept until it is named
+/// here.
+fn looks(up: &Up) -> bool {
+    matches!(
+        up,
+        Up::Hello { .. }
+            | Up::Watch
+            | Up::Subscribe { .. }
+            | Up::Leave { .. }
+            | Up::Read { .. }
+            | Up::Profiles { .. }
+            | Up::Loadable { .. }
+            | Up::Recall
+    )
+}

@@ -78,14 +78,30 @@ impl Composer {
         Ok(())
     }
 
-    /// Send the text whole, remembering nonempty, nonduplicate prompts for recall.
+    /// What was sent before, the oldest first, in place of what was held.
+    pub fn recalls(&mut self, texts: impl IntoIterator<Item = String>) {
+        self.history = Texts::default();
+
+        for text in texts {
+            self.history.push(text);
+        }
+    }
+
+    /// A prompt sent now, here or elsewhere: the nearest to recall, unless
+    /// it is empty or the one before it.
+    pub fn remember(&mut self, text: String) {
+        self.history.end();
+
+        if !text.is_empty() && self.history.last() != Some(&text) {
+            self.history.push(text);
+        }
+    }
+
+    /// Send the text whole, remembering it for recall.
     pub fn take(&mut self) -> String {
         let text = std::mem::take(&mut self.text);
-        if !text.is_empty() && self.history.last() != Some(&text) {
-            self.history.end();
-            self.history.push(text.clone());
-        }
-        self.history.end();
+
+        self.remember(text.clone());
         self.draft.clear();
         self.cursor = 0;
         self.reset();
