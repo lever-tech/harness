@@ -26,7 +26,9 @@
           cargoBuildFlags = [ "-p" "lh" "--bin" "lh" ];
           # Every workspace crate's tests, as `mk test` runs them.
           cargoTestFlags = [ "--workspace" ];
-          nativeBuildInputs = [ pkgs.installShellFiles ];
+          # `lld` links the page's module, which the build script of `lh`
+          # builds for the browser.
+          nativeBuildInputs = [ pkgs.installShellFiles pkgs.lld ];
           # The page `man lh` reads is the one the binary prints, captured
           # while the build has it, so nothing in the tree is a second copy of
           # it. A build that cannot run its own binary, a cross build, installs
@@ -53,7 +55,7 @@
             version = "0.0.0";
             src = ./.;
             cargoLock.lockFile = ./Cargo.lock;
-            nativeBuildInputs = [ pkgs.rustfmt pkgs.clippy ] ++ extraInputs;
+            nativeBuildInputs = [ pkgs.rustfmt pkgs.clippy pkgs.lld ] ++ extraInputs;
             doCheck = false;
             buildPhase = command;
             installPhase = "touch $out";
