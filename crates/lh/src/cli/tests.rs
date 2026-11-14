@@ -57,6 +57,8 @@ fn usages_are_the_grammar() {
         "--host reach --session ab",
         "next --host reach",
         "pipe --state-dir state --config c",
+        "serve",
+        "serve --state-dir state --config c --listen 127.0.0.1:1",
         "restore ab",
         "daemon --state-dir state --config c",
         "policy check --profile p shell ls",
@@ -79,7 +81,7 @@ fn usages_are_the_grammar() {
 #[test]
 fn removed_commands_and_options_are_rejected() {
     for line in [
-        "serve",
+        "serve --host reach",
         "status",
         "send",
         "cancel",
@@ -118,7 +120,7 @@ fn a_word_that_begins_commands_names_what_may_follow_it() {
     assert!(mcp.contains("usage: lh mcp tools | login | logout"));
 
     // A word that begins none gets the general usage.
-    assert!(usage("serve").contains("usage: lh [COMMAND] [OPTIONS]; lh --help"));
+    assert!(usage("status").contains("usage: lh [COMMAND] [OPTIONS]; lh --help"));
 }
 
 #[test]
@@ -204,7 +206,7 @@ fn help_is_generated_from_the_reduced_commands() {
     }
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(flat.contains("--session ID|new"));
-    for removed in ["lh serve", "lh status", "lh send", "lh cancel", "--model"] {
+    for removed in ["lh status", "lh send", "lh cancel", "--model"] {
         assert!(!text.contains(removed), "{removed}");
     }
 }

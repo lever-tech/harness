@@ -47,6 +47,8 @@ mod config_output;
 
 mod sessions;
 
+mod serve;
+
 mod rewind;
 
 mod go_on;
