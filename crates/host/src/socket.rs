@@ -3,6 +3,7 @@
 //! other user; and a connect with a deadline. The runtime and serve's
 //! proxy backend both bind and connect through here. The socket separates
 //! OS users, not trusted host commands running with this user's access.
+pub mod reader;
 mod watch;
 #[allow(clippy::useless_attribute, clippy::pub_use)]
 pub use watch::{LockWatch, Watch};
