@@ -155,10 +155,14 @@ pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u
                         error.name(),
                         "ConnectionCapacity" | "ConnectionRejected" | "InvalidPeer"
                     ) => {}
+
+                // Nobody was there after all, or a signal came first.
                 Err(error)
-                    if error
-                        .facts()
-                        .contains(&lh_core::error::Fact::Os(libc::EINTR)) => {}
+                    if [libc::EINTR, libc::EAGAIN].iter().any(|code| {
+                        let os = lh_core::error::Fact::Os(*code);
+
+                        error.facts().contains(&os)
+                    }) => {}
                 Err(error) => break Err(error),
             }
         }
