@@ -11,7 +11,7 @@ pub(super) const NOTES: &[&str] = &[
     "sessions prints the list once, or each later change with --watch. --json prints one Brief per line, and for a session that left the list its id with gone: true.",
     "archive moves a session with its agents from sessions to archive in the state directory, and restore moves it back by its id: nothing in it changes. A session in which anything runs is stopped first. SESSION is named as for --session.",
     "--state-dir selects the daemon and its sessions. --config selects the configuration of a newly started daemon, not an already running one; the terminal reads its theme from it each time it starts.",
-    "A client starts the daemon when there is none. A daemon that is another lh than the client, after an update, leaves when no turn runs and it has no other client, and the client starts its own; --build says which lh a daemon is.",
+    "A client starts the daemon when there is none. A daemon that is another lh than the client, after an update, leaves when no turn runs and it has no other client, and the client starts its own; --build says which lh a daemon is. A daemon with no client and no turn running leaves after --rest seconds, five minutes unless said and never with 0: whoever comes next starts one.",
     "Views share execution, queued prompts and approvals. Closing a client leaves accepted work running. A run signal withdraws its queued prompt or stops the turn that took it.",
     "Exit codes: 0 completed/allowed, 1 failure, 2 usage, 3 policy denied, 4 approval required, 5 auth needs login, 130 cancelled or signal.",
     "--auto allows every call in a new session tree without consulting policy. policy check still reports the configured policy. Rules are not a sandbox.",

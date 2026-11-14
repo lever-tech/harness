@@ -77,7 +77,7 @@ impl Machine {
         change: SettingsChange,
     ) -> Result<()> {
         let validation = match self.state.turn().is_some() && change.idle_only() {
-            true => Err(Error::new("Busy")),
+            true => Err(Error::new("SessionBusy")),
             false => self.settings_plan(&change).map(|_| ()),
         };
 

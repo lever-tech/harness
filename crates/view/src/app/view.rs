@@ -276,7 +276,7 @@ impl View {
 /// its name and what it says besides, in one line.
 fn worded(error: &str) -> String {
     let words = match error {
-        "SessionBusy" | "Busy" => "the session is at work",
+        "SessionBusy" => "the session is at work",
         "NothingToContinue" => "nothing to go on with: the last answer was finished",
         "NothingToRewind" => "that is where the session is",
 
