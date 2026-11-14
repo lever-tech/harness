@@ -26,6 +26,7 @@
     "grant",
     "input",
     "started",
+    "note",
     "message:user",
     "attempt:Cancelled",
     "done:cancelled"

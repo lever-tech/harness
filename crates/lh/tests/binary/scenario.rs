@@ -64,6 +64,8 @@ fn reply(wire: &str, spec: &Value) -> Vec<u8> {
 fn describe(record: &Value) -> String {
     let field = |name: &str| record[name].as_str().map(str::to_owned);
     match record["type"].as_str().unwrap_or("?") {
+        // What the conversation works with, said by nobody.
+        "message" if record["message"]["prompt"] == "note" => "note".into(),
         "message" => format!("message:{}", record["message"]["role"].as_str().unwrap()),
         "attempt" => match field("error") {
             Some(error) => format!("attempt:{error}"),

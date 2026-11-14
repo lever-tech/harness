@@ -380,8 +380,8 @@ impl History {
                 self.flush_unreplied();
 
                 // Nobody sent it: lh wrote it.
-                let kind = match **record {
-                    Record::Message { input: None, .. } => Kind::Note(said),
+                let kind = match message.prompt {
+                    Some(Prompt::Note) => Kind::Note(said),
                     _ => Kind::User(said),
                 };
 

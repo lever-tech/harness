@@ -320,17 +320,13 @@ pub(crate) fn frame_with_tools(cfg: &Config, used_mcp: bool, used_agent: bool) -
     }
 
     if !profile.mcp.is_empty() || used_mcp {
-        let servers = profile.servers();
-        tools.push(lh_core::conversation::mcp_schema(
-            &cfg.prompts.mcp,
-            &servers,
-            timeout,
-        ));
+        let mcp = lh_core::conversation::mcp_schema;
+
+        tools.push(mcp(&cfg.prompts.mcp, timeout));
     }
     if !profile.agents.is_empty() || used_agent {
         tools.push(lh_core::conversation::agent_schema(
             &cfg.prompts.agent,
-            &profile.agents,
             profile.max_running_agents.0,
             &profile.shells[0].0,
         ));

@@ -220,9 +220,9 @@ fn an_agent_call_sends_waits_or_stops() {
             "{arguments}"
         );
     }
-    let schema = agent_schema("Start.", &["cheap".into(), "strong".into()], 4, "bash");
-    let text = "Start. Profiles: cheap, strong. At most 4 run at once.";
-    assert_eq!(schema["description"], text);
+    // Its schema names no profile: the conversation says which there are.
+    let schema = agent_schema("Start.", 4, "bash");
+    assert_eq!(schema["description"], "Start. At most 4 run at once.");
     assert_eq!(schema["parameters"]["properties"]["timeout"]["minimum"], 0);
     assert_eq!(schema["parameters"]["required"], json!([]));
 }
@@ -270,9 +270,9 @@ fn an_mcp_call_lists_describes_or_calls() {
     // frame's to say.
     assert!(matches!(tool("bash", r#"{"command":"ls"}"#), Ok(Tool::Shell(_))));
     assert_eq!(tool("web", "{}").unwrap_err(), "give command or load");
-    // Its schema names the servers, or says there is none: see
-    // the_tool_texts_are_the_built_in_bytes for its description.
-    let schema = mcp_schema(MCP, &["git", "files"], 60);
+    // Its schema names no server: the conversation says which there are.
+    // See the_tool_texts_are_the_built_in_bytes for its description.
+    let schema = mcp_schema(MCP, 60);
     assert_eq!(schema["name"], "mcp");
     let parameters = &schema["parameters"];
     assert_eq!(parameters["required"], json!(["server"]));
@@ -300,16 +300,8 @@ fn the_tool_texts_are_the_built_in_bytes() {
     const TOOLS: &str = "Use an MCP server's tools: `server` alone lists them; \
             with `tool`, describes one; with `arguments` or `load`, calls it. Calls \
             in a reply run in order.";
-    let listed = mcp_schema(MCP, &["git", "files"], 60);
-    assert_eq!(
-        listed["description"],
-        format!("{TOOLS} Servers: git, files.")
-    );
-    let none = mcp_schema(MCP, &[], 60);
-    assert_eq!(
-        none["description"],
-        format!("{TOOLS} No servers available.")
-    );
+    let listed = mcp_schema(MCP, 60);
+    assert_eq!(listed["description"], TOOLS);
     assert_eq!(
         listed["parameters"]["properties"]["arguments"]["description"],
         "Tool arguments; {} for none."
@@ -333,7 +325,7 @@ fn the_mcp_declaration_stays_small() {
     // Every request of a profile with servers carries it: 866 bytes once
     // its texts held only what the model needs. Growth needs a reason.
     const BOUND: usize = 900;
-    let now = mcp_schema(MCP, &[], 60).to_string().len();
+    let now = mcp_schema(MCP, 60).to_string().len();
     assert!(now <= BOUND, "{now} bytes, past {BOUND}");
 }
 
@@ -360,31 +352,34 @@ fn incremental_transcript_requires_ordered_results_and_globally_unique_ids() {
 }
 
 #[test]
-fn each_shell_names_what_it_runs_through_and_no_other_tool_changes() {
-    let shell: crate::argv::Argv = vec!["env".into(), "-C".into(), "/srv/a b".into()]
-        .try_into()
-        .unwrap();
-    let after: crate::argv::Argv = vec!["sh".into(), "-c".into()].try_into().unwrap();
-    let other = json!({"name": "mcp", "description": "servers"});
-    let shells = [("bash", shell.clone()), ("db", after.clone())].map(|(name, launcher)| Shell {
-        name: name.into(),
-        launcher,
-    });
-    let schema = |name| shell_schema(name, SHELL, 60, &[], "");
-    let offered = [schema("bash"), other.clone(), schema("db"), schema("gone")];
-    let tools = placed(&offered, &shells);
-    let ends = |tool: &Value, text: &str| tool["description"].as_str().unwrap().ends_with(text);
-
-    // Each shell says what it runs through, and nothing else says anything.
-    assert!(ends(&tools[0], " Commands run as the last argument of `env -C '/srv/a b'`."));
-    assert!(ends(&tools[2], " Commands run as the last argument of `sh -c`."));
-    assert_eq!((&tools[1], &tools[3]), (&other, &offered[3]));
-    // The same words say that it changed.
+fn a_conversation_is_told_what_it_works_with_and_no_description_says_it() {
+    // Where a conversation begins: a line for each tool.
     assert_eq!(
-        moved("bash", &shell, &after),
+        told("bash", None, "env -C '/srv/a b'"),
+        "[`bash`: commands run as the last argument of `env -C '/srv/a b'`]"
+    );
+    assert_eq!(told("mcp", None, "git, files"), "[`mcp` servers: git, files]");
+    assert_eq!(told("agent", None, "none"), "[`agent` profiles: none]");
+
+    // Where it changed: what was so until now, for what was made there.
+    assert_eq!(
+        told("bash", Some("env -C '/srv/a b'"), "sh -c"),
         "[the tool `bash` changed: commands ran as the last argument of \
          `env -C '/srv/a b'` until now, and run as the last argument of `sh -c` from now on]"
     );
+    assert_eq!(
+        told("mcp", Some("git, files"), "git"),
+        "[`mcp` servers from now on: git]"
+    );
+    assert_eq!(
+        told("agent", Some("cheap"), "cheap, strong"),
+        "[`agent` profiles from now on: cheap, strong]"
+    );
+
+    // A shell's description ends with what the user sees, whatever it
+    // runs through.
+    let plain = shell_schema("bash", "Run.", 60, &[], "");
+    assert!(plain["description"].as_str().unwrap().starts_with("Run. The user sees"));
     // Mounts stand in a paragraph of their own, before the facts.
     let mounted = shell_schema("shell", "Run.", 60, &[], "Mounted: a.\n- a/x/SKILL.md: X.\n");
     let text = mounted["description"].as_str().unwrap();

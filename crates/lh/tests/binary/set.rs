@@ -293,12 +293,10 @@ fn a_session_goes_on_as_another_profile_and_through_another_shell() {
     assert_eq!(models, ["m", "n", "n", "n", "n"]);
     assert_eq!(body(&requests[1])["reasoning_effort"], "high");
 
-    // The model is told where its commands run, as that is at each request.
-    let placed = format!(" Commands run as the last argument of `env -C {elsewhere} /bin/sh -c`.");
-    assert!(!described(&requests[1]).ends_with(&placed));
-    assert!(described(&requests[1]).ends_with(" /bin/sh -c`."));
-    for request in &requests[2..] {
-        assert!(described(request).ends_with(&placed));
+    // No description says where commands run: it is the profile's alone,
+    // the same for every session of it.
+    for request in &requests {
+        assert!(!described(request).contains("/bin/sh"));
     }
 
     // The shell the profile got is a tool from the request after.
@@ -313,8 +311,9 @@ fn a_session_goes_on_as_another_profile_and_through_another_shell() {
     assert_eq!(tools(&requests[3]), ["shell"]);
     assert_eq!(tools(&requests[4]), ["db", "shell"]);
 
-    // The conversation says that it changed: once, before the prompt that
-    // came next, and to every request from then on.
+    // The conversation says it: where it begins, and that it changed,
+    // once, before the prompt that came next, to every request from then
+    // on.
     let noted = |request: &Captured| {
         let messages = body(request)["messages"].clone();
         let texts = messages.as_array().unwrap().iter();
@@ -327,16 +326,25 @@ fn a_session_goes_on_as_another_profile_and_through_another_shell() {
     };
     let ends =
         format!("and run as the last argument of `env -C {elsewhere} /bin/sh -c` from now on]");
-    assert_eq!(noted(&requests[1]), ["go", "go"]);
+    let begun = noted(&requests[1]);
+    assert_eq!(begun.len(), 3, "{begun:?}");
+    assert!(begun[0].starts_with("[`shell`: commands run as the last argument of `env -C "));
+    assert!(begun[0].ends_with(" /bin/sh -c`]"), "{begun:?}");
+    assert_eq!(begun[1..], ["go", "go"]);
+
     for request in &requests[2..4] {
         let said = noted(request);
 
-        assert_eq!(said.len(), 4, "{said:?}");
-        assert!(said[2].starts_with("[the tool `shell` changed: commands ran as "));
-        assert!(said[2].ends_with(&ends), "{said:?}");
-        assert_eq!(said[3], "go");
+        assert_eq!(said.len(), 5, "{said:?}");
+        assert!(said[3].starts_with("[the tool `shell` changed: commands ran as "));
+        assert!(said[3].ends_with(&ends), "{said:?}");
+        assert_eq!(said[4], "go");
     }
-    assert_eq!(noted(&requests[4]).len(), 5);
+
+    // And of the shell the profile got since, when it became a tool.
+    let said = noted(&requests[4]);
+    let got = "[`db`: commands run as the last argument of `echo query:`]";
+    assert_eq!(said[5..], [got, "go"], "{said:?}");
 
     // And they ran there.
     let messages = body(&requests[3])["messages"].clone();

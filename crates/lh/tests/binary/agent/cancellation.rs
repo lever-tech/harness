@@ -136,6 +136,6 @@ fn logged(path: &Path) -> String {
 fn prompts(session: &Path) -> usize {
     let log = records(&session.join("log.jsonl"));
     log.iter()
-        .filter(|r| r["message"]["role"] == "user")
+        .filter(|r| r["message"]["role"] == "user" && r["message"]["prompt"].is_null())
         .count()
 }

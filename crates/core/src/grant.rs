@@ -156,7 +156,7 @@ impl Grant {
     }
 
     /// The profiles that may be started.
-    pub(crate) fn profiles(&self) -> Vec<&str> {
+    pub fn profiles(&self) -> Vec<&str> {
         self.named(|layer| layer.agents.keys())
     }
 

@@ -471,6 +471,8 @@ fn a_log_cut_anywhere_recovers_to_a_context_a_request_can_send() {
 
     // Decisions are on disk before a call starts, and calls run in order:
     // only the first allowed call may have run, and its result says so.
+    // The log holds the opening, the prompt, the turn's start and its note,
+    // the prompt as a message, an attempt and the reply that calls: nine.
     let kinds = |cut: usize| {
         let mut session = Session::resumed(auto(), whole.log[..cut].to_vec());
         let effects = session.machine.recover(session.now());
@@ -480,7 +482,7 @@ fn a_log_cut_anywhere_recovers_to_a_context_a_request_can_send() {
     };
 
     assert_eq!(
-        kinds(8),
+        kinds(9),
         [
             "message:tool:not_run",
             "message:tool:not_run",
@@ -489,7 +491,7 @@ fn a_log_cut_anywhere_recovers_to_a_context_a_request_can_send() {
         "nothing was decided"
     );
     assert_eq!(
-        kinds(9),
+        kinds(10),
         [
             "policy:allow",
             "message:tool:interrupted",
@@ -499,7 +501,7 @@ fn a_log_cut_anywhere_recovers_to_a_context_a_request_can_send() {
         "the first call was let through"
     );
     assert_eq!(
-        kinds(10),
+        kinds(11),
         [
             "policy:allow",
             "message:tool:exited",
@@ -509,7 +511,7 @@ fn a_log_cut_anywhere_recovers_to_a_context_a_request_can_send() {
         "the first result is durable but the second call is undecided"
     );
     assert_eq!(
-        kinds(11),
+        kinds(12),
         [
             "policy:allow",
             "message:tool:exited",
@@ -543,7 +545,7 @@ fn what_its_sender_wrote_of_a_prompt_is_kept_with_it() {
     let kept: Vec<_> = (session.log.iter())
         .filter_map(|record| match record {
             Record::Input(input) => Some(input.own),
-            Record::Message { message, .. } => Some(message.own),
+            Record::Message { message, .. } if message.typed() => Some(message.own),
             _ => None,
         })
         .collect();

@@ -65,7 +65,7 @@ fn claude_over_openrouter_sends_the_cache_marker_logs_its_counts_and_signed_thin
     );
     // The fragments of one block go back as one, with its signature, in
     // place of the plain text.
-    let reply = &body(&requests[1])["messages"][2];
+    let reply = &body(&requests[1])["messages"][3];
     assert_eq!(reply["role"], "assistant");
     assert_eq!(
         reply["reasoning_details"],

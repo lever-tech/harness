@@ -518,38 +518,20 @@ fn valid_limits_are_taken_and_mismatched_resolved_profile_is_refused() {
 }
 
 #[test]
-fn the_shell_in_force_is_what_a_request_names_and_a_command_runs_through() {
+fn no_description_names_the_shell_and_a_command_runs_through_the_one_in_force() {
     let mut session = Session::new(auto());
-
-    // The frame is the profile's alone: it does not say where commands run.
-    let mut frame = session.machine.state().frame().unwrap().clone();
-    frame.tools[0]["description"] = "Run a command.".into();
-    change(
-        &mut session,
-        SettingsChange {
-            frame: Some(frame.clone()),
-            ..SettingsChange::default()
-        },
-    );
-    let described = |session: &mut Session| {
-        let (id, request) = session.request_body();
-        let text = request.frame.tools[0]["description"].as_str().unwrap();
-
-        (id, text.to_owned())
-    };
+    let frame = session.machine.state().frame().unwrap().clone();
 
     session.prompt("first");
-    let (id, text) = described(&mut session);
-    assert_eq!(
-        text,
-        "Run a command. Commands run as the last argument of `sh -c`."
-    );
+    let (id, request) = session.request_body();
+    assert_eq!(request.frame, frame);
     session.feed(Input::Replied {
         request: id,
         exchange: Box::new(answer("done")),
     });
 
-    // Only the settings change: the frame is as the profile gave it.
+    // Only the settings change: the frame is as the profile gave it, and
+    // so is what a request sends of it.
     let end = session.log.len();
     change(
         &mut session,
@@ -564,8 +546,8 @@ fn the_shell_in_force_is_what_a_request_names_and_a_command_runs_through() {
     assert_eq!(session.machine.state().glance().shells, shells("bash"));
 
     session.prompt("second");
-    let (id, text) = described(&mut session);
-    assert!(text.ends_with(" Commands run as the last argument of `bash -c`."));
+    let (id, request) = session.request_body();
+    assert_eq!(request.frame, frame);
 
     session.feed(Input::Replied {
         request: id,
@@ -581,7 +563,8 @@ fn the_shell_in_force_is_what_a_request_names_and_a_command_runs_through() {
     assert_eq!(call.shell, shell("bash"));
 }
 
-/// What the model reads of the conversation's user messages, in order.
+/// What the model reads of the conversation's user messages, in order:
+/// the notes too.
 fn prompts(session: &Session) -> Vec<String> {
     let context = session.machine.state().context();
     let users = context
@@ -591,6 +574,17 @@ fn prompts(session: &Session) -> Vec<String> {
     users
         .map(|slot| slot.message.content.clone().unwrap())
         .collect()
+}
+
+/// What a conversation is told where it begins, of a session whose one
+/// shell runs through `program -c`, and whose grant holds no server and no
+/// profile.
+fn begun(program: &str) -> String {
+    format!(
+        "[`shell`: commands run as the last argument of `{program} -c`]\n\
+         [`mcp` servers: none]\n\
+         [`agent` profiles: none]"
+    )
 }
 
 fn launched(session: &mut Session, program: &str) {
@@ -603,45 +597,43 @@ fn launched(session: &mut Session, program: &str) {
 }
 
 #[test]
-fn a_changed_shell_is_said_once_before_the_next_prompt() {
+fn a_conversation_is_told_what_it_works_with_where_it_begins_and_what_changed_once() {
     let mut session = Session::new(auto());
 
-    // Nothing was said under the first shell: there is nothing to set right.
+    // A change before anything was said is no change to the model: the
+    // first words are of what is in force.
     launched(&mut session, "bash");
     session.prompt("first");
     session.reply(answer("done"));
-    assert_eq!(prompts(&session), ["first"]);
+    assert_eq!(prompts(&session), [&begun("bash"), "first"]);
 
     // Changed and changed back, the model is where it was.
     launched(&mut session, "sh");
     launched(&mut session, "bash");
     session.prompt("second");
     session.reply(answer("done"));
-    assert_eq!(prompts(&session), ["first", "second"]);
+    assert_eq!(prompts(&session).len(), 3);
 
-    // Changed twice: from the one it worked under to the one in force.
+    // Changed twice: from the one it was told to the one in force.
     launched(&mut session, "sh");
     launched(&mut session, "zsh");
     session.prompt("third");
     let note = "[the tool `shell` changed: commands ran as the last argument of `bash -c` \
                 until now, and run as the last argument of `zsh -c` from now on]";
-    assert_eq!(prompts(&session), ["first", "second", note, "third"]);
+    assert_eq!(prompts(&session)[3..], [note, "third"]);
     session.reply(answer("done"));
 
     // Once: the turn after says nothing of it.
     session.prompt("fourth");
     session.reply(answer("done"));
-    assert_eq!(prompts(&session).len(), 5);
+    assert_eq!(prompts(&session).len(), 6);
 
-    // Nobody sent the note, and the log alone says all of it.
-    let noted = session.log.iter().filter(|record| {
-        matches!(record, Record::Message { message, input: None }
-            if message.role == Role::User)
-    });
-    assert_eq!(noted.count(), 1);
+    // Nobody sent the notes, and the log alone says all of it.
+    let noted = session.log.iter().filter(|record| kind(record) == "note");
+    assert_eq!(noted.count(), 2);
 
     let replayed = State::replay(&session.log).unwrap();
-    assert_eq!(replayed.moved().count(), 0);
+    assert_eq!(replayed.note(), None);
 
     let records: Vec<_> = session.log.iter().cloned().map(Arc::new).collect();
     let history = History::of(0, &records);
@@ -653,7 +645,7 @@ fn a_changed_shell_is_said_once_before_the_next_prompt() {
             .filter(|node| kind(&node.kind))
             .count()
     };
-    assert_eq!(kinds(|kind| matches!(kind, Kind::Note(_))), 1);
+    assert_eq!(kinds(|kind| matches!(kind, Kind::Note(_))), 2);
     assert_eq!(kinds(|kind| matches!(kind, Kind::User(_))), 4);
 }
 
@@ -667,8 +659,21 @@ fn two() -> Session {
         name: "db".into(),
         launcher: shell("psql"),
     });
+    let Record::Frame(frame) = &mut log[1] else {
+        panic!("the frame comes second");
+    };
+    frame.tools.insert(1, serde_json::json!({"name": "db"}));
 
     Session::resumed(auto(), log)
+}
+
+fn both(sh: &str, db: &str) -> Vec<Shell> {
+    let db = Shell {
+        name: "db".into(),
+        launcher: shell(db),
+    };
+
+    vec![shells(sh).remove(0), db]
 }
 
 #[test]
@@ -679,17 +684,16 @@ fn each_changed_shell_is_said_by_its_name_and_only_the_host_runs_a_line() {
         shells,
         ..SettingsChange::default()
     };
-    let both = |sh: &str, db: &str| {
-        let db = Shell {
-            name: "db".into(),
-            launcher: shell(db),
-        };
-
-        vec![shells(sh).remove(0), db]
-    };
 
     session.prompt("first");
     session.reply(answer("done"));
+    let begun = prompts(&session).remove(0);
+    let lines: Vec<_> = begun.lines().collect();
+    assert_eq!(lines.len(), 4);
+    assert_eq!(
+        lines[1],
+        "[`db`: commands run as the last argument of `psql -c`]"
+    );
 
     // What a shell's line prints is the host's to find: a change that
     // only names the shell is one nobody resolved.
@@ -705,14 +709,14 @@ fn each_changed_shell_is_said_by_its_name_and_only_the_host_runs_a_line() {
     session.prompt("second");
     let one = "[the tool `db` changed: commands ran as the last argument of `psql -c` \
                until now, and run as the last argument of `pgcli -c` from now on]";
-    assert_eq!(prompts(&session), ["first", one, "second"]);
+    assert_eq!(prompts(&session)[2..], [one, "second"]);
     session.reply(answer("done"));
 
-    // Two that changed are two lines of the one note, in the shells' order.
+    // Two that changed are two lines of the one note, in the frame's order.
     change(&mut session, asked(Some(both("bash", "psql"))));
     session.prompt("third");
     let said = prompts(&session);
-    let lines: Vec<_> = said[3].lines().collect();
+    let lines: Vec<_> = said[4].lines().collect();
     assert_eq!(lines.len(), 2);
     assert!(lines[0].starts_with("[the tool `shell` changed: "));
     assert!(lines[1].starts_with("[the tool `db` changed: "));
@@ -725,19 +729,131 @@ fn each_changed_shell_is_said_by_its_name_and_only_the_host_runs_a_line() {
 }
 
 #[test]
+fn a_shell_the_profile_dropped_and_has_again_is_said_against_what_was_said_of_it() {
+    let mut session = two();
+    let with = session.machine.state().frame().unwrap().clone();
+    let mut without = with.clone();
+    without.tools.remove(1);
+    let reframed = |frame: &lh_core::record::Frame, shells: Vec<Shell>| SettingsChange {
+        frame: Some(frame.clone()),
+        shells: Some(shells),
+        ..SettingsChange::default()
+    };
+
+    session.prompt("first");
+    session.reply(answer("done"));
+
+    // A tool that is offered no longer is not spoken of: the frame says so.
+    change(&mut session, reframed(&without, shells("sh")));
+    session.prompt("second");
+    session.reply(answer("done"));
+    assert_eq!(prompts(&session).len(), 3);
+
+    // It is back, through something else than the conversation says.
+    change(&mut session, reframed(&with, both("sh", "pgcli")));
+    session.prompt("third");
+    let note = "[the tool `db` changed: commands ran as the last argument of `psql -c` \
+                until now, and run as the last argument of `pgcli -c` from now on]";
+    assert_eq!(prompts(&session)[3..], [note, "third"]);
+}
+
+#[test]
+fn the_servers_and_profiles_said_are_those_the_grant_holds_and_a_change_is_said() {
+    let held = |servers: &[&str], agents: &[&str]| {
+        let mut config = auto();
+        let own = &mut config.grant.layers[0];
+
+        own.servers = (servers.iter())
+            .map(|name| ((*name).to_owned(), vec!["*".to_owned()]))
+            .collect();
+        own.agents = (agents.iter())
+            .map(|name| ((*name).to_owned(), lh_core::grant::Edge::Carved))
+            .collect();
+        config
+    };
+
+    let mut session = Session::new(held(&["jira", "git"], &["dev"]));
+    session.prompt("first");
+    session.reply(answer("done"));
+    assert_eq!(
+        prompts(&session)[0],
+        "[`shell`: commands run as the last argument of `sh -c`]\n\
+         [`mcp` servers: git, jira]\n\
+         [`agent` profiles: dev]"
+    );
+
+    // The session goes on with a grant that holds less and more.
+    let frame = session.machine.state().frame().unwrap().clone();
+    change(
+        &mut session,
+        SettingsChange {
+            profile: Some("default".into()),
+            frame: Some(frame),
+            config: Some(held(&["git"], &["dev", "ops"])),
+            ..SettingsChange::default()
+        },
+    );
+    session.prompt("second");
+    assert_eq!(
+        prompts(&session)[2..],
+        [
+            "[`mcp` servers from now on: git]\n[`agent` profiles from now on: dev, ops]",
+            "second"
+        ]
+    );
+}
+
+#[test]
 fn a_shell_changed_before_a_restart_is_still_said() {
     let mut session = Session::new(auto());
 
     session.prompt("first");
     session.reply(answer("done"));
     launched(&mut session, "bash");
-    let moved: Vec<_> = session.machine.state().moved().collect();
-    assert_eq!(moved, [(&shells("sh")[0], &shell("bash"))]);
+    let note = session.machine.state().note().unwrap();
+    assert!(note.starts_with("[the tool `shell` changed: "), "{note}");
 
     let mut session = Session::resumed(auto(), session.log);
     session.prompt("second");
 
     let said = prompts(&session);
-    assert_eq!(said.len(), 3);
-    assert!(said[1].starts_with("[the tool `shell` changed: "));
+    assert_eq!(said.len(), 4);
+    assert_eq!(said[2], note);
+}
+
+#[test]
+fn a_context_a_checkpoint_begins_says_what_the_messages_it_keeps_do_not() {
+    let mut session = Session::new(auto());
+
+    session.prompt("first");
+    session.reply(answer("done"));
+    launched(&mut session, "bash");
+    session.prompt("second");
+    session.reply(answer("done"));
+
+    // All of it fits the tail, but for the note the conversation began
+    // with: that one goes into the summary.
+    session.feed(Input::Compact {
+        client: CLIENT.into(),
+        key: 7,
+        focus: None,
+    });
+    session.reply(answer("the summary"));
+
+    // The note that says the shell changed is kept, and says what the
+    // shell is: the checkpoint's own note says the rest, before the first
+    // prompt.
+    let moved = "[the tool `shell` changed: commands ran as the last argument of `sh -c` \
+                 until now, and run as the last argument of `bash -c` from now on]";
+    let rest = "[`mcp` servers: none]\n[`agent` profiles: none]";
+    assert_eq!(prompts(&session), [rest, "first", moved, "second"]);
+
+    // And the next turn has nothing to add, nor a reader of the log.
+    assert_eq!(session.machine.state().note(), None);
+    assert_eq!(State::replay(&session.log).unwrap().note(), None);
+
+    // A shell changed after the checkpoint is said against the kept note.
+    launched(&mut session, "zsh");
+    let note = session.machine.state().note().unwrap();
+    assert!(note.contains("`bash -c` until now"), "{note}");
 }

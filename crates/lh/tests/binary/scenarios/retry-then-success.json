@@ -20,6 +20,7 @@
     "grant",
     "input",
     "started",
+    "note",
     "message:user",
     "attempt:HttpStatus",
     "attempt:200",

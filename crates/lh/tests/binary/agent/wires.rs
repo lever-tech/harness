@@ -112,7 +112,10 @@ fn each_wire_executes_and_continues_with_recorded_output() {
             Value::Array(blocks) => blocks[0]["text"].clone(),
             content => content.clone(),
         };
-        assert_eq!(text(&input[0]), "fixture");
+        // What the session works with comes first, and then the prompt.
+        let note = text(&input[0]);
+        assert!(note.as_str().unwrap().starts_with("[`shell`: "), "{note}");
+        assert_eq!(text(&input[1]), "fixture");
         assert_eq!(text(input.last().unwrap()), "second user turn");
         let outputs = (original.split(|&b| b == b'\n').filter(|l| !l.is_empty()))
             .map(|l| serde_json::from_slice::<Value>(l).unwrap())
@@ -223,9 +226,9 @@ fn a_view_call_sends_its_file_and_a_later_turn_needs_it_unchanged() {
         };
         // Chat and Claude send the file in a user message after the batch.
         let (input, viewed) = match wire {
-            "chat_completions" => (&body["messages"], &body["messages"][5]),
-            "anthropic_messages" => (&body["messages"], &body["messages"][2]),
-            _ => (&body["input"], &body["input"][4]["output"]),
+            "chat_completions" => (&body["messages"], &body["messages"][6]),
+            "anthropic_messages" => (&body["messages"], &body["messages"][3]),
+            _ => (&body["input"], &body["input"][5]["output"]),
         };
         assert!(viewed.to_string().contains(url), "{input}");
         let label = "attached: image/png 1x1, 58 bytes\\n[stderr]\\nnoise";

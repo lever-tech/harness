@@ -148,7 +148,10 @@ fn assert_requests(requests: &[lh_testkit::Captured], prompt: &str, expected: us
             .filter(|message| message["role"] == "user")
             .map(|message| message["content"].as_str().unwrap())
             .collect();
-        assert_eq!(users, [prompt]);
+        // The first says what the session works with, and nobody sent it.
+        assert_eq!(users.len(), 2, "{users:?}");
+        assert!(users[0].starts_with("[`shell`: "), "{users:?}");
+        assert_eq!(users[1], prompt);
     }
 }
 #[test]

@@ -129,9 +129,15 @@ runs in `/bin/sh`, with the variables and directory of the `lh` that starts
 the session, for at most `command_timeout_s`; a failure, or output that names
 no program, starts no session. Let a line print at once and leave connecting
 to what it prints: while a session's line runs, what is sent to the others
-waits. The session keeps what the line printed and
-names it in the tool's description, so the model knows where it works: it
-holds no secret. Commands start in `/`, so only the shell says where they run.
+waits. The session keeps what the line printed and says it in the
+conversation, so the model knows where it works: it holds no secret. Commands
+start in `/`, so only the shell says where they run.
+
+No tool's description says what a session works with, so a description is
+the same for every session of a profile. The conversation says it, in a
+message nobody sent, where it begins and again after a compaction: what each
+shell's commands run through, the MCP servers, and the profiles an agent may
+run with. What changes later is said once, before the next request.
 
 A line runs once for a session. When the config changes, or the session goes
 on as another profile, a shell keeps what it runs through: only a shell the
@@ -147,10 +153,9 @@ shell's name first, it is the first shell's line; without text, the line
 prints what it does on its own. The default line reads a directory, written
 as for `cd` and relative to where the session began. Only this conversation
 changes, between turns: no agent of it, no other session, nothing in the
-config. The next request tells the model where the shell's commands run now,
-and one line of the conversation says that it changed, naming what they ran
-through before and now: what the model made through the other is still where
-that one ran.
+config. One line of the conversation says that it changed, before the
+next prompt, naming what the commands ran through before and now: what the
+model made through the other is still where that one ran.
 
 ## MCP servers
 

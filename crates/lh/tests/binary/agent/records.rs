@@ -53,13 +53,16 @@ fn the_log_numbers_turns_and_carries_the_facts() {
     let (accepted, started) = (&log[4], &log[5]);
     assert_eq!([&accepted["type"], &started["type"]], ["input", "started"]);
     assert!(started["at_ms"].is_u64());
-    assert_eq!(log[6]["input"], accepted["id"]);
+    // What the session works with is said before the prompt, by nobody.
+    assert_eq!(log[6]["message"]["prompt"], "note");
+    assert!(log[6]["input"].is_null());
+    assert_eq!(log[7]["input"], accepted["id"]);
     // Every reply follows the attempt that brought it.
     let kind = |r: &Value| match (r["type"].as_str().unwrap(), &r["message"]["role"]) {
         ("message", role) => role.as_str().unwrap().to_owned(),
         (kind, _) => kind.to_owned(),
     };
-    let kinds: Vec<_> = log[6..].iter().map(kind).collect();
+    let kinds: Vec<_> = log[7..].iter().map(kind).collect();
     let expected = "user attempt assistant policy tool attempt assistant policy tool policy \
                     tool attempt assistant done";
     assert_eq!(kinds, expected.split_whitespace().collect::<Vec<_>>());
@@ -254,6 +257,6 @@ fn cancelled_text_is_kept_and_sent_with_the_next_prompt() {
         .iter()
         .map(|m| m["role"].as_str().unwrap())
         .collect();
-    assert_eq!(roles, ["system", "user", "assistant", "user"]);
-    assert_eq!(body["messages"][2]["content"], "kept-text");
+    assert_eq!(roles, ["system", "user", "user", "assistant", "user"]);
+    assert_eq!(body["messages"][3]["content"], "kept-text");
 }
