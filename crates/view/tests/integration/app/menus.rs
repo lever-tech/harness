@@ -519,28 +519,46 @@ fn a_server_or_a_profile_is_turned_off_from_what_the_grant_holds_and_on_again() 
     assert!(row("github").unwrap().ends_with("on"));
     assert!(row("slack").unwrap().ends_with("off"));
 
-    // The one chosen is turned the other way.
+    // The one chosen is turned the other way, and the list stays for the
+    // next one, all of it again.
     kind(&mut app, "sl");
     assert_eq!(enter(&mut app), switch(1, "slack", true));
-    assert_eq!(app.focus(), Focus::Composer);
+    assert_eq!(app.focus(), Focus::Menu);
 
-    // Whoever asked, the session says what changed.
+    // The session's word of the change is what turns the row, under the
+    // cursor that stays on it.
     let settings = |off: serde_json::Value| {
         serde_json::json!({
             "type": "settings", "name": null, "profile": "p", "effort": null, "shells": null,
             "off": off
         })
     };
-    app.handle(recorded(0, settings(serde_json::json!({}))), 0);
-    assert!(text(&mut app).contains("mcp: slack is on again"));
+    let rows = |app: &mut App| {
+        let screen = text(app);
+        let row = |name: &str| screen.lines().find(|line| line.starts_with(name));
 
-    asked(&mut app);
-    assert_eq!(enter(&mut app), switch(2, "github", false));
+        [row("github"), row("slack")].map(|row| row.unwrap().ends_with("on"))
+    };
+    assert_eq!(rows(&mut app), [true, false]);
+
+    app.handle(recorded(0, settings(serde_json::json!({}))), 0);
+    assert_eq!(rows(&mut app), [true, true]);
+    assert_eq!(enter(&mut app), switch(2, "slack", false));
+
+    kind(&mut app, "gi");
+    assert_eq!(enter(&mut app), switch(3, "github", false));
     app.handle(
         recorded(1, settings(serde_json::json!({"mcp": ["github"]}))),
         0,
     );
+    assert_eq!(rows(&mut app), [false, true]);
+
+    // Whoever asked, the session says what changed: under the list too.
     assert!(text(&mut app).contains("mcp: github is off for this conversation"));
+
+    // Whoever is done leaves the menu, not the list for the commands.
+    assert!(press(&mut app, Key::new(Code::Esc)).is_empty());
+    assert_eq!(app.focus(), Focus::Composer);
 
     // With nothing held there is nothing to ask for.
     kind(&mut app, "/agent");

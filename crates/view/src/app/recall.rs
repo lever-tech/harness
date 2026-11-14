@@ -56,6 +56,7 @@ impl App {
                 self.written.iter().rev().map(item).collect(),
             ),
             text: None,
+            held: None,
             sessions: false,
             search: None,
         });

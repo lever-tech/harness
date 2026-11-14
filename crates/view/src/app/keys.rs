@@ -135,8 +135,14 @@ impl App {
             }
             Action::Choose => self.choose(intents),
             Action::Complete => self.complete(intents),
+            // A list that stayed open is left by whoever is done with it:
+            // that is the menu's end, not a step back to choose again.
             Action::Back => {
-                self.menus.pop();
+                let left = self.menus.pop();
+
+                if left.is_some_and(|stage| stage.held.is_some()) {
+                    self.menus.clear();
+                }
             }
 
             Action::Step(step) => {

@@ -29,6 +29,7 @@ impl App {
         Stage {
             menu: Menu::new(&title(first), self.lines()),
             text: None,
+            held: None,
             sessions: false,
             search: Some(first),
         }

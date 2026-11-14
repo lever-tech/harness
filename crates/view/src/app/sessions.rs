@@ -246,6 +246,7 @@ impl App {
             text: None,
             sessions: true,
             search: None,
+            held: None,
         }
     }
 

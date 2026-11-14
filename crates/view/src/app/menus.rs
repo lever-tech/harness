@@ -27,6 +27,9 @@ pub(super) struct Stage {
     pub(super) sessions: bool,
     /// It lists the session's lines, from this record on: see `search`.
     pub(super) search: Option<Seq>,
+    /// It lists what the session holds of this tool, each as it is now,
+    /// and stays open for the next one to turn.
+    pub(super) held: Option<&'static str>,
 }
 
 #[derive(Clone)]
@@ -76,6 +79,7 @@ fn listed(title: &str, items: Vec<Item<Choice>>) -> Stage {
         text: None,
         sessions: false,
         search: None,
+        held: None,
     }
 }
 
@@ -131,6 +135,7 @@ impl App {
             text: Some(command.action),
             sessions: false,
             search: None,
+            held: None,
         };
         let glance = &self.view.mirror.glance;
 
@@ -175,23 +180,12 @@ impl App {
             // What the grant holds of the tool, each as it is now. With
             // nothing held there is nothing to ask.
             (Argument::Held, Action::Switch(tool)) => {
-                let held = glance.held.get(tool).filter(|held| !held.is_empty())?;
-                let off =
-                    |name: &String| glance.off.get(tool).is_some_and(|off| off.contains(name));
-
-                let items = held.iter().map(|name| {
-                    let aside = if off(name) { "off" } else { "on" };
-                    let switch = Switch {
-                        tool: tool.to_owned(),
-                        name: name.clone(),
-                        on: off(name),
-                    };
-
-                    item(name, "", aside.into(), Choice::Switch(switch))
-                });
                 let asks = format!("{tool} · off for this conversation, or on again");
 
-                listed(&asks, items.collect())
+                Stage {
+                    held: Some(tool),
+                    ..listed(&asks, self.held(tool)?)
+                }
             }
             (Argument::Held, _) => return None,
 
@@ -210,6 +204,43 @@ impl App {
                 }
             },
         })
+    }
+
+    /// What the grant holds of `tool`, each as it is now and with the
+    /// switch that turns it the other way. Nothing held is nothing to list.
+    fn held(&self, tool: &str) -> Option<Vec<Item<Choice>>> {
+        let glance = &self.view.mirror.glance;
+        let held = glance.held.get(tool).filter(|held| !held.is_empty())?;
+        let off = |name: &String| glance.off.get(tool).is_some_and(|off| off.contains(name));
+
+        let items = held.iter().map(|name| {
+            let aside = if off(name) { "off" } else { "on" };
+            let switch = Switch {
+                tool: tool.to_owned(),
+                name: name.clone(),
+                on: off(name),
+            };
+
+            item(name, "", aside.into(), Choice::Switch(switch))
+        });
+
+        Some(items.collect())
+    }
+
+    /// The session said something: an open list of what it holds says how
+    /// each is now. The cursor stays on the one it was on.
+    pub(super) fn reheld(&mut self) {
+        let tool = self.menus.last().and_then(|stage| stage.held);
+        let items = tool.and_then(|tool| self.held(tool));
+
+        let (Some(stage), Some(items)) = (self.menus.last_mut(), items) else {
+            return;
+        };
+
+        stage.menu.relist(
+            items,
+            |a, b| matches!((a, b), (Choice::Switch(a), Choice::Switch(b)) if a.name == b.name),
+        );
     }
 
     /// The point the history's cursor stands for: before a prompt, which
@@ -338,8 +369,13 @@ impl App {
                 self.say(Action::Shell, shell, intents);
             }
 
+            // The list stays for the next one, with all of it to see: what
+            // was typed found this one. The session's word of the change
+            // is what turns the row.
             Some(Choice::Switch(switch)) => {
-                self.menus.clear();
+                if let Some(stage) = self.menus.last_mut() {
+                    stage.menu.clear();
+                }
 
                 let change = Change {
                     switch: Some(switch),

@@ -591,6 +591,10 @@ impl App {
                 };
                 let told = view.event(event, &self.client, now_ms);
 
+                if shown {
+                    self.reheld();
+                }
+
                 // Nothing more can be said to a question that is gone.
                 if shown && self.view.mirror.question.is_none() {
                     self.menus
