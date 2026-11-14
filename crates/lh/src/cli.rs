@@ -43,13 +43,13 @@ type Handler = fn(&Invocation<'_>, &mut dyn Write) -> Result<u8>;
 const SPECS: &[Spec] = &[
     (
         "",
-        "[--config FILE] [--state-dir DIR | --host COMMAND] [--session ID] [--profile NAME] [--auto] [--name NAME] [--effort EFFORT] [--prompt TEXT]",
+        "[--config FILE] [--state-dir DIR | --host COMMAND] [--session ID] [--profile NAME] [--auto] [--name NAME] [--effort EFFORT] [--prompt TEXT | --prompt-file FILE]",
         "open the terminal UI in a new session, or in the one --session names",
         attach::run,
     ),
     (
         "run",
-        "[--config FILE] [--state-dir DIR | --host COMMAND] --session ID|new (--prompt TEXT | --prompt-file FILE | --continue) [--profile NAME] [--auto] [--json]",
+        "[--config FILE] [--state-dir DIR | --host COMMAND] --session ID|new (--prompt TEXT | --prompt-file FILE | --continue) [--profile NAME] [--auto] [--name NAME] [--effort EFFORT] [--json]",
         "print one reply, stopping at approval; --session new creates a session",
         run::run,
     ),
@@ -61,7 +61,7 @@ const SPECS: &[Spec] = &[
     ),
     (
         "attach",
-        "[--config FILE] [--state-dir DIR | --host COMMAND] [--session ID] [--profile NAME] [--auto] [--name NAME] [--effort EFFORT] [--prompt TEXT]",
+        "[--config FILE] [--state-dir DIR | --host COMMAND] [--session ID] [--profile NAME] [--auto] [--name NAME] [--effort EFFORT] [--prompt TEXT | --prompt-file FILE]",
         "open the terminal on a session the daemon holds, a new one unless --session names it",
         attach::run,
     ),

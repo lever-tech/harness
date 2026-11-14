@@ -40,7 +40,7 @@ fn a_prompt_of_the_way_in_that_names_a_file_waits_for_the_list() {
     let mut app = super::app();
     app.open();
 
-    let asked = app.begin(None, None, Some("as @prompts/fix.md says".into()));
+    let asked = app.begin("as @prompts/fix.md says".into());
     assert!(asked.is_empty());
     assert_eq!(app.handle(head(0), 0), [files(1)]);
 
@@ -56,7 +56,7 @@ fn a_prompt_of_the_way_in_that_names_a_file_waits_for_the_list() {
     // Where the files cannot be listed, it goes as it was written.
     let mut other = super::app();
     other.open();
-    other.begin(None, None, Some("mail @max about it".into()));
+    other.begin("mail @max about it".into());
     other.handle(head(0), 0);
 
     let error = "UnknownProfile".into();

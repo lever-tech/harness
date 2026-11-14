@@ -644,7 +644,9 @@ impl<W: Workers> Actor<W> {
             let remade = self.workers.remake(profile, state)?;
 
             change.profile = Some(remade.config.grant.own().profile.clone());
-            change.effort = Some(remade.frame.effort);
+            // An effort asked for with the profile is the one, not the
+            // profile's.
+            change.effort.get_or_insert(remade.frame.effort);
             change.frame = Some(remade.frame);
             change.config = Some(remade.config);
             change.shells = Some(remade.shells);
