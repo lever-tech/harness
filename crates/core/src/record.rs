@@ -3,7 +3,7 @@
 //! Reading and writing the log itself is the host's, and so is the provider
 //! state each reply is checked against.
 use crate::{
-    argv::Argv,
+    argv::{self, Shell},
     conversation::{Message, PROMPT_LIMIT, Role},
     error::{Error, Result},
     model::{CacheTtl, Effort, Wire},
@@ -105,19 +105,19 @@ pub struct McpRecord {
 }
 
 /// What a turn runs with and the request never carries: the session's name,
-/// the profile and explicit effort that answer, and an optional shell
-/// in place of the header's.
+/// the profile and explicit effort that answer, and optionally the shells,
+/// all of them, in place of the header's.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
     pub name: Option<String>,
     pub profile: String,
     pub effort: Option<Effort>,
-    pub shell: Option<Argv>,
+    pub shells: Option<Vec<Shell>>,
 }
 impl Settings {
     pub fn valid(&self) -> bool {
-        let applies = self.shell.as_ref().is_none_or(|argv| argv.shell().is_ok());
+        let applies = self.shells.as_deref().is_none_or(argv::kept);
         applies
             && self.name.as_deref().is_none_or(text::valid_label)
             && text::valid_label(&self.profile)
@@ -156,6 +156,25 @@ impl Frame {
     }
     pub fn tool(&self, name: &str) -> Option<&Value> {
         (self.tools.iter()).find(|tool| tool.get("name").and_then(Value::as_str) == Some(name))
+    }
+    /// Why a call of `name` cannot run, in words for the model: none of
+    /// the tools is named so.
+    pub fn unknown(&self, name: &str) -> Option<String> {
+        let names = self.tools.iter().filter_map(|tool| tool["name"].as_str());
+        let names: Vec<_> = names.collect();
+
+        if names.contains(&name) {
+            return None;
+        }
+
+        Some(match names.as_slice() {
+            [] => format!("unknown tool {name:?}; there are no tools"),
+            [only] => format!("unknown tool {name:?}; the only tool is {only}"),
+            [first @ .., last] => {
+                let first = first.join(", ");
+                format!("unknown tool {name:?}; the tools are {first} and {last}")
+            }
+        })
     }
 }
 /// One HTTP exchange with the model, as raw facts: never content, a key, or

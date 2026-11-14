@@ -13,7 +13,7 @@ use crate::{
     record::{Accepted, Done, Edit, Entry, Header, Outcome, Record, Seq, Source, VERSION},
 };
 use lh_core::{
-    argv::Argv,
+    argv::{self, Argv, Shell},
     conversation::{
         Call, Message, PROMPT_LIMIT, Skip, Status, ToolResult, Transcript, child_named,
     },
@@ -86,8 +86,8 @@ pub struct State {
     measured_len: usize,
     names: names::Names,
 
-    /// The shell the latest message was written under.
-    spoken: Option<Argv>,
+    /// The shells the latest message was written under.
+    spoken: Vec<Shell>,
 
     /// The last request for a reply failed, and nothing was said since.
     after_failure: bool,
@@ -117,7 +117,7 @@ impl Default for State {
             children: BTreeMap::new(),
             measured_len: 0,
             names: names::Names::default(),
-            spoken: None,
+            spoken: Vec::new(),
             after_failure: false,
             broken: BTreeSet::new(),
         }
@@ -168,18 +168,37 @@ impl State {
         self.settings.as_ref()
     }
 
-    /// What commands run through now.
-    pub fn shell(&self) -> Option<&Argv> {
-        let chosen = self.settings.as_ref().and_then(|s| s.shell.as_ref());
-        chosen.or(self.header.as_ref().map(|header| &header.shell))
+    /// The shells now, in the profile's order.
+    pub fn shells(&self) -> &[Shell] {
+        let chosen = self.settings.as_ref().and_then(|s| s.shells.as_deref());
+        let began = self.header.as_ref().map(|header| header.shells.as_slice());
+
+        chosen.or(began).unwrap_or_default()
     }
 
-    /// The shell the model last worked under, when the session's is another
-    /// now: the person changed it, and the conversation does not say so yet.
-    pub fn moved(&self) -> Option<&Argv> {
-        let spoken = self.spoken.as_ref()?;
+    /// What the commands of the shell `name` run through now.
+    pub fn shell(&self, name: &str) -> Option<&Argv> {
+        let shell = self.shells().iter().find(|shell| shell.name == name)?;
 
-        (Some(spoken) != self.shell()).then_some(spoken)
+        Some(&shell.launcher)
+    }
+
+    /// Where the profile's lines print what a shell runs through.
+    pub fn directory(&self) -> Option<&std::path::Path> {
+        self.header
+            .as_ref()
+            .map(|header| header.directory.as_path())
+    }
+
+    /// The shells the model last worked under that run through something
+    /// else now, each with what that was: the person changed them, and the
+    /// conversation does not say so yet.
+    pub fn moved(&self) -> impl Iterator<Item = (&Shell, &Argv)> {
+        self.spoken.iter().filter_map(|spoken| {
+            let now = self.shell(&spoken.name)?;
+
+            (*now != spoken.launcher).then_some((spoken, now))
+        })
     }
 
     /// The messages the next request sends, after the frame's instructions.
@@ -329,7 +348,7 @@ impl State {
 
         if let Record::Session(header) = record {
             require(seq == 0 && header.version == VERSION)?;
-            header.shell.shell()?;
+            require(argv::kept(&header.shells) && header.directory.is_absolute())?;
             self.header = Some(header.clone());
             self.glance.apply(record);
             self.next += 1;
@@ -407,8 +426,8 @@ impl State {
                 require(message.own == prompt)?;
 
                 self.transcript.commit(message);
-                if self.spoken.as_ref() != self.shell() {
-                    self.spoken = self.shell().cloned();
+                if self.spoken != self.shells() {
+                    self.spoken = self.shells().to_vec();
                 }
 
                 if let Some(call) = &message.tool_call_id {
@@ -585,7 +604,8 @@ mod tests {
 
     fn opening() -> Value {
         json!([
-            {"type": "session", "version": VERSION, "shell": ["sh", "-c"], "created_ms": 1},
+            {"type": "session", "version": VERSION, "shells": [{"name": "shell", "launcher": ["sh", "-c"]}],
+             "directory": "/", "created_ms": 1},
             {"type": "frame", "endpoint": "https://example.test/v1", "wire": "chat_completions",
              "model": "m", "effort": null, "max_tokens": null, "instructions": "be brief",
              "tools": [], "extra_body": null, "cache_ttl": null},

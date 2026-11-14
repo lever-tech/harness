@@ -91,6 +91,7 @@ fn direct_read_selects_text_or_media_bound_before_capture() {
 fn shell_call(program: &str) -> ShellCall {
     ShellCall {
         tool_call_id: "c".into(),
+        name: "shell".into(),
         command: Some("true".into()),
         shell: vec![program.into(), "-c".into()].try_into().unwrap(),
         timeout: 1,

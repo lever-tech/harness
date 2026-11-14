@@ -91,7 +91,7 @@ const SPECS: &[Spec] = &[
     (
         "policy check",
         "[--config FILE] [--profile NAME] TOOL TEXT",
-        "say which rule decides one call: shell, mcp, or agent",
+        "say which rule decides one call: TOOL is mcp, agent, or a shell's name",
         check,
     ),
     (
@@ -464,8 +464,9 @@ fn login(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     )?;
     Ok(0)
 }
-/// `policy check`: which rule decides `TEXT` for `TOOL` (`shell`, `mcp` or
-/// `agent`), with the profile's policy. Exit 0 for allow, 3 for deny, 4 for ask
+/// `policy check`: which rule decides `TEXT` for `TOOL` (`mcp`, `agent`, a
+/// shell of the profile, or another tool its policy names), with the
+/// profile's policy. Exit 0 for allow, 3 for deny, 4 for ask
 /// or a program, which only a turn runs.
 fn check(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     let path = config_path(invocation)?;
@@ -477,9 +478,21 @@ fn check(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     let [tool, text] = invocation.values[..] else {
         unreachable!("required by grammar")
     };
-    let tools = Fact::Detail("tools", "shell, mcp, agent".into());
-    let rules = (cfg.profile.policy.rules(tool)).ok_or(Error::new("UnknownTool").with(tools))?;
-    let decided = rules.decide(text);
+    let policy = &cfg.profile.policy;
+    let shells = cfg.profile.shells.iter().map(|(name, _)| name.as_str());
+    let mut tools: Vec<&str> = shells.chain(["mcp", "agent"]).collect();
+    tools.extend(
+        policy
+            .tools()
+            .filter(|name| !tools.contains(name))
+            .collect::<Vec<_>>(),
+    );
+
+    if !tools.contains(&tool) {
+        let tools = Fact::Detail("tools", tools.join(", "));
+        return Err(Error::new("UnknownTool").with(tools));
+    }
+    let decided = policy.rules(tool).decide(text);
     let source = invocation
         .get("config")
         .map_or(path.to_string_lossy(), Into::into);

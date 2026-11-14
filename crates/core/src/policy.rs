@@ -5,7 +5,7 @@
 //! whether the call runs. This gate is not a sandbox.
 use crate::{
     argv::Argv,
-    conversation::Skip,
+    conversation::{Skip, server_named},
     error::{Error, Fact, Result},
     text,
 };
@@ -15,7 +15,7 @@ use serde::{
     de::{self, MapAccess, SeqAccess, Unexpected, Visitor},
     ser::SerializeMap,
 };
-use std::fmt;
+use std::{collections::BTreeMap, fmt};
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -54,47 +54,53 @@ pub(crate) const KEY_LIMIT: usize = 4096;
 pub(crate) const SIZE_LIMIT: usize = 256 * 1024;
 pub(crate) const NEST_LIMIT: u32 = 32;
 
-/// The rules for each tool. A tool it leaves out asks for every call.
+/// The rules for each tool, by its name: `mcp`, `agent`, or a shell's. A
+/// tool it leaves out asks for every call. The name may be of a tool the
+/// profile lacks: its rules bind the agents it starts, which may have it.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields, default)]
-pub struct Policy {
-    #[serde(skip_serializing_if = "Rules::is_empty")]
-    pub shell: Rules,
-    #[serde(skip_serializing_if = "Rules::is_empty")]
-    pub mcp: Rules,
-    #[serde(skip_serializing_if = "Rules::is_empty")]
-    pub agent: Rules,
-}
-impl Policy {
-    /// The rules of the tool `name`: `shell`, `mcp` or `agent`.
-    pub fn rules(&self, name: &str) -> Option<&Rules> {
-        match name {
-            "shell" => Some(&self.shell),
-            "mcp" => Some(&self.mcp),
-            "agent" => Some(&self.agent),
-            _ => None,
+#[serde(try_from = "BTreeMap<String, Rules>")]
+pub struct Policy(BTreeMap<String, Rules>);
+
+impl TryFrom<BTreeMap<String, Rules>> for Policy {
+    type Error = Error;
+
+    fn try_from(mut tools: BTreeMap<String, Rules>) -> Result<Self> {
+        if !tools.keys().all(|name| server_named(name)) {
+            let reason = "a policy's keys are tool names: mcp, agent, or a shell's";
+            return Err(Error::new("InvalidRule").with(Fact::Reason(reason.into())));
         }
+        tools.retain(|_, rules| !rules.is_empty());
+
+        Ok(Self(tools))
     }
-    /// The program rules, whose paths a config resolves.
-    pub fn programs(&mut self) -> impl Iterator<Item = &mut Argv> {
-        let rules = self.shell.0.iter_mut().chain(&mut self.mcp.0);
-        rules
-            .chain(&mut self.agent.0)
-            .filter_map(|rule| match &mut rule.verdict {
-                Verdict::Program(argv) => Some(argv),
-                Verdict::Action(_) => None,
-            })
+}
+
+impl Policy {
+    /// The rules of the tool `name`: none, for a tool it leaves out.
+    pub fn rules(&self, name: &str) -> &Rules {
+        static NONE: Rules = Rules(Vec::new());
+
+        self.0.get(name).unwrap_or(&NONE)
+    }
+    /// The tools it has rules for, by name.
+    pub fn tools(&self) -> impl Iterator<Item = &str> {
+        self.0.keys().map(String::as_str)
+    }
+    /// The program rules of the tool `name`, whose paths a config resolves.
+    pub fn programs(&mut self, name: &str) -> impl Iterator<Item = &mut Argv> {
+        let rules = self.0.get_mut(name).into_iter();
+
+        (rules.flat_map(|rules| &mut rules.0)).filter_map(|rule| match &mut rule.verdict {
+            Verdict::Program(argv) => Some(argv),
+            Verdict::Action(_) => None,
+        })
     }
     /// As JSON, each tool's rules in the order lh read them; `serde_json`
-    /// would sort them.
+    /// would sort them. The tools go by name.
     pub fn json(&self) -> String {
-        let tools = [
-            ("shell", &self.shell),
-            ("mcp", &self.mcp),
-            ("agent", &self.agent),
-        ];
-        let tools = tools.iter().filter(|(_, rules)| !rules.0.is_empty());
+        let tools = self.0.iter();
         let tools = tools.map(|(name, rules)| format!("{name:?}: {}", rules.json()));
+
         format!("{{{}}}", tools.collect::<Vec<_>>().join(", "))
     }
 }
@@ -362,26 +368,29 @@ mod tests {
         let rules = policy(r#"{"mcp": {"files": "deny", "git": "allow"}}"#).unwrap();
         // A list is decided on the server alone, a describe and a call on
         // server and tool: a rule for the server reaches no describe.
-        assert!(rules.mcp.decide("files").is_some());
-        assert!(rules.mcp.decide("git").is_some());
-        assert!(rules.mcp.decide("other").is_none());
-        assert!(rules.mcp.decide("files read").is_none());
-        assert!(rules.mcp.decide("git log").is_none());
+        assert!(rules.rules("mcp").decide("files").is_some());
+        assert!(rules.rules("mcp").decide("git").is_some());
+        assert!(rules.rules("mcp").decide("other").is_none());
+        assert!(rules.rules("mcp").decide("files read").is_none());
+        assert!(rules.rules("mcp").decide("git log").is_none());
         assert_eq!(
-            Rules::verdict(rules.mcp.decide("files")).to_string(),
+            Rules::verdict(rules.rules("mcp").decide("files")).to_string(),
             "deny"
         );
-        assert_eq!(Rules::verdict(rules.mcp.decide("git")).to_string(), "allow");
+        assert_eq!(
+            Rules::verdict(rules.rules("mcp").decide("git")).to_string(),
+            "allow"
+        );
         // A rule that names the tool reaches the describe and the call.
         let named = policy(r#"{"mcp": {"git .*": "ask"}}"#).unwrap();
-        assert!(named.mcp.decide("git log").is_some());
-        assert!(named.mcp.decide("git").is_none());
+        assert!(named.rules("mcp").decide("git log").is_some());
+        assert!(named.rules("mcp").decide("git").is_none());
     }
 
     /// What the shell rules of `policy` do with `command`, and which rule
     /// decided.
     fn shell(policy: &Policy, command: &str) -> (String, Option<usize>) {
-        let decided = policy.shell.decide(command);
+        let decided = policy.rules("shell").decide(command);
         (Rules::verdict(decided).to_string(), decided.map(|(n, _)| n))
     }
     /// A safe argument class: arguments free of shell metacharacters, as a regex.
@@ -415,7 +424,7 @@ mod tests {
             assert_eq!(shell(&read, command), (verdict.into(), rule), "{command:?}");
         }
         assert_eq!(
-            describe("shell", read.shell.decide("git push")),
+            describe("shell", read.rules("shell").decide("git push")),
             format!("shell rule 2 {:?}: ask", format!("git push{SAFE}"))
         );
         // Rules print as the file gives them, not sorted.
@@ -455,18 +464,25 @@ mod tests {
         let policy = policy(r#"{"shell": "allow", "mcp": ["lh-policy", "-x"]}"#).unwrap();
         let every = shell(&policy, "rm -rf ~\nx $(y)");
         assert_eq!(every, ("allow".into(), Some(1)));
-        let decided = policy.mcp.decide("github get_me");
+        let decided = policy.rules("mcp").decide("github get_me");
         let program = r#"program ["lh-policy","-x"]"#;
         assert_eq!(Rules::verdict(decided).to_string(), program);
         let described = describe("mcp", decided);
         assert_eq!(described, format!("mcp rule for every call: {program}"));
-        let json = r#"{"shell": "allow", "mcp": ["lh-policy","-x"]}"#;
+        let json = r#"{"mcp": ["lh-policy","-x"], "shell": "allow"}"#;
         assert_eq!(policy.json(), json);
         let empty = Policy::default();
         assert_eq!(shell(&empty, "ls"), ("ask".into(), None));
-        let none = describe("shell", empty.shell.decide("ls"));
+        let none = describe("shell", empty.rules("shell").decide("ls"));
         assert_eq!(none, "no shell rule matches: ask");
         assert_eq!(empty.json(), "{}");
+
+        // A tool is any name: a shell's, also of a profile this one starts.
+        // One without rules is one it leaves out.
+        let named = super::tests::policy(r#"{"db": {"select .*": "allow"}, "bash": {}}"#).unwrap();
+        assert_eq!(named.tools().collect::<Vec<_>>(), ["db"]);
+        assert_eq!(shell(&named, "ls"), ("ask".into(), None));
+        assert!(named.rules("db").decide("select 1").is_some());
     }
     #[test]
     fn bad_rules_fail_to_load() {
@@ -477,7 +493,7 @@ mod tests {
             (r#"{"shell": {"a": [""]}}"#, "InvalidArgv"),
             (r#"{"shell": "yes"}"#, "invalid value"),
             (r#"{"shell": 1}"#, "an object of rules"),
-            (r#"{"browser": "ask"}"#, "unknown field `browser`"),
+            (r#"{"my shell": "ask"}"#, "a policy's keys are tool names"),
             (r#"{"shell": {"a": "allow", "a": "deny"}}"#, "duplicate"),
         ] {
             let failed = policy(text).unwrap_err();

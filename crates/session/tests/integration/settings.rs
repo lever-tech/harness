@@ -1,7 +1,7 @@
 //! Settings transitions use values, including the crash prefixes.
 use super::common::*;
 use lh_core::{
-    argv::{Argv, LAUNCHER_LIMIT},
+    argv::{Argv, LAUNCHER_LIMIT, Shell},
     conversation::{PROMPT_LIMIT, Role},
     model::{Effort, Wire},
     record::Settings,
@@ -40,6 +40,14 @@ fn shell(program: &str) -> Argv {
     Argv::try_from(vec![program.into(), "-c".into()]).unwrap()
 }
 
+/// The session's one shell, running through `program -c`.
+fn shells(program: &str) -> Vec<Shell> {
+    vec![Shell {
+        name: "shell".into(),
+        launcher: shell(program),
+    }]
+}
+
 fn settings(session: &Session) -> &Settings {
     session.machine.state().settings().unwrap()
 }
@@ -68,12 +76,12 @@ fn idle_changes_append_only_differences_then_fence_even_on_reissue() {
     let patch = SettingsChange {
         name: Some(Some("named".into())),
         effort: Some(Some(Effort::High)),
-        shell: Some(shell("bash")),
+        shells: Some(shells("bash")),
         ..SettingsChange::default()
     };
     change(&mut session, patch.clone());
     assert_eq!(session.kinds(), ["settings", "frame"]);
-    assert_eq!(session.machine.state().shell(), Some(&shell("bash")));
+    assert_eq!(session.machine.state().shell("shell"), Some(&shell("bash")));
     assert!(matches!(session.effects.pop(), Some(Effect::Sync)));
 
     let end = session.log.len();
@@ -87,14 +95,14 @@ fn idle_changes_append_only_differences_then_fence_even_on_reissue() {
         SettingsChange {
             name: Some(None),
             effort: Some(None),
-            shell: Some(shell("sh")),
+            shells: Some(shells("sh")),
             ..SettingsChange::default()
         },
     );
     assert_eq!(settings(&session).name, None);
     assert_eq!(settings(&session).effort, None);
     assert_eq!(session.machine.state().frame().unwrap().effort, None);
-    assert_eq!(session.machine.state().shell(), Some(&shell("sh")));
+    assert_eq!(session.machine.state().shell("shell"), Some(&shell("sh")));
 }
 
 #[test]
@@ -107,7 +115,7 @@ fn busy_refuses_each_idle_only_field_without_partially_taking_name() {
             ..named("not-taken")
         },
         SettingsChange {
-            shell: Some(shell("bash")),
+            shells: Some(shells("bash")),
             ..named("not-taken")
         },
         SettingsChange {
@@ -140,7 +148,7 @@ fn deferred_fields_merge_last_touched_value_and_apply_after_every_outcome() {
         change(
             &mut session,
             SettingsChange {
-                shell: Some(shell("bash")),
+                shells: Some(shells("bash")),
                 ..named("before")
             },
         );
@@ -174,7 +182,7 @@ fn deferred_fields_merge_last_touched_value_and_apply_after_every_outcome() {
             session.machine.state().frame().unwrap().effort,
             Some(Effort::Low)
         );
-        assert_eq!(session.machine.state().shell(), Some(&shell("bash")));
+        assert_eq!(session.machine.state().shell("shell"), Some(&shell("bash")));
         assert!(!session.machine.settings_pending());
     }
 }
@@ -282,7 +290,7 @@ fn invalid_idle_settings_and_frames_never_append_a_partial_transaction() {
         ),
         (
             SettingsChange {
-                shell: Some(shell(&"s".repeat(LAUNCHER_LIMIT + 1))),
+                shells: Some(shells(&"s".repeat(LAUNCHER_LIMIT + 1))),
                 ..named("lost")
             },
             "InvalidSettings",
@@ -546,14 +554,14 @@ fn the_shell_in_force_is_what_a_request_names_and_a_command_runs_through() {
     change(
         &mut session,
         SettingsChange {
-            shell: Some(shell("bash")),
+            shells: Some(shells("bash")),
             ..SettingsChange::default()
         },
     );
     let written: Vec<String> = session.log[end..].iter().map(kind).collect();
     assert_eq!(written, ["settings"]);
     assert_eq!(session.machine.state().frame(), Some(&frame));
-    assert_eq!(session.machine.state().glance().shell, Some(shell("bash")));
+    assert_eq!(session.machine.state().glance().shells, shells("bash"));
 
     session.prompt("second");
     let (id, text) = described(&mut session);
@@ -587,7 +595,7 @@ fn prompts(session: &Session) -> Vec<String> {
 
 fn launched(session: &mut Session, program: &str) {
     let shell = SettingsChange {
-        shell: Some(shell(program)),
+        shells: Some(shells(program)),
         ..SettingsChange::default()
     };
 
@@ -615,7 +623,7 @@ fn a_changed_shell_is_said_once_before_the_next_prompt() {
     launched(&mut session, "sh");
     launched(&mut session, "zsh");
     session.prompt("third");
-    let note = "[the session's shell changed: commands ran as the last argument of `bash -c` \
+    let note = "[the tool `shell` changed: commands ran as the last argument of `bash -c` \
                 until now, and run as the last argument of `zsh -c` from now on]";
     assert_eq!(prompts(&session), ["first", "second", note, "third"]);
     session.reply(answer("done"));
@@ -633,7 +641,7 @@ fn a_changed_shell_is_said_once_before_the_next_prompt() {
     assert_eq!(noted.count(), 1);
 
     let replayed = State::replay(&session.log).unwrap();
-    assert_eq!(replayed.moved(), None);
+    assert_eq!(replayed.moved().count(), 0);
 
     let records: Vec<_> = session.log.iter().cloned().map(Arc::new).collect();
     let history = History::of(0, &records);
@@ -649,6 +657,73 @@ fn a_changed_shell_is_said_once_before_the_next_prompt() {
     assert_eq!(kinds(|kind| matches!(kind, Kind::User(_))), 4);
 }
 
+/// A session of two shells: `shell` through `sh -c`, `db` through `psql -c`.
+fn two() -> Session {
+    let mut log = opening();
+    let Record::Session(header) = &mut log[0] else {
+        panic!("the session comes first");
+    };
+    header.shells.push(Shell {
+        name: "db".into(),
+        launcher: shell("psql"),
+    });
+
+    Session::resumed(auto(), log)
+}
+
+#[test]
+fn each_changed_shell_is_said_by_its_name_and_only_the_host_runs_a_line() {
+    let mut session = two();
+    let asked = |shells: Option<Vec<Shell>>| SettingsChange {
+        shell: Some(("db".into(), vec!["test".into()])),
+        shells,
+        ..SettingsChange::default()
+    };
+    let both = |sh: &str, db: &str| {
+        let db = Shell {
+            name: "db".into(),
+            launcher: shell(db),
+        };
+
+        vec![shells(sh).remove(0), db]
+    };
+
+    session.prompt("first");
+    session.reply(answer("done"));
+
+    // What a shell's line prints is the host's to find: a change that
+    // only names the shell is one nobody resolved.
+    let end = session.log.len();
+    change(&mut session, asked(None));
+    refused(&mut session, "InvalidSettings");
+    assert_eq!(session.log.len(), end);
+
+    // The shell that did not change is not spoken of.
+    change(&mut session, asked(Some(both("sh", "pgcli"))));
+    assert_eq!(session.machine.state().shell("db"), Some(&shell("pgcli")));
+    assert_eq!(session.machine.state().shell("shell"), Some(&shell("sh")));
+    session.prompt("second");
+    let one = "[the tool `db` changed: commands ran as the last argument of `psql -c` \
+               until now, and run as the last argument of `pgcli -c` from now on]";
+    assert_eq!(prompts(&session), ["first", one, "second"]);
+    session.reply(answer("done"));
+
+    // Two that changed are two lines of the one note, in the shells' order.
+    change(&mut session, asked(Some(both("bash", "psql"))));
+    session.prompt("third");
+    let said = prompts(&session);
+    let lines: Vec<_> = said[3].lines().collect();
+    assert_eq!(lines.len(), 2);
+    assert!(lines[0].starts_with("[the tool `shell` changed: "));
+    assert!(lines[1].starts_with("[the tool `db` changed: "));
+
+    // Two shells are two names, each with a launcher a session can keep.
+    session.reply(answer("done"));
+    let twice = vec![shells("sh").remove(0), shells("bash").remove(0)];
+    change(&mut session, asked(Some(twice)));
+    refused(&mut session, "InvalidSettings");
+}
+
 #[test]
 fn a_shell_changed_before_a_restart_is_still_said() {
     let mut session = Session::new(auto());
@@ -656,12 +731,13 @@ fn a_shell_changed_before_a_restart_is_still_said() {
     session.prompt("first");
     session.reply(answer("done"));
     launched(&mut session, "bash");
-    assert_eq!(session.machine.state().moved(), Some(&shell("sh")));
+    let moved: Vec<_> = session.machine.state().moved().collect();
+    assert_eq!(moved, [(&shells("sh")[0], &shell("bash"))]);
 
     let mut session = Session::resumed(auto(), session.log);
     session.prompt("second");
 
     let said = prompts(&session);
     assert_eq!(said.len(), 3);
-    assert!(said[1].starts_with("[the session's shell changed: "));
+    assert!(said[1].starts_with("[the tool `shell` changed: "));
 }

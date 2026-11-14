@@ -332,8 +332,16 @@ fn settled(glance: Glance) -> App {
     app
 }
 
-fn change(key: u64, profile: Option<&str>, shell: Option<&[&str]>) -> Vec<Intent> {
-    let words = |words: &[&str]| words.iter().map(|word| (*word).to_owned()).collect();
+/// A change of profile, or of a shell: its name and the word for its line,
+/// none when empty.
+fn change(key: u64, profile: Option<&str>, shell: Option<(&str, &str)>) -> Vec<Intent> {
+    let launch = |(name, word): (&str, &str)| Launch {
+        name: name.into(),
+        words: Some(word.to_owned())
+            .filter(|word| !word.is_empty())
+            .into_iter()
+            .collect(),
+    };
 
     vec![Intent::Send(Up::Set {
         session: "root".into(),
@@ -341,7 +349,7 @@ fn change(key: u64, profile: Option<&str>, shell: Option<&[&str]>) -> Vec<Intent
         name: None,
         effort: None,
         profile: profile.map(str::to_owned),
-        shell: shell.map(words),
+        shell: shell.map(launch),
     })]
 }
 
@@ -373,7 +381,7 @@ fn the_session_goes_on_as_a_profile_the_owner_lists_and_says_so_once_it_does() {
     assert_eq!(app.focus(), Focus::Composer);
 
     let settings = serde_json::json!({
-        "type": "settings", "name": null, "profile": "luna", "effort": null, "shell": null
+        "type": "settings", "name": null, "profile": "luna", "effort": null, "shells": null
     });
     app.handle(recorded(0, settings), 0);
     assert!(text(&mut app).contains("the profile is now luna"));
@@ -394,66 +402,73 @@ fn the_session_goes_on_as_a_profile_the_owner_lists_and_says_so_once_it_does() {
 }
 
 #[test]
-fn the_shell_is_changed_in_the_draft_a_word_a_line_and_sent_as_the_shell() {
-    let shell = |words: &[&str]| {
+fn a_shell_is_asked_for_by_name_with_what_its_line_reads() {
+    let shell = |name: &str, words: &[&str]| {
         let words: Vec<String> = words.iter().map(|word| (*word).to_owned()).collect();
 
-        lh_core::argv::Argv::try_from(words).unwrap()
+        Shell {
+            name: name.into(),
+            launcher: words.try_into().unwrap(),
+        }
     };
     let mut app = settled(Glance {
-        shell: Some(shell(&["env", "-C", "/work", "sh", "-c"])),
+        profile: "p".into(),
+        shells: vec![
+            shell("shell", &["env", "-C", "/work", "sh", "-c"]),
+            shell("db", &["psql", "-c"]),
+        ],
         ..Glance::default()
     });
+    let asked = |app: &mut App| {
+        kind(app, "/shell");
+        assert!(press(app, char(' ')).is_empty());
+    };
 
-    // A draft that has begun is not written over.
-    kind(&mut app, "kept");
-    press(&mut app, control('p'));
-    kind(&mut app, "shell");
-    assert!(enter(&mut app).is_empty());
-    assert!(text(&mut app).contains("send or clear this one first"));
-    assert_eq!(enter(&mut app).len(), 1, "the draft is sent as a prompt");
+    // The shells are listed, each with what it runs through now.
+    asked(&mut app);
+    let screen = text(&mut app);
+    let row = |name: &str| screen.lines().find(|line| line.starts_with(name));
+    assert!(row("shell").unwrap().contains("env -C /work sh -c"));
+    assert!(row("db").unwrap().contains("psql -c"));
 
-    kind(&mut app, "/shell");
-    assert!(enter(&mut app).is_empty());
+    // What is typed is for the first shell's line to read, whole, also
+    // when it is a part of what is listed.
+    kind(&mut app, "/work");
+    assert_eq!(enter(&mut app), change(1, None, Some(("shell", "/work"))));
     assert_eq!(app.focus(), Focus::Composer);
 
-    let screen = text(&mut app);
-    let draft: Vec<&str> = screen.lines().rev().take(6).collect();
-    assert_eq!(draft, ["-c", "sh", "/work", "-C", "env", "/shell"]);
+    asked(&mut app);
+    kind(&mut app, "~/my project");
+    let whole = change(2, None, Some(("shell", "~/my project")));
+    assert_eq!(enter(&mut app), whole);
 
-    // The border says what sending this draft does.
-    assert!(screen.contains(" enter sets the shell · a word a line ─"));
+    // A shell's name first, and the rest is for that one's line.
+    asked(&mut app);
+    kind(&mut app, "db test db");
+    assert_eq!(enter(&mut app), change(3, None, Some(("db", "test db"))));
 
-    // The caret is at its end: the last word is the nearest to change.
-    press(&mut app, Key::new(Code::Backspace));
-    kind(&mut app, "lc");
-    let words = ["env", "-C", "/work", "sh", "-lc"];
-    assert_eq!(enter(&mut app), change(2, None, Some(&words)));
-    assert!(!text(&mut app).contains("/shell"));
+    // With nothing typed, the shell the cursor is on: its line as it is.
+    asked(&mut app);
+    press(&mut app, Key::new(Code::Down));
+    assert_eq!(enter(&mut app), change(4, None, Some(("db", ""))));
 
-    // Whoever asked, the session says where its commands run now.
+    // Whoever asked, the session says what the shell runs through now.
+    let shells = serde_json::json!([
+        {"name": "shell", "launcher": ["env", "-C", "/work", "sh", "-c"]},
+        {"name": "db", "launcher": ["psql", "-c", "test"]},
+    ]);
     let settings = serde_json::json!({
-        "type": "settings", "name": null, "profile": "p", "effort": null, "shell": words
+        "type": "settings", "name": null, "profile": "p", "effort": null, "shells": shells
     });
     app.handle(recorded(0, settings), 0);
-    assert!(text(&mut app).contains("commands now run as `env -C /work sh -lc`"));
+    assert!(text(&mut app).contains("db now runs commands as `psql -c test`"));
 
-    // What cannot be a shell stays in the draft, and so does one a
-    // session at work would refuse.
-    let written = |app: &mut App, text: &str| {
-        app.handle(Occurrence::Edited(Ok(text.into())), 0);
+    // What the owner refuses is said: the shell is as it was.
+    let refused = Event::Refused {
+        client: ME.into(),
+        key: 4,
+        error: "ShellFailed\n  shell: db".into(),
     };
-    written(&mut app, "/shell\n./sh\n-c");
-    assert!(enter(&mut app).is_empty());
-    assert!(text(&mut app).contains("not a shell: a program, then its arguments"));
-
-    written(&mut app, "/shell\nsh\n-c");
-    for occurrence in asking("c1") {
-        app.handle(occurrence, 0);
-    }
-    press(&mut app, Key::new(Code::Esc));
-    assert_eq!(app.focus(), Focus::Composer);
-    assert!(enter(&mut app).is_empty());
-    assert!(text(&mut app).contains("the session is at work"));
-    assert!(text(&mut app).contains("/shell"));
+    app.handle(event(refused), 0);
+    assert!(text(&mut app).contains("not done: ShellFailed · shell: db"));
 }

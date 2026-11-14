@@ -50,9 +50,8 @@ impl Session {
         write(&path, config(settings));
         let mut config = Config::load(&path, None).unwrap();
         config.auto = true;
-        config.shell = Some(Argv::try_from(vec!["/bin/sh".into(), "-c".into()]).unwrap());
         let clock = Clock::test(None);
-        let (opening, machine) = open::configured(&config, &clock).unwrap();
+        let (opening, machine) = open::configured(&config, super::common::here(), &clock);
         let dir = Directory::open(root.path()).unwrap();
         let workers = Host::new(config, root.path(), clock.clone());
         let (actor, mailbox) = Actor::create(&dir, &opening, machine, workers).unwrap();
@@ -585,6 +584,7 @@ fn jobs_read_frozen_bytes_and_lost_objects_never_start_commands() {
         grant: session.actor.machine().state().grant().unwrap().clone(),
         request: ToolRequest::Shell(ShellCall {
             tool_call_id: "c".into(),
+            name: "shell".into(),
             command: Some(command),
             shell: Argv::read("/bin/sh\n-c").unwrap(),
             timeout: 10,

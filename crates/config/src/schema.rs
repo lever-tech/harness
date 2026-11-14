@@ -23,11 +23,11 @@ fields!(PROFILE {
     effort: "EFFORT" => "Default effort; must be offered by the model and wire.",
     rules: "[PATH...]" => "System prompt files joined byte for byte; unset uses the built-in prompt.",
     compact: "[PATH...]" => "Compaction prompt files; unset uses the built-in prompt.",
-    tool_descriptions: "name or {shell, mcp, agent}" => "Files replacing the tools' descriptions.",
+    tool_descriptions: "name or {SHELL, mcp, agent}" => "Files replacing the tools' descriptions.",
     mcp: "[SERVER or {server, tools, name}...]" => "Selected servers and optional tool patterns; absent servers grant nothing.",
     agents: "[PROFILE...]" => "Profiles this model may start; cycles are refused.",
     policy: "POLICY name or record" => "Ordered whole-call rules per tool; default allows agent calls.",
-    shell: "text" => "Command printing a shell launcher, at most 4096 bytes, without NUL.",
+    shells: "{SHELL: LINE...}" => "The shells, 1 to 16, each a tool of its name: LINE is a command, at most 4096 bytes without NUL, that prints what the tool's commands run through, a word a line. Default: one, `shell`.",
     mounts: "{NAME: PATH...}" => "Named host directories: the model reads them, you send their files.",
     private_mounts: "{NAME: PATH...}" => "Named host directories only you send files of; a name is in one of the two.",
     compact_threshold: "1 to 1000000000" => "Compact after a batch at this many tokens; default window less reserve.",
@@ -68,12 +68,12 @@ fields!(SERVER {
     timeout_s: "1 to 1800" => "Server operation deadline.",
 });
 fields!(POLICY {
-    shell: "rules or action" => "Shell whole-call regex rules in written order; last match wins.",
+    SHELL: "rules or action" => "The whole-call regex rules of the shell of this name, in written order; last match wins.",
     mcp: "rules or action" => "MCP whole-call regex rules in written order; last match wins.",
     agent: "rules or action" => "Agent whole-call regex rules in written order; last match wins.",
 });
 fields!(TOOLS {
-    shell: "PATH" => "Shell tool description file.",
+    SHELL: "PATH" => "Description file of the shell of this name.",
     mcp: "PATH" => "MCP tool description file.",
     agent: "PATH" => "Agent tool description file.",
 });
@@ -128,6 +128,27 @@ pub(crate) struct Record<'a> {
 }
 impl<'a> Record<'a> {
     pub(crate) fn read(tree: &'a Tree, at: At<'a>, fields: &[Field]) -> Result<Self> {
+        Self::open(tree, at, fields, fields, |_| false)
+    }
+    /// As `read`, of a record whose keys are also names the file gives:
+    /// those `named` takes, which the first of `fields` stands for.
+    pub(crate) fn keyed(
+        tree: &'a Tree,
+        at: At<'a>,
+        fields: &[Field],
+        named: impl Fn(&str) -> bool,
+    ) -> Result<Self> {
+        Self::open(tree, at, fields, &fields[1..], named)
+    }
+    /// The record at `at`, each key one of `own` or one `named` takes:
+    /// another is refused, with `fields` as what is allowed.
+    fn open(
+        tree: &'a Tree,
+        at: At<'a>,
+        fields: &[Field],
+        own: &[Field],
+        named: impl Fn(&str) -> bool,
+    ) -> Result<Self> {
         let at = tree.input(at)?;
         let at = if scalar(at.node).is_some() {
             tree.name(at)?.at
@@ -138,7 +159,7 @@ impl<'a> Record<'a> {
         let mut unknown = Vec::new();
         for (key, value) in tree.members(at)? {
             let name = scalar(key).unwrap_or_default();
-            if !fields.iter().any(|field| field.name == name) {
+            if !own.iter().any(|field| field.name == name) && !named(name) {
                 unknown.push((at.inside(key), name));
                 continue;
             }
@@ -180,6 +201,10 @@ impl<'a> Record<'a> {
     }
     pub(crate) fn get(&self, name: &str) -> Option<At<'a>> {
         self.fields.get(name).copied()
+    }
+    /// The keys it was written with, by name.
+    pub(crate) fn names(&self) -> impl Iterator<Item = &'a str> + '_ {
+        self.fields.keys().copied()
     }
     pub(crate) fn need(&self, name: &str) -> Result<At<'a>> {
         self.get(name).ok_or_else(|| {

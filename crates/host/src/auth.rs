@@ -59,7 +59,7 @@ pub(crate) fn command_key_with_environment(
 ) -> Result<String> {
     let failed = "ApiKeyCommandFailed";
     let bytes = printed(
-        command,
+        (command, &[]),
         cwd,
         variables,
         (8194, timeout),
@@ -73,12 +73,13 @@ pub(crate) fn command_key_with_environment(
     Ok(key.to_owned())
 }
 
-/// What `command` prints, at most `limit` bytes: run in `/bin/sh` in `cwd`
-/// with only `variables` and no startup file (`BASH_ENV`, `ENV`), in its own
-/// process group with no input and its stderr discarded, for at most
-/// `timeout`; anything else fails as `failed`. Cancel kills it.
+/// What `command` prints when run with `words` as its arguments, at most
+/// `limit` bytes: run in `/bin/sh` in `cwd` with only `variables` and no
+/// startup file (`BASH_ENV`, `ENV`), in its own process group with no input
+/// and its stderr discarded, for at most `timeout`; anything else fails as
+/// `failed`. Cancel kills it.
 pub fn printed(
-    command: &str,
+    (command, words): (&str, &[String]),
     cwd: &Path,
     variables: &Variables,
     (limit, timeout): (usize, Duration),
@@ -89,6 +90,9 @@ pub fn printed(
     shell
         .arg("-c")
         .arg(command)
+        // The name the line runs under, before what it reads as `$1`.
+        .arg("sh")
+        .args(words)
         .current_dir(cwd)
         .env_clear()
         .envs(variables.iter().cloned());

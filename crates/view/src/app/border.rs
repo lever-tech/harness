@@ -1,6 +1,6 @@
 //! The draft's border: at its left where the person is, at its right what
 //! sending or the next key does, or else what the session runs on.
-use super::{App, keys};
+use super::App;
 use crate::{
     command::{Action, Focus, Way},
     page::{self, Zoom},
@@ -57,17 +57,6 @@ impl App {
             let key = chord(Action::Waiting(Way::On), self.view.base)?;
 
             return Some(vec![format!("{key} answer")]);
-        }
-
-        // A draft that is the shell: what sending it does, also when its
-        // first line is out of sight.
-        if keys::launcher(draft).is_some() {
-            let send = chord(Action::Send, Focus::Composer).unwrap_or_default();
-
-            return Some(vec![
-                format!("{send} sets the shell"),
-                "a word a line".into(),
-            ]);
         }
 
         // A draft that names files: they go with it.

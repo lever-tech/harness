@@ -1,7 +1,6 @@
 //! The registry: first with sessions the test plays itself, so every report
 //! comes when the test says; then with real actors on their threads.
 use lh_core::{
-    argv::Argv,
     error::{Error, Result},
     record::{Dispatch, InputOrigin},
     status::Phase,
@@ -69,7 +68,7 @@ pub(super) fn send(
             name: name.into(),
             profile: "reviewer".into(),
             prompt: prompt.into(),
-            shell: Argv::try_from(vec!["sh".to_owned(), "-c".to_owned()]).unwrap(),
+            directory: "/".into(),
             dispatch: Dispatch {
                 turn: 1,
                 tool_call_id: call,
@@ -446,6 +445,40 @@ fn a_wait_is_answered_by_the_report_that_holds_the_send() {
     assert_eq!(
         said.try_recv().unwrap().unwrap(),
         "review (reviewer): done · 1 turn\nthat too\n\nghost: not started\n"
+    );
+}
+
+#[test]
+fn a_wait_is_answered_at_once_by_a_child_that_ended_before_it_came() {
+    let mut stage = Stage::new(8);
+    let root = stage.root.clone();
+
+    for (name, record) in [("a", 3), ("b", 5)] {
+        let (told, _said) = reply();
+        stage.post(send(&root, name, "look", record, 4, told));
+        stage.says(&stage.child(name), running(1));
+    }
+    stage.says(&stage.child("a"), done(1, 6, "a's answer"));
+
+    let (told, said) = reply();
+    stage.post(wait(&root, "w", &["a", "b"], None, told));
+    assert_eq!(
+        said.try_recv().unwrap().unwrap(),
+        "a is done; the others still run: {\"wait\": [\"b\"]} waits for them\n\n\
+         a (reviewer): done · 1 turn\na's answer\n\n\
+         b (reviewer): running · thinking · 0 turns\n"
+    );
+
+    // Its parent has heard of a now: the next wait is for b.
+    let (told, said) = reply();
+    stage.post(wait(&root, "w", &["a", "b"], None, told));
+    assert!(said.try_recv().is_err());
+
+    stage.says(&stage.child("b"), done(1, 8, "b's answer"));
+    let text = said.try_recv().unwrap().unwrap();
+    assert!(
+        text.ends_with("b (reviewer): done · 1 turn\nb's answer\n"),
+        "{text}"
     );
 }
 

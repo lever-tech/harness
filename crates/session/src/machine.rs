@@ -28,7 +28,7 @@ use crate::{
     retry::Budget,
 };
 use lh_core::{
-    argv::Argv,
+    argv::{Argv, Shell},
     conversation::{
         AgentArguments, McpArguments, Message, Role, Skip, Status as CallStatus, ToolResult, moved,
     },
@@ -45,7 +45,7 @@ use lh_core::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 /// When an input happened: on the owner's monotonic clock, and on the wall.
 #[derive(Clone, Copy, Debug)]
@@ -64,9 +64,8 @@ pub struct Config {
     /// Seconds a command may take when its call names none.
     pub command_timeout_s: u32,
     pub retry: Budget,
-    /// Whether MCP calls, child calls and shell image output were offered.
-    pub mcp: bool,
-    pub agents: bool,
+    /// Whether shell image output was offered. Which tools were is the
+    /// frame's to say.
     pub view: bool,
     /// Compact at this many input tokens; unset disables automatic summaries.
     pub compact_threshold: Option<u64>,
@@ -317,9 +316,9 @@ pub struct AgentCall {
     pub tool_call_id: String,
     pub arguments: AgentArguments,
     pub dispatch: Option<Dispatch>,
-    /// What the session's commands run through now: a child it starts
-    /// begins with the same.
-    pub shell: Argv,
+    /// Where the session's profile looked for its shells: a child it
+    /// starts looks there for its own.
+    pub directory: PathBuf,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -655,13 +654,17 @@ impl Machine {
         self.step(now)
     }
 
-    /// Says in the conversation that the person changed the shell since the
-    /// model last worked: once, before anything else of the turn.
+    /// Says in the conversation that the person changed what a shell runs
+    /// through since the model last worked: once, before anything else of
+    /// the turn.
     fn relocate(&mut self) -> Result<()> {
-        let (Some(before), Some(after)) = (self.state.moved(), self.state.shell()) else {
+        let said = |(was, now): (&Shell, &Argv)| moved(&was.name, &was.launcher, now);
+        let lines: Vec<_> = self.state.moved().map(said).collect();
+
+        if lines.is_empty() {
             return Ok(());
-        };
-        let note = Message::text(Role::User, moved(before, after));
+        }
+        let note = Message::text(Role::User, lines.join("\n"));
 
         self.append(Record::Message {
             message: Box::new(note),

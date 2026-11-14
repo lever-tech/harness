@@ -4,7 +4,7 @@
 use super::daemon::{self, Owner};
 use lh_daemon::{client::Connection, connection::PAGE_RECORDS};
 use lh_session::{
-    protocol::{Down, Event, Mirror, Up},
+    protocol::{Down, Event, Launch, Mirror, Up},
     record::Outcome,
 };
 use lh_testkit::{Captured, Peer, body, call, chat, config, response, sh, tempdir, write};
@@ -41,7 +41,13 @@ pub(super) fn follow(client: &mut Connection, session: &str) -> Mirror {
     }
 }
 
-fn set(session: &str, key: u64, profile: Option<&str>, shell: Option<Vec<String>>) -> Up {
+/// A change of profile, or the session's `shell` with a word for its line.
+fn set(session: &str, key: u64, profile: Option<&str>, word: Option<&str>) -> Up {
+    let shell = word.map(|word| Launch {
+        name: "shell".into(),
+        words: vec![word.into()],
+    });
+
     Up::Set {
         session: session.into(),
         key,
@@ -65,6 +71,90 @@ fn described(request: &Captured) -> String {
         .as_str()
         .unwrap()
         .to_owned()
+}
+
+/// Reads the session until `ready` holds of what it is at a glance.
+fn settle(client: &Connection, mirror: &mut Mirror, ready: impl Fn(&Mirror) -> bool) {
+    while !ready(mirror) {
+        let Down::Event { event, .. } = daemon::next(client) else {
+            continue;
+        };
+        if let Event::Refused { error, .. } | Event::Fault(error) = &event {
+            panic!("{error}");
+        }
+
+        mirror.apply(event);
+    }
+}
+
+#[test]
+fn a_profile_and_a_shell_asked_for_together_run_the_new_profiles_line() {
+    let root = tempdir();
+    let line = r#"printf '%s\n' echo other "$1""#;
+
+    write(
+        &root.path().join("config.json"),
+        config(json!({
+            "endpoint": "http://127.0.0.1:1", "wire": "chat_completions",
+            "profiles": {
+                "fixture": {"model": "m", "shell": sh()},
+                "other": {"model": "n", "shell": line},
+            }
+        })),
+    );
+    let (mut owner, mut client) = Owner::start(root.path());
+    let session = daemon::create(&mut client, true);
+    let mut mirror = follow(&mut client, &session);
+    let through = |mirror: &Mirror| mirror.glance.shells[0].launcher.words();
+    let is = |profile: &'static str| move |mirror: &Mirror| mirror.glance.profile == profile;
+
+    // A session that goes on as another profile keeps what its shell runs
+    // through: no line is run.
+    client.send(&set(&session, 1, Some("other"), None)).unwrap();
+    settle(&client, &mut mirror, is("other"));
+    assert_eq!(through(&mirror)[..2], ["env", "-C"]);
+
+    client
+        .send(&set(&session, 2, Some("fixture"), None))
+        .unwrap();
+    settle(&client, &mut mirror, is("fixture"));
+
+    // Asked for with the shell, the line run is the one of the profile the
+    // session goes on as.
+    client
+        .send(&set(&session, 3, Some("other"), Some("word")))
+        .unwrap();
+    settle(&client, &mut mirror, is("other"));
+    assert_eq!(through(&mirror), ["echo", "other", "word"]);
+
+    // A line that fails takes the profile with it: none of the change is.
+    client
+        .send(&set(&session, 4, Some("fixture"), Some("nowhere")))
+        .unwrap();
+    loop {
+        let Down::Event { event, .. } = daemon::next(&client) else {
+            continue;
+        };
+        if let Event::Refused { key, error, .. } = &event {
+            assert_eq!(*key, 4);
+            assert!(error.starts_with("ShellFailed"), "{error}");
+            break;
+        }
+
+        mirror.apply(event);
+    }
+    assert_eq!(mirror.glance.profile, "other");
+
+    // And the owner goes on with the profile the session has: the next
+    // word is for that one's line.
+    client.send(&set(&session, 5, None, Some("again"))).unwrap();
+    settle(&client, &mut mirror, |mirror| {
+        through(mirror).last().is_some_and(|word| word == "again")
+    });
+    assert_eq!(through(&mirror), ["echo", "other", "again"]);
+
+    drop(client);
+    owner.stop(libc::SIGTERM);
 }
 
 #[test]
@@ -126,28 +216,72 @@ fn a_session_goes_on_as_another_profile_and_through_another_shell() {
     assert_eq!(mirror.glance.profile, "other");
     assert_eq!(mirror.glance.model, "n");
 
-    let words = ["env", "-C", elsewhere, "/bin/sh", "-c"];
-    let shell: Vec<String> = words.iter().map(|word| (*word).to_owned()).collect();
+    // The shell's line is run again with the word: what it prints now is
+    // what the commands run through.
+    let through = ["env", "-C", elsewhere, "/bin/sh", "-c"];
+    let shells = |mirror: &Mirror| -> Vec<(String, Vec<String>)> {
+        let shells = mirror.glance.shells.iter();
+
+        shells
+            .map(|shell| (shell.name.clone(), shell.launcher.words()))
+            .collect()
+    };
 
     client
-        .send(&set(&session, 5, None, Some(shell.clone())))
+        .send(&set(&session, 5, None, Some("elsewhere")))
         .unwrap();
     assert_eq!(
         turn(&mut client, &mut mirror, &session, 6),
         Outcome::Completed
     );
-    assert_eq!(mirror.glance.shell.as_ref().unwrap().words(), shell);
+    assert_eq!(shells(&mirror).len(), 1);
+    assert_eq!(shells(&mirror)[0].1, through);
 
-    // Another owner reads the same from the log.
+    // A line that fails leaves the shell as it was.
+    client
+        .send(&set(&session, 7, None, Some("nowhere")))
+        .unwrap();
+    loop {
+        if let Down::Event {
+            event: Event::Refused { key, error, .. },
+            ..
+        } = daemon::next(&client)
+        {
+            assert_eq!(key, 7);
+            assert!(error.starts_with("ShellFailed"), "{error}");
+            break;
+        }
+    }
+
+    // Another owner reads the same from the log, and the profile again: a
+    // shell it has got since is the session's too, and the one the session
+    // had runs through what it did.
     drop(client);
     owner.stop(libc::SIGTERM);
+    let line = lh_testkit::shell(&json!(["echo", "query:"]));
+    write(
+        &root.path().join("config.json"),
+        config(json!({
+            "endpoint": provider.url, "wire": "chat_completions",
+            "profiles": {
+                "fixture": {"model": "m", "shell": sh()},
+                "other": {"model": "n", "shells": {"db": line, "shell": "exit 9"}},
+            }
+        })),
+    );
     let (mut owner, mut client) = Owner::start(root.path());
     let mut mirror = follow(&mut client, &session);
     assert_eq!(mirror.glance.profile, "other");
     assert_eq!(
-        turn(&mut client, &mut mirror, &session, 7),
+        turn(&mut client, &mut mirror, &session, 8),
         Outcome::Completed
     );
+
+    let now = shells(&mirror);
+    let names: Vec<_> = now.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, ["db", "shell"]);
+    assert_eq!(now[0].1, ["echo", "query:"]);
+    assert_eq!(now[1].1, through);
 
     drop(client);
     owner.stop(libc::SIGTERM);
@@ -166,6 +300,18 @@ fn a_session_goes_on_as_another_profile_and_through_another_shell() {
     for request in &requests[2..] {
         assert!(described(request).ends_with(&placed));
     }
+
+    // The shell the profile got is a tool from the request after.
+    let tools = |request: &Captured| -> Vec<String> {
+        let tools = body(request)["tools"].clone();
+        let names = tools.as_array().unwrap().iter();
+
+        names
+            .map(|tool| tool["function"]["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(tools(&requests[3]), ["shell"]);
+    assert_eq!(tools(&requests[4]), ["db", "shell"]);
 
     // The conversation says that it changed: once, before the prompt that
     // came next, and to every request from then on.
@@ -186,7 +332,7 @@ fn a_session_goes_on_as_another_profile_and_through_another_shell() {
         let said = noted(request);
 
         assert_eq!(said.len(), 4, "{said:?}");
-        assert!(said[2].starts_with("[the session's shell changed: commands ran as "));
+        assert!(said[2].starts_with("[the tool `shell` changed: commands ran as "));
         assert!(said[2].ends_with(&ends), "{said:?}");
         assert_eq!(said[3], "go");
     }

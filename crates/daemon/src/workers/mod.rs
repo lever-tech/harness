@@ -15,7 +15,7 @@ mod request;
 mod shell;
 
 use crate::{
-    actor::{Handle, Workers},
+    actor::{Handle, Remade, Workers},
     open,
     registry::Post,
 };
@@ -23,12 +23,11 @@ use lh_core::{
     argv::Argv,
     error::{Error, Fact, Result},
     grant::Grant,
-    record::Frame,
 };
 use lh_host::{cancel::Flag, clock::Clock, config::Config, mcp::Servers};
 use lh_session::{
     fold::State,
-    machine::{self, Input, Job as CallJob, Outside, Request, ToolRequest},
+    machine::{Input, Job as CallJob, Outside, Request, ToolRequest},
 };
 use serde_json::Value;
 use std::{
@@ -233,7 +232,7 @@ impl Workers for Host {
 
     /// Reads the configuration again, for `profile`. What the person set
     /// for the whole tree stays; a model named for one run does not.
-    fn remake(&mut self, profile: &str, state: &State) -> Result<(Frame, machine::Config)> {
+    fn remake(&mut self, profile: &str, state: &State) -> Result<Remade> {
         // An agent is carved out of the session that started it, which
         // alone says what profile it is of.
         let child = |registry: &Registry| registry.parent.contains('/');
@@ -248,7 +247,9 @@ impl Workers for Host {
 
         let mut config = Config::load(&old.config.path, profile)?;
         config.auto = old.config.auto;
-        config.shell = state.shell().cloned();
+
+        let directory = state.directory().ok_or(Error::new("InvalidSession"))?;
+        let shells = lh_host::config::shells(&config, state.shells(), directory, &old.clock)?;
 
         let (frame, mut machine) = open::framed(&config);
 
@@ -270,7 +271,18 @@ impl Workers for Host {
             servers,
         }));
 
-        Ok((frame, machine))
+        Ok(Remade {
+            frame,
+            config: machine,
+            shells,
+        })
+    }
+
+    fn launch(&mut self, name: &str, words: &[String], state: &State) -> Result<Argv> {
+        let settings = self.remade.as_ref().unwrap_or(&self.settings);
+        let directory = state.directory().ok_or(Error::new("InvalidSession"))?;
+
+        lh_host::config::launcher(&settings.config, name, words, directory, &settings.clock)
     }
 
     fn loaded(&mut self, prompt: &mut String, load: &[String]) -> Result<()> {

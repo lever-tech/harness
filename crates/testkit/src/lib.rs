@@ -468,18 +468,19 @@ pub fn assert_prefix_stable(wire: &str, requests: &[Captured]) {
 }
 include!("config.rs");
 
-/// A profile's `shell` command that prints `words`, a JSON array of
-/// strings, one per line: the shell a new session starts with.
+/// A shell's line that prints `words`, a JSON array of strings, one per
+/// line: what the shell's commands run through.
 pub fn shell(words: &Value) -> Value {
     let quote = |word: &Value| format!("'{}'", word.as_str().unwrap().replace('\'', r"'\''"));
     let words: Vec<String> = words.as_array().unwrap().iter().map(quote).collect();
     Value::String(format!("printf '%s\\n' {}", words.join(" ")))
 }
 
-/// The fixtures' `shell` command: commands run in the directory lh runs in,
-/// through the POSIX shell, so a machine without bash runs them too.
+/// The fixtures' line for a shell: commands run in the directory lh runs
+/// in, or the one its first word names, through the POSIX shell, so a
+/// machine without bash runs them too.
 pub fn sh() -> Value {
-    Value::String(r#"printf '%s\n' env -C "$PWD" /bin/sh -c"#.into())
+    Value::String(r#"cd "${1:-.}" && printf '%s\n' env -C "$PWD" /bin/sh -c"#.into())
 }
 
 /// A small seeded generator (SplitMix64): one seed, one sequence, on every

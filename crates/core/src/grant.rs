@@ -233,8 +233,7 @@ impl Grant {
         }
 
         for (index, layer) in self.layers.iter().enumerate() {
-            let rules = layer.policy.rules(tool).expect("a known tool has rules");
-            let matched = rules.decide(text);
+            let matched = layer.policy.rules(tool).decide(text);
             let number = index as u32;
 
             if discovery && matched.is_none() {
@@ -478,6 +477,24 @@ mod tests {
         // One layer says it as before, with no profile before the rule.
         let alone = lead().gate("shell", "git status", false).decision();
         assert_eq!(alone.why.as_deref(), Some("shell rule 1 \"git .*\": allow"));
+
+        // A rule is of a tool by its name, also of a shell only the child
+        // has: the lead's rules for `db` bind the child's `db`.
+        let mut lead = lead();
+        let rules = json!({"db": {"select .*": "allow", "drop .*": "deny"}});
+        lead.layers[0].policy = serde_json::from_value(rules).unwrap();
+
+        let own = layer(json!({"profile": "dev", "policy": {"db": "allow"}}));
+        let child = lead.carve(own).unwrap();
+        let decided = |text: &str| {
+            let decision = child.gate("db", text, false).decision();
+
+            (decision.layer, decision.action)
+        };
+
+        assert_eq!(decided("drop table t"), (1, Action::Deny));
+        assert_eq!(decided("select 1"), (0, Action::Allow));
+        assert_eq!(decided("vacuum"), (1, Action::Ask));
     }
 
     #[test]

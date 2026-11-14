@@ -494,7 +494,7 @@ mod tests {
             name: Some(String::new()),
             profile: String::new(),
             effort: None,
-            shell: None,
+            shells: None,
         };
         let overhead = serde_json::to_vec(&Record::Settings(settings.clone()))
             .unwrap()

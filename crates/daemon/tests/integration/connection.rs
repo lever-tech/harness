@@ -7,7 +7,7 @@ use lh_daemon::{
 };
 use lh_session::{
     machine::Input,
-    protocol::{Down, Event, Mirror, Up, VERSION, Want},
+    protocol::{Down, Event, Launch, Mirror, Up, VERSION, Want},
     record::Record,
 };
 use std::sync::{
@@ -420,18 +420,21 @@ fn every_input_and_seen_goes_by_session_to_the_registry() {
     }
     assert_eq!(inputs.len(), 8);
 
-    // A profile and a shell go as they are named. A shell that is none is
-    // refused here, and no session hears of it.
-    let moved = |key, shell: &[&str]| Up::Set {
+    // A profile and a shell go as they are named. Words no line could be
+    // run with are refused here, and no session hears of them.
+    let moved = |key, words: &[&str]| Up::Set {
         session: session.clone(),
         key,
         name: None,
         effort: None,
         profile: Some("other".into()),
-        shell: Some(shell.iter().map(|word| (*word).to_owned()).collect()),
+        shell: Some(Launch {
+            name: "shell".into(),
+            words: words.iter().map(|word| (*word).to_owned()).collect(),
+        }),
     };
-    stage.take(moved(12, &["env", "-C", "/srv"]));
-    stage.take(moved(13, &[]));
+    stage.take(moved(12, &["/srv"]));
+    stage.take(moved(13, &["a\0b"]));
 
     let mail = stage.registry.host().mail[&session].try_iter();
     let changes: Vec<_> = mail
@@ -448,8 +451,8 @@ fn every_input_and_seen_goes_by_session_to_the_registry() {
     };
     assert_eq!(change.profile.as_deref(), Some("other"));
     assert_eq!(
-        change.shell.as_ref().unwrap().words(),
-        ["env", "-C", "/srv"]
+        change.shell,
+        Some(("shell".to_owned(), vec!["/srv".to_owned()]))
     );
     assert!(matches!(
         stage.down.try_recv().unwrap(),

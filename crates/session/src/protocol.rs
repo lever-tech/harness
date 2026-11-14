@@ -11,7 +11,7 @@ use crate::{
     roster::Brief,
 };
 use lh_core::{
-    argv::Argv,
+    argv::Shell,
     conversation::Role,
     model::Effort,
     policy::Approval,
@@ -23,7 +23,7 @@ use std::{collections::VecDeque, sync::Arc};
 
 /// The version of what goes over a connection: `Up`, `Down` and all they
 /// hold. Owner and client must agree on it.
-pub const VERSION: u32 = 11;
+pub const VERSION: u32 = 12;
 
 /// What every version reads of a first message, up or down, whatever else
 /// the message holds: a `Hello` only ever gains fields. It is how two of
@@ -78,9 +78,9 @@ pub enum Up {
         tag: u64,
         #[serde(default)]
         profile: String,
-        /// The directory on the owner's machine where the profile's `shell`
-        /// line is run, once: what it prints is what the session's commands
-        /// run through. Empty is the owner's home.
+        /// The directory on the owner's machine where the lines of the
+        /// profile's `shells` are run: what each prints is what that
+        /// shell's commands run through. Empty is the owner's home.
         #[serde(default)]
         directory: String,
         /// Every call is allowed and no rule is consulted in the whole tree.
@@ -171,18 +171,20 @@ pub enum Up {
     /// A `profile` is one of `Profiles`, or empty for the default: the
     /// session goes on as the owner's configuration says of that profile
     /// now, with its model, prompts, tools, rules and effort. Only a
-    /// session a person began can. A `shell` is the program and the
-    /// arguments every command is the last argument of from now on, as the
-    /// profile's `shell` line printed them when the session began: it is
-    /// how a person moves a session to another directory, host or
-    /// container. `Refused` answers either during a turn.
+    /// session a person began can. A `shell` names one of the session's
+    /// shells and the words its line in the profile is run with, where
+    /// the session's lines ran when it began: what the line prints is
+    /// what the shell's commands are the last argument of from now on. It
+    /// is how a person moves a conversation to another directory, host or
+    /// container, as far as the line lets its words say: no other
+    /// conversation moves with it. `Refused` answers either during a turn.
     Set {
         session: String,
         key: u64,
         name: Option<String>,
         effort: Option<Effort>,
         profile: Option<String>,
-        shell: Option<Vec<String>>,
+        shell: Option<Launch>,
     },
     /// Summarize the context now.
     Compact {
@@ -317,6 +319,15 @@ pub enum Event {
     Fault(String),
 }
 
+/// One of a session's shells, and the words its line in the profile is to
+/// be run with: none, for the line as it is.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Launch {
+    pub name: String,
+    pub words: Vec<String>,
+}
+
 /// A session at a glance: what a view shows of it besides its history, and
 /// cannot work out from a window of the log.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
@@ -325,8 +336,8 @@ pub struct Glance {
     pub profile: String,
     pub model: String,
     pub effort: Option<Effort>,
-    /// What commands run through.
-    pub shell: Option<Argv>,
+    /// The shells, and what the commands of each run through.
+    pub shells: Vec<Shell>,
     /// Prompts no turn has taken yet.
     pub queue: Vec<Accepted>,
     pub turns: u64,
@@ -360,14 +371,14 @@ impl Glance {
                 self.name = settings.name.clone();
                 self.profile = settings.profile.clone();
 
-                if let Some(shell) = &settings.shell {
-                    self.shell = Some(shell.clone());
+                if let Some(shells) = &settings.shells {
+                    self.shells.clone_from(shells);
                 }
             }
 
             Record::Session(header) => {
                 self.active_ms = header.created_ms;
-                self.shell = Some(header.shell.clone());
+                self.shells.clone_from(&header.shells);
             }
 
             Record::Input(input) => {

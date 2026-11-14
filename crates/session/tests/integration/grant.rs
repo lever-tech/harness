@@ -52,8 +52,6 @@ fn dev() -> Layer {
 fn child() -> Session {
     let config = Config {
         grant: Grant::root(Tree::default(), dev()),
-        mcp: true,
-        agents: true,
         ..config(json!({}))
     };
 

@@ -9,7 +9,7 @@
 //!   one starts from what the disk holds.
 use crate::log::{self, Log};
 use lh_core::{
-    argv::Argv,
+    argv::{Argv, Shell},
     conversation::{Message, Role},
     error::{Error, Fact, Result},
     record::Frame,
@@ -36,6 +36,14 @@ use std::{
     time::Duration,
 };
 
+/// A profile read again for a session: what its requests carry, what the
+/// machine holds it to, and its shells.
+pub struct Remade {
+    pub frame: Frame,
+    pub config: Config,
+    pub shells: Vec<Shell>,
+}
+
 /// What performs a session's effects off its thread. Each method returns at
 /// once; the result comes back through `back` as the input the machine's
 /// contract names (`Replied`, `Ruled`, `Ran`), exactly once.
@@ -57,11 +65,20 @@ pub trait Workers {
     fn rest(&mut self, key: u64, back: Handle);
 
     /// The session is to go on as `profile`, or as the default with none
-    /// named: what the profile asks of it as the configuration is now.
-    /// What was read for it is kept until `adopt` says whether the session
-    /// took it. Workers that know no profiles have none to change to.
-    fn remake(&mut self, _profile: &str, _state: &State) -> Result<(Frame, Config)> {
+    /// named: what the profile asks of it as the configuration is now, and
+    /// its shells, each running through what the session's shell of that
+    /// name does, else what its line prints. What was read for it is kept
+    /// until `adopt` says whether the session took it. Workers that know
+    /// no profiles have none to change to.
+    fn remake(&mut self, _profile: &str, _state: &State) -> Result<Remade> {
         Err(Error::new("ProfileUnchangeable"))
+    }
+
+    /// What the line of the profile's shell `name` prints when run with
+    /// `words`: of the profile `remake` read last, while that waits to be
+    /// adopted.
+    fn launch(&mut self, _name: &str, _words: &[String], _state: &State) -> Result<Argv> {
+        Err(Error::new("ShellUnchangeable"))
     }
 
     /// The session goes on as the last `remake` said, or as it was.
@@ -352,7 +369,7 @@ impl<W: Workers> Actor<W> {
         log: Log,
         records: Vec<Record>,
         config: Config,
-        frame: Option<Frame>,
+        profile: Option<(Frame, Vec<Shell>)>,
         workers: W,
         now: Now,
     ) -> Result<(Self, Receiver<Mail>)> {
@@ -361,8 +378,9 @@ impl<W: Workers> Actor<W> {
         let (mut machine, first) = Machine::new(config, state)?;
 
         // What the profile asks for now, when the owner read it again.
-        if let Some(frame) = frame {
+        if let Some((frame, shells)) = profile {
             machine.reframe(frame)?;
+            machine.reshell(shells)?;
         }
 
         let (mut actor, mailbox) = Self::around(machine, log, workers, standing);
@@ -530,7 +548,9 @@ impl<W: Workers> Actor<W> {
                     client,
                     key,
                     change,
-                } if change.profile.is_some() && change.frame.is_none() => {
+                } if change.profile.is_some() && change.frame.is_none()
+                    || change.shell.is_some() && change.shells.is_none() =>
+                {
                     self.switch(client, key, change, now)
                 }
 
@@ -583,10 +603,10 @@ impl<W: Workers> Actor<W> {
         Ok(())
     }
 
-    /// A change that names a profile and not what it means: the workers
-    /// read that, the machine takes it, and then the workers go on with
-    /// what they read. A session at work reads nothing: the machine
-    /// refuses it.
+    /// A change that names a profile, or a shell and the words for its
+    /// line, and not what that means: the workers read that, the machine
+    /// takes it, and then the workers go on with what they read. A session
+    /// at work reads nothing: the machine refuses it.
     fn switch(
         &mut self,
         client: String,
@@ -594,21 +614,12 @@ impl<W: Workers> Actor<W> {
         mut change: Box<SettingsChange>,
         now: Now,
     ) -> Vec<Effect> {
-        let state = self.machine.state();
+        if self.machine.state().turn().is_none()
+            && let Err(error) = self.resolve(&mut change)
+        {
+            self.workers.adopt(false);
 
-        if state.turn().is_none() {
-            let profile = change.profile.as_deref().unwrap_or_default();
-
-            match self.workers.remake(profile, state) {
-                Ok((frame, config)) => {
-                    change.profile = Some(config.grant.own().profile.clone());
-                    change.effort = Some(frame.effort);
-                    change.frame = Some(frame);
-                    change.config = Some(config);
-                }
-
-                Err(error) => return vec![Effect::Refused { client, key, error }],
-            }
+            return vec![Effect::Refused { client, key, error }];
         }
 
         let input = Input::Settings {
@@ -622,6 +633,32 @@ impl<W: Workers> Actor<W> {
         self.workers.adopt(!effects.iter().any(refused));
 
         effects
+    }
+
+    /// Fills in what `change` means: the frame, rules and shells of the
+    /// profile it names, and what the shell it names runs through.
+    fn resolve(&mut self, change: &mut SettingsChange) -> Result<()> {
+        let state = self.machine.state();
+
+        if let Some(profile) = &change.profile {
+            let remade = self.workers.remake(profile, state)?;
+
+            change.profile = Some(remade.config.grant.own().profile.clone());
+            change.effort = Some(remade.frame.effort);
+            change.frame = Some(remade.frame);
+            change.config = Some(remade.config);
+            change.shells = Some(remade.shells);
+        }
+
+        if let Some((name, words)) = &change.shell {
+            let launcher = self.workers.launch(name, words, state)?;
+            let shells = change.shells.get_or_insert_with(|| state.shells().to_vec());
+            let shell = shells.iter_mut().find(|shell| shell.name == *name);
+
+            shell.ok_or(Error::new("UnknownShell"))?.launcher = launcher;
+        }
+
+        Ok(())
     }
 
     /// Does what the machine asks. A refusal is not done but given back,

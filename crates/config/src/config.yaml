@@ -52,6 +52,7 @@ profiles:
 #                                 servers: {slack: {command: [mcp-slack]}}
 #   agents: [openrouter]          profiles it may start as children
 #   policy: {shell: {'rm .*': ask}}   what needs your approval
+#   shells: {box: 'printf "%s\n" ssh -T box'}   its shell tools, each run through what its line prints
 # Share a setup between files or people with an include:
 #   crew: {include: ../crew, with: {strong: models/claude}}
 # A record holds what is written in it: nothing is inherited. To write shared

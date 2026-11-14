@@ -21,7 +21,7 @@ fn closed_includes_follow_symlinks_use_canonical_identity_and_read_reachable_pro
     let model = json!({"id":"m","provider":{"endpoint":"https://provider.invalid/x","api_key_command":"exit 99"}});
     let source = json!({
         "models":{"strong":model},
-        "profiles":{"home":{"model":"models/strong","agents":["crew/lead"],"shell":"exit 99"}},
+        "profiles":{"home":{"model":"models/strong","agents":["crew/lead"],"shells":{"shell":"exit 99"}}},
         "crew":{"include":"linked","with":{"m":"models/strong","rules":"mine.md"}}
     });
     std::fs::write(&path, source.to_string()).unwrap();
@@ -62,7 +62,7 @@ fn authentication_settings_do_not_require_a_usable_model_or_read_prompts() {
     let path = tmp.path().join("config.yaml");
     let source = json!({"profiles":{"chatgpt":{
         "model":{"id":"MODEL","provider":{"endpoint":"https://chatgpt.com/backend-api/codex/responses","ca_file":"ca.pem","proxy_env":true}},
-        "rules":["not-created.md"],"shell":"exit 99"
+        "rules":["not-created.md"],"shells":{"shell":"exit 99"}
     }}});
     std::fs::write(&path, source.to_string()).unwrap();
     let (ca, proxy) = Config::authentication(&path).unwrap();
@@ -228,7 +228,7 @@ fn all_starter_footer_examples_load_together_without_running_anything() {
         }
         count += 1;
     }
-    assert_eq!(count, 8);
+    assert_eq!(count, 9);
     let source = DEFAULT.replace(
         "  claude: {model: models/claude}\n",
         &format!("  claude:\n    model: models/claude\n{profile}"),
@@ -236,6 +236,10 @@ fn all_starter_footer_examples_load_together_without_running_anything() {
     std::fs::write(root.join("lh/config.yaml"), source).unwrap();
     let cfg = Config::load(&root.join("lh/config.yaml"), None).unwrap();
     assert_eq!(cfg.prompts.instructions, "Example instructions.");
+    assert_eq!(
+        cfg.profile.shells,
+        [("box".into(), "printf \"%s\\n\" ssh -T box".into())]
+    );
     assert_eq!(cfg.profile.servers(), ["slack"]);
     assert_eq!(cfg.profile.agents, ["openrouter"]);
 
@@ -244,7 +248,7 @@ fn all_starter_footer_examples_load_together_without_running_anything() {
     let cfg = Config::load(&root.join("lh/config.yaml"), None).unwrap();
     assert_eq!(cfg.prompts.instructions, "Example instructions.");
     assert_eq!(
-        lh_core::policy::Rules::verdict(cfg.profile.policy.shell.decide("rm x")),
+        lh_core::policy::Rules::verdict(cfg.profile.policy.rules("shell").decide("rm x")),
         &lh_core::policy::Verdict::Action(lh_core::policy::Action::Ask)
     );
 }

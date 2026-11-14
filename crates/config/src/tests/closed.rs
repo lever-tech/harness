@@ -72,13 +72,13 @@ fn records_are_closed_and_missing_and_unknown_fields_keep_their_lines() {
     for (field, value, reason) in [
         (
             "policy",
-            "{other: allow}",
-            "allowed fields: shell, mcp, agent",
+            "{'a b': allow}",
+            "allowed fields: SHELL, mcp, agent",
         ),
         (
             "tool_descriptions",
             "{other: x}",
-            "allowed fields: shell, mcp, agent",
+            "allowed fields: SHELL, mcp, agent",
         ),
         (
             "mcp",
@@ -97,6 +97,86 @@ fn records_are_closed_and_missing_and_unknown_fields_keep_their_lines() {
 }
 
 #[test]
+fn shells_are_tools_by_their_names_in_the_order_written() {
+    let profile = |fields: &str| {
+        let body = format!(
+            "profiles:\n  a:\n    model: {INLINE}\n    {fields}\n  b:\n    model: {INLINE}\n"
+        );
+        let tree = files(&[("/home/config.yaml", &body)]).unwrap();
+
+        parse(&tree, Some("a"))
+    };
+    let tools = |cfg: &Config| -> Vec<String> {
+        let frame = crate::settings::frame(cfg, &[]);
+        let names = frame
+            .tools
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap());
+
+        names.map(str::to_owned).collect()
+    };
+
+    // A profile that names none has the one of every default.
+    let plain = profile("effort: low").unwrap();
+    assert_eq!(
+        plain.profile.shells,
+        [("shell".into(), crate::layer::SHELL.into())]
+    );
+    assert_eq!(tools(&plain), ["shell"]);
+
+    let fields = "shells: {zsh: printf zsh, bash: printf bash}\n    \
+                  tool_descriptions: {bash: bash.md}\n    \
+                  policy: {bash: allow, db: deny}\n    agents: [b]";
+    let cfg = profile(fields).unwrap();
+    let names: Vec<_> = cfg
+        .profile
+        .shells
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect();
+
+    assert_eq!(names, ["zsh", "bash"]);
+    assert_eq!(tools(&cfg), ["zsh", "bash", "agent"]);
+    assert_eq!(
+        cfg.profile.tool_descriptions.shells["bash"],
+        Path::new("/home/bash.md")
+    );
+
+    // A rule may be of a shell the profile lacks: of an agent it starts.
+    assert_eq!(
+        cfg.profile.policy.json(),
+        r#"{"bash": "allow", "db": "deny"}"#
+    );
+
+    // What `load` reads is said by the first shell, and `agent` names it.
+    let mut mounted = cfg.clone();
+    mounted.prompts.mounts = "Mounts for `load` as MOUNT/PATH: docs.".into();
+    let frame = crate::settings::frame(&mounted, &[]);
+    let says = |tool: usize, text: &str| frame.tools[tool].to_string().contains(text);
+
+    assert!(says(0, "Mounts for `load`") && !says(1, "Mounts for `load`"));
+    assert!(says(2, "as zsh's `load`"));
+
+    let many: Vec<String> = (0..17).map(|n| format!("s{n}: printf sh")).collect();
+    let many = format!("shells: {{{}}}", many.join(", "));
+
+    for (fields, name) in [
+        ("shells: {}", "InvalidConfig"),
+        (many.as_str(), "InvalidConfig"),
+        ("shells: [bash]", "InvalidConfig"),
+        ("shells: {bash: ''}", "InvalidConfig"),
+        ("shells: {mcp: printf sh}", "InvalidShellName"),
+        ("shells: {agent: printf sh}", "InvalidShellName"),
+        ("shells: {'a b': printf sh}", "InvalidShellName"),
+        ("tool_descriptions: {bash: bash.md}", "InvalidConfig"),
+        ("shell: printf sh", "InvalidConfig"),
+    ] {
+        let error = profile(fields).err().unwrap();
+        assert_eq!(error.name(), name, "{fields}: {error}");
+    }
+}
+
+#[test]
 fn inline_and_named_records_resolve_to_the_same_settings() {
     let body = format!(
         "providers: {{p: {{endpoint: https://provider.invalid/x}}}}\nmodels: {{m: {{id: m, provider: providers/p}}}}\npolicies: {{p: {{shell: allow}}}}\ntools: {{p: {{shell: text.md}}}}\nprofiles:\n  a: {{model: models/m, policy: policies/p, tool_descriptions: tools/p}}\n  b: {{model: {INLINE}, policy: {{shell: allow}}, tool_descriptions: {{shell: text.md}}}}\n"
@@ -108,8 +188,8 @@ fn inline_and_named_records_resolve_to_the_same_settings() {
     assert_eq!(a.profile.endpoint, b.profile.endpoint);
     assert_eq!(a.profile.policy, b.profile.policy);
     assert_eq!(
-        a.profile.tool_descriptions.shell,
-        b.profile.tool_descriptions.shell
+        a.profile.tool_descriptions.shells,
+        b.profile.tool_descriptions.shells
     );
     assert_eq!(a.profile.max_running_agents.0, 32);
     assert_eq!(a.profile.command_timeout_s.0, 60);
@@ -238,7 +318,7 @@ fn the_manual_uses_the_readers_complete_field_tables() {
 #[test]
 fn checking_aggregates_independent_failures_and_reads_unlisted_agents() {
     let body = format!(
-        "profiles:\n  a: {{model: {INLINE}, agents: [helper]}}\n  b: {{model: {{id: MODEL, provider: {{endpoint: https://provider.invalid/x}}}}}}\nhelper: {{model: {INLINE}, shell: ''}}\n"
+        "profiles:\n  a: {{model: {INLINE}, agents: [helper]}}\n  b: {{model: {{id: MODEL, provider: {{endpoint: https://provider.invalid/x}}}}}}\nhelper: {{model: {INLINE}, shells: {{bash: ''}}}}\n"
     );
     let tree = files(&[("/home/config.yaml", &body)]).unwrap();
     let error = crate::check::check(Path::new("/home/config.yaml"), &tree, |_| {
@@ -250,7 +330,7 @@ fn checking_aggregates_independent_failures_and_reads_unlisted_agents() {
     .unwrap();
     let report = error.report(false);
     assert!(
-        report.contains("model id") && report.contains("invalid shell"),
+        report.contains("model id") && report.contains("a shell's line is a command"),
         "{report}"
     );
 }
@@ -432,7 +512,7 @@ fn merged_policy_rules_precede_written_rules_so_the_later_match_wins() {
     );
     let tree = files(&[("/home/config.yaml", &source)]).unwrap();
     let cfg = parse(&tree, None).unwrap();
-    let rules = &cfg.profile.policy.shell;
+    let rules = cfg.profile.policy.rules("shell");
     assert_eq!(
         Rules::verdict(rules.decide("rm x")),
         &Verdict::Action(Action::Ask)

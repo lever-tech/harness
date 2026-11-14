@@ -10,12 +10,12 @@
 
 ## Design
 
-- Three tools: shell, mcp, agent. A reply is a program: its calls run in order, wired by `store` and `load`, and all are decided before any runs. Complete a wire before adding a tool, a parameter or a rule.
+- Three kinds of tool: a shell under each name a profile gives one, mcp, agent. A reply is a program: its calls run in order, wired by `store` and `load`, and all are decided before any runs. Complete a wire before adding a tool, a parameter or a rule.
 - Effects are ordinary calls, each one visible and decided on its own. No model-written script performs effects and lh embeds no interpreter: computing on data is one more call, a command fed by `load`. Nested dispatch, replay and long-lived cells are what code mode cost pi, Codex and opencode.
-- A mount is the one name for host data. Its mode says what the model may do; what the model cannot name it cannot reach. No per-file visibility flag.
+- A mount is the one name for host data: `mounts` the model reads too, `private_mounts` only the person sends from. What the model cannot name it cannot reach. No per-file visibility flag.
 - A thing is advertised when it describes itself, as a skill does with its front matter's `description`. What is advertised sits in the fixed prefix and a session keeps it.
-- The far side of `shell` may be remote and not UNIX, and holds none of the host's files. What lh already holds reaches the model without a process.
-- Before adding a mechanism, name the measured gain it buys (data kept out of context, definitions on demand, fewer round trips) and its cost. Deferred until a need is measured: writable mounts, named launchers, a directory as tar, calls as data.
+- The far side of a shell may be remote and not UNIX, and holds none of the host's files. What lh already holds reaches the model without a process.
+- Before adding a mechanism, name the measured gain it buys (data kept out of context, definitions on demand, fewer round trips) and its cost. Deferred until a need is measured: writable mounts, a directory as tar, calls as data.
 - Other harnesses' sources, when present: `~/.cache/harness-refs/{pi,opencode,codex,deepseek-harness}`.
 
 ## Interface

@@ -21,7 +21,6 @@ use crate::{
 };
 use agents::{Ask, Reply, Wait};
 use lh_core::{
-    argv::Argv,
     error::{Error, Fact, Result},
     grant::Grant,
     time::Moment,
@@ -91,14 +90,12 @@ pub struct Start<'a> {
 /// What a new session begins with.
 pub struct Birth {
     pub profile: String,
-    /// What its commands run through: a child's is its parent's. A session
-    /// nobody started finds its own.
-    pub shell: Option<Argv>,
     pub grant: Option<Arc<Grant>>,
     /// A new root's auto/attended flags; children inherit their parent grant.
     pub tree: Option<(bool, bool)>,
-    /// Where a session with no shell given finds its own: empty is the
-    /// home of whoever owns the sessions, none is where the owner runs.
+    /// Where the lines of its profile's shells are run: an agent's is
+    /// where its parent's were. Empty is the home of whoever owns the
+    /// sessions, none is where the owner runs.
     pub directory: Option<PathBuf>,
 }
 
@@ -500,7 +497,6 @@ impl<H: Host> Registry<H> {
 
         let birth = Birth {
             profile,
-            shell: None,
             grant: None,
             tree,
             directory,

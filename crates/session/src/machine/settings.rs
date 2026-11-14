@@ -2,7 +2,7 @@
 use super::{Config, Effect, Machine};
 use crate::record::Record;
 use lh_core::{
-    argv::Argv,
+    argv::Shell,
     error::{Error, Fact, Result},
     model::Effort,
     record::{Frame, Settings},
@@ -11,14 +11,15 @@ use lh_core::{
 
 /// `None` leaves a field alone; `Some(None)` clears a nullable field.
 /// Profiles and whole frames are resolved by the host, never loaded here.
-/// A shell is only ever replaced: the one a session began with is one it
-/// can be given again.
+/// So are the shells: `shell` names one and the words its profile's line
+/// is to be run with, and `shells` is all of them once the host ran it.
 #[derive(Clone, Default)]
 pub struct SettingsChange {
     pub name: Option<Option<String>>,
     pub profile: Option<String>,
     pub effort: Option<Option<Effort>>,
-    pub shell: Option<Argv>,
+    pub shell: Option<(String, Vec<String>)>,
+    pub shells: Option<Vec<Shell>>,
     pub frame: Option<Frame>,
     pub config: Option<Config>,
 }
@@ -27,6 +28,7 @@ impl SettingsChange {
     fn idle_only(&self) -> bool {
         self.profile.is_some()
             || self.shell.is_some()
+            || self.shells.is_some()
             || self.frame.is_some()
             || self.config.is_some()
     }
@@ -58,8 +60,8 @@ impl SettingsChange {
             settings.effort = effort;
         }
 
-        if let Some(shell) = &self.shell {
-            settings.shell = Some(shell.clone());
+        if let Some(shells) = &self.shells {
+            settings.shells = Some(shells.clone());
         }
     }
 }
@@ -107,9 +109,15 @@ impl Machine {
             name: None,
             profile: self.config.grant.own().profile.clone(),
             effort: None,
-            shell: None,
+            shells: None,
         });
         change.apply(&mut settings);
+
+        // A shell is asked for by name: what it runs through is the host's
+        // to find, before the change comes here.
+        if change.shell.is_some() && change.shells.is_none() {
+            return Err(Error::new("InvalidSettings"));
+        }
 
         if !settings.valid() {
             return Err(Error::new("InvalidSettings"));
@@ -171,6 +179,20 @@ impl Machine {
 
         self.write_settings(SettingsChange {
             frame: Some(frame),
+            ..SettingsChange::default()
+        })
+    }
+
+    /// Makes `shells` the ones in force, as a line of the log, unless they
+    /// are. The owner read the profile again: it may have a shell the
+    /// session lacks, and lack one the session has.
+    pub fn reshell(&mut self, shells: Vec<Shell>) -> Result<()> {
+        if self.state.shells() == shells {
+            return Ok(());
+        }
+
+        self.write_settings(SettingsChange {
+            shells: Some(shells),
             ..SettingsChange::default()
         })
     }

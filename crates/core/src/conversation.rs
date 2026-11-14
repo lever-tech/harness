@@ -1,6 +1,7 @@
 //! The conversation: messages, the shell calls in them, and their results, in
 //! an order the transcript checks.
 use crate::{
+    argv::{Argv, Shell},
     error::{Error, Result},
     json,
     media::{self, Kind, Media},
@@ -81,36 +82,21 @@ impl Call {
         }
         Ok(())
     }
-    /// The arguments of a call to one of the tools offered, or why it
-    /// cannot run, in words for the model. `view` is a shell argument only
-    /// where the model was offered it; `mcp` and `agent` say whether those
-    /// tools were offered.
-    pub fn tool(&self, view: bool, mcp: bool, agent: bool) -> std::result::Result<Tool, String> {
+    /// The arguments of a call, or why it cannot run, in words for the
+    /// model. A tool that is neither `mcp` nor `agent` is a shell, whatever
+    /// its name: whether the name is one the model was offered is the
+    /// frame's to say (`Frame::unknown`). `view` is a shell argument only
+    /// where the model was offered it.
+    pub fn tool(&self, view: bool) -> std::result::Result<Tool, String> {
         match self.function.name.as_str() {
-            "mcp" if mcp => self.mcp().map(Tool::Mcp),
-            "agent" if agent => self.agent().map(Tool::Agent),
-            "shell" => self.arguments(view).map(Tool::Shell),
-            name => {
-                let offered = [("mcp", mcp), ("agent", agent)];
-                let others: Vec<_> = (offered.iter())
-                    .filter(|(_, o)| *o)
-                    .map(|(n, _)| *n)
-                    .collect();
-                Err(match others.as_slice() {
-                    [] => format!("unknown tool {name:?}; the only tool is shell"),
-                    [other] => format!("unknown tool {name:?}; the tools are shell and {other}"),
-                    _ => format!("unknown tool {name:?}; the tools are shell, mcp and agent"),
-                })
-            }
+            "mcp" => self.mcp().map(Tool::Mcp),
+            "agent" => self.agent().map(Tool::Agent),
+            _ => self.arguments(view).map(Tool::Shell),
         }
     }
     /// The shell arguments, or why the call cannot run, in words for the
     /// model. `view` is an argument only where the model was offered it.
     pub(crate) fn arguments(&self, view: bool) -> std::result::Result<Arguments, String> {
-        let name = &self.function.name;
-        if name != "shell" {
-            return Err(format!("unknown tool {name:?}; the only tool is shell"));
-        }
         let mut fields = self.fields(&ARGUMENTS[..ARGUMENTS.len() - usize::from(!view)])?;
         // Null is the same as leaving an argument out.
         let mut take = |name| fields.remove(name).filter(|value| !value.is_null());
@@ -196,7 +182,7 @@ impl Call {
             return Err("load and arguments do not go together: load holds the arguments".into());
         }
         if load.is_some() && tool.is_none() {
-            return Err("load holds a tool's arguments here: give tool too. To read a stored output, give shell only load".into());
+            return Err("load holds a tool's arguments here: give tool too. To read a stored output, give load alone to a tool that takes command".into());
         }
         Ok(McpArguments {
             server,
@@ -432,6 +418,11 @@ fn load(value: Option<Value>) -> std::result::Result<Option<String>, String> {
 /// A child's name: 1 to 64 of A-Z a-z 0-9 _ -, a directory's name.
 pub fn child_named(name: &str) -> bool {
     server_named(name)
+}
+/// A shell's name, which is its tool's: 1 to 64 of A-Z a-z 0-9 _ -, and
+/// neither of the two tools lh has under any profile.
+pub fn shell_named(name: &str) -> bool {
+    server_named(name) && !["mcp", "agent"].contains(&name)
 }
 /// An MCP server's name in the config: 1 to 64 of A-Z a-z 0-9 _ -.
 pub fn server_named(name: &str) -> bool {

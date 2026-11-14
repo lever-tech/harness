@@ -7,6 +7,7 @@ use lh_core::{
 };
 use lh_yaml::{Limits, Value};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// The built-in prompts, each of which a field may replace: unset, the one
 /// built in applies, so a new version's prompts reach every config that
@@ -24,11 +25,12 @@ pub struct Prompts {
     /// The system message.
     pub instructions: String,
     pub compact: String,
-    /// The tools' own descriptions.
-    pub shell: String,
+    /// The tools' own descriptions: a shell's by its name, and the
+    /// built-in one for a shell that is not here.
+    pub shells: BTreeMap<String, String>,
     pub mcp: String,
     pub agent: String,
-    /// What the shell tool's description adds of the mounts: their names and
+    /// What the first shell's description adds of the mounts: their names and
     /// each skill's file and description, read with the rest; empty without
     /// mounts.
     pub mounts: String,
@@ -37,14 +39,16 @@ impl Prompts {
     /// Refuse a prompt too long or holding NUL, and a compaction that asks
     /// for nothing or does not say how to go on.
     pub fn check(&self) -> Result<()> {
-        for (field, text) in [
+        let own = [
             ("rules", &self.instructions),
             ("compact", &self.compact),
-            ("shell", &self.shell),
             ("mcp", &self.mcp),
             ("agent", &self.agent),
             ("mounts", &self.mounts),
-        ] {
+        ];
+        let shells = self.shells.values().map(|text| ("tool_descriptions", text));
+
+        for (field, text) in own.into_iter().chain(shells) {
             if text.len() > PROMPT_LIMIT || text.contains('\0') {
                 return Err(Error::new("InvalidPrompt").field(field));
             }
@@ -60,7 +64,7 @@ impl Prompts {
 pub const SKILL_HEAD: usize = 8 * 1024;
 /// Characters of a skill's description, as Agent Skills bounds it.
 const DESCRIPTION_LIMIT: usize = 1024;
-/// Bytes of what the mounts add to the shell tool's description: past it,
+/// Bytes of what the mounts add to the first shell's description: past it,
 /// the configuration is refused rather than any skill left out.
 pub const MOUNTED_LIMIT: usize = 64 * 1024;
 
@@ -114,7 +118,7 @@ pub fn description(head: &[u8]) -> Result<Option<String>> {
     Ok(Some(line))
 }
 
-/// What the mounts add to the shell tool's description: their names, then
+/// What the mounts add to the first shell's description: their names, then
 /// each skill's `SKILL.md`, as `load` spells it, and its description. Empty
 /// without mounts.
 pub fn mounted(names: &[&str], skills: &[(String, String)]) -> Result<String> {

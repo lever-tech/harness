@@ -509,13 +509,19 @@ impl Transcript {
         Ok(())
     }
 }
-/// The shell tool: `text`, then `mounted`, what `load` reads under the
+/// The shell tool `name`: `text`, then `mounted`, what `load` reads under the
 /// mounts, then what the user sees of each call and how many calls run in
 /// one reply.
 /// `timeout` is the default time limit, in seconds, that a call's own
 /// `timeout` overrides. `view` is offered only with `media`, the types the
 /// model takes, and names only those.
-pub fn shell_schema(text: &str, timeout: u32, media: &[Kind], mounted: &str) -> Value {
+pub fn shell_schema(
+    name: &str,
+    text: &str,
+    timeout: u32,
+    media: &[Kind],
+    mounted: &str,
+) -> Value {
     let seen = format!(
         "The user sees each command and how it ended, not its output. \
          At most {CALL_LIMIT} calls per reply."
@@ -549,33 +555,39 @@ pub fn shell_schema(text: &str, timeout: u32, media: &[Kind], mounted: &str) -> 
         }
         properties["view"] = json!({"type":"boolean","description":view});
     }
-    json!({"name":"shell","description":description,"parameters":{
+    json!({"name":name,"description":description,"parameters":{
         "type":"object","properties":properties,"required":[],"additionalProperties":false
     }})
 }
-/// The tools a request carries, with the shell tool's description naming
-/// the session's shell so the model knows where its commands run.
-pub fn placed(tools: &[Value], shell: &crate::argv::Argv) -> Vec<Value> {
+/// The tools a request carries, with each shell's description naming what
+/// its commands run through now, so the model knows where they run.
+pub fn placed(tools: &[Value], shells: &[Shell]) -> Vec<Value> {
     let mut tools = tools.to_vec();
+
     for tool in &mut tools {
-        if tool["name"] == "shell"
+        let shell = shells.iter().find(|shell| tool["name"] == *shell.name);
+
+        if let Some(shell) = shell
             && let Some(Value::String(text)) = tool.get_mut("description")
         {
-            *text += &format!(" Commands run as the last argument of `{}`.", shell.line());
+            let line = shell.launcher.line();
+            *text += &format!(" Commands run as the last argument of `{line}`.");
         }
     }
+
     tools
 }
-/// What the conversation says when the person changed the session's shell
-/// since the model last worked. The tool's description names only the one
-/// in force, and what the model made through the other is still where
-/// that one ran. Without this line no run of eight began in the right
-/// place and three of five left a file in the wrong one; with it five of
-/// ten began right, one left a file, and a task took 2.5 requests for 4.1
-/// (measured, X100).
-pub fn moved(before: &crate::argv::Argv, after: &crate::argv::Argv) -> String {
+/// What the conversation says when the person changed what the shell
+/// `name` runs through since the model last worked. The tool's description
+/// names only what is in force, and what the model made through the other
+/// is still where that one ran. Without this line no run of eight began in
+/// the right place and three of five left a file in the wrong one; with it
+/// five of ten began right, one left a file, and a task took 2.5 requests
+/// for 4.1 (measured, X100, when a session had one shell and the line
+/// began "the session's shell changed").
+pub fn moved(name: &str, before: &Argv, after: &Argv) -> String {
     format!(
-        "[the session's shell changed: commands ran as the last argument of `{}` until now, \
+        "[the tool `{name}` changed: commands ran as the last argument of `{}` until now, \
          and run as the last argument of `{}` from now on]",
         before.line(),
         after.line()
@@ -619,7 +631,8 @@ pub fn mcp_schema(text: &str, servers: &[&str], timeout: u32) -> Value {
 }
 /// The `agent` tool: `text`, then the `profiles` a child may run with and
 /// how many sessions of its whole tree may be in a turn at once, `cap`.
-pub fn agent_schema(text: &str, profiles: &[String], cap: u32) -> Value {
+/// `shell` is the tool whose `load` it reads as: the profile's first.
+pub fn agent_schema(text: &str, profiles: &[String], cap: u32, shell: &str) -> Value {
     let profiles = match profiles {
         [] => "No profiles available.".into(),
         profiles => format!(
@@ -632,7 +645,7 @@ pub fn agent_schema(text: &str, profiles: &[String], cap: u32) -> Value {
         "name":{"type":"string","maxLength":64,"description":"Child name: a new one starts a child, a known one gets the message."},
         "profile":{"type":"string","description":"Profile for a new child."},
         "prompt":{"type":"string","description":"Message to the child, complete enough to need no questions."},
-        "load":{"type":"string","description":"Appended to the prompt; as shell's `load`."},
+        "load":{"type":"string","description":format!("Appended to the prompt; as {shell}'s `load`.")},
         "wait":{"type":"array","items":{"type":"string"},"description":"Children to wait for, [] for all."},
         "stop":{"type":"boolean","description":"Stop the child's current turn."},
     });

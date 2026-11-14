@@ -17,7 +17,7 @@ use std::{
     thread::JoinHandle,
 };
 
-/// Where a new session's shell is looked for.
+/// Where the lines of a new session's shells run.
 fn place(directory: Option<&Path>) -> Result<PathBuf> {
     match directory {
         // Nobody said: a session made inside the owner's own process.
@@ -145,18 +145,21 @@ impl RegistryHost for Host {
                 config.set_effort(effort)?;
             }
         }
-        config.shell = match &saved {
-            Some(state) => state.shell().cloned(),
-            None => Some(match start.birth.and_then(|birth| birth.shell.clone()) {
-                Some(shell) => shell,
-                None => {
-                    let directory = start.birth.and_then(|birth| birth.directory.as_deref());
-
-                    lh_host::config::shell(&config, &place(directory)?, &self.clock)?
-                }
-            }),
+        // A line prints what a shell runs through once: a session read
+        // back keeps what it has, and asks only the lines of shells the
+        // profile has got since.
+        let directory = match &saved {
+            Some(state) => state.directory().map(PathBuf::from),
+            None => Some(place(
+                start.birth.and_then(|birth| birth.directory.as_deref()),
+            )?),
         };
-        let (mut opening, mut machine) = open::configured(&config, &self.clock)?;
+        let directory = directory.ok_or(Error::new("InvalidSession"))?;
+        let kept = saved.as_ref().map(State::shells).unwrap_or_default();
+        let shells = lh_host::config::shells(&config, kept, &directory, &self.clock)?;
+
+        let place = (shells.clone(), directory);
+        let (mut opening, mut machine) = open::configured(&config, place, &self.clock);
         if let Some((auto, attended)) = start.birth.and_then(|birth| birth.tree) {
             machine.grant.tree.auto = auto;
             machine.grant.tree.attended = attended;
@@ -198,8 +201,9 @@ impl RegistryHost for Host {
                     Record::Frame(frame) => Some(frame),
                     _ => None,
                 });
+                let profile = frame.map(|frame| (frame, shells));
 
-                Actor::resume(log, records, machine, frame, workers, now)?
+                Actor::resume(log, records, machine, profile, workers, now)?
             }
             None => Actor::create(start.dir, &opening, machine, workers)?,
         };

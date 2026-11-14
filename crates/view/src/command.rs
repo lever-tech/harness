@@ -256,9 +256,9 @@ pub static COMMANDS: &[Command] = &[
     ),
     named(
         "shell",
-        "change what commands run through: the directory, the host",
+        "change what a shell's commands run through: the directory, the host",
         Action::Shell,
-        Argument::None,
+        Argument::Text,
         &[],
     ),
     named(

@@ -2,17 +2,17 @@
 //! rewritten. A record's place in the log is its address, and every other
 //! fact about a session is derived from the records before it.
 use lh_core::{
-    argv::Argv,
+    argv::Shell,
     conversation::Message,
     grant::Grant,
     record::{Attempt, Dispatch, Failure, Frame, InputOrigin, PolicyRecord, Settings},
     status::Timing,
 };
 use serde::{Deserialize, Serialize};
-use std::fmt;
+use std::{fmt, path::PathBuf};
 
 /// The log format. A change bumps it; there are no converters.
-pub const VERSION: u32 = 24;
+pub const VERSION: u32 = 25;
 
 /// A record's ordinal in its log. The `session` record is 0.
 pub type Seq = u64;
@@ -121,8 +121,13 @@ impl fmt::Debug for Record {
 #[serde(deny_unknown_fields)]
 pub struct Header {
     pub version: u32,
-    /// What commands run through, until a `settings` record names another.
-    pub shell: Argv,
+    /// The shells, in the profile's order, until a `settings` record
+    /// names others.
+    pub shells: Vec<Shell>,
+    /// Where on the owner's machine the profile's lines printed them, and
+    /// print whatever comes later: a shell the person sets anew, the
+    /// shells of an agent the session starts.
+    pub directory: PathBuf,
     pub created_ms: u64,
 }
 

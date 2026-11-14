@@ -45,7 +45,7 @@ fn the_arguments_are_the_command_and_an_optional_timeout() {
     // A caption a recorded schema asks for is taken, and never offered.
     let caption = args(r#"{"command":"ls","description":"list"}"#).unwrap();
     assert_eq!(caption.0.as_deref(), Some("ls"));
-    let schema = shell_schema(SHELL, 60, &[], "");
+    let schema = shell_schema("shell", SHELL, 60, &[], "");
     let parameters = &schema["parameters"];
     assert_eq!(parameters["required"], json!([]));
     assert!(parameters["properties"].get("description").is_none());
@@ -153,7 +153,7 @@ fn view_is_an_argument_only_where_it_was_offered() {
         assert_eq!(args(arguments, view).unwrap_err(), error, "{arguments}");
     }
     let view =
-        |kinds| shell_schema(SHELL, 60, kinds, "")["parameters"]["properties"]["view"].to_string();
+        |kinds| shell_schema("shell", SHELL, 60, kinds, "")["parameters"]["properties"]["view"].to_string();
     let jpeg = view(&[Kind::Jpeg, Kind::Webp]);
     assert!(jpeg.contains("stdout is one JPEG or WebP file for you to see, e.g. `cat chart.jpg`"));
     assert!(jpeg.contains("`magick photo.heic jpg:-`"));
@@ -161,12 +161,12 @@ fn view_is_an_argument_only_where_it_was_offered() {
     let pdf = view(&[Kind::Pdf, Kind::Png]);
     assert!(pdf.contains("stdout is one PDF or PNG file for you to see, e.g. `cat chart.png`"));
     assert!(pdf.contains("pages") && pdf.contains("pixels"));
-    let text = shell_schema(SHELL, 60, &[], "").to_string();
+    let text = shell_schema("shell", SHELL, 60, &[], "").to_string();
     assert!(!text.contains("view") && !text.contains("PNG"), "{text}");
 }
 #[test]
 fn an_agent_call_sends_waits_or_stops() {
-    let agent = |arguments: &str| match call("agent", arguments).tool(false, false, true) {
+    let agent = |arguments: &str| match call("agent", arguments).tool(false) {
         Ok(Tool::Agent(args)) => Ok((args.action.clone(), agent_text(&args.action))),
         Ok(_) => panic!("not agent"),
         Err(why) => Err(why),
@@ -220,7 +220,7 @@ fn an_agent_call_sends_waits_or_stops() {
             "{arguments}"
         );
     }
-    let schema = agent_schema("Start.", &["cheap".into(), "strong".into()], 4);
+    let schema = agent_schema("Start.", &["cheap".into(), "strong".into()], 4, "bash");
     let text = "Start. Profiles: cheap, strong. At most 4 run at once.";
     assert_eq!(schema["description"], text);
     assert_eq!(schema["parameters"]["properties"]["timeout"]["minimum"], 0);
@@ -228,8 +228,8 @@ fn an_agent_call_sends_waits_or_stops() {
 }
 #[test]
 fn an_mcp_call_lists_describes_or_calls() {
-    let tool = |name: &str, arguments: &str, mcp| call(name, arguments).tool(false, mcp, false);
-    let mcp = |arguments: &str| match tool("mcp", arguments, true) {
+    let tool = |name: &str, arguments: &str| call(name, arguments).tool(false);
+    let mcp = |arguments: &str| match tool("mcp", arguments) {
         Ok(Tool::Mcp(args)) => Ok(mcp_line(
             &args.server,
             args.tool.as_deref(),
@@ -258,7 +258,7 @@ fn an_mcp_call_lists_describes_or_calls() {
             {"server":"git","tool":7} => tool must be a tool's name, not 7
             {"server":"git","tool":"t","arguments":[]} => arguments must be an object, {} for none, not an array
             {"server":"git","arguments":{}} => arguments need a tool to call: give tool too
-            {"server":"git","load":"a"} => load holds a tool's arguments here: give tool too. To read a stored output, give shell only load
+            {"server":"git","load":"a"} => load holds a tool's arguments here: give tool too. To read a stored output, give load alone to a tool that takes command
             {"server":"git","tool":"t","arguments":{},"load":"a"} => load and arguments do not go together: load holds the arguments
             {"server":"git","command":"ls"} => unknown argument "command"; the arguments are ["server", "tool", "arguments", "load", "timeout", "store"]
             {"server":"git","timeout":0} => timeout must be a whole number from 1 to 1800, not 0
@@ -266,14 +266,10 @@ fn an_mcp_call_lists_describes_or_calls() {
     ) {
         assert_eq!(mcp(arguments), Err(why.into()), "{arguments}");
     }
-    // Where `mcp` was not offered, it is an unknown tool.
-    let unknown = tool("mcp", r#"{"server":"git"}"#, false).unwrap_err();
-    assert_eq!(unknown, r#"unknown tool "mcp"; the only tool is shell"#);
-    let unknown = tool("web", "{}", true).unwrap_err();
-    assert_eq!(
-        unknown,
-        r#"unknown tool "web"; the tools are shell and mcp"#
-    );
+    // A tool of any other name is a shell: which names there are is the
+    // frame's to say.
+    assert!(matches!(tool("bash", r#"{"command":"ls"}"#), Ok(Tool::Shell(_))));
+    assert_eq!(tool("web", "{}").unwrap_err(), "give command or load");
     // Its schema names the servers, or says there is none: see
     // the_tool_texts_are_the_built_in_bytes for its description.
     let schema = mcp_schema(MCP, &["git", "files"], 60);
@@ -297,7 +293,7 @@ fn the_tool_texts_are_the_built_in_bytes() {
             terminal, and stdin is empty unless `load` is set: avoid prompts and \
             pagers. Long output is cut in the middle; the result names what to \
             `load` for all of it.";
-    let literal = shell_schema(SHELL, 60, &[], "");
+    let literal = shell_schema("shell", SHELL, 60, &[], "");
     let seen = " The user sees each command and how it ended, not its output. \
             At most 16 calls per reply.";
     assert_eq!(literal["description"], format!("{RULES}{seen}"));
@@ -364,24 +360,33 @@ fn incremental_transcript_requires_ordered_results_and_globally_unique_ids() {
 }
 
 #[test]
-fn the_shell_tool_names_the_sessions_shell_and_no_other_tool_changes() {
+fn each_shell_names_what_it_runs_through_and_no_other_tool_changes() {
     let shell: crate::argv::Argv = vec!["env".into(), "-C".into(), "/srv/a b".into()]
         .try_into()
         .unwrap();
-    let other = json!({"name": "mcp", "description": "servers"});
-    let tools = placed(&[shell_schema(SHELL, 60, &[], ""), other.clone()], &shell);
-    let text = tools[0]["description"].as_str().unwrap();
-    assert!(text.ends_with(" Commands run as the last argument of `env -C '/srv/a b'`."));
-    assert_eq!(tools[1], other);
-    // The same words say that it changed, as they were measured.
     let after: crate::argv::Argv = vec!["sh".into(), "-c".into()].try_into().unwrap();
+    let other = json!({"name": "mcp", "description": "servers"});
+    let shells = [("bash", shell.clone()), ("db", after.clone())].map(|(name, launcher)| Shell {
+        name: name.into(),
+        launcher,
+    });
+    let schema = |name| shell_schema(name, SHELL, 60, &[], "");
+    let offered = [schema("bash"), other.clone(), schema("db"), schema("gone")];
+    let tools = placed(&offered, &shells);
+    let ends = |tool: &Value, text: &str| tool["description"].as_str().unwrap().ends_with(text);
+
+    // Each shell says what it runs through, and nothing else says anything.
+    assert!(ends(&tools[0], " Commands run as the last argument of `env -C '/srv/a b'`."));
+    assert!(ends(&tools[2], " Commands run as the last argument of `sh -c`."));
+    assert_eq!((&tools[1], &tools[3]), (&other, &offered[3]));
+    // The same words say that it changed.
     assert_eq!(
-        moved(&shell, &after),
-        "[the session's shell changed: commands ran as the last argument of \
+        moved("bash", &shell, &after),
+        "[the tool `bash` changed: commands ran as the last argument of \
          `env -C '/srv/a b'` until now, and run as the last argument of `sh -c` from now on]"
     );
     // Mounts stand in a paragraph of their own, before the facts.
-    let mounted = shell_schema("Run.", 60, &[], "Mounted: a.\n- a/x/SKILL.md: X.\n");
+    let mounted = shell_schema("shell", "Run.", 60, &[], "Mounted: a.\n- a/x/SKILL.md: X.\n");
     let text = mounted["description"].as_str().unwrap();
     assert!(text.starts_with("Run.\n\nMounted: a.\n- a/x/SKILL.md: X.\n\nThe user sees"));
 }

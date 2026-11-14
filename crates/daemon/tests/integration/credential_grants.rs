@@ -31,14 +31,12 @@ fn profile_grant_precedes_the_first_credential_or_remote_effect() {
             ),
         );
         let mut config = Config::load(&path, None).unwrap();
-        config.shell =
-            Some(lh_core::argv::Argv::try_from(vec!["/bin/sh".into(), "-c".into()]).unwrap());
         config.variables = Arc::new(Variables::new(vec![(
             "XDG_STATE_HOME".into(),
             root.path().join("state").into_os_string(),
         )]));
         let clock = Clock::test(None);
-        let (opening, machine) = open::configured(&config, &clock).unwrap();
+        let (opening, machine) = open::configured(&config, super::common::here(), &clock);
         let host = Host::new(config, root.path(), clock);
         assert!(!root.path().join("state").exists());
         let (mut actor, mailbox) = Actor::create(

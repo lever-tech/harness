@@ -3,15 +3,14 @@ use lh_core::{
     argv::Argv,
     conversation::{Call, Message, Role},
     error::{Error, Result},
-    record::Frame,
 };
 use lh_daemon::{
-    actor::{Actor, Handle, Mail, Taken, Workers},
+    actor::{Actor, Handle, Mail, Remade, Taken, Workers},
     log::Log,
 };
 use lh_session::{
     fold::State,
-    machine::{Config, Delta, Exchange, Input, Job, Request, settings::SettingsChange},
+    machine::{Delta, Exchange, Input, Job, Request, settings::SettingsChange},
     protocol::{Event, Mirror, Want},
     record::Record,
 };
@@ -101,6 +100,7 @@ enum Asked {
     },
     Kill(String),
     Remake(String),
+    Launch(String),
     Adopt(bool),
 }
 
@@ -165,7 +165,7 @@ impl Workers for Notes {
 
     /// A profile is its name as the model, but for `nosuch`, which there
     /// is not, and `broken`, whose frame no session can take.
-    fn remake(&mut self, profile: &str, state: &State) -> Result<(Frame, Config)> {
+    fn remake(&mut self, profile: &str, state: &State) -> Result<Remade> {
         self.asked.push(Asked::Remake(profile.into()));
 
         if profile == "nosuch" {
@@ -181,7 +181,18 @@ impl Workers for Notes {
         let mut config = config();
         config.grant.layers[0].profile = profile.into();
 
-        Ok((frame, config))
+        Ok(Remade {
+            frame,
+            config,
+            shells: state.shells().to_vec(),
+        })
+    }
+
+    /// A shell's line prints the words it is run with.
+    fn launch(&mut self, name: &str, words: &[String], _: &State) -> Result<Argv> {
+        self.asked.push(Asked::Launch(name.into()));
+
+        Argv::try_from(words.to_vec())
     }
 
     fn adopt(&mut self, taken: bool) {
@@ -631,7 +642,26 @@ fn a_profile_is_read_by_the_workers_and_taken_up_only_once_the_session_has_it() 
             taken: taken.clone().into(),
         }
     };
+    let shell = |key, name: &str, words: &[&str]| {
+        let words = words.iter().map(|word| (*word).to_owned()).collect();
+        let change = SettingsChange {
+            shell: Some((name.into(), words)),
+            ..SettingsChange::default()
+        };
+        let input = Input::Settings {
+            client: CLIENT.into(),
+            key,
+            change: Box::new(change),
+        };
+
+        Mail::Submit {
+            input,
+            load: Vec::new(),
+            taken: taken.clone().into(),
+        }
+    };
     let asked = |actor: &mut Actor<Notes>| std::mem::take(&mut actor.workers().asked);
+    let lines_of = |dir: &Dir| lines(&dir.log());
 
     // Whoever sent a change hears what came of it.
     let refused = |events: &Receiver<Taken>| events.try_recv().unwrap().err();
@@ -646,7 +676,8 @@ fn a_profile_is_read_by_the_workers_and_taken_up_only_once_the_session_has_it() 
 
     // What the workers cannot read is refused in their words.
     actor.deliver(profile(3, "nosuch"), now(2_000));
-    assert_eq!(asked(&mut actor), [Asked::Remake("nosuch".into())]);
+    let nosuch = [Asked::Remake("nosuch".into()), Asked::Adopt(false)];
+    assert_eq!(asked(&mut actor), nosuch);
     assert_eq!(refused(&events).as_deref(), Some("UnknownProfile"));
 
     // What the session does not take, the workers do not take up.
@@ -672,8 +703,31 @@ fn a_profile_is_read_by_the_workers_and_taken_up_only_once_the_session_has_it() 
         "other"
     );
 
+    // A shell is named with the words for its line: what the line prints
+    // is the workers' to say, and the session takes it.
+    let launched = |name: &str, taken| [Asked::Launch(name.into()), Asked::Adopt(taken)];
+
+    actor.deliver(shell(6, "shell", &["env", "-C", "/srv"]), now(2_300));
+    assert_eq!(asked(&mut actor), launched("shell", true));
+    assert_eq!(refused(&events), None);
+
+    let shells = actor.machine().state().shells();
+    let lines: Vec<_> = shells.iter().map(|shell| shell.launcher.line()).collect();
+    assert_eq!(lines, ["env -C /srv"]);
+
+    // A line that fails changes nothing, nor does a shell the session lacks.
+    let end = lines_of(&dir);
+    actor.deliver(shell(7, "shell", &[]), now(2_400));
+    assert_eq!(asked(&mut actor), launched("shell", false));
+    assert_eq!(refused(&events).as_deref(), Some("InvalidArgv"));
+
+    actor.deliver(shell(8, "db", &["psql"]), now(2_500));
+    assert_eq!(asked(&mut actor), launched("db", false));
+    assert_eq!(refused(&events).as_deref(), Some("UnknownShell"));
+    assert_eq!(lines_of(&dir), end);
+
     // The next request is the new profile's.
-    actor.deliver(prompt(6, "again"), now(3_000));
+    actor.deliver(prompt(9, "again"), now(3_000));
     assert!(matches!(
         asked(&mut actor)[..],
         [Asked::Request { id: 2, .. }]

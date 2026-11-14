@@ -57,14 +57,16 @@ fn check_prints_separate_ordinary_errors_then_summary() {
     );
 }
 
-const DEFAULTS: &str = r#"shell: "printf '%s\\n' env -C \"$PWD\" bash -c"  # default
-compact_reserve: 32000  # default
+const DEFAULTS: &str = r#"compact_reserve: 32000  # default
 compaction: {"keep_user_tokens":0,"mask_outputs":false,"summary_model":null,"tail_tokens":20000}  # default
 command_output_bytes: 32768  # default
 command_timeout_s: 60  # default
 max_running_agents: 32  # default
 retry_budget_s: 300  # default
 "#;
+
+/// The one shell of a profile that names none, as `show` prints it.
+const SHELLS: &str = r#"shells: {"shell": "eval \"cd ${1:-.}\" >/dev/null && printf '%s\\n' env -C \"$PWD\" bash -c"}  # default"#;
 
 #[test]
 fn show_reads_only_reachable_profiles_and_shows_absence_home_paths_and_defaults() {
@@ -104,7 +106,7 @@ agents: ["crew/worker"]  # crew/config.yaml:3
     assert_eq!(
         text(&shown),
         format!(
-            "{expected}{DEFAULTS}# servers/slack: absent\npolicy: {{\"agent\": \"allow\"}}  # default\n"
+            "{expected}{DEFAULTS}# servers/slack: absent\n{SHELLS}\npolicy: {{\"agent\": \"allow\"}}  # default\n"
         )
     );
 }
@@ -137,7 +139,7 @@ fn one_record_reports_every_unknown_field_with_its_position() {
         error(&shown),
         concat!(
             "lh: InvalidConfig: unknown field `first` at line 3, column 5; unknown field `second` at line 4, column 5; allowed fields: ",
-            "model, effort, rules, compact, tool_descriptions, mcp, agents, policy, shell, mounts, private_mounts, compact_threshold, compact_reserve, compaction, command_output_bytes, command_timeout_s, max_running_agents, retry_budget_s\n",
+            "model, effort, rules, compact, tool_descriptions, mcp, agents, policy, shells, mounts, private_mounts, compact_threshold, compact_reserve, compaction, command_output_bytes, command_timeout_s, max_running_agents, retry_budget_s\n",
             "  path: ~/config.yaml\n  line: 3, column 5\n"
         )
     );

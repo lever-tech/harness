@@ -16,6 +16,7 @@ fn start(session: &mut Session, command: &str) {
             grant,
             request: ToolRequest::Shell(ShellCall {
                 tool_call_id: "c".into(),
+                name: "shell".into(),
                 command: Some(command.into()),
                 shell: Argv::read("/bin/sh\n-c").unwrap(),
                 timeout: 1,

@@ -125,7 +125,8 @@ fn a_new_session_records_the_shell_its_command_printed_where_lh_runs() {
     let args = turn("settings/config", "./session", "inspect the launcher");
     lh_testkit::succeeded(&crate::command::output(lh(dir).args(args)));
     let log = log(dir);
-    let program = log[0]["shell"][0].as_str().unwrap().to_owned();
+    let program = log[0]["shells"][0]["launcher"][0].as_str().unwrap();
+    let program = program.to_owned();
     assert!(Path::new(&program).ends_with("bin/launcher"), "{program}");
     assert_eq!(
         fs::canonicalize(&program).unwrap(),
@@ -133,8 +134,14 @@ fn a_new_session_records_the_shell_its_command_printed_where_lh_runs() {
     );
     shell[0] = json!(program);
     assert_eq!(log[0]["version"], lh_session::record::VERSION);
-    assert_eq!(log[0]["shell"], shell);
-    assert!(log[0].get("cwd").is_none(), "a session names no directory");
+    assert_eq!(
+        log[0]["shells"],
+        json!([{"name": "shell", "launcher": shell}])
+    );
+
+    // Where the line ran is kept, for the lines that run later.
+    let ran = fs::canonicalize(log[0]["directory"].as_str().unwrap()).unwrap();
+    assert_eq!(ran, fs::canonicalize(dir).unwrap());
     assert!(log[0]["created_ms"].is_u64());
     let expected = probed("printed", "literal; $HOME");
     assert_eq!(read(dir, "session/tool-0.bin"), expected.as_bytes());
@@ -146,8 +153,8 @@ fn a_new_session_records_the_shell_its_command_printed_where_lh_runs() {
     assert_prefix_stable("chat_completions", &requests);
 }
 
-/// Config and profile changes never replace a session's saved shell; an
-/// idle edit of the session's own header does, from the next turn.
+/// A change of a shell's line in the config never replaces what a session's
+/// shell runs through: the line printed that once.
 #[test]
 fn a_saved_shell_controls_dash_validation_after_config_changes() {
     for allowed in [false, true] {
@@ -162,11 +169,11 @@ fn a_saved_shell_controls_dash_validation_after_config_changes() {
         lh_testkit::succeeded(&run(dir, "create"));
         let before = read(dir, "session/conversation.jsonl");
         let mut config = config_of(dir);
-        config["profiles"]["fixture"]["shell"] = lh_testkit::shell(&changed);
+        config["profiles"]["fixture"]["shells"]["shell"] = lh_testkit::shell(&changed);
         write(&dir.join("config"), config);
         lh_testkit::succeeded(&run(dir, "dash after config edit"));
         assert!(read(dir, "session/conversation.jsonl").starts_with(&before));
-        assert_eq!(log(dir)[0]["shell"], saved);
+        assert_eq!(log(dir)[0]["shells"][0]["launcher"], saved);
         let requests = peer.stop();
         assert_eq!(requests.len(), 4);
         let result = tool_result(&requests[3], "dash");
@@ -178,6 +185,59 @@ fn a_saved_shell_controls_dash_validation_after_config_changes() {
         }
         assert_prefix_stable("chat_completions", &requests);
     }
+}
+
+/// A profile names its shells: each is a tool that runs through its own
+/// launcher, what one stored the other reads, and no tool is `shell`.
+#[test]
+fn named_shells_run_through_their_own_launchers_and_share_what_is_stored() {
+    let script = "printf 'two|%s|' \"$1\"; cat";
+    let two = lh_testkit::shell(&json!(["/bin/sh", "-c", script, "two"]));
+    let calls = json!([
+        tool_call(
+            0,
+            "save",
+            "one",
+            json!({"command": "printf stored", "store": "out"})
+        ),
+        tool_call(1, "fed", "two", json!({"command": "probe", "load": "out"})),
+        tool_call(2, "read", "two", json!({"load": "out"})),
+        tool_call(3, "none", "shell", json!({"command": "true"})),
+        tool_call(4, "denied", "two", json!({"command": "printf stored"})),
+    ]);
+    let replies = vec![response(&chat(Some(calls))), response(&chat(None))];
+    let (tmp, peer) = fixture(
+        replies,
+        json!({
+            "shells": {"one": lh_testkit::sh(), "two": two},
+            "policy": {"one": "allow", "two": {"probe.*": "allow", "printf.*": "deny"}},
+        }),
+    );
+    run(tmp.path(), "go");
+
+    let requests = peer.finish();
+    let tools = lh_testkit::body(&requests[0])["tools"].clone();
+    let names: Vec<_> = (tools.as_array().unwrap().iter())
+        .map(|tool| tool["function"]["name"].clone())
+        .collect();
+    assert_eq!(names, ["one", "two"]);
+
+    let result = |id: &str| tool_result(&requests[1], id);
+    assert_eq!(
+        result("save"),
+        "exit 0\nstored as \"out\": 6 bytes, 0 lines"
+    );
+    assert_eq!(result("fed"), "exit 0\n\ntwo|probe|stored");
+
+    // A stored output is read through any shell, without a process or a rule.
+    assert_eq!(result("read"), "exit 0\n\nstored");
+    assert_eq!(
+        result("none"),
+        r#"not run: unknown tool "shell"; the tools are one and two"#
+    );
+
+    // A rule is of the shell the call names: `one` allows what `two` denies.
+    assert!(result("denied").starts_with("not run: denied by policy\n"));
 }
 
 /// No `shell` is set, so the shipped default, bash, runs commands: dash would

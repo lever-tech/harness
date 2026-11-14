@@ -7,7 +7,7 @@ use crate::{
     tree::{At, Found, Tree, scalar},
 };
 use lh_core::{
-    argv::Argv,
+    argv::{self, Argv},
     error::{Error, Fact, Result},
     json::Int,
     policy::Policy,
@@ -222,16 +222,7 @@ fn resolved(
     let reserve: Int<1, 1_000_000_000> = p.typed("compact_reserve")?.unwrap_or(Int(32000));
     let room = context_tokens.map(|window| Int(window.0.saturating_sub(reserve.0).max(1)));
     let model: String = tree.typed(m.need("id")?)?;
-    let mut shell: String = p.typed("shell")?.unwrap_or_else(|| layer::SHELL.into());
-    if shell.trim().is_empty() || shell.len() > 4096 || shell.contains('\0') {
-        return Err(tree
-            .fail(
-                p.get("shell").unwrap_or(p.at),
-                "InvalidConfig",
-                "invalid shell command",
-            )
-            .field("shell"));
-    }
+    let shells = shells(p)?;
     let mut paths = Paths::default();
     let selected = servers(p, &mut paths)?;
     let agents = p
@@ -262,12 +253,12 @@ fn resolved(
         compaction: p.typed("compaction")?.unwrap_or_default(),
         command_output_bytes: p.typed("command_output_bytes")?.unwrap_or(Int(32768)),
         max_running_agents: p.typed("max_running_agents")?.unwrap_or(Int(32)),
-        shell: std::mem::take(&mut shell),
+        tool_descriptions: tools(p, &shells, &mut paths)?,
+        shells,
         mcp: selected.entries,
         agents,
         rules: paths.list(p, "rules")?,
         compact: paths.list(p, "compact")?,
-        tool_descriptions: tools(p, &mut paths)?,
         mounts: mounts(p, &mut paths)?,
         policy: policy(p, &mut paths)?,
         ca_file: paths.optional(&provider, "ca_file")?,
@@ -329,7 +320,7 @@ pub(crate) fn authentication(
     servers(&p, &mut paths)?;
     paths.list(&p, "rules")?;
     paths.list(&p, "compact")?;
-    tools(&p, &mut paths)?;
+    tools(&p, &shells(&p)?, &mut paths)?;
     mounts(&p, &mut paths)?;
     policy(&p, &mut paths)?;
     let ca = paths.optional(&provider, "ca_file")?;
@@ -342,13 +333,60 @@ pub(crate) fn authentication(
     Ok((ca, proxy))
 }
 
-fn tools(p: &Record<'_>, paths: &mut Paths) -> Result<ToolDescriptions> {
+/// The profile's shells in the order written: each one's name and line.
+/// A profile that names none has the one of every default.
+fn shells(p: &Record<'_>) -> Result<Vec<(String, String)>> {
+    let Some(at) = p.get("shells") else {
+        return Ok(vec![(argv::SHELL_NAME.into(), layer::SHELL.into())]);
+    };
+    let refused = |at, name, reason| p.tree.fail(at, name, reason).field("shells");
+    let mut shells = Vec::new();
+
+    for (key, at) in p.tree.members(at)? {
+        let name = scalar(key).unwrap_or_default();
+        if !lh_core::conversation::shell_named(name) {
+            let reason = "a shell's name is 1 to 64 of A-Z a-z 0-9 _ -, and not mcp or agent";
+            return Err(refused(at.inside(key), "InvalidShellName", reason));
+        }
+
+        let line: String = p.tree.typed(at)?;
+        if line.trim().is_empty() || line.len() > 4096 || line.contains('\0') {
+            let reason = "a shell's line is a command of at most 4096 bytes, without NUL";
+            return Err(refused(at, "InvalidConfig", reason));
+        }
+
+        shells.push((name.to_owned(), line));
+    }
+
+    if !(1..=argv::SHELL_LIMIT).contains(&shells.len()) {
+        return Err(refused(at, "InvalidConfig", "a profile has 1 to 16 shells"));
+    }
+
+    Ok(shells)
+}
+
+/// The files that replace the descriptions of the profile's tools: `mcp`,
+/// `agent`, and each of `shells` by its name.
+fn tools(
+    p: &Record<'_>,
+    shells: &[(String, String)],
+    paths: &mut Paths,
+) -> Result<ToolDescriptions> {
     let Some(at) = p.get("tool_descriptions") else {
         return Ok(ToolDescriptions::default());
     };
-    let tools = Record::read(p.tree, at, schema::TOOLS)?;
+    let shell = |name: &str| shells.iter().any(|(shell, _)| shell == name);
+    let tools = Record::keyed(p.tree, at, schema::TOOLS, shell)?;
+    let mut described = BTreeMap::new();
+
+    for (name, _) in shells {
+        if let Some(path) = paths.optional(&tools, name)? {
+            described.insert(name.clone(), path);
+        }
+    }
+
     Ok(ToolDescriptions {
-        shell: paths.optional(&tools, "shell")?,
+        shells: described,
         mcp: paths.optional(&tools, "mcp")?,
         agent: paths.optional(&tools, "agent")?,
     })
@@ -399,13 +437,12 @@ fn policy(p: &Record<'_>, paths: &mut Paths) -> Result<Policy> {
     let Some(at) = p.get("policy") else {
         return Ok(serde_json::from_str(r#"{"agent":"allow"}"#).expect("constant policy"));
     };
-    let record = Record::read(p.tree, at, schema::POLICY)?;
+    let named = lh_core::conversation::shell_named;
+    let record = Record::keyed(p.tree, at, schema::POLICY, named)?;
     let mut policy: Policy = p.tree.typed(record.at)?;
     // Visit program nodes in the same written order as Policy::programs.
-    for tool in ["shell", "mcp", "agent"] {
-        let Some(at) = record.get(tool) else {
-            continue;
-        };
+    for tool in record.names() {
+        let at = record.get(tool).expect("a key it was written with");
         let at = p.tree.input(at)?;
         let mut nodes = Vec::new();
         match &at.node.value {
@@ -420,18 +457,9 @@ fn policy(p: &Record<'_>, paths: &mut Paths) -> Result<Policy> {
             }
             _ => {}
         }
-        let programs = match tool {
-            "shell" => &mut policy.shell,
-            "mcp" => &mut policy.mcp,
-            _ => &mut policy.agent,
-        };
-        // Rules expose their programs through the existing Policy API.
-        let mut one = Policy::default();
-        std::mem::swap(&mut one.shell, programs);
-        for (argv, at) in one.programs().zip(nodes) {
+        for (argv, at) in policy.programs(tool).zip(nodes) {
             command(p.tree, at, argv, paths)?;
         }
-        std::mem::swap(&mut one.shell, programs);
     }
     Ok(policy)
 }

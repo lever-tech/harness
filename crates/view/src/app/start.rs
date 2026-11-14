@@ -40,8 +40,12 @@ impl App {
 
         let mut lines = Line::new(Style::Muted, &keys.join(" · ")).wrap(width);
 
-        if let Some(shell) = &mirror.glance.shell {
-            let runs = format!("commands run as `{}`", shell.line());
+        for shell in &mirror.glance.shells {
+            let runs = format!(
+                "{} runs commands as `{}`",
+                shell.name,
+                shell.launcher.line()
+            );
 
             lines.extend(Line::new(Style::Muted, &runs).wrap(width));
         }
