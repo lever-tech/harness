@@ -56,8 +56,10 @@ fn badge_priority_and_clusters() {
         &Line::new(Style::Notice, "right"),
     );
     assert_eq!(frame.lines[0].text(), "ri");
+
+    // A badge cut down to no letter gives its place to the rule.
     let frame = paint(&editor.lay(1, 1), 1, 1, &left, &Line(Vec::new()));
-    assert_eq!(frame.lines[0].text(), "…");
+    assert_eq!(frame.lines[0].text(), "─");
 }
 
 /// Empty badges are a plain border; zero rows or zero columns have no drawable caret.

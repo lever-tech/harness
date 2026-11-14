@@ -529,7 +529,7 @@ fn attach_approval_allow_then_later_return_and_deny() {
     let session = tty.session(&owner.state);
 
     tty.send(b"first\r");
-    tty.shown("approval required");
+    tty.shown("allow? ");
     tty.shown(ANSWERS);
     assert!(!root.path().join("approved").exists());
     tty.send(b"y");
@@ -541,7 +541,7 @@ fn attach_approval_allow_then_later_return_and_deny() {
     );
 
     tty.send(b"second\r");
-    tty.shown("approval required");
+    tty.shown("allow? ");
     tty.shown(ANSWERS);
     tty.send(b"\x1b");
     tty.shown("alt+] answer");
@@ -600,7 +600,7 @@ fn attach_pre_question_key_cannot_grant_approval() {
         pty.screen.rows.last().is_some_and(|row| row.trim() == "y")
     });
     release.send(()).unwrap();
-    tty.shown("approval required");
+    tty.shown("allow? ");
     tty.shown(ANSWERS);
     assert!(!root.path().join("forbidden").exists());
 

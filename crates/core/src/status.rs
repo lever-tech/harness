@@ -40,6 +40,9 @@ pub struct Retry {
     pub attempt: u32,
 }
 
+/// The most bytes of a call a status carries.
+const LABEL: usize = 200;
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Status {
     pub run: u64,
@@ -108,7 +111,11 @@ impl Ledger {
     }
 
     pub fn transition(&mut self, now: Moment, phase: Phase, call: Option<&str>) -> bool {
-        let call = call.map(|text| crate::text::prefix(text, 200).to_owned());
+        // A label cut short says so: a person may be asked to allow it.
+        let call = call.map(|text| match text.len() > LABEL {
+            true => format!("{}…", crate::text::prefix(text, LABEL - "…".len())),
+            false => text.to_owned(),
+        });
         if self.status.phase == Phase::Stopping && phase != Phase::Stopping {
             return false;
         }
@@ -183,7 +190,8 @@ mod tests {
         assert_eq!(ledger.snapshot(Moment::from_millis(11)).attempt, 2);
         ledger.transition(Moment::from_millis(12), Phase::Tool, Some(&"é".repeat(200)));
         let status = ledger.snapshot(Moment::from_millis(12));
-        assert_eq!(status.call.unwrap().len(), 200);
+        let label = status.call.unwrap();
+        assert_eq!((label.len(), label.ends_with("é…")), (199, true));
         ledger.requested(Moment::from_millis(13));
         assert_eq!(ledger.snapshot(Moment::from_millis(13)).attempt, 1);
         let mut timing = ledger.finish(Moment::from_millis(14), 14);

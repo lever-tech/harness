@@ -597,3 +597,6 @@ mod searching;
 
 /// A draft names files of the owner's mounts, and they go with the prompt.
 mod along;
+
+/// A screen of few rows and columns keeps whole what must be read.
+mod tiny;

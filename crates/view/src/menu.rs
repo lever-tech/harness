@@ -8,7 +8,8 @@
 use crate::{command::Way, composer::Composer, composer_paint};
 use lh_front::{Line, keys::Key, line::Style, width::columns};
 
-/// The widest a column of names is, so that what stands after it lines up.
+/// The widest a column of names is, so that what stands after it lines up:
+/// this, or a third of a narrower screen.
 const NAMES: usize = 24;
 
 /// What a long `about` keeps at least, in columns, beside an aside.
@@ -16,7 +17,7 @@ const ABOUT: usize = 24;
 
 /// One choice.
 pub struct Item<T> {
-    /// What it is called. The query is matched against this and `about`.
+    /// What it is called. The query is matched against all three texts.
     pub name: String,
     /// What it is or does, in a few words.
     pub about: String,
@@ -171,7 +172,8 @@ impl<T> Menu<T> {
 
         for (index, item) in self.items.iter().enumerate() {
             let name = item.name.to_lowercase();
-            let text = format!("{name} {}", item.about.to_lowercase());
+            let rest = format!("{} {}", item.about, item.aside).to_lowercase();
+            let text = format!("{name} {rest}");
 
             if !words.iter().all(|word| text.contains(word)) {
                 continue;
@@ -217,7 +219,7 @@ impl<T> Menu<T> {
             .filter(|item| !item.about.is_empty())
             .map(|item| columns(&item.name))
             .max();
-        let names = names.unwrap_or(0).min(NAMES);
+        let names = names.unwrap_or(0).min(NAMES).min(width / 3);
 
         self.first = typed.lines.len().min(height);
         self.shown = self.left.len().saturating_sub(self.top).min(room);

@@ -37,18 +37,30 @@ pub fn paint(laid: &Laid, width: u16, rows: u16, left: &Line, right: &Line) -> P
     }
 }
 
+/// The columns of letters a badge that is cut keeps at least.
+const KEPT: usize = 3;
+
 /// Fill the border between styled badges, never splitting a badge's display cluster.
 fn border(width: usize, left: &Line, right: &Line) -> (Line, usize) {
     let right = right.clone().clip(width);
     let right_width = columns(&right.text());
     let left_room = width.saturating_sub(right_width + usize::from(right_width > 0));
     let mut left = left.clone();
+
     if columns(&left.text()) > left_room {
         left = left.clip(left_room.saturating_sub(1));
-        if left_room > 0 {
-            left = left.and(Style::Muted, "…".into());
-        }
+
+        // Cut down to a letter or two, it says nothing: the rule has its
+        // place.
+        let mut letters = left.text();
+        letters.retain(char::is_alphanumeric);
+
+        left = match columns(&letters) >= KEPT {
+            true => left.and(Style::Muted, "…".into()),
+            false => Line(Vec::new()),
+        };
     }
+
     let badge = columns(&left.text());
     let gap = width.saturating_sub(badge + right_width);
     left = left.and(Style::Chrome, "─".repeat(gap));
