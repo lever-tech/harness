@@ -480,7 +480,10 @@ fn the_model_reads_whole_characters_and_is_told_what_was_cut() {
     let flag = Flag::new(false);
     let run = |steps: &[&str], keep| run_in(steps, 5, (1 << 20, keep), &flag);
     let (_, text) = run(&[r"stdout=a\xffb"], 1024);
-    let full = "load \"7\" for the whole output";
+    let full = concat!(
+        "\"7\" holds the whole output: read parts as stdin, ",
+        "e.g. {\"command\": \"sed -n 'A,Bp'\", \"load\": \"7\"}, grep -n PATTERN, wc -l"
+    );
     let note = "not UTF-8: shown with U+FFFD; load \"7\" for the exact bytes";
     assert_eq!(text, format!("exit 0\n{note}\n\na\u{fffd}b"));
     // 3000 three-byte characters in one line: both cuts fall inside one.

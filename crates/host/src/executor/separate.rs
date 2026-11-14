@@ -94,7 +94,15 @@ impl Run {
                 (Status::Limit, _) => format!("its first {} bytes", self.total),
                 _ => "the whole output".into(),
             };
-            gap = format!("{newline}[{omitted} omitted; load \"{reference}\" for {stored}]\n");
+
+            // Loading it bare would cut it the same way: what helps is a
+            // command that reads a part (measured, experiment E2).
+            let parts = format!(
+                "read parts as stdin, e.g. {{\"command\": \"sed -n 'A,Bp'\", \"load\": \"{reference}\"}}, \
+                 grep -n PATTERN, wc -l"
+            );
+            gap =
+                format!("{newline}[{omitted} omitted; \"{reference}\" holds {stored}: {parts}]\n");
         }
         // Output that fits is decoded whole: the split between head and tail
         // may fall inside a character.

@@ -197,6 +197,9 @@ struct Known {
     views: usize,
     /// The `done` of a child that its parent was told of.
     told: Option<Seq>,
+    /// The `done` of a child whose answer its parent was given. Not
+    /// before this process: what was given then is given once more.
+    given: Option<Seq>,
 }
 
 pub struct Registry<H> {
@@ -662,11 +665,14 @@ impl<H: Host> Registry<H> {
             self.publish(&brief);
         }
 
+        let given = self.known.get(id).and_then(|known| known.given);
+
         let known = Known {
             brief,
             answer: report.answer,
             views: report.views,
             told,
+            given,
         };
         self.known.insert(id.to_owned(), known);
     }

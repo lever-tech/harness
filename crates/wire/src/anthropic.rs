@@ -188,8 +188,16 @@ impl Decoder {
         };
         self.blocks.push(block);
         self.open = Some(index);
-        match start.get(key).and_then(Value::as_str) {
-            Some(piece) => self.add(index, key, piece),
+
+        if let Some(piece) = start.get(key).and_then(Value::as_str) {
+            self.add(index, key, piece)?;
+        }
+
+        // A thought that begins signed, as one sent whole does, is not
+        // taken back without its signature.
+        let signed = start.get("signature").and_then(Value::as_str);
+        match signed.filter(|_| key == "thinking") {
+            Some(signature) => self.add(index, "signature", signature),
             None => Ok(()),
         }
     }

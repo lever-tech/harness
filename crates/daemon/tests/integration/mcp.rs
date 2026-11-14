@@ -255,7 +255,7 @@ fn frozen_load_store_and_capture_limits() {
             .content
             .as_deref()
             .unwrap()
-            .contains("omitted; load \"2\" for the whole output")
+            .contains("omitted; \"2\" holds the whole output: read parts as stdin")
     );
     assert!(message.content.as_deref().unwrap().len() < 2048);
     assert!(
