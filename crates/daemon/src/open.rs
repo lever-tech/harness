@@ -85,7 +85,7 @@ pub(crate) fn layer(config: &Config) -> Layer {
             .profile
             .mounts
             .iter()
-            .filter(|(_, mount)| mount.model == lh_config::layer::ModelAccess::Read)
+            .filter(|(_, mount)| !mount.private)
             .map(|(name, _)| name.clone())
             .collect(),
         agents: config

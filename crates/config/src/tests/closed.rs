@@ -475,7 +475,7 @@ fn show_path_values_share_origin_shortening_and_keep_outside_home_labels() {
         "compact: [\"compact.md\"]  # config.yaml:5",
         "\"shell\":\"shell.md\"",
         "\"mcp\":\"~/other.md\"",
-        "\"dir\":\"data\"",
+        "mounts: {\"data\":\"data\"}  # config.yaml:7",
         "ca_file: \"ca.pem\"  # config.yaml:3",
         "\"command\":[\"bin/mcp\"]",
         "policy: {\"shell\": [\"bin/approve\"]}  # config.yaml:9",

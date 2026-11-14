@@ -322,6 +322,7 @@ pub fn write(path: &Path, value: impl std::borrow::Borrow<Value>) {
                     "policy",
                     "shell",
                     "mounts",
+                    "private_mounts",
                     "mcp_servers",
                     "command_timeout_s",
                     "retry_budget_s",

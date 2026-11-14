@@ -28,7 +28,8 @@ fields!(PROFILE {
     agents: "[PROFILE...]" => "Profiles this model may start; cycles are refused.",
     policy: "POLICY name or record" => "Ordered whole-call rules per tool; default allows agent calls.",
     shell: "text" => "Command printing a shell launcher, at most 4096 bytes, without NUL.",
-    mounts: "NAME to PATH or {dir: PATH, model: read | none}" => "Named host directories; read is the default model access.",
+    mounts: "{NAME: PATH...}" => "Named host directories: the model reads them, you send their files.",
+    private_mounts: "{NAME: PATH...}" => "Named host directories only you send files of; a name is in one of the two.",
     compact_threshold: "1 to 1000000000" => "Compact after a batch at this many tokens; default window less reserve.",
     compact_reserve: "1 to 1000000000" => "Tokens kept free at compaction; default 32000.",
     compaction: "{tail_tokens, keep_user_tokens, mask_outputs, summary_model}" => "Whole-atom compaction policy; summaries run no tools.",
@@ -81,10 +82,6 @@ fields!(SELECTION {
     tools: "[PATTERN...]" => "Tool name or prefix ending in *, default every tool.",
     name: "NAME" => "Visible name; required for an inline server.",
 });
-fields!(MOUNT {
-    dir: "PATH" => "Required host directory.",
-    model: "read | none" => "Model access; default read.",
-});
 
 fields!(THEME {
     text: "LOOK" => "What the model says; its colors are those of every role that names none.",
@@ -120,7 +117,6 @@ pub(crate) const RECORDS: &[(&str, &[Field])] = &[
     ("Policy", POLICY),
     ("Tool descriptions", TOOLS),
     ("MCP selection", SELECTION),
-    ("Mount", MOUNT),
     ("Theme", THEME),
     ("Look", LOOK),
 ];

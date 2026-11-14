@@ -132,7 +132,8 @@ fn every_foreign_path_kind_is_confined_before_prompt_reading() {
         "rules: [out/file]",
         "compact: [out/file]",
         "tool_descriptions: {shell: out/file}",
-        "mounts: {data: {dir: out, model: none}}",
+        "mounts: {data: out}",
+        "private_mounts: {data: out}",
         "policy: {shell: [./out/file]}",
         "mcp: [{name: x, server: {command: [./out/file]}}]",
     ] {

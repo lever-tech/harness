@@ -15,40 +15,12 @@ use std::{
 pub const DEFAULT: &str = include_str!("config.yaml");
 /// The shell command used when a profile names none.
 pub const SHELL: &str = "printf '%s\\n' env -C \"$PWD\" bash -c";
-/// A host directory, available to the user and, with `read`, to the model.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(from = "MountValue")]
+/// A host directory the person sends files of; the model reads it too
+/// unless it is private.
+#[derive(Clone, Debug)]
 pub struct Mount {
     pub dir: PathBuf,
-    pub model: ModelAccess,
-}
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ModelAccess {
-    #[default]
-    Read,
-    None,
-}
-#[derive(Deserialize)]
-#[serde(untagged, deny_unknown_fields)]
-enum MountValue {
-    Directory(PathBuf),
-    Options {
-        dir: PathBuf,
-        #[serde(default)]
-        model: ModelAccess,
-    },
-}
-impl From<MountValue> for Mount {
-    fn from(value: MountValue) -> Self {
-        match value {
-            MountValue::Directory(dir) => Self {
-                dir,
-                model: ModelAccess::Read,
-            },
-            MountValue::Options { dir, model } => Self { dir, model },
-        }
-    }
+    pub private: bool,
 }
 /// The files that replace tools' own descriptions, each optional; lh adds
 /// the facts it knows, such as limits.

@@ -1,8 +1,6 @@
 //! Resolve schema records into the consumer-facing settings; no host I/O.
 use crate::{
-    layer::{
-        self, McpEntry, McpServer, ModelAccess, Mount, ServerName, ToolDescriptions, ToolPattern,
-    },
+    layer::{self, McpEntry, McpServer, Mount, ServerName, ToolDescriptions, ToolPattern},
     prompts::Prompts,
     schema::{self, Record},
     settings::{Config, Profile},
@@ -358,35 +356,29 @@ fn tools(p: &Record<'_>, paths: &mut Paths) -> Result<ToolDescriptions> {
 
 fn mounts(p: &Record<'_>, paths: &mut Paths) -> Result<BTreeMap<String, Mount>> {
     let mut mounts = BTreeMap::new();
-    if let Some(at) = p.get("mounts") {
+
+    for (field, private) in [("mounts", false), ("private_mounts", true)] {
+        let Some(at) = p.get(field) else {
+            continue;
+        };
+
         for (key, at) in p.tree.members(at)? {
             let name = scalar(key).unwrap_or_default();
+            let refused = |name, reason| p.tree.fail(at.inside(key), name, reason).field(field);
+
             if !lh_core::conversation::server_named(name) {
-                return Err(p
-                    .tree
-                    .fail(
-                        at.inside(key),
-                        "InvalidMountName",
-                        "mount names are 1 to 64 of A-Z a-z 0-9 _ -",
-                    )
-                    .field("mounts"));
+                let reason = "mount names are 1 to 64 of A-Z a-z 0-9 _ -";
+                return Err(refused("InvalidMountName", reason));
             }
-            let at = p.tree.input(at)?;
-            let mount = if scalar(at.node).is_some() {
-                Mount {
-                    dir: paths.at(p.tree, at)?,
-                    model: ModelAccess::Read,
-                }
-            } else {
-                let record = Record::read(p.tree, at, schema::MOUNT)?;
-                Mount {
-                    dir: paths.at(p.tree, record.need("dir")?)?,
-                    model: record.typed("model")?.unwrap_or_default(),
-                }
-            };
-            mounts.insert(name.into(), mount);
+
+            let dir = paths.at(p.tree, at)?;
+            if mounts.insert(name.into(), Mount { dir, private }).is_some() {
+                let reason = "a mount is one of `mounts` or of `private_mounts`, not of both";
+                return Err(refused("DuplicateMount", reason));
+            }
         }
     }
+
     Ok(mounts)
 }
 

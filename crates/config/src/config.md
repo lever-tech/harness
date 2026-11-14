@@ -237,15 +237,14 @@ ending in `*`.
 profiles:
   home:
     model: models/small
-    mounts:
-      skills: skills                      # model: read, the default
-      mine: {dir: prompts, model: none}    # yours only
+    mounts: {skills: skills}            # the model reads them, you send their files
+    private_mounts: {mine: prompts}     # only you send their files
 ```
 
 A mount names a host directory, wherever the session's shell runs. A relative
-`dir` is the config's. Its name is 1 to 64 of `A-Z a-z 0-9 _ -`.
-`model` is `read` or `none`, never `write`. Only `read` mounts are named in
-the shell tool's description or reachable by the model.
+path is the config's. Its name is 1 to 64 of `A-Z a-z 0-9 _ -`, and is in
+one of the two maps. Nothing writes to a mount. Only those of `mounts` are
+named in the shell tool's description or reachable by the model.
 
 `load`, on `shell`, `mcp` and `agent`, reads `MOUNT/PATH`: plain names of
 files and directories, none `.` or `..`, at most 1024 bytes in all. Links
@@ -259,7 +258,7 @@ A direct `load` is bounded by 16 MiB, also with `view`. A command may produce
 up to 16 MiB of text or 384 MiB with `view`.
 `timeout` needs `command`.
 
-A read mount's `DIR/SKILL.md` is a skill; so is a top-level `.md` file whose
+In `mounts`, a `DIR/SKILL.md` is a skill; so is a top-level `.md` file whose
 YAML front matter has a `description`. A plain file without one is not a
 skill. A directory's `SKILL.md` must describe itself; a present description
 must be valid in either layout. Unknown front-matter keys are ignored.
@@ -277,7 +276,7 @@ prompt that names one as `@MOUNT/PATH` ends with what the file holds when it
 is sent, an empty line before it. The name stays in the prompt, so the model
 knows what it was given and where a skill's own files are. A text you write
 again and again is a file in a mount; a skill only you hand out is one in a
-`model: none` mount. The list holds each mount's plain files and each
+private mount. The list holds each mount's plain files and each
 directory's `SKILL.md`, none whose name begins with a dot. A file that
 cannot be read, or that makes the prompt longer than 256 KiB, refuses the
 prompt, and the draft comes back.
