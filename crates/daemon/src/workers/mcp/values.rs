@@ -137,7 +137,7 @@ fn render(
         .filter(|_| result.value.is_some())
     {
         let bytes = structured.map_or(joined.as_bytes(), |raw| raw.get().as_bytes());
-        let run = executor::Run::of((Status::Exited, None, None), bytes, (OUTPUT_LIMIT, 0));
+        let run = executor::Run::of((Status::Exited, None, None), bytes, (OUTPUT_LIMIT, keep));
         content += "\n";
         content += &run.stored(store);
         String::new()

@@ -87,10 +87,11 @@ The headline and notes, a blank line, a view of the value, then the parts. A lin
 brackets is the harness speaking, never output.
 
 - Shell: stdout, whole if it fits the profile's `command_output_bytes`, else cut in the middle with
-  `[N lines omitted; load "7" for the whole output]`. When there is stderr: a line `[stderr]`, then
-  stderr by the same rule and the same budget, its cut saying `load "7/stderr"`; a partial one ends
-  with `[stderr past 64 KiB was dropped]`. With `store`, the line `stored as "x": B bytes, L lines`
-  stands for stdout; stderr is shown all the same.
+  `[N lines omitted; "7" holds the whole output: read parts as stdin, e.g. …]`. When there is
+  stderr: a line `[stderr]`, then stderr by the same rule and the same budget, its cut naming
+  `"7/stderr"`; a partial one ends with `[stderr past 64 KiB was dropped]`. With `store`, the line
+  `stored as "x": B bytes, L lines` stands for stdout; stderr is shown all the same. Of an output
+  that a load alone would show cut, that line goes on to say how a part is read, as the cut does.
 - MCP: the text blocks, joined, by the shell's rule, since a server writes text for a model and
   structured content for a program. If the value is structured content: with no text block it is
   shown pretty-printed; with text blocks one line says it exists,
