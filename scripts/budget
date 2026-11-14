@@ -9,13 +9,25 @@ set -u
 window=${1:?usage: budget SECONDS COMMAND...}
 shift
 window=$(( window * ${LH_BUDGET_SCALE:-1} ))
+said=$(mktemp)
+trap 'rm -f "$said" "$said.all" "$said.ended"' EXIT
 start=$(date +%s%N)
-timeout "$window" "$@"
+timeout "$window" "$@" > "$said" 2>&1
 status=$?
 elapsed=$(( ($(date +%s%N) - start) / 1000000 ))
+cat "$said"
 printf 'budget: %s ms of %s s -- %s\n' "$elapsed" "$window" "$*" >&2
 if [ "$status" -eq 124 ]; then
   printf 'budget: over its window -- %s\n' "$*" >&2
+  # A hang names itself: every test there is, less those that said how they
+  # ended.
+  case "$*" in
+    "cargo test "*)
+      "$@" -- --list 2>/dev/null | sed -n 's/: test$//p' | sort > "$said.all"
+      sed -n 's/^test \(.*\) \.\.\. .*/\1/p' "$said" | sort > "$said.ended"
+      comm -23 "$said.all" "$said.ended" | sed 's/^/budget: had not ended: /' >&2
+      ;;
+  esac
   exit 1
 fi
 exit "$status"
