@@ -80,6 +80,10 @@ impl Server {
             return Err(Error::new("SocketInUse"));
         };
         let bound = host::PrivateSocket::bind(directory, NAME, ".daemon.lock")?;
+
+        // Whoever accepts waits in `poll`, beside what else may wake it: an
+        // `accept` with nobody there any more must say so, not wait.
+        bound.listener.set_nonblocking(true)?;
         let lock = std::fs::symlink_metadata(path.join(".daemon.lock"))?;
         let lock_identity = (lock.dev(), lock.ino());
         Ok(Self {
@@ -112,13 +116,16 @@ impl Server {
 
     /// The listener's caller accepts; each Peer owns two transport threads.
     /// Keep it until shutdown, or drop it to join both. No subscription thread.
+    ///
+    /// It does not wait: with nobody to accept it fails with the system's
+    /// `EAGAIN`. Wait on `fd` first.
     pub fn accept(&self, registry: std::sync::mpsc::Sender<Post>) -> Result<Peer> {
-        let (stream, _) = self
-            .bound
-            .as_ref()
-            .expect("bound listener")
-            .listener
-            .accept()?;
+        let listener = &self.bound.as_ref().expect("bound listener").listener;
+        let (stream, _) = listener.accept()?;
+
+        // Where a connection takes after its listener, it would not wait
+        // either.
+        stream.set_nonblocking(false)?;
         host::peer(&stream)?;
         let permit =
             reserve(self.active.clone()).ok_or_else(|| Error::new("ConnectionCapacity"))?;

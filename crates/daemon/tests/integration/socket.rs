@@ -299,6 +299,25 @@ fn dropping_a_peer_wakes_and_joins_its_idle_reader_and_writer() {
     heard(&joined);
 }
 
+/// The owner waits in `poll` beside what else may wake it, so an accept
+/// must never be where it waits.
+#[test]
+fn an_accept_with_nobody_there_says_so_at_once() {
+    let dir = Dir::new();
+    let server = Server::bind(
+        &dir.0.path().join("socket"),
+        String::new(),
+        Journal::default(),
+    )
+    .unwrap();
+    let (registry, _posts) = channel();
+
+    let error = server.accept(registry).err().unwrap();
+    let nobody = lh_core::error::Fact::Os(libc::EAGAIN);
+
+    assert!(error.facts().contains(&nobody), "{}", error.report(false));
+}
+
 #[test]
 fn server_admission_refuses_one_over_and_drop_releases_its_slot() {
     let dir = Dir::new();
