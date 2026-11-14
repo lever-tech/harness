@@ -107,6 +107,7 @@ pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8
             session: session.clone(),
             key: KEY,
             text,
+            load: Vec::new(),
         },
         None => Up::Continue {
             session: session.clone(),

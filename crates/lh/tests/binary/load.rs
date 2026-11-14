@@ -1,0 +1,88 @@
+//! Files a person sends along with a prompt, through the real owner's
+//! socket: what it lists, what the model then reads, and that a file it
+//! cannot read refuses the prompt whole.
+use super::daemon::{self, Owner};
+use super::set::follow;
+use lh_session::{
+    protocol::{Down, Event, Up},
+    record::Outcome,
+};
+use lh_testkit::{Peer, body, chat, config, response, sh, tempdir, write};
+use serde_json::json;
+
+#[test]
+fn a_prompt_goes_to_the_model_with_the_files_its_sender_names() {
+    let provider = Peer::start(vec![response(&chat(None))]);
+    let root = tempdir();
+    let own = root.path().join("own");
+    std::fs::create_dir(&own).unwrap();
+    std::fs::write(own.join("fix.md"), "Fix it.\n").unwrap();
+
+    // The model is not shown the mount: the person reads it all the same.
+    write(
+        &root.path().join("config.json"),
+        config(json!({
+            "endpoint": provider.url, "wire": "chat_completions", "shell": sh(),
+            "model": "m", "mounts": {"own": {"dir": own, "model": "none"}},
+        })),
+    );
+    let (mut owner, mut client) = Owner::start(root.path());
+    let session = daemon::create(&mut client, true);
+    let mut mirror = follow(&mut client, &session);
+
+    let listing = Up::Loadable {
+        tag: 9,
+        profile: String::new(),
+    };
+    client.send(&listing).unwrap();
+    let files = loop {
+        if let Down::Loadable { tag: 9, files } = daemon::next(&client) {
+            break files;
+        }
+    };
+    let names: Vec<_> = files.iter().map(|file| file.name.as_str()).collect();
+    assert_eq!(names, ["own/fix.md"]);
+
+    let prompt = |key, name: &str| Up::Prompt {
+        session: session.clone(),
+        key,
+        text: format!("do as @{name} says"),
+        load: vec![name.into()],
+    };
+
+    // What cannot be read refuses the prompt, and no turn begins.
+    client.send(&prompt(1, "own/missing.md")).unwrap();
+    loop {
+        if let Down::Event {
+            event: Event::Refused { key, error, .. },
+            ..
+        } = daemon::next(&client)
+        {
+            assert_eq!(key, 1);
+            assert!(
+                error.contains("load \"own/missing.md\" cannot be read"),
+                "{error}"
+            );
+            break;
+        }
+    }
+
+    client.send(&prompt(2, "own/fix.md")).unwrap();
+    assert_eq!(daemon::done(&client, &mut mirror), Outcome::Completed);
+
+    drop(client);
+    owner.stop(libc::SIGTERM);
+
+    let requests = provider.finish();
+    let [request] = &requests[..] else {
+        panic!("one request");
+    };
+    let request = body(request);
+    let messages = request["messages"].as_array().unwrap();
+    let said = messages.last().unwrap();
+    assert_eq!(said["role"], "user");
+    assert_eq!(said["content"], "do as @own/fix.md says\n\nFix it.\n");
+
+    // And the mount is still none of the model's.
+    assert!(!request["tools"].to_string().contains("Mounts for"));
+}

@@ -54,7 +54,7 @@ fn wheels_scroll_history_anywhere_on_the_page_and_request_earlier_pages() {
     assert_eq!(
         point(&mut paging, MouseKind::WheelUp, 10, 17),
         [Intent::Send(Up::Read {
-            tag: 2,
+            tag: 3,
             session: "root".into(),
             from: 0,
             limit: 4,

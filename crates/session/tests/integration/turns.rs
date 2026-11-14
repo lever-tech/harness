@@ -1,7 +1,7 @@
 //! Turns, driven by values: no thread, no sleep, no clock.
 use super::common::*;
 use lh_core::{
-    conversation::Status,
+    conversation::{Message, Status},
     policy::{Action, Approval},
     record::InputOrigin,
     status::Phase,
@@ -400,6 +400,7 @@ fn a_stopped_turn_gives_queued_prompts_back_and_a_prompt_is_taken_once() {
 
     // The same prompt again, as a client resends after a lost connection.
     session.feed(Input::Prompt {
+        own: None,
         attended: false,
         client: CLIENT.into(),
         key: 2,
@@ -518,4 +519,45 @@ fn a_log_cut_anywhere_recovers_to_a_context_a_request_can_send() {
         ],
         "the first call ended, the second was let through"
     );
+}
+
+#[test]
+fn what_its_sender_wrote_of_a_prompt_is_kept_with_it() {
+    let mut session = Session::new(auto());
+    let sent = |key, text: &str, own| Input::Prompt {
+        own,
+        attended: false,
+        client: CLIENT.into(),
+        key,
+        text: text.into(),
+        origin: InputOrigin::View,
+        grant: None,
+    };
+
+    // Files follow what the person wrote: the model reads all of it.
+    session.feed(sent(1, "é\n\nfile", Some(2)));
+    let (_, request) = session.request_body();
+    let read = request.messages.last().unwrap();
+    assert_eq!(read.content.as_deref(), Some("é\n\nfile"));
+
+    let kept: Vec<_> = (session.log.iter())
+        .filter_map(|record| match record {
+            Record::Input(input) => Some(input.own),
+            Record::Message { message, .. } => Some(message.own),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(kept, [Some(2), Some(2)]);
+    assert_eq!(Message::written("é\n\nfile", Some(2)), "é");
+
+    // What is no place in the text is no part of it.
+    session.feed(sent(2, "é\n\nfile", Some(1)));
+    assert!(session.has(|effect| matches!(effect, Effect::Refused { .. })));
+    session.feed(sent(3, "short", Some(6)));
+    assert_eq!(session.machine.state().queue().len(), 0);
+    assert_eq!(Message::written("short", Some(6)), "short");
+
+    // The log reads back as the session it was.
+    let resumed = Session::resumed(auto(), session.log.clone());
+    assert_eq!(resumed.machine.state().turns(), 1);
 }

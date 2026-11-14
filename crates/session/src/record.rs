@@ -136,6 +136,10 @@ pub struct Accepted {
     pub client: String,
     pub key: u64,
     pub text: String,
+    /// The bytes of `text` the sender wrote, when files sent along follow
+    /// them: what comes back to a sender who takes the prompt back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own: Option<usize>,
     pub at_ms: u64,
     #[serde(default, skip_serializing_if = "InputOrigin::is_view")]
     pub origin: InputOrigin,

@@ -11,7 +11,7 @@ use lh_core::{
     model::Effort,
 };
 use lh_host::{clock::Clock, config::Config};
-use lh_session::{fold::State, machine::Now, record::Record};
+use lh_session::{fold::State, machine::Now, protocol::Loadable, record::Record};
 use std::{
     path::{Path, PathBuf},
     thread::JoinHandle,
@@ -77,6 +77,16 @@ impl Host {
 impl RegistryHost for Host {
     fn profiles(&self) -> Result<Vec<String>> {
         Config::offered(&self.path)
+    }
+
+    fn loadable(&self, profile: &str) -> Result<Vec<Loadable>> {
+        let profile = Some(profile).filter(|profile| !profile.is_empty());
+        let config = Config::load(&self.path, profile)?;
+
+        let files = lh_host::mounts::list(&config.profile.mounts);
+        let loadable = |(name, about)| Loadable { name, about };
+
+        Ok(files.into_iter().map(loadable).collect())
     }
 
     /// Opens a log once, recovers its machine, and starts its watched actor.

@@ -69,6 +69,7 @@ fn sent(session: &mut Session, key: u64, grant: Option<Grant>) {
     };
 
     session.feed(Input::Prompt {
+        own: None,
         attended: false,
         client: "0000000000000000".into(),
         key,
@@ -410,6 +411,7 @@ fn a_humans_prompt_promotes_before_input_and_a_stale_parent_cannot_demote() {
     let mut stale = lead();
     stale.tree.attended = false;
     session.feed(Input::Prompt {
+        own: None,
         attended: true,
         client: CLIENT.into(),
         key: 1,

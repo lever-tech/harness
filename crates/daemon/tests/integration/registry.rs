@@ -776,6 +776,7 @@ fn a_prompt_held_during_retirement_keeps_its_open_failure_reply() {
         id: root.clone(),
         mail: Mail::Submit {
             input,
+            load: Vec::new(),
             refused: reply.into(),
         },
     });

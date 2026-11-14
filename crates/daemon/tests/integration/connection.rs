@@ -347,6 +347,7 @@ fn every_input_and_seen_goes_by_session_to_the_registry() {
         session: session.clone(),
         key: 7,
         text: "hello".into(),
+        load: Vec::new(),
     });
     stage.take(Up::Compact {
         session: session.clone(),
@@ -394,7 +395,7 @@ fn every_input_and_seen_goes_by_session_to_the_registry() {
             _ => None,
         })
         .collect();
-    assert!(matches!(&inputs[0], Input::Prompt {
+    assert!(matches!(&inputs[0], Input::Prompt { own: None,
         attended: false, client, key: 7, text, origin: InputOrigin::View, grant: None } if client == CLIENT && text == "hello"));
     assert!(
         matches!(&inputs[1], Input::Compact { client, key: 8, focus: Some(focus) } if client == CLIENT && focus == "focus")
@@ -620,6 +621,7 @@ fn a_connection_mirrors_a_turn_from_real_actors() {
         session: session.clone(),
         key: 1,
         text: "hello".into(),
+        load: Vec::new(),
     });
     let mut mirror = Mirror::new(PAGE_RECORDS);
     loop {
@@ -660,6 +662,7 @@ fn unopened_prompt_is_refused_directly_without_a_subscription() {
         session: "missing".into(),
         key: 9,
         text: "keep me".into(),
+        load: Vec::new(),
     });
     assert!(matches!(stage.down.try_recv().unwrap(), Down::Event {
         session, event: Event::Refused { client, key: 9, .. }
@@ -704,6 +707,7 @@ fn attendance(attended: bool) {
         session: "root".into(),
         key: 1,
         text: "work".into(),
+        load: Vec::new(),
     });
     let Post::Mail {
         mail: Mail::Submit { input, .. },
@@ -714,4 +718,43 @@ fn attendance(attended: bool) {
     };
     machine.handle(input, now(1));
     assert_eq!(machine.state().grant().unwrap().tree.attended, attended);
+}
+
+#[test]
+fn a_prompt_goes_with_its_files_and_the_files_of_a_profile_are_listed() {
+    let mut stage = Stage::new();
+    stage.hello();
+    let session = stage.create();
+
+    stage.take(Up::Prompt {
+        session: session.clone(),
+        key: 7,
+        text: "see @docs/notes".into(),
+        load: vec!["docs/notes".into()],
+    });
+    let sent: Vec<_> = stage.registry.host().mail[&session]
+        .try_iter()
+        .filter_map(|mail| match mail {
+            Mail::Submit { input, load, .. } => Some((input, load)),
+            _ => None,
+        })
+        .collect();
+    let [(Input::Prompt { text, .. }, load)] = &sent[..] else {
+        panic!("one prompt");
+    };
+    assert_eq!(
+        (text.as_str(), &load[..]),
+        ("see @docs/notes", ["docs/notes".to_owned()].as_slice())
+    );
+
+    stage.take(Up::Loadable {
+        tag: 5,
+        profile: "review".into(),
+    });
+    let Down::Loadable { tag: 5, files } = stage.down.try_recv().unwrap() else {
+        panic!("the files")
+    };
+    let names: Vec<_> = files.iter().map(|file| file.name.as_str()).collect();
+    assert_eq!(names, ["review/notes"]);
+    assert_eq!(files[0].about, "What review reads.");
 }

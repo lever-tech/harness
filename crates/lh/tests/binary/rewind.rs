@@ -15,6 +15,7 @@ fn turn(connection: &mut Connection, session: &str, key: u64, text: &str) -> Seq
             session: session.into(),
             key,
             text: text.into(),
+            load: Vec::new(),
         })
         .unwrap();
     completed(connection, session)
@@ -100,6 +101,7 @@ fn socket_rewind_restores_context_and_a_busy_rewind_is_refused_only_to_its_sende
             session: session.clone(),
             key: 4,
             text: "third-prompt".into(),
+            load: Vec::new(),
         })
         .unwrap();
     arrived.recv_timeout(HANG).unwrap();

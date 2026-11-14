@@ -159,15 +159,12 @@ fn ask(call: &AgentCall, grant: Arc<Grant>) -> std::result::Result<Ask, String> 
     }
 }
 
-/// Adds loaded text with the old two-newline separator, bounding metadata and the actual read.
+/// Ends a child's prompt with the output its parent loads for it.
 fn loaded(
     settings: &Settings,
     call: &mut AgentCall,
     loads: &[Load],
 ) -> std::result::Result<(), String> {
-    use lh_core::conversation::PROMPT_LIMIT;
-    use std::io::Read;
-
     let AgentAction::Send {
         prompt,
         load: Some(load),
@@ -176,36 +173,12 @@ fn loaded(
     else {
         return Ok(());
     };
+
     let input = output::input(settings, loads, "prompt")
         .map_err(|error| error.report(false))?
         .ok_or("MissingLoad")?;
-    let over = || {
-        format!(
-            "load {load:?} makes the prompt over {} KiB",
-            PROMPT_LIMIT / 1024
-        )
-    };
-    let left = PROMPT_LIMIT
-        .checked_sub(prompt.len())
-        .and_then(|n| n.checked_sub(2))
-        .ok_or_else(over)?;
-    if input.metadata().map_err(|error| error.to_string())?.len() > left as u64 {
-        return Err(over());
-    }
-    let mut text = String::new();
-    input
-        .take(left as u64 + 1)
-        .read_to_string(&mut text)
-        .map_err(|_| format!("load {load:?} is not text"))?;
-    if text.len() > left {
-        return Err(over());
-    }
-    prompt.push_str("\n\n");
-    prompt.push_str(&text);
-    if !lh_core::text::valid(prompt, PROMPT_LIMIT) {
-        return Err(over());
-    }
-    Ok(())
+
+    super::load::append(prompt, input, load)
 }
 
 #[cfg(test)]

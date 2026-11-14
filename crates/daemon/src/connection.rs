@@ -7,7 +7,7 @@ use crate::{
 use lh_core::{argv::Argv, record::InputOrigin};
 use lh_session::{
     machine::{Input, settings::SettingsChange},
-    protocol::{Down, Event, Greeting, Up, VERSION},
+    protocol::{Down, Event, Greeting, Loadable, Up, VERSION},
 };
 use std::{
     collections::BTreeMap,
@@ -232,6 +232,19 @@ impl Connection {
                 });
                 self.post(Post::Profiles(reply));
             }
+            Up::Loadable { tag, profile } => {
+                let output = self.output.clone();
+                let reply = Sink::new(move |result: lh_core::error::Result<Vec<Loadable>>| {
+                    output.send(match result {
+                        Ok(files) => Down::Loadable { tag, files },
+                        Err(error) => Down::Failed {
+                            tag,
+                            error: error.report(false),
+                        },
+                    })
+                });
+                self.post(Post::Loadable { profile, reply });
+            }
             Up::Subscribe { session } => {
                 if let Some(previous) = self.subscriptions.remove(&session) {
                     previous.store(false, Ordering::Release);
@@ -296,9 +309,15 @@ impl Connection {
                 );
                 self.mail(session, Mail::Read { from, limit, reply });
             }
-            Up::Prompt { session, key, text } => self.input(
+            Up::Prompt {
+                session,
+                key,
+                text,
+                load,
+            } => self.submit(
                 session,
                 Input::Prompt {
+                    own: None,
                     attended: self.attended,
                     grant: None,
                     client,
@@ -306,6 +325,7 @@ impl Connection {
                     text,
                     origin: InputOrigin::View,
                 },
+                load,
             ),
             Up::Compact {
                 session,
@@ -388,12 +408,18 @@ impl Connection {
             self.mail(id, Mail::Input(input));
             return;
         }
+        self.submit(id, input, Vec::new());
+    }
+
+    /// A keyed input, and the files a prompt is sent with.
+    fn submit(&self, id: String, input: Input, load: Vec<String>) {
         let output = self.output.clone();
         let session = id.clone();
         self.mail(
             id,
             Mail::Submit {
                 input,
+                load,
                 refused: Sink::new(move |event| {
                     output.send(Down::Event {
                         session: session.clone(),

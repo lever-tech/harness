@@ -187,6 +187,17 @@ impl Workers for Notes {
     fn adopt(&mut self, taken: bool) {
         self.asked.push(Asked::Adopt(taken));
     }
+
+    /// A file holds its own name, but for `nosuch`, which there is not.
+    fn loaded(&mut self, prompt: &mut String, load: &[String]) -> Result<()> {
+        for name in load {
+            if name == "nosuch" {
+                return Err(Error::new("UnknownMount"));
+            }
+            *prompt += &format!("\n\n{name}");
+        }
+        Ok(())
+    }
 }
 
 fn create(dir: &Dir) -> Actor<Notes> {
@@ -665,4 +676,49 @@ fn a_profile_is_read_by_the_workers_and_taken_up_only_once_the_session_has_it() 
         asked(&mut actor)[..],
         [Asked::Request { id: 2, .. }]
     ));
+}
+
+#[test]
+fn a_prompt_sent_with_files_is_kept_with_their_text_or_refused() {
+    let dir = Dir::new();
+    let mut actor = create(&dir);
+    let events = subscribe(&mut actor, 64);
+    let (nobody, _refusals) = channel();
+    let sent = |actor: &mut Actor<Notes>, key, load: &[&str]| {
+        let Mail::Input(input) = prompt(key, "hello") else {
+            panic!("a prompt")
+        };
+        let mail = Mail::Submit {
+            input,
+            load: load.iter().map(|name| (*name).to_owned()).collect(),
+            refused: nobody.clone().into(),
+        };
+
+        actor.deliver(mail, now(1_000 * key));
+    };
+
+    // Nothing of a prompt is taken when a file of it cannot be read.
+    let end = lines(&dir.log());
+    sent(&mut actor, 1, &["a/b", "nosuch"]);
+    assert_eq!(lines(&dir.log()), end);
+    assert_eq!(seen(&events), ["head:3:idle", "refused:UnknownMount"]);
+    assert!(actor.workers().asked.is_empty());
+
+    // What is kept is what the model reads.
+    sent(&mut actor, 2, &["a/b", "c/d"]);
+    let (_log, records) = {
+        drop(actor);
+        Log::open(&dir.0).unwrap()
+    };
+    // And which of it the person wrote is kept beside it, for the queue
+    // and for the context alike.
+    let texts: Vec<_> = (records.iter())
+        .filter_map(|record| match record {
+            Record::Input(input) => Some((input.text.as_str(), input.own)),
+            Record::Message { message, .. } => Some((message.content.as_deref()?, message.own)),
+            _ => None,
+        })
+        .collect();
+    let whole = ("hello\n\na/b\n\nc/d", Some(5));
+    assert_eq!(texts, [whole, whole]);
 }

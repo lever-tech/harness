@@ -44,7 +44,7 @@ pub(super) struct View {
     pub(super) further: bool,
     /// The last prompt sent, until the session has it: to give back if
     /// the session refuses it, and to send again if the connection went.
-    pub(super) sent: Option<(u64, String)>,
+    pub(super) sent: Option<Sent>,
     /// When the status last changed, on the clock `screen` is given.
     pub(super) status_ms: u64,
     /// The last end of a turn this client said was looked at.
@@ -54,6 +54,25 @@ pub(super) struct View {
     /// It was left long ago and is not followed until it is shown again:
     /// the owner serves only so many sessions to one client.
     resting: bool,
+}
+
+/// A prompt as it left: the draft, and the files it names.
+pub(super) struct Sent {
+    pub(super) key: u64,
+    pub(super) text: String,
+    pub(super) load: Vec<String>,
+}
+
+impl Sent {
+    /// What is sent to `session`, the first time and any other.
+    pub(super) fn prompt(&self, session: &str) -> Up {
+        Up::Prompt {
+            session: session.into(),
+            key: self.key,
+            text: self.text.clone(),
+            load: self.load.clone(),
+        }
+    }
 }
 
 impl View {
@@ -113,7 +132,7 @@ impl View {
             && let Record::Input(input) = &**record
             && input.client == client
         {
-            self.sent.take_if(|(key, _)| *key == input.key);
+            self.sent.take_if(|sent| sent.key == input.key);
         }
 
         // The session went back: the prompt that stood there is the
@@ -159,9 +178,9 @@ impl View {
 
         let why = worded(error);
 
-        match self.sent.take_if(|(sent, _)| *sent == key) {
-            Some((_, text)) => {
-                self.restore(text);
+        match self.sent.take_if(|sent| sent.key == key) {
+            Some(sent) => {
+                self.restore(sent.text);
                 format!("not sent: {why}")
             }
             None => format!("not done: {why}"),

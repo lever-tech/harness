@@ -29,6 +29,7 @@ impl App {
             view.lose();
         }
         self.creating = None;
+        self.along.lose();
     }
 
     /// The surface is connected again.
@@ -43,12 +44,8 @@ impl App {
         // A prompt may have gone with the connection. The session takes a
         // key once, so one that arrived is not taken again.
         for view in self.views() {
-            if let Some((key, text)) = &view.sent {
-                intents.push(Intent::Send(Up::Prompt {
-                    session: view.session.clone(),
-                    key: *key,
-                    text: text.clone(),
-                }));
+            if let Some(sent) = &view.sent {
+                intents.push(Intent::Send(sent.prompt(&view.session)));
             }
         }
     }

@@ -11,7 +11,7 @@ use crate::log::{self, Log};
 use lh_core::{
     argv::Argv,
     conversation::{Message, Role},
-    error::{Error, Result},
+    error::{Error, Fact, Result},
     record::Frame,
     status::{Phase, Status},
     text,
@@ -66,6 +66,15 @@ pub trait Workers {
 
     /// The session goes on as the last `remake` said, or as it was.
     fn adopt(&mut self, _taken: bool) {}
+
+    /// Ends `prompt` with the text of each file of `load`, which a person
+    /// sends along: `MOUNT/PATH` of any mount of the session's profile.
+    /// Nothing is added unless all of it is. Workers that know no mounts
+    /// have no file to add.
+    fn loaded(&mut self, _prompt: &mut String, load: &[String]) -> Result<()> {
+        let name = load.first().cloned().unwrap_or_default();
+        Err(Error::new("UnknownMount").with(Fact::Detail("load", name)))
+    }
 }
 
 /// Where things go as they happen: a channel's sender, or whatever a
@@ -98,9 +107,11 @@ impl<T: Send + 'static> From<SyncSender<T>> for Sink<T> {
 
 pub enum Mail {
     Input(Input),
-    /// A keyed client input whose sender must hear a failure to open the session.
+    /// A keyed client input whose sender must hear a failure to open the
+    /// session, and the files a prompt among them is sent with.
     Submit {
         input: Input,
+        load: Vec<String>,
         refused: Sink<Event>,
     },
     /// A view wants what happens from now on. It first gets `Head`, and
@@ -440,25 +451,8 @@ impl<W: Workers> Actor<W> {
         let mut asked = false;
 
         match mail {
-            Mail::Input(input) | Mail::Submit { input, .. } => {
-                let effects = match input {
-                    Input::Settings {
-                        client,
-                        key,
-                        change,
-                    } if change.profile.is_some() && change.frame.is_none() => {
-                        self.switch(client, key, change, now)
-                    }
-
-                    input => self.machine.handle(input, now),
-                };
-
-                if let Err(error) = self.perform(effects) {
-                    let fault = error.report(false);
-                    self.publish(Event::Fault(fault.clone()));
-                    self.fault = Some(fault);
-                }
-            }
+            Mail::Input(input) => self.take(input, &[], now),
+            Mail::Submit { input, load, .. } => self.take(input, &load, now),
 
             Mail::Subscribe(mut view) => {
                 let mut events = vec![Event::Head {
@@ -507,6 +501,62 @@ impl<W: Workers> Actor<W> {
         self.tell(at, gone, asked);
 
         !gone
+    }
+
+    /// Takes one input, with the files it is sent with.
+    fn take(&mut self, mut input: Input, load: &[String], now: Now) {
+        let effects = match self.along(&mut input, load) {
+            Err(refused) => vec![refused],
+
+            Ok(()) => match input {
+                Input::Settings {
+                    client,
+                    key,
+                    change,
+                } if change.profile.is_some() && change.frame.is_none() => {
+                    self.switch(client, key, change, now)
+                }
+
+                input => self.machine.handle(input, now),
+            },
+        };
+
+        if let Err(error) = self.perform(effects) {
+            let fault = error.report(false);
+            self.publish(Event::Fault(fault.clone()));
+            self.fault = Some(fault);
+        }
+    }
+
+    /// A prompt sent with files ends with their text before the machine
+    /// has it: the log holds what the model reads. A file that cannot be
+    /// read refuses the prompt.
+    fn along(&mut self, input: &mut Input, load: &[String]) -> std::result::Result<(), Effect> {
+        let Input::Prompt {
+            client,
+            key,
+            text,
+            own,
+            ..
+        } = input
+        else {
+            return Ok(());
+        };
+        if load.is_empty() {
+            return Ok(());
+        }
+
+        let written = text.len();
+        let refused = |error| Effect::Refused {
+            client: client.clone(),
+            key: *key,
+            error,
+        };
+
+        self.workers.loaded(text, load).map_err(refused)?;
+        *own = Some(written);
+
+        Ok(())
     }
 
     /// A change that names a profile and not what it means: the workers

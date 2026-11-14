@@ -23,7 +23,7 @@ use std::{collections::VecDeque, sync::Arc};
 
 /// The version of what goes over a connection: `Up`, `Down` and all they
 /// hold. Owner and client must agree on it.
-pub const VERSION: u32 = 8;
+pub const VERSION: u32 = 9;
 
 /// What every version reads of a first message, up or down, whatever else
 /// the message holds: a `Hello` only ever gains fields. It is how two of
@@ -113,6 +113,20 @@ pub enum Up {
         session: String,
         key: u64,
         text: String,
+        /// Files the person sends along, each `MOUNT/PATH` of a mount of
+        /// the session's profile, also of one the model does not read.
+        /// The text of each follows the prompt's in this order, an empty
+        /// line before it, and the session keeps the prompt so. `Refused`
+        /// answers a file that cannot be read, and a prompt that is too
+        /// long with them: nothing is taken then.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        load: Vec<String>,
+    },
+    /// The files a person can send along with a prompt in a session of
+    /// `profile`. `Loadable` or `Failed` answers by `tag`.
+    Loadable {
+        tag: u64,
+        profile: String,
     },
     /// Take queued prompts back.
     Withdraw {
@@ -222,6 +236,11 @@ pub enum Down {
         tag: u64,
         profiles: Vec<String>,
     },
+    /// The files of the profile's mounts, by mount and then by name.
+    Loadable {
+        tag: u64,
+        files: Vec<Loadable>,
+    },
     /// What was asked with `tag` is done, where nothing more is to say.
     Done {
         tag: u64,
@@ -243,6 +262,16 @@ pub enum Down {
         from: Seq,
         records: Vec<Arc<Record>>,
     },
+}
+
+/// A file a person can send along with a prompt.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Loadable {
+    /// As `load` names it: `MOUNT/PATH`.
+    pub name: String,
+    /// What the file says it is for, when it says: a skill's description.
+    pub about: String,
 }
 
 /// What a view is told.

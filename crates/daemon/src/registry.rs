@@ -31,7 +31,7 @@ use lh_host::{
     session::id,
 };
 use lh_session::{
-    protocol::{Down, Event},
+    protocol::{Down, Event, Loadable},
     record::Seq,
     roster::Brief,
 };
@@ -66,6 +66,12 @@ pub trait Host {
     /// The profiles a person can start a session of, the default first.
     /// A host that knows one kind of session names none.
     fn profiles(&self) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
+    /// The files a person can send along with a prompt in a session of
+    /// `profile`, the default's when it is empty.
+    fn loadable(&self, _profile: &str) -> Result<Vec<Loadable>> {
         Ok(Vec::new())
     }
 }
@@ -113,6 +119,11 @@ pub enum Post {
     },
     /// Which profiles a new session can be of.
     Profiles(Sink<Result<Vec<String>>>),
+    /// The files a prompt can be sent with in a session of `profile`.
+    Loadable {
+        profile: String,
+        reply: Sink<Result<Vec<Loadable>>>,
+    },
     /// A session's actor says how it stands. `life` is which start of the
     /// session speaks; 0 is a session nobody owns, read from its log.
     Report {
@@ -219,7 +230,9 @@ fn refuse(mail: Mail, error: &Error) {
         Mail::Read { mut reply, .. } => {
             reply.send(Err(error.clone()));
         }
-        Mail::Submit { input, mut refused } => {
+        Mail::Submit {
+            input, mut refused, ..
+        } => {
             if let Some((client, key)) = input.sender() {
                 refused.send(Event::Refused {
                     client: client.into(),
@@ -311,6 +324,10 @@ impl<H: Host> Registry<H> {
 
             Post::Profiles(mut reply) => {
                 let _ = reply.send(self.host.profiles());
+            }
+
+            Post::Loadable { profile, mut reply } => {
+                let _ = reply.send(self.host.loadable(&profile));
             }
 
             Post::Report { id, life, report } => self.report(&id, life, *report),

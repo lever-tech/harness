@@ -343,11 +343,11 @@ fn the_session_goes_on_as_a_profile_the_owner_lists_and_says_so_once_it_does() {
     });
 
     kind(&mut app, "/profile");
-    let asks = [Intent::Send(Up::Profiles { tag: 1 })];
+    let asks = [Intent::Send(Up::Profiles { tag: 2 })];
     assert_eq!(press(&mut app, char(' ')), asks);
 
     let offered = Down::Profiles {
-        tag: 1,
+        tag: 2,
         profiles: vec!["sol".into(), "luna".into()],
     };
     app.handle(Occurrence::Down(offered), 0);

@@ -183,6 +183,7 @@ fn prompt(connection: &mut Connection, session: &str, key: u64) {
             session: session.into(),
             key,
             text: "go".into(),
+            load: Vec::new(),
         })
         .unwrap();
 }
@@ -312,6 +313,7 @@ fn second_daemon_fails_plainly_and_missing_session_prompt_is_refused() {
             session: "missing".into(),
             key: 42,
             text: "must not vanish".into(),
+            load: Vec::new(),
         })
         .unwrap();
     assert!(
@@ -632,6 +634,7 @@ fn a_client_that_never_reads_cannot_delay_another_turn() {
             session: session.clone(),
             key: 1,
             text: "x".repeat(PROMPT_LIMIT),
+            load: Vec::new(),
         })
         .unwrap();
     assert_eq!(done(&connection, &mut Mirror::new(4)), Outcome::Completed);
