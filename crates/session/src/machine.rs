@@ -16,6 +16,7 @@
 //! before it is handed out, so the machine never holds a fact its log lacks.
 mod call;
 mod compact;
+mod go_on;
 mod request;
 mod rewind;
 pub mod settings;
@@ -101,6 +102,13 @@ pub enum Input {
         /// session is carved out of it again before the prompt is taken.
         grant: Option<Box<Grant>>,
     },
+    /// Go on with a turn that failed, was stopped or was cut by a restart,
+    /// with no new prompt, in a session that is idle.
+    Continue {
+        attended: bool,
+        client: String,
+        key: u64,
+    },
     /// No agent this session started runs, and none ended a turn it was
     /// not told of: the answer to the `Rest` of the same key.
     Rested { key: u64 },
@@ -154,6 +162,7 @@ impl Input {
             Self::Settings { client, key, .. }
             | Self::Compact { client, key, .. }
             | Self::Prompt { client, key, .. }
+            | Self::Continue { client, key, .. }
             | Self::Rewind { client, key, .. } => Some((client, *key)),
             _ => None,
         }
@@ -493,6 +502,11 @@ impl Machine {
                 attended,
                 now,
             ),
+            Input::Continue {
+                attended,
+                client,
+                key,
+            } => self.go_on(client, key, attended, now),
             Input::Rested { key } => self.rested(key, now),
             Input::Withdraw { inputs } => self.withdraw(inputs),
             Input::Stop => self.stop(now),

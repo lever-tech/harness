@@ -96,6 +96,10 @@ fn every_message_up_reads_back_as_it_was() {
             tag: 12,
             session: "abcd1234".into(),
         },
+        Up::Continue {
+            session: session(),
+            key: 13,
+        },
     ];
 
     for up in &ups {

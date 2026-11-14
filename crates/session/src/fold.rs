@@ -24,7 +24,10 @@ use lh_core::{
     usage::{Usage, UsageTotal},
     value::{Ref, valid_loads},
 };
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 #[allow(clippy::useless_attribute, clippy::pub_use)]
 pub use names::Meaning;
@@ -82,6 +85,11 @@ pub struct State {
 
     measured_len: usize,
     names: names::Names,
+
+    /// The last request for a reply failed, and nothing was said since.
+    after_failure: bool,
+    /// What a reply that broke off had shown: text the model did not end.
+    broken: BTreeSet<Source>,
 }
 
 impl Default for State {
@@ -106,6 +114,8 @@ impl Default for State {
             children: BTreeMap::new(),
             measured_len: 0,
             names: names::Names::default(),
+            after_failure: false,
+            broken: BTreeSet::new(),
         }
     }
 }
@@ -273,6 +283,12 @@ impl State {
 
     /// Whether a reply could be recorded now: it answers nothing open and
     /// reuses no call ID.
+    /// Whether the message from `source` is what a reply showed before it
+    /// broke off: the model never ended it.
+    pub fn broken(&self, source: Source) -> bool {
+        self.broken.contains(&source)
+    }
+
     pub fn check_reply(&self, message: &Message) -> Result<()> {
         self.transcript.check(message)
     }
@@ -343,6 +359,7 @@ impl State {
                 require(self.turn.is_none() && *turn == self.turns() + 1)?;
                 require(self.frame.is_some())?;
 
+                self.after_failure = false;
                 self.turn = Some(Turn {
                     number: *turn,
                     started_ms: match record {
@@ -377,6 +394,10 @@ impl State {
                         self.names.result(seq, call, result);
                     }
                 }
+                // Only what a broken reply showed follows a failed request.
+                if std::mem::take(&mut self.after_failure) {
+                    self.broken.insert(Source::record(seq));
+                }
                 self.place(Source::record(seq), seq, Arc::new((**message).clone()));
             }
 
@@ -387,6 +408,9 @@ impl State {
                 let measures = attempt.error.is_none() && !attempt.summary;
                 if measures && attempt.usage.is_some() {
                     self.measured_len = self.context().len();
+                }
+                if !attempt.summary {
+                    self.after_failure = attempt.error.is_some();
                 }
             }
 

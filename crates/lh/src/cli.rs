@@ -48,7 +48,7 @@ const SPECS: &[Spec] = &[
     ),
     (
         "run",
-        "[--config FILE] [--state-dir DIR] --session ID|new (--prompt TEXT | --prompt-file FILE) [--profile NAME] [--auto] [--json]",
+        "[--config FILE] [--state-dir DIR] --session ID|new (--prompt TEXT | --prompt-file FILE | --continue) [--profile NAME] [--auto] [--json]",
         "print one reply, stopping at approval; --session new creates a session",
         run::run,
     ),

@@ -141,12 +141,14 @@ impl View {
     fn refused(&mut self, key: u64, error: &str) -> String {
         self.rewinding.take_if(|(asked, _)| *asked == key);
 
+        let why = worded(error);
+
         match self.sent.take_if(|(sent, _)| *sent == key) {
             Some((_, text)) => {
                 self.restore(text);
-                format!("not sent: {error}")
+                format!("not sent: {why}")
             }
-            None => format!("not done: {error}"),
+            None => format!("not done: {why}"),
         }
     }
 
@@ -232,5 +234,16 @@ impl View {
 
             _ => {}
         }
+    }
+}
+
+/// A refusal a person meets in the course of work, in words; any other by
+/// its name.
+fn worded(error: &str) -> &str {
+    match error {
+        "SessionBusy" | "Busy" => "the session is at work",
+        "NothingToContinue" => "nothing to go on with: the last answer was finished",
+        "NothingToRewind" => "that is where the session is",
+        _ => error,
     }
 }

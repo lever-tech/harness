@@ -240,6 +240,10 @@ impl App {
             Action::Deny => self.answer(Approval::Deny, None, intents),
             Action::Later => self.view.deferred = self.view.question().map(str::to_owned),
 
+            Action::Continue => {
+                self.keyed(|session, key| Up::Continue { session, key }, intents);
+            }
+
             Action::Sessions => self.menus.push(self.sessions()),
             Action::Before => self.before(),
             Action::Archive { listed } => self.archive(listed, intents),

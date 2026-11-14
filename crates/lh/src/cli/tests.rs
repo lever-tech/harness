@@ -31,7 +31,10 @@ fn usages_are_the_grammar() {
             (false, one("config", true)),
             (false, one("state-dir", true)),
             (true, one("session", true)),
-            (true, vec![("prompt", true), ("prompt-file", true)]),
+            (
+                true,
+                vec![("prompt", true), ("prompt-file", true), ("continue", false)]
+            ),
             (false, one("profile", true)),
             (false, one("auto", false)),
             (false, one("json", false)),

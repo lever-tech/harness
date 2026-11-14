@@ -63,6 +63,8 @@ pub enum Action {
     /// Write the draft in the person's own editor.
     Edit,
     Stop,
+    /// Go on with a turn that did not end well.
+    Continue,
     Compact,
     Rewind,
     Name,
@@ -176,6 +178,13 @@ pub static COMMANDS: &[Command] = &[
         Action::Stop,
         Argument::None,
         &[(H, "ctrl+c"), (C, "ctrl+c")],
+    ),
+    named(
+        "continue",
+        "go on with a turn that failed or was stopped, as if it had not",
+        Action::Continue,
+        Argument::None,
+        &[(H, "c")],
     ),
     named(
         "compact",
