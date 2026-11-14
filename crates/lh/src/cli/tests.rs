@@ -110,6 +110,28 @@ fn a_word_that_begins_commands_names_what_may_follow_it() {
 }
 
 #[test]
+fn a_command_after_options_is_told_that_it_comes_first() {
+    let usage = |line: &str| {
+        let error = parse(&args(line)).err().unwrap();
+
+        error.report(false)
+    };
+
+    let run = usage("--state-dir /tmp/s run --session new");
+    assert!(run.contains("argument: run\n"), "{run}");
+    assert!(run.contains("a command comes before its options"), "{run}");
+    assert!(run.contains("usage: lh run [--config FILE]"), "{run}");
+
+    let config = usage("--config c.yaml config check");
+    assert!(config.contains("usage: lh config check | show | help | default"));
+
+    // Any other word there is only one the options do not take.
+    let word = usage("--auto fast");
+    assert!(!word.contains("comes before"), "{word}");
+    assert!(word.contains("usage: lh [--config FILE]"), "{word}");
+}
+
+#[test]
 fn what_a_session_is_made_with_is_refused_for_one_that_is_made() {
     for line in [
         "--session a --profile b",

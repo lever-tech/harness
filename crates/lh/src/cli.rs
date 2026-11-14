@@ -224,11 +224,20 @@ impl<'a> Invocation<'a> {
 fn invalid(argument: &str, spec: Option<&Spec>) -> Error {
     let usage = spec.map_or_else(
         || "lh [COMMAND] [OPTIONS]; lh --help".to_owned(),
-        |(words, usage, ..)| format!("lh {words} {usage}"),
+        |(words, usage, ..)| written(words, usage),
     );
     Error::new(Error::INVALID_INVOCATION)
         .with(Fact::Detail("argument", argument.into()))
         .with(Fact::Detail("usage", usage))
+}
+
+/// How a command is written: its words, where it has any, then what may
+/// follow them.
+fn written(words: &str, usage: &str) -> String {
+    let parts = ["lh", words, usage];
+    let said: Vec<&str> = parts.into_iter().filter(|part| !part.is_empty()).collect();
+
+    said.join(" ")
 }
 
 /// No command begins as `args` do. Where their first word begins some, the
@@ -251,6 +260,31 @@ fn unknown(args: &[String]) -> Error {
             format!("lh {first} {}", family.join(" | ")),
         ))
 }
+
+/// A command met after options, where the options alone open the UI: it
+/// is told that it comes first, with what may follow it.
+fn late(arg: &str) -> Option<Error> {
+    let begins = |(words, ..): &&Spec| !arg.is_empty() && words.split(' ').next() == Some(arg);
+    let family: Vec<&Spec> = SPECS.iter().filter(begins).collect();
+
+    let usage = match family[..] {
+        [] => return None,
+        [(words, usage, ..)] => written(words, usage),
+        _ => {
+            let follows = |(words, ..): &&Spec| words.strip_prefix(arg)?.strip_prefix(' ');
+            let follow: Vec<&str> = family.iter().filter_map(follows).collect();
+
+            format!("lh {arg} {}", follow.join(" | "))
+        }
+    };
+    let error = Error::new(Error::INVALID_INVOCATION)
+        .with(Fact::Detail("argument", arg.into()))
+        .with(Fact::Reason("a command comes before its options".into()))
+        .with(Fact::Detail("usage", usage));
+
+    Some(error)
+}
+
 /// The command whose words start `args`. Bare options open the UI.
 fn spec(args: &[String]) -> Option<&'static Spec> {
     let given = |words: &str| {
@@ -287,7 +321,9 @@ fn parse(args: &[String]) -> Result<Invocation<'_>> {
         }
         if ended || !arg.starts_with("--") {
             if invocation.values.len() == positionals.len() {
-                return Err(invalid(arg, Some(spec)));
+                let late = spec.0.is_empty().then(|| late(arg)).flatten();
+
+                return Err(late.unwrap_or_else(|| invalid(arg, Some(spec))));
             }
             invocation.values.push(arg);
             rest = tail;
