@@ -1,31 +1,34 @@
 
 
 #[test]
-fn a_profiles_shell_is_a_command_kept_as_written() {
-    let shell = |cfg: Config| cfg.profile.shell.clone();
-    let default = shell(config(profile(json!({}))).unwrap());
-    assert_eq!(default, "printf '%s\\n' env -C \"$PWD\" bash -c");
-    // A profile's wins whole, and two profiles keep two.
-    let ssh = json!({"shell": "printf '%s\\n' ssh -T box"});
+fn a_profiles_shells_are_lines_kept_as_written() {
+    let shells = |cfg: Config| cfg.profile.shells.clone();
+    let one = |line: &str| vec![("shell".to_owned(), line.to_owned())];
+    let default = shells(config(profile(json!({}))).unwrap());
+    assert_eq!(default, one(lh_config::layer::SHELL));
+
+    // A profile's win whole, and two profiles keep two.
+    let ssh = json!({"shells": {"box": "printf '%s\\n' ssh -T box"}});
     let mut places = profile(ssh.clone());
     places["default"] = json!("a");
     places["profiles"]["b"] = profile(json!({"shell": "./pick"}))["profiles"]["a"].clone();
     assert_eq!(
-        shell(config(places.clone()).unwrap()),
-        "printf '%s\\n' ssh -T box"
+        shells(config(places.clone()).unwrap()),
+        [("box".to_owned(), "printf '%s\\n' ssh -T box".to_owned())]
     );
     let there = from_source(
         Path::new("/tmp/config.yaml"),
         Some("b"),
         places.to_string().into(),
     );
-    assert_eq!(shell(there.unwrap()), "./pick");
+    assert_eq!(shells(there.unwrap()), one("./pick"));
+
     let long = "a".repeat(4097);
     for bad in ["", " \n", "a\0b", &long] {
         fails(
             config(profile(json!({"shell": bad}))),
             "InvalidConfig",
-            "field `shell`",
+            "field `shells`",
         );
     }
     // The shown value names the writing file and line.
@@ -295,35 +298,72 @@ fn a_bad_rule_or_missing_file_names_where() {
     );
 }
 #[test]
-fn shell_words_use_the_requested_directory_and_failures_name_the_field() {
+fn a_shells_line_runs_in_the_requested_directory_with_its_words_and_failures_name_it() {
     let tmp = tempdir();
     let path = tmp.path().join("config.json");
-    let write = |command: &str| {
+    let write = |shells: Value| {
         lh_testkit::write(
             &path,
             lh_testkit::config(json!({"profiles": {"a": {
-                "endpoint": "http://127.0.0.1:1/model", "model": "m", "shell": command,
+                "endpoint": "http://127.0.0.1:1/model", "model": "m", "shells": shells,
                 "command_timeout_s": 5
             }}})),
         );
+
+        Config::load(&path, None).unwrap()
     };
     let clock = Clock::test(None);
-    write("printf '%s\n' env -C \"$PWD\" 'a b'");
-    let cfg = Config::load(&path, None).unwrap();
-    let argv = shell(&cfg, tmp.path(), &clock).unwrap();
-    assert_eq!(
-        argv.words(),
-        ["env", "-C", tmp.path().to_str().unwrap(), "a b"]
-    );
+    let here = tmp.path().to_str().unwrap();
+    let words = |words: &[&str]| words.iter().map(|word| (*word).to_owned()).collect::<Vec<_>>();
+
+    let cfg = write(json!({
+        "sh": "printf '%s\n' env -C \"$PWD\" 'a b'",
+        "db": "printf '%s\n' psql \"${1:-main}\" \"$#\"",
+    }));
+    let sh = launcher(&cfg, "sh", &[], tmp.path(), &clock).unwrap();
+    assert_eq!(sh.words(), ["env", "-C", here, "a b"]);
+
+    // The words are the line's arguments, each whole.
+    let db = launcher(&cfg, "db", &[], tmp.path(), &clock).unwrap();
+    assert_eq!(db.words(), ["psql", "main", "0"]);
+    let db = launcher(&cfg, "db", &words(&["a b; c"]), tmp.path(), &clock).unwrap();
+    assert_eq!(db.words(), ["psql", "a b; c", "1"]);
+
+    // A session's shells are the profile's, in its order: a line runs only
+    // for a shell the session has no launcher of.
+    let kept = [Shell {
+        name: "db".into(),
+        launcher: db.clone(),
+    }];
+    let all = shells(&cfg, &kept, tmp.path(), &clock).unwrap();
+    let pairs: Vec<_> = all.iter().map(|shell| (shell.name.as_str(), &shell.launcher)).collect();
+    assert_eq!(pairs, [("db", &db), ("sh", &sh)]);
+
+    // The default line's first word is a directory, as `cd` reads one.
+    std::fs::create_dir(tmp.path().join("sub dir")).unwrap();
+    let cfg = write(json!({"shell": lh_config::layer::SHELL}));
+    let at = |text: &[&str]| {
+        let argv = launcher(&cfg, "shell", &words(text), tmp.path(), &clock).unwrap();
+        argv.words()[2].clone()
+    };
+    assert_eq!(at(&[]), here);
+    assert_eq!(at(&["'sub dir'"]), format!("{here}/sub dir"));
+    assert_eq!(at(&["sub\\ dir/.."]), here);
+
+    let named = |error: &Error| {
+        let facts = error.facts();
+        facts.contains(&lh_core::error::Fact::Field("shells"))
+            && facts.contains(&lh_core::error::Fact::Detail("shell", "shell".into()))
+    };
+    let error = launcher(&cfg, "shell", &words(&["absent"]), tmp.path(), &clock).unwrap_err();
+    assert!(named(&error), "{error}");
+
     for bad in ["exit 3", "true", "printf '%s\n' ./relative -c"] {
-        write(bad);
-        let cfg = Config::load(&path, None).unwrap();
-        let error = shell(&cfg, tmp.path(), &clock).unwrap_err();
-        assert!(
-            error
-                .facts()
-                .contains(&lh_core::error::Fact::Field("shell")),
-            "{bad}: {error}"
-        );
+        let cfg = write(json!({"shell": bad}));
+        let error = launcher(&cfg, "shell", &[], tmp.path(), &clock).unwrap_err();
+        assert!(named(&error), "{bad}: {error}");
     }
+
+    let error = launcher(&cfg, "other", &[], tmp.path(), &clock).unwrap_err();
+    assert_eq!(error.name(), "UnknownShell");
 }

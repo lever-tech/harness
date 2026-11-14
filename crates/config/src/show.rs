@@ -27,13 +27,22 @@ pub fn show(cfg: &Config, tree: &Tree, home: impl Fn(&Path) -> String) -> Result
             .map(|(name, mount)| (name, path_value(&mount.dir)))
             .collect::<BTreeMap<_, _>>()
     };
+    let tools = &profile.tool_descriptions;
+    let mut described: BTreeMap<_, _> = (tools.shells.iter())
+        .map(|(name, path)| (name.as_str(), Some(path)))
+        .collect();
+    described.insert("mcp", tools.mcp.as_ref());
+    described.insert("agent", tools.agent.as_ref());
+    let described: BTreeMap<_, _> = (described.into_iter())
+        .map(|(name, path)| (name, path.map(|path| path_value(path))))
+        .collect();
     let mut values = json!({
         "effort": profile.effort,
         "rules": profile.rules.as_ref().map(|paths| paths.iter().map(|path| path_value(path)).collect::<Vec<_>>()), "compact": profile.compact.as_ref().map(|paths| paths.iter().map(|path| path_value(path)).collect::<Vec<_>>()),
-        "tool_descriptions": {"shell":profile.tool_descriptions.shell.as_ref().map(|path| path_value(path)), "mcp":profile.tool_descriptions.mcp.as_ref().map(|path| path_value(path)), "agent":profile.tool_descriptions.agent.as_ref().map(|path| path_value(path))},
+        "tool_descriptions": described,
         "mcp": [], "agents": profile.agents,
         "policy": serde_json::from_str::<Value>(&profile.policy.json()).expect("policy JSON"),
-        "shell": profile.shell, "mounts": mounts(false), "private_mounts": mounts(true),
+        "mounts": mounts(false), "private_mounts": mounts(true),
         "compact_threshold": profile.compact_threshold, "compact_reserve": p.typed::<u32>("compact_reserve")?.unwrap_or(32000),
         "compaction": profile.compaction, "command_output_bytes": profile.command_output_bytes,
         "command_timeout_s": profile.command_timeout_s, "max_running_agents":profile.max_running_agents,
@@ -58,7 +67,6 @@ pub fn show(cfg: &Config, tree: &Tree, home: impl Fn(&Path) -> String) -> Result
         json!({"server":server_value,"name": &**name,"tools":tools})
     }).collect();
     values["mcp"] = json!(selections);
-    // Policy must retain rule order, unlike an ordinary JSON map.
     let mut out = format!("# profile {} of {root}\n", cfg.name);
     out += "model:\n";
     let model_values = json!({
@@ -95,18 +103,29 @@ pub fn show(cfg: &Config, tree: &Tree, home: impl Fn(&Path) -> String) -> Result
         schema::PROFILE,
         &values,
         0,
-        &["model", "policy"],
+        &["model", "policy", "shells"],
         prefix,
     );
     for server in &profile.absent_servers {
         out += &format!("# {server}: absent\n");
     }
     let mut policy = profile.policy.clone();
-    for argv in policy.programs() {
-        if argv.program.is_absolute() {
-            argv.program = path_value(&argv.program).into();
+    let tools: Vec<String> = policy.tools().map(str::to_owned).collect();
+    for tool in &tools {
+        for argv in policy.programs(tool) {
+            if argv.program.is_absolute() {
+                argv.program = path_value(&argv.program).into();
+            }
         }
     }
+
+    // The shells and each tool's rules are in the order written, which an
+    // ordinary JSON map would sort.
+    let shell = |(name, line): &(String, String)| format!("{}: {}", json!(name), json!(line));
+    let shells: Vec<_> = profile.shells.iter().map(shell).collect();
+    let written = origin(&p, "shells", prefix);
+    out += &format!("shells: {{{}}}  # {written}\n", shells.join(", "));
+
     let origin = origin(&p, "policy", prefix);
     out += &format!("policy: {}  # {origin}\n", policy.json());
     Ok(out)

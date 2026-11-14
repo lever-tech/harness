@@ -165,6 +165,7 @@ fn command(steps: &[&str]) -> Command {
 fn shell_call(environment: &Argv, command: &str, timeout: u32) -> ShellCall {
     ShellCall {
         tool_call_id: "call".into(),
+        name: "shell".into(),
         command: Some(command.into()),
         shell: environment.clone(),
         timeout,

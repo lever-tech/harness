@@ -2,6 +2,7 @@
 //! intents and screens out.
 use super::common::*;
 use lh_core::{
+    argv::Shell,
     model::Effort,
     policy::Approval,
     status::{Phase, Status},
@@ -10,7 +11,7 @@ use lh_front::Line;
 use lh_front::keys::{Code, Key};
 use lh_session::{
     machine::Live,
-    protocol::{Down, Event, Glance, Up},
+    protocol::{Down, Event, Glance, Launch, Up},
     record::Record,
     roster::Brief,
 };

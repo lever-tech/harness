@@ -104,6 +104,36 @@ impl Argv {
     }
 }
 
+/// One of a session's shells: the name of its tool, and what the tool's
+/// commands run through, each as the last argument.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Shell {
+    pub name: String,
+    pub launcher: Argv,
+}
+
+/// The name of the one shell of a profile that names none.
+pub const SHELL_NAME: &str = "shell";
+
+/// The shells a profile may have at most: each is a tool, whose own
+/// description every request carries.
+pub const SHELL_LIMIT: usize = 16;
+
+/// Whether a session can keep `shells`: one to `SHELL_LIMIT`, each under a
+/// name of its own, with a launcher it can keep.
+pub fn kept(shells: &[Shell]) -> bool {
+    let named = |shell: &Shell| crate::conversation::shell_named(&shell.name);
+    let once = |(index, shell): (usize, &Shell)| {
+        (shells[..index].iter()).all(|other| other.name != shell.name)
+    };
+
+    (1..=SHELL_LIMIT).contains(&shells.len())
+        && shells.iter().all(named)
+        && shells.iter().enumerate().all(once)
+        && shells.iter().all(|shell| shell.launcher.shell().is_ok())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -124,6 +154,32 @@ mod tests {
             (&["sh", "--", "-c"], false),
         ] {
             assert_eq!(parse(argv).unwrap().takes_dash(), dash, "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn a_session_keeps_one_to_sixteen_shells_each_under_its_own_name() {
+        let shell = |name: &str, program: &str| Shell {
+            name: name.into(),
+            launcher: Argv::try_from(vec![program.to_owned(), "-c".to_owned()]).unwrap(),
+        };
+        let many =
+            |n: usize| -> Vec<Shell> { (0..n).map(|i| shell(&format!("s{i}"), "sh")).collect() };
+
+        assert!(kept(&[shell("shell", "sh"), shell("db", "psql")]));
+        assert!(kept(&many(SHELL_LIMIT)));
+
+        for bad in [
+            Vec::new(),
+            many(SHELL_LIMIT + 1),
+            vec![shell("db", "sh"), shell("db", "psql")],
+            vec![shell("mcp", "sh")],
+            vec![shell("agent", "sh")],
+            vec![shell("a b", "sh")],
+            vec![shell("sh", "./relative")],
+            vec![shell("sh", &"s".repeat(LAUNCHER_LIMIT + 1))],
+        ] {
+            assert!(!kept(&bad), "{bad:?}");
         }
     }
 

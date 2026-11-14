@@ -2,7 +2,7 @@
 use crate::{
     layer::*,
     manual::*,
-    prompts::{AGENT, INSTRUCTIONS, MCP, Prompts, SHELL},
+    prompts::{AGENT, INSTRUCTIONS, MCP, Prompts},
     settings::Config,
     tree::{Source, Tree},
 };
@@ -34,7 +34,7 @@ fn from_source(path: &Path, profile: Option<&str>, source: &str) -> Result<Confi
     let prompts = Prompts {
         instructions: INSTRUCTIONS.to_owned(),
         compact: "Summarize.".to_owned(),
-        shell: SHELL.to_owned(),
+        shells: Default::default(),
         mcp: MCP.to_owned(),
         agent: AGENT.to_owned(),
         mounts: String::new(),

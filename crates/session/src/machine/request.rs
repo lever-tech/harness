@@ -72,8 +72,7 @@ impl Machine {
 
         // The frame is the profile's alone: what commands run through is
         // the session's, and is said as it is now.
-        let shell = self.state.shell().expect("a session has a shell");
-        frame.tools = placed(&frame.tools, shell);
+        frame.tools = placed(&frame.tools, self.state.shells());
 
         self.requests += 1;
         let id = self.requests;

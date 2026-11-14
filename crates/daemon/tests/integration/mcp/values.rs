@@ -164,6 +164,7 @@ fn stored_structured_value_is_the_exact_input_of_a_later_shell() {
             grant,
             request: ToolRequest::Shell(ShellCall {
                 tool_call_id: "loaded".into(),
+                name: "shell".into(),
                 command: Some("cat".into()),
                 shell: Argv::read("/bin/sh\n-c").unwrap(),
                 timeout: 10,

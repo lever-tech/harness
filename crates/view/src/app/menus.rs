@@ -9,11 +9,11 @@ use crate::{
     menu::{Item, Menu},
     page,
 };
-use lh_core::{conversation::Message, model::Effort, policy::Approval};
+use lh_core::{argv::Shell, conversation::Message, model::Effort, policy::Approval};
 use lh_front::keys::{Code, Key};
 use lh_session::{
     history::{Id, Kind, Node},
-    protocol::Up,
+    protocol::{Launch, Up},
     record::Seq,
 };
 
@@ -40,6 +40,8 @@ pub(super) enum Choice {
     /// This profile, for what the stage asks one for: a new session, or
     /// the session shown.
     Profile(String),
+    /// This shell of the session, to run through what its line prints.
+    Shell(String),
     /// This file of a mount, to send along.
     File(String),
     /// This text, into the draft.
@@ -136,6 +138,23 @@ impl App {
 
             (Argument::Text, Action::Name) => typed("name", glance.name.as_deref().unwrap_or("")),
             (Argument::Text, Action::Explain) => typed("deny · what to do instead", ""),
+
+            // What a word means is its line's to say: the session's shells
+            // are listed, each with what it runs through now.
+            (Argument::Text, Action::Shell) => {
+                let shell = |shell: &Shell| {
+                    let choice = Choice::Shell(shell.name.clone());
+
+                    item(&shell.name, &shell.launcher.line(), String::new(), choice)
+                };
+                let items = glance.shells.iter().map(shell).collect();
+                let asks = "shell · a shell, then what its line reads, such as a directory";
+
+                Stage {
+                    menu: Menu::new(asks, items).typed(""),
+                    ..typed("", "")
+                }
+            }
             (Argument::Text, _) => typed(&format!("{} · {}", command.name, command.about), ""),
 
             (Argument::Effort, _) => {
@@ -246,6 +265,11 @@ impl App {
         // the text is the choice only when it names nothing listed.
         let chosen = stage.menu.chosen().cloned();
 
+        // A shell's line reads any text, a word of what is listed too: a
+        // shell is chosen from the list only while nothing is typed.
+        let typed = !stage.menu.query().trim().is_empty();
+        let chosen = chosen.filter(|_| !(typed && stage.text == Some(Action::Shell)));
+
         if let (Some(action), None) = (stage.text, &chosen) {
             let text = stage.menu.query().trim().to_owned();
 
@@ -280,6 +304,11 @@ impl App {
 
                 self.menus.clear();
                 self.say(action, profile, intents);
+            }
+
+            Some(Choice::Shell(shell)) => {
+                self.menus.clear();
+                self.say(Action::Shell, shell, intents);
             }
 
             Some(Choice::Text(text)) => {
@@ -408,6 +437,8 @@ impl App {
                 self.set(change, intents);
             }
 
+            Action::Shell => self.launch(&text.unwrap_or_default(), intents),
+
             Action::Explain => self.answer(Approval::Deny, text, intents),
 
             // No profile is the owner's default.
@@ -434,6 +465,36 @@ impl App {
         intents.push(Intent::Send(up(self.view.session.clone(), self.key)));
 
         self.key
+    }
+
+    /// Asks for a shell of the session to run through what its profile's
+    /// line prints, given the rest of `text` to read: the shell `text`
+    /// begins with the name of, else the first. With nothing to read, the
+    /// line prints what it did when the session began.
+    fn launch(&mut self, text: &str, intents: &mut Vec<Intent>) {
+        let shells = &self.view.mirror.glance.shells;
+        let (first, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+
+        let (shell, word) = match shells.iter().find(|shell| shell.name == first) {
+            Some(shell) => (Some(shell), rest.trim()),
+            None => (shells.first(), text),
+        };
+        let Some(shell) = shell else {
+            return self.tell("the session is not read yet".into());
+        };
+
+        let launch = Launch {
+            name: shell.name.clone(),
+            words: Some(word.to_owned())
+                .filter(|word| !word.is_empty())
+                .into_iter()
+                .collect(),
+        };
+        let change = Change {
+            shell: Some(launch),
+            ..Change::default()
+        };
+        self.set(change, intents);
     }
 
     /// Asks for the session's settings to change.
@@ -464,7 +525,7 @@ pub(super) struct Change {
     pub(super) name: Option<String>,
     pub(super) effort: Option<Effort>,
     pub(super) profile: Option<String>,
-    pub(super) shell: Option<Vec<String>>,
+    pub(super) shell: Option<Launch>,
 }
 
 /// The one stage between a point and going back to it.

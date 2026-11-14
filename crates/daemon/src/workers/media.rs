@@ -204,6 +204,7 @@ mod tests {
         let tmp = lh_testkit::tempdir();
         let settings = settings(tmp.path());
         let call = ShellCall {
+            name: "shell".into(),
             tool_call_id: "file".into(),
             command: Some("fixture".into()),
             shell: lh_core::argv::Argv::read("sh\n-c").unwrap(),

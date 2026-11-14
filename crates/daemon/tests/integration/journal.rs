@@ -84,8 +84,9 @@ fn what_a_client_is_told_could_not_be_done_is_kept_beside_what_it_asked() {
     let dir = Dir::new();
     let (mut connection, down, _posts) = connected(&dir);
 
-    // A launcher of no words is refused before any session is asked.
-    let set = json!({"type": "set", "session": "abcd1234", "key": 7, "shell": []});
+    // Words no line could be run with are refused before any session is asked.
+    let shell = json!({"name": "shell", "words": ["a\u{0}b"]});
+    let set = json!({"type": "set", "session": "abcd1234", "key": 7, "shell": shell});
     connection.read(set.to_string().as_bytes());
 
     let told = serde_json::to_value(down.try_recv().unwrap()).unwrap();

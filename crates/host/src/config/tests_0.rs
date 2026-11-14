@@ -54,11 +54,10 @@ fn fails<T>(result: Result<T>, name: &str, text: &str) -> Error {
     assert!(report.contains(text), "{report}");
     error
 }
-fn prompts(p: &mut Prompts) -> [&mut String; 5] {
+fn prompts(p: &mut Prompts) -> [&mut String; 4] {
     [
         &mut p.instructions,
         &mut p.compact,
-        &mut p.shell,
         &mut p.mcp,
         &mut p.agent,
     ]
@@ -78,12 +77,12 @@ fn prompt_fields_join_their_files_and_unset_ones_are_built_in() {
     assert_eq!(cfg.prompts.mcp, "one\n");
     // A tool the field leaves out keeps its built-in description, as
     // does a prompt no field names.
-    assert_eq!(cfg.prompts.shell, SHELL);
+    assert!(cfg.prompts.shells.is_empty());
     std::fs::remove_file(tmp.path().join("b.md")).unwrap();
     fails(Config::load(&path, None), "FileNotFound", "field `rules`");
     // Unset, every prompt is built in; a profile sets its own.
     let mut cfg = config(profile(json!({}))).unwrap();
-    let built = [INSTRUCTIONS, COMPACT, SHELL, MCP, AGENT];
+    let built = [INSTRUCTIONS, COMPACT, MCP, AGENT];
     assert_eq!(prompts(&mut cfg.prompts).map(|p| p.clone()), built);
     let cfg = config(profile(json!({"rules": []}))).unwrap();
     assert_eq!(cfg.prompts.instructions, "");
@@ -133,7 +132,10 @@ fn the_default_is_a_config_that_runs_as_written() {
     assert_eq!(cfg.name, "claude");
     assert_eq!(cfg.profiles, ["claude", "openrouter", "chatgpt"]);
     assert_eq!(cfg.prompts.instructions, INSTRUCTIONS);
-    assert_eq!(cfg.profile.shell, lh_config::layer::SHELL);
+    assert_eq!(
+        cfg.profile.shells,
+        [("shell".into(), lh_config::layer::SHELL.into())]
+    );
     Config::load(&path, Some("openrouter")).unwrap();
     // ChatGPT ships without a model: the placeholder is refused.
     let error = Config::load(&path, Some("chatgpt")).err().unwrap();

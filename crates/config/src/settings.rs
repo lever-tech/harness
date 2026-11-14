@@ -49,7 +49,9 @@ pub struct Profile {
     pub agents: Vec<String>,
     pub max_running_agents: Int<1, 1024>,
     pub extra_body: Option<Map<String, Value>>,
-    pub shell: String,
+    /// The shells in the order written: each one's name, and the line that
+    /// prints what its commands run through. Never empty.
+    pub shells: Vec<(String, String)>,
     /// Each prompt's files; unset, the built-in prompt.
     pub rules: Option<Vec<PathBuf>>,
     pub compact: Option<Vec<PathBuf>>,
@@ -304,12 +306,19 @@ pub fn frame(cfg: &Config, messages: &[Message]) -> Frame {
 pub(crate) fn frame_with_tools(cfg: &Config, used_mcp: bool, used_agent: bool) -> Frame {
     let profile = &cfg.profile;
     let timeout = cfg.profile.command_timeout_s.0;
-    let mut tools = vec![lh_core::conversation::shell_schema(
-        &cfg.prompts.shell,
-        timeout,
-        &profile.media,
-        &cfg.prompts.mounts,
-    )];
+    // What `load` reads is said once, by the first shell.
+    let mut mounted = cfg.prompts.mounts.as_str();
+    let mut tools = Vec::new();
+
+    for (name, _) in &profile.shells {
+        let text = cfg.prompts.shells.get(name);
+        let text = text.map_or(crate::prompts::SHELL, String::as_str);
+        let shell = lh_core::conversation::shell_schema;
+
+        tools.push(shell(name, text, timeout, &profile.media, mounted));
+        mounted = "";
+    }
+
     if !profile.mcp.is_empty() || used_mcp {
         let servers = profile.servers();
         tools.push(lh_core::conversation::mcp_schema(
@@ -323,6 +332,7 @@ pub(crate) fn frame_with_tools(cfg: &Config, used_mcp: bool, used_agent: bool) -
             &cfg.prompts.agent,
             &profile.agents,
             profile.max_running_agents.0,
+            &profile.shells[0].0,
         ));
     }
     Frame {

@@ -62,13 +62,13 @@ relative to its directory (full labels outside it); constants use `# default`.
 Header values and credential-command arguments are redacted. It is an inspection
 view, not a credential backup or an export of the whole delegation graph.
 `lh config check` reads every listed profile and its reachable agents, including
-prompts and skills, and reports independent failures together. Neither command runs a key command, shell launcher, policy program or server.
+prompts and skills, and reports independent failures together. Neither command runs a key command, a shell's line, policy program or server.
 
 A session at work keeps the profile as it was read. When a session that
 rested is opened again (after the daemon started anew, or after a long rest)
 its profile is read again, and the session goes on with the model, prompts,
-tools and rules the file names now: the change is a line of its log. Its
-shell stays the one it began with.
+tools and rules the file names now: the change is a line of its log. Each
+of its shells runs through what it did (see Shells).
 
 A command's `--session` accepts an id or any unique beginning with the same
 number of `/` parts. An exact id wins over longer ids that begin alike.
@@ -107,31 +107,50 @@ The input and output rates are required and the two cache rates optional.
 `above` prices a request whose prompt is longer than its `tokens` at its own
 rates, whole: no rate is taken from the base then.
 
-## Shell
+## Shells
 
 ```yaml
 profiles:
   claude:
-    shell: printf '%s\n' env -C "$PWD" bash -c   # the default
-  box:
-    shell: printf '%s\n' ssh -T box
+    shells:      # the default
+      shell: eval "cd ${1:-.}" >/dev/null && printf '%s\n' env -C "$PWD" bash -c
+  ops:
+    shells:
+      bash: printf '%s\n' env -C "$PWD" bash -c
+      box: printf '%s\n' ssh -T box
+      db: printf '%s\n' psql "${1:-main}" -c
 ```
 
-A new session's commands run through the words `shell` prints, one per line,
-each command appended last. It runs once, in `/bin/sh`, with the variables and
-directory of the `lh` that starts the session, for at most `command_timeout_s`;
-a failure, or output that names no program, starts no session. The session
-keeps what it printed and names it in the shell tool's description, so the
-model knows where it works: it holds no secret. Commands start in `/`, so
-only the shell says where they run. Child agents inherit their parent's
-shell. A session created with `/new` runs its own profile's shell launcher.
+Each shell is a tool of its name, offered in the order written: 1 to 64 of
+`A-Z a-z 0-9 _ -`, and not `mcp` or `agent`. A profile has 1 to 16;
+without `shells` it has the one above. A shell's commands run through the
+words its line prints, one per line, each command appended last. The line
+runs in `/bin/sh`, with the variables and directory of the `lh` that starts
+the session, for at most `command_timeout_s`; a failure, or output that names
+no program, starts no session. Let a line print at once and leave connecting
+to what it prints: while a session's line runs, what is sent to the others
+waits. The session keeps what the line printed and
+names it in the tool's description, so the model knows where it works: it
+holds no secret. Commands start in `/`, so only the shell says where they run.
 
-lh has no directory of its own to change. To move a session to another
-directory, host or container, change its shell: `/shell` in the terminal puts
-the words in the draft, one per line, to edit and send between turns. The
-next request tells the model where its commands run now, and one line of the
-conversation says that it changed, naming the shell before and the one now:
-what the model made through the other is still where that one ran.
+A line runs once for a session. When the config changes, or the session goes
+on as another profile, a shell keeps what it runs through: only a shell the
+session had none of runs its line, and one the profile no longer has is gone.
+An agent has the shells of its own profile, their lines run where its
+parent's were.
+
+lh has no directory of its own to change. To move a conversation to another
+directory, host or container, `/shell [NAME] TEXT` in the terminal runs the
+line of the shell `NAME` again, with `TEXT` as its one argument, `$1`: what
+it prints is what that shell's commands run through from then on. Without a
+shell's name first, it is the first shell's line; without text, the line
+prints what it does on its own. The default line reads a directory, written
+as for `cd` and relative to where the session began. Only this conversation
+changes, between turns: no agent of it, no other session, nothing in the
+config. The next request tells the model where the shell's commands run now,
+and one line of the conversation says that it changed, naming what they ran
+through before and now: what the model made through the other is still where
+that one ran.
 
 ## MCP servers
 
@@ -241,16 +260,16 @@ profiles:
     private_mounts: {mine: prompts}     # only you send their files
 ```
 
-A mount names a host directory, wherever the session's shell runs. A relative
+A mount names a host directory, wherever the session's shells run. A relative
 path is the config's. Its name is 1 to 64 of `A-Z a-z 0-9 _ -`, and is in
 one of the two maps. Nothing writes to a mount. Only those of `mounts` are
-named in the shell tool's description or reachable by the model.
+named in the first shell's description or reachable by the model.
 
-`load`, on `shell`, `mcp` and `agent`, reads `MOUNT/PATH`: plain names of
+`load`, on a shell, `mcp` and `agent`, reads `MOUNT/PATH`: plain names of
 files and directories, none `.` or `..`, at most 1024 bytes in all. Links
 are followed while they stay in the mount, whose own directory may be a
 link: a mount shows what is in it, never what a file in it points at
-elsewhere. Directories cannot be loaded. On `shell`, `load` without
+elsewhere. Directories cannot be loaded. On a shell, `load` without
 `command` returns the file's content without a process or a policy check;
 with `command`, it supplies stdin. On `mcp`, it supplies the whole arguments
 as one JSON object of at most 16 MiB. On `agent`, it appends text to the prompt.
@@ -263,7 +282,7 @@ YAML front matter has a `description`. A plain file without one is not a
 skill. A directory's `SKILL.md` must describe itself; a present description
 must be valid in either layout. Unknown front-matter keys are ignored.
 The description is shown on one line of at most 1024 characters, after the
-skill's path in the shell tool's description. Paths inside a skill are
+skill's path in the first shell's description. Paths inside a skill are
 relative to its directory. Discovery reads only the first 8 KiB; fences are
 whole `---` lines, optionally after one UTF-8 BOM. A flat file without a
 closed header or a description is not a skill. Each mount scans at most
@@ -298,6 +317,9 @@ policies:
 # A profile selects it with policy: policies/careful.
 ```
 
+- A tool's rules are under its name: `mcp`, `agent`, or a shell's. A name may
+  be a shell's the profile lacks: the rules bind the agents it starts too,
+  whose own profiles may have it.
 - Each key is a [regex-lite](https://docs.rs/regex-lite) regex that must match
   a call's whole text: the command, `SERVER TOOL`, or the child's profile. A
   call that loads `NAME` is checked as `COMMAND < "NAME"`, or
@@ -310,8 +332,9 @@ policies:
   same regex twice is refused.
 - A rule's value is `allow`, `ask`, `deny`, or a program as `[PROGRAM,
   ARG...]`. The program gets the call as JSON on its stdin (`tool`, `text`,
-  `profile`, the session's `shell`, and per call `arguments`,
-  `loads` (frozen value descriptors), or a child's `name` and `prompt`);
+  `profile`, and per call the `launcher` a shell's command runs through,
+  `arguments`, `loads` (frozen value descriptors), or a child's `name` and
+  `prompt`);
 
   exit 0 allows, exit 2 denies and the start of its stderr is the reason,
   anything else asks. It has 10 seconds.

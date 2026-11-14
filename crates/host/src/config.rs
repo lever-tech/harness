@@ -9,11 +9,11 @@ use crate::{
     file::{self, absolute, read},
 };
 use lh_config::{
-    prompts::{self, AGENT, INSTRUCTIONS, MCP, Prompts, SHELL},
+    prompts::{self, AGENT, INSTRUCTIONS, MCP, Prompts},
     settings::{self, LIMIT, Profile},
     tree::{Source, Tree},
 };
-use lh_core::argv::Argv;
+use lh_core::argv::{Argv, Shell};
 use lh_core::conversation::PROMPT_LIMIT;
 use lh_core::error::{Error, Result};
 use std::{
@@ -35,8 +35,6 @@ pub struct Config {
     settings: settings::Config,
     /// The host's variables, which every child process gets whole.
     pub variables: Arc<Variables>,
-    /// The saved shell, or the profile's command resolved for a new session.
-    pub shell: Option<lh_core::argv::Argv>,
 }
 /// A configuration is its settings: the host adds only its variables.
 impl Deref for Config {
@@ -66,7 +64,6 @@ impl Config {
         Ok(Self {
             settings,
             variables: Arc::new(Variables::new(std::env::vars_os().collect())),
-            shell: None,
         })
     }
 
@@ -125,19 +122,30 @@ impl Config {
     }
 }
 
-/// The shell a new session starts with: what the profile's `shell` command
-/// prints, one word per line, run in `directory` with the configuration's
-/// variables. A failure, or words a session cannot keep, names the field.
-pub fn shell(cfg: &Config, directory: &Path, clock: &Clock) -> Result<Argv> {
+/// What the commands of the profile's shell `name` run through: what its
+/// line prints, one word per line, run in `directory` with the
+/// configuration's variables and with `words` as its arguments. A failure,
+/// or words a session cannot keep, names the shell.
+pub fn launcher(
+    cfg: &Config,
+    name: &str,
+    words: &[String],
+    directory: &Path,
+    clock: &Clock,
+) -> Result<Argv> {
     let located = |error: Error| {
         (error.with(lh_core::error::Fact::Detail("profile", cfg.name.clone())))
-            .field("shell")
+            .with(lh_core::error::Fact::Detail("shell", name.to_owned()))
+            .field("shells")
             .path(&cfg.path)
     };
+    let line = (cfg.profile.shells.iter()).find(|(shell, _)| shell == name);
+    let (_, line) = line.ok_or_else(|| located(Error::new("UnknownShell")))?;
+
     let timeout = std::time::Duration::from_secs(cfg.profile.command_timeout_s.0.into());
     let flag = crate::cancel::Flag::new(false);
     let bytes = crate::auth::printed(
-        &cfg.profile.shell,
+        (line, words),
         directory,
         &cfg.variables,
         (2 * lh_core::argv::LAUNCHER_LIMIT, timeout),
@@ -146,7 +154,26 @@ pub fn shell(cfg: &Config, directory: &Path, clock: &Clock) -> Result<Argv> {
     )
     .map_err(located)?;
     let text = String::from_utf8(bytes).map_err(|_| located(Error::new("ShellFailed")))?;
+
     Argv::read(&text).map_err(located)
+}
+
+/// The shells of a session of the profile, in the profile's order: each
+/// runs through what `kept` has under its name, else what its line prints
+/// in `directory`. So a line is run once for a session, and again only
+/// when a person asks.
+pub fn shells(cfg: &Config, kept: &[Shell], directory: &Path, clock: &Clock) -> Result<Vec<Shell>> {
+    let shell = |(name, _): &(String, String)| {
+        let launcher = match kept.iter().find(|shell| shell.name == *name) {
+            Some(kept) => kept.launcher.clone(),
+            None => launcher(cfg, name, &[], directory, clock)?,
+        };
+        let name = name.clone();
+
+        Ok(Shell { name, launcher })
+    };
+
+    cfg.profile.shells.iter().map(shell).collect()
 }
 
 /// A located error already names its writing file, not necessarily the root.
@@ -188,14 +215,16 @@ fn read_prompts(file: &Profile) -> Result<Prompts> {
         None => Ok(built.to_owned()),
     };
     let tools = &file.tool_descriptions;
+    let described = |path: &PathBuf| prompt(std::slice::from_ref(path), "tool_descriptions");
     let tool = |path: &Option<PathBuf>, built: &str| match path {
-        Some(path) => prompt(std::slice::from_ref(path), "tool_descriptions"),
+        Some(path) => described(path),
         None => Ok(built.to_owned()),
     };
+    let shell = |(name, path): (&String, &PathBuf)| Ok((name.clone(), described(path)?));
     let prompts = Prompts {
         instructions: joined(&file.rules, "rules", INSTRUCTIONS)?,
         compact: joined(&file.compact, "compact", COMPACT)?,
-        shell: tool(&tools.shell, SHELL)?,
+        shells: tools.shells.iter().map(shell).collect::<Result<_>>()?,
         mcp: tool(&tools.mcp, MCP)?,
         agent: tool(&tools.agent, AGENT)?,
         mounts: mounted(&file.mounts)?,

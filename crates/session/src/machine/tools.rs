@@ -3,7 +3,6 @@
 use super::{AgentCall, Machine, McpCall, ToolRequest};
 use crate::record::Record;
 use lh_core::{
-    argv::Argv,
     conversation::{AgentAction, Call, Tool, agent_text, mcp_line},
     error::Result,
     record::{Dispatch, McpRecord},
@@ -53,7 +52,7 @@ impl ToolRequest {
     }
 
     /// Supplies the old spine's rule text; direct reads, waits and stops bypass rules.
-    pub(super) fn policy_text(&self) -> Option<(&'static str, String)> {
+    pub(super) fn policy_text(&self) -> Option<(&str, String)> {
         match self {
             Self::Shell(call) => {
                 let command = call.command.as_ref()?;
@@ -62,7 +61,7 @@ impl ToolRequest {
                     None => command.clone(),
                 };
 
-                Some(("shell", text))
+                Some((&call.name, text))
             }
             Self::Mcp(call) => {
                 let args = &call.arguments;
@@ -99,20 +98,19 @@ impl ToolRequest {
 
     /// What a policy program reads about the call. Each load is there as it
     /// was frozen: slot, name, and the value's id, kind and size. The host
-    /// adds the path of each value's object file.
+    /// adds the path of each value's object file. A shell's call says what
+    /// its command runs through.
     pub(super) fn policy_input(
         &self,
         tool: &str,
         text: &str,
         profile: &str,
-        shell: &Argv,
         loads: &[Load],
     ) -> Value {
         let mut input = json!({
             "tool": tool,
             "text": text,
             "profile": profile,
-            "shell": shell.words(),
         });
 
         if !loads.is_empty() {
@@ -120,7 +118,7 @@ impl ToolRequest {
         }
 
         match self {
-            Self::Shell(_) => {}
+            Self::Shell(call) => input["launcher"] = json!(call.shell.words()),
             Self::Mcp(call) => {
                 let args = &call.arguments;
 
@@ -172,11 +170,19 @@ impl Machine {
     /// only offered tools parse, and a child is known from its first send,
     /// also one made earlier in the same reply.
     pub(super) fn prepare(&self, call: &Call) -> std::result::Result<ToolRequest, String> {
-        let tool = call.tool(self.config.view, self.config.mcp, self.config.agents)?;
+        let name = &call.function.name;
+        let frame = self.state.frame().expect("a session has a frame");
 
-        match tool {
+        if let Some(unknown) = frame.unknown(name) {
+            return Err(unknown);
+        }
+
+        match call.tool(self.config.view)? {
             Tool::Shell(args) => {
-                let shell = self.state.shell().expect("a session has a shell");
+                // The profile was read again since the frame was written,
+                // and no longer has the shell.
+                let shell = (self.state.shell(name))
+                    .ok_or_else(|| format!("the tool {name:?} is not there any more"))?;
                 let dashed = args
                     .command
                     .as_deref()
@@ -190,6 +196,7 @@ impl Machine {
 
                 let call = ShellCall {
                     tool_call_id: call.id.clone(),
+                    name: name.clone(),
                     command: args.command,
                     shell: shell.clone(),
                     timeout: args.timeout.unwrap_or(self.config.command_timeout_s),
@@ -268,13 +275,13 @@ impl Machine {
                     AgentAction::Stop { name } => self.known_child(name)?,
                 }
 
-                let shell = self.state.shell().expect("a session has a shell");
+                let directory = self.state.directory().expect("a session has a header");
 
                 Ok(ToolRequest::Agent(AgentCall {
                     tool_call_id: call.id.clone(),
                     arguments,
                     dispatch: None,
-                    shell: shell.clone(),
+                    directory: directory.into(),
                 }))
             }
         }

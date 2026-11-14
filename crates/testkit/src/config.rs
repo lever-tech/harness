@@ -57,6 +57,12 @@ pub fn config(value: Value) -> Value {
         model.insert("provider".into(), Value::Object(provider));
         map.insert("model".into(), Value::Object(model));
         map.remove("hidden");
+
+        // A fixture's `shell` is the line of the one shell of that name.
+        if let Some(line) = map.remove("shell") {
+            let one = json!({"shell": line});
+            map.entry("shells").or_insert(one);
+        }
         if let Some(entries) = map.get_mut("mcp").and_then(Value::as_array_mut) {
             for entry in entries.iter_mut() {
                 let Some(text) = entry.as_str() else {

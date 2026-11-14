@@ -2,7 +2,7 @@ use super::*;
 use crate::feed;
 fn tool() -> Vec<Value> {
     let prompt = include_str!("../../../config/src/prompts/shell.md");
-    vec![conversation::shell_schema(prompt, 60, &[], "")]
+    vec![conversation::shell_schema("shell", prompt, 60, &[], "")]
 }
 fn sent(messages: &[Message]) -> Result<Value> {
     effort(messages, None)

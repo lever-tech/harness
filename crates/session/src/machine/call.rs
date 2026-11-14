@@ -56,7 +56,7 @@ struct Taken {
 
 /// What the rules match, and how far the layers have answered.
 struct Asked {
-    tool: &'static str,
+    tool: String,
     text: String,
     gate: Gate,
 }
@@ -323,7 +323,7 @@ impl Machine {
         let discovery = taken.request.discovery();
         let asked = taken.request.policy_text().map(|(tool, text)| Asked {
             gate: self.grant().gate(tool, &text, discovery),
-            tool,
+            tool: tool.to_owned(),
             text,
         });
         taken.asked = asked;
@@ -343,10 +343,9 @@ impl Machine {
         };
 
         if let Some(program) = asked.gate.program() {
-            let shell = self.state.shell().expect("a session has a shell");
             let profile = &self.grant().own().profile;
             let request = &taken.request;
-            let input = request.policy_input(asked.tool, &asked.text, profile, shell, &taken.loads);
+            let input = request.policy_input(&asked.tool, &asked.text, profile, &taken.loads);
 
             self.effects.push(Effect::Consult {
                 call: id,

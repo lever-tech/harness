@@ -1,5 +1,5 @@
 //! Resolved profiles become durable carved grants at the daemon boundary.
-use lh_core::{argv::Argv, grant::Grant, record::InputOrigin};
+use lh_core::{grant::Grant, record::InputOrigin};
 use lh_daemon::{
     actor::Mail,
     log, open,
@@ -87,7 +87,7 @@ fn child_authority() {
                 "parent": {"endpoint": parent.url, "wire":"chat_completions", "model":"p", "shell": sh(),
                     "agents":["child"], "max_running_agents":2, "mcp":["shared get*"],
                     "policy":{"agent":"allow", "shell":{"parent-only":"deny", "child-only":"allow"}, "mcp":"allow"}},
-                "child": {"endpoint": child.url, "wire":"chat_completions", "model":"c", "shell":"exit 99",
+                "child": {"endpoint": child.url, "wire":"chat_completions", "model":"c", "shell":sh(),
                     "max_running_agents":64, "mcp":["shared", "private"],
                     "policy":{"shell":{"parent-only":"allow", "child-only":"deny"}, "mcp":"allow"}}
             }
@@ -248,21 +248,19 @@ fn reopened_child_keeps_tree() {
     let mut settings = json!({"profiles": {
         "parent": {"endpoint":"http://127.0.0.1:1", "wire":"chat_completions", "model":"m", "shell":sh(),
             "agents":["child"], "max_running_agents":2, "policy":{"agent":"allow"}},
-        "child": {"endpoint":"http://127.0.0.1:1", "wire":"chat_completions", "model":"m", "shell":"exit 99",
+        "child": {"endpoint":"http://127.0.0.1:1", "wire":"chat_completions", "model":"m", "shell":sh(),
             "max_running_agents":64, "policy":{"shell":"allow"}}
     }});
     write(&path, &settings);
     let clock = Clock::test(None);
     let mut config = Config::load(&path, Some("parent")).unwrap();
     config.auto = true;
-    config.shell = Some(Argv::read("/bin/sh\n-c").unwrap());
-    let (_, machine) = open::configured(&config, &clock).unwrap();
+    let (_, machine) = open::configured(&config, common::here(), &clock);
     let tree = machine.grant.tree;
     let birth = Birth {
         tree: None,
-        directory: None,
+        directory: Some(root.path().into()),
         profile: "child".into(),
-        shell: config.shell.clone(),
         grant: Some(Arc::new(machine.grant)),
     };
     let child_dir = Directory::create(&root.path().join("child")).unwrap();
@@ -326,8 +324,7 @@ fn unreadable_mount_never_freezes() {
     );
     let mut config = Config::load(&path, Some("parent")).unwrap();
     config.auto = true;
-    config.shell = Some(Argv::read("/bin/sh\n-c").unwrap());
-    let (opening, config) = open::configured(&config, &Clock::test(None)).unwrap();
+    let (opening, config) = open::configured(&config, common::here(), &Clock::test(None));
     assert!(config.grant.own().mounts.contains("readable"));
     assert!(!config.grant.own().mounts.contains("hidden"));
 

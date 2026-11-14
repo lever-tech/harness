@@ -13,14 +13,10 @@ use lh_session::{
 };
 use serde_json::{Value, json};
 
-/// Offers every tool while retaining the shared driver's policy defaults:
-/// the server and the profiles these tests name are in the grant.
+/// The shared driver's policy defaults, with the server and the profiles
+/// these tests name in the grant.
 fn offered(policy: Value) -> Config {
-    let mut config = Config {
-        mcp: true,
-        agents: true,
-        ..config(policy)
-    };
+    let mut config = config(policy);
     let own = &mut config.grant.layers[0];
 
     own.servers.insert("server".into(), vec!["*".into()]);
@@ -223,6 +219,37 @@ fn mcp_discovery_is_allowed_without_a_match_but_obeys_explicit_rules() {
 
 #[test]
 fn unavailable_and_malformed_tools_get_invalid_results() {
+    // A tool is one the frame offers, whatever the grant holds.
+    let mut lone = opening();
+    let Record::Frame(frame) = &mut lone[1] else {
+        panic!("the frame comes second");
+    };
+    frame.tools.truncate(1);
+
+    for (tool, args) in [
+        (
+            "mcp",
+            json!({"server": "server", "tool": "t", "arguments": {}}),
+        ),
+        (
+            "agent",
+            json!({"name": "new", "profile": "coder", "prompt": "go"}),
+        ),
+        ("bash", json!({"command": "true"})),
+    ] {
+        let mut session = Session::resumed(offered(json!({})), lone.clone());
+        session.prompt("go");
+        batch(&mut session, vec![call("bad", tool, args)]);
+        assert!(!session.runs("bad"));
+
+        let said = result(&session, "bad");
+        assert_eq!(said.result.as_ref().unwrap().reason, Some(Skip::Invalid));
+        assert_eq!(
+            said.content.clone().unwrap(),
+            format!("not run: unknown tool {tool:?}; the only tool is shell")
+        );
+    }
+
     for (config, tool, args) in [
         (auto(), "mcp", json!({"server": "server"})),
         (
@@ -686,6 +713,90 @@ fn policy_program_inputs_keep_mcp_loads_and_child_profiles() {
         );
         assert!(!session.runs("one"));
     }
+}
+
+#[test]
+fn each_shell_is_a_tool_of_its_name_with_its_own_launcher_and_rules() {
+    // Two shells: `shell` through `sh -c`, `db` through `psql -c`.
+    let mut log = opening();
+    let db = json!({"name": "db", "launcher": ["psql", "-c"]});
+    let tool = json!({"name": "db", "description": "Run a query.",
+                      "parameters": {"properties": {}}});
+
+    let Record::Session(header) = &mut log[0] else {
+        panic!("the session comes first");
+    };
+    header.shells.push(serde_json::from_value(db).unwrap());
+
+    let Record::Frame(frame) = &mut log[1] else {
+        panic!("the frame comes second");
+    };
+    frame.tools.insert(1, tool);
+
+    let rules = json!({"db": ["judge"], "shell": {"ls": "allow"}});
+    let mut session = Session::resumed(config(rules), log);
+
+    // Each says what its own commands run through.
+    session.prompt("go");
+    let (id, request) = session.request_body();
+    let described = request.frame.tools[1]["description"].as_str().unwrap();
+    assert_eq!(
+        described,
+        "Run a query. Commands run as the last argument of `psql -c`."
+    );
+
+    let mut message = Message::text(Role::Assistant, String::new());
+    message.tool_calls = vec![
+        call("query", "db", json!({"command": "select 1"})),
+        call("list", "shell", json!({"command": "ls"})),
+        call("drop", "db", json!({"command": "ls"})),
+    ];
+    session.feed(Input::Replied {
+        request: id,
+        exchange: Box::new(said(message)),
+    });
+
+    // A rule is of the tool the call names, and a program reads what the
+    // command runs through.
+    let consulted = |session: &Session, id: &str| {
+        let input = session.effects.iter().find_map(|effect| match effect {
+            Effect::Consult { call, input, .. } if call == id => Some(input.clone()),
+            _ => None,
+        });
+
+        input.expect("a program is asked about this call")
+    };
+    let allow = |session: &mut Session, id: &str| {
+        session.feed(Input::Ruled {
+            call: id.into(),
+            ruling: Ok(Ruling {
+                action: Action::Allow,
+                why: None,
+            }),
+        });
+    };
+    let through = |session: &Session, id: &str| {
+        let ToolRequest::Shell(call) = running(session, id) else {
+            panic!("a command runs");
+        };
+
+        (call.name.clone(), call.shell.words().join(" "))
+    };
+
+    let input = consulted(&session, "query");
+    assert_eq!(input["tool"], "db");
+    assert_eq!(input["text"], "select 1");
+    assert_eq!(input["launcher"], json!(["psql", "-c"]));
+    assert!(input.get("shell").is_none());
+
+    allow(&mut session, "query");
+    assert_eq!(through(&session, "query"), ("db".into(), "psql -c".into()));
+    session.ran("query", Status::Exited);
+
+    // `ls` is allowed of `shell` alone.
+    assert_eq!(through(&session, "list"), ("shell".into(), "sh -c".into()));
+    session.ran("list", Status::Exited);
+    assert_eq!(consulted(&session, "drop")["text"], "ls");
 }
 
 #[test]

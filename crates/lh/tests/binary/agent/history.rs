@@ -57,17 +57,8 @@ fn fixture(replies: Vec<Vec<u8>>, extra: Value) -> (lh_testkit::TempDir, Peer) {
         "allow_http":true,"policy":allow()});
     let config_map = config.as_object_mut().unwrap();
     config_map.extend(extra.as_object().unwrap().clone());
-    let default_shell = config_map.get("shell").is_some_and(Value::is_null);
     config_map.retain(|_, value| !value.is_null());
     configure(tmp.path(), config);
-    if default_shell {
-        let mut config = config_of(tmp.path());
-        config["profiles"]["fixture"]
-            .as_object_mut()
-            .unwrap()
-            .remove("shell");
-        write(&tmp.path().join("config"), config);
-    }
     (tmp, peer)
 }
 fn kinds(output: &Output, kind: &str) -> usize {

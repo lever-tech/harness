@@ -5,10 +5,14 @@ use crate::{
     journal::Journal,
     registry::{PARENT, Post},
 };
-use lh_core::{argv::Argv, error::Result, record::InputOrigin};
+use lh_core::{
+    argv::LAUNCHER_LIMIT,
+    error::{Error, Result},
+    record::InputOrigin,
+};
 use lh_session::{
     machine::{Input, settings::SettingsChange},
-    protocol::{Down, Event, Greeting, Up, VERSION},
+    protocol::{Down, Event, Greeting, Launch, Up, VERSION},
     record::Record,
 };
 use std::{
@@ -380,27 +384,31 @@ impl Connection {
         self.mail(session, Mail::Read { from, limit, reply });
     }
 
-    /// Changes how `session` goes on. A launcher of no words is refused
-    /// here: no session need be opened to say so.
+    /// Changes how `session` goes on. Words no line could be run with are
+    /// refused here: no session need be opened to say so.
     fn set(
         &self,
         session: String,
         (client, key): (String, u64),
         mut change: SettingsChange,
-        shell: Option<Vec<String>>,
+        shell: Option<Launch>,
     ) {
-        match shell.map(Argv::try_from).transpose() {
-            Ok(shell) => change.shell = shell,
-            Err(error) => {
-                let event = Event::Refused {
-                    client,
-                    key,
-                    error: error.report(false),
-                };
-                self.output.send(Down::Event { session, event });
-                return;
-            }
+        let runs = |shell: &Launch| {
+            let bytes: usize = shell.words.iter().map(String::len).sum();
+
+            bytes <= LAUNCHER_LIMIT && !shell.words.iter().any(|word| word.contains('\0'))
+        };
+
+        if shell.as_ref().is_some_and(|shell| !runs(shell)) {
+            let event = Event::Refused {
+                client,
+                key,
+                error: Error::new("InvalidArgv").report(false),
+            };
+            self.output.send(Down::Event { session, event });
+            return;
         }
+        change.shell = shell.map(|shell| (shell.name, shell.words));
 
         let change = Box::new(change);
         let input = Input::Settings {

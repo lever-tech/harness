@@ -85,7 +85,8 @@ fn one_turn() -> State {
     take(
         &mut state,
         json!([
-            {"type": "session", "version": VERSION, "shell": ["sh", "-c"], "created_ms": 1},
+            {"type": "session", "version": VERSION, "shells": [{"name": "shell", "launcher": ["sh", "-c"]}],
+             "directory": "/", "created_ms": 1},
             {"type": "frame", "endpoint": "https://example.test/v1", "wire": "chat_completions",
              "model": "m", "effort": null, "max_tokens": null, "instructions": "be brief",
              "tools": [], "extra_body": null, "cache_ttl": null},
@@ -223,7 +224,8 @@ fn a_replayed_log_means_what_the_live_one_did() {
     let mut log = Vec::new();
 
     let lines = json!([
-        {"type": "session", "version": VERSION, "shell": ["sh", "-c"], "created_ms": 1},
+        {"type": "session", "version": VERSION, "shells": [{"name": "shell", "launcher": ["sh", "-c"]}],
+         "directory": "/", "created_ms": 1},
         {"type": "frame", "endpoint": "https://example.test/v1", "wire": "chat_completions",
          "model": "m", "effort": null, "max_tokens": null, "instructions": "be brief",
          "tools": [], "extra_body": null, "cache_ttl": null},
@@ -268,7 +270,8 @@ fn a_result_that_names_values_wrongly_is_refused_and_changes_nothing() {
     take(
         &mut state,
         json!([
-            {"type": "session", "version": VERSION, "shell": ["sh", "-c"], "created_ms": 1},
+            {"type": "session", "version": VERSION, "shells": [{"name": "shell", "launcher": ["sh", "-c"]}],
+             "directory": "/", "created_ms": 1},
             {"type": "frame", "endpoint": "https://example.test/v1", "wire": "chat_completions",
              "model": "m", "effort": null, "max_tokens": null, "instructions": "be brief",
              "tools": [], "extra_body": null, "cache_ttl": null},

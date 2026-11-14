@@ -55,7 +55,6 @@ impl Fixture {
             ),
         );
         let mut config = Config::load(&path, None).unwrap();
-        config.shell = Some(Argv::read("/bin/sh\n-c").unwrap());
         let mut variables: Vec<_> = std::env::vars_os().collect();
         variables.extend(
             env.iter()
@@ -63,7 +62,7 @@ impl Fixture {
         );
         config.variables = Arc::new(Variables::new(variables));
         let clock = Clock::test(shared_clock.then_some(clock_path));
-        let (opening, machine) = open::configured(&config, &clock).unwrap();
+        let (opening, machine) = open::configured(&config, super::common::here(), &clock);
         let workers = Host::new(config, root.path(), clock);
         let dir = Directory::open(root.path()).unwrap();
         let (actor, mailbox) = Actor::create(&dir, &opening, machine, workers).unwrap();

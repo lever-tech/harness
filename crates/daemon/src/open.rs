@@ -1,6 +1,6 @@
 //! Opening records and machine policy from the same resolved config as `lh run`.
 use lh_core::{
-    error::{Error, Result},
+    argv::Shell,
     grant::{Edge, Grant, Layer, Tree},
     record::{Frame, Settings},
 };
@@ -10,16 +10,23 @@ use lh_session::{
     record::{Header, Record, VERSION},
     retry::Budget,
 };
+use std::path::PathBuf;
 
-/// Assembles the opening frame and policy without reimplementing prompt or schema assembly.
-pub fn configured(config: &Config, clock: &Clock) -> Result<(Vec<Record>, machine::Config)> {
-    let shell = config.shell.clone().ok_or(Error::new("MissingShell"))?;
+/// Assembles the opening frame and policy without reimplementing prompt or
+/// schema assembly. `shells` are the profile's, each with what its line
+/// printed in `directory`.
+pub fn configured(
+    config: &Config,
+    (shells, directory): (Vec<Shell>, PathBuf),
+    clock: &Clock,
+) -> (Vec<Record>, machine::Config) {
     let (frame, machine) = framed(config);
 
     let opening = vec![
         Record::Session(Header {
             version: VERSION,
-            shell,
+            shells,
+            directory,
             created_ms: clock.wall_ms(),
         }),
         Record::Frame(frame),
@@ -27,25 +34,20 @@ pub fn configured(config: &Config, clock: &Clock) -> Result<(Vec<Record>, machin
             name: None,
             profile: config.name.clone(),
             effort: config.effort,
-            shell: None,
+            shells: None,
         }),
     ];
 
-    Ok((opening, machine))
+    (opening, machine)
 }
 
 /// What a profile asks of a session, whenever it is read: the frame its
 /// requests carry, and what the machine holds the session to.
 pub(crate) fn framed(config: &Config) -> (Frame, machine::Config) {
     let frame = lh_config::settings::frame(config, &[]);
-    let mcp = frame.tool("mcp").is_some();
-    let agents = frame.tool("agent").is_some();
-
     let machine = machine::Config {
         grant: root(config),
         command_timeout_s: config.profile.command_timeout_s.0,
-        mcp,
-        agents,
         view: !config.profile.media.is_empty(),
         retry: Budget {
             elapsed_ms: u64::from(config.profile.retry_budget_s) * 1000,

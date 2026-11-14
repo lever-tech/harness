@@ -13,8 +13,10 @@ use std::{
 
 /// The starter `lh config default` prints; never a layer of defaults.
 pub const DEFAULT: &str = include_str!("config.yaml");
-/// The shell command used when a profile names none.
-pub const SHELL: &str = "printf '%s\\n' env -C \"$PWD\" bash -c";
+/// The line of the one shell of a profile that names none, which prints
+/// what its commands run through. The line's first argument is a
+/// directory, as a person writes one to `cd`: the commands run there.
+pub const SHELL: &str = "eval \"cd ${1:-.}\" >/dev/null && printf '%s\\n' env -C \"$PWD\" bash -c";
 /// A host directory the person sends files of; the model reads it too
 /// unless it is private.
 #[derive(Clone, Debug)]
@@ -22,12 +24,11 @@ pub struct Mount {
     pub dir: PathBuf,
     pub private: bool,
 }
-/// The files that replace tools' own descriptions, each optional; lh adds
-/// the facts it knows, such as limits.
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// The files that replace tools' own descriptions, each optional: a
+/// shell's by its name. lh adds the facts it knows, such as limits.
+#[derive(Clone, Debug, Default)]
 pub struct ToolDescriptions {
-    pub shell: Option<PathBuf>,
+    pub shells: BTreeMap<String, PathBuf>,
     pub mcp: Option<PathBuf>,
     pub agent: Option<PathBuf>,
 }

@@ -5,7 +5,7 @@
 //! whether it is shown or not, so coming back asks the owner for nothing.
 use super::Intent;
 use crate::{command::Focus, composer::Composer, outline::Outline, page};
-use lh_core::conversation::Message;
+use lh_core::{argv::Shell, conversation::Message};
 use lh_front::Line;
 use lh_session::{
     protocol::{Event, Mirror, Up, Want},
@@ -157,19 +157,25 @@ impl View {
 
         let live = matches!(event, Event::Record { .. });
         let glance = &self.mirror.glance;
-        let (shell, profile) = (glance.shell.clone(), glance.profile.clone());
+        let (shells, profile) = (glance.shells.clone(), glance.profile.clone());
 
         self.mirror.apply(event);
 
         // What the session goes on with changed: whoever asked for it,
         // it is said to whoever looks.
         let glance = &self.mirror.glance;
-        let moved = shell.is_some() && shell != glance.shell;
+        let was = |shell: &&Shell| shells.iter().find(|was| was.name == shell.name);
+        let moved = |shell: &&Shell| was(shell).is_some_and(|was| was != *shell);
+        let moved = glance.shells.iter().find(moved);
         let switched = !profile.is_empty() && profile != glance.profile;
 
-        let told = match (&glance.shell, live) {
-            (Some(shell), true) if moved => Some(format!("commands now run as `{}`", shell.line())),
+        let told = match (moved, live) {
             (_, true) if switched => Some(format!("the profile is now {}", glance.profile)),
+            (Some(shell), true) => {
+                let Shell { name, launcher } = shell;
+
+                Some(format!("{name} now runs commands as `{}`", launcher.line()))
+            }
             _ => told,
         };
 

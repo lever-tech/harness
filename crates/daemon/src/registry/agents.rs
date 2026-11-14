@@ -6,7 +6,6 @@
 use super::{Birth, CHILDREN, Host, PARENT, Registry};
 use crate::actor::{Mail, Report, Sink, Taken};
 use lh_core::{
-    argv::Argv,
     conversation::PROMPT_LIMIT,
     error::Error,
     grant::Grant,
@@ -15,17 +14,18 @@ use lh_core::{
     time::Moment,
 };
 use lh_session::{machine::Input, record::Outcome};
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 /// An `agent` call, as far as its parent's worker could take it alone.
 pub enum Ask {
-    /// Start the child `name`, or send it its next message. A new child
-    /// runs its commands through `shell`, the parent's, under its grant.
+    /// Start the child `name`, or send it its next message. A new child's
+    /// shells are its own profile's, whose lines run in `directory`, where
+    /// its parent's did; it runs under `grant`.
     Send {
         name: String,
         profile: String,
         prompt: String,
-        shell: Argv,
+        directory: PathBuf,
         dispatch: Dispatch,
         grant: Arc<Grant>,
     },
@@ -103,7 +103,7 @@ impl<H: Host> Registry<H> {
                 name,
                 profile,
                 prompt,
-                shell,
+                directory,
                 dispatch,
                 grant,
             } => {
@@ -113,9 +113,8 @@ impl<H: Host> Registry<H> {
 
                 let birth = Birth {
                     tree: None,
-                    directory: None,
+                    directory: Some(directory),
                     profile,
-                    shell: Some(shell),
                     grant: Some(grant.clone()),
                 };
 
@@ -137,8 +136,13 @@ impl<H: Host> Registry<H> {
                 let runs = |name: &&String| self.busy(&child(&parent, name));
                 let running: Vec<_> = names.iter().filter(runs).cloned().collect();
 
-                if running.is_empty() || timeout_s == Some(0) {
-                    reply(Ok(self.standing(&parent, &names, None)));
+                // One that ended before the wait came, and that its parent
+                // has not heard of, is what the wait is for.
+                let news = |name: &&String| self.news(&child(&parent, name));
+                let finished = names.iter().find(news).cloned();
+
+                if running.is_empty() || finished.is_some() || timeout_s == Some(0) {
+                    reply(Ok(self.standing(&parent, &names, finished.as_deref())));
                     return;
                 }
 

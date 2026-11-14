@@ -146,7 +146,7 @@ fn ask(call: &AgentCall, grant: Arc<Grant>) -> std::result::Result<Ask, String> 
                 name: name.clone(),
                 profile: profile.into(),
                 prompt: prompt.clone(),
-                shell: call.shell.clone(),
+                directory: call.directory.clone(),
                 dispatch: call.dispatch.clone().ok_or("MissingDispatch")?,
                 grant,
             })

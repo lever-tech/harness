@@ -129,7 +129,7 @@ fn send_and_wait_put_child_answer_in_parent_context() {
         &config,
         json!({"profiles":{
             "parent":{"endpoint":parent.url,"wire":"chat_completions","model":"parent-model","shell":sh(),"agents":["reviewer"]},
-            "reviewer":{"endpoint":child.url,"wire":"chat_completions","model":"child-model","shell":"exit 99"}
+            "reviewer":{"endpoint":child.url,"wire":"chat_completions","model":"child-model","shells":{"box":sh()}}
         }}),
     );
     let running = Running::new(root.path(), &config);
@@ -161,7 +161,21 @@ fn send_and_wait_put_child_answer_in_parent_context() {
     }));
     let parent_records = lh_testkit::records(&root.path().join("parent/log.jsonl"));
     let child_records = lh_testkit::records(&root.path().join("parent/agents/review/log.jsonl"));
-    assert_eq!(parent_records[0]["shell"], child_records[0]["shell"]);
+
+    // An agent's shells are its own profile's, their lines run where its
+    // parent's were.
+    let directory = parent_records[0]["directory"].clone();
+    let through = json!(["env", "-C", directory, "/bin/sh", "-c"]);
+    assert_eq!(
+        parent_records[0]["shells"],
+        json!([{"name": "shell", "launcher": through}])
+    );
+    assert_eq!(
+        child_records[0]["shells"],
+        json!([{"name": "box", "launcher": through}])
+    );
+    assert_eq!(child_records[0]["directory"], directory);
+
     let parent_grant = parent_records
         .iter()
         .find(|record| record["type"] == "grant")
@@ -352,7 +366,7 @@ fn addressed_agent_load_is_appended_to_the_child_prompt() {
 /// Both loaded sends and direct registry requests refuse prompts past the same text budget.
 #[test]
 fn oversized_agent_prompt_is_a_clear_error_and_never_starts_a_child() {
-    use lh_core::{argv::Argv, conversation::PROMPT_LIMIT, record::Dispatch};
+    use lh_core::{conversation::PROMPT_LIMIT, record::Dispatch};
     use lh_daemon::registry::agents::Ask;
 
     let root = tempdir();
@@ -389,7 +403,7 @@ fn oversized_agent_prompt_is_a_clear_error_and_never_starts_a_child() {
                 name: "review".into(),
                 profile: "reviewer".into(),
                 prompt: "x".repeat(PROMPT_LIMIT + 1),
-                shell: Argv::read("/bin/sh\n-c").unwrap(),
+                directory: "/".into(),
                 dispatch: Dispatch {
                     turn: 1,
                     tool_call_id: "too-large".into(),

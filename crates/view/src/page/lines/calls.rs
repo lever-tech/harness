@@ -1,6 +1,7 @@
 //! Call labels and facts come from their arguments, policy and result, never a clock.
 use super::format;
 use lh_core::{
+    argv::SHELL_NAME,
     conversation::{self, Skip, Status, Tool},
     policy::Action,
 };
@@ -19,7 +20,7 @@ pub(super) fn failed(called: &Called) -> bool {
 /// Returns the whole tool label without display clipping or execution facts.
 fn label(tool: Tool) -> String {
     match tool {
-        Tool::Shell(args) => args.command.unwrap_or_else(|| "shell".into()),
+        Tool::Shell(args) => args.command.unwrap_or_else(|| "load".into()),
         Tool::Agent(args) => conversation::agent_text(&args.action),
         Tool::Mcp(args) => args.tool.map_or(args.server.clone(), |tool| {
             format!("{} {tool}", args.server)
@@ -31,7 +32,7 @@ fn label(tool: Tool) -> String {
 pub(super) fn source(called: &Called) -> String {
     let mut text = called
         .call()
-        .tool(true, true, true)
+        .tool(true)
         .map(label)
         .unwrap_or_else(|_| called.call().function.name.clone());
     if let Some(result) = &called.result {
@@ -43,27 +44,36 @@ pub(super) fn source(called: &Called) -> String {
 
 /// Clip the command, keeping recorded facts on the right or wrapped below it.
 pub(super) fn head(called: &Called, width: usize) -> Vec<Line> {
-    let tool = called.call().tool(true, true, true);
+    let name = &called.call().function.name;
+    let tool = called.call().tool(true);
     let agent = matches!(&tool, Ok(Tool::Agent(_)));
-    let label = tool
-        .map(label)
-        .unwrap_or_else(|_| called.call().function.name.clone());
+
+    // A shell a profile named leads its command with the name: it says
+    // where the command ran. The one of every default says nothing.
+    let named = matches!(&tool, Ok(Tool::Shell(_))) && name != SHELL_NAME;
+
+    let label = tool.map(label).unwrap_or_else(|_| name.clone());
     if agent {
         return format::text(&label, Style::Text, width);
     }
     let first = label.split('\n').next().unwrap_or_default();
+    let said = match named {
+        true => Line::new(Style::Muted, &format!("{name} ")).and(Style::Text, first.into()),
+        false => Line::new(Style::Text, first),
+    };
+
     let facts = facts(called);
     let fact_line = Line::new(Style::Muted, &facts);
     let fact_width = columns(&fact_line.text());
     if fact_width > width {
-        let mut lines = vec![Line::new(Style::Text, first).clip(width)];
+        let mut lines = vec![said.clip(width)];
         lines.extend(format::text(&facts, Style::Muted, width));
         return lines;
     }
 
     let facts = fact_line;
     let room = width.saturating_sub(fact_width + usize::from(fact_width > 0));
-    let mut line = Line::new(Style::Text, first).clip(if fact_width == 0 { width } else { room });
+    let mut line = said.clip(if fact_width == 0 { width } else { room });
 
     if fact_width > 0 {
         let gap = width.saturating_sub(columns(&line.text()) + fact_width);

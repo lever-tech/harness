@@ -149,7 +149,7 @@ pub(super) fn tools(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<
                 let text = format!("{} {}", &**name, tool.name);
                 let state = match cfg.profile.shows(name, &tool.name) {
                     false => "hidden".into(),
-                    true => match Rules::verdict(cfg.profile.policy.mcp.decide(&text)) {
+                    true => match Rules::verdict(cfg.profile.policy.rules("mcp").decide(&text)) {
                         Verdict::Program(_) => "program".into(),
                         verdict => verdict.to_string(),
                     },

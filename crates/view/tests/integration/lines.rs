@@ -100,17 +100,39 @@ fn thought() {
 /// A shell uses its first command line, right-aligned facts and the model's output.
 #[test]
 fn shell() {
-    let mirror = mirror(vec![
+    let plain = mirror(vec![
         started(1),
         call("shell", json!({"command": "printf hello\npwd"})),
         tool_result(json!({"status": "exited", "exit_code": 0, "elapsed_ms": 200})),
     ]);
     let env = Env::default();
-    let lines = Lines::new(&mirror, &env);
+    let lines = Lines::new(&plain, &env);
     let key = node(1, Part::Call(0));
 
     assert_eq!(words(lines.head(&key, 24)), ["printf hello        0.2s"]);
     assert_eq!(words(lines.body(&key, 40)), ["model saw this"]);
+
+    // A shell a profile named says where its command ran, and what it
+    // loads when it runs none; what is copied is the command alone.
+    for (arguments, said) in [
+        (
+            json!({"command": "select 1\nfrom t"}),
+            "db select 1         0.2s",
+        ),
+        (json!({"load": "out"}), "db load             0.2s"),
+    ] {
+        let named = mirror(vec![
+            started(1),
+            call("db", arguments),
+            tool_result(json!({"status": "exited", "exit_code": 0, "elapsed_ms": 200})),
+        ]);
+        let lines = Lines::new(&named, &env);
+        let head = lines.head(&key, 24);
+
+        assert_eq!(head[0].0[0], (Style::Muted, "db ".to_owned()));
+        assert_eq!(words(head), [said]);
+        assert!(!lines.source(&key).starts_with("db"));
+    }
 }
 
 /// All non-clean terminations remain visible, with their measured time when known.

@@ -2,7 +2,7 @@
 //! and replies a model could give.
 
 use lh_core::{
-    argv::Argv,
+    argv::{Argv, Shell},
     conversation::{Message, Role},
     error::Result,
     model::ModelResult,
@@ -68,7 +68,8 @@ impl Drop for Dir {
 
 pub fn opening() -> Vec<Record> {
     let records = json!([
-        {"type": "session", "version": VERSION, "shell": ["sh", "-c"], "created_ms": 1},
+        {"type": "session", "version": VERSION, "shells": [{"name": "shell", "launcher": ["sh", "-c"]}],
+         "directory": "/", "created_ms": 1},
         {"type": "frame", "endpoint": "https://example.test/v1", "wire": "chat_completions",
          "model": "m", "effort": null, "max_tokens": null, "instructions": "be brief",
          "tools": [{"name": "shell", "parameters": {"properties": {}}}],
@@ -224,6 +225,17 @@ impl Workers for Echo {
     }
 }
 
+/// The one shell of a session that runs its commands on this machine, and
+/// where its line printed that.
+pub fn here() -> (Vec<Shell>, PathBuf) {
+    let shell = Shell {
+        name: "shell".into(),
+        launcher: Argv::read("/bin/sh\n-c").unwrap(),
+    };
+
+    (vec![shell], "/".into())
+}
+
 /// A host of real actors, each on its thread.
 pub struct Threads;
 
@@ -238,7 +250,7 @@ impl Host for Threads {
                     name: None,
                     profile: birth.profile.clone(),
                     effort: None,
-                    shell: None,
+                    shells: None,
                 }));
 
                 let mut config = config();

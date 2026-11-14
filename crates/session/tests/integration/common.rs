@@ -19,15 +19,17 @@ use serde_json::{Value, json};
 pub const CLIENT: &str = "00000000000000aa";
 
 /// The records a new session has before anything happens: the session, its
-/// frame, and the grant its machine writes first.
+/// frame, which offers every tool, and the grant its machine writes first.
 pub const OPENING: usize = 3;
 
 pub fn opening() -> Vec<Record> {
     let records = json!([
-        {"type": "session", "version": VERSION, "shell": ["sh", "-c"], "created_ms": 1},
+        {"type": "session", "version": VERSION, "shells": [{"name": "shell", "launcher": ["sh", "-c"]}],
+         "directory": "/", "created_ms": 1},
         {"type": "frame", "endpoint": "https://example.test/v1", "wire": "chat_completions",
          "model": "m", "effort": null, "max_tokens": null, "instructions": "be brief",
-         "tools": [{"name": "shell", "parameters": {"properties": {}}}],
+         "tools": [{"name": "shell", "parameters": {"properties": {}}},
+                   {"name": "mcp"}, {"name": "agent"}],
          "extra_body": null, "cache_ttl": null},
     ]);
 

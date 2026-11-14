@@ -114,7 +114,10 @@ fn a_session_nothing_happened_in_says_how_to_begin() {
     let glance = Glance {
         profile: "p".into(),
         model: "m".into(),
-        shell: Some(vec!["sh".to_owned(), "-c".to_owned()].try_into().unwrap()),
+        shells: vec![Shell {
+            name: "shell".into(),
+            launcher: vec!["sh".to_owned(), "-c".to_owned()].try_into().unwrap(),
+        }],
         ..Glance::default()
     };
     let head = Event::Head {
@@ -130,7 +133,7 @@ fn a_session_nothing_happened_in_says_how_to_begin() {
         rows(&mut app, 60, 8)[4..6],
         [
             "enter sends · ctrl+p every command · esc ? every key",
-            "commands run as `sh -c`",
+            "shell runs commands as `sh -c`",
         ]
     );
 

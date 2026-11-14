@@ -8,7 +8,7 @@ use lh_core::{
 };
 use lh_session::{
     machine::{Delta, Live},
-    protocol::{Down, Event, Glance, Loadable, Up, VERSION},
+    protocol::{Down, Event, Glance, Launch, Loadable, Up, VERSION},
     record::{Outcome, Record},
     roster::{Brief, Ended},
 };
@@ -109,7 +109,10 @@ fn every_message_up_reads_back_as_it_was() {
             name: None,
             effort: None,
             profile: Some("review".into()),
-            shell: Some(vec!["env".into(), "-C".into(), "/srv/a b".into()]),
+            shell: Some(Launch {
+                name: "shell".into(),
+                words: vec!["/srv/a b".into()],
+            }),
         },
         Up::Prompt {
             session: session(),
@@ -151,7 +154,8 @@ fn every_message_up_reads_back_as_it_was() {
     assert_eq!(
         to_value(&ups[18]).unwrap(),
         json!({"type": "set", "session": "abcd1234/review", "key": 14, "name": null,
-               "effort": null, "profile": "review", "shell": ["env", "-C", "/srv/a b"]})
+               "effort": null, "profile": "review",
+               "shell": {"name": "shell", "words": ["/srv/a b"]}})
     );
 
     assert_eq!(

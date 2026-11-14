@@ -6,6 +6,8 @@ use crate::argv::Argv;
 #[derive(Clone)]
 pub struct ShellCall {
     pub tool_call_id: String,
+    /// The shell called, by the name of its tool: the one its rules are of.
+    pub name: String,
     pub command: Option<String>,
     /// What the command runs through: it is the last argument, never
     /// parsed here.
