@@ -9,7 +9,9 @@ use crate::{
     menu::{Item, Menu},
     page,
 };
-use lh_core::{argv::Shell, conversation::Message, model::Effort, policy::Approval};
+use lh_core::{
+    argv::Shell, conversation::Message, model::Effort, policy::Approval, record::Switch,
+};
 use lh_front::keys::{Code, Key};
 use lh_session::{
     history::{Id, Kind, Node},
@@ -42,6 +44,8 @@ pub(super) enum Choice {
     Profile(String),
     /// This shell of the session, to run through what its line prints.
     Shell(String),
+    /// This server or profile, turned the other way.
+    Switch(Switch),
     /// This file of a mount, to send along.
     File(String),
     /// This text, into the draft.
@@ -167,6 +171,29 @@ impl App {
 
                 listed("effort", items.into())
             }
+
+            // What the grant holds of the tool, each as it is now. With
+            // nothing held there is nothing to ask.
+            (Argument::Held, Action::Switch(tool)) => {
+                let held = glance.held.get(tool).filter(|held| !held.is_empty())?;
+                let off =
+                    |name: &String| glance.off.get(tool).is_some_and(|off| off.contains(name));
+
+                let items = held.iter().map(|name| {
+                    let aside = if off(name) { "off" } else { "on" };
+                    let switch = Switch {
+                        tool: tool.to_owned(),
+                        name: name.clone(),
+                        on: off(name),
+                    };
+
+                    item(name, "", aside.into(), Choice::Switch(switch))
+                });
+                let asks = format!("{tool} · off for this conversation, or on again");
+
+                listed(&asks, items.collect())
+            }
+            (Argument::Held, _) => return None,
 
             // From the history, the block the cursor is on is the point.
             (Argument::Point, _) => match self.point().filter(|_| self.menus.is_empty()) {
@@ -309,6 +336,16 @@ impl App {
             Some(Choice::Shell(shell)) => {
                 self.menus.clear();
                 self.say(Action::Shell, shell, intents);
+            }
+
+            Some(Choice::Switch(switch)) => {
+                self.menus.clear();
+
+                let change = Change {
+                    switch: Some(switch),
+                    ..Change::default()
+                };
+                self.set(change, intents);
             }
 
             Some(Choice::Text(text)) => {
@@ -501,7 +538,7 @@ impl App {
     pub(super) fn set(&mut self, change: Change, intents: &mut Vec<Intent>) {
         // A name or an effort asked for during a turn is taken at its end:
         // the session refuses the rest then, and says so.
-        let waits = change.profile.is_none() && change.shell.is_none();
+        let waits = change.name.is_some() || change.effort.is_some();
 
         if waits && self.view.mirror.status.is_some() {
             self.tell("taken when this turn ends".into());
@@ -514,6 +551,7 @@ impl App {
             effort: change.effort,
             profile: change.profile,
             shell: change.shell,
+            switch: change.switch,
         };
         self.keyed(set, intents);
     }
@@ -526,6 +564,7 @@ pub(super) struct Change {
     pub(super) effort: Option<Effort>,
     pub(super) profile: Option<String>,
     pub(super) shell: Option<Launch>,
+    pub(super) switch: Option<Switch>,
 }
 
 /// The one stage between a point and going back to it.

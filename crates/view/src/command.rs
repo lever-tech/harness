@@ -29,6 +29,8 @@ pub enum Argument {
     Effort,
     /// A point of the history a rewind can go back to.
     Point,
+    /// One of what the session's grant holds of a tool.
+    Held,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,6 +75,9 @@ pub enum Action {
     Profile,
     /// Put what commands run through in the draft, to change and send.
     Shell,
+    /// Turn off for this conversation, or on again, one thing its grant
+    /// holds of this tool: `mcp` or `agent`.
+    Switch(&'static str),
     /// Name a file of a mount in the draft, to send along with it.
     Load,
     /// Put a prompt written before in the draft.
@@ -259,6 +264,20 @@ pub static COMMANDS: &[Command] = &[
         "change what a shell's commands run through: the directory, the host",
         Action::Shell,
         Argument::Text,
+        &[],
+    ),
+    named(
+        "mcp",
+        "turn an MCP server off for this conversation, or on again",
+        Action::Switch("mcp"),
+        Argument::Held,
+        &[],
+    ),
+    named(
+        "agent",
+        "turn a profile for agents off for this conversation, or on again",
+        Action::Switch("agent"),
+        Argument::Held,
         &[],
     ),
     named(

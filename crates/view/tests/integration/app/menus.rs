@@ -10,6 +10,7 @@ fn set(key: u64, name: Option<&str>, effort: Option<Effort>) -> Vec<Intent> {
         effort,
         profile: None,
         shell: None,
+        switch: None,
     })]
 }
 
@@ -350,6 +351,7 @@ fn change(key: u64, profile: Option<&str>, shell: Option<(&str, &str)>) -> Vec<I
         effort: None,
         profile: profile.map(str::to_owned),
         shell: shell.map(launch),
+        switch: None,
     })]
 }
 
@@ -471,4 +473,78 @@ fn a_shell_is_asked_for_by_name_with_what_its_line_reads() {
     };
     app.handle(event(refused), 0);
     assert!(text(&mut app).contains("not done: ShellFailed · shell: db"));
+}
+
+#[test]
+fn a_server_or_a_profile_is_turned_off_from_what_the_grant_holds_and_on_again() {
+    let names = |names: [&str; 2]| names.map(str::to_owned);
+    let mut app = settled(Glance {
+        profile: "p".into(),
+        model: "m".into(),
+        held: [
+            ("mcp".to_owned(), names(["github", "slack"]).to_vec()),
+            ("agent".to_owned(), Vec::new()),
+        ]
+        .into(),
+        off: [("mcp".to_owned(), ["slack".to_owned()].into())].into(),
+        ..Glance::default()
+    });
+    let switch = |key, name: &str, on| {
+        vec![Intent::Send(Up::Set {
+            session: "root".into(),
+            key,
+            name: None,
+            effort: None,
+            profile: None,
+            shell: None,
+            switch: Some(lh_core::record::Switch {
+                tool: "mcp".into(),
+                name: name.into(),
+                on,
+            }),
+        })]
+    };
+    let asked = |app: &mut App| {
+        kind(app, "/mcp");
+        assert!(press(app, char(' ')).is_empty());
+    };
+
+    // Before anything is sent, the session says what it has and has not.
+    assert!(text(&mut app).contains("mcp servers: github · off: slack"));
+
+    // Each is listed as it is now.
+    asked(&mut app);
+    let screen = text(&mut app);
+    let row = |name: &str| screen.lines().find(|line| line.starts_with(name));
+    assert!(row("github").unwrap().ends_with("on"));
+    assert!(row("slack").unwrap().ends_with("off"));
+
+    // The one chosen is turned the other way.
+    kind(&mut app, "sl");
+    assert_eq!(enter(&mut app), switch(1, "slack", true));
+    assert_eq!(app.focus(), Focus::Composer);
+
+    // Whoever asked, the session says what changed.
+    let settings = |off: serde_json::Value| {
+        serde_json::json!({
+            "type": "settings", "name": null, "profile": "p", "effort": null, "shells": null,
+            "off": off
+        })
+    };
+    app.handle(recorded(0, settings(serde_json::json!({}))), 0);
+    assert!(text(&mut app).contains("mcp: slack is on again"));
+
+    asked(&mut app);
+    assert_eq!(enter(&mut app), switch(2, "github", false));
+    app.handle(
+        recorded(1, settings(serde_json::json!({"mcp": ["github"]}))),
+        0,
+    );
+    assert!(text(&mut app).contains("mcp: github is off for this conversation"));
+
+    // With nothing held there is nothing to ask for.
+    kind(&mut app, "/agent");
+    assert!(enter(&mut app).is_empty());
+    assert!(text(&mut app).contains("this session has no profile for agents"));
+    assert_eq!(app.focus(), Focus::Composer);
 }

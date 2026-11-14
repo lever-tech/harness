@@ -157,6 +157,16 @@ config. One line of the conversation says that it changed, before the
 next prompt, naming what the commands ran through before and now: what the
 model made through the other is still where that one ran.
 
+`/mcp` and `/agent` in the terminal list the MCP servers, and the profiles an
+agent may run with, that the session has, and turn the chosen one off for this
+conversation, or on again. Like a shell's change it is the conversation's
+alone, between turns: nothing is written to the config, no other session and
+no agent of this one is without anything, and no rule is loosened, since only
+what the profile gives can be turned on. Turned off before the first prompt,
+a thing is never mentioned; later, one line says what there is from now on. A
+call of what is off is answered as one of what the profile lacks. No
+description changes with any of it, so the request's cached start stays.
+
 ## MCP servers
 
 ```yaml

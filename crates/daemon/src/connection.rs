@@ -286,11 +286,13 @@ impl Connection {
                 effort,
                 profile,
                 shell,
+                switch,
             } => {
                 let change = SettingsChange {
                     name: name.map(|name| Some(name).filter(|name| !name.is_empty())),
                     effort: effort.map(Some),
                     profile,
+                    switch,
                     ..SettingsChange::default()
                 };
 

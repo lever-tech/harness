@@ -86,6 +86,16 @@ fn is_default(policy: &Policy) -> bool {
     *policy == Policy::default()
 }
 
+/// Why `profile` cannot be started where `profiles` can, for the model.
+pub fn unstartable(profile: &str, profiles: &[&str]) -> String {
+    let profiles = match profiles {
+        [] => "no profile is available now".into(),
+        names => format!("the profiles are {}", names.join(", ")),
+    };
+
+    format!("profile {profile:?} cannot be started here; {profiles}")
+}
+
 /// The strictest layer: it asks about every call.
 impl Default for Grant {
     fn default() -> Self {
@@ -120,7 +130,7 @@ impl Grant {
         let profile = &profile;
 
         if !self.starts(profile) {
-            return Err(self.unstartable(profile));
+            return Err(unstartable(profile, &self.profiles()));
         }
 
         let binds = |layer: &&Layer| layer.agents.get(profile) != Some(&Edge::Wide);
@@ -145,14 +155,14 @@ impl Grant {
         self.every(|layer| layer.agents.contains_key(profile))
     }
 
-    /// Why `profile` cannot be started, and what can, for the model.
-    pub fn unstartable(&self, profile: &str) -> String {
-        let profiles = match self.profiles().as_slice() {
-            [] => "no profile is available now".into(),
-            names => format!("the profiles are {}", names.join(", ")),
-        };
-
-        format!("profile {profile:?} cannot be started here; {profiles}")
+    /// What the grant holds of the tool `tool` that a conversation may be
+    /// without: the servers of `mcp`, the profiles of `agent`.
+    pub fn held(&self, tool: &str) -> Option<Vec<&str>> {
+        match tool {
+            "mcp" => Some(self.servers()),
+            "agent" => Some(self.profiles()),
+            _ => None,
+        }
     }
 
     /// The profiles that may be started.

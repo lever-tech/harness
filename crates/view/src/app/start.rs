@@ -50,6 +50,38 @@ impl App {
             lines.extend(Line::new(Style::Muted, &runs).wrap(width));
         }
 
+        // What the conversation will be told it has, and what the person
+        // turned off of it.
+        let glance = &mirror.glance;
+        let labels = [("mcp", "mcp servers"), ("agent", "agent profiles")];
+
+        for (tool, label) in labels {
+            let held = glance.held.get(tool).map(Vec::as_slice).unwrap_or_default();
+            let is_off =
+                |name: &&String| glance.off.get(tool).is_some_and(|off| off.contains(*name));
+            let (off, on): (Vec<_>, Vec<_>) = held.iter().partition(is_off);
+
+            if held.is_empty() {
+                continue;
+            }
+
+            let names = |names: Vec<&String>| match names.as_slice() {
+                [] => "none".to_owned(),
+                names => names
+                    .iter()
+                    .map(|name| name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            };
+            let mut has = format!("{label}: {}", names(on));
+
+            if !off.is_empty() {
+                has += &format!(" · off: {}", names(off));
+            }
+
+            lines.extend(Line::new(Style::Muted, &has).wrap(width));
+        }
+
         Some(Fact::new(Weight::Aside, lines))
     }
 }

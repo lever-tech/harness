@@ -5,14 +5,16 @@ use lh_core::{
     argv::Shell,
     error::{Error, Fact, Result},
     model::Effort,
-    record::{Frame, Settings},
+    record::{Frame, Settings, Switch},
     text,
 };
+use std::collections::BTreeMap;
 
 /// `None` leaves a field alone; `Some(None)` clears a nullable field.
 /// Profiles and whole frames are resolved by the host, never loaded here.
 /// So are the shells: `shell` names one and the words its profile's line
 /// is to be run with, and `shells` is all of them once the host ran it.
+/// A `switch` turns off, or on again, one thing the grant holds.
 #[derive(Clone, Default)]
 pub struct SettingsChange {
     pub name: Option<Option<String>>,
@@ -20,6 +22,7 @@ pub struct SettingsChange {
     pub effort: Option<Option<Effort>>,
     pub shell: Option<(String, Vec<String>)>,
     pub shells: Option<Vec<Shell>>,
+    pub switch: Option<Switch>,
     pub frame: Option<Frame>,
     pub config: Option<Config>,
 }
@@ -29,6 +32,7 @@ impl SettingsChange {
         self.profile.is_some()
             || self.shell.is_some()
             || self.shells.is_some()
+            || self.switch.is_some()
             || self.frame.is_some()
             || self.config.is_some()
     }
@@ -62,6 +66,10 @@ impl SettingsChange {
 
         if let Some(shells) = &self.shells {
             settings.shells = Some(shells.clone());
+        }
+
+        if let Some(switch) = &self.switch {
+            settings.switch(switch);
         }
     }
 }
@@ -110,8 +118,21 @@ impl Machine {
             profile: self.config.grant.own().profile.clone(),
             effort: None,
             shells: None,
+            off: BTreeMap::new(),
         });
         change.apply(&mut settings);
+
+        // Only what the grant holds is the person's to turn off or on: a
+        // switch widens nothing.
+        if let Some(Switch { tool, name, .. }) = &change.switch {
+            let held = self.grant().held(tool).unwrap_or_default();
+
+            if !held.contains(&name.as_str()) {
+                let held = Fact::Detail("held", held.join(", "));
+
+                return Err(Error::new("NotHeld").with(held));
+            }
+        }
 
         // A shell is asked for by name: what it runs through is the host's
         // to find, before the change comes here.

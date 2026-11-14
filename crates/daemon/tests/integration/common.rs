@@ -251,6 +251,7 @@ impl Host for Threads {
                     profile: birth.profile.clone(),
                     effort: None,
                     shells: None,
+                    off: std::collections::BTreeMap::new(),
                 }));
 
                 let mut config = config();

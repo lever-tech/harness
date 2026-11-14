@@ -12,10 +12,27 @@ use lh_core::{argv::Argv, conversation::told};
 use std::collections::BTreeMap;
 
 impl State {
+    /// What the conversation has of the tool `tool`, `mcp` or `agent`: the
+    /// servers or the profiles its grant holds, but for those the person
+    /// turned off.
+    pub fn has(&self, tool: &str) -> Option<Vec<&str>> {
+        let held = self.grant.as_ref()?.held(tool)?;
+        let on = |name: &&str| !self.off(tool, name);
+
+        Some(held.into_iter().filter(on).collect())
+    }
+
+    /// Whether the person turned `name` of `tool` off for this conversation.
+    pub fn off(&self, tool: &str, name: &str) -> bool {
+        let settings = self.settings.as_ref();
+
+        settings.is_some_and(|settings| settings.off(tool, name))
+    }
+
     /// What the session works with now that no description says, by the
     /// tool it is of, for each tool the frame offers: what a shell's
-    /// commands run through, the MCP servers and the profiles for an agent
-    /// that the grant holds.
+    /// commands run through, and the MCP servers and the profiles for an
+    /// agent that the conversation has.
     fn standing(&self) -> Vec<(&str, String)> {
         let tools = self.frame.iter().flat_map(|frame| &frame.tools);
         let names = tools.filter_map(|tool| tool["name"].as_str());
@@ -27,11 +44,9 @@ impl State {
         let mut facts = Vec::new();
 
         for name in names {
-            let now = match (name, &self.grant) {
-                ("mcp", Some(grant)) => Some(listed(grant.servers())),
-                ("agent", Some(grant)) => Some(listed(grant.profiles())),
-                ("mcp" | "agent", None) => None,
-                (shell, _) => self.shell(shell).map(Argv::line),
+            let now = match name {
+                "mcp" | "agent" => self.has(name).map(listed),
+                shell => self.shell(shell).map(Argv::line),
             };
 
             facts.extend(now.map(|now| (name, now)));

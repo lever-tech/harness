@@ -207,6 +207,8 @@ impl App {
             // These say what they need in the menu, and run from there. A
             // rewind that is offered no menu has no point to go back to.
             Action::Rewind => self.tell("there is no prompt to go back to yet".into()),
+            Action::Switch("mcp") => self.tell("this session has no MCP server".into()),
+            Action::Switch(_) => self.tell("this session has no profile for agents".into()),
             Action::Compact
             | Action::Name
             | Action::Effort

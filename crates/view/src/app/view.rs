@@ -11,7 +11,10 @@ use lh_session::{
     protocol::{Event, Mirror, Up, Want},
     record::{Record, Seq},
 };
-use std::sync::Arc;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 /// Records read back at a time: the most the owner gives in one page.
 const PAGE: usize = 4;
@@ -158,6 +161,7 @@ impl View {
         let live = matches!(event, Event::Record { .. });
         let glance = &self.mirror.glance;
         let (shells, profile) = (glance.shells.clone(), glance.profile.clone());
+        let off = glance.off.clone();
 
         self.mirror.apply(event);
 
@@ -168,9 +172,11 @@ impl View {
         let moved = |shell: &&Shell| was(shell).is_some_and(|was| was != *shell);
         let moved = glance.shells.iter().find(moved);
         let switched = !profile.is_empty() && profile != glance.profile;
+        let turned = turned(&off, &glance.off);
 
         let told = match (moved, live) {
             (_, true) if switched => Some(format!("the profile is now {}", glance.profile)),
+            (_, true) if turned.is_some() => turned,
             (Some(shell), true) => {
                 let Shell { name, launcher } = shell;
 
@@ -324,4 +330,29 @@ fn worded(error: &str) -> String {
     };
 
     words.into()
+}
+
+/// What is off, by the tool it is of.
+type Off = BTreeMap<String, BTreeSet<String>>;
+
+/// What the person turned off or on, between what `was` off and what is
+/// `now`.
+fn turned(was: &Off, now: &Off) -> Option<String> {
+    let pairs = |off: &Off| -> BTreeSet<(String, String)> {
+        let pairs = off.iter().flat_map(|(tool, names)| {
+            let named = names.iter();
+
+            named.map(move |name| (tool.clone(), name.clone()))
+        });
+
+        pairs.collect()
+    };
+    let (was, now) = (pairs(was), pairs(now));
+
+    if let Some((tool, name)) = now.difference(&was).next() {
+        return Some(format!("{tool}: {name} is off for this conversation"));
+    }
+    let (tool, name) = was.difference(&now).next()?;
+
+    Some(format!("{tool}: {name} is on again"))
 }

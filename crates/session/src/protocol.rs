@@ -15,15 +15,19 @@ use lh_core::{
     conversation::Role,
     model::Effort,
     policy::Approval,
+    record::Switch,
     status::{Phase, Status},
     usage::{Usage, UsageTotal},
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::VecDeque, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::Arc,
+};
 
 /// The version of what goes over a connection: `Up`, `Down` and all they
 /// hold. Owner and client must agree on it.
-pub const VERSION: u32 = 12;
+pub const VERSION: u32 = 13;
 
 /// What every version reads of a first message, up or down, whatever else
 /// the message holds: a `Hello` only ever gains fields. It is how two of
@@ -177,7 +181,10 @@ pub enum Up {
     /// what the shell's commands are the last argument of from now on. It
     /// is how a person moves a conversation to another directory, host or
     /// container, as far as the line lets its words say: no other
-    /// conversation moves with it. `Refused` answers either during a turn.
+    /// conversation moves with it. A `switch` turns off for this
+    /// conversation, or on again, an MCP server or a profile for agents
+    /// that its grant holds: no grant changes, and no other conversation.
+    /// `Refused` answers any of the three during a turn.
     Set {
         session: String,
         key: u64,
@@ -185,6 +192,7 @@ pub enum Up {
         effort: Option<Effort>,
         profile: Option<String>,
         shell: Option<Launch>,
+        switch: Option<Switch>,
     },
     /// Summarize the context now.
     Compact {
@@ -338,6 +346,11 @@ pub struct Glance {
     pub effort: Option<Effort>,
     /// The shells, and what the commands of each run through.
     pub shells: Vec<Shell>,
+    /// What the grant holds that a conversation may be without, by the
+    /// tool it is of: the servers of `mcp`, the profiles of `agent`.
+    pub held: BTreeMap<String, Vec<String>>,
+    /// Those of them the person turned off for this conversation.
+    pub off: BTreeMap<String, BTreeSet<String>>,
     /// Prompts no turn has taken yet.
     pub queue: Vec<Accepted>,
     pub turns: u64,
@@ -373,6 +386,16 @@ impl Glance {
 
                 if let Some(shells) = &settings.shells {
                     self.shells.clone_from(shells);
+                }
+                self.off.clone_from(&settings.off);
+            }
+
+            Record::Grant(grant) => {
+                for tool in ["mcp", "agent"] {
+                    let held = grant.held(tool).unwrap_or_default();
+                    let held = held.into_iter().map(str::to_owned).collect();
+
+                    self.held.insert(tool.to_owned(), held);
                 }
             }
 
