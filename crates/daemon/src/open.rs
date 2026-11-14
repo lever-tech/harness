@@ -10,7 +10,7 @@ use lh_session::{
     record::{Header, Record, VERSION},
     retry::Budget,
 };
-use std::path::PathBuf;
+use std::{collections::BTreeMap, path::PathBuf};
 
 /// Assembles the opening frame and policy without reimplementing prompt or
 /// schema assembly. `shells` are the profile's, each with what its line
@@ -35,6 +35,7 @@ pub fn configured(
             profile: config.name.clone(),
             effort: config.effort,
             shells: None,
+            off: BTreeMap::new(),
         }),
     ];
 

@@ -3,6 +3,7 @@
 use lh_core::{
     model::Effort,
     policy::Approval,
+    record::Switch,
     status::{Phase, Status},
     usage::UsageTotal,
 };
@@ -89,6 +90,7 @@ fn every_message_up_reads_back_as_it_was() {
             effort: Some(Effort::Default),
             profile: None,
             shell: None,
+            switch: None,
         },
         Up::Profiles { tag: 10 },
         Up::Archive {
@@ -113,6 +115,7 @@ fn every_message_up_reads_back_as_it_was() {
                 name: "shell".into(),
                 words: vec!["/srv/a b".into()],
             }),
+            switch: None,
         },
         Up::Prompt {
             session: session(),
@@ -128,6 +131,19 @@ fn every_message_up_reads_back_as_it_was() {
         Up::Did {
             session: session(),
             what: "zoom".into(),
+        },
+        Up::Set {
+            session: session(),
+            key: 17,
+            name: None,
+            effort: None,
+            profile: None,
+            shell: None,
+            switch: Some(Switch {
+                tool: "mcp".into(),
+                name: "github".into(),
+                on: false,
+            }),
         },
     ];
 
@@ -149,13 +165,19 @@ fn every_message_up_reads_back_as_it_was() {
     assert_eq!(
         to_value(&ups[13]).unwrap(),
         json!({"type": "set", "session": "abcd1234/review", "key": 9, "name": "",
-               "effort": "default", "profile": null, "shell": null})
+               "effort": "default", "profile": null, "shell": null, "switch": null})
     );
     assert_eq!(
         to_value(&ups[18]).unwrap(),
         json!({"type": "set", "session": "abcd1234/review", "key": 14, "name": null,
                "effort": null, "profile": "review",
-               "shell": {"name": "shell", "words": ["/srv/a b"]}})
+               "shell": {"name": "shell", "words": ["/srv/a b"]}, "switch": null})
+    );
+    assert_eq!(
+        to_value(ups.last().unwrap()).unwrap(),
+        json!({"type": "set", "session": "abcd1234/review", "key": 17, "name": null,
+               "effort": null, "profile": null, "shell": null,
+               "switch": {"tool": "mcp", "name": "github", "on": false}})
     );
 
     assert_eq!(

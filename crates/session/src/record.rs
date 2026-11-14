@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::{fmt, path::PathBuf};
 
 /// The log format. A change bumps it; there are no converters.
-pub const VERSION: u32 = 26;
+pub const VERSION: u32 = 27;
 
 /// A record's ordinal in its log. The `session` record is 0.
 pub type Seq = u64;

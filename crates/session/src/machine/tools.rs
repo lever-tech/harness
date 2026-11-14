@@ -5,6 +5,7 @@ use crate::record::Record;
 use lh_core::{
     conversation::{AgentAction, Call, Tool, agent_text, mcp_line},
     error::Result,
+    grant::unstartable,
     record::{Dispatch, McpRecord},
     tool::ShellCall,
     value::Load,
@@ -211,8 +212,10 @@ impl Machine {
                 let grant = self.grant();
                 let server = &arguments.server;
 
-                if !grant.shows(server, None) {
-                    let servers = match grant.servers().as_slice() {
+                // One the person turned off is as one the grant lacks.
+                if self.state.off("mcp", server) || !grant.shows(server, None) {
+                    let servers = self.state.has("mcp").unwrap_or_default();
+                    let servers = match servers.as_slice() {
                         [] => "none is available now".into(),
                         names => format!("the servers are {}", names.join(", ")),
                     };
@@ -239,8 +242,12 @@ impl Machine {
                         let known = self.state.child(name);
                         let resolved = Self::child_profile(name, profile.as_deref(), known)?;
 
-                        if !self.grant().starts(&resolved) {
-                            return Err(self.grant().unstartable(&resolved));
+                        let off = self.state.off("agent", &resolved);
+
+                        if off || !self.grant().starts(&resolved) {
+                            let profiles = self.state.has("agent").unwrap_or_default();
+
+                            return Err(unstartable(&resolved, &profiles));
                         }
 
                         let mut names = self.state.children().keys();

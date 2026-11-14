@@ -2,9 +2,9 @@
 use super::common::*;
 use lh_core::{
     argv::{Argv, LAUNCHER_LIMIT, Shell},
-    conversation::{PROMPT_LIMIT, Role},
+    conversation::{Call, Message, PROMPT_LIMIT, Role},
     model::{Effort, Wire},
-    record::Settings,
+    record::{Settings, Switch},
 };
 use lh_session::{
     fold::State,
@@ -856,4 +856,128 @@ fn a_context_a_checkpoint_begins_says_what_the_messages_it_keeps_do_not() {
     launched(&mut session, "zsh");
     let note = session.machine.state().note().unwrap();
     assert!(note.contains("`bash -c` until now"), "{note}");
+}
+
+fn switched(tool: &str, name: &str, on: bool) -> SettingsChange {
+    let switch = Switch {
+        tool: tool.into(),
+        name: name.into(),
+        on,
+    };
+
+    SettingsChange {
+        switch: Some(switch),
+        ..SettingsChange::default()
+    }
+}
+
+#[test]
+fn what_the_person_turned_off_is_not_there_for_this_conversation_and_its_grant_is_as_it_was() {
+    let mut config = auto();
+    let own = &mut config.grant.layers[0];
+
+    for server in ["jira", "slack"] {
+        own.servers.insert(server.into(), vec!["*".into()]);
+    }
+    for profile in ["dev", "ops"] {
+        let edge = lh_core::grant::Edge::Carved;
+
+        own.agents.insert(profile.into(), edge);
+    }
+
+    let mut session = Session::new(config);
+    let records = session.log.len();
+
+    // Only what the grant holds is there to turn off, and of these two
+    // tools alone: nothing is written of anything else.
+    for (tool, name) in [("mcp", "nosuch"), ("agent", "jira"), ("shell", "shell")] {
+        change(&mut session, switched(tool, name, false));
+        refused(&mut session, "NotHeld");
+    }
+    assert_eq!(session.log.len(), records);
+
+    // Turned off before anything was said, a thing was never there: the
+    // conversation begins with what is left, and says nothing of the rest.
+    change(&mut session, switched("mcp", "slack", false));
+    change(&mut session, switched("agent", "ops", false));
+    change(&mut session, switched("agent", "ops", false));
+    assert_eq!(
+        session.log.len(),
+        records + 2,
+        "the same again is no change"
+    );
+
+    session.prompt("first");
+    assert_eq!(
+        prompts(&session)[0],
+        "[`shell`: commands run as the last argument of `sh -c`]\n\
+         [`mcp` servers: jira]\n\
+         [`agent` profiles: dev]"
+    );
+
+    // Not during a turn.
+    change(&mut session, switched("mcp", "jira", false));
+    refused(&mut session, "SessionBusy");
+
+    // A call of what is off is answered as one of what the grant lacks.
+    let call = |id: &str, tool: &str, arguments: serde_json::Value| {
+        let mut call = Call::shell(id.into(), arguments.to_string());
+        call.function.name = tool.into();
+
+        call
+    };
+    let mut asks = Message::text(Role::Assistant, String::new());
+    let helper = serde_json::json!({"name": "helper", "profile": "ops", "prompt": "go"});
+    asks.tool_calls = vec![
+        call("slack", "mcp", serde_json::json!({"server": "slack"})),
+        call("ops", "agent", helper),
+    ];
+    session.reply(said(asks));
+
+    let result = |id: &str| {
+        let found = session.log.iter().find_map(|record| match record {
+            Record::Message { message, .. } if message.tool_call_id.as_deref() == Some(id) => {
+                message.result.as_ref()
+            }
+            _ => None,
+        });
+
+        found.unwrap().error.clone().unwrap()
+    };
+    assert_eq!(
+        result("slack"),
+        "unknown server \"slack\"; the servers are jira"
+    );
+    assert_eq!(
+        result("ops"),
+        "profile \"ops\" cannot be started here; the profiles are dev"
+    );
+    session.reply(answer("done"));
+
+    // The grant holds what it held: a child's is carved from it, and no
+    // other conversation is without anything.
+    let state = session.machine.state();
+    let grant = state.grant().unwrap();
+    assert!(grant.shows("slack", None) && grant.starts("ops"));
+    assert_eq!(state.has("mcp").unwrap(), ["jira"]);
+    assert_eq!(settings(&session).off["agent"].len(), 1);
+
+    // On again, it is said once, and nothing is kept of a tool all on.
+    change(&mut session, switched("mcp", "slack", true));
+    assert!(!settings(&session).off.contains_key("mcp"));
+    session.prompt("second");
+    session.reply(answer("done"));
+
+    let said = prompts(&session);
+    assert_eq!(
+        said[2..],
+        ["[`mcp` servers from now on: jira, slack]", "second"]
+    );
+
+    // And a reader of the log alone knows the same.
+    let replayed = State::replay(&session.log).unwrap();
+    assert_eq!(replayed.has("agent").unwrap(), ["dev"]);
+    assert_eq!(replayed.note(), None);
+    assert_eq!(replayed.glance().off, settings(&session).off);
+    assert_eq!(replayed.glance().held["mcp"], ["jira", "slack"]);
 }

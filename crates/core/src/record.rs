@@ -14,6 +14,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A failure's facts in one line, cut to this many bytes.
 const DETAIL_LIMIT: usize = 4096;
@@ -105,8 +106,8 @@ pub struct McpRecord {
 }
 
 /// What a turn runs with and the request never carries: the session's name,
-/// the profile and explicit effort that answer, and optionally the shells,
-/// all of them, in place of the header's.
+/// the profile and explicit effort that answer, optionally the shells, all
+/// of them, in place of the header's, and what the person turned off.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
@@ -114,13 +115,61 @@ pub struct Settings {
     pub profile: String,
     pub effort: Option<Effort>,
     pub shells: Option<Vec<Shell>>,
+    /// What the person turned off for this conversation of what its grant
+    /// holds, by the tool it is of: MCP servers under `mcp`, the profiles
+    /// a child may run with under `agent`. The grant is as it was, and so
+    /// is every other session.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub off: BTreeMap<String, BTreeSet<String>>,
 }
+
+/// One thing a conversation has of a tool, turned `on` or off: the MCP
+/// server `name` of `mcp`, the profile `name` of `agent`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Switch {
+    pub tool: String,
+    pub name: String,
+    pub on: bool,
+}
+
 impl Settings {
     pub fn valid(&self) -> bool {
         let applies = self.shells.as_deref().is_none_or(argv::kept);
+        let switched = |(tool, names): (&String, &BTreeSet<String>)| {
+            let named = names.iter().all(|name| text::valid_label(name));
+
+            matches!(tool.as_str(), "mcp" | "agent") && named && !names.is_empty()
+        };
+
         applies
             && self.name.as_deref().is_none_or(text::valid_label)
             && text::valid_label(&self.profile)
+            && self.off.iter().all(switched)
+    }
+
+    /// Whether the person turned `name` of `tool` off.
+    pub fn off(&self, tool: &str, name: &str) -> bool {
+        self.off.get(tool).is_some_and(|off| off.contains(name))
+    }
+
+    /// Turns one thing on or off. Nothing is kept of a tool all of which
+    /// is on, so the same choices are the same settings.
+    pub fn switch(&mut self, switch: &Switch) {
+        let Switch { tool, name, on } = switch;
+
+        if !on {
+            self.off
+                .entry(tool.clone())
+                .or_default()
+                .insert(name.clone());
+        } else if let Some(off) = self.off.get_mut(tool) {
+            off.remove(name);
+
+            if off.is_empty() {
+                self.off.remove(tool);
+            }
+        }
     }
 }
 /// Where requests go, how, and everything they carry besides the messages,

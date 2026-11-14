@@ -495,6 +495,7 @@ mod tests {
             profile: String::new(),
             effort: None,
             shells: None,
+            off: std::collections::BTreeMap::new(),
         };
         let overhead = serde_json::to_vec(&Record::Settings(settings.clone()))
             .unwrap()

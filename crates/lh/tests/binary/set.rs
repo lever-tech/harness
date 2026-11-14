@@ -55,6 +55,7 @@ fn set(session: &str, key: u64, profile: Option<&str>, word: Option<&str>) -> Up
         effort: None,
         profile: profile.map(str::to_owned),
         shell,
+        switch: None,
     }
 }
 

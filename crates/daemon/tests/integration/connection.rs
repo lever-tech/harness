@@ -370,6 +370,7 @@ fn every_input_and_seen_goes_by_session_to_the_registry() {
         effort: Some(Effort::High),
         profile: None,
         shell: None,
+        switch: None,
     });
     stage.take(Up::Set {
         session: session.clone(),
@@ -378,6 +379,7 @@ fn every_input_and_seen_goes_by_session_to_the_registry() {
         effort: None,
         profile: None,
         shell: None,
+        switch: None,
     });
     let inputs: Vec<_> = stage.registry.host().mail[&session]
         .try_iter()
@@ -420,8 +422,13 @@ fn every_input_and_seen_goes_by_session_to_the_registry() {
     }
     assert_eq!(inputs.len(), 8);
 
-    // A profile and a shell go as they are named. Words no line could be
-    // run with are refused here, and no session hears of them.
+    // A profile, a shell and a switch go as they are named. Words no line
+    // could be run with are refused here, and no session hears of them.
+    let off = lh_core::record::Switch {
+        tool: "mcp".into(),
+        name: "jira".into(),
+        on: false,
+    };
     let moved = |key, words: &[&str]| Up::Set {
         session: session.clone(),
         key,
@@ -432,6 +439,7 @@ fn every_input_and_seen_goes_by_session_to_the_registry() {
             name: "shell".into(),
             words: words.iter().map(|word| (*word).to_owned()).collect(),
         }),
+        switch: Some(off.clone()),
     };
     stage.take(moved(12, &["/srv"]));
     stage.take(moved(13, &["a\0b"]));
@@ -454,6 +462,7 @@ fn every_input_and_seen_goes_by_session_to_the_registry() {
         change.shell,
         Some(("shell".to_owned(), vec!["/srv".to_owned()]))
     );
+    assert_eq!(change.switch.as_ref(), Some(&off));
     assert!(matches!(
         stage.down.try_recv().unwrap(),
         Down::Event { session: id, event: Event::Refused { key: 13, error, .. } }
