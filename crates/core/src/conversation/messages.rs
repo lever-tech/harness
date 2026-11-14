@@ -550,7 +550,8 @@ pub fn shell_schema(
         mounted => format!("{}\n\n{mounted}\n\n{seen}", text.trim_end()),
     };
 
-    let load = "A stored output's name or number, an attachment's name, or MOUNT/PATH. \
+    let load = "A stored output's name or number, an attachment's name, or MOUNT/PATH; \
+                a directory is its list, and `/` the list of all of these. \
                 With command: stdin; without command: return its content. \
                 An earlier call in the reply may store it.";
     let mut properties = json!({
