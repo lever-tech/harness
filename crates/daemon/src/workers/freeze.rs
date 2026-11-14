@@ -79,10 +79,7 @@ fn snapshot(settings: &Settings, sources: Vec<Outside>, grant: &Grant) -> Result
                         .profile
                         .mounts
                         .get(mount_name)
-                        .filter(|mount| {
-                            mount.model == lh_config::layer::ModelAccess::Read
-                                && grant.reads(mount_name)
-                        })
+                        .filter(|mount| !mount.private && grant.reads(mount_name))
                         .ok_or_else(|| {
                             Error::new("UnknownMount")
                                 .with(Fact::Reason(format!("no mount is named {mount_name:?}")))

@@ -89,7 +89,6 @@ fn about(root: &Path, relative: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lh_config::layer::ModelAccess;
     use std::fs;
 
     #[test]
@@ -112,14 +111,14 @@ mod tests {
         fs::write(at("secret"), "elsewhere").unwrap();
         std::os::unix::fs::symlink(at("secret"), at("prompts/leak.md")).unwrap();
 
-        let mount = |dir: &str, model| {
+        let mount = |dir: &str, private| {
             let dir = at(dir);
-            Mount { dir, model }
+            Mount { dir, private }
         };
         let mounts = BTreeMap::from([
-            ("skill".to_owned(), mount("skill", ModelAccess::Read)),
-            ("prompts".to_owned(), mount("prompts", ModelAccess::None)),
-            ("gone".to_owned(), mount("nowhere", ModelAccess::Read)),
+            ("skill".to_owned(), mount("skill", false)),
+            ("prompts".to_owned(), mount("prompts", true)),
+            ("gone".to_owned(), mount("nowhere", false)),
         ]);
 
         let listed = list(&mounts);

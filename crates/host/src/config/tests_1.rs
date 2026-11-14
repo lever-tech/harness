@@ -122,8 +122,8 @@ fn mounts_list_their_skills_and_refuse_what_they_cannot_bound() {
     let mut file = profile(json!({}));
     // A user-only mount is not even scanned: neither invalid skills nor a missing
     // directory in one prevents loading this configuration.
-    file["mounts"] = json!({"skills": "skills", "notes": "skills/notes",
-            "private": {"dir": "does-not-exist", "model": "none"}});
+    file["mounts"] = json!({"skills": "skills", "notes": "skills/notes"});
+    file["private_mounts"] = json!({"private": "does-not-exist"});
     put(&path, &file);
     let cfg = Config::load(&path, None).unwrap();
     assert_eq!(cfg.profile.mounts["skills"].dir, root);

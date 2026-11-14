@@ -218,7 +218,7 @@ fn mounted(mounts: &BTreeMap<String, lh_config::layer::Mount>) -> Result<String>
         Ok(())
     };
     for (name, mount) in mounts {
-        if mount.model != lh_config::layer::ModelAccess::Read {
+        if mount.private {
             continue;
         }
         bytes += name.len() + 2;
@@ -229,7 +229,9 @@ fn mounted(mounts: &BTreeMap<String, lh_config::layer::Mount>) -> Result<String>
             let mut found = Vec::new();
             for (n, entry) in std::fs::read_dir(root)?.enumerate() {
                 if n == crate::mounts::ENTRY_LIMIT {
-                    return Err(Error::new("MountLimit"));
+                    let limit = crate::mounts::ENTRY_LIMIT;
+                    let reason = format!("a mount's directory holds at most {limit} entries");
+                    return Err(Error::new("MountLimit").with(lh_core::error::Fact::Reason(reason)));
                 }
                 let entry = entry?;
                 if let Some(path) = crate::mounts::entry(&entry.path())

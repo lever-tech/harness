@@ -686,7 +686,7 @@ fn a_prompt_ends_with_the_files_a_person_sends_along() {
     let mut session = Session::configured(
         "http://127.0.0.1:1",
         "chat_completions",
-        json!({"mounts": {"docs": at("docs"), "own": {"dir": at("own"), "model": "none"}}}),
+        json!({"mounts": {"docs": at("docs")}, "private_mounts": {"own": at("own")}}),
     );
     let mut loaded = |text: &str, load: &[&str]| {
         let mut prompt = text.to_owned();

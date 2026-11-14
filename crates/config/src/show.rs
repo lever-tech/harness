@@ -21,13 +21,19 @@ pub fn show(cfg: &Config, tree: &Tree, home: impl Fn(&Path) -> String) -> Result
     let prefix = root.rfind('/').map_or("", |end| &root[..=end]);
     let path_value = |path: &Path| short(&home(path), prefix).to_owned();
     let profile = &cfg.profile;
+    let mounts = |private| {
+        (profile.mounts.iter())
+            .filter(|(_, mount)| mount.private == private)
+            .map(|(name, mount)| (name, path_value(&mount.dir)))
+            .collect::<BTreeMap<_, _>>()
+    };
     let mut values = json!({
         "effort": profile.effort,
         "rules": profile.rules.as_ref().map(|paths| paths.iter().map(|path| path_value(path)).collect::<Vec<_>>()), "compact": profile.compact.as_ref().map(|paths| paths.iter().map(|path| path_value(path)).collect::<Vec<_>>()),
         "tool_descriptions": {"shell":profile.tool_descriptions.shell.as_ref().map(|path| path_value(path)), "mcp":profile.tool_descriptions.mcp.as_ref().map(|path| path_value(path)), "agent":profile.tool_descriptions.agent.as_ref().map(|path| path_value(path))},
         "mcp": [], "agents": profile.agents,
         "policy": serde_json::from_str::<Value>(&profile.policy.json()).expect("policy JSON"),
-        "shell": profile.shell, "mounts": profile.mounts.iter().map(|(name, mount)| (name, json!({"dir":path_value(&mount.dir),"model":mount.model}))).collect::<BTreeMap<_,_>>(),
+        "shell": profile.shell, "mounts": mounts(false), "private_mounts": mounts(true),
         "compact_threshold": profile.compact_threshold, "compact_reserve": p.typed::<u32>("compact_reserve")?.unwrap_or(32000),
         "compaction": profile.compaction, "command_output_bytes": profile.command_output_bytes,
         "command_timeout_s": profile.command_timeout_s, "max_running_agents":profile.max_running_agents,

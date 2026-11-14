@@ -23,7 +23,7 @@ fn a_prompt_goes_to_the_model_with_the_files_its_sender_names() {
         &root.path().join("config.json"),
         config(json!({
             "endpoint": provider.url, "wire": "chat_completions", "shell": sh(),
-            "model": "m", "mounts": {"own": {"dir": own, "model": "none"}},
+            "model": "m", "private_mounts": {"own": own},
         })),
     );
     let (mut owner, mut client) = Owner::start(root.path());

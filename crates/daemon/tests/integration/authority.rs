@@ -317,10 +317,8 @@ fn unreadable_mount_never_freezes() {
     write(
         &path,
         json!({
-            "mounts": {
-                "readable": {"dir": root.path(), "model": "read"},
-                "hidden": {"dir": root.path(), "model": "none"}
-            },
+            "mounts": {"readable": root.path()},
+            "private_mounts": {"hidden": root.path()},
             "profiles": {"parent": {
                 "endpoint": "http://127.0.0.1:1", "wire": "chat_completions", "model": "m", "shell": sh()
             }}

@@ -272,24 +272,31 @@ fn cost_rates_are_optional() {
 }
 
 #[test]
-fn mounts_resolve_and_modes_are_strict() {
-    use crate::layer::ModelAccess;
-    let cfg = top(json!({"mounts": {"z": "skills", "a": {"dir": "mine", "model": "none"}, "b": {"dir": "/abs"}}})).unwrap();
-    assert_eq!(cfg.profile.mounts["z"].dir, Path::new("/tmp/skills"));
-    assert_eq!(cfg.profile.mounts["a"].dir, Path::new("/tmp/mine"));
-    assert_eq!(cfg.profile.mounts["a"].model, ModelAccess::None);
-    assert_eq!(cfg.profile.mounts["b"].model, ModelAccess::Read);
-    assert_eq!(cfg.profile.mounts["z"].model, ModelAccess::Read);
+fn a_mount_is_the_models_too_or_private() {
+    let cfg = top(json!({
+        "mounts": {"z": "skills", "b": "/abs"},
+        "private_mounts": {"a": "mine"},
+    }))
+    .unwrap();
+    let mounts = &cfg.profile.mounts;
+
+    assert_eq!(mounts["z"].dir, Path::new("/tmp/skills"));
+    assert_eq!(mounts["a"].dir, Path::new("/tmp/mine"));
+    assert_eq!(mounts["b"].dir, Path::new("/abs"));
+    let private: Vec<_> = mounts.iter().filter(|(_, mount)| mount.private).collect();
+    assert_eq!(private.len(), 1);
+    assert_eq!(private[0].0, "a");
     assert!(ok(json!({})).profile.mounts.is_empty());
-    for value in [
-        json!(["dir"]),
-        json!({}),
-        json!({"dir": "x", "model": "write"}),
-        json!({"dir": "x", "model": null}),
-        json!({"dir": "x", "other": true}),
-    ] {
-        assert!(top(json!({"mounts": {"x": value}})).is_err());
+
+    // A directory and nothing else: a mount has no fields.
+    for value in [json!(["dir"]), json!({}), json!({"dir": "x"})] {
+        for field in ["mounts", "private_mounts"] {
+            assert!(top(json!({field: {"x": value.clone()}})).is_err());
+        }
     }
+
+    let both = top(json!({"mounts": {"x": "one"}, "private_mounts": {"x": "two"}}));
+    assert_eq!(both.err().unwrap().name(), "DuplicateMount");
     assert!(top(json!({"snippets": ["gone"]})).is_err());
 }
 
