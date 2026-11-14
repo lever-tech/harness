@@ -175,6 +175,32 @@ fn a_rewind_from_the_history_is_confirmed_and_gives_a_prompt_back() {
 }
 
 #[test]
+fn going_on_is_one_command_and_its_refusal_is_said_in_words() {
+    let going = |key| {
+        vec![Intent::Send(Up::Continue {
+            session: "root".into(),
+            key,
+        })]
+    };
+    let mut app = talked();
+
+    kind(&mut app, "/continue");
+    assert_eq!(enter(&mut app), going(1));
+
+    let refused = Event::Refused {
+        client: ME.into(),
+        key: 1,
+        error: "NothingToContinue".into(),
+    };
+    app.handle(event(refused), 0);
+    assert!(text(&mut app).contains("not done: nothing to go on with"));
+
+    // And one key from the history.
+    press(&mut app, Key::new(Code::Esc));
+    assert_eq!(press(&mut app, char('c')), going(2));
+}
+
+#[test]
 fn a_rewind_from_the_palette_lists_the_prompts_and_a_refusal_gives_nothing_back() {
     let mut app = talked();
 
@@ -194,7 +220,7 @@ fn a_rewind_from_the_palette_lists_the_prompts_and_a_refusal_gives_nothing_back(
         error: "SessionBusy".into(),
     };
     app.handle(event(refused), 0);
-    assert!(text(&mut app).contains("not done: SessionBusy"));
+    assert!(text(&mut app).contains("not done: the session is at work"));
 
     // Somebody else's rewind is not this person's prompt.
     app.handle(

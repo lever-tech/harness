@@ -5,7 +5,7 @@ use super::*;
 /// where the rest is.
 pub(super) const NOTES: &[&str] = &[
     "Bare lh and attach open a terminal client of the daemon. --session names an id or a unique beginning with the same number of / parts, including a child id; otherwise a session is created. --name, --effort and --prompt do there first what the person would: name the session, set its effort (default, none, minimal, low, medium, high, xhigh, max: those its model offers) and send a prompt.",
-    "run submits one prompt and follows the turn that takes it. --session new creates an unattended session; --profile and --auto apply only to new sessions. --prompt-file - reads stdin.",
+    "run submits one prompt and follows the turn that takes it. --session new creates an unattended session; --profile and --auto apply only to new sessions. --prompt-file - reads stdin. --continue sends no prompt: a turn that failed, was stopped or was cut by a restart goes on as if it had not.",
     "run prints the final reply, or every daemon Down message as NDJSON with --json. A new id is printed on stderr in text mode, or in Created in JSON mode. An attended tree's question stays open and run exits 4.",
     "next opens the first session that asks, failed, or finished unseen. With none it prints no session needs you. It never creates a session.",
     "sessions prints the list once, or each later change with --watch. --json prints one Brief per line, and for a session that left the list its id with gone: true.",

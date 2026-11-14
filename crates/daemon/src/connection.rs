@@ -330,6 +330,14 @@ impl Connection {
             Up::Rewind { session, key, to } => {
                 self.input(session, Input::Rewind { client, key, to });
             }
+            Up::Continue { session, key } => self.input(
+                session,
+                Input::Continue {
+                    attended: self.attended,
+                    client,
+                    key,
+                },
+            ),
             Up::Set {
                 session,
                 key,

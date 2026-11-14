@@ -403,7 +403,7 @@ fn one_count_of_keys_serves_every_session() {
         error: "SessionBusy".into(),
     };
     app.handle(event_in("root", refused), 0);
-    assert!(text(&mut app).contains("root: not sent: SessionBusy"));
+    assert!(text(&mut app).contains("root: not sent: the session is at work"));
 
     press(&mut app, control('o'));
     assert!(text(&mut app).contains("go"));

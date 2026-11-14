@@ -4,6 +4,7 @@ mod common;
 mod calls;
 mod compaction;
 mod glance;
+mod go_on;
 mod grant;
 mod history;
 mod names;

@@ -41,6 +41,8 @@ struct Mine {
     id: Option<u64>,
     /// A turn took it: that turn's end is this run's.
     taken: bool,
+    /// No prompt was sent: the turn that begins is the one asked to go on.
+    going: bool,
     /// The reply so far: what the model said since it last called a tool.
     answer: String,
     /// The person at the keyboard asked to end it, and the session was told.
@@ -50,9 +52,13 @@ struct Mine {
 pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     // Read before anything is asked of anyone: a prompt that cannot be read
     // changes nothing.
-    let text = prompt(invocation)?.expect("required by grammar");
+    let text = prompt(invocation)?;
     let named = invocation.get("session").expect("required by grammar");
     let json = invocation.has("json");
+
+    if named == "new" && text.is_none() {
+        return Err(invalid("--continue needs a session to go on with", None));
+    }
 
     if named != "new" && (invocation.has("profile") || invocation.has("auto")) {
         // They are what a session is made with, and this one is made.
@@ -92,13 +98,22 @@ pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8
     connection.send(&Up::Subscribe {
         session: session.clone(),
     })?;
-    connection.send(&Up::Prompt {
-        session: session.clone(),
-        key: KEY,
-        text,
+    let mut mine = Mine {
+        going: text.is_none(),
+        ..Mine::default()
+    };
+    connection.send(&match text {
+        Some(text) => Up::Prompt {
+            session: session.clone(),
+            key: KEY,
+            text,
+        },
+        None => Up::Continue {
+            session: session.clone(),
+            key: KEY,
+        },
     })?;
 
-    let mut mine = Mine::default();
     let mut printing = true;
 
     loop {
@@ -182,6 +197,8 @@ impl Mine {
                 Record::Input(input) if input.client == client && input.key == KEY => {
                     self.id = Some(input.id);
                 }
+
+                Record::Started { .. } if self.going => self.taken = true,
 
                 // Somebody took it back before a turn had it.
                 Record::Withdrawn { inputs } if !self.taken => {

@@ -22,7 +22,7 @@ use std::{collections::VecDeque, sync::Arc};
 
 /// The version of what goes over a connection: `Up`, `Down` and all they
 /// hold. Owner and client must agree on it.
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 
 /// What every version reads of a first message, up or down, whatever else
 /// the message holds: a `Hello` only ever gains fields. It is how two of
@@ -137,6 +137,14 @@ pub enum Up {
         session: String,
         key: u64,
         to: Seq,
+    },
+    /// Go on with a turn that failed, was stopped or was cut by a restart:
+    /// the model is asked again with the context as it is, and no new
+    /// message. `Refused` answers a session at work, and a context that
+    /// ends with an answer the model finished.
+    Continue {
+        session: String,
+        key: u64,
     },
     /// Change the session's name or its effort; what is absent stays. An
     /// empty name clears it, and the effort `default` leaves the choice to
