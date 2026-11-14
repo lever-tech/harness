@@ -62,7 +62,7 @@ compact_reserve: 32000  # default
 compaction: {"keep_user_tokens":0,"mask_outputs":false,"summary_model":null,"tail_tokens":20000}  # default
 command_output_bytes: 32768  # default
 command_timeout_s: 60  # default
-max_running_agents: 4  # default
+max_running_agents: 16  # default
 retry_budget_s: 300  # default
 "#;
 

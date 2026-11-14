@@ -111,7 +111,7 @@ fn inline_and_named_records_resolve_to_the_same_settings() {
         a.profile.tool_descriptions.shell,
         b.profile.tool_descriptions.shell
     );
-    assert_eq!(a.profile.max_running_agents.0, 4);
+    assert_eq!(a.profile.max_running_agents.0, 16);
     assert_eq!(a.profile.command_timeout_s.0, 60);
     assert_eq!(a.profile.retry_budget_s, 300);
     assert_eq!(a.profile.command_output_bytes.0, 32768);
@@ -318,7 +318,7 @@ fn replacing_an_entry_has_no_field_fallback_and_uses_the_receivers_names() {
     let tree = files(&[("/home/config.yaml", &root), ("/home/crew.yaml", crew)]).unwrap();
     let cfg = parse(&tree, None).unwrap();
     assert_eq!(cfg.name, "crew/lead");
-    assert_eq!(cfg.profile.max_running_agents.0, 4);
+    assert_eq!(cfg.profile.max_running_agents.0, 16);
     assert!(cfg.profile.rules.is_none());
 }
 

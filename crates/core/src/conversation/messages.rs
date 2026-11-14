@@ -603,7 +603,7 @@ pub fn mcp_schema(text: &str, servers: &[&str], timeout: u32) -> Value {
     }})
 }
 /// The `agent` tool: `text`, then the `profiles` a child may run with and
-/// how many children of this session may run at once, `cap`.
+/// how many sessions of its whole tree may be in a turn at once, `cap`.
 pub fn agent_schema(text: &str, profiles: &[String], cap: u32) -> Value {
     let profiles = match profiles {
         [] => "No profiles available.".into(),

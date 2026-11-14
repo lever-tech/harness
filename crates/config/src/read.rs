@@ -263,7 +263,7 @@ fn resolved(
         compact_threshold: p.typed("compact_threshold")?.or(room),
         compaction: p.typed("compaction")?.unwrap_or_default(),
         command_output_bytes: p.typed("command_output_bytes")?.unwrap_or(Int(32768)),
-        max_running_agents: p.typed("max_running_agents")?.unwrap_or(Int(4)),
+        max_running_agents: p.typed("max_running_agents")?.unwrap_or(Int(16)),
         shell: std::mem::take(&mut shell),
         mcp: selected.entries,
         agents,
