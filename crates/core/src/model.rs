@@ -28,7 +28,9 @@ impl Wire {
         }
     }
 }
-/// How long Claude keeps a cached prefix.
+/// How long a provider keeps a prompt it has seen, counted from when it
+/// last saw it. Claude is asked for it; elsewhere it is what a person
+/// states of the provider.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub enum CacheTtl {
     #[serde(rename = "5m")]
@@ -36,6 +38,14 @@ pub enum CacheTtl {
     #[default]
     #[serde(rename = "1h")]
     OneHour,
+}
+impl CacheTtl {
+    pub fn millis(self) -> u64 {
+        match self {
+            Self::FiveMinutes => 5 * 60_000,
+            Self::OneHour => 60 * 60_000,
+        }
+    }
 }
 
 /// Reasoning effort sent to the provider. `Default` is explicit: the parameter

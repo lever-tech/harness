@@ -163,6 +163,7 @@ impl Machine {
             answer_ms,
             request_id,
             cost_usd_estimate,
+            cold_usd_estimate,
             sent,
         } = exchange;
 
@@ -219,6 +220,8 @@ impl Machine {
             body_sha256: sent.body_sha256.clone(),
             unsent_thinking: sent.unsent_thinking,
             cost_usd_estimate,
+            cold_usd_estimate,
+            ended_unix_ms: now.wall.millis(),
         }))?;
 
         let error = match result {

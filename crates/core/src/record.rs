@@ -264,6 +264,18 @@ pub struct Attempt {
     /// reported none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_usd_estimate: Option<f64>,
+    /// What the prompt alone costs at those rates with none of it cached:
+    /// about what the next request costs once the provider's cache has let
+    /// go of this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cold_usd_estimate: Option<f64>,
+    /// When the exchange ended, on the wall: a provider's cache is counted
+    /// from it, and its own records are found by it.
+    #[serde(default, skip_serializing_if = "is_zero_ms")]
+    pub ended_unix_ms: u64,
+}
+fn is_zero_ms(ms: &u64) -> bool {
+    *ms == 0
 }
 fn is_own(layer: &u32) -> bool {
     *layer == 0
@@ -286,7 +298,10 @@ impl Attempt {
             && span(self.output_ms)
             && span(self.answer_ms)
             && timings
-            && (self.cost_usd_estimate).is_none_or(|cost| cost.is_finite() && cost >= 0.0)
+            && [self.cost_usd_estimate, self.cold_usd_estimate]
+                .iter()
+                .flatten()
+                .all(|cost| cost.is_finite() && *cost >= 0.0)
             && self.body_sha256.len() == 16
             && self.body_sha256.bytes().all(|b| b.is_ascii_hexdigit())
     }

@@ -98,18 +98,21 @@ impl Profile {
     pub fn shows(&self, server: &str, tool: &str) -> bool {
         (self.mcp.iter()).any(|entry| *entry.server == *server && entry.tools.matches(tool))
     }
+    /// How long the provider keeps a prompt: Claude is asked for an hour
+    /// where the record says nothing, and of another provider only the
+    /// record knows.
     pub(crate) fn effective_cache_ttl(&self) -> Option<CacheTtl> {
-        (self.wire == Wire::AnthropicMessages).then(|| self.cache_ttl.unwrap_or_default())
+        match self.wire {
+            Wire::AnthropicMessages => Some(self.cache_ttl.unwrap_or_default()),
+            _ => self.cache_ttl,
+        }
     }
     /// Fields the wire needs or refuses: Claude needs `max_tokens` and takes
-    /// no `none` or `minimal` effort; only Claude takes `cache_ttl`.
+    /// no `none` or `minimal` effort.
     fn validate_wire(&self) -> Result<()> {
         let claude = self.wire == Wire::AnthropicMessages;
         if claude && self.max_tokens.is_none() {
             return Err(Error::new("InvalidConfig").field("max_tokens"));
-        }
-        if !claude && self.cache_ttl.is_some() {
-            return Err(Error::new("InvalidConfig").field("cache_ttl"));
         }
         let offered = |effort: &Effort| self.wire.efforts().contains(effort);
         if !self.effort.iter().all(offered) {

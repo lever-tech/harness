@@ -45,7 +45,7 @@ fields!(MODEL {
     max_tokens: "1 to 4294967295" => "Reply cap, smaller than the window; required for Claude.",
     cost: "rates record" => "Nonnegative USD per million tokens, for displayed estimates only.",
     media: "[MIME...]" => "Supported media types, without repeats.",
-    cache_ttl: "5m | 1h" => "Claude-only prompt cache lifetime; default 1h on Claude.",
+    cache_ttl: "5m | 1h" => "How long the provider keeps a prompt it has seen: Claude is asked for it, default 1h; elsewhere it is your word, and says when a session has gone cold.",
     extra_body: "JSON map" => "Extra request fields, at most 4096 bytes, excluding wire-owned keys.",
     efforts: "[EFFORT...]" => "Allowed efforts in picker order, no repeats; unset offers the wire's set.",
 });

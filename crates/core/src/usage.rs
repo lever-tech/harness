@@ -107,6 +107,30 @@ impl Usage {
         }
         Some(total / 1_000_000.0)
     }
+    /// What the prompt alone costs with none of it cached, at local rates:
+    /// about the price of the next request once the provider's cache has
+    /// let go of this one. `written` is how long the provider is asked to
+    /// keep a prompt, where it charges for keeping one (Claude): the whole
+    /// prompt is then a write.
+    pub fn cold(&self, cost: &Cost, written: Option<CacheTtl>) -> Option<f64> {
+        let prompt = self.prompt_tokens;
+        let hour = written.map(|ttl| match ttl {
+            CacheTtl::OneHour => prompt,
+            CacheTtl::FiveMinutes => 0,
+        });
+
+        let cold = Self {
+            prompt_tokens: prompt,
+            completion_tokens: 0,
+            cached_tokens: None,
+            cache_write_tokens: written.map(|_| prompt),
+            cache_write_1h_tokens: hour,
+            reasoning_tokens: None,
+            cost_usd: None,
+        };
+
+        cold.estimate(cost, written)
+    }
     /// Whether the reported cost is a price: a provider's zero against
     /// non-zero tokens is a hole in its accounting, not a free request.
     pub fn reports_cost(&self) -> bool {
@@ -684,6 +708,18 @@ mod tests {
         assert_eq!(usage.estimate(&cost, Some(CacheTtl::FiveMinutes)), None);
         usage.cache_write_1h_tokens = None;
         assert_eq!(usage.estimate(&cost, hour), None);
+
+        // Cold, the 1000 of the prompt are all input, or all written where
+        // the provider is asked to keep them; the output is not counted.
+        assert_eq!(usage.cold(&cost, None), Some(1000.0 / 1_000_000.0));
+        assert_eq!(usage.cold(&cost, hour), Some(2000.0 / 1_000_000.0));
+        let five = usage.cold(&cost, Some(CacheTtl::FiveMinutes));
+        assert_eq!(five, Some(2000.0 / 1_000_000.0));
+
+        // A write with no rate is a price nobody knows.
+        let bare: Cost = log(json!({"input_usd_per_million":1.0,"output_usd_per_million":2.0}));
+        assert_eq!(usage.cold(&bare, hour), None);
+        assert_eq!(usage.cold(&bare, None), Some(1000.0 / 1_000_000.0));
     }
 
     #[test]

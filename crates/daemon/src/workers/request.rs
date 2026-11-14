@@ -99,6 +99,7 @@ fn empty(error: Error) -> Exchange {
         answer_ms: None,
         request_id: None,
         cost_usd_estimate: None,
+        cold_usd_estimate: None,
         sent: Sent {
             body_sha256: lh_core::digest::hex(&file::sha256(&[])[..8]),
             prefix: None,
@@ -234,11 +235,28 @@ fn perform(
     evidence.output_ms = decoded.output_ms;
     evidence.answer_ms = decoded.answer_ms;
     evidence.request_id = decoded.request_id;
-    evidence.cost_usd_estimate = decoded
-        .usage
-        .filter(|usage| !usage.reports_cost())
-        .zip(config.profile.rates(&request.frame.model))
-        .and_then(|(usage, rates)| usage.estimate(&rates, request.frame.cache_ttl));
+
+    // Only Claude is asked to keep a prompt, and charges for keeping it.
+    let frame = &request.frame;
+    let claude = frame.wire == lh_core::Wire::AnthropicMessages;
+    let written = claude.then(|| frame.cache_ttl.unwrap_or_default());
+    let rates = config.profile.rates(&frame.model);
+    let priced = decoded.usage.zip(rates);
+
+    evidence.cost_usd_estimate = priced
+        .filter(|(usage, _)| !usage.reports_cost())
+        .and_then(|(usage, rates)| usage.estimate(&rates, written));
+
+    // Cold, the whole prompt is written where the provider counts what it
+    // keeps: Claude, by whatever road.
+    let keeps = |usage: &lh_core::usage::Usage| {
+        claude || usage.cache_write_tokens.is_some_and(|kept| kept > 0)
+    };
+    evidence.cold_usd_estimate = priced.and_then(|(usage, rates)| {
+        let written = keeps(&usage).then(|| frame.cache_ttl.unwrap_or_default());
+
+        usage.cold(&rates, written)
+    });
     Ok(())
 }
 

@@ -147,7 +147,11 @@ fn a_claude_profile_caches_for_an_hour_and_offers_its_efforts() {
         .profile
         .effective_cache_ttl();
     assert_eq!(ttl, Some(CacheTtl::FiveMinutes));
+
+    // Of another provider's cache only the record knows.
     assert_eq!(ok(json!({})).profile.effective_cache_ttl(), None);
+    let stated = ok(json!({"cache_ttl": "1h"})).profile.effective_cache_ttl();
+    assert_eq!(stated, Some(CacheTtl::OneHour));
 }
 
 #[test]
@@ -195,7 +199,7 @@ fn invalid_profile_fields_name_their_error() {
             cost(json!({"input_usd_per_million": -1.0})),
             cost(json!({"cache_read_usd_per_million": -0.1})),
             cost(above(json!({"input_usd_per_million": -1.0}))),
-            {"model": ""}, {"media": ["image/png", "image/png"]}, {"cache_ttl": "1h"},
+            {"model": ""}, {"media": ["image/png", "image/png"]},
             claude(json!({"max_tokens": null})), claude(json!({"effort": "none"})),
             claude(json!({"efforts": ["minimal"]})),
         ],

@@ -200,6 +200,8 @@ pub struct Exchange {
     pub request_id: Option<String>,
     /// The cost at the profile's rates, when the provider reported none.
     pub cost_usd_estimate: Option<f64>,
+    /// What the prompt alone costs at those rates with none of it cached.
+    pub cold_usd_estimate: Option<f64>,
     pub sent: Sent,
 }
 
