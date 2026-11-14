@@ -82,8 +82,7 @@ pub(super) fn start(
         };
         let _ = catch_unwind(AssertUnwindSafe(|| {
             let started = settings.clock.moment();
-            let ask =
-                loaded(&settings, &mut call, &loads).and_then(|()| ask(&settings, &call, grant));
+            let ask = loaded(&settings, &mut call, &loads).and_then(|()| ask(&call, grant));
             let reply: crate::registry::agents::Reply = Box::new(move |given| {
                 let result = catch_unwind(AssertUnwindSafe(|| {
                     output::agent(&settings, call.tool_call_id, started, given)
@@ -133,12 +132,8 @@ pub(super) fn start(
     }
 }
 
-/// Settles only the parent's configuration and durable dispatch, never registry state.
-fn ask(
-    settings: &Settings,
-    call: &AgentCall,
-    grant: Arc<Grant>,
-) -> std::result::Result<Ask, String> {
+/// What the registry is asked: all of it is the machine's call, as the log has it.
+fn ask(call: &AgentCall, grant: Arc<Grant>) -> std::result::Result<Ask, String> {
     match &call.arguments.action {
         AgentAction::Send {
             name,
@@ -151,7 +146,7 @@ fn ask(
                 name: name.clone(),
                 profile: profile.into(),
                 prompt: prompt.clone(),
-                shell: settings.config.shell.clone().ok_or("MissingShell")?,
+                shell: call.shell.clone(),
                 dispatch: call.dispatch.clone().ok_or("MissingDispatch")?,
                 grant,
             })

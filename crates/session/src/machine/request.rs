@@ -8,7 +8,7 @@ use crate::{
     retry::{self, Retries},
 };
 use lh_core::{
-    conversation::{Message, Role},
+    conversation::{Message, Role, placed},
     error::{Error, Fact, Result},
     model::{ModelResult, Wire},
     record::{Attempt, Failure},
@@ -50,7 +50,7 @@ impl Machine {
             Purpose::Reply | Purpose::Summary => {}
         }
 
-        let (frame, messages) = match &self.compacting {
+        let (mut frame, messages) = match &self.compacting {
             Some(compacting) => {
                 let frame = compacting.frame.clone();
                 let originals = compacting.messages.iter().cloned();
@@ -69,6 +69,11 @@ impl Machine {
                 (frame, messages)
             }
         };
+
+        // The frame is the profile's alone: what commands run through is
+        // the session's, and is said as it is now.
+        let shell = self.state.shell().expect("a session has a shell");
+        frame.tools = placed(&frame.tools, shell);
 
         self.requests += 1;
         let id = self.requests;

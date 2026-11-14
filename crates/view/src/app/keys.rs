@@ -1,12 +1,12 @@
 //! Keys and commands change the app, never the terminal directly.
-use super::{App, Intent, REPEAT, menus};
+use super::{App, Intent, REPEAT, menus, menus::Change};
 use crate::{
     command::{Action, Focus, Scroll, Way, Zooming},
     keys::Press,
     outline::{Glyph, Part, Step},
     page,
 };
-use lh_core::policy::Approval;
+use lh_core::{argv::Argv, policy::Approval};
 use lh_front::keys::{Code, Key};
 use lh_session::{history::Kind, protocol::Up};
 
@@ -87,6 +87,10 @@ impl App {
             Action::Send => {
                 if self.view.composer.is_empty() {
                     return;
+                }
+
+                if launcher(self.view.composer.text()).is_some() {
+                    return self.launch(intents);
                 }
 
                 // Nobody would take it: the draft stays the person's.
@@ -252,7 +256,75 @@ impl App {
             // These say what they need in the menu, and run from there. A
             // rewind that is offered no menu has no point to go back to.
             Action::Rewind => self.tell("there is no prompt to go back to yet".into()),
-            Action::Compact | Action::Name | Action::Effort | Action::Explain | Action::New => {}
+            Action::Compact
+            | Action::Name
+            | Action::Effort
+            | Action::Profile
+            | Action::Explain
+            | Action::New => {}
+
+            Action::Shell => self.shell(),
         }
     }
+
+    /// Puts what the session's commands run through in the draft, under
+    /// the command's name: a word a line, as a profile's `shell` prints
+    /// it. Sent, such a draft is the session's shell from then on.
+    fn shell(&mut self) {
+        let Some(shell) = &self.view.mirror.glance.shell else {
+            return self.tell("the session is not read yet".into());
+        };
+
+        // A draft is the person's: nothing takes its place.
+        if !self.view.composer.is_empty() {
+            let why = "the shell goes in the draft: send or clear this one first";
+
+            return self.tell(why.into());
+        }
+
+        let draft = format!("{SHELL}\n{}", shell.words().join("\n"));
+
+        // What such a draft is, its border says while it is one.
+        match self.view.composer.set(draft) {
+            Ok(()) => self.view.base = Focus::Composer,
+            Err(_) => self.tell("the shell is too long for a draft".into()),
+        }
+    }
+
+    /// Sends the draft as the session's shell. One that cannot be a shell,
+    /// or cannot be taken now, stays in the draft.
+    fn launch(&mut self, intents: &mut Vec<Intent>) {
+        let words = launcher(self.view.composer.text()).unwrap_or_default();
+
+        let Ok(shell) = Argv::read(words) else {
+            let how = "a program, then its arguments, a line each";
+
+            return self.tell(format!("not a shell: {how}"));
+        };
+
+        if self.lost.is_some() {
+            return self.tell("not sent: there is no connection to lh yet".into());
+        }
+        if self.view.mirror.status.is_some() {
+            return self.tell("the session is at work: its shell changes between turns".into());
+        }
+
+        self.view.composer.take();
+
+        let change = Change {
+            shell: Some(shell.words()),
+            ..Change::default()
+        };
+        self.set(change, intents);
+    }
+}
+
+/// The first line of a draft that is the session's shell.
+const SHELL: &str = "/shell";
+
+/// The lines that say the shell, in a draft that is one.
+pub(super) fn launcher(draft: &str) -> Option<&str> {
+    let (first, rest) = draft.split_once('\n').unwrap_or((draft, ""));
+
+    (first == SHELL).then_some(rest)
 }

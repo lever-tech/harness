@@ -4,7 +4,7 @@ use crate::{
     actor::{Mail, Sink},
     registry::{PARENT, Post},
 };
-use lh_core::record::InputOrigin;
+use lh_core::{argv::Argv, record::InputOrigin};
 use lh_session::{
     machine::{Input, settings::SettingsChange},
     protocol::{Down, Event, Greeting, Up, VERSION},
@@ -343,10 +343,28 @@ impl Connection {
                 key,
                 name,
                 effort,
+                profile,
+                shell,
             } => {
+                let shell = match shell.map(Argv::try_from).transpose() {
+                    Ok(shell) => shell,
+
+                    // No session need be opened to say so.
+                    Err(error) => {
+                        let event = Event::Refused {
+                            client,
+                            key,
+                            error: error.report(false),
+                        };
+                        self.output.send(Down::Event { session, event });
+                        return;
+                    }
+                };
                 let change = SettingsChange {
                     name: name.map(|name| Some(name).filter(|name| !name.is_empty())),
                     effort: effort.map(Some),
+                    profile,
+                    shell,
                     ..SettingsChange::default()
                 };
                 let change = Box::new(change);

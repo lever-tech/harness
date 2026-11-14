@@ -69,6 +69,10 @@ pub enum Action {
     Rewind,
     Name,
     Effort,
+    /// Go on as another profile of the owner's.
+    Profile,
+    /// Put what commands run through in the draft, to change and send.
+    Shell,
 
     // The sessions.
     Sessions,
@@ -212,6 +216,20 @@ pub static COMMANDS: &[Command] = &[
         "change the effort",
         Action::Effort,
         Argument::Effort,
+        &[],
+    ),
+    named(
+        "profile",
+        "go on as another profile, or as this one read again",
+        Action::Profile,
+        Argument::Text,
+        &[],
+    ),
+    named(
+        "shell",
+        "change what commands run through: the directory, the host",
+        Action::Shell,
+        Argument::None,
         &[],
     ),
     // The sessions.

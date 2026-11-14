@@ -11,6 +11,7 @@ use crate::{
     roster::Brief,
 };
 use lh_core::{
+    argv::Argv,
     conversation::Role,
     model::Effort,
     policy::Approval,
@@ -22,7 +23,7 @@ use std::{collections::VecDeque, sync::Arc};
 
 /// The version of what goes over a connection: `Up`, `Down` and all they
 /// hold. Owner and client must agree on it.
-pub const VERSION: u32 = 7;
+pub const VERSION: u32 = 8;
 
 /// What every version reads of a first message, up or down, whatever else
 /// the message holds: a `Hello` only ever gains fields. It is how two of
@@ -77,8 +78,9 @@ pub enum Up {
         tag: u64,
         #[serde(default)]
         profile: String,
-        /// The directory on the owner's machine the session works from: its
-        /// shell starts there. Empty is the owner's home.
+        /// The directory on the owner's machine where the profile's `shell`
+        /// line is run, once: what it prints is what the session's commands
+        /// run through. Empty is the owner's home.
         #[serde(default)]
         directory: String,
         /// Every call is allowed and no rule is consulted in the whole tree.
@@ -146,14 +148,25 @@ pub enum Up {
         session: String,
         key: u64,
     },
-    /// Change the session's name or its effort; what is absent stays. An
-    /// empty name clears it, and the effort `default` leaves the choice to
-    /// the provider. During a turn the change waits for its end.
+    /// Change the session's settings; what is absent stays. An empty name
+    /// clears it, and the effort `default` leaves the choice to the
+    /// provider: during a turn these wait for its end.
+    ///
+    /// A `profile` is one of `Profiles`, or empty for the default: the
+    /// session goes on as the owner's configuration says of that profile
+    /// now, with its model, prompts, tools, rules and effort. Only a
+    /// session a person began can. A `shell` is the program and the
+    /// arguments every command is the last argument of from now on, as the
+    /// profile's `shell` line printed them when the session began: it is
+    /// how a person moves a session to another directory, host or
+    /// container. `Refused` answers either during a turn.
     Set {
         session: String,
         key: u64,
         name: Option<String>,
         effort: Option<Effort>,
+        profile: Option<String>,
+        shell: Option<Vec<String>>,
     },
     /// Summarize the context now.
     Compact {
@@ -268,6 +281,8 @@ pub struct Glance {
     pub profile: String,
     pub model: String,
     pub effort: Option<Effort>,
+    /// What commands run through.
+    pub shell: Option<Argv>,
     /// Prompts no turn has taken yet.
     pub queue: Vec<Accepted>,
     pub turns: u64,
@@ -300,9 +315,16 @@ impl Glance {
             Record::Settings(settings) => {
                 self.name = settings.name.clone();
                 self.profile = settings.profile.clone();
+
+                if let Some(shell) = &settings.shell {
+                    self.shell = Some(shell.clone());
+                }
             }
 
-            Record::Session(header) => self.active_ms = header.created_ms,
+            Record::Session(header) => {
+                self.active_ms = header.created_ms;
+                self.shell = Some(header.shell.clone());
+            }
 
             Record::Input(input) => {
                 self.active_ms = input.at_ms;

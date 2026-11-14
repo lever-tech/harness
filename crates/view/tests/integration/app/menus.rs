@@ -8,6 +8,8 @@ fn set(key: u64, name: Option<&str>, effort: Option<Effort>) -> Vec<Intent> {
         key,
         name: name.map(str::to_owned),
         effort,
+        profile: None,
+        shell: None,
     })]
 }
 
@@ -305,4 +307,142 @@ fn help_lists_every_key_by_where_it_is_one() {
     // What is chosen there runs, when it can: nothing is asked now.
     assert!(enter(&mut app).is_empty());
     assert_eq!(app.focus(), Focus::History);
+}
+
+fn settled(glance: Glance) -> App {
+    let mut app = following();
+    let head = Event::Head {
+        next: 0,
+        glance: Box::new(glance),
+        status: None,
+    };
+
+    app.handle(event(head), 0);
+    app
+}
+
+fn change(key: u64, profile: Option<&str>, shell: Option<&[&str]>) -> Vec<Intent> {
+    let words = |words: &[&str]| words.iter().map(|word| (*word).to_owned()).collect();
+
+    vec![Intent::Send(Up::Set {
+        session: "root".into(),
+        key,
+        name: None,
+        effort: None,
+        profile: profile.map(str::to_owned),
+        shell: shell.map(words),
+    })]
+}
+
+#[test]
+fn the_session_goes_on_as_a_profile_the_owner_lists_and_says_so_once_it_does() {
+    let mut app = settled(Glance {
+        profile: "sol".into(),
+        model: "m".into(),
+        ..Glance::default()
+    });
+
+    kind(&mut app, "/profile");
+    let asks = [Intent::Send(Up::Profiles { tag: 1 })];
+    assert_eq!(press(&mut app, char(' ')), asks);
+
+    let offered = Down::Profiles {
+        tag: 1,
+        profiles: vec!["sol".into(), "luna".into()],
+    };
+    app.handle(Occurrence::Down(offered), 0);
+
+    // The one it has is said, and choosing it reads it again.
+    let screen = text(&mut app);
+    let sol = screen.lines().find(|line| line.starts_with("sol")).unwrap();
+    assert!(sol.ends_with("now"));
+
+    kind(&mut app, "lu");
+    assert_eq!(enter(&mut app), change(1, Some("luna"), None));
+    assert_eq!(app.focus(), Focus::Composer);
+
+    let settings = serde_json::json!({
+        "type": "settings", "name": null, "profile": "luna", "effort": null, "shell": null
+    });
+    app.handle(recorded(0, settings), 0);
+    assert!(text(&mut app).contains("the profile is now luna"));
+
+    // What the owner refuses is said in one line, with what it lists.
+    kind(&mut app, "/profile");
+    press(&mut app, char(' '));
+    kind(&mut app, "nosuch");
+    assert_eq!(enter(&mut app), change(2, Some("nosuch"), None));
+
+    let refused = Event::Refused {
+        client: ME.into(),
+        key: 2,
+        error: "UnknownProfile\n  profiles: sol, luna".into(),
+    };
+    app.handle(event(refused), 0);
+    assert!(text(&mut app).contains("not done: UnknownProfile · profiles: sol, luna"));
+}
+
+#[test]
+fn the_shell_is_changed_in_the_draft_a_word_a_line_and_sent_as_the_shell() {
+    let shell = |words: &[&str]| {
+        let words: Vec<String> = words.iter().map(|word| (*word).to_owned()).collect();
+
+        lh_core::argv::Argv::try_from(words).unwrap()
+    };
+    let mut app = settled(Glance {
+        shell: Some(shell(&["env", "-C", "/work", "sh", "-c"])),
+        ..Glance::default()
+    });
+
+    // A draft that has begun is not written over.
+    kind(&mut app, "kept");
+    press(&mut app, control('p'));
+    kind(&mut app, "shell");
+    assert!(enter(&mut app).is_empty());
+    assert!(text(&mut app).contains("send or clear this one first"));
+    assert_eq!(enter(&mut app).len(), 1, "the draft is sent as a prompt");
+
+    kind(&mut app, "/shell");
+    assert!(enter(&mut app).is_empty());
+    assert_eq!(app.focus(), Focus::Composer);
+
+    let screen = text(&mut app);
+    let draft: Vec<&str> = screen.lines().rev().take(6).collect();
+    assert_eq!(draft, ["-c", "sh", "/work", "-C", "env", "/shell"]);
+
+    // The border says what sending this draft does.
+    assert!(screen.contains(" the shell, a word a line · enter sets it ─"));
+
+    // The caret is at its end: the last word is the nearest to change.
+    press(&mut app, Key::new(Code::Backspace));
+    kind(&mut app, "lc");
+    let words = ["env", "-C", "/work", "sh", "-lc"];
+    assert_eq!(enter(&mut app), change(2, None, Some(&words)));
+    assert!(!text(&mut app).contains("/shell"));
+
+    // Whoever asked, the session says where its commands run now.
+    let settings = serde_json::json!({
+        "type": "settings", "name": null, "profile": "p", "effort": null, "shell": words
+    });
+    app.handle(recorded(0, settings), 0);
+    assert!(text(&mut app).contains("commands now run as `env -C /work sh -lc`"));
+
+    // What cannot be a shell stays in the draft, and so does one a
+    // session at work would refuse.
+    let written = |app: &mut App, text: &str| {
+        app.handle(Occurrence::Edited(Ok(text.into())), 0);
+    };
+    written(&mut app, "/shell\n./sh\n-c");
+    assert!(enter(&mut app).is_empty());
+    assert!(text(&mut app).contains("not a shell: a program, then its arguments"));
+
+    written(&mut app, "/shell\nsh\n-c");
+    for occurrence in asking("c1") {
+        app.handle(occurrence, 0);
+    }
+    press(&mut app, Key::new(Code::Esc));
+    assert_eq!(app.focus(), Focus::Composer);
+    assert!(enter(&mut app).is_empty());
+    assert!(text(&mut app).contains("the session is at work"));
+    assert!(text(&mut app).contains("/shell"));
 }

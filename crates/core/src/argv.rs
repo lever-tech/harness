@@ -89,7 +89,7 @@ impl Argv {
         Ok(())
     }
     /// The shell as one row shows it: its words, shell-quoted, in order.
-    pub(crate) fn line(&self) -> String {
+    pub fn line(&self) -> String {
         (self.words().iter())
             .map(|word| crate::text::shell_word(word))
             .collect::<Vec<_>>()

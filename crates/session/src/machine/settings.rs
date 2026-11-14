@@ -11,12 +11,14 @@ use lh_core::{
 
 /// `None` leaves a field alone; `Some(None)` clears a nullable field.
 /// Profiles and whole frames are resolved by the host, never loaded here.
+/// A shell is only ever replaced: the one a session began with is one it
+/// can be given again.
 #[derive(Clone, Default)]
 pub struct SettingsChange {
     pub name: Option<Option<String>>,
     pub profile: Option<String>,
     pub effort: Option<Option<Effort>>,
-    pub shell: Option<Option<Argv>>,
+    pub shell: Option<Argv>,
     pub frame: Option<Frame>,
     pub config: Option<Config>,
 }
@@ -57,7 +59,7 @@ impl SettingsChange {
         }
 
         if let Some(shell) = &self.shell {
-            settings.shell.clone_from(shell);
+            settings.shell = Some(shell.clone());
         }
     }
 }

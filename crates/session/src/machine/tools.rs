@@ -268,10 +268,13 @@ impl Machine {
                     AgentAction::Stop { name } => self.known_child(name)?,
                 }
 
+                let shell = self.state.shell().expect("a session has a shell");
+
                 Ok(ToolRequest::Agent(AgentCall {
                     tool_call_id: call.id.clone(),
                     arguments,
                     dispatch: None,
+                    shell: shell.clone(),
                 }))
             }
         }

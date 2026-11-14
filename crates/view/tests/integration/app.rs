@@ -153,6 +153,8 @@ fn what_was_asked_on_the_way_in_is_done_as_if_from_here() {
                 key: 1,
                 name,
                 effort: Some(Effort::High),
+                profile: None,
+                shell: None,
             }),
             Intent::Send(Up::Prompt {
                 session,

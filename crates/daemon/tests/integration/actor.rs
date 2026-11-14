@@ -2,13 +2,16 @@
 use lh_core::{
     argv::Argv,
     conversation::{Call, Message, Role},
+    error::{Error, Result},
+    record::Frame,
 };
 use lh_daemon::{
     actor::{Actor, Handle, Mail, Workers},
     log::Log,
 };
 use lh_session::{
-    machine::{Delta, Exchange, Input, Job, Request},
+    fold::State,
+    machine::{Config, Delta, Exchange, Input, Job, Request, settings::SettingsChange},
     protocol::{Event, Mirror, Want},
     record::Record,
 };
@@ -97,6 +100,8 @@ enum Asked {
         on_disk: usize,
     },
     Kill(String),
+    Remake(String),
+    Adopt(bool),
 }
 
 impl Notes {
@@ -156,6 +161,31 @@ impl Workers for Notes {
 
     fn rest(&mut self, key: u64, back: Handle) {
         back.send(Input::Rested { key });
+    }
+
+    /// A profile is its name as the model, but for `nosuch`, which there
+    /// is not, and `broken`, whose frame no session can take.
+    fn remake(&mut self, profile: &str, state: &State) -> Result<(Frame, Config)> {
+        self.asked.push(Asked::Remake(profile.into()));
+
+        if profile == "nosuch" {
+            return Err(Error::new("UnknownProfile"));
+        }
+
+        let mut frame = state.frame().unwrap().clone();
+        frame.model = match profile {
+            "broken" => String::new(),
+            profile => profile.into(),
+        };
+
+        let mut config = config();
+        config.grant.layers[0].profile = profile.into();
+
+        Ok((frame, config))
+    }
+
+    fn adopt(&mut self, taken: bool) {
+        self.asked.push(Asked::Adopt(taken));
     }
 }
 
@@ -566,4 +596,73 @@ fn reopening_sweeps_only_unfinished_objects() {
 
     assert!(!unfinished.exists());
     objects.verify(&value).unwrap();
+}
+
+#[test]
+fn a_profile_is_read_by_the_workers_and_taken_up_only_once_the_session_has_it() {
+    let dir = Dir::new();
+    let mut actor = create(&dir);
+    let events = subscribe(&mut actor, 64);
+    let profile = |key, name: &str| {
+        let change = SettingsChange {
+            profile: Some(name.into()),
+            ..SettingsChange::default()
+        };
+
+        Mail::Input(Input::Settings {
+            client: CLIENT.into(),
+            key,
+            change: Box::new(change),
+        })
+    };
+    let asked = |actor: &mut Actor<Notes>| std::mem::take(&mut actor.workers().asked);
+    let refused = |events: &Receiver<Event>| {
+        let seen = seen(events);
+        let refusal = seen.iter().find(|event| event.starts_with("refused:"));
+
+        refusal.cloned()
+    };
+
+    // A session at work is refused before anything is read.
+    actor.deliver(prompt(1, "hello"), now(1_000));
+    asked(&mut actor);
+    actor.deliver(profile(2, "other"), now(1_100));
+    assert_eq!(asked(&mut actor), [Asked::Adopt(false)]);
+    assert_eq!(refused(&events).as_deref(), Some("refused:Busy"));
+    actor.deliver(replied(1, answer("hi")), now(1_500));
+
+    // What the workers cannot read is refused in their words.
+    actor.deliver(profile(3, "nosuch"), now(2_000));
+    assert_eq!(asked(&mut actor), [Asked::Remake("nosuch".into())]);
+    assert_eq!(refused(&events).as_deref(), Some("refused:UnknownProfile"));
+
+    // What the session does not take, the workers do not take up.
+    let end = lines(&dir.log());
+    actor.deliver(profile(4, "broken"), now(2_100));
+    let broken = [Asked::Remake("broken".into()), Asked::Adopt(false)];
+    assert_eq!(asked(&mut actor), broken);
+    assert_eq!(refused(&events).as_deref(), Some("refused:InvalidRecord"));
+    assert_eq!(lines(&dir.log()), end);
+
+    actor.deliver(profile(5, "other"), now(2_200));
+    let taken = [Asked::Remake("other".into()), Asked::Adopt(true)];
+    assert_eq!(asked(&mut actor), taken);
+    assert_eq!(refused(&events), None);
+
+    let glance = actor.machine().state().glance();
+    assert_eq!(
+        (glance.profile.as_str(), glance.model.as_str()),
+        ("other", "other")
+    );
+    assert_eq!(
+        actor.machine().state().grant().unwrap().own().profile,
+        "other"
+    );
+
+    // The next request is the new profile's.
+    actor.deliver(prompt(6, "again"), now(3_000));
+    assert!(matches!(
+        asked(&mut actor)[..],
+        [Asked::Request { id: 2, .. }]
+    ));
 }

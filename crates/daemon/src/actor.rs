@@ -11,7 +11,7 @@ use crate::log::{self, Log};
 use lh_core::{
     argv::Argv,
     conversation::{Message, Role},
-    error::Result,
+    error::{Error, Result},
     record::Frame,
     status::{Phase, Status},
     text,
@@ -20,7 +20,9 @@ use lh_core::{
 use lh_host::file::Directory;
 use lh_session::{
     fold::State,
-    machine::{Config, Effect, Input, Job, Machine, Now, Outside, Request},
+    machine::{
+        Config, Effect, Input, Job, Machine, Now, Outside, Request, settings::SettingsChange,
+    },
     protocol::{Event, Glance, Stream},
     record::{Record, Seq},
     roster::{Ended, SAID},
@@ -53,6 +55,17 @@ pub trait Workers {
     /// The turn rests for the agents the session started: a prompt from
     /// them under `key` comes back, or `Rested`.
     fn rest(&mut self, key: u64, back: Handle);
+
+    /// The session is to go on as `profile`, or as the default with none
+    /// named: what the profile asks of it as the configuration is now.
+    /// What was read for it is kept until `adopt` says whether the session
+    /// took it. Workers that know no profiles have none to change to.
+    fn remake(&mut self, _profile: &str, _state: &State) -> Result<(Frame, Config)> {
+        Err(Error::new("ProfileUnchangeable"))
+    }
+
+    /// The session goes on as the last `remake` said, or as it was.
+    fn adopt(&mut self, _taken: bool) {}
 }
 
 /// Where things go as they happen: a channel's sender, or whatever a
@@ -428,7 +441,17 @@ impl<W: Workers> Actor<W> {
 
         match mail {
             Mail::Input(input) | Mail::Submit { input, .. } => {
-                let effects = self.machine.handle(input, now);
+                let effects = match input {
+                    Input::Settings {
+                        client,
+                        key,
+                        change,
+                    } if change.profile.is_some() && change.frame.is_none() => {
+                        self.switch(client, key, change, now)
+                    }
+
+                    input => self.machine.handle(input, now),
+                };
 
                 if let Err(error) = self.perform(effects) {
                     let fault = error.report(false);
@@ -484,6 +507,47 @@ impl<W: Workers> Actor<W> {
         self.tell(at, gone, asked);
 
         !gone
+    }
+
+    /// A change that names a profile and not what it means: the workers
+    /// read that, the machine takes it, and then the workers go on with
+    /// what they read. A session at work reads nothing: the machine
+    /// refuses it.
+    fn switch(
+        &mut self,
+        client: String,
+        key: u64,
+        mut change: Box<SettingsChange>,
+        now: Now,
+    ) -> Vec<Effect> {
+        let state = self.machine.state();
+
+        if state.turn().is_none() {
+            let profile = change.profile.as_deref().unwrap_or_default();
+
+            match self.workers.remake(profile, state) {
+                Ok((frame, config)) => {
+                    change.profile = Some(config.grant.own().profile.clone());
+                    change.effort = Some(frame.effort);
+                    change.frame = Some(frame);
+                    change.config = Some(config);
+                }
+
+                Err(error) => return vec![Effect::Refused { client, key, error }],
+            }
+        }
+
+        let input = Input::Settings {
+            client,
+            key,
+            change,
+        };
+        let effects = self.machine.handle(input, now);
+
+        let refused = |effect: &Effect| matches!(effect, Effect::Refused { .. });
+        self.workers.adopt(!effects.iter().any(refused));
+
+        effects
     }
 
     fn perform(&mut self, effects: Vec<Effect>) -> Result<()> {

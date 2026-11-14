@@ -62,6 +62,8 @@ fn name(connection: &mut Connection, id: &str, name: &str) {
             key: 42,
             name: Some(name.into()),
             effort: None,
+            profile: None,
+            shell: None,
         })
         .unwrap();
     daemon::brief(connection, |brief| {

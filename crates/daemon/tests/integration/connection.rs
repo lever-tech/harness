@@ -376,12 +376,16 @@ fn every_input_and_seen_goes_by_session_to_the_registry() {
         key: 10,
         name: Some(String::new()),
         effort: Some(Effort::High),
+        profile: None,
+        shell: None,
     });
     stage.take(Up::Set {
         session: session.clone(),
         key: 11,
         name: Some("review".into()),
         effort: None,
+        profile: None,
+        shell: None,
     });
     let inputs: Vec<_> = stage.registry.host().mail[&session]
         .try_iter()
@@ -423,6 +427,43 @@ fn every_input_and_seen_goes_by_session_to_the_registry() {
         assert_eq!(change.effort, effort);
     }
     assert_eq!(inputs.len(), 8);
+
+    // A profile and a shell go as they are named. A shell that is none is
+    // refused here, and no session hears of it.
+    let moved = |key, shell: &[&str]| Up::Set {
+        session: session.clone(),
+        key,
+        name: None,
+        effort: None,
+        profile: Some("other".into()),
+        shell: Some(shell.iter().map(|word| (*word).to_owned()).collect()),
+    };
+    stage.take(moved(12, &["env", "-C", "/srv"]));
+    stage.take(moved(13, &[]));
+
+    let mail = stage.registry.host().mail[&session].try_iter();
+    let changes: Vec<_> = mail
+        .filter_map(|mail| match mail {
+            Mail::Submit {
+                input: Input::Settings { key, change, .. },
+                ..
+            } => Some((key, change)),
+            _ => None,
+        })
+        .collect();
+    let [(12, change)] = &changes[..] else {
+        panic!("one change of settings");
+    };
+    assert_eq!(change.profile.as_deref(), Some("other"));
+    assert_eq!(
+        change.shell.as_ref().unwrap().words(),
+        ["env", "-C", "/srv"]
+    );
+    assert!(matches!(
+        stage.down.try_recv().unwrap(),
+        Down::Event { session: id, event: Event::Refused { key: 13, error, .. } }
+            if id == session && error == "InvalidArgv"
+    ));
     stage.connection.take(Up::Seen {
         session: session.clone(),
         seq: 17,
