@@ -34,7 +34,7 @@ fields!(PROFILE {
     compaction: "{tail_tokens, keep_user_tokens, mask_outputs, summary_model}" => "Whole-atom compaction policy; summaries run no tools.",
     command_output_bytes: "1024 to 1048576" => "Command output the model reads; default 32768 bytes.",
     command_timeout_s: "1 to 1800" => "Default shell call time limit; default 60 seconds.",
-    max_running_agents: "1 to 1024" => "Agents of one session's whole tree that run at once; default 16.",
+    max_running_agents: "1 to 1024" => "Agents of one session's whole tree that run at once; default 32.",
     retry_budget_s: "0 to 1800" => "Elapsed retry budget; default 300 seconds; zero disables retries.",
 });
 fields!(MODEL {
