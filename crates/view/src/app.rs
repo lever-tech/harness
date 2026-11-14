@@ -119,6 +119,9 @@ pub struct Origin {
     pub directory: String,
     /// In a new session every call is allowed, and no rule is consulted.
     pub auto: bool,
+    /// What the program calls itself, with its version: shown with its
+    /// mark where a session has not begun. Empty, neither is.
+    pub program: String,
     /// The time, in milliseconds since 1970, at which the clock `handle`
     /// and `screen` are given read 0.
     pub started_unix_ms: u64,

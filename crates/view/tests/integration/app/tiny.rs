@@ -109,6 +109,47 @@ fn a_question_is_its_call_whole_once_the_record_is_here() {
 }
 
 #[test]
+fn the_mark_stands_beside_how_to_begin_only_where_all_of_it_shows() {
+    let origin = Origin {
+        program: "lever harness v1".into(),
+        ..origin()
+    };
+    let mut app = App::new("root".into(), ME.into(), origin, Env::default(), 60, 18).unwrap();
+    let glance = Glance {
+        model: "m".into(),
+        ..Glance::default()
+    };
+    let head = Event::Head {
+        next: 0,
+        glance: Box::new(glance),
+        status: None,
+    };
+
+    app.open();
+    app.handle(event(head), 0);
+
+    // Three rows of it, also where there is less to say.
+    assert_eq!(
+        rows(&mut app, 80, 18)[13..16],
+        [
+            "    ▄█    ▄█  lever harness v1",
+            "  ▄███  ▄███  enter sends · ctrl+p every command · esc ? every key",
+            "▄█████▄█████",
+        ]
+    );
+
+    // Too few rows for it whole, or columns for the lines beside it: the
+    // lines alone, as wide as the screen.
+    for (width, height) in [(80, 8), (53, 18)] {
+        let screen = rows(&mut app, width, height).join("\n");
+
+        assert!(!screen.contains('▄'), "{screen}");
+        assert!(!screen.contains("lever harness"), "{screen}");
+        assert!(screen.contains("enter sends"), "{screen}");
+    }
+}
+
+#[test]
 fn a_session_nothing_happened_in_says_how_to_begin() {
     let mut app = app();
     let glance = Glance {
