@@ -140,6 +140,25 @@ fn faults_and_questions() {
     let live = Live::new(&mirror, 2000);
     assert!(text(lines(&live, 2000, 40)).contains("allow? call-1"));
     assert!(text(lines(&live, 2000, 40)).contains("DiskFull"));
+
+    // The question says where a command would run when a profile named
+    // the shell; the shell of every default says nothing.
+    for (shell, asked) in [("db", "allow? db drop it"), ("shell", "allow? drop it")] {
+        let records = vec![
+            started(1),
+            user("work"),
+            call(shell, json!({"command": "drop it"})),
+        ];
+        let mut named = super::common::mirror(records);
+        named.question = Some(Question {
+            call: "a".into(),
+            loads: Vec::new(),
+            why: "a rule".into(),
+        });
+        let live = Live::new(&named, 1000);
+
+        assert_eq!(text(lines(&live, 2000, 40)), format!("{asked}\na rule"));
+    }
 }
 
 /// Working phases animate; queued and approval phases are still between timer boundaries.

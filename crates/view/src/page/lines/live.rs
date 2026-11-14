@@ -98,7 +98,7 @@ impl Live {
         Self {
             status: mirror.status.clone(),
             question: mirror.question.clone(),
-            asked: asked.map(calls::source),
+            asked: asked.map(calls::asked),
             fault: mirror.fault.clone(),
             at_ms,
         }

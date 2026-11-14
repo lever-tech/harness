@@ -125,7 +125,8 @@ impl Config {
 /// What the commands of the profile's shell `name` run through: what its
 /// line prints, one word per line, run in `directory` with the
 /// configuration's variables and with `words` as its arguments. A failure,
-/// or words a session cannot keep, names the shell.
+/// or words a session cannot keep, names the shell; a line that failed
+/// gives the last line of its stderr as the reason.
 pub fn launcher(
     cfg: &Config,
     name: &str,
@@ -149,7 +150,7 @@ pub fn launcher(
         directory,
         &cfg.variables,
         (2 * lh_core::argv::LAUNCHER_LIMIT, timeout),
-        "ShellFailed",
+        ("ShellFailed", true),
         (&flag, clock),
     )
     .map_err(located)?;

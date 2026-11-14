@@ -366,4 +366,16 @@ fn a_shells_line_runs_in_the_requested_directory_with_its_words_and_failures_nam
 
     let error = launcher(&cfg, "other", &[], tmp.path(), &clock).unwrap_err();
     assert_eq!(error.name(), "UnknownShell");
+
+    // What a failing line wrote to stderr last is why, and nothing it
+    // wrote there matters when it did not fail.
+    let cfg = write(json!({"shell": "echo first >&2; echo ' no such place ' >&2; echo; exit 3"}));
+    let error = launcher(&cfg, "shell", &[], tmp.path(), &clock).unwrap_err();
+    let reason = lh_core::error::Fact::Reason("no such place".into());
+    assert!(error.facts().contains(&reason), "{error}");
+    assert!(error.report(false).starts_with("ShellFailed: no such place"));
+
+    let cfg = write(json!({"shell": "echo noise >&2; printf '%s\\n' /bin/sh -c"}));
+    let argv = launcher(&cfg, "shell", &[], tmp.path(), &clock).unwrap();
+    assert_eq!(argv.line(), "/bin/sh -c");
 }

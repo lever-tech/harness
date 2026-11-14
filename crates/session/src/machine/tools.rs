@@ -39,10 +39,19 @@ impl ToolRequest {
         }
     }
 
-    /// Gives the status line a short description without changing call arguments.
+    /// Gives the status line a short description without changing call
+    /// arguments. As in the transcript, a shell a profile named leads its
+    /// command with the name: it says where the command runs.
     pub(super) fn label(&self) -> String {
         match self {
-            Self::Shell(call) => call.command.as_deref().unwrap_or("load").into(),
+            Self::Shell(call) => {
+                let text = call.command.as_deref().unwrap_or("load");
+
+                match call.name == lh_core::argv::SHELL_NAME {
+                    true => text.into(),
+                    false => format!("{} {text}", call.name),
+                }
+            }
             Self::Mcp(call) => {
                 let args = &call.arguments;
 
