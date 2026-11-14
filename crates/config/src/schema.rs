@@ -51,7 +51,7 @@ fields!(MODEL {
 fields!(PROVIDER {
     endpoint: "URL" => "Required endpoint; plain HTTP requires loopback or allow_http.",
     wire: "chat_completions | openai_responses | anthropic_messages" => "Request format; default chat_completions.",
-    api_key_command: "text" => "Command printing a key, at most 4096 bytes; runs only at a request.",
+    api_key_command: "text" => "Command printing a key, at most 8192 bytes; runs only at a request.",
     ca_file: "PATH" => "CA roots replacing the system roots.",
     allow_http: "boolean" => "Allow plaintext to non-loopback hosts; default false.",
     proxy_env: "boolean" => "Use proxy environment variables; default false.",
