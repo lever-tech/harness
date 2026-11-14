@@ -2,15 +2,17 @@
 use super::common::*;
 use lh_core::{
     argv::{Argv, LAUNCHER_LIMIT},
-    conversation::PROMPT_LIMIT,
+    conversation::{PROMPT_LIMIT, Role},
     model::{Effort, Wire},
     record::Settings,
 };
 use lh_session::{
     fold::State,
+    history::{History, Kind},
     machine::{Effect, Input, Machine, settings::SettingsChange},
     record::Record,
 };
+use std::sync::Arc;
 
 fn change(session: &mut Session, change: SettingsChange) {
     session.feed(Input::Settings {
@@ -569,4 +571,97 @@ fn the_shell_in_force_is_what_a_request_names_and_a_command_runs_through() {
         panic!("a command runs");
     };
     assert_eq!(call.shell, shell("bash"));
+}
+
+/// What the model reads of the conversation's user messages, in order.
+fn prompts(session: &Session) -> Vec<String> {
+    let context = session.machine.state().context();
+    let users = context
+        .iter()
+        .filter(|slot| slot.message.role == Role::User);
+
+    users
+        .map(|slot| slot.message.content.clone().unwrap())
+        .collect()
+}
+
+fn launched(session: &mut Session, program: &str) {
+    let shell = SettingsChange {
+        shell: Some(shell(program)),
+        ..SettingsChange::default()
+    };
+
+    change(session, shell);
+}
+
+#[test]
+fn a_changed_shell_is_said_once_before_the_next_prompt() {
+    let mut session = Session::new(auto());
+
+    // Nothing was said under the first shell: there is nothing to set right.
+    launched(&mut session, "bash");
+    session.prompt("first");
+    session.reply(answer("done"));
+    assert_eq!(prompts(&session), ["first"]);
+
+    // Changed and changed back, the model is where it was.
+    launched(&mut session, "sh");
+    launched(&mut session, "bash");
+    session.prompt("second");
+    session.reply(answer("done"));
+    assert_eq!(prompts(&session), ["first", "second"]);
+
+    // Changed twice: from the one it worked under to the one in force.
+    launched(&mut session, "sh");
+    launched(&mut session, "zsh");
+    session.prompt("third");
+    let note = "[the session's shell changed: commands ran as the last argument of `bash -c` \
+                until now, and run as the last argument of `zsh -c` from now on]";
+    assert_eq!(prompts(&session), ["first", "second", note, "third"]);
+    session.reply(answer("done"));
+
+    // Once: the turn after says nothing of it.
+    session.prompt("fourth");
+    session.reply(answer("done"));
+    assert_eq!(prompts(&session).len(), 5);
+
+    // Nobody sent the note, and the log alone says all of it.
+    let noted = session.log.iter().filter(|record| {
+        matches!(record, Record::Message { message, input: None }
+            if message.role == Role::User)
+    });
+    assert_eq!(noted.count(), 1);
+
+    let replayed = State::replay(&session.log).unwrap();
+    assert_eq!(replayed.moved(), None);
+
+    let records: Vec<_> = session.log.iter().cloned().map(Arc::new).collect();
+    let history = History::of(0, &records);
+    let kinds = |kind: fn(&Kind) -> bool| {
+        let turns = history.nodes().iter();
+
+        turns
+            .flat_map(|turn| &turn.children)
+            .filter(|node| kind(&node.kind))
+            .count()
+    };
+    assert_eq!(kinds(|kind| matches!(kind, Kind::Note(_))), 1);
+    assert_eq!(kinds(|kind| matches!(kind, Kind::User(_))), 4);
+}
+
+#[test]
+fn a_shell_changed_before_a_restart_is_still_said() {
+    let mut session = Session::new(auto());
+
+    session.prompt("first");
+    session.reply(answer("done"));
+    launched(&mut session, "bash");
+    assert_eq!(session.machine.state().moved(), Some(&shell("sh")));
+
+    let mut session = Session::resumed(auto(), session.log);
+    session.prompt("second");
+
+    let said = prompts(&session);
+    assert_eq!(said.len(), 3);
+    assert!(said[1].starts_with("[the session's shell changed: "));
 }

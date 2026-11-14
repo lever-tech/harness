@@ -129,7 +129,9 @@ shell. A session created with `/new` runs its own profile's shell launcher.
 lh has no directory of its own to change. To move a session to another
 directory, host or container, change its shell: `/shell` in the terminal puts
 the words in the draft, one per line, to edit and send between turns. The
-next request tells the model where its commands run now.
+next request tells the model where its commands run now, and one line of the
+conversation says that it changed, naming the shell before and the one now:
+what the model made through the other is still where that one ran.
 
 ## MCP servers
 

@@ -167,6 +167,31 @@ fn a_session_goes_on_as_another_profile_and_through_another_shell() {
         assert!(described(request).ends_with(&placed));
     }
 
+    // The conversation says that it changed: once, before the prompt that
+    // came next, and to every request from then on.
+    let noted = |request: &Captured| {
+        let messages = body(request)["messages"].clone();
+        let texts = messages.as_array().unwrap().iter();
+        let texts: Vec<String> = texts
+            .filter(|message| message["role"] == "user")
+            .map(|message| message["content"].as_str().unwrap().to_owned())
+            .collect();
+
+        texts
+    };
+    let ends =
+        format!("and run as the last argument of `env -C {elsewhere} /bin/sh -c` from now on]");
+    assert_eq!(noted(&requests[1]), ["go", "go"]);
+    for request in &requests[2..4] {
+        let said = noted(request);
+
+        assert_eq!(said.len(), 4, "{said:?}");
+        assert!(said[2].starts_with("[the session's shell changed: commands ran as "));
+        assert!(said[2].ends_with(&ends), "{said:?}");
+        assert_eq!(said[3], "go");
+    }
+    assert_eq!(noted(&requests[4]).len(), 5);
+
     // And they ran there.
     let messages = body(&requests[3])["messages"].clone();
     let result = messages.as_array().unwrap().last().unwrap();

@@ -11,8 +11,13 @@ pub fn message(message: Value) -> Value {
     json!({"type": "message", "message": message})
 }
 
-/// Record a user prompt.
+/// Record a user prompt: somebody's input, as a view need not know whose.
 pub fn user(text: &str) -> Value {
+    json!({"type": "message", "input": 1, "message": {"role": "user", "content": text}})
+}
+
+/// Record what lh told the model in a prompt's place.
+pub fn note(text: &str) -> Value {
     message(json!({"role": "user", "content": text}))
 }
 

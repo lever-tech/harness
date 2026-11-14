@@ -53,6 +53,29 @@ fn user_and_answer() {
     assert!(answer[0].0.contains(&(Style::Code, "code".into())));
 }
 
+/// What lh told the model stands where it was said, and is nobody's prompt.
+#[test]
+fn a_note_is_read_as_said_and_is_no_prompt() {
+    let mirror = mirror(vec![
+        started(1),
+        note("[the session's shell changed]"),
+        user("go"),
+    ]);
+    let env = Env::default();
+    let lines = Lines::new(&mirror, &env);
+    let key = node(1, Part::User);
+    let said = lines.head(&key, 40);
+
+    assert_eq!(words(said.clone()), ["[the session's shell changed]"]);
+    assert!(
+        said.iter()
+            .flat_map(|line| &line.0)
+            .all(|(style, _)| *style == Style::Muted)
+    );
+    assert_eq!(lines.kind(&key), "note");
+    assert_eq!(lines.kind(&node(2, Part::User)), "you");
+}
+
 /// Reasoning is secondary detail under a short stable head.
 #[test]
 fn thought() {
