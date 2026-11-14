@@ -20,7 +20,7 @@ fn checkpoint(summary: &str) -> (String, String) {
     said(
         "assistant",
         &format!(
-            "Checkpoint from earlier work. Continue the user's task using this summary and the verbatim messages that follow; do not summarize again.\n\n{summary}"
+            "Checkpoint from earlier work. Continue the user's task using this summary and the verbatim messages that follow; do not summarize again. Outputs of earlier calls remain stored: `load` of `/` lists them.\n\n{summary}"
         ),
     )
 }

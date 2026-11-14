@@ -8,6 +8,7 @@ use crate::{
 use lh_core::{model::Effort, usage::dollars};
 use lh_front::{
     Line,
+    border::Part,
     line::{Style, tokens},
     width::columns,
 };
@@ -69,10 +70,11 @@ impl App {
         (files > 0).then(|| vec![format!("sends {} along", page::count(files, "file"))])
     }
 
-    /// What the session runs on, and how the history is shown when that
-    /// is not the usual way: it is why it looks as it does. Then what a
-    /// person weighs before the next prompt: how much the context holds,
-    /// whether the provider still has it, and what the session has cost.
+    /// What the border says of the session, each part the file lists that
+    /// has something to say. As a file that says nothing has them: how
+    /// the history is shown when that is not the usual way, since it is
+    /// why it looks as it does; what the session runs on; and what a
+    /// person weighs before the next prompt.
     fn runs(&self) -> Vec<String> {
         let glance = &self.view.mirror.glance;
 
@@ -80,26 +82,29 @@ impl App {
             return Vec::new();
         }
 
-        let zoom = match self.zoom {
-            Zoom::Steps => None,
-            zoom => Some(zoom.name().to_owned()),
+        let says = |part: &Part| match part {
+            Part::Zoom => (self.zoom != Zoom::Steps).then(|| self.zoom.name().to_owned()),
+            Part::Profile => Some(glance.profile.clone()),
+            Part::Model => Some(glance.model.clone()),
+
+            Part::Effort => {
+                let chosen = glance.effort.filter(|effort| *effort != Effort::Default);
+
+                chosen.map(|effort| effort.label().to_owned())
+            }
+
+            Part::Context => {
+                let usage = glance.measured?;
+                let counted = usage.prompt_tokens.saturating_add(usage.completion_tokens);
+
+                Some(tokens(counted))
+            }
+
+            Part::Cache => self.cache(),
+            Part::Cost => glance.usage.cost(),
         };
 
-        // The effort, when the person or the profile chose one.
-        let effort = glance.effort.filter(|effort| *effort != Effort::Default);
-        let effort = effort.map(|effort| effort.label().to_owned());
-
-        let runs = [glance.profile.clone(), glance.model.clone()];
-
-        let counted = |usage: lh_core::usage::Usage| {
-            tokens(usage.prompt_tokens.saturating_add(usage.completion_tokens))
-        };
-        let context = glance.measured.map(counted);
-        let weighed = [context, self.cache(), glance.usage.cost()];
-
-        let runs = zoom.into_iter().chain(runs).chain(effort);
-
-        runs.chain(weighed.into_iter().flatten()).collect()
+        self.origin.border.iter().filter_map(says).collect()
     }
 
     /// For how long the provider still has the context, to the minute, or

@@ -3,6 +3,7 @@
 use super::*;
 use crate::common::{call, started};
 use lh_core::{model::CacheTtl, usage::UsageTotal};
+use lh_front::border::Part;
 use serde_json::json;
 
 /// The screen at `width` by `height`, a row an entry, without what trails.
@@ -322,6 +323,22 @@ fn the_border_says_what_a_person_weighs_before_the_next_prompt() {
     app.handle(head(&glance), 0);
     status(&mut app, Phase::Thinking, None);
     assert!(border(&mut app, 0).ends_with("fake · m · 41k · $1.50 ─"));
+
+    // A file lists the parts and their order, and may list none.
+    for (parts, said) in [
+        (vec![Part::Cost, Part::Model, Part::Zoom], "── $1.50 · m ─"),
+        (Vec::new(), "─ root ────"),
+    ] {
+        let origin = Origin {
+            border: parts,
+            ..origin()
+        };
+        let mut app = App::new("root".into(), ME.into(), origin, Env::default(), 50, 6).unwrap();
+
+        app.open();
+        app.handle(head(&glance), 0);
+        assert!(border(&mut app, 0).contains(said), "{said}");
+    }
 }
 
 #[test]

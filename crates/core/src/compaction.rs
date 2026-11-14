@@ -9,7 +9,12 @@ use serde::{Deserialize, Serialize};
 use std::ops::Range;
 
 /// Provider-only checkpoint framing, never part of the stored summary.
-pub const CHECKPOINT: &str = "Checkpoint from earlier work. Continue the user's task using this summary and the verbatim messages that follow; do not summarize again.";
+///
+/// Its last sentence is measured (X113, arm R): no summary of 26 kept the
+/// number of an output, and asked after a compaction for a value an
+/// earlier output held, 5 of 10 runs found it without the sentence and 10
+/// of 10 with it, nine of them by the list.
+pub const CHECKPOINT: &str = "Checkpoint from earlier work. Continue the user's task using this summary and the verbatim messages that follow; do not summarize again. Outputs of earlier calls remain stored: `load` of `/` lists them.";
 
 /// Definitions are sent beside messages and must count even before a provider
 /// has measured this projection.
