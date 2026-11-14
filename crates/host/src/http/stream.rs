@@ -11,6 +11,7 @@ use rustls::{ClientConfig, ClientConnection, StreamOwned, pki_types::ServerName}
 use std::{
     io::{self, ErrorKind, Read, Write},
     net::{TcpStream, ToSocketAddrs},
+    os::fd::AsRawFd,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -29,6 +30,50 @@ const CONNECT: Duration = Duration::from_secs(15);
 /// connect is refused instead of adding another.
 const CONNECTS: usize = 16;
 static CONNECTING: AtomicUsize = AtomicUsize::new(0);
+/// The seconds a connection is silent before the system asks the peer
+/// whether it is still there, the seconds between two asks, and how many
+/// go unanswered before the connection is ended. A path that died without
+/// a word, as when the machine slept or changed networks while a reply was
+/// on its way, fails a read in half a minute, and the request is sent
+/// again: the idle timeout alone waits its whole length, and cannot tell
+/// such a path from a model that thinks. A silent connection that is asked
+/// is also one no address translator on the way forgets.
+const PROBE: [libc::c_int; 3] = [15, 5, 3];
+#[cfg(target_os = "macos")]
+const PROBE_AFTER: libc::c_int = libc::TCP_KEEPALIVE;
+#[cfg(not(target_os = "macos"))]
+const PROBE_AFTER: libc::c_int = libc::TCP_KEEPIDLE;
+
+/// Has the system ask the peer of `socket`, as `PROBE` says.
+fn probe(socket: &TcpStream) -> io::Result<()> {
+    let [after, every, times] = PROBE;
+    let options = [
+        (libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1),
+        (libc::IPPROTO_TCP, PROBE_AFTER, after),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, every),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPCNT, times),
+    ];
+
+    for (level, name, value) in options {
+        let size = size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: a live socket, and one initialized int of the size said.
+        let status = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                level,
+                name,
+                (&raw const value).cast(),
+                size,
+            )
+        };
+
+        if status != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+
+    Ok(())
+}
 
 /// One connect thread counted while it lives.
 struct Counted(&'static AtomicUsize);
@@ -208,6 +253,7 @@ impl<'a> Stream<'a> {
         };
         let failed = |_| Error::new("TransportFailed");
         socket.set_nodelay(true).map_err(failed)?;
+        probe(&socket).map_err(failed)?;
         let tick = limits.wait(TICK)?;
         socket.set_read_timeout(Some(tick)).map_err(failed)?;
         socket.set_write_timeout(Some(tick)).map_err(failed)?;
@@ -315,7 +361,9 @@ impl<'a> Stream<'a> {
             self.check()?;
             match result {
                 Ok(value) => return Ok(value),
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                // A tick ran out. The system's own word that the peer is
+                // gone is `TimedOut`, and a failure like any other.
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
                     if self.limits.clock.since(start) >= self.idle {
                         return Err(Error::new("RequestTimeout").into());
                     }
@@ -442,6 +490,37 @@ mod tests {
             },
             peer,
         )
+    }
+
+    #[test]
+    fn a_connection_has_the_system_ask_a_silent_peer() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let clock = Clock::test(None);
+        let flag = Flag::new(false);
+        let idle = Duration::from_secs(1);
+
+        let stream = Stream::connect("127.0.0.1", port, (&flag, None), idle, &clock, None);
+        let Inner::Plain(plain) = stream.unwrap().inner else {
+            panic!("a new connection is plain");
+        };
+
+        let set = |level, name| {
+            let mut value: libc::c_int = 0;
+            let mut size = size_of::<libc::c_int>() as libc::socklen_t;
+            let fd = plain.socket.as_raw_fd();
+            // SAFETY: a live socket, and room for the one int asked for.
+            let status =
+                unsafe { libc::getsockopt(fd, level, name, (&raw mut value).cast(), &mut size) };
+            assert_eq!(status, 0);
+
+            value
+        };
+
+        assert_ne!(set(libc::SOL_SOCKET, libc::SO_KEEPALIVE), 0);
+        assert_eq!(set(libc::IPPROTO_TCP, PROBE_AFTER), PROBE[0]);
+        assert_eq!(set(libc::IPPROTO_TCP, libc::TCP_KEEPINTVL), PROBE[1]);
+        assert_eq!(set(libc::IPPROTO_TCP, libc::TCP_KEEPCNT), PROBE[2]);
     }
 
     #[test]
