@@ -1,0 +1,97 @@
+//! A session made again: its directory, with every agent's beneath it,
+//! copied to where nothing is.
+//!
+//! A session is its directory, so a copy of the files is a copy of the
+//! session, and shares nothing with it. The one copied may be at work. Its
+//! log is copied before the values, and a value is whole before a record
+//! names it, so the copy holds every value its log names: it is the
+//! session as its owner would have left it by dying at that moment, and
+//! it opens as such a one does.
+use crate::{
+    error::PathLabel,
+    file::{self, Directory, Open},
+};
+use lh_core::error::{Error, Result};
+use std::{fs, io, path::Path};
+
+/// Copies the directory `from` as `to`, which is not there: its files
+/// first, then the directories in it, each the same way. Nothing is
+/// followed out of it: what is neither a file nor a directory is left out,
+/// and so is a file that left while this looked, an unfinished write's.
+pub fn copy(from: &Path, to: &Path) -> Result<()> {
+    let source = Directory::open(from)?;
+    let made = Directory::create(to)?;
+    let mut below = Vec::new();
+
+    for name in source.entries()? {
+        let path = from.join(&name);
+
+        match fs::symlink_metadata(&path) {
+            Ok(found) if found.is_dir() => below.push(name),
+            Ok(found) if found.is_file() => one(&source, &made, &name)?,
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(Error::from(error).path(&path)),
+        }
+    }
+
+    for name in below {
+        copy(&from.join(&name), &to.join(&name))?;
+    }
+
+    made.sync()
+}
+
+/// Copies the file `name` of `from` into `to`, as private as it was.
+fn one(from: &Directory, to: &Directory, name: &str) -> Result<()> {
+    let Some(mut source) = file::missing(from.file(name, Open::Read))? else {
+        return Ok(());
+    };
+    let mut copy = to.file(name, Open::New)?;
+
+    io::copy(&mut source, &mut copy)?;
+    file::sync(&copy)?;
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{MetadataExt, symlink};
+
+    #[test]
+    fn a_directory_is_copied_whole_and_private_and_no_link_is_followed() {
+        let dir = lh_testkit::tempdir();
+        let (from, to) = (dir.path().join("from"), dir.path().join("to"));
+
+        file::create_dir(&from.join("agents/review/objects")).unwrap();
+        file::create_dir(&from.join("objects")).unwrap();
+        file::create_file(&from.join("log.jsonl"), b"{}\n").unwrap();
+        file::create_file(&from.join("objects/ab"), &[7; 100_000]).unwrap();
+        file::create_file(&from.join("agents/review/log.jsonl"), b"[]\n").unwrap();
+        file::create_file(&dir.path().join("secret"), b"no").unwrap();
+        symlink(dir.path().join("secret"), from.join("link")).unwrap();
+        symlink(dir.path(), from.join("out")).unwrap();
+
+        copy(&from, &to).unwrap();
+
+        let read = |path: &str| fs::read(to.join(path)).unwrap();
+        assert_eq!(read("log.jsonl"), b"{}\n");
+        assert_eq!(read("objects/ab"), [7; 100_000]);
+        assert_eq!(read("agents/review/log.jsonl"), b"[]\n");
+        assert!(to.join("agents/review/objects").is_dir());
+        assert!(fs::symlink_metadata(to.join("link")).is_err());
+        assert!(fs::symlink_metadata(to.join("out")).is_err());
+
+        // The copy is its own: nothing of it is the other's file.
+        let file = fs::metadata(to.join("objects/ab")).unwrap();
+        let other = fs::metadata(from.join("objects/ab")).unwrap();
+        assert_eq!((file.mode() & 0o7777, file.nlink()), (0o600, 1));
+        assert_ne!(file.ino(), other.ino());
+        assert_eq!(fs::metadata(&to).unwrap().mode() & 0o7777, 0o700);
+
+        // Nothing is copied over what is there.
+        assert!(copy(&from, &to).is_err());
+    }
+}

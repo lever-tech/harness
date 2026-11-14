@@ -37,7 +37,7 @@ fn profile_grant_precedes_the_first_credential_or_remote_effect() {
         )]));
         let clock = Clock::test(None);
         let (opening, machine) = open::configured(&config, super::common::here(), &clock);
-        let host = Host::new(config, root.path(), clock);
+        let host = Host::new(config, root.path(), &opening[0], clock);
         assert!(!root.path().join("state").exists());
         let (mut actor, mailbox) = Actor::create(
             &Directory::open(root.path()).unwrap(),

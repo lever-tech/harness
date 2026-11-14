@@ -87,6 +87,8 @@ pub enum Action {
     Sessions,
     /// A new session, of the profile typed.
     New,
+    /// Go on in a copy of the session on screen.
+    Fork,
     /// The session shown before this one.
     Before,
     /// The next or previous session that needs the person.
@@ -307,6 +309,13 @@ pub static COMMANDS: &[Command] = &[
         "a new session, of a profile if one is given",
         Action::New,
         Argument::Text,
+        &[],
+    ),
+    named(
+        "fork",
+        "go on in a copy of this session: this one stays as it is",
+        Action::Fork,
+        Argument::None,
         &[],
     ),
     named(

@@ -145,6 +145,10 @@ fn every_message_up_reads_back_as_it_was() {
                 on: false,
             }),
         },
+        Up::Fork {
+            tag: 18,
+            session: session(),
+        },
     ];
 
     for up in &ups {
@@ -174,7 +178,7 @@ fn every_message_up_reads_back_as_it_was() {
                "shell": {"name": "shell", "words": ["/srv/a b"]}, "switch": null})
     );
     assert_eq!(
-        to_value(ups.last().unwrap()).unwrap(),
+        to_value(&ups[23]).unwrap(),
         json!({"type": "set", "session": "abcd1234/review", "key": 17, "name": null,
                "effort": null, "profile": null, "shell": null,
                "switch": {"tool": "mcp", "name": "github", "on": false}})
@@ -190,6 +194,10 @@ fn every_message_up_reads_back_as_it_was() {
         json!({"type": "loadable", "tag": 16, "profile": "review"})
     );
     assert_eq!(to_value(&ups[21]).unwrap(), json!({"type": "recall"}));
+    assert_eq!(
+        to_value(&ups[24]).unwrap(),
+        json!({"type": "fork", "tag": 18, "session": "abcd1234/review"})
+    );
     assert_eq!(
         to_value(&ups[22]).unwrap(),
         json!({"type": "did", "session": "abcd1234/review", "what": "zoom"})

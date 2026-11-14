@@ -220,6 +220,18 @@ impl App {
         }));
     }
 
+    /// Asks for the session on screen to be made again beside itself. The
+    /// copy is shown once it is made, as a new session is.
+    pub(super) fn fork(&mut self, intents: &mut Vec<Intent>) {
+        self.tag += 1;
+        self.creating = Some(self.tag);
+
+        intents.push(Intent::Send(Up::Fork {
+            tag: self.tag,
+            session: self.view.session.clone(),
+        }));
+    }
+
     /// The list of sessions, as a stage of the menu. Its title says what
     /// only this list can do.
     pub(super) fn sessions(&self) -> Stage {

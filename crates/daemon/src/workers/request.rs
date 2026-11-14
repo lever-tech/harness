@@ -13,7 +13,10 @@ use lh_host::{
     http::{self, Client},
     inference,
 };
-use lh_session::machine::{Delta, Exchange, Input, Request, Sent};
+use lh_session::{
+    machine::{Delta, Exchange, Input, Request, Sent},
+    record::Record,
+};
 use lh_wire::{
     self as wire,
     event::Event,
@@ -22,7 +25,6 @@ use lh_wire::{
 };
 use std::{
     io::Read,
-    os::unix::ffi::OsStrExt,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc,
@@ -113,6 +115,18 @@ pub(super) fn failed(id: u64, error: Error) -> Input {
     }
 }
 
+/// What a session's requests are named by to a provider's cache: a digest
+/// of `born`, the record its log begins with, which says where and when it
+/// began. So the name is the log's own. It stays when the directory moves,
+/// and a copy of the session has it too: what a provider kept of the first
+/// is there for the copy, which another name would not find (measured,
+/// X119: 1 hit of 12 under another name, 6 of 6 under the same).
+pub(super) fn key(born: &Record) -> String {
+    let line = serde_json::to_vec(born).expect("a record is JSON");
+
+    cache_key(file::sha256, &line)
+}
+
 /// Encodes, fetches a credential, sends and reconciles exactly one exchange.
 fn perform(
     settings: &Settings,
@@ -126,7 +140,7 @@ fn perform(
     if request.frame.endpoint != config.profile.endpoint {
         return Err(Error::new("EndpointChanged"));
     }
-    let key = cache_key(file::sha256, settings.directory.as_os_str().as_bytes());
+    let key = &settings.key;
     let mut messages: Vec<Message> = request
         .messages
         .iter()
@@ -139,7 +153,7 @@ fn perform(
         messages.insert(0, request.frame.system());
     }
     let mut urls = super::media::urls(settings, &messages)?;
-    let encoded = body(&request.frame, &messages, &mut urls, &key, file::sha256)?;
+    let encoded = body(&request.frame, &messages, &mut urls, key, file::sha256)?;
     evidence.sent = Sent {
         body_sha256: encoded.sha256,
         prefix: encoded.prefix,
@@ -157,7 +171,7 @@ fn perform(
         request.frame.wire,
         backend.as_deref(),
         secret.as_deref(),
-        &key,
+        key,
         None,
     );
     let client = Client::new(
@@ -319,5 +333,32 @@ impl Response<'_, '_> {
         if answer {
             self.shown.answer_ms.get_or_insert([ms, ms])[1] = ms;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lh_session::record::VERSION;
+    use serde_json::json;
+
+    #[test]
+    fn a_session_is_named_to_a_cache_by_how_its_log_begins() {
+        let born = |ms: u64| -> Record {
+            let shells = json!([{"name": "shell", "launcher": ["sh", "-c"]}]);
+            let record = json!({"type": "session", "version": VERSION, "shells": shells,
+                                "directory": "/work", "created_ms": ms});
+
+            serde_json::from_value(record).unwrap()
+        };
+        let first = born(1);
+
+        // Read back from its log, or from a copy of it, a session has the
+        // name it was made with.
+        let line = serde_json::to_string(&first).unwrap();
+        let read: Record = serde_json::from_str(&line).unwrap();
+
+        assert_eq!(key(&read), key(&first));
+        assert_ne!(key(&born(2)), key(&first));
     }
 }

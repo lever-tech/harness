@@ -286,3 +286,59 @@ fn a_session_is_put_away_and_brought_back_from_the_command_line() {
     watch.owner.stop(libc::SIGTERM);
     assert!(provider.finish().is_empty());
 }
+
+#[test]
+fn fork_prints_the_id_of_a_copy_that_goes_on_alone_from_what_the_first_held() {
+    let reply = |text: &str| response(&chat(None).replace("finished", text));
+    let provider = Peer::start(vec![reply("first-reply"), reply("second-reply")]);
+    let root = tempdir();
+    daemon::settings(root.path(), &provider);
+    let (mut owner, mut connection) = Owner::start(root.path());
+    let session = daemon::create(&mut connection, false);
+
+    let lh = |words: &[&str]| {
+        let mut command = crate::lh(root.path());
+        command.args(words).args(["--state-dir", "daemon"]);
+
+        super::command::output(&mut command)
+    };
+    let turn = |id: &str, prompt: &str| {
+        lh_testkit::succeeded(&lh(&["run", "--session", id, "--prompt", prompt]));
+    };
+    let log = |id: &str| {
+        let path = owner.state.join("sessions").join(id).join("log.jsonl");
+
+        fs::read_to_string(path).unwrap()
+    };
+
+    turn(&session, "first-prompt");
+    let first = log(&session);
+
+    // A session is named as anywhere, and the copy by what is printed.
+    let forked = lh(&["fork", &session[..6]]);
+    lh_testkit::succeeded(&forked);
+    let copy = String::from_utf8(forked.stdout).unwrap();
+    let copy = copy.strip_suffix('\n').unwrap();
+
+    assert_ne!(copy, session);
+    assert_eq!(log(copy), first);
+
+    // The copy goes on from what the first held, which stays as it was.
+    turn(copy, "second-prompt");
+
+    let requests = provider.finish();
+    let sent = String::from_utf8_lossy(&requests[1].body);
+    for said in ["first-prompt", "first-reply", "second-prompt"] {
+        assert!(sent.contains(said), "{said}: {sent}");
+    }
+    assert!(log(copy).starts_with(&first));
+    assert!(log(copy).contains("second-reply"));
+    assert_eq!(log(&session), first);
+
+    let unknown = lh(&["fork", "nosuch"]);
+    assert_eq!(unknown.status.code(), Some(1));
+    assert!(unknown.stdout.is_empty());
+
+    drop(connection);
+    owner.stop(libc::SIGTERM);
+}

@@ -200,6 +200,7 @@ impl App {
             }
 
             Action::Sessions => self.menus.push(self.sessions()),
+            Action::Fork => self.fork(intents),
             Action::Before => self.before(),
             Action::Archive { listed } => self.archive(listed, intents),
             Action::Waiting(way) => self.waiting(way),

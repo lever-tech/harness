@@ -27,7 +27,7 @@ use std::{
 
 /// The version of what goes over a connection: `Up`, `Down` and all they
 /// hold. Owner and client must agree on it.
-pub const VERSION: u32 = 14;
+pub const VERSION: u32 = 15;
 
 /// What every version reads of a first message, up or down, whatever else
 /// the message holds: a `Hello` only ever gains fields. It is how two of
@@ -218,6 +218,17 @@ pub enum Up {
     /// Bring back a session that was put away, by its whole id. Its brief
     /// tells every list, and `Done` or `Failed` answers by `tag`.
     Restore {
+        tag: u64,
+        session: String,
+    },
+    /// Make a session again beside itself: a new one, begun by a person
+    /// whatever `session` is, that holds what `session` holds now, with
+    /// every agent beneath it. The two share nothing from then on: no
+    /// file, no queue, no turn. A session at work is copied as it is: the
+    /// copy is what an owner that died at that moment would have left, and
+    /// opens as that does, its turn ended where it was. `Created` answers
+    /// by `tag` with the copy's id, or `Failed`.
+    Fork {
         tag: u64,
         session: String,
     },

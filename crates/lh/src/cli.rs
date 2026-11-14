@@ -96,6 +96,12 @@ const SPECS: &[Spec] = &[
         sessions::restore,
     ),
     (
+        "fork",
+        "[--state-dir DIR | --host COMMAND] [--config FILE] SESSION",
+        "copy a session and its agents as a new session, and print its id",
+        sessions::fork,
+    ),
+    (
         "policy check",
         "[--config FILE] [--profile NAME] TOOL TEXT",
         "say which rule decides one call: TOOL is mcp, agent, or a shell's name",

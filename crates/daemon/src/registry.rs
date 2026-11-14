@@ -46,6 +46,7 @@ use std::{
 
 pub mod agents;
 mod archive;
+mod fork;
 pub mod scan;
 
 /// The file beside a log that holds the last `done` record somebody saw.
@@ -160,6 +161,12 @@ pub enum Post {
         id: String,
         back: bool,
         reply: Sink<Result<()>>,
+    },
+    /// Make the session `id` again, with all beneath it, as a new session
+    /// a person began: see `fork`. The reply is the copy's id.
+    Fork {
+        id: String,
+        reply: Sink<Result<String>>,
     },
     /// A wait's time may be up.
     Tick,
@@ -363,6 +370,8 @@ impl<H: Host> Registry<H> {
                 };
                 let _ = reply.send(done);
             }
+
+            Post::Fork { id, reply } => self.fork(&id, reply),
 
             Post::Tick => {}
 

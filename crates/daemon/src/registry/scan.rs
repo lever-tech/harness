@@ -1,7 +1,10 @@
 //! Cold inventory, suitable for a helper thread. Discovery never starts an actor.
 use super::Post;
 use crate::{actor::Report, log};
-use lh_core::text;
+use lh_core::{
+    error::{Error, Fact, Result},
+    text,
+};
 use lh_host::{file::Directory, session::id};
 use std::{fs, io::ErrorKind, path::Path, sync::mpsc::Sender};
 
@@ -22,6 +25,18 @@ pub struct Scan {
 }
 
 impl Scan {
+    /// `Ok` when a log was read; else why the first one could not be.
+    pub fn readable(self) -> Result<()> {
+        if self.found > 0 {
+            return Ok(());
+        }
+
+        let why = self.unreadable.into_iter().next();
+        let why = why.map_or_else(|| "it holds no log".into(), |(_, why)| why);
+
+        Err(Error::new("SessionUnreadable").with(Fact::Reason(why)))
+    }
+
     /// Counts every failure while retaining only bounded diagnostics.
     fn failed(&mut self, id: &str, error: impl std::fmt::Display) {
         self.unreadable_count += 1;
