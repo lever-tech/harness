@@ -572,6 +572,21 @@ fn saved_output_tells_its_size_not_its_content() {
     let (result, text) = run_call((&call, None), (1 << 20, 1024), &Flag::new(false));
     assert_eq!(result.output_bytes, 6);
     assert_eq!(text, "exit 0\nstored as \"listing\": 6 bytes, 2 lines");
+
+    // One that a load alone would show cut says how a part of it is read.
+    let call = ShellCall {
+        store: Some("listing".into()),
+        ..shell_call(&environment(&[]), "lines=10000", 5)
+    };
+    let (_, text) = run_call((&call, None), (1 << 20, 1024), &Flag::new(false));
+    assert_eq!(
+        text,
+        concat!(
+            "exit 0\nstored as \"listing\": 48894 bytes, 10000 lines; ",
+            "a load without a command shows it cut: read parts as stdin, ",
+            "e.g. {\"command\": \"sed -n 'A,Bp'\", \"load\": \"listing\"}, grep -n PATTERN, wc -l"
+        )
+    );
 }
 
 /// Reuse the binary fixture's HOME/config/state isolation for the bootstrap

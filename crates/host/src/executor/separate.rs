@@ -23,6 +23,16 @@ pub fn execute(
     )
 }
 
+/// How a part of the output `reference` names is read. Loading it bare
+/// would cut it the same way: what helps is a command that reads a part
+/// (measured, experiment E2).
+fn parts(reference: &str) -> String {
+    format!(
+        "read parts as stdin, e.g. {{\"command\": \"sed -n 'A,Bp'\", \"load\": \"{reference}\"}}, \
+         grep -n PATTERN, wc -l"
+    )
+}
+
 impl Run {
     /// The bounded output view without a result headline, referring to this value or part.
     pub fn view(mut self, reference: &str) -> String {
@@ -36,14 +46,24 @@ impl Run {
         }
     }
 
-    /// The store summary for these exact captured bytes.
+    /// The store summary for these exact captured bytes. Of an output
+    /// that a load alone would show cut, it says how a part is read:
+    /// without that, 5 of 10 runs loaded it bare next; with it, 0 of 10
+    /// (measured, X112).
     pub fn stored(&self, name: &str) -> String {
         let count = |count: usize, word: &str| match count {
             1 => format!("1 {word}"),
             _ => format!("{count} {word}s"),
         };
         let (bytes, lines) = (count(self.total, "byte"), count(self.lines, "line"));
-        format!("stored as {name:?}: {bytes}, {lines}")
+        let mut said = format!("stored as {name:?}: {bytes}, {lines}");
+
+        if self.head.len() + self.tail.len() < self.total {
+            said += "; a load without a command shows it cut: ";
+            said += &parts(name);
+        }
+
+        said
     }
 
     pub(super) fn display(
@@ -95,12 +115,7 @@ impl Run {
                 _ => "the whole output".into(),
             };
 
-            // Loading it bare would cut it the same way: what helps is a
-            // command that reads a part (measured, experiment E2).
-            let parts = format!(
-                "read parts as stdin, e.g. {{\"command\": \"sed -n 'A,Bp'\", \"load\": \"{reference}\"}}, \
-                 grep -n PATTERN, wc -l"
-            );
+            let parts = parts(reference);
             gap =
                 format!("{newline}[{omitted} omitted; \"{reference}\" holds {stored}: {parts}]\n");
         }
