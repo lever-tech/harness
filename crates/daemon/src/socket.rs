@@ -11,7 +11,7 @@ use crate::{
 use lh_core::error::{Error, Fact, Result};
 use lh_host::{
     file::{Directory, Locked},
-    socket as host,
+    socket::{self as host, reader::Reader},
 };
 use lh_session::protocol::{Down, Up};
 use std::{
@@ -193,7 +193,8 @@ impl Peer {
                 Error::new("ConnectionRejected").with(Fact::Reason(error.to_string()))
             })?;
         let mut writer = stream.try_clone()?;
-        let mut reader = BufReader::new(stream.try_clone()?);
+        // Its reads are ended by `Control::stop`, from other threads.
+        let mut reader = BufReader::new(Reader::new(stream.try_clone()?));
         let control = Arc::new(Control {
             stream,
             alive: AtomicBool::new(true),

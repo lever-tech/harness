@@ -3,7 +3,10 @@
 //! Disable the default `server` feature to omit registry, actors and workers.
 use crate::transport::{LINE_LIMIT, RECORD_LIMIT, encode, read_line, read_line_checked};
 use lh_core::error::{Error, Fact, Result};
-use lh_host::{file, socket};
+use lh_host::{
+    file,
+    socket::{self, reader::Reader},
+};
 use lh_session::protocol::{Down, Greeting, Up, VERSION};
 use std::{
     io::{BufReader, Write},
@@ -106,7 +109,9 @@ fn attach(
     let mut writer = socket::connect(path, wait)?;
     socket::peer(&writer)?;
     writer.set_write_timeout(Some(remaining()?))?;
-    let mut input = BufReader::new(writer.try_clone()?);
+    // Its reads are ended by a `shutdown` of `writer`, from the thread that
+    // owns the connection.
+    let mut input = BufReader::new(Reader::new(writer.try_clone()?));
     writer.write_all(&encode(
         &Up::Hello {
             attended,
@@ -117,7 +122,8 @@ fn attach(
         RECORD_LIMIT,
     )?)?;
     let greeting = read_line_checked(&mut input, 1024, |reader| {
-        reader.get_ref().set_read_timeout(Some(remaining()?))?;
+        let stream = reader.get_ref().stream();
+        stream.set_read_timeout(Some(remaining()?))?;
         Ok(())
     })?
     .ok_or(Error::new("DaemonClosed"))?;
@@ -143,7 +149,7 @@ fn attach(
                     break;
                 }
             }
-            let _ = input.get_ref().shutdown(Shutdown::Both);
+            let _ = input.get_ref().stream().shutdown(Shutdown::Both);
             // Close the channel before the pipe: EOF wakes the UI even on failure.
             drop(delivery);
             drop(wake_writer);
