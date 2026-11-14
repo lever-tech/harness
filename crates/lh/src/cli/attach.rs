@@ -130,6 +130,7 @@ fn open(
     let origin = Origin {
         directory: here()?,
         auto: invocation.has("auto"),
+        program: format!("{} v{}", lh_host::TITLE, lh_host::VERSION),
         started_unix_ms: clock.wall_ms(),
     };
     let client: String = connection.identity().into();

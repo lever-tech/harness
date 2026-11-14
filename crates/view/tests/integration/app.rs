@@ -29,6 +29,7 @@ fn origin() -> Origin {
     Origin {
         directory: "/work".into(),
         auto: false,
+        program: String::new(),
         started_unix_ms: 10 * DAY_MS,
     }
 }

@@ -1,13 +1,27 @@
 //! A session nothing happened in yet says how to begin: what sends, where
 //! every command and every key is, and what its commands run through. It is
 //! an aside: the first thing that happens takes its place, and on a small
-//! screen whatever must be read does.
+//! screen whatever must be read does. Where there is room for it whole, the
+//! program's mark stands beside it, with its name: the one place it shows.
 use super::App;
 use crate::{
     command::{Action, Focus},
     page::lines::live::{Fact, Weight},
 };
 use lh_front::{Line, line::Style};
+
+/// The program's mark, two levers, in three rows of half blocks:
+///
+/// ```text
+/// ....##....##
+/// ..####..####
+/// ############
+/// ```
+const MARK: [&str; 3] = ["    ▄█    ▄█", "  ▄███  ▄███", "▄█████▄█████"];
+/// The cells the mark takes, with the space between it and the lines.
+const MARK_WIDTH: usize = 14;
+/// The fewest cells the lines beside the mark are left.
+const BESIDE: usize = 40;
 
 impl App {
     pub(super) fn start(&self, width: usize) -> Option<Fact> {
@@ -38,16 +52,14 @@ impl App {
         ];
         let keys: Vec<String> = keys.into_iter().flatten().collect();
 
-        let mut lines = Line::new(Style::Muted, &keys.join(" · ")).wrap(width);
+        let mut said = vec![keys.join(" · ")];
 
         for shell in &mirror.glance.shells {
-            let runs = format!(
+            said.push(format!(
                 "{} runs commands as `{}`",
                 shell.name,
                 shell.launcher.line()
-            );
-
-            lines.extend(Line::new(Style::Muted, &runs).wrap(width));
+            ));
         }
 
         // What the conversation will be told it has, and what the person
@@ -79,9 +91,47 @@ impl App {
                 has += &format!(" · off: {}", names(off));
             }
 
-            lines.extend(Line::new(Style::Muted, &has).wrap(width));
+            said.push(has);
         }
 
+        let wrapped = |width: usize| -> Vec<Line> {
+            let lines = said.iter().map(|text| Line::new(Style::Muted, text));
+
+            lines.flat_map(|line| line.wrap(width)).collect()
+        };
+        let lines = match self.marked(wrapped(width.saturating_sub(MARK_WIDTH)), width) {
+            Some(lines) => lines,
+            None => wrapped(width),
+        };
+
         Some(Fact::new(Weight::Aside, lines))
+    }
+
+    /// The mark beside the program's name and `lines`, which are as wide
+    /// as it leaves them: only where all of it shows, and the lines keep
+    /// their room.
+    fn marked(&self, lines: Vec<Line>, width: usize) -> Option<Vec<Line>> {
+        let program = &self.origin.program;
+        let rows = (lines.len() + 1).max(MARK.len());
+
+        // An aside has a third of the screen's rows.
+        let fits = width >= MARK_WIDTH + BESIDE && rows <= usize::from(self.height) / 3;
+
+        if program.is_empty() || !fits {
+            return None;
+        }
+
+        let name = Line::new(Style::Heading, program);
+        let mut lines: Vec<Line> = std::iter::once(name).chain(lines).collect();
+        lines.resize_with(rows, || Line(Vec::new()));
+
+        for (row, line) in lines.iter_mut().enumerate() {
+            let mark = MARK.get(row).copied().unwrap_or_default();
+            let mark = format!("{mark:<MARK_WIDTH$}");
+
+            line.0.insert(0, (Style::Text, mark));
+        }
+
+        Some(lines)
     }
 }
