@@ -1,5 +1,5 @@
 //! The owner's list, printed once or followed without taking a terminal,
-//! and the sessions put away from it or brought back.
+//! and the sessions put away from it, brought back, or made again.
 use super::{Invocation, resolve};
 use lh_core::error::{Error, Fact, Result};
 use lh_daemon::client::{self, Connection};
@@ -10,10 +10,10 @@ use lh_session::{
     roster::{self, Brief},
 };
 use serde_json::json;
-use std::{collections::BTreeMap, io::Write};
+use std::{collections::BTreeMap, io::Write, time::Duration};
 
-/// The tag of the one request `archive` and `restore` make.
-const SHELVE: u64 = 1;
+/// The tag of the one request `archive`, `restore` and `fork` make.
+const ASKED: u64 = 1;
 
 pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     let result = list(invocation, out);
@@ -29,14 +29,14 @@ pub(super) fn archive(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Resu
     let mut connection = connect(invocation)?;
     let session = resolve::session(&mut connection, invocation.values[0])?;
 
-    shelve(
-        &mut connection,
-        Up::Archive {
-            tag: SHELVE,
-            session,
-        },
-    )
-    .map_err(|told| Error::new("SessionNotArchived").with(Fact::Told(told)))
+    let up = Up::Archive {
+        tag: ASKED,
+        session,
+    };
+    let done = asked(&mut connection, up, Some(client::WAIT));
+
+    done.map_err(|told| Error::new("SessionNotArchived").with(Fact::Told(told)))?;
+    Ok(0)
 }
 
 /// `restore`: brings back a session that was put away. No list holds it,
@@ -45,28 +45,60 @@ pub(super) fn restore(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Resu
     let mut connection = connect(invocation)?;
     let session = invocation.values[0].to_owned();
 
-    shelve(
-        &mut connection,
-        Up::Restore {
-            tag: SHELVE,
-            session,
-        },
-    )
-    .map_err(|told| Error::new("SessionNotRestored").with(Fact::Told(told)))
+    let up = Up::Restore {
+        tag: ASKED,
+        session,
+    };
+    let done = asked(&mut connection, up, Some(client::WAIT));
+
+    done.map_err(|told| Error::new("SessionNotRestored").with(Fact::Told(told)))?;
+    Ok(0)
 }
 
-/// Asks for `up`, and waits until the owner says it is done, or why not.
-fn shelve(connection: &mut Connection, up: Up) -> std::result::Result<u8, String> {
+/// `fork`: makes a session again beside itself, and prints the copy's id:
+/// what `--session` takes. A copy takes as long as the session is large.
+pub(super) fn fork(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
+    let mut connection = connect(invocation)?;
+    let session = resolve::session(&mut connection, invocation.values[0])?;
+
+    let up = Up::Fork {
+        tag: ASKED,
+        session,
+    };
+    let made = asked(&mut connection, up, None);
+    let made = made.map_err(|told| Error::new("SessionNotForked").with(Fact::Told(told)))?;
+
+    writeln!(out, "{}", made.unwrap_or_default())?;
+    Ok(0)
+}
+
+/// Asks for `up`, and waits until the owner says it is done, or why not,
+/// for as long as `limit` when there is one. The answer is the session
+/// that was made, when one was.
+fn asked(
+    connection: &mut Connection,
+    up: Up,
+    limit: Option<Duration>,
+) -> std::result::Result<Option<String>, String> {
     let closed = || Error::new("DaemonClosed").report(false);
 
     connection.send(&up).map_err(|_| closed())?;
 
     loop {
-        match connection.events.recv_timeout(client::WAIT) {
-            Ok(Down::Done { tag: SHELVE }) => return Ok(0),
-            Ok(Down::Failed { tag: SHELVE, error }) => return Err(error),
-            Ok(_) => {}
-            Err(_) => return Err(closed()),
+        let heard = match limit {
+            Some(limit) => connection.events.recv_timeout(limit).ok(),
+            None => connection.events.recv().ok(),
+        };
+
+        match heard {
+            Some(Down::Done { tag: ASKED }) => return Ok(None),
+            Some(Down::Created {
+                tag: ASKED,
+                session,
+            }) => return Ok(Some(session)),
+            Some(Down::Failed { tag: ASKED, error }) => return Err(error),
+            Some(_) => {}
+            None => return Err(closed()),
         }
     }
 }

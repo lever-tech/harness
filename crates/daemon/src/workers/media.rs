@@ -181,6 +181,7 @@ mod tests {
             config,
             clock,
             directory: path.into(),
+            key: String::new(),
         }
     }
 

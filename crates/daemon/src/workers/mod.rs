@@ -28,6 +28,7 @@ use lh_host::{cancel::Flag, clock::Clock, config::Config, mcp::Servers};
 use lh_session::{
     fold::State,
     machine::{Input, Job as CallJob, Outside, Request, ToolRequest},
+    record::Record,
 };
 use serde_json::Value;
 use std::{
@@ -58,6 +59,8 @@ struct Registry {
 struct Settings {
     config: Config,
     directory: PathBuf,
+    /// What the session's requests are named by to a provider's cache.
+    key: String,
     clock: Clock,
     servers: Servers,
 }
@@ -70,13 +73,15 @@ struct Job<K> {
 }
 
 impl Host {
-    /// Binds effects to immutable resolved configuration and a session directory.
-    pub fn new(config: Config, directory: &Path, clock: Clock) -> Self {
+    /// Binds effects to immutable resolved configuration, a session
+    /// directory, and the record the session's log begins with.
+    pub fn new(config: Config, directory: &Path, born: &Record, clock: Clock) -> Self {
         let servers = Servers::configured(clock.clone(), &config);
         Self {
             settings: Arc::new(Settings {
                 config,
                 directory: directory.into(),
+                key: request::key(born),
                 servers,
                 clock,
             }),
@@ -267,6 +272,7 @@ impl Workers for Host {
         self.remade = Some(Arc::new(Settings {
             config,
             directory: old.directory.clone(),
+            key: old.key.clone(),
             clock: old.clock.clone(),
             servers,
         }));

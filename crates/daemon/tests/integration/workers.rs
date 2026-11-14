@@ -53,7 +53,7 @@ impl Session {
         let clock = Clock::test(None);
         let (opening, machine) = open::configured(&config, super::common::here(), &clock);
         let dir = Directory::open(root.path()).unwrap();
-        let workers = Host::new(config, root.path(), clock.clone());
+        let workers = Host::new(config, root.path(), &opening[0], clock.clone());
         let (actor, mailbox) = Actor::create(&dir, &opening, machine, workers).unwrap();
         Self {
             actor,

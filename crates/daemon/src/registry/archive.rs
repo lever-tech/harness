@@ -93,16 +93,7 @@ impl<H: Host> Registry<H> {
         file::move_dir(&path, &self.root.join(name))?;
         self.shelved.remove(id);
 
-        let read = scan::session(&self.root, name, &self.inbox);
-
-        if read.found > 0 {
-            return Ok(());
-        }
-
         // It is home, and as unreadable there as it was when put away.
-        let why = read.unreadable.into_iter().next();
-        let why = why.map_or_else(|| "it holds no log".into(), |(_, why)| why);
-
-        Err(Error::new("SessionUnreadable").with(Fact::Reason(why)))
+        scan::session(&self.root, name, &self.inbox).readable()
     }
 }

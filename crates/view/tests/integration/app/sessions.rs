@@ -302,6 +302,34 @@ fn a_new_session_is_made_where_the_client_stands_and_shown_once_made() {
     assert!(text(&mut app).contains("─ fresh "));
 }
 
+#[test]
+fn a_session_is_made_again_beside_itself_and_the_copy_is_shown() {
+    let mut app = following();
+    kind(&mut app, "kept");
+
+    press(&mut app, control('p'));
+    kind(&mut app, "fork");
+    let fork = Up::Fork {
+        tag: 2,
+        session: "root".into(),
+    };
+    assert_eq!(enter(&mut app), [Intent::Send(fork)]);
+
+    // Nothing changes until the owner says it is made.
+    assert!(text(&mut app).contains("─ root "));
+
+    let made = Down::Created {
+        tag: 2,
+        session: "copy".into(),
+    };
+    let sent = asked(app.handle(Occurrence::Down(made), 0));
+    assert_eq!(sent, [subscribe("copy")]);
+    assert!(text(&mut app).contains("─ copy "));
+
+    // The draft stays with the session it was written in.
+    assert!(!text(&mut app).contains("kept"));
+}
+
 fn create(tag: u64, profile: &str) -> Intent {
     Intent::Send(Up::Create {
         tag,

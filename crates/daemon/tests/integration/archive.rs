@@ -1,5 +1,6 @@
-//! A session put away and brought back, by real actors on their threads:
-//! the directory moves whole, and the lists are told.
+//! A session put away and brought back, and one made again beside itself,
+//! by real actors on their threads: the directory moves or is copied
+//! whole, and the lists are told.
 use super::{
     common::*,
     registry::{idle, reply, send, wait},
@@ -55,11 +56,20 @@ fn gone(list: &Receiver<Down>) -> Vec<String> {
     }
 }
 
-#[test]
-fn a_session_is_put_away_with_its_agents_and_comes_back_as_it_was() {
-    let dir = Dir::new();
-    let inbox = owner(&dir);
+fn fork(inbox: &Sender<Post>, id: &str) -> Result<String> {
+    let (sender, made) = channel();
+    let post = Post::Fork {
+        id: id.into(),
+        reply: sender.into(),
+    };
+    inbox.send(post).ok().unwrap();
 
+    heard(&made)
+}
+
+/// A session with an agent, `review`, that has answered: the session's
+/// id, and the answer.
+fn begun(inbox: &Sender<Post>) -> (String, String) {
     let (sender, made) = channel();
     let create = Post::Create {
         tree: None,
@@ -70,7 +80,6 @@ fn a_session_is_put_away_with_its_agents_and_comes_back_as_it_was() {
     };
     inbox.send(create).ok().unwrap();
     let root = heard(&made).unwrap();
-    let review = format!("{root}/review");
 
     // An agent of it, which has answered.
     let (told, said) = reply();
@@ -83,6 +92,28 @@ fn a_session_is_put_away_with_its_agents_and_comes_back_as_it_was() {
     inbox.send(post).ok().unwrap();
     let answer = heard(&said).unwrap();
     assert_eq!(answer, "review (reviewer): done · 1 turn\nheard: look\n");
+
+    (root, answer)
+}
+
+/// The ids of the next `count` sessions the list is told of.
+fn listed(list: &Receiver<Down>, count: usize) -> Vec<String> {
+    let mut ids = Vec::new();
+
+    while ids.len() < count {
+        if let Down::Briefs { briefs } = heard(list) {
+            ids.extend(briefs.into_iter().map(|brief| brief.id));
+        }
+    }
+    ids
+}
+
+#[test]
+fn a_session_is_put_away_with_its_agents_and_comes_back_as_it_was() {
+    let dir = Dir::new();
+    let inbox = owner(&dir);
+    let (root, answer) = begun(&inbox);
+    let review = format!("{root}/review");
 
     let (list, lists) = channel();
     inbox.send(Post::Watch(list.into())).ok().unwrap();
@@ -148,13 +179,7 @@ fn a_session_is_put_away_with_its_agents_and_comes_back_as_it_was() {
     assert!(!shelf.join(&root).exists());
 
     // The lists hear of both, and the agent's answer is what it was.
-    let mut back = Vec::new();
-    while back.len() < 2 {
-        if let Down::Briefs { briefs } = heard(&lists) {
-            back.extend(briefs.into_iter().map(|brief| brief.id));
-        }
-    }
-    assert_eq!(back, [root.clone(), review]);
+    assert_eq!(listed(&lists, 2), [root.clone(), review]);
 
     let (told, said) = reply();
     let post = wait(&root, "w", &["review"], Some(0), told);
@@ -165,6 +190,61 @@ fn a_session_is_put_away_with_its_agents_and_comes_back_as_it_was() {
         archive(&inbox, &root, true).unwrap_err().name(),
         "UnknownSession"
     );
+
+    inbox.send(Post::Close).ok().unwrap();
+}
+
+#[test]
+fn a_session_is_made_again_with_its_agents_and_is_nobodys_but_its_own() {
+    let dir = Dir::new();
+    let inbox = owner(&dir);
+    let (root, answer) = begun(&inbox);
+    let review = format!("{root}/review");
+
+    let (list, lists) = channel();
+    inbox.send(Post::Watch(list.into())).ok().unwrap();
+    assert_eq!(listed(&lists, 2), [root.clone(), review.clone()]);
+
+    let copy = fork(&inbox, &root).unwrap();
+    assert_ne!(copy, root);
+    assert!(lh_host::session::id::valid_id(&copy) && !copy.contains('/'));
+
+    // The lists hear of it and of its agent, before whoever asked does.
+    assert_eq!(listed(&lists, 2), [copy.clone(), format!("{copy}/review")]);
+
+    // Both logs are there as they were, in files of the copy's own.
+    let home = sessions(&dir);
+    let log = PathBuf::from(lh_daemon::log::NAME);
+    for log in [log.clone(), PathBuf::from("agents/review").join(&log)] {
+        let (first, second) = (home.join(&root).join(&log), home.join(&copy).join(&log));
+
+        assert_eq!(
+            std::fs::read(&first).unwrap(),
+            std::fs::read(&second).unwrap()
+        );
+    }
+
+    // The agent's answer is what it was, and the first session's is still.
+    for parent in [&copy, &root] {
+        let (told, said) = reply();
+        let post = wait(parent, "w", &["review"], Some(0), told);
+        inbox.send(post).ok().unwrap();
+
+        assert_eq!(heard(&said).unwrap(), answer);
+    }
+
+    // An agent is made again as a session a person began.
+    let alone = fork(&inbox, &review).unwrap();
+    assert!(!alone.contains('/'));
+    assert_eq!(listed(&lists, 1), std::slice::from_ref(&alone));
+    assert!(home.join(&alone).join(&log).is_file());
+
+    // What is not there is not copied, and nothing is left of the try.
+    assert_eq!(fork(&inbox, "nobody").unwrap_err().name(), "UnknownSession");
+
+    let beside = std::fs::read_dir(dir.0.path()).unwrap();
+    let beside: Vec<_> = beside.map(|entry| entry.unwrap().file_name()).collect();
+    assert_eq!(beside, ["sessions"]);
 
     inbox.send(Post::Close).ok().unwrap();
 }

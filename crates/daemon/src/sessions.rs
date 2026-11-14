@@ -188,7 +188,11 @@ impl RegistryHost for Host {
                 .and_then(|settings| settings.name.clone())
                 .or_else(|| options.and_then(|options| options.name.clone()));
         }
-        let workers = workers::Host::new(config, start.dir.path(), self.clock.clone())
+        let born = match &existing {
+            Some((_, records)) => records.first().ok_or(Error::new("InvalidSession"))?,
+            None => &opening[0],
+        };
+        let workers = workers::Host::new(config, start.dir.path(), born, self.clock.clone())
             .with_registry(start.id.into(), start.registry);
         let now = Now {
             at: self.clock.moment(),

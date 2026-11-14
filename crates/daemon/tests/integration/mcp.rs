@@ -63,7 +63,7 @@ impl Fixture {
         config.variables = Arc::new(Variables::new(variables));
         let clock = Clock::test(shared_clock.then_some(clock_path));
         let (opening, machine) = open::configured(&config, super::common::here(), &clock);
-        let workers = Host::new(config, root.path(), clock);
+        let workers = Host::new(config, root.path(), &opening[0], clock);
         let dir = Directory::open(root.path()).unwrap();
         let (actor, mailbox) = Actor::create(&dir, &opening, machine, workers).unwrap();
         Self {

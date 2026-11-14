@@ -91,7 +91,8 @@ pub fn body(
 }
 
 /// A per-session ID for prompt caches: a digest of what names the session,
-/// stable across runs and restarts, that does not reveal it.
+/// stable across runs and restarts, that does not reveal it. Sessions of
+/// one name are one to a provider's cache.
 pub fn cache_key(digest: Digest, session: &[u8]) -> String {
     base64::encode(&digest(session))
 }

@@ -199,6 +199,10 @@ impl Connection {
 
             Up::Archive { tag, session } => self.archive(tag, session, false),
             Up::Restore { tag, session } => self.archive(tag, session, true),
+            Up::Fork { tag, session } => self.post(Post::Fork {
+                id: session,
+                reply: self.answer(tag, move |session| Down::Created { tag, session }),
+            }),
             Up::Create {
                 tag,
                 profile,
