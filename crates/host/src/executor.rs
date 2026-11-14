@@ -136,11 +136,15 @@ fn shell_execute(
     let timeout = Duration::from_secs(call.timeout.into());
     let mut run = supervise(command, streams, sink, (limit, keep), timeout, flag, clock)?;
     // The system's reason names no program, so a shell it could not start is
-    // named here as the session's shell.
+    // named here as what runs the tool's commands.
     if run.error == Some(SPAWN_FAILED) {
         let program = &call.shell.program;
-        let shell =
-            |reason: String| format!("{}: {reason} (the session's shell)", program.display());
+        let shell = |reason: String| {
+            format!(
+                "{}: {reason} (the program that runs this tool's commands)",
+                program.display()
+            )
+        };
         run.spawn_error = run.spawn_error.map(shell);
     }
     Ok(run)
@@ -266,32 +270,56 @@ pub fn supervise(
         .unwrap_or(u64::MAX);
     Ok(run)
 }
-/// The whole stdout of `command`, its stderr discarded: at most `limit`
-/// bytes, and exit 0 within `timeout`; else `failed`, with the exit code.
+/// The whole stdout of `command`: at most `limit` bytes, and exit 0 within
+/// `timeout`; else `failed`, with the exit code. Its stderr is discarded,
+/// unless `said`: then the last line it wrote there is the failure's
+/// reason. A command that may hold a secret is never `said`: a shell
+/// quotes the words it could not run.
 pub fn output(
     mut command: Command,
     (limit, timeout): (usize, Duration),
-    failed: &'static str,
+    (failed, said): (&'static str, bool),
     flag: &Flag,
     clock: &Clock,
 ) -> Result<Vec<u8>> {
-    command.stderr(Stdio::null());
-    let (stdout, sink) = (Streams::Stdout, &mut std::io::sink());
-    let run = supervise(
-        (command, None),
-        stdout,
-        sink,
-        (limit, limit),
-        timeout,
-        flag,
-        clock,
-    )?;
+    let (mut errors, mut dropped) = (Vec::new(), false);
+    let streams = if said {
+        Streams::Separate(&mut errors, STDERR_KEPT, &mut dropped)
+    } else {
+        command.stderr(Stdio::null());
+        Streams::Stdout
+    };
+
+    let sink = &mut std::io::sink();
+    let bounds = (limit, limit);
+    let run = supervise((command, None), streams, sink, bounds, timeout, flag, clock)?;
     cancel::check(flag)?;
-    match run.exit {
-        Some(exit) if run.status == Status::Exited && exit.success() => {}
-        exit => return Err(exit_error(failed, exit)),
-    }
-    run.whole().ok_or(Error::new(failed))
+
+    let done = run.status == Status::Exited && run.exit.is_some_and(|exit| exit.success());
+    let failure = match run.exit {
+        _ if done => return run.whole().ok_or(Error::new(failed)),
+        exit => exit_error(failed, exit),
+    };
+
+    Err(match last_line(&errors) {
+        Some(line) => failure.with(Fact::Reason(line)),
+        None => failure,
+    })
+}
+
+/// How much of a failed command's stderr is read for its last line.
+const STDERR_KEPT: usize = 4096;
+
+/// The last line of `bytes` that says anything, cut to what a report holds.
+fn last_line(bytes: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(bytes);
+    let line = text
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+
+    Some(line.chars().take(240).collect())
 }
 /// `failed`, with the exit code when there is one.
 pub(crate) fn exit_error(failed: &'static str, exit: Option<ExitStatus>) -> Error {

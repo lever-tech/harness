@@ -28,6 +28,25 @@ fn label(tool: Tool) -> String {
     }
 }
 
+/// A shell a profile named: its name says where a command runs. The one
+/// of every default says nothing.
+fn named(called: &Called) -> Option<&str> {
+    let name = called.call().function.name.as_str();
+    let shell = matches!(called.call().tool(true), Ok(Tool::Shell(_)));
+
+    (shell && name != SHELL_NAME).then_some(name)
+}
+
+/// What a person is asked leave for: the call whole, and where it would run.
+pub(super) fn asked(called: &Called) -> String {
+    let text = source(called);
+
+    match named(called) {
+        Some(name) => format!("{name} {text}"),
+        None => text,
+    }
+}
+
 /// Returns the full call label and recorded result, without policy or timing facts.
 pub(super) fn source(called: &Called) -> String {
     let mut text = called
@@ -35,6 +54,7 @@ pub(super) fn source(called: &Called) -> String {
         .tool(true)
         .map(label)
         .unwrap_or_else(|_| called.call().function.name.clone());
+
     if let Some(result) = &called.result {
         text.push('\n');
         text.push_str(result.content.as_deref().unwrap_or_default());
@@ -48,18 +68,14 @@ pub(super) fn head(called: &Called, width: usize) -> Vec<Line> {
     let tool = called.call().tool(true);
     let agent = matches!(&tool, Ok(Tool::Agent(_)));
 
-    // A shell a profile named leads its command with the name: it says
-    // where the command ran. The one of every default says nothing.
-    let named = matches!(&tool, Ok(Tool::Shell(_))) && name != SHELL_NAME;
-
     let label = tool.map(label).unwrap_or_else(|_| name.clone());
     if agent {
         return format::text(&label, Style::Text, width);
     }
     let first = label.split('\n').next().unwrap_or_default();
-    let said = match named {
-        true => Line::new(Style::Muted, &format!("{name} ")).and(Style::Text, first.into()),
-        false => Line::new(Style::Text, first),
+    let said = match named(called) {
+        Some(name) => Line::new(Style::Muted, &format!("{name} ")).and(Style::Text, first.into()),
+        None => Line::new(Style::Text, first),
     };
 
     let facts = facts(called);

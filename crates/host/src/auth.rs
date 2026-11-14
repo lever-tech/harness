@@ -63,7 +63,7 @@ pub(crate) fn command_key_with_environment(
         cwd,
         variables,
         (8194, timeout),
-        failed,
+        (failed, false),
         (flag, clock),
     )?;
     let key = String::from_utf8(bytes).map_err(|_| Error::new(failed))?;
@@ -75,15 +75,15 @@ pub(crate) fn command_key_with_environment(
 
 /// What `command` prints when run with `words` as its arguments, at most
 /// `limit` bytes: run in `/bin/sh` in `cwd` with only `variables` and no
-/// startup file (`BASH_ENV`, `ENV`), in its own process group with no input
-/// and its stderr discarded, for at most `timeout`; anything else fails as
-/// `failed`. Cancel kills it.
+/// startup file (`BASH_ENV`, `ENV`), in its own process group with no input,
+/// for at most `timeout`; anything else fails as `failed`, with the last
+/// line of its stderr as the reason if `said`. Cancel kills it.
 pub fn printed(
     (command, words): (&str, &[String]),
     cwd: &Path,
     variables: &Variables,
     (limit, timeout): (usize, Duration),
-    failed: &'static str,
+    failed: (&'static str, bool),
     (flag, clock): (&Flag, &Clock),
 ) -> Result<Vec<u8>> {
     let mut shell = Command::new("/bin/sh");
