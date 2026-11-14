@@ -13,7 +13,7 @@ use crate::{
 use lh_core::{
     argv::Shell,
     conversation::Role,
-    model::Effort,
+    model::{CacheTtl, Effort},
     policy::Approval,
     record::Switch,
     status::{Phase, Status},
@@ -27,7 +27,7 @@ use std::{
 
 /// The version of what goes over a connection: `Up`, `Down` and all they
 /// hold. Owner and client must agree on it.
-pub const VERSION: u32 = 15;
+pub const VERSION: u32 = 16;
 
 /// What every version reads of a first message, up or down, whatever else
 /// the message holds: a `Hello` only ever gains fields. It is how two of
@@ -378,6 +378,14 @@ pub struct Glance {
     pub usage: UsageTotal,
     /// What the provider counted for the context, until it is made anew.
     pub measured: Option<Usage>,
+    /// When it counted that, on the wall, and what the same prompt costs
+    /// with none of it cached, where the rates say.
+    pub measured_ms: u64,
+    pub cold_usd: Option<f64>,
+    /// How long the provider keeps a prompt it has seen, where the model's
+    /// record says: with the two above, whether the next request finds
+    /// this one, and what it costs if not.
+    pub cache_ttl: Option<CacheTtl>,
 }
 
 impl Glance {
@@ -396,6 +404,7 @@ impl Glance {
             Record::Frame(frame) => {
                 self.model = frame.model.clone();
                 self.effort = frame.effort;
+                self.cache_ttl = frame.cache_ttl;
                 self.measured = None;
             }
 
@@ -448,6 +457,8 @@ impl Glance {
                 let measures = attempt.error.is_none() && !attempt.summary;
                 if measures && attempt.usage.is_some() {
                     self.measured = attempt.usage;
+                    self.measured_ms = attempt.ended_unix_ms;
+                    self.cold_usd = attempt.cold_usd_estimate;
                 }
             }
 
@@ -455,6 +466,7 @@ impl Glance {
                 if let Some(frame) = &edit.frame {
                     self.model = frame.model.clone();
                     self.effort = frame.effort;
+                    self.cache_ttl = frame.cache_ttl;
                 }
                 self.measured = None;
             }

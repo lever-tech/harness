@@ -265,8 +265,7 @@ impl App {
 
     /// Every session to list, as `roster::rows` orders and words them.
     fn listing(&self) -> Vec<Item<Choice>> {
-        let now = self.origin.started_unix_ms.saturating_add(self.now_ms);
-        let rows = roster::rows(&self.briefs, Some(&self.view.session), now);
+        let rows = roster::rows(&self.briefs, Some(&self.view.session), self.wall_ms());
 
         let listed = rows.into_iter().map(|row| {
             let session = Choice::Session(row.id);

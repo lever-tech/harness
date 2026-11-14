@@ -2,6 +2,8 @@
 //! is cut says so, and the border says a part whole or not at all.
 use super::*;
 use crate::common::{call, started};
+use lh_core::{model::CacheTtl, usage::UsageTotal};
+use serde_json::json;
 
 /// The screen at `width` by `height`, a row an entry, without what trails.
 fn rows(app: &mut App, width: u16, height: u16) -> Vec<String> {
@@ -240,6 +242,86 @@ fn the_border_says_a_part_whole_or_not_at_all() {
     assert_eq!(border(&mut app, 31), " y allow · n deny · esc later ─");
     assert_eq!(border(&mut app, 30), "─ root ──── y allow · n deny ─");
     assert_eq!(border(&mut app, 12), "── y allow ─");
+}
+
+#[test]
+fn the_border_says_what_a_person_weighs_before_the_next_prompt() {
+    let mut app = app();
+    let counted = json!({"prompt_tokens": 41_000, "completion_tokens": 200});
+    let usage = UsageTotal {
+        cost_usd: 1.5,
+        priced: true,
+        ..UsageTotal::default()
+    };
+    let glance = Glance {
+        profile: "fake".into(),
+        model: "m".into(),
+        measured: Some(serde_json::from_value(counted).unwrap()),
+        // Counted 17 minutes before this client began.
+        measured_ms: 10 * DAY_MS - 17 * 60_000,
+        cold_usd: Some(0.34),
+        cache_ttl: Some(CacheTtl::OneHour),
+        usage,
+        ..Glance::default()
+    };
+    let head = |glance: &Glance| {
+        event(Event::Head {
+            next: 0,
+            glance: Box::new(glance.clone()),
+            status: None,
+        })
+    };
+
+    app.open();
+    app.handle(head(&glance), 0);
+    app.handle(
+        Occurrence::Resize {
+            width: 50,
+            height: 6,
+        },
+        0,
+    );
+    let border = |app: &mut App, at| app.screen(at).lines[4].text().trim_end().to_owned();
+
+    // How much the context holds, for how long the provider still has it,
+    // what the session has cost: and the minute's end is when it changes.
+    assert_eq!(
+        border(&mut app, 0),
+        "─ root ─────── fake · m · 41k · warm 43m · $1.50 ─"
+    );
+    assert_eq!(app.due(0), Some(60_000));
+
+    let minute = 60_000;
+    assert!(border(&mut app, minute + 1).contains("warm 42m"));
+    assert_eq!(app.due(minute + 1), Some(2 * minute));
+
+    assert!(border(&mut app, 43 * minute - 1).contains("warm 1m"));
+    assert_eq!(
+        border(&mut app, 43 * minute),
+        "─ root ───── fake · m · 41k · cold $0.34 · $1.50 ─"
+    );
+    assert_eq!(app.due(43 * minute), None);
+
+    // With no rates nobody knows the price, and with no lifetime stated
+    // nobody knows whether it is there.
+    let unpriced = Glance {
+        cold_usd: None,
+        ..glance.clone()
+    };
+    app.handle(head(&unpriced), 43 * minute);
+    assert!(border(&mut app, 43 * minute).contains("41k · cold · $1.50"));
+
+    let unstated = Glance {
+        cache_ttl: None,
+        ..glance.clone()
+    };
+    app.handle(head(&unstated), 0);
+    assert!(border(&mut app, 0).ends_with("fake · m · 41k · $1.50 ─"));
+
+    // A turn at work keeps the context there: nothing is said of it.
+    app.handle(head(&glance), 0);
+    status(&mut app, Phase::Thinking, None);
+    assert!(border(&mut app, 0).ends_with("fake · m · 41k · $1.50 ─"));
 }
 
 #[test]

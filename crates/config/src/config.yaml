@@ -36,11 +36,14 @@ models:
     provider: providers/openrouter
     id: anthropic/claude-opus-5.5
     extra_body: {cache_control: {type: ephemeral, ttl: 1h}}
+    cache_ttl: 1h
     cost: *claude_cost
   chatgpt:
     provider: providers/chatgpt
     # Run lh auth login, then replace MODEL with the provider's model id.
     id: MODEL
+    # How long the provider keeps a prompt: it says when a session is cold.
+    cache_ttl: 1h
     media: [image/png, image/jpeg, image/webp, image/gif, application/pdf]
 profiles:
   claude: {model: models/claude}

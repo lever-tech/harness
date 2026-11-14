@@ -5,8 +5,12 @@ use crate::{
     command::{Action, Focus, Way},
     page::{self, Zoom},
 };
-use lh_core::model::Effort;
-use lh_front::{Line, line::Style, width::columns};
+use lh_core::{model::Effort, usage::dollars};
+use lh_front::{
+    Line,
+    line::{Style, tokens},
+    width::columns,
+};
 
 impl App {
     /// What stands on the border. What the next key does comes before
@@ -66,7 +70,9 @@ impl App {
     }
 
     /// What the session runs on, and how the history is shown when that
-    /// is not the usual way: it is why it looks as it does.
+    /// is not the usual way: it is why it looks as it does. Then what a
+    /// person weighs before the next prompt: how much the context holds,
+    /// whether the provider still has it, and what the session has cost.
     fn runs(&self) -> Vec<String> {
         let glance = &self.view.mirror.glance;
 
@@ -85,7 +91,57 @@ impl App {
 
         let runs = [glance.profile.clone(), glance.model.clone()];
 
-        zoom.into_iter().chain(runs).chain(effort).collect()
+        let counted = |usage: lh_core::usage::Usage| {
+            tokens(usage.prompt_tokens.saturating_add(usage.completion_tokens))
+        };
+        let context = glance.measured.map(counted);
+        let weighed = [context, self.cache(), glance.usage.cost()];
+
+        let runs = zoom.into_iter().chain(runs).chain(effort);
+
+        runs.chain(weighed.into_iter().flatten()).collect()
+    }
+
+    /// For how long the provider still has the context, to the minute, or
+    /// that it has let go and what the next request costs for it.
+    fn cache(&self) -> Option<String> {
+        let held = self.held_ms()?;
+
+        if held > 0 {
+            return Some(format!("warm {}m", held.div_ceil(60_000)));
+        }
+
+        Some(match self.view.mirror.glance.cold_usd {
+            Some(cost) => format!("cold {}", dollars(cost)),
+            None => "cold".into(),
+        })
+    }
+
+    /// For how long the provider still has the context: nothing once it
+    /// has let go. `None` where nothing says: the model's record states no
+    /// lifetime, no request was counted, or a turn is at work, whose
+    /// requests keep the context there.
+    fn held_ms(&self) -> Option<u64> {
+        let view = &self.view;
+        let glance = &view.mirror.glance;
+
+        let counted = glance.measured.is_some() && glance.measured_ms > 0;
+        if !counted || view.mirror.status.is_some() {
+            return None;
+        }
+
+        let lifetime = glance.cache_ttl?.millis();
+        let age = self.wall_ms().saturating_sub(glance.measured_ms);
+
+        Some(lifetime.saturating_sub(age))
+    }
+
+    /// When the border next changes with nothing happening: when a minute
+    /// of what the provider still holds is over.
+    pub(super) fn border_due(&self, now_ms: u64) -> Option<u64> {
+        let held = self.held_ms().filter(|held| *held > 0)?;
+
+        Some(now_ms.saturating_add((held - 1) % 60_000 + 1))
     }
 }
 

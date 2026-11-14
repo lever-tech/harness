@@ -305,6 +305,7 @@ pub fn exchange(result: Result<ModelResult, Error>, status: u16) -> Exchange {
         answer_ms: None,
         request_id: None,
         cost_usd_estimate: None,
+        cold_usd_estimate: None,
         sent: Sent {
             body_sha256: "0123456789abcdef".into(),
             prefix: None,

@@ -26,6 +26,52 @@ use std::{
 /// The tag of the one request made before the view makes its own.
 const CREATE: u64 = 0;
 
+/// The time a person lived through since a client began. A machine that
+/// sleeps does not count the time, and its wall does: what the wall has
+/// more than the count, by enough to be a sleep and not a correction, is
+/// added. So an age shown is true after a night with the lid closed, and
+/// the time never goes back, whatever the wall is set to.
+struct Lived {
+    started: std::time::Instant,
+    /// The count and the wall when last read.
+    read: (u64, u64),
+    slept: u64,
+}
+
+/// The least the wall runs ahead of the count for it to be a sleep.
+const SLEEP_MS: u64 = 2000;
+
+impl Lived {
+    fn begin(clock: &Clock) -> Self {
+        Self {
+            started: clock.now(),
+            read: (0, clock.wall_ms()),
+            slept: 0,
+        }
+    }
+
+    /// The milliseconds since it began.
+    fn millis(&mut self, clock: &Clock) -> u64 {
+        let counted = u64::try_from(clock.since(self.started).as_millis()).unwrap_or(u64::MAX);
+        let read = (counted, clock.wall_ms());
+
+        self.slept = self.slept.saturating_add(slept(self.read, read));
+        self.read = read;
+
+        counted.saturating_add(self.slept)
+    }
+}
+
+/// What the machine slept between two reads of the count and the wall.
+fn slept((counted, wall): (u64, u64), (counted_now, wall_now): (u64, u64)) -> u64 {
+    let counted = counted_now.saturating_sub(counted);
+    let passed = wall_now.saturating_sub(wall);
+
+    Some(passed.saturating_sub(counted))
+        .filter(|ahead| *ahead >= SLEEP_MS)
+        .unwrap_or(0)
+}
+
 pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u8> {
     if invocation.has("session") && invocation.has("auto") {
         // It is what a session is made with, and this one is made.
@@ -124,7 +170,7 @@ fn open(
     };
     // The view's clock: only differences of it are ever shown.
     let clock = Clock::from_env();
-    let started = clock.now();
+    let mut lived = Lived::begin(&clock);
 
     // A session the person makes from here starts as this one did.
     let origin = Origin {
@@ -136,7 +182,7 @@ fn open(
     let client: String = connection.identity().into();
     let mut app = App::new(session, client.clone(), origin, env, width, height)
         .map_err(|fault| Error::new("Keymap").with(Fact::Reason(format!("{fault:?}"))))?;
-    let now = || u64::try_from(clock.since(started).as_millis()).unwrap_or(u64::MAX);
+    let mut now = || lived.millis(&clock);
 
     let mut connection = Some(connection);
     let mut intents = VecDeque::from(app.open());
@@ -213,7 +259,8 @@ fn open(
         let deadline = app
             .due(at)
             .filter(|_| clock.runs())
-            .and_then(|due| started.checked_add(Duration::from_millis(due)));
+            .map(|due| Duration::from_millis(due.saturating_sub(at)))
+            .and_then(|wait| clock.now().checked_add(wait));
         let wake = connection.as_ref().map(Connection::wake_fd);
 
         let inputs = terminal.wait(wake, deadline)?;
@@ -337,5 +384,25 @@ fn utc_offset() -> i32 {
             return 0;
         }
         i32::try_from(local.tm_gmtoff).unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::slept;
+
+    #[test]
+    fn a_sleep_is_what_the_wall_has_more_than_the_count() {
+        const NIGHT: u64 = 8 * 3_600_000;
+
+        // Awake, both run alike, and a wall put right is no sleep.
+        assert_eq!(slept((0, 1000), (500, 1500)), 0);
+        assert_eq!(slept((0, 1000), (500, 3499)), 0);
+
+        // Asleep, the count stood.
+        assert_eq!(slept((500, 1500), (600, NIGHT + 1600)), NIGHT);
+
+        // A wall set back takes nothing away.
+        assert_eq!(slept((500, 9000), (600, 100)), 0);
     }
 }

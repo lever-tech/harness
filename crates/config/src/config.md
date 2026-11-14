@@ -113,6 +113,18 @@ The input and output rates are required and the two cache rates optional.
 `above` prices a request whose prompt is longer than its `tokens` at its own
 rates, whole: no rate is taken from the base then.
 
+A provider keeps a prompt it has seen for a while, and a request that finds
+it there costs a fraction (measured: a twentieth to a tenth). No provider
+says whether it still has one. A model's `cache_ttl` is how long it keeps
+one after it last saw it: Claude is asked for it, and of any other it is
+your word. With it, the border of the draft says for how long the provider
+still has the session's context (`warm 43m`), and then that it has let go
+and what the next request costs for it (`cold $0.34`, with rates): before a
+long session's next prompt you see whether to go on, to `/compact` first
+(with `compaction.summary_model`, by a cheaper model) or to begin anew.
+Measured in November 2026: the ChatGPT endpoint still had a prompt after an
+hour, and not always after an hour and a half.
+
 ## Shells
 
 ```yaml

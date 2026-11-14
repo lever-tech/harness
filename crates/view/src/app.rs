@@ -355,6 +355,7 @@ impl App {
     /// The screen at `now_ms`.
     pub fn screen(&mut self, now_ms: u64) -> Screen {
         self.expire(now_ms);
+        self.now_ms = now_ms;
 
         let session = &self.view.session;
         let waiting = self
@@ -470,7 +471,13 @@ impl App {
             .chain(self.notice_until)
             .chain(self.again)
             .chain(self.regarded_at())
+            .chain(self.border_due(now_ms))
             .min()
+    }
+
+    /// The time on the wall, as far as this client has counted it.
+    fn wall_ms(&self) -> u64 {
+        self.origin.started_unix_ms.saturating_add(self.now_ms)
     }
 
     /// Replaces feedback; `handle` gives it the occurrence's deadline.
