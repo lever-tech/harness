@@ -295,14 +295,17 @@ fn help_lists_every_key_by_where_it_is_one() {
 
     let all = text(&mut app);
     assert!(all.starts_with("─ keys ─"));
-    assert!(all.contains("send the draft") && all.contains("in the draft"));
+
+    let first = all.lines().nth(2).unwrap();
+    assert!(first.starts_with("enter  ") && first.contains("  send the draft  "));
+    assert!(first.ends_with("  in the draft"));
 
     kind(&mut app, "question deny");
     let left = text(&mut app);
     let left: Vec<&str> = left.lines().skip(2).filter(|row| !row.is_empty()).collect();
     assert_eq!(left.len(), 2);
-    assert!(left[0].starts_with("deny") && left[0].ends_with('n'));
-    assert!(left[1].ends_with('e'));
+    assert!(left[0].starts_with("n  deny") && left[0].ends_with("at a question"));
+    assert!(left[1].starts_with("e  deny"));
 
     // What is chosen there runs, when it can: nothing is asked now.
     assert!(enter(&mut app).is_empty());
@@ -411,7 +414,7 @@ fn the_shell_is_changed_in_the_draft_a_word_a_line_and_sent_as_the_shell() {
     assert_eq!(draft, ["-c", "sh", "/work", "-C", "env", "/shell"]);
 
     // The border says what sending this draft does.
-    assert!(screen.contains(" the shell, a word a line · enter sets it ─"));
+    assert!(screen.contains(" enter sets the shell · a word a line ─"));
 
     // The caret is at its end: the last word is the nearest to change.
     press(&mut app, Key::new(Code::Backspace));

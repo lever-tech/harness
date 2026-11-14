@@ -15,4 +15,3 @@ mod menu;
 mod outline;
 mod page;
 mod paint;
-mod repaint;

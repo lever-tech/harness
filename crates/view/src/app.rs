@@ -4,6 +4,7 @@
 //! It never decides what a key means, what is asked of the owner, or when a
 //! question may be answered: a terminal and a page cannot differ in that.
 mod along;
+mod border;
 mod connection;
 mod copying;
 mod keys;
@@ -14,13 +15,16 @@ mod sessions;
 mod view;
 
 use crate::{
-    command::{Action, COMMANDS, Focus, Way},
+    command::{Action, COMMANDS, Focus},
     composer_paint,
     keys::{Fault, Keymap, Pending},
     outline::{Glyph, Shape},
     page::{
         self, Zoom,
-        lines::{Env, Lines, live::Live},
+        lines::{
+            Env, Lines,
+            live::{self, Fact, Live, Weight},
+        },
     },
     paint, roster,
 };
@@ -383,12 +387,18 @@ impl App {
         let draft = composer_paint::paint(&laid, self.width, rows, &left, &right);
 
         // What is always in sight, between the history and the draft.
-        let mut facts = Live::new(&self.view.mirror, self.view.status_ms).lines(now_ms, width);
+        let mut facts = Live::new(&self.view.mirror, self.view.status_ms).facts(now_ms, width);
         facts.extend(self.standing(width));
         if let Some(notice) = self.notice.as_ref().or(self.lost.as_ref()) {
-            facts.push(Line::new(Style::Notice, notice).clip(width));
+            let lines = Line::new(Style::Notice, notice).wrap(width);
+
+            facts.push(Fact::new(Weight::Told, lines));
         }
-        facts.truncate(height / 3);
+
+        // What must be read takes rows from the history, up to half the
+        // screen. The rest keeps to a third.
+        let above = height.saturating_sub(draft.lines.len());
+        let facts = live::fit(facts, width, above.min(height / 2), height / 3);
 
         let history = height.saturating_sub(facts.len() + draft.lines.len());
         self.view.rows = history;
@@ -659,82 +669,6 @@ impl App {
         self.files(false, intents);
     }
 
-    /// What stands on the draft's border: the session at the left; at the
-    /// right its model, or the keys that answer a question.
-    fn badges(&self, waiting: usize) -> (Line, Line) {
-        let glance = &self.view.mirror.glance;
-        let left = self.place(waiting);
-
-        let right = match self.focus() {
-            Focus::Question => {
-                let answers = [
-                    (Action::Allow, "allow"),
-                    (Action::Deny, "deny"),
-                    (Action::Later, "later"),
-                ];
-                let keys: Vec<String> = answers
-                    .iter()
-                    .filter_map(|(action, word)| {
-                        let key = self.chord(*action, Focus::Question)?;
-
-                        Some(format!("{key} {word}"))
-                    })
-                    .collect();
-
-                Line::new(Style::Ask, &format!(" {} ", keys.join(" · ")))
-                    .and(Style::Chrome, "─".into())
-            }
-
-            // A question put off: how to come back to it.
-            _ if self.view.question().is_some() => {
-                match self.chord(Action::Waiting(Way::On), self.view.base) {
-                    Some(key) => Line::new(Style::Ask, &format!(" {key} answer "))
-                        .and(Style::Chrome, "─".into()),
-                    None => Line(Vec::new()),
-                }
-            }
-
-            // A draft that is the shell: what sending it does, also when
-            // its first line is out of sight.
-            _ if keys::launcher(self.view.composer.text()).is_some() => {
-                let send = self.chord(Action::Send, Focus::Composer);
-                let send = send.unwrap_or_default();
-                let badge = format!(" the shell, a word a line · {send} sets it ");
-
-                Line::new(Style::Ask, &badge).and(Style::Chrome, "─".into())
-            }
-
-            // A draft that names files: they go with it.
-            _ if !self.mentioned(self.view.composer.text()).is_empty() => {
-                let files = self.mentioned(self.view.composer.text()).len();
-                let badge = format!(" sends {} along ", page::count(files, "file"));
-
-                Line::new(Style::Ask, &badge).and(Style::Chrome, "─".into())
-            }
-
-            _ if glance.model.is_empty() => Line(Vec::new()),
-            _ => {
-                // The effort, when the person or the profile chose one.
-                let effort = glance.effort.filter(|effort| *effort != Effort::Default);
-                let effort = effort.map(|effort| format!(" · {}", effort.label()));
-                let effort = effort.unwrap_or_default();
-
-                // A zoom that hides or opens more than usual is said: it
-                // is why the history looks as it does.
-                let zoom = match self.zoom {
-                    Zoom::Steps => String::new(),
-                    zoom => format!("{} · ", zoom.name()),
-                };
-
-                let badge = format!(" {zoom}{} · {}{effort} ", glance.profile, glance.model);
-
-                Line::new(Style::Muted, &badge).and(Style::Chrome, "─".into())
-            }
-        };
-
-        (left, right)
-    }
-
     /// The first key that does `action` from `focus`, as a person reads it.
     pub(super) fn chord(&self, action: Action, focus: Focus) -> Option<String> {
         let command = COMMANDS.iter().find(|command| command.action == action)?;
@@ -743,7 +677,7 @@ impl App {
     }
 
     /// How the sessions beneath this one stand, in one line.
-    fn standing(&self, width: usize) -> Option<Line> {
+    fn standing(&self, width: usize) -> Option<Fact> {
         let beneath = format!("{}/", self.view.session);
 
         let each: Vec<String> = (self.briefs.values())
@@ -755,6 +689,8 @@ impl App {
             return None;
         }
 
-        Some(Line::new(Style::Muted, &format!("agents: {}", each.join(" · "))).clip(width))
+        let line = Line::new(Style::Muted, &format!("agents: {}", each.join(" · ")));
+
+        Some(Fact::new(Weight::Aside, vec![line.clip(width)]))
     }
 }

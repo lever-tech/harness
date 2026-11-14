@@ -29,6 +29,13 @@ fn status(phase: Phase) -> Status {
     }
 }
 
+/// Every fact whole, in the order shown.
+fn lines(live: &Live, now_ms: u64, width: usize) -> Vec<Line> {
+    let facts = live.facts(now_ms, width);
+
+    facts.into_iter().flat_map(|fact| fact.lines).collect()
+}
+
 /// Compare a complete rendered surface, retaining its wrapping boundaries.
 fn text(lines: Vec<Line>) -> String {
     lines.iter().map(Line::text).collect::<Vec<_>>().join("\n")
@@ -98,8 +105,8 @@ fn phases_at_two_widths() {
         mirror.apply(Event::Status(Some(owner)));
         let live = Live::new(&mirror, 1000);
 
-        assert_eq!(text(live.lines(2000, 40)), wide, "{phase:?}, 40");
-        assert_eq!(text(live.lines(2000, 12)), narrow, "{phase:?}, 12");
+        assert_eq!(text(lines(&live, 2000, 40)), wide, "{phase:?}, 40");
+        assert_eq!(text(lines(&live, 2000, 12)), narrow, "{phase:?}, 12");
     }
 }
 
@@ -119,20 +126,20 @@ fn faults_and_questions() {
     let live = Live::new(&mirror, 1000);
 
     assert_eq!(
-        text(live.lines(2000, 40)),
-        "fault · DiskFull: cannot write\napproval required · rm report\noutside workspace\napproval 5s · turn 18s"
+        text(lines(&live, 2000, 40)),
+        "fault · DiskFull: cannot write\nallow? rm report\noutside workspace\napproval 5s · turn 18s"
     );
-    let narrow = live.lines(2000, 12);
+    let narrow = lines(&live, 2000, 12);
     assert_eq!(
         text(narrow.clone()),
-        "fault ·\nDiskFull:\ncannot write\napproval\nrequired ·\nrm report\noutside\nworkspace\napproval 5s\n· turn 18s"
+        "fault ·\nDiskFull:\ncannot write\nallow? rm\nreport\noutside\nworkspace\napproval 5s\n· turn 18s"
     );
     assert_eq!(narrow[0].0[0].0, Style::Fault);
 
     mirror.status = None;
     let live = Live::new(&mirror, 2000);
-    assert!(text(live.lines(2000, 40)).contains("approval required · call-1"));
-    assert!(text(live.lines(2000, 40)).contains("DiskFull"));
+    assert!(text(lines(&live, 2000, 40)).contains("allow? call-1"));
+    assert!(text(lines(&live, 2000, 40)).contains("DiskFull"));
 }
 
 /// Working phases animate; queued and approval phases are still between timer boundaries.
@@ -142,8 +149,8 @@ fn animation_and_still_phases() {
         let mut mirror = mirror(Vec::new());
         mirror.status = Some(status(phase));
         let live = Live::new(&mirror, 1000);
-        let before = text(live.lines(1000, 80));
-        let after = text(live.lines(1100, 80));
+        let before = text(lines(&live, 1000, 80));
+        let after = text(lines(&live, 1100, 80));
 
         if phase == Phase::Requested {
             assert_ne!(before, after);
@@ -166,11 +173,11 @@ fn due_is_the_next_change() {
         mirror.status = Some(owner);
 
         let live = Live::new(&mirror, 1000);
-        let now = text(live.lines(1030, 80));
+        let now = text(lines(&live, 1030, 80));
         let due = live.due(1030).unwrap();
 
-        assert_eq!(now, text(live.lines(due - 1, 80)), "{phase:?}");
-        assert_ne!(now, text(live.lines(due, 80)), "{phase:?}");
+        assert_eq!(now, text(lines(&live, due - 1, 80)), "{phase:?}");
+        assert_ne!(now, text(lines(&live, due, 80)), "{phase:?}");
     }
 }
 
@@ -186,20 +193,19 @@ fn timer_boundaries() {
     mirror.status = Some(owner.clone());
     let live = Live::new(&mirror, 1000);
 
-    assert!(text(live.lines(999, 80)).contains("retry 2 in 3s"));
-    assert!(text(live.lines(1001, 80)).contains("retry 2 in 2s"));
-    assert!(text(live.lines(9000, 80)).contains("retry 2 in 0s"));
-    assert!(text(live.lines(u64::MAX, 80)).contains("retry 2 in 0s"));
+    assert!(text(lines(&live, 999, 80)).contains("retry 2 in 3s"));
+    assert!(text(lines(&live, 1001, 80)).contains("retry 2 in 2s"));
+    assert!(text(lines(&live, 9000, 80)).contains("retry 2 in 0s"));
+    assert!(text(lines(&live, u64::MAX, 80)).contains("retry 2 in 0s"));
 
     owner.phase_elapsed_ms = u64::MAX;
     owner.turn_elapsed_ms = u64::MAX;
     mirror.status = Some(owner);
     let saturated = Live::new(&mirror, 0);
-    assert!(text(saturated.lines(u64::MAX, 80)).contains("307445734561825m51s"));
+    assert!(text(lines(&saturated, u64::MAX, 80)).contains("307445734561825m51s"));
     for width in [40, 12, 1, 0] {
         assert!(
-            saturated
-                .lines(u64::MAX, width)
+            lines(&saturated, u64::MAX, width)
                 .iter()
                 .all(|line| columns(&line.text()) <= width)
         );
@@ -211,21 +217,21 @@ fn timer_boundaries() {
 fn owner_updates_and_call_label() {
     let mut mirror = mirror(Vec::new());
     let first = Live::new(&mirror, 1000);
-    assert!(first.lines(9999, 40).is_empty());
+    assert!(lines(&first, 9999, 40).is_empty());
 
     let mut owner = status(Phase::Tool);
     owner.call = Some("echo 世界".into());
     mirror.status = Some(owner);
     let tool = Live::new(&mirror, 1000);
     assert_eq!(
-        text(tool.lines(2000, 40)),
+        text(lines(&tool, 2000, 40)),
         "⠹ tool 5s · turn 18s\necho 世界"
     );
 
     mirror.status = Some(status(Phase::Thinking));
     let thinking = Live::new(&mirror, 2000);
-    assert_eq!(text(thinking.lines(2000, 40)), "⠋ thinking 4s · turn 17s");
-    assert!(text(tool.lines(2000, 40)).contains("echo 世界"));
+    assert_eq!(text(lines(&thinking, 2000, 40)), "⠋ thinking 4s · turn 17s");
+    assert!(text(lines(&tool, 2000, 40)).contains("echo 世界"));
 }
 
 /// The full local end datetime is durable footer detail, including pre-epoch offsets.

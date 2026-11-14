@@ -86,7 +86,8 @@ impl App {
         listed("commands", items.collect())
     }
 
-    /// Every key, by where it is one.
+    /// Every key, by where it is one. The keys come first: they are what
+    /// is looked for, and what a narrow screen must not cut.
     pub(super) fn help(&self) -> Stage {
         let places = [
             (Focus::Composer, "in the draft"),
@@ -102,7 +103,12 @@ impl App {
 
                 if !keys.is_empty() {
                     let keys = keys.join(" · ");
-                    items.push(item(command.about, place, keys, Choice::Run(command)));
+                    items.push(item(
+                        &keys,
+                        command.about,
+                        place.into(),
+                        Choice::Run(command),
+                    ));
                 }
             }
         }

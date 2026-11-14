@@ -4,6 +4,64 @@ use lh_core::status::{Phase, Status};
 use lh_front::{Line, line::Style};
 use lh_session::protocol::{Mirror, Question};
 
+/// How much a fact matters where the rows are few: the first keeps its
+/// rows the longest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Weight {
+    /// What waits on the person's answer.
+    Asked,
+    /// What the client says of what they just did.
+    Told,
+    /// What went wrong.
+    Wrong,
+    /// What is good to know and can be done without.
+    Aside,
+}
+
+/// One thing kept in sight between the history and the draft.
+pub struct Fact {
+    pub weight: Weight,
+    pub lines: Vec<Line>,
+}
+
+impl Fact {
+    pub fn new(weight: Weight, lines: Vec<Line>) -> Self {
+        Self { weight, lines }
+    }
+}
+
+/// The facts in the rows they may have, in the order given. What must be
+/// read takes up to `most` rows, the heaviest first; an aside only what is
+/// then left of `calm`. A fact that loses rows ends in a mark.
+pub fn fit(mut facts: Vec<Fact>, width: usize, most: usize, calm: usize) -> Vec<Line> {
+    let mut order: Vec<usize> = (0..facts.len()).collect();
+    order.sort_by_key(|at| facts[*at].weight);
+
+    let mut used = 0;
+
+    for at in order {
+        let fact = &mut facts[at];
+        let most = match fact.weight {
+            Weight::Aside => calm.min(most),
+            _ => most,
+        };
+        let room = most.saturating_sub(used);
+
+        if fact.lines.len() > room {
+            fact.lines.truncate(room);
+
+            if let Some(last) = fact.lines.pop() {
+                let cut = last.clip(width.saturating_sub(1));
+
+                fact.lines.push(cut.and(Style::Muted, "…".into()));
+            }
+        }
+        used += fact.lines.len();
+    }
+
+    facts.into_iter().flat_map(|fact| fact.lines).collect()
+}
+
 /// An owner's live facts anchored to the client's monotonic observation time.
 /// Replace this snapshot on owner updates, not on each timer repaint.
 pub struct Live {
@@ -24,37 +82,43 @@ impl Live {
         }
     }
 
-    /// Render uncollapsed faults, consent and status using a supplied monotonic time.
-    pub fn lines(&self, now_ms: u64, width: usize) -> Vec<Line> {
-        let mut lines = Vec::new();
+    /// The fault, the question and the status at `now_ms`, each whole, in
+    /// the order they are shown.
+    pub fn facts(&self, now_ms: u64, width: usize) -> Vec<Fact> {
+        let mut facts = Vec::new();
+        let mut fact = |weight, text: &str, style| {
+            facts.push(Fact::new(weight, format::text(text, style, width)));
+        };
+
         if let Some(fault) = &self.fault {
-            lines.extend(format::text(
-                &format!("fault · {fault}"),
-                Style::Fault,
-                width,
-            ));
+            fact(Weight::Wrong, &format!("fault · {fault}"), Style::Fault);
         }
+
         if let Some(question) = &self.question {
-            let label = self
-                .status
-                .as_ref()
-                .and_then(|status| status.call.as_deref());
+            let label = self.status.as_ref();
+            let label = label.and_then(|status| status.call.as_deref());
             let label = label.unwrap_or(&question.call);
-            let head = format!("approval required · {label}");
-            lines.extend(format::text(&head, Style::Ask, width));
-            lines.extend(format::text(&question.why, Style::Muted, width));
+
+            fact(Weight::Asked, &format!("allow? {label}"), Style::Ask);
+            fact(Weight::Aside, &question.why, Style::Muted);
         }
+
         if let Some(status) = &self.status {
             let delta = now_ms.saturating_sub(self.at_ms);
-            lines.extend(status_lines(status, delta, width));
+
+            facts.push(Fact::new(Weight::Aside, status_lines(status, delta, width)));
+
             if self.question.is_none()
                 && let Some(call) = &status.call
             {
-                lines.extend(format::text(call, Style::Muted, width));
+                facts.push(Fact::new(
+                    Weight::Aside,
+                    format::text(call, Style::Muted, width),
+                ));
             }
         }
 
-        lines
+        facts
     }
 
     /// When these lines next change with nothing happening: the clock in
