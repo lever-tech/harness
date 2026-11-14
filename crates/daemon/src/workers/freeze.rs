@@ -2,6 +2,7 @@
 use super::{Job, Settings};
 use crate::actor::Handle;
 use lh_core::{
+    conversation::{listed, mounted},
     error::{Error, Fact, Result},
     grant::Grant,
     value::{Kind, Ref, VALUE_LIMIT},
@@ -63,17 +64,22 @@ fn snapshot(settings: &Settings, sources: Vec<Outside>, grant: &Grant) -> Result
     let dir = Directory::open(&settings.directory)?;
     let objects = Objects::open(&settings.directory)?;
 
+    let text = |text: String| objects.put(text.as_bytes(), VALUE_LIMIT, Kind::Bytes);
+
     sources
         .into_iter()
         .map(|source| {
             let (name, input) = match source {
+                Outside::Listing(list) => return text(list),
+
                 Outside::Attachment(name) => {
                     let input = dir.file(&name, Open::Read);
                     (name, input)
                 }
+
                 Outside::Mounted(name) => {
-                    let (mount_name, path) =
-                        lh_core::conversation::mounted(&name).ok_or(Error::new("UnknownMount"))?;
+                    let found = mounted(&name).or_else(|| listed(&name));
+                    let (mount_name, path) = found.ok_or(Error::new("UnknownMount"))?;
                     let root = settings
                         .config
                         .profile
@@ -84,17 +90,27 @@ fn snapshot(settings: &Settings, sources: Vec<Outside>, grant: &Grant) -> Result
                             Error::new("UnknownMount")
                                 .with(Fact::Reason(format!("no mount is named {mount_name:?}")))
                         })?;
+
+                    // A directory is read as the list of what is in it.
+                    match file::listing(&root.dir, path.as_ref()) {
+                        Ok(Some(list)) => return text(list),
+                        Ok(None) => {}
+                        Err(error) => return Err(unreadable(&name, error)),
+                    }
+
                     let input = file::within(&root.dir, path.as_ref());
                     (name, input)
                 }
             };
 
-            let unreadable =
-                |error: Error| error.with(Fact::Reason(format!("load {name:?} cannot be read")));
-            let input = input.map_err(unreadable)?;
-            objects
-                .snapshot(input, VALUE_LIMIT, Kind::Bytes)
-                .map_err(unreadable)
+            let input = input.map_err(|error| unreadable(&name, error))?;
+            let frozen = objects.snapshot(input, VALUE_LIMIT, Kind::Bytes);
+
+            frozen.map_err(|error| unreadable(&name, error))
         })
         .collect()
+}
+
+fn unreadable(name: &str, error: Error) -> Error {
+    error.with(Fact::Reason(format!("load {name:?} cannot be read")))
 }

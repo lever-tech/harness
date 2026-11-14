@@ -11,7 +11,7 @@ use crate::{
 };
 use lh_core::{
     error::{Error, Result},
-    value::{Id, Kind, Ref},
+    value::{Id, Kind, Lines, Ref},
 };
 use std::{
     fs::File,
@@ -64,6 +64,7 @@ impl Objects {
             bytes: 0,
             limit,
             clipped: false,
+            lines: Lines::default(),
         })
     }
 
@@ -159,6 +160,7 @@ pub struct Writer<'a> {
     bytes: u64,
     limit: u64,
     clipped: bool,
+    lines: Lines,
 }
 
 impl Writer<'_> {
@@ -192,12 +194,15 @@ impl Writer<'_> {
         self.objects.dir.rename(&self.name, id.as_str())?;
         self.objects.dir.sync()?;
 
+        let partial = partial || self.clipped;
+
         Ok(Ref {
             id,
             kind,
             bytes: self.bytes,
             media,
-            partial: partial || self.clipped,
+            partial,
+            lines: self.lines.count(partial),
         })
     }
 }
@@ -217,6 +222,7 @@ impl Write for Writer<'_> {
         file.write_all(&bytes[..keep])?;
 
         self.hash.update(&bytes[..keep]);
+        self.lines.take(&bytes[..keep]);
         self.bytes += keep as u64;
 
         Ok(bytes.len())
@@ -334,6 +340,27 @@ mod tests {
 
         assert!(value.partial);
         assert_eq!(value.media.as_deref(), Some("text/plain"));
+    }
+
+    #[test]
+    fn a_reference_counts_the_lines_of_text_and_of_nothing_else() {
+        let session = lh_testkit::tempdir();
+        let objects = Objects::open(session.path()).unwrap();
+        let lines = |bytes: &[u8]| objects.put(bytes, 64, Kind::Bytes).unwrap().lines;
+
+        assert_eq!(lines(b""), Some(0));
+        assert_eq!(lines(b"one\ntwo\nopen"), Some(2));
+        assert_eq!(lines(b"\x89PNG\n\xff\n"), None);
+
+        // Text cut inside a character is text still, the cut being known.
+        let mut cut = objects.writer(3).unwrap();
+        cut.write_all("a\n\u{436}\u{434}\n".as_bytes()).unwrap();
+        let cut = cut.finish(Kind::Bytes, None, false).unwrap();
+
+        assert_eq!((cut.bytes, cut.partial, cut.lines), (3, true, Some(1)));
+
+        // Whole bytes that end inside one are not.
+        assert_eq!(lines(&"\u{436}".as_bytes()[..1]), None);
     }
 
     #[test]

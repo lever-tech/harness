@@ -163,6 +163,7 @@ fn named_outputs_feed_later_calls_and_outlive_the_run() {
         shell(5, "number", json!({"command":"cat","load":"0"})),
         shell(6, "digits", json!({"command":"true","store":"12"})),
         shell(7, "kept", json!({"command":"printf kept","store":"kept"})),
+        shell(8, "listed", json!({"load":"/"})),
     ]);
     let second = json!([shell(0, "resumed", json!({"command":"cat","load":"kept"}))]);
     let replies = [Some(first), None, Some(second), None];
@@ -181,7 +182,7 @@ fn named_outputs_feed_later_calls_and_outlive_the_run() {
     assert_eq!(result(1, "read"), "exit 0\n\nb\na\n");
     assert_eq!(
         result(1, "missing"),
-        r#"not run: nothing is named "nope": load takes a stored name, the number of a call that produced a value, an attachment's name, or MOUNT/PATH"#
+        r#"not run: nothing is named "nope": load takes a stored name, the number of a call that produced a value, an attachment's name, or MOUNT/PATH; / lists them"#
     );
     assert!(result(1, "invalid").starts_with("not run: timeout"));
     assert_eq!(
@@ -194,6 +195,20 @@ fn named_outputs_feed_later_calls_and_outlive_the_run() {
         r#"not run: store must not be only digits: numbers already name outputs, not "12""#
     );
     assert_eq!(result(3, "resumed"), "exit 0\n\nkept");
+
+    // Everything a load can name, as it was when the list was asked for.
+    let listed = [
+        r#"0  4 bytes, 2 lines  shell {"command":"sh -c 'echo b; echo a'","store":"list"}"#,
+        r#"1  4 bytes, 2 lines  shell {"command":"cat","load":"list"}"#,
+        r#"5  4 bytes, 2 lines  shell {"command":"cat","load":"0"}"#,
+        r#"7  4 bytes, 0 lines  shell {"command":"printf kept","store":"kept"}"#,
+        "kept  4 bytes, 0 lines",
+        "list  4 bytes, 2 lines",
+    ];
+    assert_eq!(
+        result(1, "listed"),
+        format!("exit 0\n\n{}\n", listed.join("\n"))
+    );
 }
 #[test]
 fn a_rule_sees_stdin_as_a_redirect() {
@@ -260,6 +275,14 @@ fn load_reads_mounted_files_and_mcp_takes_its_arguments_from_one() {
         mcp(5, "mounted", echo("skills/args.json")),
         mcp(6, "text", echo("skills/greet/SKILL.md")),
         mcp(7, "big", echo("skills/big.json")),
+        tool_call(8, "mount", "shell", json!({"load":"skills/"})),
+        tool_call(9, "directory", "shell", json!({"load":"skills/greet"})),
+        tool_call(
+            10,
+            "counted",
+            "shell",
+            json!({"command":"grep -v ^[0-9]","load":"/"})
+        ),
     ]);
     let peer = Peer::start(vec![response(&chat(Some(calls))), response(&chat(None))]);
     // A rule sees what a call loads by name, never its contents.
@@ -279,6 +302,18 @@ fn load_reads_mounted_files_and_mcp_takes_its_arguments_from_one() {
     );
     let result = |id| tool_result(&requests[1], id);
     assert_eq!(result("skill"), format!("exit 0\n\n{skill}"));
+
+    // A directory loads as the list of what is in it, and the root as the
+    // list of everything: values like any other.
+    assert_eq!(
+        result("mount"),
+        "exit 0\n\nargs.json  22 bytes\nbig.json  16777217 bytes\ngreet/\n"
+    );
+    assert_eq!(result("directory"), "exit 0\n\nSKILL.md  46 bytes\n");
+    assert_eq!(
+        result("counted"),
+        "exit 0\n\nargs  17 bytes, 0 lines\nskills/\n"
+    );
     assert_eq!(
         result("unmounted"),
         r#"not run: nothing is mounted as "other" here; the mounts are skills"#

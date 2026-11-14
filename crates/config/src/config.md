@@ -290,7 +290,11 @@ named in the first shell's description or reachable by the model.
 files and directories, none `.` or `..`, at most 1024 bytes in all. Links
 are followed while they stay in the mount, whose own directory may be a
 link: a mount shows what is in it, never what a file in it points at
-elsewhere. Directories cannot be loaded. On a shell, `load` without
+elsewhere. A directory, the mount's own as `MOUNT/`, loads as the list of
+what is in it: a line a name, a directory's ending in `/`, a file's followed
+by its size. `/` loads as the list of everything `load` can name: each output
+by its number with its size, its lines if it is text and the call it is of,
+then the stored names, the attachments and the mounts. On a shell, `load` without
 `command` returns the file's content without a process or a policy check;
 with `command`, it supplies stdin. On `mcp`, it supplies the whole arguments
 as one JSON object of at most 16 MiB. On `agent`, it appends text to the prompt.

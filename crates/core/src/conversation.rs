@@ -363,6 +363,18 @@ pub fn mounted(name: &str) -> Option<(&str, &str)> {
         && path.split('/').all(plain))
     .then_some((mount, path))
 }
+/// The mount and the directory under it that `name` lists, when it is
+/// `MOUNT/` or `MOUNT/DIR/`: the mount's own directory has the empty path.
+pub fn listed(name: &str) -> Option<(&str, &str)> {
+    let directory = name.strip_suffix('/')?;
+
+    match mounted(directory) {
+        Some(found) => Some(found),
+        None => server_named(directory).then_some((directory, "")),
+    }
+}
+/// What `load` takes for a list of everything it can name.
+pub const ROOT: &str = "/";
 /// Only digits: the number of an output, never a name a call gives.
 pub fn number(name: &str) -> bool {
     name.bytes().all(|b| b.is_ascii_digit())
@@ -406,13 +418,17 @@ fn store(value: Option<Value>) -> std::result::Result<Option<String>, String> {
 fn load(value: Option<Value>) -> std::result::Result<Option<String>, String> {
     match value {
         None => Ok(None),
-        Some(Value::String(name)) if named(&name) || mounted(&name).is_some() => Ok(Some(name)),
+        Some(Value::String(name)) if loadable(&name) => Ok(Some(name)),
         Some(other) => Err(format!(
             "load must be a stored output's name or number, an attachment's name, \
-             or MOUNT/PATH, not {}",
+             MOUNT/PATH, or / for a list of them, not {}",
             text::prefix(&other.to_string(), 80)
         )),
     }
+}
+/// Whether `load` may spell `name`, whatever it means.
+fn loadable(name: &str) -> bool {
+    named(name) || mounted(name).is_some() || listed(name).is_some() || name == ROOT
 }
 /// A child's name: 1 to 64 of A-Z a-z 0-9 _ -, a directory's name.
 pub fn child_named(name: &str) -> bool {

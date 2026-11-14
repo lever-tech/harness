@@ -201,6 +201,11 @@ impl State {
         self.names.meaning(name)
     }
 
+    /// Everything `load` can name now, with `mounts`, a line each.
+    pub fn listing(&self, mounts: &[&str]) -> String {
+        self.names.listing(mounts)
+    }
+
     /// The ordinal of a call of the current context: its place among every
     /// call the session ever made.
     pub fn ordinal(&self, call: &str) -> Option<usize> {

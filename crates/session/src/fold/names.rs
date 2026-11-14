@@ -1,19 +1,27 @@
 //! What a name means, at every point of the log. `docs/contract.md`,
 //! section 4.
 //!
-//! Three kinds of name resolve here. A number is the call with that ordinal:
+//! Four kinds of name resolve here. A number is the call with that ordinal:
 //! ordinals count every call the session ever made and are never reused. A
 //! stored name is whatever the latest result bound to it. An attachment is a
-//! file a message of the context carries. Ordinals and bindings are facts of
+//! file a message of the context carries. `/` is the list of them all, as
+//! it is now. Ordinals and bindings are facts of
 //! the log, not of the context: an edit keeps both, and a rewind restores the
 //! bindings of the record it returns to.
 use super::Slot;
 use crate::record::{Seq, Source};
 use lh_core::{
-    conversation::{Message, mounted, number, store_named},
+    conversation::{Message, ROOT, listed, mounted, number, store_named},
+    text,
     value::{Load, Part, Ref},
 };
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, fmt::Write};
+
+/// The most lines a list of what `load` can name has: the oldest numbers
+/// are left out past it.
+const LISTED: usize = 256;
+/// The most bytes a line says of the call that made a value.
+const MADE_BY: usize = 96;
 
 /// What a name a call gave stands for.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22,8 +30,11 @@ pub enum Meaning {
     Value(Ref),
     /// An attachment's file in the session directory. The host freezes it.
     Attachment(String),
-    /// A file under a mount, by its spelling. The host freezes it.
+    /// A file under a mount, or a directory's list, by its spelling. The
+    /// host freezes it.
     Mounted,
+    /// The list of everything `load` can name. The host freezes its text.
+    Listing,
 }
 
 /// What an original call produced.
@@ -48,6 +59,8 @@ pub(super) struct Names {
     /// The current context's calls by ID.
     active: BTreeMap<String, usize>,
     produced: BTreeMap<usize, Produced>,
+    /// What each call asked for, cut short: its tool and its arguments.
+    made: BTreeMap<usize, String>,
 
     /// Every change of a binding, in log order.
     changes: Vec<(Seq, Change)>,
@@ -69,8 +82,12 @@ impl Names {
         self.files(message);
 
         for (index, call) in message.tool_calls.iter().enumerate() {
+            let arguments = text::prefix(&call.function.arguments, MADE_BY);
+            let made = format!("{} {arguments}", call.function.name);
+
             self.sites.insert((source, index), self.next);
             self.active.insert(call.id.clone(), self.next);
+            self.made.insert(self.next, text::escape(&made, &[]));
             self.next += 1;
         }
     }
@@ -131,6 +148,10 @@ impl Names {
     /// What `name` means now. `None` when it means nothing: an ordinal that
     /// produced no value, a name never bound, a part a result does not have.
     pub(super) fn meaning(&self, name: &str) -> Option<Meaning> {
+        if name == ROOT {
+            return Some(Meaning::Listing);
+        }
+
         if let Some((ordinal, part)) = name.split_once('/')
             && number(ordinal)
         {
@@ -146,7 +167,7 @@ impl Names {
             return produced.value.clone().map(Meaning::Value);
         }
 
-        if mounted(name).is_some() {
+        if mounted(name).is_some() || listed(name).is_some() {
             return Some(Meaning::Mounted);
         }
 
@@ -165,9 +186,53 @@ impl Names {
     pub(super) fn gives(&self, load: &Load) -> bool {
         match self.meaning(&load.name) {
             Some(Meaning::Value(value)) => value == load.value,
-            Some(Meaning::Attachment(_) | Meaning::Mounted) => true,
+            Some(Meaning::Attachment(_) | Meaning::Mounted | Meaning::Listing) => true,
             None => false,
         }
+    }
+
+    /// Everything `load` can name now, a line each: the outputs by their
+    /// numbers, the oldest first, then the stored names, the attachments
+    /// and `mounts`. A value's line says what a reader needs to choose how
+    /// to read it: its size, its lines if it is text, and the call it is of.
+    pub(super) fn listing(&self, mounts: &[&str]) -> String {
+        let mut rows = Vec::new();
+
+        for (ordinal, produced) in &self.produced {
+            let made = self.made.get(ordinal).map_or("", String::as_str);
+
+            if let Some(value) = &produced.value {
+                rows.push(format!("{ordinal}  {}  {made}", size(value)));
+            }
+
+            for part in &produced.parts {
+                rows.push(format!("{ordinal}/{}  {}", part.name, size(&part.value)));
+            }
+        }
+
+        for (name, value) in &self.bound {
+            rows.push(format!("{name}  {}", size(value)));
+        }
+
+        rows.extend(
+            self.attachments
+                .keys()
+                .map(|name| format!("{name}  attachment")),
+        );
+        rows.extend(mounts.iter().map(|mount| format!("{mount}/")));
+
+        let older = rows.len().saturating_sub(LISTED);
+        let mut list = String::new();
+
+        if older > 0 {
+            let _ = writeln!(list, "({older} older are not listed)");
+        }
+
+        for row in &rows[older..] {
+            let _ = writeln!(list, "{row}");
+        }
+
+        list
     }
 
     /// Every binding as it was after record `seq`.
@@ -220,6 +285,27 @@ impl Names {
             }
         }
     }
+}
+
+/// What a list says of a value: how much it is, and how it reads.
+fn size(value: &Ref) -> String {
+    let count = |count: u64, word: &str| match count {
+        1 => format!("1 {word}"),
+        _ => format!("{count} {word}s"),
+    };
+    let mut size = count(value.bytes, "byte");
+
+    match (value.lines, &value.media) {
+        (_, Some(media)) => size += &format!(", {media}"),
+        (Some(lines), None) => size += &format!(", {}", count(lines, "line")),
+        (None, None) => size += ", not text",
+    }
+
+    if value.partial {
+        size += ", partial";
+    }
+
+    size
 }
 
 /// The number `text` spells, when it spells it the one plain way: `7`, never

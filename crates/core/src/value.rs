@@ -86,6 +86,10 @@ pub struct Ref {
     /// The capture stopped early. The bytes are real; they are not the whole.
     #[serde(default, skip_serializing_if = "is_false")]
     pub partial: bool,
+    /// The line feeds among the bytes, when the bytes are text: UTF-8 from
+    /// the first to the last. Absent, they are something else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lines: Option<u64>,
 }
 
 fn is_false(flag: &bool) -> bool {
@@ -96,7 +100,62 @@ impl Ref {
     pub fn valid(&self) -> bool {
         let media = self.media.as_deref().is_none_or(media_type);
 
-        self.bytes <= VALUE_LIMIT && media
+        self.bytes <= VALUE_LIMIT && media && self.lines.is_none_or(|lines| lines <= self.bytes)
+    }
+}
+
+/// The line feeds of bytes that come in pieces, counted while the bytes are
+/// UTF-8: what a reference says of text.
+#[derive(Default)]
+pub struct Lines {
+    lines: u64,
+    /// The beginning of a character the last piece ended in.
+    held: [u8; 4],
+    holds: usize,
+    /// Some bytes were not UTF-8: nothing is counted from then on.
+    other: bool,
+}
+
+impl Lines {
+    pub fn take(&mut self, mut bytes: &[u8]) {
+        if self.other {
+            return;
+        }
+
+        // A character one piece began ends in the next, byte by byte.
+        while self.holds > 0 {
+            let Some((next, rest)) = bytes.split_first() else {
+                return;
+            };
+            self.held[self.holds] = *next;
+            self.holds += 1;
+            bytes = rest;
+
+            match std::str::from_utf8(&self.held[..self.holds]) {
+                Ok(_) => self.holds = 0,
+                Err(error) if error.error_len().is_none() => {}
+                Err(_) => return self.other = true,
+            }
+        }
+
+        let whole = match std::str::from_utf8(bytes) {
+            Ok(_) => bytes.len(),
+            Err(error) if error.error_len().is_none() => error.valid_up_to(),
+            Err(_) => return self.other = true,
+        };
+        let (text, begun) = bytes.split_at(whole);
+
+        self.held[..begun.len()].copy_from_slice(begun);
+        self.holds = begun.len();
+        self.lines += text.iter().filter(|byte| **byte == b'\n').count() as u64;
+    }
+
+    /// The count, when every byte was text. Bytes that were `cut` short may
+    /// end inside a character and be text still.
+    pub fn count(&self, cut: bool) -> Option<u64> {
+        let text = !self.other && (self.holds == 0 || cut);
+
+        text.then_some(self.lines)
     }
 }
 
@@ -190,7 +249,39 @@ mod tests {
             bytes,
             media: None,
             partial: false,
+            lines: None,
         }
+    }
+
+    #[test]
+    fn lines_are_counted_across_pieces_while_the_bytes_are_text() {
+        let count = |pieces: &[&[u8]], cut: bool| {
+            let mut lines = Lines::default();
+            pieces.iter().for_each(|piece| lines.take(piece));
+
+            lines.count(cut)
+        };
+        let text = "a\nжд\n𝄞\n".as_bytes();
+
+        assert_eq!(count(&[], false), Some(0));
+        assert_eq!(count(&[text], false), Some(3));
+
+        // However the pieces fall, also inside a character.
+        for at in 0..=text.len() {
+            let (head, tail) = text.split_at(at);
+            assert_eq!(count(&[head, tail], false), Some(3), "{at}");
+        }
+        let bytes: Vec<&[u8]> = text.chunks(1).collect();
+        assert_eq!(count(&bytes, false), Some(3));
+
+        // A character cut short is text only where the bytes were cut.
+        let begun = &text[..text.len() - 2];
+        assert_eq!(count(&[begun], false), None);
+        assert_eq!(count(&[begun], true), Some(2));
+
+        // Bytes that are not UTF-8 are no text, whatever follows.
+        assert_eq!(count(&[b"a\n\xff", b"b\n"], true), None);
+        assert_eq!(count(&[b"\xe2\x82", b"a"], false), None);
     }
 
     #[test]
