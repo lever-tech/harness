@@ -73,6 +73,8 @@ pub enum Action {
     Profile,
     /// Put what commands run through in the draft, to change and send.
     Shell,
+    /// Name a file of a mount in the draft, to send along with it.
+    Load,
 
     // The sessions.
     Sessions,
@@ -229,6 +231,13 @@ pub static COMMANDS: &[Command] = &[
         "shell",
         "change what commands run through: the directory, the host",
         Action::Shell,
+        Argument::None,
+        &[],
+    ),
+    named(
+        "load",
+        "send a file of a mount along with the prompt: @ in a draft",
+        Action::Load,
         Argument::None,
         &[],
     ),

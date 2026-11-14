@@ -23,6 +23,7 @@ fn parent(config: Config) -> Session {
 /// What the agents say while a turn rests for them, as their owner tells it.
 fn told(session: &mut Session, key: u64, text: &str) {
     session.feed(Input::Prompt {
+        own: None,
         attended: false,
         client: "0000000000000001".into(),
         key,

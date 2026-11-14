@@ -59,6 +59,11 @@ pub struct Message {
     /// session directory. A tool message has at most one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<Media>,
+    /// User messages only: the bytes of `content` their sender wrote, when
+    /// files sent along follow them. Never sent: the model reads all of
+    /// `content`, and a view shows whose part is whose.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own: Option<usize>,
 }
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -78,10 +83,16 @@ impl Message {
             result: None,
             prompt: None,
             files: Vec::new(),
+            own: None,
         }
     }
     pub fn typed(&self) -> bool {
         self.role == Role::User && self.prompt.is_none()
+    }
+    /// What the sender wrote of `text`, which `own` bytes of are theirs:
+    /// all of it when that is no place in it.
+    pub fn written(text: &str, own: Option<usize>) -> &str {
+        own.and_then(|own| text.get(..own)).unwrap_or(text)
     }
     pub fn tool(id: String, result: ToolResult, content: String) -> Self {
         Self {

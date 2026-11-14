@@ -99,6 +99,7 @@ impl Session {
     /// Starts a machine turn, with no approver and all calls allowed.
     fn prompt(&mut self) {
         self.deliver(Mail::Input(Input::Prompt {
+            own: None,
             attended: false,
             grant: None,
             client: "00000000000000aa".into(),
@@ -661,3 +662,57 @@ fn consultation_adds_an_existing_frozen_path() {
 
 #[path = "workers/values.rs"]
 mod values;
+
+/// What a person sends along is read from any mount of the profile, whole
+/// or not at all.
+#[test]
+fn a_prompt_ends_with_the_files_a_person_sends_along() {
+    use lh_core::conversation::PROMPT_LIMIT;
+
+    let root = tempdir();
+    let at = |name: &str| root.path().join(name);
+    for dir in ["docs", "own"] {
+        fs::create_dir(at(dir)).unwrap();
+    }
+    fs::write(at("docs/notes"), "mounted\n").unwrap();
+    fs::write(at("own/fix.md"), "Fix it.").unwrap();
+    fs::write(at("own/bytes"), [0xff, 0xfe]).unwrap();
+    fs::write(at("secret"), "elsewhere").unwrap();
+    std::os::unix::fs::symlink(at("secret"), at("own/leak")).unwrap();
+    let large = fs::File::create(at("own/large")).unwrap();
+    large.set_len(PROMPT_LIMIT as u64).unwrap();
+
+    // The model reads one of the two mounts; the person reads both.
+    let mut session = Session::configured(
+        "http://127.0.0.1:1",
+        "chat_completions",
+        json!({"mounts": {"docs": at("docs"), "own": {"dir": at("own"), "model": "none"}}}),
+    );
+    let mut loaded = |text: &str, load: &[&str]| {
+        let mut prompt = text.to_owned();
+        let load: Vec<String> = load.iter().map(|name| (*name).to_owned()).collect();
+        let done = session.actor.workers().loaded(&mut prompt, &load);
+
+        (prompt, done.map_err(|error| error.report(false)))
+    };
+
+    let (prompt, done) = loaded("see @own/fix.md", &["own/fix.md", "docs/notes"]);
+    assert_eq!(done, Ok(()));
+    assert_eq!(prompt, "see @own/fix.md\n\nFix it.\n\nmounted\n");
+
+    for (name, expected) in [
+        ("own/missing", "cannot be read"),
+        ("other/fix.md", "no mount is named \"other\""),
+        ("own/../secret", "is not MOUNT/PATH"),
+        ("own/leak", "PathEscapes"),
+        ("own/bytes", "is not text"),
+        ("own/large", "makes the prompt over 256 KiB"),
+    ] {
+        // The files before the one refused are not added either.
+        let (prompt, done) = loaded("as it was", &["docs/notes", name]);
+
+        assert_eq!(prompt, "as it was");
+        let why = done.unwrap_err();
+        assert!(why.contains(expected), "{why}");
+    }
+}

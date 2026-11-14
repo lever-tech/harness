@@ -3,6 +3,7 @@
 //! A surface hands in what happened and paints the screen that comes out.
 //! It never decides what a key means, what is asked of the owner, or when a
 //! question may be answered: a terminal and a page cannot differ in that.
+mod along;
 mod connection;
 mod copying;
 mod keys;
@@ -172,6 +173,8 @@ pub struct App {
     again: Option<u64>,
     /// How many attempts in a row failed.
     tries: u32,
+    /// The files a prompt can be sent with.
+    along: along::Along,
 }
 
 impl App {
@@ -214,6 +217,7 @@ impl App {
             lost: None,
             again: None,
             tries: 0,
+            along: along::Along::default(),
         })
     }
 
@@ -592,6 +596,14 @@ impl App {
 
             Down::Profiles { profiles, .. } => self.offer(profiles),
 
+            Down::Loadable { tag, files } => {
+                self.listed(tag, files);
+            }
+
+            // A profile whose files cannot be listed has none to mention:
+            // sending one says why.
+            Down::Failed { tag, .. } if self.listed(tag, Vec::new()) => {}
+
             Down::Gone { sessions } => self.gone(&sessions, intents),
 
             Down::Failed { tag, error } => {
@@ -644,6 +656,7 @@ impl App {
         for view in std::iter::once(&mut self.view).chain(self.hidden.values_mut()) {
             view.want(&mut self.tag, intents);
         }
+        self.files(false, intents);
     }
 
     /// What stands on the draft's border: the session at the left; at the
@@ -687,6 +700,14 @@ impl App {
                 let send = self.chord(Action::Send, Focus::Composer);
                 let send = send.unwrap_or_default();
                 let badge = format!(" the shell, a word a line · {send} sets it ");
+
+                Line::new(Style::Ask, &badge).and(Style::Chrome, "─".into())
+            }
+
+            // A draft that names files: they go with it.
+            _ if !self.mentioned(self.view.composer.text()).is_empty() => {
+                let files = self.mentioned(self.view.composer.text()).len();
+                let badge = format!(" sends {} along ", page::count(files, "file"));
 
                 Line::new(Style::Ask, &badge).and(Style::Chrome, "─".into())
             }

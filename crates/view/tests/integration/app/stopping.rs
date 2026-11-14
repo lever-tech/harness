@@ -29,6 +29,7 @@ fn ctrl_c_clears_the_draft_without_stopping_and_up_recalls_it() {
                 session: "root".into(),
                 key: 1,
                 text: "keep this draft".into(),
+                load: Vec::new(),
             })]
         );
     }

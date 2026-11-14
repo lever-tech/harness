@@ -7,6 +7,7 @@ pub mod live;
 
 use super::Key;
 use crate::outline::Content;
+use lh_core::conversation::Message;
 use lh_front::{Line, line::Style};
 use lh_session::{
     history::{End, Id, Kind},
@@ -43,7 +44,7 @@ impl<'a> Lines<'a> {
                 .glance
                 .queue
                 .iter()
-                .map(|input| (input.id, input.text.as_str()))
+                .map(|input| (input.id, Message::written(&input.text, input.own)))
                 .collect(),
         }
     }
@@ -117,11 +118,17 @@ impl<'a> Lines<'a> {
 
         let text = match &entry.node.kind {
             Kind::User(said) => {
-                return format::text(
-                    said.content.as_deref().unwrap_or_default(),
-                    Style::Prompt,
-                    width,
-                );
+                let (written, along) = parts(said);
+                let mut lines = format::text(written, Style::Prompt, width);
+
+                // What went with it is its detail: here, how much it is.
+                if let Some(along) = along {
+                    let amount = crate::page::count(along.lines().count(), "line");
+                    let note = format!("sent along · {amount}");
+
+                    lines.extend(format::text(&note, Style::Muted, width));
+                }
+                return lines;
             }
             Kind::Text(said) => {
                 return format::markdown(said.content.as_deref().unwrap_or_default(), width);
@@ -149,6 +156,18 @@ impl<'a> Lines<'a> {
 
         format::text(&text, Style::Muted, width)
     }
+}
+
+/// A prompt in its two parts: what its sender wrote, and the text of
+/// the files sent along with it, when there were any.
+fn parts(said: &Message) -> (&str, Option<&str>) {
+    let whole = said.content.as_deref().unwrap_or_default();
+    let written = Message::written(whole, said.own);
+
+    let along = &whole[written.len()..];
+    let along = said.own.map(|_| along.trim_start_matches('\n'));
+
+    (written, along)
 }
 
 impl Content<Key> for Lines<'_> {
@@ -193,6 +212,11 @@ impl Content<Key> for Lines<'_> {
         };
 
         match &entry.node.kind {
+            Kind::User(said) => {
+                let (_, along) = parts(said);
+
+                format::text(along.unwrap_or_default(), Style::Muted, width)
+            }
             Kind::Thought(said) => format::text(
                 said.reasoning.as_deref().unwrap_or_default(),
                 Style::Muted,

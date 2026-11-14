@@ -269,6 +269,17 @@ closed header or a description is not a skill. Each mount scans at most
 4096 entries, and the catalog holds at most 64 KiB; past either limit,
 the configuration is refused. A session keeps what its configuration listed.
 
+You send a file of any mount along with a prompt, also of one the model
+does not read: in the terminal, `@` where a word begins lists them, and a
+prompt that names one as `@MOUNT/PATH` ends with what the file holds when it
+is sent, an empty line before it. The name stays in the prompt, so the model
+knows what it was given and where a skill's own files are. A text you write
+again and again is a file in a mount; a skill only you hand out is one in a
+`model: none` mount. The list holds each mount's plain files and each
+directory's `SKILL.md`, none whose name begins with a dot. A file that
+cannot be read, or that makes the prompt longer than 256 KiB, refuses the
+prompt, and the draft comes back.
+
 Every process lh starts (commands, servers, policy programs) gets
 the variables of the `lh` that starts it.
 

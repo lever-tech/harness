@@ -18,6 +18,7 @@ use lh_daemon::{
 use lh_host::file::{Directory, Open};
 use lh_session::{
     machine::{Config, Exchange, Input, Job, Now, Request, Sent},
+    protocol::Loadable,
     record::{Record, VERSION},
     retry::Budget,
 };
@@ -142,6 +143,7 @@ pub fn answer(text: &str) -> Exchange {
 
 pub fn prompt(key: u64, text: &str) -> Mail {
     Mail::Input(Input::Prompt {
+        own: None,
         attended: false,
         grant: None,
         client: CLIENT.into(),
@@ -176,6 +178,14 @@ impl Host for Played {
         self.watchers.insert(id, start.watcher);
 
         Ok(handle)
+    }
+
+    /// Every profile has one file, in a mount of its own name.
+    fn loadable(&self, profile: &str) -> Result<Vec<Loadable>> {
+        Ok(vec![Loadable {
+            name: format!("{profile}/notes"),
+            about: format!("What {profile} reads."),
+        }])
     }
 }
 

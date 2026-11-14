@@ -97,6 +97,9 @@ pub enum Input {
         client: String,
         key: u64,
         text: String,
+        /// The bytes of `text` the sender wrote, when files sent along
+        /// follow them.
+        own: Option<usize>,
         origin: InputOrigin,
         /// The sender's grant, which a parent's prompt must bring: the
         /// session is carved out of it again before the prompt is taken.
@@ -490,6 +493,7 @@ impl Machine {
                 client,
                 key,
                 text,
+                own,
                 origin,
                 grant,
             } => self.prompt(
@@ -498,6 +502,7 @@ impl Machine {
                     client,
                     key,
                     text,
+                    own,
                     at_ms: now.wall.millis(),
                     origin,
                 },
@@ -684,8 +689,13 @@ impl Machine {
         let queued: Vec<Accepted> = self.state.queue().to_vec();
 
         for input in &queued {
+            let message = Message {
+                own: input.own,
+                ..Message::text(Role::User, input.text.clone())
+            };
+
             self.append(Record::Message {
-                message: Box::new(Message::text(Role::User, input.text.clone())),
+                message: Box::new(message),
                 input: Some(input.id),
             })?;
         }

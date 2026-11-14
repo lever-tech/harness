@@ -51,6 +51,15 @@ fn head(next: u64) -> Occurrence {
     })
 }
 
+/// What a client asks once it follows a session: the files that session's
+/// profile gives to send along.
+fn files(tag: u64) -> Intent {
+    Intent::Send(Up::Loadable {
+        tag,
+        profile: String::new(),
+    })
+}
+
 /// An app that follows an empty session.
 fn following() -> App {
     let mut app = app();
@@ -160,6 +169,7 @@ fn what_was_asked_on_the_way_in_is_done_as_if_from_here() {
                 session,
                 key: 2,
                 text,
+                load: Vec::new(),
             }),
         ]
     );
@@ -180,6 +190,7 @@ fn enter_sends_the_draft_under_a_key_that_only_grows() {
             session: "root".into(),
             key,
             text: text.into(),
+            load: Vec::new(),
         })]
     };
     assert_eq!(press(&mut app, Key::new(Code::Enter)), prompt(1, "one"));
@@ -390,6 +401,7 @@ fn a_connection_found_again_follows_anew_and_sends_the_unanswered_prompt_again()
             session: "root".into(),
             key: 1,
             text: "did it arrive".into(),
+            load: Vec::new(),
         })
     };
     assert_eq!(enter(&mut app), [prompt()]);
@@ -453,7 +465,9 @@ fn what_is_before_the_window_is_read_one_page_at_a_time() {
     app.open();
 
     // The window begins at 4 and shows no turn: the page before it is asked for.
-    assert_eq!(app.handle(head(4), 0), read(1));
+    let mut asked = read(1);
+    asked.push(files(2));
+    assert_eq!(app.handle(head(4), 0), asked);
     assert!(press(&mut app, char('x')).is_empty());
 
     // An answer to a question not asked changes nothing.
@@ -580,3 +594,6 @@ mod editing;
 
 /// The session's lines in the one menu, read back in full, and the way to one.
 mod searching;
+
+/// A draft names files of the owner's mounts, and they go with the prompt.
+mod along;

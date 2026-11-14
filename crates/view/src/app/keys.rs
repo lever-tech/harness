@@ -1,5 +1,5 @@
 //! Keys and commands change the app, never the terminal directly.
-use super::{App, Intent, REPEAT, menus, menus::Change};
+use super::{App, Intent, REPEAT, along, menus, menus::Change, view::Sent};
 use crate::{
     command::{Action, Focus, Scroll, Way, Zooming},
     keys::Press,
@@ -59,6 +59,9 @@ impl App {
                 {
                     self.menus.push(self.palette());
                 }
+                // And a file to send along as `@name`, where a word begins.
+                Focus::Composer
+                    if key == Key::new(Code::Char(along::SIGIL)) && self.mention(intents) => {}
                 Focus::Composer => {
                     self.view.composer.key(key);
                     self.full();
@@ -100,15 +103,18 @@ impl App {
                 }
 
                 let text = self.view.composer.take();
-                self.key += 1;
-                self.view.sent = Some((self.key, text.clone()));
-                self.view.outline.follow();
+                let load = self.mentioned(&text);
 
-                intents.push(Intent::Send(Up::Prompt {
-                    session: self.view.session.clone(),
+                self.key += 1;
+                let sent = Sent {
                     key: self.key,
                     text,
-                }));
+                    load,
+                };
+                intents.push(Intent::Send(sent.prompt(&self.view.session)));
+
+                self.view.sent = Some(sent);
+                self.view.outline.follow();
             }
 
             Action::Newline => {
@@ -264,6 +270,7 @@ impl App {
             | Action::New => {}
 
             Action::Shell => self.shell(),
+            Action::Load => self.load(intents),
         }
     }
 

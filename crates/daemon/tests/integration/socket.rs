@@ -120,6 +120,7 @@ fn a_real_socket_mirror_reconnects_and_finishes_with_the_owners_history() {
             session: session.clone(),
             key: 1,
             text: "first".into(),
+            load: Vec::new(),
         })
         .unwrap();
     let mut mirror = Mirror::new(PAGE_RECORDS);

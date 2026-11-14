@@ -16,6 +16,7 @@ fn turn(client: &mut Connection, mirror: &mut Mirror, session: &str, key: u64) -
         session: session.into(),
         key,
         text: "go".into(),
+        load: Vec::new(),
     };
     client.send(&prompt).unwrap();
 
@@ -23,7 +24,7 @@ fn turn(client: &mut Connection, mirror: &mut Mirror, session: &str, key: u64) -
 }
 
 /// Follows the session from its head on.
-fn follow(client: &mut Connection, session: &str) -> Mirror {
+pub(super) fn follow(client: &mut Connection, session: &str) -> Mirror {
     let mut mirror = Mirror::new(PAGE_RECORDS);
     let follow = Up::Subscribe {
         session: session.into(),

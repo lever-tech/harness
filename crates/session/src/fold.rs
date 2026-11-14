@@ -199,6 +199,7 @@ impl State {
         require(input.id == self.next_input())?;
         require(valid_client(&input.client) && !self.taken(&input.client, input.key))?;
         require(!input.text.is_empty() && input.text.len() <= PROMPT_LIMIT)?;
+        require(input.own.is_none_or(|own| input.text.is_char_boundary(own)))?;
         require(input.origin.valid() && self.queue().len() < PENDING_LIMIT)
     }
 
@@ -379,10 +380,19 @@ impl State {
                     require(result.values_valid() && self.follows(call, result))?;
                 }
 
-                if let Some(id) = input {
-                    let queued = self.queue().iter().any(|input| input.id == *id);
-                    require(queued && message.typed())?;
-                }
+                // Only a prompt has a part that is its sender's own, and
+                // that is the part the session took it with.
+                let prompt = match input {
+                    Some(id) => {
+                        let queued = self.queue().iter().find(|input| input.id == *id);
+                        let queued = queued.ok_or_else(invalid)?;
+                        require(message.typed())?;
+
+                        queued.own
+                    }
+                    None => None,
+                };
+                require(message.own == prompt)?;
 
                 self.transcript.commit(message);
                 if let Some(call) = &message.tool_call_id {

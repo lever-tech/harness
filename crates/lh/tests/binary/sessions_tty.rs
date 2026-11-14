@@ -56,6 +56,7 @@ fn next_opens_the_session_that_asks() {
             session: asking.clone(),
             key: 1,
             text: "go".into(),
+            load: Vec::new(),
         })
         .unwrap();
     let brief = daemon::brief(&mut connection, |brief| {

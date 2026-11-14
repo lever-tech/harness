@@ -8,7 +8,7 @@ use lh_core::{
 };
 use lh_session::{
     machine::{Delta, Live},
-    protocol::{Down, Event, Glance, Up, VERSION},
+    protocol::{Down, Event, Glance, Loadable, Up, VERSION},
     record::{Outcome, Record},
     roster::{Brief, Ended},
 };
@@ -55,6 +55,7 @@ fn every_message_up_reads_back_as_it_was() {
             session: session(),
             key: 3,
             text: "hi".into(),
+            load: Vec::new(),
         },
         Up::Withdraw {
             session: session(),
@@ -110,6 +111,16 @@ fn every_message_up_reads_back_as_it_was() {
             profile: Some("review".into()),
             shell: Some(vec!["env".into(), "-C".into(), "/srv/a b".into()]),
         },
+        Up::Prompt {
+            session: session(),
+            key: 15,
+            text: "as @skill/review/SKILL.md says".into(),
+            load: vec!["skill/review/SKILL.md".into()],
+        },
+        Up::Loadable {
+            tag: 16,
+            profile: "review".into(),
+        },
     ];
 
     for up in &ups {
@@ -136,6 +147,16 @@ fn every_message_up_reads_back_as_it_was() {
         to_value(&ups[18]).unwrap(),
         json!({"type": "set", "session": "abcd1234/review", "key": 14, "name": null,
                "effort": null, "profile": "review", "shell": ["env", "-C", "/srv/a b"]})
+    );
+
+    assert_eq!(
+        to_value(&ups[19]).unwrap(),
+        json!({"type": "prompt", "session": "abcd1234/review", "key": 15,
+               "text": "as @skill/review/SKILL.md says", "load": ["skill/review/SKILL.md"]})
+    );
+    assert_eq!(
+        to_value(&ups[20]).unwrap(),
+        json!({"type": "loadable", "tag": 16, "profile": "review"})
     );
 
     assert_eq!(
@@ -262,6 +283,13 @@ fn every_message_down_reads_back_as_it_was() {
         sessions: vec!["abcd1234".into(), "abcd1234/review".into()],
     });
     downs.push(Down::Done { tag: 4 });
+    downs.push(Down::Loadable {
+        tag: 5,
+        files: vec![Loadable {
+            name: "skill/review/SKILL.md".into(),
+            about: "How a change is reviewed.".into(),
+        }],
+    });
 
     let written: Vec<Value> = downs.iter().map(written).collect();
 
@@ -307,6 +335,12 @@ fn every_message_down_reads_back_as_it_was() {
         json!({"type": "gone", "sessions": ["abcd1234", "abcd1234/review"]})
     );
     assert_eq!(written[18], json!({"type": "done", "tag": 4}));
+    assert_eq!(
+        written[19],
+        json!({"type": "loadable", "tag": 5, "files": [
+            {"name": "skill/review/SKILL.md", "about": "How a change is reviewed."}
+        ]})
+    );
 }
 
 #[test]

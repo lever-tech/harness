@@ -55,6 +55,13 @@ impl Composer {
         self.text.is_empty()
     }
 
+    /// Whether what is typed next begins a word.
+    pub fn begins_word(&self) -> bool {
+        let before = self.text[..self.cursor].chars().next_back();
+
+        before.is_none_or(char::is_whitespace)
+    }
+
     /// The last rejected editing-key insertion, for the caller's transient status.
     pub fn refusal(&self) -> Option<Refused> {
         self.refused

@@ -97,12 +97,15 @@ fn the_previous_jump_at_the_first_loaded_prompt_reads_earlier_history() {
     app.open();
     assert_eq!(
         app.handle(head(8), 0),
-        [Intent::Send(Up::Read {
-            tag: 1,
-            session: "root".into(),
-            from: 4,
-            limit: 4,
-        })]
+        [
+            Intent::Send(Up::Read {
+                tag: 1,
+                session: "root".into(),
+                from: 4,
+                limit: 4,
+            }),
+            files(2)
+        ]
     );
     let records = [started(2), user("loaded"), answer("reply"), done(2)];
     app.handle(
@@ -126,7 +129,7 @@ fn the_previous_jump_at_the_first_loaded_prompt_reads_earlier_history() {
     assert_eq!(
         press(&mut app, char('[')),
         [Intent::Send(Up::Read {
-            tag: 2,
+            tag: 3,
             session: "root".into(),
             from: 0,
             limit: 4,
@@ -138,7 +141,7 @@ fn the_previous_jump_at_the_first_loaded_prompt_reads_earlier_history() {
     let records = [started(1), user("earlier"), answer("old reply"), done(1)];
     app.handle(
         Occurrence::Down(Down::Page {
-            tag: 2,
+            tag: 3,
             session: "root".into(),
             from: 0,
             records: records

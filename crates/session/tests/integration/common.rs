@@ -135,6 +135,7 @@ impl Session {
     pub fn prompt(&mut self, text: &str) {
         self.keys += 1;
         self.feed(Input::Prompt {
+            own: None,
             attended: false,
             client: CLIENT.into(),
             key: self.keys,

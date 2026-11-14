@@ -3,13 +3,13 @@
 //! A chosen command that needs something opens the next stage on top of the
 //! one it was chosen in, so going back is one stage at a time. One that
 //! needs nothing more runs, and the menu is gone.
-use super::{App, Intent};
+use super::{App, Intent, along};
 use crate::{
     command::{Action, Argument, COMMANDS, Command, Focus},
     menu::{Item, Menu},
     page,
 };
-use lh_core::{model::Effort, policy::Approval};
+use lh_core::{conversation::Message, model::Effort, policy::Approval};
 use lh_front::keys::{Code, Key};
 use lh_session::{
     history::{Id, Kind, Node},
@@ -40,6 +40,8 @@ pub(super) enum Choice {
     /// This profile, for what the stage asks one for: a new session, or
     /// the session shown.
     Profile(String),
+    /// This file of a mount, to send along.
+    File(String),
     /// Go back to the context after record `to`. `draft` is the prompt that
     /// stood right after it, which comes back to be sent again. Nothing
     /// that loses work is one key away: only a point the person is `sure`
@@ -170,7 +172,7 @@ impl App {
         let node = find(self.view.mirror.history().nodes(), id)?;
 
         let to = match &node.kind {
-            Kind::User(said) => return Some((id.seq.checked_sub(1)?, said.content.clone())),
+            Kind::User(said) => return Some((id.seq.checked_sub(1)?, written(said))),
 
             // Forward again: to the last of what the rewind left behind.
             Kind::Rewind { .. } => node.children.iter().map(last).max()?,
@@ -199,6 +201,17 @@ impl App {
         }
 
         stage.menu.key(key);
+
+        // What names no file was never a mention, and a space ends a
+        // name: it is the draft's, as it was typed.
+        let ended = key == Key::new(Code::Char(' ')) || stage.menu.chosen().is_none();
+
+        if stage.text == Some(Action::Load) && ended {
+            let typed = format!("{}{}", along::SIGIL, stage.menu.query());
+
+            self.menus.clear();
+            self.write(&typed);
+        }
     }
 
     /// Tab: on to the argument of a command that takes one, and otherwise
@@ -261,6 +274,15 @@ impl App {
 
                 self.menus.clear();
                 self.say(action, profile, intents);
+            }
+
+            Some(Choice::File(name)) => {
+                // A name is a word of its own.
+                let begins = self.view.composer.begins_word();
+                let gap = if begins { "" } else { " " };
+
+                self.menus.clear();
+                self.write(&format!("{gap}{}{name} ", along::SIGIL));
             }
 
             Some(Choice::Point {
@@ -378,6 +400,13 @@ impl App {
             // No profile is the owner's default.
             Action::New => self.create(text.unwrap_or_default(), intents),
 
+            // No file is named so: it is text.
+            Action::Load => {
+                let typed = format!("{}{}", along::SIGIL, text.unwrap_or_default());
+
+                self.write(&typed);
+            }
+
             _ => {}
         }
     }
@@ -439,7 +468,7 @@ fn confirm(to: Seq, draft: Option<String>) -> Stage {
 fn prompts(nodes: &[Node], items: &mut Vec<Item<Choice>>) {
     for node in nodes {
         if let Kind::User(said) = &node.kind
-            && let Some(text) = &said.content
+            && let Some(text) = written(said)
             && let Some(to) = node.id.seq.checked_sub(1)
         {
             let point = Choice::Point {
@@ -447,11 +476,19 @@ fn prompts(nodes: &[Node], items: &mut Vec<Item<Choice>>) {
                 draft: Some(text.clone()),
                 sure: false,
             };
-            items.push(item(text, "", String::new(), point));
+            items.push(item(&text, "", String::new(), point));
         }
 
         prompts(&node.children, items);
     }
+}
+
+/// What the person wrote of a prompt: the files sent along with it are
+/// read again when it is.
+fn written(said: &Message) -> Option<String> {
+    let text = said.content.as_deref()?;
+
+    Some(Message::written(text, said.own).to_owned())
 }
 
 /// Find a history node by its stable identity.
