@@ -471,7 +471,7 @@ fn a_pair_made_beside_spawns_is_in_no_child() {
             input.set_nonblocking(true).unwrap();
             drop(output);
 
-            let _idle = SPAWNING.write().unwrap_or_else(PoisonError::into_inner);
+            let _idle = SPAWNING.lock().unwrap_or_else(PoisonError::into_inner);
             input.read(&mut [0u8; 1]).ok() != Some(0)
         });
         done.store(true, Ordering::Relaxed);

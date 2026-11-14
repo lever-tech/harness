@@ -286,7 +286,18 @@ impl Tree {
             .map_err(|error| error.with(self.place(at)))?;
 
         found.ok_or_else(|| {
-            let reason = format!("`{path}` is neither a key of this file nor one of its inputs");
+            let included = |(key, _, slot): &(String, Mark, Slot)| {
+                key == path && matches!(slot, Slot::Include(_))
+            };
+
+            let reason = match self.instances[at.scope].slots.iter().any(included) {
+                true => format!(
+                    "`{path}` is an included file, and a file is a namespace: name an entry of it, as `{path}/ENTRY`"
+                ),
+                false => {
+                    format!("`{path}` is neither a key of this file nor one of its inputs")
+                }
+            };
             unknown(&reason)
         })
     }

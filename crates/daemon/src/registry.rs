@@ -36,7 +36,7 @@ use lh_session::{
     roster::Brief,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     sync::{
         Arc,
@@ -211,6 +211,9 @@ pub struct Registry<H> {
     /// The parents whose turns rest for their agents, and the key each
     /// is answered under.
     rests: BTreeMap<String, u64>,
+    /// The sessions put away since this start: a word of the first look
+    /// at the directory that comes after is of nothing here.
+    shelved: BTreeSet<String>,
     watchers: Vec<Sink<Down>>,
     lives: u64,
     used: u64,
@@ -260,6 +263,7 @@ impl<H: Host> Registry<H> {
             known: BTreeMap::new(),
             waits: Vec::new(),
             rests: BTreeMap::new(),
+            shelved: BTreeSet::new(),
             watchers: Vec::new(),
             lives: 0,
             used: 0,
@@ -592,6 +596,8 @@ impl<H: Host> Registry<H> {
     }
 
     fn report(&mut self, id: &str, life: u64, report: Report) {
+        let shelved = self.shelved(id);
+
         match self.live.get_mut(id) {
             Some(entry) if entry.life == life => {
                 entry.told = Some(report.mark);
@@ -617,9 +623,10 @@ impl<H: Host> Registry<H> {
                 }
             }
 
-            None if life == 0 => {}
+            None if life == 0 && !shelved => {}
 
-            // A word from an actor that is gone already.
+            // A word from an actor that is gone already, or of a session
+            // that was put away.
             _ => return,
         }
 
@@ -685,7 +692,7 @@ impl<H: Host> Registry<H> {
     }
 
     fn read_seen(&self, id: &str) -> Option<Seq> {
-        let path = id::find(&self.root, id)?.join(SEEN);
+        let path = id::place(&self.root, id)?.join(SEEN);
         let text = file::read(&path, 32).ok()?;
 
         text.trim().parse().ok()
@@ -698,7 +705,7 @@ impl<H: Host> Registry<H> {
         let Some(known) = self.known.get_mut(id).filter(newer) else {
             return;
         };
-        let Some(path) = id::find(&self.root, id) else {
+        let Some(path) = id::place(&self.root, id) else {
             return;
         };
 

@@ -107,7 +107,7 @@ pub(super) fn wait(
 }
 
 /// How a played session stands: idle, and it has taken the mail up to `mark`.
-fn idle(mark: u64) -> Report {
+pub(super) fn idle(mark: u64) -> Report {
     Report {
         glance: Glance {
             profile: "reviewer".into(),

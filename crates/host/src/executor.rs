@@ -26,7 +26,7 @@ use std::{
         },
     },
     process::{Child, Command, ExitStatus, Stdio},
-    sync::{Arc, PoisonError, RwLock},
+    sync::{Arc, Mutex, PoisonError},
     thread,
     time::{Duration, Instant},
 };
@@ -160,25 +160,26 @@ pub enum Streams<'a> {
     Separate(&'a mut dyn Write, usize, &'a mut bool),
 }
 
-// Spawns run together, but the final output check needs all their
-// temporary descriptor copies gone and no new spawn starting beside it.
-static SPAWNING: RwLock<()> = RwLock::new(());
+// One start at a time, and no pair made beside it.
+//
+// Where a descriptor cannot be made close-on-exec as it is made (macOS: a
+// pipe, a pair), a start between the two steps hands the child a copy for
+// its whole life: the other end does not end while that child lives. A
+// start makes such pipes itself, for the child's own streams, so two
+// starts are kept apart too. The final output check takes it as well:
+// every copy a start holds until exec is gone then.
+static SPAWNING: Mutex<()> = Mutex::new(());
 
-/// Starts a child while counting the descriptor copies it holds until exec.
-/// A sibling's output can look held by an escaped process until those copies
-/// close, so capture waits for these starts before making that claim.
+/// Starts a child, with no other start and no pair beside it.
 pub fn spawn(command: &mut Command) -> std::io::Result<Child> {
-    let _spawning = SPAWNING.read().unwrap_or_else(PoisonError::into_inner);
+    let _alone = SPAWNING.lock().unwrap_or_else(PoisonError::into_inner);
 
     command.spawn()
 }
 
-/// A connected pair no child gets by accident. Where a descriptor cannot
-/// be made close-on-exec as it is made (macOS), a spawn between the two
-/// steps would hand the child a copy for its whole life: the other end
-/// would not end while that child lives. So no spawn runs beside this.
+/// A connected pair no child gets by accident.
 pub fn pair() -> std::io::Result<(UnixStream, UnixStream)> {
-    let _alone = SPAWNING.write().unwrap_or_else(PoisonError::into_inner);
+    let _alone = SPAWNING.lock().unwrap_or_else(PoisonError::into_inner);
 
     UnixStream::pair()
 }
@@ -715,7 +716,7 @@ impl<'a> Capture<'a> {
         }
 
         before_idle();
-        let _idle = SPAWNING.write().unwrap_or_else(PoisonError::into_inner);
+        let _idle = SPAWNING.lock().unwrap_or_else(PoisonError::into_inner);
         for stream in self.streams() {
             if let Err(error) = stream.tick() {
                 if *end == EXITED {
