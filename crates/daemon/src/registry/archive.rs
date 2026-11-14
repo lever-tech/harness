@@ -67,8 +67,16 @@ impl<H: Host> Registry<H> {
             self.rests.remove(id);
         }
 
+        self.shelved.insert(id.to_owned());
         self.tell(&Down::Gone { sessions: tree });
         Ok(())
+    }
+
+    /// Whether `id` is a session put away since this start, or beneath one.
+    pub(super) fn shelved(&self, id: &str) -> bool {
+        let root = id.split('/').next().unwrap_or(id);
+
+        self.shelved.contains(root)
     }
 
     /// Brings back the session `id` that was put away. The lists hear of
@@ -83,6 +91,7 @@ impl<H: Host> Registry<H> {
         let name = name.to_str().ok_or_else(|| unknown(id))?;
 
         file::move_dir(&path, &self.root.join(name))?;
+        self.shelved.remove(id);
 
         let read = scan::session(&self.root, name, &self.inbox);
 

@@ -18,7 +18,29 @@ fn row(app: &mut App, contains: &str) -> u16 {
         .unwrap() as u16
 }
 
-/// Wheels over draft, history or a question scroll history without changing focus.
+#[test]
+fn a_wheel_over_a_draft_that_shows_a_part_of_itself_moves_in_the_draft() {
+    let mut app = many_prompts();
+    let draft: Vec<String> = (0..12).map(|row| format!("row {row}")).collect();
+
+    app.handle(Occurrence::Paste(draft.join("\n")), 0);
+
+    // A third of 18 rows shows the last six, and the history above them.
+    let before = text(&mut app);
+    assert!(before.contains("row 6\n") && !before.contains("row 5\n"));
+
+    point(&mut app, MouseKind::WheelUp, 3, 17);
+    point(&mut app, MouseKind::WheelUp, 3, 17);
+    let after = text(&mut app);
+    assert!(after.contains("row 5\n") && !after.contains("row 11"));
+
+    // Above the border the same wheel is the history's.
+    point(&mut app, MouseKind::WheelUp, 3, 2);
+    assert!(text(&mut app).contains("row 5\n"));
+    assert_ne!(text(&mut app), after);
+}
+
+/// Wheels over a draft that shows whole, history or a question scroll history without changing focus.
 #[test]
 fn wheels_scroll_history_anywhere_on_the_page_and_request_earlier_pages() {
     let mut app = many_prompts();

@@ -2,7 +2,7 @@
 //! the directory moves whole, and the lists are told.
 use super::{
     common::*,
-    registry::{reply, send, wait},
+    registry::{idle, reply, send, wait},
 };
 use lh_core::{error::Result, time::Moment};
 use lh_daemon::{
@@ -118,6 +118,25 @@ fn a_session_is_put_away_with_its_agents_and_comes_back_as_it_was() {
         archive(&inbox, &root, false).unwrap_err().name(),
         "UnknownSession"
     );
+
+    // A word of the first look at the directory that comes late is of
+    // nothing here: a new list is not told of it.
+    for id in [&root, &review] {
+        let post = Post::Report {
+            id: id.clone(),
+            life: 0,
+            report: Box::new(idle(0)),
+        };
+        inbox.send(post).ok().unwrap();
+    }
+
+    let (late, told) = channel();
+    inbox.send(Post::Watch(late.into())).ok().unwrap();
+
+    let Down::Briefs { briefs } = heard(&told) else {
+        panic!("the briefs");
+    };
+    assert!(briefs.is_empty());
 
     // Only what was put away comes back, and only whole.
     for id in ["nobody", review.as_str(), "../sessions"] {

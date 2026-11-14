@@ -35,6 +35,8 @@ pub struct Composer {
     killing: bool,
     width: Option<u16>,
     scroll: usize,
+    /// The last layout showed fewer rows than the draft has.
+    hidden: bool,
     goal: Option<usize>,
     refused: Option<Refused>,
 }
@@ -232,6 +234,7 @@ impl Composer {
             };
         }
         let height = usize::from(rows);
+        self.hidden = total_rows > height;
         self.scroll = self.scroll.min(position.0);
         self.scroll = self.scroll.max((position.0 + 1).saturating_sub(height));
         self.scroll = self.scroll.min(total_rows.saturating_sub(height));
@@ -363,18 +366,44 @@ impl Composer {
 
     /// Keep a preferred display column across short rows; recall only at visual edges.
     fn vertical(&mut self, down: bool) {
+        if !self.row(down) {
+            self.recall(!down);
+        }
+    }
+
+    /// Moves the caret a wrapped row, unless it is on the last that way.
+    fn row(&mut self, down: bool) -> bool {
         let width = self
             .width
             .map_or(usize::MAX, |width| usize::from(width).max(1));
         let rows = layout::rows(&self.text, width);
         let position = layout::position(&rows, self.cursor, width);
         let goal = self.goal.unwrap_or(position.1);
-        if let Some(at) = layout::vertical(&rows, position.0, goal, down, width) {
-            self.focus(at);
-            self.goal = Some(goal);
-        } else {
-            self.recall(!down);
+
+        match layout::vertical(&rows, position.0, goal, down, width) {
+            Some(at) => {
+                self.focus(at);
+                self.goal = Some(goal);
+                true
+            }
+            None => false,
         }
+    }
+
+    /// The wheel over a draft that shows only a part of itself: the caret
+    /// goes `rows` up or down, and what shows follows it. False where the
+    /// draft shows whole, and the wheel is for something else.
+    pub fn wheel(&mut self, down: bool, rows: usize) -> bool {
+        if !self.hidden {
+            return false;
+        }
+
+        for _ in 0..rows {
+            if !self.row(down) {
+                break;
+            }
+        }
+        true
     }
 
     /// Return the saved draft after stepping through bounded, deduplicated sent prompts.

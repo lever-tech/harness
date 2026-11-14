@@ -51,6 +51,21 @@ pub fn find(sessions: &Path, id: &str) -> Option<PathBuf> {
     Some(path)
 }
 
+/// Where the session `id` is, for an id read from the names on disk: no
+/// directory is listed, so looking up each of many sessions costs each
+/// once. An id a person typed goes through `find`.
+pub fn place(sessions: &Path, id: &str) -> Option<PathBuf> {
+    let mut path = sessions.to_owned();
+
+    for (index, part) in id.split('/').enumerate() {
+        if index > 0 {
+            path = real_dir(path.join("agents"))?;
+        }
+        path = real_dir(path.join(part))?;
+    }
+    Some(path)
+}
+
 /// `path` if it is a directory and not a symlink, so a lookup never goes
 /// through a link.
 fn real_dir(path: PathBuf) -> Option<PathBuf> {
@@ -178,6 +193,12 @@ mod tests {
         symlink(elsewhere.join("child"), sessions.join("linked")).unwrap();
         for id in ["evil/child", "evil", "k7m2x9qd/child", "linked"] {
             assert_eq!(find(&sessions, id), None, "{id}");
+            assert_eq!(place(&sessions, id), None, "{id}");
         }
+
+        // Where the names are as on disk, both say the same place.
+        let real = sessions.join("k7m2x9qd");
+        assert_eq!(place(&sessions, "k7m2x9qd"), Some(real.clone()));
+        assert_eq!(find(&sessions, "k7m2x9qd"), Some(real));
     }
 }

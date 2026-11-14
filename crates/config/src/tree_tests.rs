@@ -76,6 +76,27 @@ fn a_name_is_a_path_from_the_root_of_the_file_it_is_written_in() {
 }
 
 #[test]
+fn a_name_that_is_an_included_file_is_told_to_name_an_entry_of_it() {
+    let tree = load(&[
+        (
+            HOME,
+            "m: {include: m.yaml}\nprofiles:\n  bare: {model: m}\n  whole: {model: m/one}\n",
+        ),
+        ("/home/max/.config/lh/m.yaml", "one: {id: big}\n"),
+    ])
+    .unwrap();
+
+    assert_eq!(named(&tree, "profiles/whole/model").unwrap().0, "m/one");
+
+    let (name, report) = failure(named(&tree, "profiles/bare/model"));
+    assert_eq!(name, "UnknownName");
+    assert!(
+        report.contains("name an entry of it, as `m/ENTRY`"),
+        "{report}"
+    );
+}
+
+#[test]
 fn entries_do_not_nest_and_a_key_on_the_way_is_a_plain_name() {
     let tree = load(&[(
         HOME,

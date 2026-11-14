@@ -33,9 +33,15 @@ impl App {
             return;
         }
 
-        // The wheel scrolls history by three lines anywhere on the page, without changing focus.
+        // The wheel goes three rows, without changing focus: over a draft
+        // that shows only a part of itself in the draft, anywhere else in
+        // the history.
         if let Some(way) = way {
-            self.scroll(3, way);
+            let over = row > self.border && self.focus() != Focus::Question;
+
+            if !over || !self.view.composer.wheel(way == Way::On, 3) {
+                self.scroll(3, way);
+            }
             return;
         }
         if row < self.view.rows {
