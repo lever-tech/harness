@@ -244,6 +244,16 @@ pub(crate) fn request(
         Wire::AnthropicMessages => anthropic::request(to, tools, &messages, urls, digest)?,
     };
     request.unsent += unsent;
+
+    // A request that offers no tool does not name the field: an empty list
+    // is refused by some providers.
+    if request.body["tools"].as_array().is_some_and(Vec::is_empty)
+        && let Some(body) = request.body.as_object_mut()
+    {
+        body.remove("tools");
+        body.remove("parallel_tool_calls");
+    }
+
     Ok(request)
 }
 /// Body fields the harness writes itself: those of a request with every

@@ -331,7 +331,7 @@ pub(crate) fn frame_with_tools(cfg: &Config, used_mcp: bool, used_agent: bool) -
         tools.push(lh_core::conversation::agent_schema(
             &cfg.prompts.agent,
             profile.max_running_agents.0,
-            &profile.shells[0].0,
+            profile.shells.first().map(|(name, _)| name.as_str()),
         ));
     }
     Frame {

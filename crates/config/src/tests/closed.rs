@@ -160,8 +160,12 @@ fn shells_are_tools_by_their_names_in_the_order_written() {
     let many: Vec<String> = (0..17).map(|n| format!("s{n}: printf sh")).collect();
     let many = format!("shells: {{{}}}", many.join(", "));
 
+    // A profile may say it has none: then no tool is a shell.
+    let none = profile("shells: {}").unwrap();
+    assert!(none.profile.shells.is_empty());
+    assert!(crate::settings::frame(&none, &[]).tools.is_empty());
+
     for (fields, name) in [
-        ("shells: {}", "InvalidConfig"),
         (many.as_str(), "InvalidConfig"),
         ("shells: [bash]", "InvalidConfig"),
         ("shells: {bash: ''}", "InvalidConfig"),

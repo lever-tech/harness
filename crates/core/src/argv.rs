@@ -120,15 +120,15 @@ pub const SHELL_NAME: &str = "shell";
 /// description every request carries.
 pub const SHELL_LIMIT: usize = 16;
 
-/// Whether a session can keep `shells`: one to `SHELL_LIMIT`, each under a
-/// name of its own, with a launcher it can keep.
+/// Whether a session can keep `shells`: at most `SHELL_LIMIT`, each under
+/// a name of its own, with a launcher it can keep. It may have none.
 pub fn kept(shells: &[Shell]) -> bool {
     let named = |shell: &Shell| crate::conversation::shell_named(&shell.name);
     let once = |(index, shell): (usize, &Shell)| {
         (shells[..index].iter()).all(|other| other.name != shell.name)
     };
 
-    (1..=SHELL_LIMIT).contains(&shells.len())
+    shells.len() <= SHELL_LIMIT
         && shells.iter().all(named)
         && shells.iter().enumerate().all(once)
         && shells.iter().all(|shell| shell.launcher.shell().is_ok())
@@ -158,7 +158,7 @@ mod tests {
     }
 
     #[test]
-    fn a_session_keeps_one_to_sixteen_shells_each_under_its_own_name() {
+    fn a_session_keeps_up_to_sixteen_shells_each_under_its_own_name() {
         let shell = |name: &str, program: &str| Shell {
             name: name.into(),
             launcher: Argv::try_from(vec![program.to_owned(), "-c".to_owned()]).unwrap(),
@@ -168,9 +168,9 @@ mod tests {
 
         assert!(kept(&[shell("shell", "sh"), shell("db", "psql")]));
         assert!(kept(&many(SHELL_LIMIT)));
+        assert!(kept(&[]));
 
         for bad in [
-            Vec::new(),
             many(SHELL_LIMIT + 1),
             vec![shell("db", "sh"), shell("db", "psql")],
             vec![shell("mcp", "sh")],

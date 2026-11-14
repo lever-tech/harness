@@ -27,7 +27,7 @@ fields!(PROFILE {
     mcp: "[SERVER or {server, tools, name}...]" => "Selected servers and optional tool patterns; absent servers grant nothing.",
     agents: "[PROFILE...]" => "Profiles this model may start; cycles are refused.",
     policy: "POLICY name or record" => "Ordered whole-call rules per tool; default allows agent calls.",
-    shells: "{SHELL: LINE...}" => "The shells, 1 to 16, each a tool of its name: LINE is a command, at most 4096 bytes without NUL, that prints what the tool's commands run through, a word a line. Default: one, `shell`.",
+    shells: "{SHELL: LINE...}" => "The shells, at most 16, each a tool of its name: LINE is a command, at most 4096 bytes without NUL, that prints what the tool's commands run through, a word a line. Default: one, `shell`; `{}` for none.",
     mounts: "{NAME: PATH...}" => "Named host directories: the model reads them, you send their files.",
     private_mounts: "{NAME: PATH...}" => "Named host directories only you send files of; a name is in one of the two.",
     compact_threshold: "1 to 1000000000" => "Compact after a batch at this many tokens; default window less reserve.",

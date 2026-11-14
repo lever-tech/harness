@@ -553,7 +553,7 @@ impl App {
             None => (shells.first(), text),
         };
         let Some(shell) = shell else {
-            return self.tell("the session is not read yet".into());
+            return self.tell("the session has no shell".into());
         };
 
         let launch = Launch {

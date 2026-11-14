@@ -645,14 +645,18 @@ pub fn mcp_schema(text: &str, timeout: u32) -> Value {
 /// The `agent` tool: `text`, then how many sessions of its whole tree may
 /// be in a turn at once, `cap`. Which profiles a child may run with is the
 /// conversation's to say (`told`). `shell` is the tool whose `load` it
-/// reads as: the profile's first.
-pub fn agent_schema(text: &str, cap: u32, shell: &str) -> Value {
+/// reads as: the profile's first, when it has one.
+pub fn agent_schema(text: &str, cap: u32, shell: Option<&str>) -> Value {
     let description = format!("{} At most {cap} run at once.", text.trim_end());
+    let load = match shell {
+        Some(shell) => format!("Appended to the prompt; as {shell}'s `load`."),
+        None => "Appended to the prompt: a stored output or MOUNT/PATH.".into(),
+    };
     let mut properties = json!({
         "name":{"type":"string","maxLength":64,"description":"Child name: a new one starts a child, a known one gets the message."},
         "profile":{"type":"string","description":"Profile for a new child."},
         "prompt":{"type":"string","description":"Message to the child, complete enough to need no questions."},
-        "load":{"type":"string","description":format!("Appended to the prompt; as {shell}'s `load`.")},
+        "load":{"type":"string","description":load},
         "wait":{"type":"array","items":{"type":"string"},"description":"Children to wait for, [] for all."},
         "stop":{"type":"boolean","description":"Stop the child's current turn."},
     });

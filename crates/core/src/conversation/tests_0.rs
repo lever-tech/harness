@@ -227,8 +227,19 @@ fn an_agent_call_sends_waits_or_stops() {
         );
     }
     // Its schema names no profile: the conversation says which there are.
-    let schema = agent_schema("Start.", 4, "bash");
+    let schema = agent_schema("Start.", 4, Some("bash"));
     assert_eq!(schema["description"], "Start. At most 4 run at once.");
+
+    // With no shell to read as, its `load` says what it reads itself.
+    let load = |shell| agent_schema("", 1, shell)["parameters"]["properties"]["load"].clone();
+    assert_eq!(
+        load(Some("bash"))["description"],
+        "Appended to the prompt; as bash's `load`."
+    );
+    assert_eq!(
+        load(None)["description"],
+        "Appended to the prompt: a stored output or MOUNT/PATH."
+    );
     assert_eq!(schema["parameters"]["properties"]["timeout"]["minimum"], 0);
     assert_eq!(schema["parameters"]["required"], json!([]));
 }
