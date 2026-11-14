@@ -247,7 +247,7 @@ fn mounted(mounts: &BTreeMap<String, lh_config::layer::Mount>) -> Result<String>
                 let relative = path.strip_prefix(root).expect("mount entry");
                 let named = format!("{name}/{}", relative.display());
                 let mut head = Vec::new();
-                (file::regular(&path)?)
+                (file::within(root, relative)?)
                     .take(prompts::SKILL_HEAD as u64)
                     .read_to_end(&mut head)?;
                 let description = prompts::description(&head)?;

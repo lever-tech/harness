@@ -87,7 +87,7 @@ fn snapshot(settings: &Settings, sources: Vec<Outside>, grant: &Grant) -> Result
                             Error::new("UnknownMount")
                                 .with(Fact::Reason(format!("no mount is named {mount_name:?}")))
                         })?;
-                    let input = file::regular(&root.dir.join(path));
+                    let input = file::within(&root.dir, path.as_ref());
                     (name, input)
                 }
             };

@@ -247,7 +247,9 @@ the shell tool's description or reachable by the model.
 
 `load`, on `shell`, `mcp` and `agent`, reads `MOUNT/PATH`: plain names of
 files and directories, none `.` or `..`, at most 1024 bytes in all. Links
-are followed. Directories cannot be loaded. On `shell`, `load` without
+are followed while they stay in the mount, whose own directory may be a
+link: a mount shows what is in it, never what a file in it points at
+elsewhere. Directories cannot be loaded. On `shell`, `load` without
 `command` returns the file's content without a process or a policy check;
 with `command`, it supplies stdin. On `mcp`, it supplies the whole arguments
 as one JSON object of at most 16 MiB. On `agent`, it appends text to the prompt.
