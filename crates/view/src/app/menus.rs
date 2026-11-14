@@ -323,6 +323,8 @@ impl App {
     fn run(&mut self, command: &'static Command, intents: &mut Vec<Intent>) {
         let open = self.menus.len();
 
+        self.did(command, intents);
+
         match self.argument(command) {
             Some(stage) => self.menus.push(stage),
             None => self.act(command.action, intents),

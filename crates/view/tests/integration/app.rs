@@ -69,8 +69,70 @@ fn following() -> App {
     app
 }
 
+/// What a key asks of the surface. That the person pressed it is told
+/// too, and is its own test's matter.
 fn press(app: &mut App, key: Key) -> Vec<Intent> {
-    app.handle(Occurrence::Key(key), 0)
+    asked(app.handle(Occurrence::Key(key), 0))
+}
+
+/// Intents without what only tells the owner's journal.
+fn asked(mut intents: Vec<Intent>) -> Vec<Intent> {
+    intents.retain(|intent| !matches!(intent, Intent::Send(Up::Did { .. })));
+    intents
+}
+
+/// What the journal was told by `intents`.
+fn did(intents: &[Intent]) -> Vec<(&str, &str)> {
+    let told = intents.iter().filter_map(|intent| match intent {
+        Intent::Send(Up::Did { session, what }) => Some((session.as_str(), what.as_str())),
+        _ => None,
+    });
+
+    told.collect()
+}
+
+#[test]
+fn what_the_person_does_here_is_told_and_how_they_read_and_type_is_not() {
+    let mut app = following();
+    let key = |app: &mut App, key| app.handle(Occurrence::Key(key), 0);
+
+    // Typing, a line break and moving about are not told.
+    for typed in [char('a'), control('j'), Key::new(Code::PageUp)] {
+        assert!(did(&key(&mut app, typed)).is_empty());
+    }
+
+    // A command is, by its name or by what the help calls it, from a key
+    // and from the palette alike.
+    assert_eq!(did(&key(&mut app, control('t'))), [("root", "zoom")]);
+    assert_eq!(
+        did(&key(&mut app, Key::new(Code::Esc))),
+        [("root", "to the history")]
+    );
+    assert!(did(&key(&mut app, char('j'))).is_empty());
+
+    assert_eq!(did(&key(&mut app, char(':'))), [("root", "every command")]);
+    for typed in "zoom".chars() {
+        assert!(did(&key(&mut app, char(typed))).is_empty());
+    }
+    assert_eq!(
+        did(&key(&mut app, Key::new(Code::Enter))),
+        [("root", "zoom")]
+    );
+
+    // And so is another session coming on screen.
+    sessions::known(
+        &mut app,
+        vec![sessions::brief("root", 2), sessions::brief("other", 1)],
+        0,
+    );
+    key(&mut app, control('s'));
+    for typed in "other".chars() {
+        key(&mut app, char(typed));
+    }
+    assert_eq!(
+        did(&key(&mut app, Key::new(Code::Enter))),
+        [("other", "shown")]
+    );
 }
 
 fn char(ch: char) -> Key {

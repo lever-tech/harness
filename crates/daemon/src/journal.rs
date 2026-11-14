@@ -4,9 +4,11 @@
 //! line of `journal.jsonl` in the state directory: when it came, from which
 //! client, and the message itself, unchanged, as `up`. So is each answer
 //! that says no, as `down`: what was refused, what failed, a session that
-//! stopped on a fault. A session's log is what the session went through;
-//! this is what the person did, across all of them, and what came of it
-//! that no log holds. The prompts written before are recalled from it,
+//! stopped on a fault. A client also says what the person did in it that
+//! asks the owner for nothing (`did`: a command run, a session shown),
+//! and that is kept the same way. A session's log is what the session
+//! went through; this is what the person did, across all of them, and
+//! what came of it that no log holds. The prompts written before are recalled from it,
 //! and how a person works can be read from it.
 //!
 //! Nothing waits on it or fails for it: a line that cannot be written is

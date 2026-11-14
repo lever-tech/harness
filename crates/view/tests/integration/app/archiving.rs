@@ -8,7 +8,7 @@ use super::{
 fn gone(app: &mut App, sessions: &[&str]) -> Vec<Intent> {
     let sessions = sessions.iter().map(|id| (*id).to_owned()).collect();
 
-    app.handle(Occurrence::Down(Down::Gone { sessions }), 0)
+    asked(app.handle(Occurrence::Down(Down::Gone { sessions }), 0))
 }
 
 /// The session an `Archive` among `intents` asks for.
@@ -142,9 +142,9 @@ fn with_no_session_left_a_new_one_is_made_and_shown() {
     let mut app = following();
     known(&mut app, vec![brief("root", 1), brief("root/helper", 1)], 0);
 
-    let asked = gone(&mut app, &["root", "root/helper"]);
-    let [first, Intent::Send(Up::Create { tag, profile, .. })] = &asked[..] else {
-        panic!("a leave and a create, not {asked:?}");
+    let sent = gone(&mut app, &["root", "root/helper"]);
+    let [first, Intent::Send(Up::Create { tag, profile, .. })] = &sent[..] else {
+        panic!("a leave and a create, not {sent:?}");
     };
     assert_eq!(*first, leave("root"));
     assert_eq!(profile, "");
@@ -154,7 +154,7 @@ fn with_no_session_left_a_new_one_is_made_and_shown() {
         session: "fresh".into(),
     };
     assert_eq!(
-        app.handle(Occurrence::Down(made), 0),
+        asked(app.handle(Occurrence::Down(made), 0)),
         [Intent::Send(Up::Subscribe {
             session: "fresh".into()
         })]

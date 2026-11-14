@@ -74,7 +74,7 @@ fn a_key_or_paste_clears_feedback_before_its_deadline() {
 #[test]
 fn the_idle_stop_notice_uses_the_key_occurrences_clock() {
     let mut app = following();
-    assert!(app.handle(Occurrence::Key(control('c')), 250).is_empty());
+    assert!(asked(app.handle(Occurrence::Key(control('c')), 250)).is_empty());
 
     assert_eq!(app.due(250), Some(6_250));
     assert!(shown(&mut app, 6_249).contains("ctrl+c again leaves; the session goes on"));

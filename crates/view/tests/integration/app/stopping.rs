@@ -124,9 +124,9 @@ fn any_other_key_makes_the_next_idle_ctrl_c_ask_again() {
 #[test]
 fn a_ctrl_c_after_the_notice_is_gone_asks_again() {
     let mut app = following();
-    assert!(app.handle(Occurrence::Key(control('c')), 0).is_empty());
+    assert!(asked(app.handle(Occurrence::Key(control('c')), 0)).is_empty());
 
-    assert!(app.handle(Occurrence::Key(control('c')), 6_000).is_empty());
+    assert!(asked(app.handle(Occurrence::Key(control('c')), 6_000)).is_empty());
     assert!(text(&mut app).contains("ctrl+c again leaves; the session goes on"));
 
     app.handle(
@@ -136,7 +136,7 @@ fn a_ctrl_c_after_the_notice_is_gone_asks_again() {
         }),
         6_100,
     );
-    assert!(app.handle(Occurrence::Key(control('c')), 6_200).is_empty());
+    assert!(asked(app.handle(Occurrence::Key(control('c')), 6_200)).is_empty());
     assert_eq!(
         app.handle(Occurrence::Key(control('c')), 6_300),
         [Intent::Quit]
