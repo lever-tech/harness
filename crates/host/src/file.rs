@@ -202,6 +202,25 @@ pub fn regular(path: &Path) -> Result<File> {
     open().map_err(|error| error.path(path))
 }
 
+/// The regular file `path` names under the directory `root`, opened to read.
+/// Links are followed, the root's own too, but none out of it: a directory
+/// that is shown gives what is in it, not what something in it points at.
+pub fn within(root: &Path, path: &Path) -> Result<File> {
+    let real = |path: &Path| fs::canonicalize(path).map_err(|error| Error::from(error).path(path));
+
+    let named = root.join(path);
+    let root = real(root)?;
+    let file = real(&named)?;
+
+    if !file.starts_with(&root) {
+        let directory = Fact::Detail("directory", crate::error::home(&root));
+
+        return Err(Error::new("PathEscapes").with(directory).path(&named));
+    }
+
+    regular(&file)
+}
+
 /// `Ok` for an existing directory; else `InvalidDirectory`, naming the path
 /// and the system's reason.
 #[track_caller]

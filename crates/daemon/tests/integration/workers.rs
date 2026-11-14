@@ -520,11 +520,32 @@ fn outside_files_freeze_to_objects_or_fail_clearly() {
         assert_eq!(fs::read(objects.path(&value.id)).unwrap(), bytes);
     }
 
+    // A link in a mount is followed while it stays there: the mount shows
+    // what is in it, not what something in it points at.
+    let elsewhere = tempdir();
+    fs::write(elsewhere.path().join("key"), b"secret").unwrap();
+    let link = |to: &std::path::Path, name: &str| {
+        std::os::unix::fs::symlink(to, root.path().join(name)).unwrap();
+    };
+    link("notes".as_ref(), "same");
+    link(&elsewhere.path().join("key"), "key");
+
+    let back = session.actor.handle();
+    let inside = vec![Outside::Mounted("docs/same".into())];
+    session
+        .actor
+        .workers()
+        .freeze("c".into(), inside, grant.clone(), back);
+    let Mail::Input(Input::Frozen { frozen: Ok(_), .. }) = session.receive() else {
+        panic!("a link inside the mount is read")
+    };
+
     let large = fs::File::create(session.root.path().join("large")).unwrap();
     large.set_len(VALUE_LIMIT + 1).unwrap();
     for (source, expected) in [
         (Outside::Attachment("missing".into()), "cannot be read"),
         (Outside::Mounted("missing/path".into()), "no mount is named"),
+        (Outside::Mounted("docs/key".into()), "PathEscapes"),
         (Outside::Attachment("large".into()), "ValueLimit"),
     ] {
         let back = session.actor.handle();
