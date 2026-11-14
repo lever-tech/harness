@@ -59,7 +59,11 @@ impl App {
         } else if row > self.border {
             self.view.base = Focus::Composer;
         } else if row == self.border && column < self.badge {
-            self.act(Action::Sessions, intents);
+            // The parent's name goes to the parent; the rest lists them all.
+            match self.parent_at(column) {
+                Some(parent) => self.show(&parent),
+                None => self.act(Action::Sessions, intents),
+            }
         }
     }
 }

@@ -269,12 +269,10 @@ impl App {
             Some(Choice::Session(session)) => self.show(&session),
 
             Some(Choice::Line { key, .. }) => {
-                // The longest word typed is the likeliest to be the one meant.
-                let query = stage.menu.query().to_owned();
-                let word = query.split_whitespace().max_by_key(|word| word.len());
+                self.sought = stage.menu.query().to_owned();
 
                 self.menus.clear();
-                self.reveal(key, word.unwrap_or_default());
+                self.reveal(key);
             }
 
             Some(Choice::Profile(profile)) => {

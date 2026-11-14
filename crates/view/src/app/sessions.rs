@@ -12,9 +12,11 @@ use super::{
 use crate::{
     command::{Action, Focus, Way},
     menu::{Item, Menu},
+    outline::Block,
+    page::{self, Key, lines::Lines},
     roster,
 };
-use lh_front::{Line, line::Style};
+use lh_front::{Line, line::Style, width::columns};
 use lh_session::{
     protocol::Up,
     record::Seq,
@@ -323,20 +325,74 @@ impl App {
         }
     }
 
-    /// What the draft's border says at its left: where the person is, and
-    /// how many other sessions need them or run. What is zero is not said.
+    /// How the sessions beneath the one shown stand, in words: empty when
+    /// there are none.
+    pub(super) fn beneath(&self) -> String {
+        let beneath = format!("{}/", self.view.session);
+
+        let each: Vec<String> = (self.briefs.values())
+            .filter(|brief| brief.id.starts_with(&beneath))
+            .map(|brief| format!("{} {}", &brief.id[beneath.len()..], roster::state(brief)))
+            .collect();
+
+        match each.is_empty() {
+            true => String::new(),
+            false => format!("agents: {}", each.join(" · ")),
+        }
+    }
+
+    /// The blocks of the session shown: its history, and after it how the
+    /// sessions beneath it stood when the screen was last laid out.
+    pub(super) fn blocks(&self) -> Vec<Block<Key>> {
+        let mut blocks = page::blocks(&self.view.mirror, self.zoom);
+
+        blocks.extend(page::beneath(&self.agents));
+        blocks
+    }
+
+    /// What those blocks say.
+    pub(super) fn content(&self) -> Lines<'_> {
+        Lines::new(&self.view.mirror, &self.env).beneath(&self.agents)
+    }
+
+    /// The way down to the session shown, as the border says it: a mark
+    /// for what is further up than its parent, then the parent's id and
+    /// name.
+    fn above(&self) -> (&'static str, Option<(&str, String)>) {
+        let Some((parent, _)) = self.view.session.rsplit_once('/') else {
+            return ("", None);
+        };
+        let further = match parent.contains('/') {
+            true => "… › ",
+            false => "",
+        };
+
+        (further, Some((parent, self.label(parent))))
+    }
+
+    /// The session above the one shown, where the border names it at
+    /// `column`.
+    pub(super) fn parent_at(&self, column: usize) -> Option<String> {
+        let (further, parent) = self.above();
+        let (id, name) = parent?;
+
+        // The border begins with a rule and a space.
+        let from = 2 + columns(further);
+        let named = from..from + columns(&name);
+
+        named.contains(&column).then(|| id.to_owned())
+    }
+
+    /// What the draft's border says at its left: where the person is, how
+    /// many agents of this session run, and how many other sessions need
+    /// the person or run. What is zero is not said.
     pub(super) fn place(&self, waiting: usize) -> Line {
         let session = &self.view.session;
-        let ends = session.match_indices('/').map(|(at, _)| at);
-        let above: Vec<&str> = ends.map(|end| &session[..end]).collect();
+        let (further, parent) = self.above();
 
-        // The parent is named, and those above it are only said to be.
-        let mut crumbs = String::new();
-        if above.len() > 1 {
-            crumbs.push_str("… › ");
-        }
-        if let Some(parent) = above.last() {
-            crumbs.push_str(&self.label(parent));
+        let mut crumbs = String::from(further);
+        if let Some((_, name)) = &parent {
+            crumbs.push_str(name);
             crumbs.push_str(" › ");
         }
         crumbs.push_str(&self.label(session));
@@ -346,9 +402,20 @@ impl App {
             .filter(|brief| brief.parent().is_none() && brief.attention() == Attention::Running)
             .count();
 
+        let beneath = format!("{session}/");
+        let agents = others()
+            .filter(|brief| brief.id.starts_with(&beneath))
+            .filter(|brief| brief.attention() == Attention::Running)
+            .count();
+
         let mut line = Line::new(Style::Chrome, "─ ");
         line.0
             .extend(Line::new(Style::Muted, &format!("{crumbs} ")).0);
+        if agents > 0 {
+            let agents = page::count(agents, "agent");
+
+            line = line.and(Style::Muted, format!("· {agents} at work "));
+        }
         if waiting > 0 {
             line = line.and(Style::Ask, format!("· {waiting} waiting "));
         }

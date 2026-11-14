@@ -42,6 +42,7 @@ fn zoomed(mirror: &Mirror, zoom: Zoom) -> Vec<String> {
                 Key::Saying => "saying".into(),
                 Key::Queued(id) => format!("queued {id}"),
                 Key::Between(id) => format!("between, from {}", id.seq),
+                Key::Agents => "agents".into(),
             };
 
             format!("{}{shape}: {what}", "  ".repeat(block.depth))

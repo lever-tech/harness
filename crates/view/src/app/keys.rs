@@ -36,7 +36,7 @@ impl App {
 
                 let moves = matches!(
                     command.action,
-                    Action::Step(_) | Action::Scroll(_) | Action::Prompt(_)
+                    Action::Step(_) | Action::Scroll(_) | Action::Prompt(_) | Action::Again(_)
                 );
                 let times = if moves {
                     count.unwrap_or(1).min(REPEAT)
@@ -220,10 +220,18 @@ impl App {
 
             Action::Copy => self.copy(intents),
 
+            Action::Read => {
+                if let Some(text) = self.selected() {
+                    intents.push(Intent::Read(text));
+                }
+            }
+
             Action::Search => {
                 let stage = self.search();
                 self.menus.push(stage);
             }
+
+            Action::Again(way) => self.again(way),
 
             Action::Toggle => {
                 self.fold(None);
