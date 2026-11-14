@@ -47,7 +47,7 @@ pub struct Profile {
     pub media: Vec<Kind>,
     pub mcp: Vec<McpEntry>,
     pub agents: Vec<String>,
-    pub max_running_agents: Int<1, 64>,
+    pub max_running_agents: Int<1, 1024>,
     pub extra_body: Option<Map<String, Value>>,
     pub shell: String,
     /// Each prompt's files; unset, the built-in prompt.
