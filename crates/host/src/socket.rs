@@ -448,7 +448,19 @@ mod tests {
         assert_eq!(bind(&path).err().unwrap().name(), "SocketInUse");
         assert_eq!(fs::symlink_metadata(&path).unwrap().ino(), before.ino());
         drop(listener);
-        let bound = bind(&path).unwrap();
+
+        // A process that another test is starting holds the listener too
+        // until it execs: only then is the socket nobody's.
+        let begun = std::time::Instant::now();
+        let bound = loop {
+            match bind(&path) {
+                Ok(bound) => break bound,
+                Err(error) => {
+                    assert_eq!(error.name(), "SocketInUse");
+                    assert!(begun.elapsed() < lh_testkit::HANG, "somebody listens");
+                }
+            }
+        };
         assert_eq!(fs::symlink_metadata(&path).unwrap().mode() & 0o7777, 0o600);
         drop(bound);
     }

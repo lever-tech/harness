@@ -7,6 +7,7 @@ mod mcp;
 mod pipe;
 mod resolve;
 mod run;
+mod serve;
 mod sessions;
 mod setup;
 use help::*;
@@ -70,6 +71,12 @@ const SPECS: &[Spec] = &[
         "[--config FILE] [--state-dir DIR]",
         "be the daemon's socket on stdin and stdout, for a client elsewhere: its --host",
         pipe::run,
+    ),
+    (
+        "serve",
+        "[--config FILE] [--state-dir DIR] [--listen ADDRESS]",
+        "give a browser the page and the daemon's lines over HTTP, on this machine only",
+        serve::run,
     ),
     (
         "next",

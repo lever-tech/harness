@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en" data-border="/*border*/">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+<meta name="referrer" content="no-referrer">
+<title>lh</title>
+<style>
+/* A role's class is its name in a theme. These are the looks of the built-in
+   theme; what the owner's configuration states follows and wins. */
+html, body { height: 100%; margin: 0; }
+/*theme*/
+body, .text { color: #d5d1c8; background: #15161b; }
+.prompt { color: #f1eee6; background: #22242d; }
+.muted, .marker { color: #817f7a; }
+.chrome { color: #4b4e5c; }
+.heading { color: #f1eee6; font-weight: bold; }
+.code { color: #9ccbbd; }
+.link { color: #8fb4e0; text-decoration: underline; }
+.strong { font-weight: bold; }
+.emphasis { font-style: italic; }
+.ask { color: #f0b866; font-weight: bold; }
+.notice { color: #f0b866; }
+.fault { color: #ec8573; }
+.selection { background: #2b2e3a; }
+/*end*/
+/* The screen is rows of cells, as a terminal's: one font, one height a row. */
+#screen {
+  position: fixed; inset: 0; margin: 0; overflow: hidden; outline: none;
+  font: 14px/1.4 ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-variant-ligatures: none; cursor: default; user-select: none;
+  -webkit-user-select: none; touch-action: none;
+}
+#screen > div { height: 1.4em; white-space: pre; }
+#caret { position: absolute; width: 1ch; height: 1.4em; background: currentColor; opacity: .55; pointer-events: none; }
+/* What takes the keys of a keyboard on glass: where the caret is, unseen. */
+#keys {
+  position: absolute; width: 1ch; height: 1.4em; padding: 0; border: 0; opacity: 0;
+  resize: none; font: inherit; font-size: 16px; pointer-events: none;
+}
+#probe { position: absolute; visibility: hidden; white-space: pre; }
+</style>
+<pre id="screen"><span id="probe">0000000000</span><div class="muted">reaching lh</div></pre>
+<script type="module" src="lh.js"></script>

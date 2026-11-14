@@ -130,7 +130,7 @@ pub(super) fn next(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u
 /// that cannot be read is said while the screen is still the shell's. With
 /// no file there is no theme to read, and what is missing is the owner's
 /// to say.
-fn looks(invocation: &Invocation<'_>) -> Result<Looks> {
+pub(super) fn looks(invocation: &Invocation<'_>) -> Result<Looks> {
     match Config::looks(&config_path(invocation)?) {
         Err(error) if error.name() == Error::FILE_NOT_FOUND => Ok(Looks {
             theme: Default::default(),

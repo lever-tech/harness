@@ -243,6 +243,11 @@ impl App {
         })
     }
 
+    /// The session on screen.
+    pub fn session(&self) -> &str {
+        &self.view.session
+    }
+
     /// What to ask of the owner first.
     pub fn open(&mut self) -> Vec<Intent> {
         let mut intents = vec![Intent::Send(Up::Watch), Intent::Send(Up::Recall)];

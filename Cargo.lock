@@ -159,6 +159,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "lh-page"
+version = "0.0.0"
+dependencies = [
+ "lh-front",
+ "lh-session",
+ "lh-view",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "lh-session"
 version = "0.0.0"
 dependencies = [

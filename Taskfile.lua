@@ -58,6 +58,7 @@ task("test", seq(
   tests(2, "-p", "lh-session"),
   tests(2, "-p", "lh-daemon"),
   tests(2, "-p", "lh-view"),
+  tests(1, "-p", "lh-page"),
   tests(2, "-p", "lh-terminal"),
   tests(1, "-p", "lh", "--bin", "lh"),
   -- Cut ports, unscaled: binary 9.32 s (96 passed, 4 ignored).
