@@ -131,6 +131,14 @@ fn a_name_and_an_effort_are_set_from_the_palette() {
 
     // The border says the effort that is in force.
     assert!(text(&mut app).contains(" p · m · low ─"));
+
+    // During a turn either waits for its end, and that is said.
+    let [working, _] = asking("c1");
+    app.handle(working, 0);
+    kind(&mut app, "/name ");
+    kind(&mut app, "later");
+    enter(&mut app);
+    assert!(text(&mut app).contains("taken when this turn ends"));
 }
 
 #[test]

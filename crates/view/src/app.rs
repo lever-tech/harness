@@ -13,6 +13,7 @@ mod mouse;
 mod recall;
 mod search;
 mod sessions;
+mod start;
 mod view;
 
 use crate::{
@@ -257,7 +258,12 @@ impl App {
         }
 
         if let Some(prompt) = prompt {
+            // One that may name files goes once the owner has listed them.
+            let mentions = |word: &str| word.starts_with(along::SIGIL);
+            let waits = prompt.split_whitespace().any(mentions);
+
             match self.view.composer.set(prompt) {
+                Ok(()) if waits => self.along.waits = true,
                 Ok(()) => self.act(Action::Send, &mut intents),
                 Err(_) => self.tell("not sent: that is too long for a prompt".into()),
             }
@@ -392,6 +398,7 @@ impl App {
 
         // What is always in sight, between the history and the draft.
         let mut facts = Live::new(&self.view.mirror, self.view.status_ms).facts(now_ms, width);
+        facts.extend(self.start(width));
         facts.extend(self.standing(width));
         if let Some(notice) = self.notice.as_ref().or(self.lost.as_ref()) {
             let lines = Line::new(Style::Notice, notice).wrap(width);
@@ -611,12 +618,12 @@ impl App {
             Down::Profiles { profiles, .. } => self.offer(profiles),
 
             Down::Loadable { tag, files } => {
-                self.listed(tag, files);
+                self.listed(tag, files, intents);
             }
 
             // A profile whose files cannot be listed has none to mention:
             // sending one says why.
-            Down::Failed { tag, .. } if self.listed(tag, Vec::new()) => {}
+            Down::Failed { tag, .. } if self.listed(tag, Vec::new(), intents) => {}
 
             Down::Recall { prompts } => self.recalled(prompts),
 

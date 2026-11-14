@@ -26,6 +26,8 @@ pub(super) struct Along {
     files: Vec<Loadable>,
     /// The tag of an asking not answered yet.
     asked: Option<u64>,
+    /// The draft is a prompt of the way in, sent once the files are known.
+    pub(super) waits: bool,
 }
 
 impl Along {
@@ -66,7 +68,12 @@ impl App {
 
     /// The owner answered the asking of `tag`, with the files or with
     /// none it could list. False when the tag was for something else.
-    pub(super) fn listed(&mut self, tag: u64, files: Vec<Loadable>) -> bool {
+    pub(super) fn listed(
+        &mut self,
+        tag: u64,
+        files: Vec<Loadable>,
+        intents: &mut Vec<Intent>,
+    ) -> bool {
         if self.along.asked != Some(tag) {
             return false;
         }
@@ -84,6 +91,10 @@ impl App {
                 items(&self.along.files),
                 |a, b| matches!((a, b), (Choice::File(a), Choice::File(b)) if a == b),
             );
+        }
+
+        if std::mem::take(&mut self.along.waits) {
+            self.act(Action::Send, intents);
         }
         true
     }

@@ -110,6 +110,26 @@ fn a_word_that_begins_commands_names_what_may_follow_it() {
 }
 
 #[test]
+fn what_a_session_is_made_with_is_refused_for_one_that_is_made() {
+    for line in [
+        "--session a --profile b",
+        "attach --session a --auto",
+        "run --session a --prompt x --profile b",
+    ] {
+        let args = args(line);
+        let invocation = parse(&args).unwrap();
+        let error = (invocation.spec.3)(&invocation, &mut Vec::new())
+            .err()
+            .unwrap();
+
+        assert!(
+            error.report(false).contains("--profile and --auto"),
+            "{line}"
+        );
+    }
+}
+
+#[test]
 fn grammar_rejects_ambiguity() {
     for line in [
         "run",

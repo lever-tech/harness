@@ -65,6 +65,10 @@ fn synchronized_frames_batch_keys_and_keep_terminal_modes_balanced() {
     drop(connection);
     let mut tty = Pty::attach(root.path(), &owner.state, None);
     let session = tty.session(&owner.state);
+
+    // The session is known to be empty: nothing else is on its way.
+    tty.shown("every command");
+
     let before = tty.output.len();
     tty.send(&[b'x'; 100]);
     tty.shown(&"x".repeat(80));

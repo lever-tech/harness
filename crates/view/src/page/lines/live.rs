@@ -1,7 +1,7 @@
 //! The always-visible status surface, separate from scrollable history.
-use super::format;
+use super::{calls, format};
 use lh_core::status::{Phase, Status};
-use lh_front::{Line, line::Style};
+use lh_front::{Line, line::Style, width::columns};
 use lh_session::protocol::{Mirror, Question};
 
 /// How much a fact matters where the rows are few: the first keeps its
@@ -32,7 +32,8 @@ impl Fact {
 
 /// The facts in the rows they may have, in the order given. What must be
 /// read takes up to `most` rows, the heaviest first; an aside only what is
-/// then left of `calm`. A fact that loses rows ends in a mark.
+/// then left of `calm`. A fact that loses rows ends in a mark, and
+/// one that must be read in their count.
 pub fn fit(mut facts: Vec<Fact>, width: usize, most: usize, calm: usize) -> Vec<Line> {
     let mut order: Vec<usize> = (0..facts.len()).collect();
     order.sort_by_key(|at| facts[*at].weight);
@@ -48,12 +49,15 @@ pub fn fit(mut facts: Vec<Fact>, width: usize, most: usize, calm: usize) -> Vec<
         let room = most.saturating_sub(used);
 
         if fact.lines.len() > room {
+            // How much of an aside is not shown is not worth its columns.
+            let more = match fact.weight {
+                Weight::Aside => None,
+                _ => Some(fact.lines.len() - room),
+            };
             fact.lines.truncate(room);
 
             if let Some(last) = fact.lines.pop() {
-                let cut = last.clip(width.saturating_sub(1));
-
-                fact.lines.push(cut.and(Style::Muted, "…".into()));
+                fact.lines.push(cut(last, more, width));
             }
         }
         used += fact.lines.len();
@@ -62,11 +66,25 @@ pub fn fit(mut facts: Vec<Fact>, width: usize, most: usize, calm: usize) -> Vec<
     facts.into_iter().flat_map(|fact| fact.lines).collect()
 }
 
+/// A fact's last row that shows, marked as not its end, with how many
+/// rows do not show where that is said and has room.
+fn cut(last: Line, more: Option<usize>, width: usize) -> Line {
+    let counted = more.map(|more| format!("… +{more}"));
+    let mark = counted
+        .filter(|counted| columns(counted) < width)
+        .unwrap_or_else(|| "…".into());
+    let room = width.saturating_sub(columns(&mark));
+
+    last.clip(room).and(Style::Muted, mark)
+}
+
 /// An owner's live facts anchored to the client's monotonic observation time.
 /// Replace this snapshot on owner updates, not on each timer repaint.
 pub struct Live {
     status: Option<Status>,
     question: Option<Question>,
+    /// What the question's call would do, whole, once its record is here.
+    asked: Option<String>,
     fault: Option<String>,
     at_ms: u64,
 }
@@ -74,9 +92,13 @@ pub struct Live {
 impl Live {
     /// Capture live facts and when the client observed this status, without history layout.
     pub fn new(mirror: &Mirror, at_ms: u64) -> Self {
+        let question = mirror.question.as_ref();
+        let asked = question.and_then(|question| mirror.history().waiting(&question.call));
+
         Self {
             status: mirror.status.clone(),
             question: mirror.question.clone(),
+            asked: asked.map(calls::source),
             fault: mirror.fault.clone(),
             at_ms,
         }
@@ -95,9 +117,10 @@ impl Live {
         }
 
         if let Some(question) = &self.question {
+            // Until the call's record is here, the status has its beginning.
             let label = self.status.as_ref();
             let label = label.and_then(|status| status.call.as_deref());
-            let label = label.unwrap_or(&question.call);
+            let label = self.asked.as_deref().or(label).unwrap_or(&question.call);
 
             fact(Weight::Asked, &format!("allow? {label}"), Style::Ask);
             fact(Weight::Aside, &question.why, Style::Muted);

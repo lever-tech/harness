@@ -5,6 +5,7 @@
 //! whether it is shown or not, so coming back asks the owner for nothing.
 use super::Intent;
 use crate::{command::Focus, composer::Composer, outline::Outline, page};
+use lh_core::conversation::Message;
 use lh_front::Line;
 use lh_session::{
     protocol::{Event, Mirror, Up, Want},
@@ -143,6 +144,17 @@ impl View {
             self.restore(draft);
         }
 
+        // Prompts that waited were given back: this client's are the
+        // person's to send again.
+        let told = match self.given_back(&event, client) {
+            Some(text) if self.composer.is_empty() => {
+                self.restore(text);
+                Some("not sent, the turn did not end well: back in the draft".into())
+            }
+            Some(_) => Some("not sent, the turn did not end well: recall has it".into()),
+            None => told,
+        };
+
         let live = matches!(event, Event::Record { .. });
         let glance = &self.mirror.glance;
         let (shell, profile) = (glance.shell.clone(), glance.profile.clone());
@@ -169,6 +181,24 @@ impl View {
         }
 
         told
+    }
+
+    /// What `client` wrote of the queued prompts `event` gives back.
+    fn given_back(&self, event: &Event, client: &str) -> Option<String> {
+        let Event::Record { record, .. } = event else {
+            return None;
+        };
+        let Record::Withdrawn { inputs } = &**record else {
+            return None;
+        };
+
+        let queue = self.mirror.glance.queue.iter();
+        let own = queue.filter(|input| input.client == client && inputs.contains(&input.id));
+        let texts: Vec<&str> = own
+            .map(|input| Message::written(&input.text, input.own))
+            .collect();
+
+        (!texts.is_empty()).then(|| texts.join("\n\n"))
     }
 
     /// The session did not take what was sent under `key`. A prompt comes
