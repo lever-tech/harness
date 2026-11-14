@@ -3,6 +3,7 @@ mod values;
 
 use super::{Job, Settings, output};
 use crate::actor::Handle;
+use lh_config::layer::McpTransport;
 use lh_core::{
     conversation::{Message, OUTPUT_LIMIT, SERVER_FAILED, Status, ToolResult},
     error::{Error, Fact, Result},
@@ -118,61 +119,56 @@ fn perform(
     flag: &Flag,
 ) -> Result<Message> {
     cancel::check(flag)?;
+
     let config = &settings.config;
     let args = &call.arguments;
     let server = args.server.as_str();
+    let unknown = || refused(format!("unknown server {server:?}"));
+
     if !grant.shows(server, args.tool.as_deref()) {
-        return Err(refused(format!("unknown server {server:?}")));
+        return Err(unknown());
     }
-    let configured = config
-        .profile
-        .mcp_servers
-        .get(server)
-        .ok_or_else(|| refused(format!("unknown server {server:?}")))?;
-    let no_tool = |tool: &str| {
-        format!("server {server:?} has no tool {tool:?}; list them with {{\"server\":{server:?}}}")
-    };
+    let configured = config.profile.mcp_servers.get(server).ok_or_else(unknown)?;
     let arguments = arguments(settings, args, loads)?;
+
+    // One time limit for all of it, finding the tools included.
     let timeout = args
         .timeout
         .or(configured.timeout_s.map(|seconds| seconds.0))
         .unwrap_or(config.profile.command_timeout_s.0);
     let started = settings.clock.moment();
     let deadline = settings.clock.now() + Duration::from_secs(u64::from(timeout));
-    let dir = Directory::open(&settings.directory)?;
-    let launch = match &configured.transport {
-        lh_config::layer::McpTransport::Stdio(command) => Some(Launch {
-            program: &command.program,
-            args: &command.args,
-            environment: config.variables.as_slice().to_vec(),
-            directory: config.path.parent(),
-            logs: Some(&dir),
-        }),
-        lh_config::layer::McpTransport::Http(_) => None,
-    };
-    let target = match (&launch, &configured.transport) {
-        (Some(launch), _) => mcp::Target::Stdio(launch),
-        (_, lh_config::layer::McpTransport::Http(remote)) => mcp::Target::Http(remote),
-        _ => unreachable!("transport and launch agree"),
-    };
     let until = (deadline, flag);
+
+    let dir = Directory::open(&settings.directory)?;
+    let launch;
+    let (target, remote) = match &configured.transport {
+        McpTransport::Stdio(command) => {
+            launch = Launch {
+                program: &command.program,
+                args: &command.args,
+                environment: config.variables.as_slice().to_vec(),
+                directory: config.path.parent(),
+                logs: Some(&dir),
+            };
+
+            (mcp::Target::Stdio(&launch), false)
+        }
+        McpTransport::Http(remote) => (mcp::Target::Http(remote), true),
+    };
     let tools = |fresh| settings.servers.tools(server, target, fresh, until);
+
+    // A tool the server is known not to have is not asked for.
     let catalog = args.tool.as_ref().map(|_| tools(false));
+
     if let Some(tool) = &args.tool
         && let Some(Ok(catalog)) = &catalog
         && catalog.dropped == 0
         && !catalog.tools.iter().any(|listed| listed.name == *tool)
     {
-        let result = ToolResult {
-            error: Some("UnknownTool".into()),
-            ..ToolResult::new(Status::Failed)
-        };
-        return Ok(Message::tool(
-            call.tool_call_id.clone(),
-            result,
-            format!("not run: {}", no_tool(tool)),
-        ));
+        return Ok(absent(call, server, tool));
     }
+
     let objects = Objects::open(&settings.directory)?;
     let capture = output::Capture::new(
         settings,
@@ -183,76 +179,103 @@ fn perform(
         timeout,
         started,
     )?;
+
+    // No tool lists them, a tool alone describes it, a tool with
+    // arguments is called. A local server whose tools could not be listed
+    // is still called.
     let given = match (catalog, &args.tool, &arguments) {
-        (Some(Err(error)), _, _)
-            if matches!(
-                configured.transport,
-                lh_config::layer::McpTransport::Http(_)
-            ) || arguments.is_none() =>
-        {
-            Err(error)
-        }
+        (Some(Err(error)), _, _) if remote || arguments.is_none() => Err(error),
         (_, None, _) => tools(true).map(|catalog| {
-            (
-                mcp::listing(visible(grant, server, &catalog), catalog.dropped),
-                false,
-            )
+            let shown = visible(grant, server, &catalog);
+
+            (mcp::listing(shown, catalog.dropped), false)
         }),
-        (Some(Ok(catalog)), Some(tool), None) => {
-            let described = match visible(grant, server, &catalog)
-                .find(|listed| listed.name == *tool)
-            {
-                Some(tool) => (mcp::describe(tool), false),
-                None if catalog.dropped == 0 => (
-                    format!("server {server:?} no longer lists tool {tool:?}\n"),
-                    true,
-                ),
-                None => (
-                    format!(
-                        "server {server:?} lists more tools than lh keeps ({} left out), so tool {tool:?} has no description here; call it with arguments\n",
-                        catalog.dropped
-                    ),
-                    true,
-                ),
-            };
-            Ok(described)
-        }
+        (Some(Ok(catalog)), Some(tool), None) => Ok(described(grant, server, &catalog, tool)),
         (_, Some(tool), Some(arguments)) => {
-            match settings
-                .servers
-                .call_raw(server, target, (tool, arguments), until)
-            {
+            let asked = (tool.as_str(), arguments);
+
+            match settings.servers.call_raw(server, target, asked, until) {
                 Ok(raw) => return values::finish(settings, &objects, call, number, started, &raw),
                 Err(error) => Err(error),
             }
         }
         _ => unreachable!("a tool has a catalog result"),
     };
+
     let bytes = match &given {
         Ok((text, _)) => text.as_bytes(),
         Err(Failure::Oversized(bytes)) => bytes.as_slice(),
         Err(_) => b"",
     };
-    let exit = |code| Some(ExitStatus::from_raw(code << 8));
-    let (end, note) = match &given {
-        Ok((_, failed)) => ((Status::Exited, None, exit(i32::from(*failed))), None),
-        Err(Failure::Timeout) => ((Status::Timeout, None, None), None),
-        Err(Failure::Cancelled) => ((Status::Cancelled, None, None), None),
-        Err(Failure::Oversized(_)) => (
-            (Status::Limit, Some("OutputLimit"), None),
-            Some(format!(
-                "its answer was past the {} MiB lh keeps: the start is saved, and the rest was skipped; the server is still running",
-                OUTPUT_LIMIT / (1024 * 1024)
-            )),
-        ),
-        Err(Failure::Incompatible(kind)) => (
-            (Status::Failed, Some(SERVER_FAILED), None),
-            Some(format!("server {server:?}: {}", kind.message())),
-        ),
-        Err(Failure::Failed(why)) => (
-            (Status::Failed, Some(SERVER_FAILED), None),
-            Some(format!("server {server:?}: {why}")),
-        ),
-    };
+    let (end, note) = ended(server, &given);
+
     capture.finish(end, bytes, note.as_deref())
 }
+
+/// The answer to a call of a `tool` its server does not list: nothing ran.
+fn absent(call: &McpCall, server: &str, tool: &str) -> Message {
+    let result = ToolResult {
+        error: Some("UnknownTool".into()),
+        ..ToolResult::new(Status::Failed)
+    };
+    let text = format!(
+        "not run: server {server:?} has no tool {tool:?}; list them with {{\"server\":{server:?}}}"
+    );
+
+    Message::tool(call.tool_call_id.clone(), result, text)
+}
+
+/// What `tool` takes, and whether that could not be said.
+fn described(grant: &Grant, server: &str, catalog: &mcp::Catalog, tool: &str) -> (String, bool) {
+    let dropped = catalog.dropped;
+
+    match visible(grant, server, catalog).find(|listed| listed.name == tool) {
+        Some(tool) => (mcp::describe(tool), false),
+        None if dropped == 0 => (
+            format!("server {server:?} no longer lists tool {tool:?}\n"),
+            true,
+        ),
+        None => (
+            format!(
+                "server {server:?} lists more tools than lh keeps ({dropped} left out), so tool {tool:?} has no description here; call it with arguments\n"
+            ),
+            true,
+        ),
+    }
+}
+
+/// How a call that gave text or failed ends for the capture, and what the
+/// model is told beside it.
+fn ended(
+    server: &str,
+    given: &std::result::Result<(String, bool), Failure>,
+) -> (End, Option<String>) {
+    let failed = |why: &dyn std::fmt::Display| {
+        let end = (Status::Failed, Some(SERVER_FAILED), None);
+
+        (end, Some(format!("server {server:?}: {why}")))
+    };
+
+    match given {
+        Ok((_, failed)) => {
+            let exit = ExitStatus::from_raw(i32::from(*failed) << 8);
+
+            ((Status::Exited, None, Some(exit)), None)
+        }
+        Err(Failure::Timeout) => ((Status::Timeout, None, None), None),
+        Err(Failure::Cancelled) => ((Status::Cancelled, None, None), None),
+        Err(Failure::Oversized(_)) => {
+            let note = format!(
+                "its answer was past the {} MiB lh keeps: the start is saved, and the rest was skipped; the server is still running",
+                OUTPUT_LIMIT / (1024 * 1024)
+            );
+
+            ((Status::Limit, Some("OutputLimit"), None), Some(note))
+        }
+        Err(Failure::Incompatible(kind)) => failed(&kind.message()),
+        Err(Failure::Failed(why)) => failed(why),
+    }
+}
+
+/// How a capture ends: the status, the error's name, the exit status.
+type End = (Status, Option<&'static str>, Option<ExitStatus>);

@@ -4,7 +4,7 @@ use crate::{
     read,
     schema::{self, Record},
     settings::Profile,
-    tree::Tree,
+    tree::{At, Found, Tree},
 };
 use lh_core::error::{Error, Result};
 use std::{
@@ -58,22 +58,24 @@ pub fn check(
         .iter()
         .map(|(name, found)| (found.id.clone(), name.clone()))
         .collect();
-    let mut result = Check {
-        errors: Vec::new(),
-        checked: 0,
-        listed: profiles.len(),
-    };
+
+    // What is wrong in one place is said once, however many reach it.
+    let mut errors = Vec::new();
     let mut reported = BTreeSet::new();
     let mut record = |error: Error| {
         if reported.insert(error.report(false)) {
-            result.errors.push(error);
+            errors.push(error);
         }
     };
+
+    // Each listed profile, then every agent they reach, once, in the
+    // order written.
     let mut checked = BTreeSet::new();
     let mut todo = Vec::new();
     for (name, found) in profiles.iter().rev() {
         todo.push((name.clone(), found.at, found.id.clone()));
     }
+
     while let Some((name, at, id)) = todo.pop() {
         if !checked.insert(id) {
             continue;
@@ -81,30 +83,19 @@ pub fn check(
         if let Err(error) = read::inspect(path, tree, &name, at, &listed, &prompts) {
             record(error);
         }
-        if let Ok(profile) = Record::read(tree, at, schema::PROFILE)
-            && let Some(agents) = profile.get("agents")
-        {
-            match tree.input(agents) {
-                Ok(agents) => {
-                    if let lh_yaml::Value::List(items) = &agents.node.value {
-                        for node in items.iter().rev() {
-                            match tree.profile(agents.inside(node)) {
-                                Ok(found) => {
-                                    let name = listed
-                                        .get(&found.id)
-                                        .cloned()
-                                        .unwrap_or_else(|| found.id.clone());
-                                    todo.push((name, found.at, found.id));
-                                }
-                                Err(error) => record(error),
-                            }
-                        }
-                    }
+
+        for agent in agents(tree, at).into_iter().rev() {
+            match agent {
+                Ok(found) => {
+                    let name = listed.get(&found.id).unwrap_or(&found.id).clone();
+
+                    todo.push((name, found.at, found.id));
                 }
                 Err(error) => record(error),
             }
         }
     }
+
     if let Some((_, first)) = profiles.first() {
         if let Err(error) = read::graph(tree, first, &listed, true) {
             record(error);
@@ -112,14 +103,43 @@ pub fn check(
     } else {
         record(Error::new("MissingProfile"));
     }
+
     if let Err(error) = crate::theme::theme(tree) {
         record(error);
     }
+
     if tree.find("default")?.is_some()
         && let Err(error) = read::select(tree, None)
     {
         record(error);
     }
-    result.checked = checked.len();
-    Ok(result)
+
+    Ok(Check {
+        errors,
+        checked: checked.len(),
+        listed: profiles.len(),
+    })
+}
+
+/// The profiles the one at `at` names as its agents, as written. A
+/// profile that does not read as one names none here: inspecting it said
+/// why.
+fn agents<'a>(tree: &'a Tree, at: At<'a>) -> Vec<Result<Found<'a>>> {
+    let Ok(profile) = Record::read(tree, at, schema::PROFILE) else {
+        return Vec::new();
+    };
+    let Some(agents) = profile.get("agents") else {
+        return Vec::new();
+    };
+
+    let agents = match tree.input(agents) {
+        Ok(agents) => agents,
+        Err(error) => return vec![Err(error)],
+    };
+    let lh_yaml::Value::List(items) = &agents.node.value else {
+        return Vec::new();
+    };
+    let named = items.iter().map(|node| tree.profile(agents.inside(node)));
+
+    named.collect()
 }
