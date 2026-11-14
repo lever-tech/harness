@@ -3,7 +3,7 @@
 //! A client like the terminal, with nobody at it. It follows its own prompt:
 //! the turn that takes it, and that turn's end. A question in a tree a
 //! person attends is left for them, and this leaves saying so.
-use super::{Invocation, config_path, exit_code, invalid, prompt};
+use super::{Invocation, config_path, exit_code, invalid, prompt, resolve::Wanted};
 use lh_core::{
     conversation::Role,
     error::{Error, Fact, Result},
@@ -56,10 +56,11 @@ pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8
         return Err(invalid("--continue needs a session to go on with", None));
     }
 
-    if named != "new" && (invocation.has("profile") || invocation.has("auto")) {
-        // They are what a session is made with, and this one is made.
-        return Err(invalid("--profile and --auto need --session new", None));
+    if named != "new" && invocation.has("auto") {
+        // It is what a session is made with, and this one is made.
+        return Err(invalid("--auto needs --session new", None));
     }
+    let wanted = Wanted::read(invocation)?;
 
     let _signals = Signals::install()?;
     // An owner started here for a new session needs a configuration: one
@@ -87,6 +88,13 @@ pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8
         }
         id => super::resolve::session(&mut connection, id)?,
     };
+
+    // The prompt goes to the session that was asked for, or not at all.
+    let mut seen = |down: &Down| match json {
+        true => line(&mut *out, down),
+        false => Ok(()),
+    };
+    wanted.settle(&mut connection, &session, named == "new", &mut seen)?;
 
     connection.send(&Up::Subscribe {
         session: session.clone(),

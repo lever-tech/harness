@@ -159,6 +159,61 @@ fn a_profile_and_a_shell_asked_for_together_run_the_new_profiles_line() {
 }
 
 #[test]
+fn a_command_line_changes_the_session_before_its_prompt_or_sends_nothing() {
+    let provider = Peer::start(vec![response(&chat(None))]);
+    let root = tempdir();
+
+    write(
+        &root.path().join("config.json"),
+        config(json!({
+            "endpoint": provider.url, "wire": "chat_completions", "shell": sh(),
+            "profiles": {
+                "fixture": {"model": "m"},
+                "other": {"model": "n", "reasoning_effort": "high"},
+            }
+        })),
+    );
+    let (mut owner, mut client) = Owner::start(root.path());
+    let session = daemon::create(&mut client, true);
+    let mut mirror = follow(&mut client, &session);
+
+    let run = |words: &[&str]| {
+        let mut command = crate::lh(root.path());
+        command.args(["run", "--state-dir", "daemon", "--session", &session]);
+        command.args(["--prompt", "go"]).args(words);
+
+        super::command::output(&mut command)
+    };
+
+    // A session that cannot be what was asked for gets no prompt, and
+    // none of the change.
+    let refused = run(&["--name", "errand", "--profile", "nosuch"]);
+    let said = String::from_utf8(refused.stderr).unwrap();
+    assert_eq!(refused.status.code(), Some(1), "{said}");
+    assert!(
+        said.starts_with("lh: SessionNotSet: UnknownProfile"),
+        "{said}"
+    );
+
+    // One that takes it runs the turn as what it is then.
+    let ran = run(&["--name", "errand", "--profile", "other", "--effort", "low"]);
+    lh_testkit::succeeded(&ran);
+    assert_eq!(daemon::done(&client, &mut mirror), Outcome::Completed);
+
+    assert_eq!(mirror.glance.name.as_deref(), Some("errand"));
+    assert_eq!(mirror.glance.profile, "other");
+    assert_eq!(mirror.glance.effort, Some(lh_core::model::Effort::Low));
+
+    drop(client);
+    owner.stop(libc::SIGTERM);
+
+    let requests: Vec<Value> = provider.finish().iter().map(body).collect();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["model"], "n");
+    assert_eq!(requests[0]["reasoning_effort"], "low");
+}
+
+#[test]
 fn a_session_goes_on_as_another_profile_and_through_another_shell() {
     let provider = Peer::start(vec![
         response(&chat(None)),

@@ -37,6 +37,8 @@ fn usages_are_the_grammar() {
             ),
             (false, one("profile", true)),
             (false, one("auto", false)),
+            (false, one("name", true)),
+            (false, one("effort", true)),
             (false, one("json", false)),
         ]
     );
@@ -44,6 +46,8 @@ fn usages_are_the_grammar() {
         "run --session new --prompt x --profile p --auto --json",
         "run --state-dir state --session parent/child --prompt-file -",
         "--name n --effort high --prompt x",
+        "--session ab --profile p --prompt-file task",
+        "run --session ab --prompt x --profile p --name n --effort high",
         "attach --session ab --prompt x",
         "archive --state-dir state ab",
         "archive --host reach ab",
@@ -78,12 +82,10 @@ fn removed_commands_and_options_are_rejected() {
         "send",
         "cancel",
         "__runtime --root state",
-        "attach --prompt-file task",
         "--json",
         "--model m",
         "run --session new --prompt x --model m",
-        "run --session new --prompt x --effort high",
-        "run --session new --prompt x --name n",
+        "--prompt x --prompt-file task",
         "run --no-config --session x --prompt x",
         "run --session ./path --prompt x",
         "run --state-dir state --host reach --session new --prompt x",
@@ -142,9 +144,9 @@ fn a_command_after_options_is_told_that_it_comes_first() {
 #[test]
 fn what_a_session_is_made_with_is_refused_for_one_that_is_made() {
     for line in [
-        "--session a --profile b",
+        "--session a --auto",
         "attach --session a --auto",
-        "run --session a --prompt x --profile b",
+        "run --session a --prompt x --auto",
     ] {
         let args = args(line);
         let invocation = parse(&args).unwrap();
@@ -152,10 +154,7 @@ fn what_a_session_is_made_with_is_refused_for_one_that_is_made() {
             .err()
             .unwrap();
 
-        assert!(
-            error.report(false).contains("--profile and --auto"),
-            "{line}"
-        );
+        assert!(error.report(false).contains("--auto "), "{line}");
     }
 }
 

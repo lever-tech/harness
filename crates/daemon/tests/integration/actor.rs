@@ -246,6 +246,7 @@ fn seen(events: &Receiver<Event>) -> Vec<String> {
             Event::Live(_) => "live".into(),
             Event::Status(status) => format!("status:{}", phase(&status)),
             Event::Refused { error, .. } => format!("refused:{error}"),
+            Event::Taken { .. } => "taken".into(),
             Event::Fault(error) => format!("fault:{error}"),
         })
         .collect()

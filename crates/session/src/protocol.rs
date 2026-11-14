@@ -27,7 +27,7 @@ use std::{
 
 /// The version of what goes over a connection: `Up`, `Down` and all they
 /// hold. Owner and client must agree on it.
-pub const VERSION: u32 = 13;
+pub const VERSION: u32 = 14;
 
 /// What every version reads of a first message, up or down, whatever else
 /// the message holds: a `Hello` only ever gains fields. It is how two of
@@ -184,7 +184,9 @@ pub enum Up {
     /// conversation moves with it. A `switch` turns off for this
     /// conversation, or on again, an MCP server or a profile for agents
     /// that its grant holds: no grant changes, and no other conversation.
-    /// `Refused` answers any of the three during a turn.
+    /// `Refused` answers any of the three during a turn. A change that is
+    /// not refused is answered `Taken`: no record need follow, where
+    /// nothing is different or the turn has yet to end.
     Set {
         session: String,
         key: u64,
@@ -322,6 +324,12 @@ pub enum Event {
         client: String,
         key: u64,
         error: String,
+    },
+    /// A change of this view's was taken: it holds, or will when the turn
+    /// ends.
+    Taken {
+        client: String,
+        key: u64,
     },
     /// The session stopped on an error it could not explain or write.
     Fault(String),
@@ -597,7 +605,7 @@ impl Mirror {
             Event::Live(live) => self.stream.live(&live),
 
             Event::Status(status) => self.set(status),
-            Event::Refused { .. } => {}
+            Event::Refused { .. } | Event::Taken { .. } => {}
             Event::Fault(error) => self.fault = Some(error),
         }
     }

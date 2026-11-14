@@ -30,7 +30,7 @@ use crate::{
     },
     paint, roster,
 };
-use lh_core::{model::Effort, policy::Approval};
+use lh_core::policy::Approval;
 use lh_front::keys::{Key, MouseKind};
 use lh_front::{Line, line::Style};
 use lh_session::{
@@ -38,7 +38,6 @@ use lh_session::{
     record::Seq,
     roster::{Attention, Brief},
 };
-use menus::Change;
 use std::collections::BTreeMap;
 use view::View;
 
@@ -247,35 +246,19 @@ impl App {
         intents
     }
 
-    /// Does what the person asked for on the way in, as if they had done
-    /// it here first: the session gets a name or an effort, and a prompt.
-    pub fn begin(
-        &mut self,
-        name: Option<String>,
-        effort: Option<Effort>,
-        prompt: Option<String>,
-    ) -> Vec<Intent> {
+    /// Sends the prompt the person gave on the way in, as if they had
+    /// written it here first.
+    pub fn begin(&mut self, prompt: String) -> Vec<Intent> {
         let mut intents = Vec::new();
 
-        if name.is_some() || effort.is_some() {
-            let change = Change {
-                name,
-                effort,
-                ..Change::default()
-            };
-            self.set(change, &mut intents);
-        }
+        // One that may name files goes once the owner has listed them.
+        let mentions = |word: &str| word.starts_with(along::SIGIL);
+        let waits = prompt.split_whitespace().any(mentions);
 
-        if let Some(prompt) = prompt {
-            // One that may name files goes once the owner has listed them.
-            let mentions = |word: &str| word.starts_with(along::SIGIL);
-            let waits = prompt.split_whitespace().any(mentions);
-
-            match self.view.composer.set(prompt) {
-                Ok(()) if waits => self.along.waits = true,
-                Ok(()) => self.act(Action::Send, &mut intents),
-                Err(_) => self.tell("not sent: that is too long for a prompt".into()),
-            }
+        match self.view.composer.set(prompt) {
+            Ok(()) if waits => self.along.waits = true,
+            Ok(()) => self.act(Action::Send, &mut intents),
+            Err(_) => self.tell("not sent: that is too long for a prompt".into()),
         }
         intents
     }

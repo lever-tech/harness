@@ -450,23 +450,23 @@ impl Connection {
 
     /// A keyed input, and the files a prompt is sent with. A refusal
     /// comes back to this client alone, whether it follows the session or
-    /// not.
+    /// not. So does the word that a change of settings was taken: no
+    /// record need say so.
     fn submit(&self, id: String, input: Input, load: Vec<String>) {
         let Some((client, key)) = input.sender() else {
             return self.mail(id, Mail::Input(input));
         };
         let client = client.to_owned();
+        let change = matches!(input, Input::Settings { .. });
 
         let output = self.output.clone();
         let session = id.clone();
         let taken = Sink::new(move |taken: Taken| {
-            let Err(error) = taken else {
-                return true;
-            };
-            let event = Event::Refused {
-                client: client.clone(),
-                key,
-                error,
+            let client = client.clone();
+            let event = match taken {
+                Ok(()) if change => Event::Taken { client, key },
+                Ok(()) => return true,
+                Err(error) => Event::Refused { client, key, error },
             };
 
             output.send(Down::Event {

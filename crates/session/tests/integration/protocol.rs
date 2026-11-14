@@ -329,6 +329,13 @@ fn every_message_down_reads_back_as_it_was() {
     downs.push(Down::Recall {
         prompts: vec!["go on".into(), "fix the\nlogin".into()],
     });
+    downs.push(Down::Event {
+        session: "abcd1234".into(),
+        event: Event::Taken {
+            client: "00000000000000aa".into(),
+            key: 4,
+        },
+    });
 
     let written: Vec<Value> = downs.iter().map(written).collect();
 
@@ -383,6 +390,10 @@ fn every_message_down_reads_back_as_it_was() {
     assert_eq!(
         written[20],
         json!({"type": "recall", "prompts": ["go on", "fix the\nlogin"]})
+    );
+    assert_eq!(
+        written[21]["event"],
+        json!({"type": "taken", "data": {"client": "00000000000000aa", "key": 4}})
     );
 }
 

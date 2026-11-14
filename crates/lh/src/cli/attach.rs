@@ -4,7 +4,7 @@
 //! `lh_view::app`, the same for every surface. This carries what happened
 //! to it and does what it asks, so leaving ends the client, never the
 //! session.
-use super::{Invocation, config_path};
+use super::{Invocation, config_path, resolve::Wanted};
 use lh_core::error::{Error, Fact, Result};
 use lh_daemon::client::{self, Connection};
 use lh_front::theme::Theme;
@@ -27,41 +27,32 @@ use std::{
 const CREATE: u64 = 0;
 
 pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u8> {
-    if invocation.has("session") && (invocation.has("profile") || invocation.has("auto")) {
-        // They are what a session is made with, and this one is made: its
-        // profile is changed from within.
-        let made = "--profile and --auto make a new session: leave --session out";
+    if invocation.has("session") && invocation.has("auto") {
+        // It is what a session is made with, and this one is made.
+        let made = "--auto makes a new session: leave --session out";
 
         return Err(super::invalid(made, None));
     }
 
     // What cannot be read is said first, wherever it was typed.
-    let begin = Begin {
-        name: invocation.get("name").map(str::to_owned),
-        effort: super::effort(invocation)?,
-        prompt: super::prompt(invocation)?,
-    };
+    let wanted = Wanted::read(invocation)?;
+    let prompt = super::prompt(invocation)?;
 
     // Refuse before starting a daemon or making a session for nobody.
     require_tty()?;
     let theme = theme(invocation)?;
 
     let mut connection = connect(invocation)?;
-    let session = match invocation.get("session") {
-        Some(id) => known(&mut connection, id)?,
-        None => create(&mut connection, invocation)?,
+    let (session, made) = match invocation.get("session") {
+        Some(id) => (known(&mut connection, id)?, false),
+        None => (create(&mut connection, invocation)?, true),
     };
 
-    open(invocation, connection, session, &theme, begin)
-}
+    // A session that cannot be what was asked for is said while the
+    // screen is still the shell's.
+    wanted.settle(&mut connection, &session, made, &mut |_| Ok(()))?;
 
-/// What the person asked for on the command line, for the session the
-/// terminal opens in: `App::begin` does it.
-#[derive(Default)]
-struct Begin {
-    name: Option<String>,
-    effort: Option<lh_core::model::Effort>,
-    prompt: Option<String>,
+    open(invocation, connection, session, &theme, prompt)
 }
 
 /// Opens the first session that needs the person, without creating one.
@@ -77,7 +68,7 @@ pub(super) fn next(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u
         Some((_, brief)) => {
             let session = brief.id.clone();
 
-            open(invocation, connection, session, &theme, Begin::default())
+            open(invocation, connection, session, &theme, None)
         }
         None => {
             writeln!(out, "no session needs you")?;
@@ -122,7 +113,7 @@ fn open(
     connection: Connection,
     session: String,
     theme: &Theme,
-    begin: Begin,
+    prompt: Option<String>,
 ) -> Result<u8> {
     require_tty()?;
     let mut terminal = Terminal::enter()?;
@@ -148,7 +139,8 @@ fn open(
 
     let mut connection = Some(connection);
     let mut intents = VecDeque::from(app.open());
-    intents.extend(app.begin(begin.name, begin.effort, begin.prompt));
+    // What the person wrote on the way in goes as if written here first.
+    intents.extend(prompt.into_iter().flat_map(|prompt| app.begin(prompt)));
     let mut happened = VecDeque::new();
 
     loop {

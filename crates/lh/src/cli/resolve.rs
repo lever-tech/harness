@@ -1,10 +1,92 @@
-//! Session names resolved against the owner's inventory, before any terminal modes change.
-use lh_core::error::{Error, Fact, Result};
+//! The session a command names, and what the command wants it to be,
+//! settled with the owner before any terminal modes change.
+use super::Invocation;
+use lh_core::{
+    error::{Error, Fact, Result},
+    model::Effort,
+};
 use lh_daemon::client::{self, Connection};
 use lh_session::{
-    protocol::{Down, Up},
+    protocol::{Down, Event, Up},
     roster::{self, Brief},
 };
+
+/// The key of the one change a command makes before anything else of its
+/// own: every later key of its client is greater.
+const SETTLE: u64 = 0;
+
+/// What a command line wants of the session it names, before anything is
+/// sent to it.
+pub(super) struct Wanted {
+    name: Option<String>,
+    effort: Option<Effort>,
+    profile: Option<String>,
+}
+
+impl Wanted {
+    /// Read before anything is asked of anyone: a word that is no effort
+    /// changes nothing.
+    pub(super) fn read(invocation: &Invocation<'_>) -> Result<Self> {
+        Ok(Self {
+            name: invocation.get("name").map(str::to_owned),
+            effort: super::effort(invocation)?,
+            profile: invocation.get("profile").map(str::to_owned),
+        })
+    }
+
+    /// Changes `session` to what was wanted, and returns once the owner
+    /// took the change. One it refuses is an error, and the session is as
+    /// it was: nothing goes to a session that is not what was asked for.
+    /// A session `made` for this command has its profile already. `seen`
+    /// gets each message that comes meanwhile.
+    pub(super) fn settle(
+        mut self,
+        connection: &mut Connection,
+        session: &str,
+        made: bool,
+        seen: &mut dyn FnMut(&Down) -> Result<()>,
+    ) -> Result<()> {
+        if made {
+            self.profile = None;
+        }
+
+        if self.name.is_none() && self.effort.is_none() && self.profile.is_none() {
+            return Ok(());
+        }
+
+        connection.send(&Up::Set {
+            session: session.into(),
+            key: SETTLE,
+            name: self.name,
+            effort: self.effort,
+            profile: self.profile,
+            shell: None,
+            switch: None,
+        })?;
+
+        loop {
+            let down = connection.events.recv_timeout(client::WAIT);
+            let down = down.map_err(|_| Error::new("DaemonClosed"))?;
+            seen(&down)?;
+
+            let Down::Event { session: of, event } = down else {
+                continue;
+            };
+
+            match event {
+                Event::Taken { key: SETTLE, .. } if of == session => return Ok(()),
+
+                Event::Refused {
+                    key: SETTLE, error, ..
+                } if of == session => {
+                    return Err(Error::new("SessionNotSet").with(Fact::Told(error)));
+                }
+
+                _ => {}
+            }
+        }
+    }
+}
 
 /// Takes the initial inventory of a fresh watch.
 pub(super) fn watch(connection: &mut Connection) -> Result<Vec<Brief>> {
