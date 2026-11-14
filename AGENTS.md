@@ -6,11 +6,11 @@
 - One writer per session log, and its lock is innermost. A format change bumps `session::VERSION`, with no converters.
 - Credentials lh fetches never reach errors, logs, argv or child environments; children get lh's own environment whole.
 
-- Crate edges point down. The portable crates (core, config, engine, front) do no I/O; their `clippy.toml` enforces it.
+- Crate edges point down. The portable crates (core, wire, yaml, config, session, front, view) do no I/O; their `clippy.toml` enforces it.
 
 ## Design
 
-- Three kinds of tool: a shell under each name a profile gives one, mcp, agent. A reply is a program: its calls run in order, wired by `store` and `load`, and all are decided before any runs. Complete a wire before adding a tool, a parameter or a rule.
+- Three kinds of tool: a shell under each name a profile gives one, mcp, agent. A reply is a program: its calls run in order, wired by `store` and `load`, each decided when it is reached. Complete a wire before adding a tool, a parameter or a rule.
 - Effects are ordinary calls, each one visible and decided on its own. No model-written script performs effects and lh embeds no interpreter: computing on data is one more call, a command fed by `load`. Nested dispatch, replay and long-lived cells are what code mode cost pi, Codex and opencode.
 - A mount is the one name for host data: `mounts` the model reads too, `private_mounts` only the person sends from. What the model cannot name it cannot reach. No per-file visibility flag.
 - A thing is advertised when it describes itself, as a skill does with its front matter's `description`. What is advertised sits in the fixed prefix and a session keeps it.

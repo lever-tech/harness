@@ -1,0 +1,100 @@
+# Handover (2026-11-14)
+
+The rewrite of `lh` is on `main`. This file is for whoever goes on with it,
+person or agent. Read it, then `decisions.md` (the owner's words), then
+`backlog.md` (what is open, in order).
+
+## Where everything is
+
+| What | Where |
+|---|---|
+| The manual for a user | `lh --man`, `lh config help`; in the code `crates/config/src/manual.rs`, `schema.rs`, `config.md` |
+| The repository's rules | `AGENTS.md` |
+| The call and value contract | `docs/contract.md` |
+| The owner's words by topic, and standing decisions | `docs/decisions.md` |
+| What is open, in the order to do it | `docs/backlog.md` |
+| Findings, reasons and what was rejected, a file an area | `docs/research/` |
+| Scripts: fake provider, screenshots of terminal and page, model trials, cache probe | `docs/kit/` (they name `/tmp` paths of the overhaul: adjust) |
+| The raw record, not merged | branch `wt/overhaul-AGt0lS`: `docs/overhaul.md` (every item and decision round with its history), `docs/overhaul/` (66 reports, 230 MB of trial data) |
+
+`docs/research/`: `architecture` (why the concepts are these), `prior-art`
+(what other systems teach), `config`, `dependencies` (what is bought and
+what is own code), `context` (compaction, stored outputs), `runtime`
+(durability, the daemon, caches, platform traps), `terminal`, `remote`
+(`lh serve`, the page, the app: the plan), `usage` (what the owner's real
+sessions show), `model-facing` (every trial behind a text a model reads,
+and how to run one), `lessons` (what the code does not say), `scripting`
+(the interface a script should have: a vision).
+
+## The owner, in short
+
+His words are in `decisions.md`; these are the patterns that matter.
+
+- North star: **do more with less**. A minimal set of generic concepts,
+  UNIX and Plan 9 in spirit, power users first without hurting newcomers.
+- He **rejects**: heuristics, inheritance between sessions, short forms for
+  what is typed once, a harness concept where a user-space convention will
+  do, owning parsers of messy standards, hidden state, configuration written
+  by the tool, anything to install separately, heavy runtimes (JS, tokio),
+  many packages, opinionated default prompts.
+- He decides goal, principles and bets; the agent decides the rest and
+  writes the reason down. Ask only when something big blocks, in batches.
+- He tests the product by hand and reads commits, not code reviews. Commit
+  messages are one long sentence saying what is now true.
+- Agents that are given code to write produce dense, unspaced code: he
+  asked that the lead writes the code and uses helpers for read-only
+  audits, live provider runs and distilling. Tell a helper up front that
+  live runs are authorized and where its scratch directory is, and give it
+  a task that cannot be answered without the behaviour under test. A helper
+  continued from a long earlier conversation costs far more than a new one.
+
+## How to work in the code
+
+- Gate (only when a slice is believed done; judge by the exit status):
+  `nix develop -c mk check > gate.log 2>&1; echo "exit $?"`, then
+  `grep -a -E 'FAILED|^test result: F|^error' gate.log`. Run
+  `nix develop -c cargo fmt --all` and
+  `nix develop -c cargo clippy --offline --locked --workspace --all-targets -- -D warnings`
+  first. The gate stops at its first failing step; each step has a time
+  budget a loaded machine can miss. `panicked` lines of passing tests are
+  expected. `nix flake check` is the same in the sandbox.
+- One test: `nix develop -c cargo test --offline --locked -p CRATE --test NAME -- FILTER`.
+- A killed run leaves processes: `pkill -9 -f 'target/debug'` in the
+  worktree's terms, and remove `/private/tmp/lh-t-*`. Find processes with
+  `ps -axo pid,command | awk`, never `pgrep -f`.
+- Edit by exact-match replace with a count check (`docs/kit/ed.py`:
+  `rep(path, [(old, new[, n])])`). `sed -i ''` fails here (GNU sed).
+  `git grep` options go before the pattern, `\b` does not work (use `-w`),
+  and a path is `crates`, not `'crates/*/src'`.
+- Style: a blank line between steps, small named functions, files under 800
+  lines, comments that say why in plain words (read a few files first and
+  match them), crates deny `unreachable_pub`.
+- A change of the log's format bumps `session::record::VERSION` (now 29); of
+  the protocol, `protocol::VERSION` (now 16), and new pinned messages go at
+  the END of `downs`/`ups` in `crates/session/tests/integration/protocol.rs`.
+- A text a model reads changes only after a measured trial on real models:
+  `research/model-facing.md`. Such texts are pinned in
+  `crates/core/src/conversation/tests_0.rs`, `crates/lh/tests/binary/agent.rs`
+  and `agent/wires.rs`.
+- Seeing the clients: `docs/kit/shot/run.sh` drives the debug binary in a
+  pty against a fake provider and renders PNGs through headless Chrome;
+  `docs/kit/web/run.sh` does the same for the page of `lh serve`.
+- The page's module is built by `crates/lh/build.rs` with a nested cargo:
+  it needs the `wasm32-unknown-unknown` standard library and `lld`, which
+  the nix shell and the flake have.
+
+## The state at the merge
+
+- Done: the terminal daily driver (one daemon that owns the sessions, every
+  way in a client of it; configuration by include; named shells, or none;
+  MCP local and remote in own code; agents as sessions beneath a session;
+  compaction with stored outputs; fork; `--host` and `lh pipe`), and the
+  foundation of the web client (`lh serve` and the page).
+- Never tested: the page on a real device or through any tunnel; a lid
+  close during a turn; official MCP conformance.
+- The largest open piece is the native page and the app:
+  `research/remote.md` holds the plan in its order.
+- Sessions of the lh before the rewrite stay in `~/.local/state/lh`;
+  nothing reads them. Its configuration format is not read either.
+- Provider spend of the overhaul: about $250 of a $100 budget the owner
+  said "can be spent more if needed": ask before a costly live run.
