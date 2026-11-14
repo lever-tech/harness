@@ -124,7 +124,23 @@ impl View {
             self.restore(draft);
         }
 
+        let live = matches!(event, Event::Record { .. });
+        let glance = &self.mirror.glance;
+        let (shell, profile) = (glance.shell.clone(), glance.profile.clone());
+
         self.mirror.apply(event);
+
+        // What the session goes on with changed: whoever asked for it,
+        // it is said to whoever looks.
+        let glance = &self.mirror.glance;
+        let moved = shell.is_some() && shell != glance.shell;
+        let switched = !profile.is_empty() && profile != glance.profile;
+
+        let told = match (&glance.shell, live) {
+            (Some(shell), true) if moved => Some(format!("commands now run as `{}`", shell.line())),
+            (_, true) if switched => Some(format!("the profile is now {}", glance.profile)),
+            _ => told,
+        };
 
         // A later call may bear the same name: only the question still
         // standing is the one answered or put off.
@@ -238,12 +254,19 @@ impl View {
 }
 
 /// A refusal a person meets in the course of work, in words; any other by
-/// its name.
-fn worded(error: &str) -> &str {
-    match error {
+/// its name and what it says besides, in one line.
+fn worded(error: &str) -> String {
+    let words = match error {
         "SessionBusy" | "Busy" => "the session is at work",
         "NothingToContinue" => "nothing to go on with: the last answer was finished",
         "NothingToRewind" => "that is where the session is",
-        _ => error,
-    }
+
+        _ => {
+            let lines: Vec<&str> = error.lines().map(str::trim).collect();
+
+            return lines.join(" · ");
+        }
+    };
+
+    words.into()
 }

@@ -127,7 +127,8 @@ impl Settings {
 /// as the profile gave it when the frame was written: requests use the
 /// newest frame, never the configuration as it is now, so an edit to the
 /// file cannot break the cached prefix. Tools are as lh builds them, before
-/// any wire's form.
+/// any wire's form, and before the shell tool says what commands run
+/// through: that is the session's, and each request adds it as it is then.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Frame {

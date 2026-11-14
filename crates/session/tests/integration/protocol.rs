@@ -86,6 +86,8 @@ fn every_message_up_reads_back_as_it_was() {
             key: 9,
             name: Some(String::new()),
             effort: Some(Effort::Default),
+            profile: None,
+            shell: None,
         },
         Up::Profiles { tag: 10 },
         Up::Archive {
@@ -99,6 +101,14 @@ fn every_message_up_reads_back_as_it_was() {
         Up::Continue {
             session: session(),
             key: 13,
+        },
+        Up::Set {
+            session: session(),
+            key: 14,
+            name: None,
+            effort: None,
+            profile: Some("review".into()),
+            shell: Some(vec!["env".into(), "-C".into(), "/srv/a b".into()]),
         },
     ];
 
@@ -120,7 +130,12 @@ fn every_message_up_reads_back_as_it_was() {
     assert_eq!(
         to_value(&ups[13]).unwrap(),
         json!({"type": "set", "session": "abcd1234/review", "key": 9, "name": "",
-               "effort": "default"})
+               "effort": "default", "profile": null, "shell": null})
+    );
+    assert_eq!(
+        to_value(&ups[18]).unwrap(),
+        json!({"type": "set", "session": "abcd1234/review", "key": 14, "name": null,
+               "effort": null, "profile": "review", "shell": ["env", "-C", "/srv/a b"]})
     );
 
     assert_eq!(

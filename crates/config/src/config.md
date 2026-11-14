@@ -126,6 +126,11 @@ model knows where it works: it holds no secret. Commands start in `/`, so
 only the shell says where they run. Child agents inherit their parent's
 shell. A session created with `/new` runs its own profile's shell launcher.
 
+lh has no directory of its own to change. To move a session to another
+directory, host or container, change its shell: `/shell` in the terminal puts
+the words in the draft, one per line, to edit and send between turns. The
+next request tells the model where its commands run now.
+
 ## MCP servers
 
 ```yaml

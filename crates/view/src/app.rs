@@ -31,6 +31,7 @@ use lh_session::{
     record::Seq,
     roster::{Attention, Brief},
 };
+use menus::Change;
 use std::collections::BTreeMap;
 use view::View;
 
@@ -235,13 +236,12 @@ impl App {
         let mut intents = Vec::new();
 
         if name.is_some() || effort.is_some() {
-            let set = |session, key| Up::Set {
-                session,
-                key,
+            let change = Change {
                 name,
                 effort,
+                ..Change::default()
             };
-            self.keyed(set, &mut intents);
+            self.set(change, &mut intents);
         }
 
         if let Some(prompt) = prompt {
@@ -679,6 +679,16 @@ impl App {
                         .and(Style::Chrome, "─".into()),
                     None => Line(Vec::new()),
                 }
+            }
+
+            // A draft that is the shell: what sending it does, also when
+            // its first line is out of sight.
+            _ if keys::launcher(self.view.composer.text()).is_some() => {
+                let send = self.chord(Action::Send, Focus::Composer);
+                let send = send.unwrap_or_default();
+                let badge = format!(" the shell, a word a line · {send} sets it ");
+
+                Line::new(Style::Ask, &badge).and(Style::Chrome, "─".into())
             }
 
             _ if glance.model.is_empty() => Line(Vec::new()),

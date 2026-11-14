@@ -66,7 +66,7 @@ fn idle_changes_append_only_differences_then_fence_even_on_reissue() {
     let patch = SettingsChange {
         name: Some(Some("named".into())),
         effort: Some(Some(Effort::High)),
-        shell: Some(Some(shell("bash"))),
+        shell: Some(shell("bash")),
         ..SettingsChange::default()
     };
     change(&mut session, patch.clone());
@@ -85,7 +85,7 @@ fn idle_changes_append_only_differences_then_fence_even_on_reissue() {
         SettingsChange {
             name: Some(None),
             effort: Some(None),
-            shell: Some(None),
+            shell: Some(shell("sh")),
             ..SettingsChange::default()
         },
     );
@@ -105,7 +105,7 @@ fn busy_refuses_each_idle_only_field_without_partially_taking_name() {
             ..named("not-taken")
         },
         SettingsChange {
-            shell: Some(Some(shell("bash"))),
+            shell: Some(shell("bash")),
             ..named("not-taken")
         },
         SettingsChange {
@@ -138,7 +138,7 @@ fn deferred_fields_merge_last_touched_value_and_apply_after_every_outcome() {
         change(
             &mut session,
             SettingsChange {
-                shell: Some(Some(shell("bash"))),
+                shell: Some(shell("bash")),
                 ..named("before")
             },
         );
@@ -259,7 +259,7 @@ fn invalid_idle_settings_and_frames_never_append_a_partial_transaction() {
         ),
         (
             SettingsChange {
-                shell: Some(Some(shell(&"s".repeat(LAUNCHER_LIMIT + 1)))),
+                shell: Some(shell(&"s".repeat(LAUNCHER_LIMIT + 1))),
                 ..named("lost")
             },
             "InvalidSettings",
@@ -484,4 +484,68 @@ fn valid_limits_are_taken_and_mismatched_resolved_profile_is_refused() {
     );
     refused(&mut session, "InvalidSettings");
     assert_eq!(session.log.len(), end);
+}
+
+#[test]
+fn the_shell_in_force_is_what_a_request_names_and_a_command_runs_through() {
+    let mut session = Session::new(auto());
+
+    // The frame is the profile's alone: it does not say where commands run.
+    let mut frame = session.machine.state().frame().unwrap().clone();
+    frame.tools[0]["description"] = "Run a command.".into();
+    change(
+        &mut session,
+        SettingsChange {
+            frame: Some(frame.clone()),
+            ..SettingsChange::default()
+        },
+    );
+    let described = |session: &mut Session| {
+        let (id, request) = session.request_body();
+        let text = request.frame.tools[0]["description"].as_str().unwrap();
+
+        (id, text.to_owned())
+    };
+
+    session.prompt("first");
+    let (id, text) = described(&mut session);
+    assert_eq!(
+        text,
+        "Run a command. Commands run as the last argument of `sh -c`."
+    );
+    session.feed(Input::Replied {
+        request: id,
+        exchange: Box::new(answer("done")),
+    });
+
+    // Only the settings change: the frame is as the profile gave it.
+    let end = session.log.len();
+    change(
+        &mut session,
+        SettingsChange {
+            shell: Some(shell("bash")),
+            ..SettingsChange::default()
+        },
+    );
+    let written: Vec<String> = session.log[end..].iter().map(kind).collect();
+    assert_eq!(written, ["settings"]);
+    assert_eq!(session.machine.state().frame(), Some(&frame));
+    assert_eq!(session.machine.state().glance().shell, Some(shell("bash")));
+
+    session.prompt("second");
+    let (id, text) = described(&mut session);
+    assert!(text.ends_with(" Commands run as the last argument of `bash -c`."));
+
+    session.feed(Input::Replied {
+        request: id,
+        exchange: Box::new(calls(&[("c1", "ls")])),
+    });
+    let ran = session.effects.iter().find_map(|effect| match effect {
+        Effect::Run(job) => Some(job.request.clone()),
+        _ => None,
+    });
+    let Some(lh_session::machine::ToolRequest::Shell(call)) = ran else {
+        panic!("a command runs");
+    };
+    assert_eq!(call.shell, shell("bash"));
 }

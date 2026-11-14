@@ -312,6 +312,9 @@ pub struct AgentCall {
     pub tool_call_id: String,
     pub arguments: AgentArguments,
     pub dispatch: Option<Dispatch>,
+    /// What the session's commands run through now: a child it starts
+    /// begins with the same.
+    pub shell: Argv,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]

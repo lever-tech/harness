@@ -15,11 +15,20 @@ mod shell;
 
 use crate::{
     actor::{Handle, Workers},
+    open,
     registry::Post,
 };
-use lh_core::{argv::Argv, error::Error, grant::Grant};
+use lh_core::{
+    argv::Argv,
+    error::{Error, Fact, Result},
+    grant::Grant,
+    record::Frame,
+};
 use lh_host::{cancel::Flag, clock::Clock, config::Config, mcp::Servers};
-use lh_session::machine::{Input, Job as CallJob, Outside, Request, ToolRequest};
+use lh_session::{
+    fold::State,
+    machine::{self, Input, Job as CallJob, Outside, Request, ToolRequest},
+};
 use serde_json::Value;
 use std::{
     path::{Path, PathBuf},
@@ -33,6 +42,8 @@ use std::{
 
 pub struct Host {
     settings: Arc<Settings>,
+    /// What a change of profile read, until the session has taken it.
+    remade: Option<Arc<Settings>>,
     request: Option<Job<u64>>,
     effect: Option<Job<String>>,
     agent: Option<Job<String>>,
@@ -69,6 +80,7 @@ impl Host {
                 servers,
                 clock,
             }),
+            remade: None,
             request: None,
             effect: None,
             agent: None,
@@ -215,6 +227,57 @@ impl Workers for Host {
 
         if !asked {
             back.send(Input::Rested { key });
+        }
+    }
+
+    /// Reads the configuration again, for `profile`. What the person set
+    /// for the whole tree stays; a model named for one run does not.
+    fn remake(&mut self, profile: &str, state: &State) -> Result<(Frame, machine::Config)> {
+        // An agent is carved out of the session that started it, which
+        // alone says what profile it is of.
+        let child = |registry: &Registry| registry.parent.contains('/');
+
+        if self.registry.as_ref().is_some_and(child) {
+            let why = "only a session a person began changes its profile";
+            return Err(Error::new("NotARootSession").with(Fact::Reason(why.into())));
+        }
+
+        let old = &self.settings;
+        let profile = Some(profile).filter(|profile| !profile.is_empty());
+
+        let mut config = Config::load(&old.config.path, profile)?;
+        config.auto = old.config.auto;
+        config.shell = state.shell().cloned();
+
+        let (frame, mut machine) = open::framed(&config);
+
+        // The tree and whatever binds the session from above stay: only
+        // its own layer is the profile's.
+        let mut grant = state
+            .grant()
+            .ok_or(Error::new("InvalidSession"))?
+            .as_ref()
+            .clone();
+        grant.layers[0] = machine.grant.own().clone();
+        machine.grant = grant;
+
+        let servers = Servers::configured(old.clock.clone(), &config);
+        self.remade = Some(Arc::new(Settings {
+            config,
+            directory: old.directory.clone(),
+            clock: old.clock.clone(),
+            servers,
+        }));
+
+        Ok((frame, machine))
+    }
+
+    /// Calls and requests that begin from now on are the new profile's.
+    fn adopt(&mut self, taken: bool) {
+        if let Some(settings) = self.remade.take()
+            && taken
+        {
+            self.settings = settings;
         }
     }
 }

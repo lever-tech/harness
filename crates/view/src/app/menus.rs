@@ -37,7 +37,8 @@ pub(super) enum Choice {
         key: page::Key,
         line: usize,
     },
-    /// A new session of this profile.
+    /// This profile, for what the stage asks one for: a new session, or
+    /// the session shown.
     Profile(String),
     /// Go back to the context after record `to`. `draft` is the prompt that
     /// stood right after it, which comes back to be sent again. Nothing
@@ -237,13 +238,11 @@ impl App {
             Some(Choice::Effort(effort)) => {
                 self.menus.clear();
 
-                let set = |session, key| Up::Set {
-                    session,
-                    key,
-                    name: None,
+                let change = Change {
                     effort: Some(effort),
+                    ..Change::default()
                 };
-                self.keyed(set, intents);
+                self.set(change, intents);
             }
 
             Some(Choice::Session(session)) => self.show(&session),
@@ -258,8 +257,10 @@ impl App {
             }
 
             Some(Choice::Profile(profile)) => {
+                let action = stage.text.unwrap_or(Action::New);
+
                 self.menus.clear();
-                self.create(profile, intents);
+                self.say(action, profile, intents);
             }
 
             Some(Choice::Point {
@@ -296,7 +297,7 @@ impl App {
 
         // The owner knows which profiles there are. Until it has said, and
         // for one it does not list, the profile is what is typed.
-        if command.action == Action::New {
+        if matches!(command.action, Action::New | Action::Profile) {
             self.tag += 1;
             intents.push(Intent::Send(Up::Profiles { tag: self.tag }));
         }
@@ -309,14 +310,29 @@ impl App {
     /// The owner's profiles have come: the stage that asks for one lists
     /// them, under what was typed meanwhile.
     pub(super) fn offer(&mut self, profiles: Vec<String>) {
-        let asks = |stage: &&mut Stage| stage.text == Some(Action::New);
+        let asks = |stage: &&mut Stage| {
+            let action = stage.text;
+
+            matches!(action, Some(Action::New | Action::Profile))
+        };
         let Some(stage) = self.menus.iter_mut().find(asks) else {
             return;
         };
 
+        // Where the session's own profile is asked for, the one it has
+        // is said.
+        let now = match stage.text {
+            Some(Action::Profile) => self.view.mirror.glance.profile.as_str(),
+            _ => "",
+        };
+
         let items = profiles
             .into_iter()
-            .map(|name| item(&name, "", String::new(), Choice::Profile(name.clone())))
+            .map(|name| {
+                let aside = if name == now { "now" } else { "" };
+
+                item(&name, "", aside.into(), Choice::Profile(name.clone()))
+            })
             .collect();
 
         stage.menu.relist(
@@ -341,13 +357,20 @@ impl App {
 
             // No name is the name taken away.
             Action::Name => {
-                let set = |session, key| Up::Set {
-                    session,
-                    key,
+                let change = Change {
                     name: Some(text.unwrap_or_default()),
-                    effort: None,
+                    ..Change::default()
                 };
-                self.keyed(set, intents);
+                self.set(change, intents);
+            }
+
+            // No profile is the owner's default.
+            Action::Profile => {
+                let change = Change {
+                    profile: Some(text.unwrap_or_default()),
+                    ..Change::default()
+                };
+                self.set(change, intents);
             }
 
             Action::Explain => self.answer(Approval::Deny, text, intents),
@@ -370,6 +393,28 @@ impl App {
 
         self.key
     }
+
+    /// Asks for the session's settings to change.
+    pub(super) fn set(&mut self, change: Change, intents: &mut Vec<Intent>) {
+        let set = |session, key| Up::Set {
+            session,
+            key,
+            name: change.name,
+            effort: change.effort,
+            profile: change.profile,
+            shell: change.shell,
+        };
+        self.keyed(set, intents);
+    }
+}
+
+/// What of a session's settings is to change: the rest stays.
+#[derive(Default)]
+pub(super) struct Change {
+    pub(super) name: Option<String>,
+    pub(super) effort: Option<Effort>,
+    pub(super) profile: Option<String>,
+    pub(super) shell: Option<Vec<String>>,
 }
 
 /// The one stage between a point and going back to it.
