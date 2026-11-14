@@ -32,8 +32,8 @@ pub fn token(value: &str) -> Result<()> {
 }
 /// The key an `api_key_command` prints. It runs in `/bin/sh` in `cwd`, on
 /// this machine whatever the commands' environment, in its own process
-/// group with no input and its stderr discarded, for at most `timeout`; one
-/// trailing newline is dropped, and cancel kills it. Unlike a tool call it sees
+/// group with no input and its stderr discarded, for at most `timeout`;
+/// the space around the key is dropped, and cancel kills it. Unlike a tool call it sees
 /// every variable, keys included, but no startup file (`BASH_ENV`, `ENV`)
 /// that could print into the key.
 pub fn command_key(
@@ -62,12 +62,13 @@ pub(crate) fn command_key_with_environment(
         command,
         cwd,
         variables,
-        (8193, timeout),
+        (8194, timeout),
         failed,
         (flag, clock),
     )?;
     let key = String::from_utf8(bytes).map_err(|_| Error::new(failed))?;
-    let key = key.strip_suffix('\n').unwrap_or(&key);
+    // As an MCP server's credential command: what surrounds the key is not it.
+    let key = key.trim();
     token(key)?;
     Ok(key.to_owned())
 }

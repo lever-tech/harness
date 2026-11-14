@@ -21,7 +21,7 @@ const NAMES: [&str; 8] = [
 impl Color {
     /// What a color is written as, for whoever is told theirs is none.
     pub const FORMS: &'static str =
-        "default, a name such as red or bright-blue, a palette index 0 to 255, or #rrggbb";
+        "default, a name such as red or bright-blue, a palette index 0 to 255, or six hex digits";
 
     /// Reads a color as a file writes it: `default`, the terminal's own; one
     /// of its sixteen by name; a palette index; or six hex digits, with a

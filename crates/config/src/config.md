@@ -351,9 +351,9 @@ theme:
   `themes: {include: themes.yaml}` that record is in a file of its own, so
   a color scheme your dotfiles generate stays apart from the rest.
 - A terminal without truecolor (`COLORTERM` is not `truecolor` or `24bit`)
-  shows each hex color as its nearest of the 256. With `NO_COLOR` set no
-  color is used; attributes stay, and a role with a background of its own
-  is shown reversed.
+  shows each hex color as its nearest of the 256. With `NO_COLOR` set and
+  not empty no color is used; attributes stay, and a role with a background
+  of its own is shown reversed.
 
 ## Checking a file
 

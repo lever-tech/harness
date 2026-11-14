@@ -15,6 +15,7 @@ pub(super) const NOTES: &[&str] = &[
     "Views share execution, queued prompts and approvals. Closing a client leaves accepted work running. A run signal withdraws its queued prompt or stops the turn that took it.",
     "Exit codes: 0 completed/allowed, 1 failure, 2 usage, 3 policy denied, 4 approval required, 5 auth needs login, 130 cancelled or signal.",
     "--auto allows every call in a new session tree without consulting policy. policy check still reports the configured policy. Rules are not a sandbox.",
+    "Environment: a draft is edited with $VISUAL, else $EDITOR, else vi. NO_COLOR, set and not empty, turns colors off; COLORTERM of truecolor or 24bit shows hex colors as written. TERM=dumb refuses the terminal client. LH_DEBUG adds to an error where in lh it was made. Files are found under XDG_CONFIG_HOME and XDG_STATE_HOME, else under HOME.",
     "A new session runs its profile's shell command in the creating client's directory and keeps the shell it prints. Older logs are not converted.",
 ];
 /// The row above the commands and the row naming the rest of the reference,
