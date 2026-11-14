@@ -288,6 +288,36 @@ fn a_session_is_put_away_and_brought_back_from_the_command_line() {
 }
 
 #[test]
+fn a_copy_does_not_bear_the_name_of_what_it_copies() {
+    let provider = Peer::start(Vec::new());
+    let root = tempdir();
+    daemon::settings(root.path(), &provider);
+    let (mut owner, mut connection) = Owner::start(root.path());
+    let session = daemon::create(&mut connection, false);
+    name(&mut connection, &session, "errand");
+
+    let mut command = crate::lh(root.path());
+    command.args(["fork", &session, "--state-dir", "daemon"]);
+    let forked = super::command::output(&mut command);
+    lh_testkit::succeeded(&forked);
+    let copy = String::from_utf8(forked.stdout).unwrap();
+    let copy = copy.trim_end();
+
+    // The copy's own log says it has none, and the name stays where it
+    // was given.
+    daemon::brief(&mut connection, |brief| {
+        brief.id == copy && brief.name.is_none()
+    });
+    daemon::brief(&mut connection, |brief| {
+        brief.id == session && brief.name.as_deref() == Some("errand")
+    });
+
+    drop(connection);
+    owner.stop(libc::SIGTERM);
+    assert!(provider.finish().is_empty());
+}
+
+#[test]
 fn fork_prints_the_id_of_a_copy_that_goes_on_alone_from_what_the_first_held() {
     let reply = |text: &str| response(&chat(None).replace("finished", text));
     let provider = Peer::start(vec![reply("first-reply"), reply("second-reply")]);

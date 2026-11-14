@@ -240,6 +240,24 @@ fn named_shells_run_through_their_own_launchers_and_share_what_is_stored() {
     assert!(result("denied").starts_with("not run: denied by policy\n"));
 }
 
+/// A profile may say it has no shell. With no server and no profile to
+/// start either, a request offers the model no tool, and a call it makes
+/// all the same is answered as any call of a tool that is not there.
+#[test]
+fn a_profile_with_no_shell_offers_no_tool() {
+    let calls = json!([tool_call(0, "any", "shell", json!({"command": "true"}))]);
+    let replies = vec![response(&chat(Some(calls))), response(&chat(None))];
+    let (tmp, peer) = fixture(replies, json!({"shells": {}}));
+    lh_testkit::succeeded(&run(tmp.path(), "go"));
+
+    let requests = peer.finish();
+    assert!(lh_testkit::body(&requests[0]).get("tools").is_none());
+    assert_eq!(
+        tool_result(&requests[1], "any"),
+        r#"not run: unknown tool "shell"; there are no tools"#
+    );
+}
+
 /// No `shell` is set, so the shipped default, bash, runs commands: dash would
 /// read the command as one of its own options, and only bash sets
 /// `BASH_VERSION`, where another shell prints an empty line.

@@ -140,8 +140,10 @@ profiles:
 ```
 
 Each shell is a tool of its name, offered in the order written: 1 to 64 of
-`A-Z a-z 0-9 _ -`, and not `mcp` or `agent`. A profile has 1 to 16;
-without `shells` it has the one above. A shell's commands run through the
+`A-Z a-z 0-9 _ -`, and not `mcp` or `agent`. A profile has at most 16;
+without `shells` it has the one above, and with `shells: {}` none: a
+profile with no shell, no `mcp` and no `agents` offers the model no tool,
+and only talks. A shell's commands run through the
 words its line prints, one per line, each command appended last. The line
 runs in `/bin/sh`, with the variables and directory of the `lh` that starts
 the session, for at most `command_timeout_s`; a failure, or output that names

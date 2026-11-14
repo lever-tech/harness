@@ -334,7 +334,8 @@ pub(crate) fn authentication(
 }
 
 /// The profile's shells in the order written: each one's name and line.
-/// A profile that names none has the one of every default.
+/// A profile that does not say has the one of every default; one that
+/// says `{}` has none.
 fn shells(p: &Record<'_>) -> Result<Vec<(String, String)>> {
     let Some(at) = p.get("shells") else {
         return Ok(vec![(argv::SHELL_NAME.into(), layer::SHELL.into())]);
@@ -358,8 +359,12 @@ fn shells(p: &Record<'_>) -> Result<Vec<(String, String)>> {
         shells.push((name.to_owned(), line));
     }
 
-    if !(1..=argv::SHELL_LIMIT).contains(&shells.len()) {
-        return Err(refused(at, "InvalidConfig", "a profile has 1 to 16 shells"));
+    if shells.len() > argv::SHELL_LIMIT {
+        return Err(refused(
+            at,
+            "InvalidConfig",
+            "a profile has at most 16 shells",
+        ));
     }
 
     Ok(shells)
