@@ -126,3 +126,32 @@ fn the_border_says_a_part_whole_or_not_at_all() {
     assert_eq!(border(&mut app, 30), "─ root ──── y allow · n deny ─");
     assert_eq!(border(&mut app, 12), "── y allow ─");
 }
+
+#[test]
+fn a_question_leaves_the_ways_out_and_up_open() {
+    let mut app = following();
+    sessions::known(
+        &mut app,
+        vec![sessions::brief("root", 2), sessions::brief("other", 1)],
+        0,
+    );
+    ask_to_run(&mut app, "ls");
+    assert_eq!(app.focus(), Focus::Question);
+
+    // The list of sessions, and from it another one.
+    assert!(press(&mut app, control('s')).is_empty());
+    assert_eq!(app.focus(), Focus::Menu);
+    kind(&mut app, "other");
+    assert_eq!(enter(&mut app).len(), 1);
+    assert_eq!(app.focus(), Focus::Composer);
+
+    // Back, the question is still the one to answer.
+    press(&mut app, control('o'));
+    assert_eq!(app.focus(), Focus::Question);
+
+    // The turn can be stopped from it.
+    let stop = Intent::Send(Up::Stop {
+        session: "root".into(),
+    });
+    assert_eq!(press(&mut app, control('c')), [stop]);
+}

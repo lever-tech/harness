@@ -558,6 +558,31 @@ fn an_owner_nobody_uses_makes_way_for_a_client_of_another_lh() {
 }
 
 #[test]
+fn an_owner_left_alone_leaves_after_a_rest_and_not_while_somebody_is_here() {
+    let root = tempdir();
+    let provider = Peer::start(vec![]);
+    settings(root.path(), &provider);
+
+    let mut command = crate::lh(root.path());
+    command
+        .args(["daemon", "--state-dir"])
+        .arg(root.path().join("daemon"))
+        .args(["--config", "config.json", "--rest", "0.05"]);
+    let (mut owner, mut connection) = Owner::launch(root.path(), command);
+
+    // Somebody is here for several rests: it stays.
+    thread::sleep(std::time::Duration::from_millis(300));
+    connection.send(&Up::Watch).unwrap();
+    assert!(matches!(next(&connection), Down::Briefs { .. }));
+    assert!(owner.alive());
+
+    // Nobody is: it leaves in good order, and the next client starts one.
+    drop(connection);
+    owner.left();
+    assert!(!owner.state.join("daemon.sock").exists());
+}
+
+#[test]
 fn simultaneous_autostart_has_one_owner_and_two_live_connections() {
     let root = tempdir();
     let provider = Peer::start(vec![]);

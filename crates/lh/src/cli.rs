@@ -54,8 +54,8 @@ const SPECS: &[Spec] = &[
     ),
     (
         "daemon",
-        "[--config FILE] [--state-dir DIR] [--build NAME]",
-        "own sessions on a private socket until terminated",
+        "[--config FILE] [--state-dir DIR] [--build NAME] [--rest SECONDS]",
+        "own sessions on a private socket until terminated, or left alone",
         daemon::run,
     ),
     (
@@ -230,6 +230,27 @@ fn invalid(argument: &str, spec: Option<&Spec>) -> Error {
         .with(Fact::Detail("argument", argument.into()))
         .with(Fact::Detail("usage", usage))
 }
+
+/// No command begins as `args` do. Where their first word begins some, the
+/// usage names what may follow it.
+fn unknown(args: &[String]) -> Error {
+    let first = args.first().map_or("", String::as_str);
+    let follows = |(words, ..): &Spec| words.strip_prefix(first)?.strip_prefix(' ');
+    let family: Vec<&str> = SPECS.iter().filter_map(follows).collect();
+
+    if first.is_empty() || family.is_empty() {
+        return invalid(first, None);
+    }
+
+    let said: Vec<&str> = args.iter().take(2).map(String::as_str).collect();
+
+    Error::new(Error::INVALID_INVOCATION)
+        .with(Fact::Detail("argument", said.join(" ")))
+        .with(Fact::Detail(
+            "usage",
+            format!("lh {first} {}", family.join(" | ")),
+        ))
+}
 /// The command whose words start `args`. Bare options open the UI.
 fn spec(args: &[String]) -> Option<&'static Spec> {
     let given = |words: &str| {
@@ -246,7 +267,7 @@ fn parse(args: &[String]) -> Result<Invocation<'_>> {
     if args.len() > 32 {
         return Err(invalid("too many arguments (maximum 32)", spec(args)));
     }
-    let spec = spec(args).ok_or_else(|| invalid(args.first().map_or("", String::as_str), None))?;
+    let spec = spec(args).ok_or_else(|| unknown(args))?;
     let mut rest = &args[spec.0.split_whitespace().count()..];
     let mut invocation = Invocation {
         spec,

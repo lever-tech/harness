@@ -639,7 +639,7 @@ fn a_profile_is_read_by_the_workers_and_taken_up_only_once_the_session_has_it() 
     asked(&mut actor);
     actor.deliver(profile(2, "other"), now(1_100));
     assert_eq!(asked(&mut actor), [Asked::Adopt(false)]);
-    assert_eq!(refused(&events).as_deref(), Some("refused:Busy"));
+    assert_eq!(refused(&events).as_deref(), Some("refused:SessionBusy"));
     actor.deliver(replied(1, answer("hi")), now(1_500));
 
     // What the workers cannot read is refused in their words.

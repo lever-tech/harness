@@ -13,7 +13,27 @@ use lh_host::{
     config,
     file::{self, Directory, Open},
 };
-use std::{io::Write, os::fd::AsRawFd, path::PathBuf, sync::atomic::Ordering};
+use std::{
+    io::Write,
+    os::fd::AsRawFd,
+    path::PathBuf,
+    sync::{
+        atomic::Ordering,
+        mpsc::{Sender, channel},
+    },
+};
+
+/// How long the owner stays with no client, in seconds, unless `--rest`
+/// says: it asks to leave after one such time at the least and two at the
+/// most. Nothing is lost by leaving: whoever comes next starts one.
+const REST: f64 = 300.0;
+
+/// Asks the registry to leave if no turn runs. True when it does.
+fn rests(inbox: &Sender<Post>) -> bool {
+    let (reply, answer) = channel();
+
+    inbox.send(Post::Yield(reply.into())).is_ok() && answer.recv().unwrap_or(false)
+}
 
 /// Runs in the foreground; the launcher, not the owner, detaches it.
 pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u8> {
@@ -23,6 +43,19 @@ pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u
         .map(PathBuf::from)
         .map_or_else(config::state_root, Ok)?;
     file::create_dir(&state)?;
+    let rest = match invocation.get("rest") {
+        Some(seconds) => seconds
+            .parse()
+            .ok()
+            .filter(|seconds: &f64| (0.0..=86_400.0).contains(seconds))
+            .ok_or_else(|| super::invalid("--rest", Some(invocation.spec)))?,
+        None => REST,
+    };
+    // No time to wait is no leaving.
+    let rest = match (rest * 1000.0) as libc::c_int {
+        0 => -1,
+        ms => ms,
+    };
     let build = match invocation.get("build") {
         Some(build) => build.to_owned(),
         None => lh_daemon::client::build(&std::env::current_exe()?)?,
@@ -71,6 +104,7 @@ pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u
     let stopped = cancel::CANCELLED.wake_fd()?;
     writeln!(std::io::stderr(), "daemon ready")?;
     let mut peers = Vec::new();
+    let mut alone = false;
     let result = loop {
         if cancel::CANCELLED.load(Ordering::Acquire) {
             break Ok(());
@@ -88,7 +122,7 @@ pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u
             },
         ];
         // SAFETY: both poll descriptors outlive this blocking call.
-        let status = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, -1) };
+        let status = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, rest) };
         if status < 0 {
             let error = std::io::Error::last_os_error();
             if error.kind() == std::io::ErrorKind::Interrupted {
@@ -100,7 +134,20 @@ pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u
             break Ok(());
         }
         peers.retain(|peer: &lh_daemon::socket::Peer| !peer.is_closed());
+
+        // A rest went by with nobody here, and nobody was before it. Only
+        // this loop lets a client in, so none comes while it asks.
+        if status == 0 {
+            if alone && peers.is_empty() && rests(&inbox) {
+                break Ok(());
+            }
+            alone = peers.is_empty();
+            continue;
+        }
+
         if fds[0].revents & libc::POLLIN != 0 {
+            alone = false;
+
             match server.accept(inbox.clone()) {
                 Ok(peer) => peers.push(peer),
                 Err(error)

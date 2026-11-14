@@ -185,7 +185,7 @@ pub static COMMANDS: &[Command] = &[
         "stop the turn",
         Action::Stop,
         Argument::None,
-        &[(H, "ctrl+c"), (C, "ctrl+c")],
+        &[(H, "ctrl+c"), (C, "ctrl+c"), (Q, "ctrl+c")],
     ),
     named(
         "continue",
@@ -256,7 +256,7 @@ pub static COMMANDS: &[Command] = &[
         "every session, those that need you first",
         Action::Sessions,
         Argument::None,
-        &[(C, "ctrl+s"), (H, "ctrl+s"), (H, "g s")],
+        &[(C, "ctrl+s"), (H, "ctrl+s"), (H, "g s"), (Q, "ctrl+s")],
     ),
     named(
         "new",
@@ -270,7 +270,7 @@ pub static COMMANDS: &[Command] = &[
         "the session shown before this one",
         Action::Before,
         Argument::None,
-        &[(C, "ctrl+o"), (H, "ctrl+o")],
+        &[(C, "ctrl+o"), (H, "ctrl+o"), (Q, "ctrl+o")],
     ),
     named(
         "archive",
@@ -298,7 +298,13 @@ pub static COMMANDS: &[Command] = &[
     key(
         "every command",
         Action::Palette,
-        &[(C, "ctrl+p"), (H, "ctrl+p"), (H, ":"), (H, "space")],
+        &[
+            (C, "ctrl+p"),
+            (H, "ctrl+p"),
+            (H, ":"),
+            (H, "space"),
+            (Q, "ctrl+p"),
+        ],
     ),
     named(
         "help",
@@ -318,7 +324,7 @@ pub static COMMANDS: &[Command] = &[
         "leave lh; the session goes on",
         Action::Quit,
         Argument::None,
-        &[(H, "q"), (H, "ctrl+q"), (C, "ctrl+q")],
+        &[(H, "q"), (H, "ctrl+q"), (C, "ctrl+q"), (Q, "ctrl+q")],
     ),
     // The history.
     key("down", Action::Step(Step::Down), &[(H, "j"), (H, "down")]),
@@ -352,12 +358,12 @@ pub static COMMANDS: &[Command] = &[
     key(
         "scroll a screen",
         Action::Scroll(Scroll::Page(Way::On)),
-        &[(H, "pagedown"), (C, "pagedown")],
+        &[(H, "pagedown"), (C, "pagedown"), (Q, "pagedown")],
     ),
     key(
         "scroll a screen back",
         Action::Scroll(Scroll::Page(Way::Back)),
-        &[(H, "pageup"), (C, "pageup")],
+        &[(H, "pageup"), (C, "pageup"), (Q, "pageup")],
     ),
     key("the next prompt", Action::Prompt(Way::On), &[(H, "] ]")]),
     key(
@@ -389,7 +395,7 @@ pub static COMMANDS: &[Command] = &[
         "show more or less: the story, the steps, everything",
         Action::Zoom(Zooming::Next),
         Argument::None,
-        &[(C, "ctrl+t"), (H, "ctrl+t")],
+        &[(C, "ctrl+t"), (H, "ctrl+t"), (Q, "ctrl+t")],
     ),
     key(
         "show less",
@@ -425,7 +431,8 @@ pub static COMMANDS: &[Command] = &[
     key("choose", Action::Choose, &[(M, "enter")]),
     key("complete", Action::Complete, &[(M, "tab")]),
     key("back", Action::Back, &[(M, "esc")]),
-    // A question.
+    // A question. Its answers are letters; a chord is what it is anywhere,
+    // so the way to another session or up the history stays open.
     key("allow once", Action::Allow, &[(Q, "y")]),
     key("deny", Action::Deny, &[(Q, "n")]),
     named(

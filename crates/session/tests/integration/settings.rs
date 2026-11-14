@@ -123,7 +123,7 @@ fn busy_refuses_each_idle_only_field_without_partially_taking_name() {
         session.prompt("busy");
         let end = session.log.len();
         change(&mut session, patch);
-        refused(&mut session, "Busy");
+        refused(&mut session, "SessionBusy");
         assert_eq!(session.log.len(), end);
         assert!(!session.machine.settings_pending());
         session.reply(answer("done"));

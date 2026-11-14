@@ -90,6 +90,26 @@ fn removed_commands_and_options_are_rejected() {
 }
 
 #[test]
+fn a_word_that_begins_commands_names_what_may_follow_it() {
+    let usage = |line: &str| {
+        let error = parse(&args(line)).err().unwrap();
+
+        error.report(false)
+    };
+
+    let config = usage("config");
+    assert!(config.contains("argument: config\n"), "{config}");
+    assert!(config.contains("usage: lh config check | show | help | default"));
+
+    let mcp = usage("mcp sign-in files");
+    assert!(mcp.contains("argument: mcp sign-in\n"), "{mcp}");
+    assert!(mcp.contains("usage: lh mcp tools | login | logout"));
+
+    // A word that begins none gets the general usage.
+    assert!(usage("serve").contains("usage: lh [COMMAND] [OPTIONS]; lh --help"));
+}
+
+#[test]
 fn grammar_rejects_ambiguity() {
     for line in [
         "run",
