@@ -6,7 +6,7 @@ fn answer() -> (Reply, Receiver<std::result::Result<Answer, String>>) {
     let (sender, receiver) = channel();
     (
         Box::new(move |answer| {
-            sender.send(answer).unwrap();
+            let _ = sender.send(answer);
         }),
         receiver,
     )
@@ -18,6 +18,7 @@ fn one_idle_child_has_an_exact_value_but_multiple_or_all_have_none() {
     let root = stage.root.clone();
     let (told, sent) = answer();
     stage.post(send(&root, "a", "work", 1, 4, told));
+    stage.mailed(&stage.child("a"));
     assert!(sent.try_recv().unwrap().unwrap().value.is_none());
     stage.says(&stage.child("a"), done(1, 6, "\nanswer  \n"));
 

@@ -41,7 +41,10 @@ pub const LINE_LIMIT: usize = crate::transport::LINE_LIMIT;
 /// Queued bytes include the line currently being written. An empty queue
 /// accepts even a maximum line with its newline, which exceeds this by one.
 const BACKLOG: usize = LINE_LIMIT;
-pub const CONNECTIONS: usize = 16;
+/// The most clients at once: every terminal, every `lh run` of a script
+/// and every page of one person is one. Each costs a descriptor and two
+/// threads that sleep.
+pub const CONNECTIONS: usize = 256;
 const WRITE_WAIT: Duration = Duration::from_secs(5);
 
 pub struct Server {

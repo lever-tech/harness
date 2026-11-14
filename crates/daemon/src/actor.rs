@@ -105,14 +105,18 @@ impl<T: Send + 'static> From<SyncSender<T>> for Sink<T> {
     }
 }
 
+/// What came of a keyed input: the session took it, or why it did not, or
+/// could not be opened to.
+pub type Taken = std::result::Result<(), String>;
+
 pub enum Mail {
     Input(Input),
-    /// A keyed client input whose sender must hear a failure to open the
-    /// session, and the files a prompt among them is sent with.
+    /// A keyed input whose sender hears what came of it, and the files a
+    /// prompt among them is sent with.
     Submit {
         input: Input,
         load: Vec<String>,
-        refused: Sink<Event>,
+        taken: Sink<Taken>,
     },
     /// A view wants what happens from now on. It first gets `Head`, and
     /// what there is of a reply or a question. A view that falls behind is
@@ -451,8 +455,20 @@ impl<W: Workers> Actor<W> {
         let mut asked = false;
 
         match mail {
-            Mail::Input(input) => self.take(input, &[], now),
-            Mail::Submit { input, load, .. } => self.take(input, &load, now),
+            Mail::Input(input) => {
+                // What nobody keyed has nobody to hear of it.
+                let _ = self.take(input, &[], now);
+            }
+
+            Mail::Submit {
+                input,
+                load,
+                mut taken,
+            } => {
+                let came = self.take(input, &load, now);
+
+                taken.send(came);
+            }
 
             Mail::Subscribe(mut view) => {
                 let mut events = vec![Event::Head {
@@ -503,8 +519,9 @@ impl<W: Workers> Actor<W> {
         !gone
     }
 
-    /// Takes one input, with the files it is sent with.
-    fn take(&mut self, mut input: Input, load: &[String], now: Now) {
+    /// Takes one input, with the files it is sent with, and says what
+    /// came of it.
+    fn take(&mut self, mut input: Input, load: &[String], now: Now) -> Taken {
         let effects = match self.along(&mut input, load) {
             Err(refused) => vec![refused],
 
@@ -521,10 +538,17 @@ impl<W: Workers> Actor<W> {
             },
         };
 
-        if let Err(error) = self.perform(effects) {
-            let fault = error.report(false);
-            self.publish(Event::Fault(fault.clone()));
-            self.fault = Some(fault);
+        match self.perform(effects) {
+            Ok(None) => Ok(()),
+            Ok(Some(refusal)) => Err(refusal),
+
+            Err(error) => {
+                let fault = error.report(false);
+                self.publish(Event::Fault(fault.clone()));
+                self.fault = Some(fault.clone());
+
+                Err(fault)
+            }
         }
     }
 
@@ -600,7 +624,11 @@ impl<W: Workers> Actor<W> {
         effects
     }
 
-    fn perform(&mut self, effects: Vec<Effect>) -> Result<()> {
+    /// Does what the machine asks. A refusal is not done but given back,
+    /// for whoever sent what was refused: nobody else hears of it.
+    fn perform(&mut self, effects: Vec<Effect>) -> Result<Option<String>> {
+        let mut refusal = None;
+
         for effect in effects {
             // Whatever acts on the records so far waits until they are on disk.
             if !matches!(effect, Effect::Append(_)) {
@@ -652,17 +680,14 @@ impl<W: Workers> Actor<W> {
                     self.publish(Event::Live(live));
                 }
 
-                Effect::Refused { client, key, error } => self.publish(Event::Refused {
-                    client,
-                    key,
-                    error: error.report(false),
-                }),
+                Effect::Refused { error, .. } => refusal = Some(error.report(false)),
 
                 Effect::Fault(error) => return Err(error),
             }
         }
 
-        self.flush()
+        self.flush()?;
+        Ok(refusal)
     }
 
     /// Syncs what was written, then shows it.

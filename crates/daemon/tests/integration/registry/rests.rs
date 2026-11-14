@@ -15,12 +15,12 @@ fn resting(name: &str) -> (Stage, String, String) {
 
     let (told, said) = reply();
     stage.post(send(&root, name, "work", 2, 4, told));
-    assert!(said.try_recv().unwrap().is_ok());
 
     let child = stage.child(name);
     stage.says(&child, running(1));
     stage.mailed(&root);
     stage.mailed(&child);
+    assert!(said.try_recv().unwrap().is_ok());
 
     (stage, root, child)
 }
@@ -88,8 +88,9 @@ fn a_child_its_parent_waited_for_or_that_was_stopped_is_no_news() {
     stage.says(&root, running(2));
     let (told, said) = reply();
     stage.post(send(&root, "other", "work", 3, 4, told));
-    assert!(said.try_recv().unwrap().is_ok());
     let other = stage.child("other");
+    stage.mailed(&other);
+    assert!(said.try_recv().unwrap().is_ok());
     stage.says(&other, running(1));
 
     rest(&mut stage, &root, 6);

@@ -78,6 +78,33 @@ fn what_was_asked_is_kept_as_it_came_and_the_prompts_come_back() {
 }
 
 #[test]
+fn what_a_client_is_told_could_not_be_done_is_kept_beside_what_it_asked() {
+    let dir = Dir::new();
+    let (mut connection, down, _posts) = connected(&dir);
+
+    // A launcher of no words is refused before any session is asked.
+    let set = json!({"type": "set", "session": "abcd1234", "key": 7, "shell": []});
+    connection.read(set.to_string().as_bytes());
+
+    let told = serde_json::to_value(down.try_recv().unwrap()).unwrap();
+    assert_eq!(told["event"]["type"], "refused");
+
+    let kept = std::fs::read_to_string(dir.0.path().join("journal.jsonl")).unwrap();
+    let kept: Vec<Value> = (kept.lines())
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+
+    // What was asked, then what came of it; the greeting is no refusal.
+    assert_eq!(kept.len(), 2);
+    assert_eq!(kept[0]["up"], set);
+    assert_eq!(kept[1]["down"], told);
+    assert_eq!(kept[1]["client"], CLIENT);
+
+    // A line that is no prompt is not recalled as one.
+    assert!(recalled(&mut connection, &down).is_empty());
+}
+
+#[test]
 fn a_line_that_is_no_message_now_is_passed_over() {
     let dir = Dir::new();
     let old = concat!(

@@ -4,7 +4,7 @@
 //! knows already settled: the profile is one the parent may start, the
 //! prompt holds what it loads. The answer is the text of the call's result.
 use super::{Birth, CHILDREN, Host, PARENT, Registry};
-use crate::actor::{Mail, Report};
+use crate::actor::{Mail, Report, Sink, Taken};
 use lh_core::{
     argv::Argv,
     conversation::PROMPT_LIMIT,
@@ -60,6 +60,30 @@ pub(super) struct Wait {
     reply: Reply,
 }
 
+/// The reply of a send, given once: by the child, or for it when the
+/// message is dropped with nobody to take it.
+struct Heard {
+    name: String,
+    reply: Option<Reply>,
+}
+
+impl Heard {
+    fn say(&mut self, taken: std::result::Result<Answer, String>) {
+        let Some(reply) = self.reply.take() else {
+            return;
+        };
+        let name = &self.name;
+
+        reply(taken.map_err(|why| format!("{name} did not take the message: {why}")));
+    }
+}
+
+impl Drop for Heard {
+    fn drop(&mut self) {
+        self.say(Err("SessionGone".into()));
+    }
+}
+
 fn child(parent: &str, name: &str) -> String {
     format!("{parent}/{name}")
 }
@@ -83,6 +107,10 @@ impl<H: Host> Registry<H> {
                 dispatch,
                 grant,
             } => {
+                if let Err(why) = self.sendable(&parent, &name, &prompt, &grant) {
+                    return reply(Err(why));
+                }
+
                 let birth = Birth {
                     tree: None,
                     directory: None,
@@ -90,10 +118,19 @@ impl<H: Host> Registry<H> {
                     shell: Some(shell),
                     grant: Some(grant.clone()),
                 };
-                reply(
-                    self.send(&parent, &name, birth, prompt, dispatch, grant)
-                        .map(|text| Answer { text, value: None }),
-                );
+
+                // The key is the parent's record of this send, so a send
+                // repeated after a crash is taken once.
+                let input = Input::Prompt {
+                    own: None,
+                    attended: false,
+                    client: PARENT.into(),
+                    key: dispatch.parent_bytes,
+                    text: prompt,
+                    origin: InputOrigin::Parent { dispatch },
+                    grant: Some(Box::new(grant.as_ref().clone())),
+                };
+                self.send(&parent, &name, birth, input, reply);
             }
 
             Ask::Wait { names, timeout_s } => {
@@ -133,15 +170,15 @@ impl<H: Host> Registry<H> {
         }
     }
 
-    fn send(
-        &mut self,
+    /// Why the child `name` of `parent` cannot be sent `prompt` now, as
+    /// far as can be said without asking it.
+    fn sendable(
+        &self,
         parent: &str,
         name: &str,
-        birth: Birth,
-        prompt: String,
-        dispatch: Dispatch,
-        grant: Arc<Grant>,
-    ) -> std::result::Result<String, String> {
+        prompt: &str,
+        grant: &Grant,
+    ) -> std::result::Result<(), String> {
         let id = child(parent, name);
 
         if let Some((id, _)) = self.live.iter().find(|(id, entry)| {
@@ -153,7 +190,7 @@ impl<H: Host> Registry<H> {
         }
 
         // A session refuses such a prompt, and has no view to tell.
-        if !text::valid(&prompt, PROMPT_LIMIT) {
+        if !text::valid(prompt, PROMPT_LIMIT) {
             return Err(format!(
                 "the message for {name}, with what it loads, must be text of at most {} KiB",
                 PROMPT_LIMIT / 1024
@@ -179,26 +216,39 @@ impl<H: Host> Registry<H> {
             ));
         }
 
-        // The key is the parent's record of this send, so a send repeated
-        // after a crash is taken once.
-        let mail = Mail::Input(Input::Prompt {
-            own: None,
-            attended: false,
-            client: PARENT.into(),
-            key: dispatch.parent_bytes,
-            text: prompt,
-            origin: InputOrigin::Parent { dispatch },
-            grant: Some(Box::new(grant.as_ref().clone())),
-        });
+        Ok(())
+    }
 
-        if let Err(error) = self.forward(&id, mail, Some(&birth)) {
-            return Err(format!("{name} could not start: {}", error.report(false)));
-        }
+    /// Sends the child its message. The call is answered once the child
+    /// has taken it, or with why it did not: only the child can say
+    /// whether it may be started so, and has room.
+    fn send(&mut self, parent: &str, name: &str, birth: Birth, input: Input, reply: Reply) {
+        let id = child(parent, name);
 
-        Ok(format!(
+        let on_it = format!(
             "{name} ({}) is on it; {{\"wait\": [\"{name}\"]}} waits for its answer\n",
             birth.profile
-        ))
+        );
+        let mut heard = Heard {
+            name: name.to_owned(),
+            reply: Some(reply),
+        };
+        let taken = Sink::new(move |taken: Taken| {
+            heard.say(taken.map(|()| Answer {
+                text: on_it.clone(),
+                value: None,
+            }));
+            false
+        });
+
+        let mail = Mail::Submit {
+            input,
+            load: Vec::new(),
+            taken,
+        };
+
+        // A child that cannot be opened says so through `taken`.
+        let _ = self.forward(&id, mail, Some(&birth));
     }
 
     fn stop(&mut self, parent: &str, name: &str) -> String {

@@ -4,10 +4,10 @@ use super::*;
 fn started(stage: &mut Stage, parent: &str, name: &str, record: u64, limit: usize) -> String {
     let (told, said) = reply();
     stage.post(send(parent, name, "work", record, limit, told));
-    assert!(said.try_recv().unwrap().is_ok());
     let id = format!("{parent}/{name}");
     stage.says(&id, running(1));
     stage.mailed(&id);
+    assert!(said.try_recv().unwrap().is_ok());
     id
 }
 
@@ -31,6 +31,7 @@ fn grandchildren_count() {
     stage.says(&grandchild, idle(1));
     let (told, said) = reply();
     stage.post(send(&root, "other", "work", 4, 2, told));
+    stage.mailed(&format!("{root}/other"));
     assert!(said.try_recv().unwrap().is_ok());
 }
 
@@ -118,5 +119,6 @@ fn stopping_blocks_sends_until_idle() {
     stage.says(&child, idle(2));
     let (told, said) = reply();
     stage.post(send(&child, "new", "work", 5, 8, told));
+    stage.mailed(&format!("{child}/new"));
     assert!(said.try_recv().unwrap().is_ok());
 }
