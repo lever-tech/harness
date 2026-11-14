@@ -106,37 +106,7 @@ impl App {
     /// Runs a command after its arguments have been collected.
     pub(super) fn act(&mut self, action: Action, intents: &mut Vec<Intent>) {
         match action {
-            Action::Send => {
-                if self.view.composer.is_empty() {
-                    return;
-                }
-
-                if launcher(self.view.composer.text()).is_some() {
-                    return self.launch(intents);
-                }
-
-                // Nobody would take it: the draft stays the person's.
-                if self.lost.is_some() {
-                    self.tell("not sent: there is no connection to lh yet".into());
-                    return;
-                }
-
-                let text = self.view.composer.take();
-                let load = self.mentioned(&text);
-
-                self.wrote(&text);
-
-                self.key += 1;
-                let sent = Sent {
-                    key: self.key,
-                    text,
-                    load,
-                };
-                intents.push(Intent::Send(sent.prompt(&self.view.session)));
-
-                self.view.sent = Some(sent);
-                self.view.outline.follow();
-            }
+            Action::Send => self.send(intents),
 
             Action::Newline => {
                 self.view.composer.key(Key::new(Code::Enter));
@@ -149,20 +119,7 @@ impl App {
                 intents.push(Intent::Edit(draft));
             }
 
-            Action::Stop => {
-                if self.focus() == Focus::Composer && !self.view.composer.is_empty() {
-                    self.view.composer.take();
-                } else if self.view.mirror.status.is_some() || !self.view.follows() {
-                    // Whether a turn runs is not known before the session
-                    // is followed: a stop with nothing to stop does no harm.
-                    intents.push(Intent::Send(Up::Stop {
-                        session: self.view.session.clone(),
-                    }));
-                } else {
-                    self.tell("ctrl+c again leaves; the session goes on".into());
-                    self.quit_armed = true;
-                }
-            }
+            Action::Stop => self.stop(intents),
 
             Action::Quit => intents.push(Intent::Quit),
 
@@ -202,40 +159,7 @@ impl App {
                 self.scroll(lines, way);
             }
 
-            Action::Prompt(way) => {
-                let nodes = self.view.mirror.history().nodes();
-                let blocks: Vec<_> = self
-                    .view
-                    .outline
-                    .rows()
-                    .iter()
-                    .filter(|row| row.part == Part::Head(0))
-                    .map(|row| row.key)
-                    .collect();
-                let at = blocks
-                    .iter()
-                    .position(|key| Some(*key) == self.view.outline.cursor());
-                let prompt = |key: &&page::Key| match key {
-                    page::Key::Node(id) => matches!(
-                        menus::find(nodes, *id).map(|node| &node.kind),
-                        Some(Kind::User(_))
-                    ),
-                    _ => false,
-                };
-                let to = match way {
-                    Way::On => blocks.iter().skip(at.map_or(0, |at| at + 1)).find(prompt),
-                    Way::Back => blocks[..at.unwrap_or(blocks.len())]
-                        .iter()
-                        .rev()
-                        .find(prompt),
-                };
-
-                if let Some(key) = to {
-                    self.view.outline.go(*key);
-                } else if way == Way::Back {
-                    self.view.further = true;
-                }
-            }
+            Action::Prompt(way) => self.prompt(way),
 
             Action::Copy => self.copy(intents),
 
@@ -265,15 +189,7 @@ impl App {
                 }
             }
 
-            Action::Zoom(zooming) => {
-                self.zoom = match zooming {
-                    Zooming::Next => self.zoom.next(),
-                    Zooming::Step(way) => self.zoom.step(way == Way::On),
-                    Zooming::To(zoom) => zoom,
-                };
-                self.tell(format!("{}: {}", self.zoom.name(), self.zoom.about()));
-                self.lay();
-            }
+            Action::Zoom(zooming) => self.zooms(zooming),
 
             Action::Allow => self.answer(Approval::AllowOnce, None, intents),
             Action::Deny => self.answer(Approval::Deny, None, intents),
@@ -302,6 +218,103 @@ impl App {
             Action::Load => self.load(intents),
             Action::Recall => self.recall(),
         }
+    }
+
+    /// Sends the draft: as a prompt, or as the launcher it states.
+    fn send(&mut self, intents: &mut Vec<Intent>) {
+        if self.view.composer.is_empty() {
+            return;
+        }
+
+        if launcher(self.view.composer.text()).is_some() {
+            return self.launch(intents);
+        }
+
+        // Nobody would take it: the draft stays the person's.
+        if self.lost.is_some() {
+            self.tell("not sent: there is no connection to lh yet".into());
+            return;
+        }
+
+        let text = self.view.composer.take();
+        let load = self.mentioned(&text);
+
+        self.wrote(&text);
+
+        self.key += 1;
+        let sent = Sent {
+            key: self.key,
+            text,
+            load,
+        };
+        intents.push(Intent::Send(sent.prompt(&self.view.session)));
+
+        self.view.sent = Some(sent);
+        self.view.outline.follow();
+    }
+
+    /// Clears the draft, else stops the turn, else says how to leave.
+    fn stop(&mut self, intents: &mut Vec<Intent>) {
+        if self.focus() == Focus::Composer && !self.view.composer.is_empty() {
+            self.view.composer.take();
+        } else if self.view.mirror.status.is_some() || !self.view.follows() {
+            // Whether a turn runs is not known before the session
+            // is followed: a stop with nothing to stop does no harm.
+            intents.push(Intent::Send(Up::Stop {
+                session: self.view.session.clone(),
+            }));
+        } else {
+            self.tell("ctrl+c again leaves; the session goes on".into());
+            self.quit_armed = true;
+        }
+    }
+
+    /// Goes to the prompt after the selected block, or the one before
+    /// it, asking for an earlier page when there is none before.
+    fn prompt(&mut self, way: Way) {
+        let outline = &self.view.outline;
+        let heads = outline
+            .rows()
+            .iter()
+            .filter(|row| row.part == Part::Head(0));
+        let blocks: Vec<page::Key> = heads.map(|row| row.key).collect();
+        let at = blocks.iter().position(|key| Some(*key) == outline.cursor());
+
+        let nodes = self.view.mirror.history().nodes();
+        let prompt = |key: &&page::Key| match key {
+            page::Key::Node(id) => {
+                let kind = menus::find(nodes, *id).map(|node| &node.kind);
+
+                matches!(kind, Some(Kind::User(_)))
+            }
+            _ => false,
+        };
+
+        let to = match way {
+            Way::On => blocks.iter().skip(at.map_or(0, |at| at + 1)).find(prompt),
+            Way::Back => {
+                let before = &blocks[..at.unwrap_or(blocks.len())];
+
+                before.iter().rev().find(prompt)
+            }
+        };
+
+        if let Some(key) = to {
+            self.view.outline.go(*key);
+        } else if way == Way::Back {
+            self.view.further = true;
+        }
+    }
+
+    /// Shows more or less of each block, and says which.
+    fn zooms(&mut self, zooming: Zooming) {
+        self.zoom = match zooming {
+            Zooming::Next => self.zoom.next(),
+            Zooming::Step(way) => self.zoom.step(way == Way::On),
+            Zooming::To(zoom) => zoom,
+        };
+        self.tell(format!("{}: {}", self.zoom.name(), self.zoom.about()));
+        self.lay();
     }
 
     /// Puts what the session's commands run through in the draft, under

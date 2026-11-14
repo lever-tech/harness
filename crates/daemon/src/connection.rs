@@ -5,10 +5,11 @@ use crate::{
     journal::Journal,
     registry::{PARENT, Post},
 };
-use lh_core::{argv::Argv, record::InputOrigin};
+use lh_core::{argv::Argv, error::Result, record::InputOrigin};
 use lh_session::{
     machine::{Input, settings::SettingsChange},
-    protocol::{Down, Event, Greeting, Loadable, Up, VERSION},
+    protocol::{Down, Event, Greeting, Up, VERSION},
+    record::Record,
 };
 use std::{
     collections::BTreeMap,
@@ -169,177 +170,78 @@ impl Connection {
             return;
         }
         let Some(client) = self.output.client.get().cloned() else {
-            let Up::Hello {
-                version,
-                client,
-                attended,
-                build,
-            } = up
-            else {
-                self.output.close();
-                return;
-            };
-
-            let valid = client.len() == 16
-                && client
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-                && client != PARENT;
-            let serve = version == VERSION && valid;
-
-            if serve {
-                let _ = self.output.client.set(client);
-                self.attended = attended;
-            }
-            self.greet(&build, serve);
-            return;
+            return self.hello(up);
         };
+        let attended = self.attended;
 
         match up {
             Up::Hello { .. } => self.output.close(),
-            Up::Watch => {
-                self.watching.store(false, Ordering::Release);
-                let watching = Arc::new(AtomicBool::new(true));
-                self.watching = watching.clone();
-                let output = self.output.clone();
-                self.post(Post::Watch(Sink::new(move |down| {
-                    watching.load(Ordering::Acquire) && output.send(down)
-                })));
+            Up::Watch => self.watch(),
+            Up::Subscribe { session } => self.subscribe(session),
+            Up::Leave { session } => {
+                if let Some(active) = self.subscriptions.remove(&session) {
+                    active.store(false, Ordering::Release);
+                }
             }
-            Up::Archive { tag, session } => self.archive(tag, session, false),
-            Up::Restore { tag, session } => self.archive(tag, session, true),
+            Up::Seen { session, seq } => self.post(Post::Seen { id: session, seq }),
 
             // The journal has it already, and nothing else is to be done.
             Up::Did { .. } => {}
+            Up::Recall => {
+                let prompts = self.house.journal.prompts();
+
+                self.output.send(Down::Recall { prompts });
+            }
+
+            Up::Archive { tag, session } => self.archive(tag, session, false),
+            Up::Restore { tag, session } => self.archive(tag, session, true),
             Up::Create {
                 tag,
                 profile,
                 directory,
                 auto,
-            } => {
-                let output = self.output.clone();
-                let reply = Sink::new(move |result: lh_core::error::Result<String>| {
-                    output.send(match result {
-                        Ok(session) => Down::Created { tag, session },
-                        Err(error) => Down::Failed {
-                            tag,
-                            error: error.report(false),
-                        },
-                    })
-                });
-                self.post(Post::Create {
-                    id: None,
-                    tree: Some((auto, self.attended)),
-                    profile,
-                    directory: Some(directory.into()),
-                    reply,
-                });
-            }
+            } => self.post(Post::Create {
+                id: None,
+                tree: Some((auto, attended)),
+                profile,
+                directory: Some(directory.into()),
+                reply: self.answer(tag, move |session| Down::Created { tag, session }),
+            }),
             Up::Profiles { tag } => {
-                let output = self.output.clone();
-                let reply = Sink::new(move |result: lh_core::error::Result<Vec<String>>| {
-                    output.send(match result {
-                        Ok(profiles) => Down::Profiles { tag, profiles },
-                        Err(error) => Down::Failed {
-                            tag,
-                            error: error.report(false),
-                        },
-                    })
-                });
+                let reply = self.answer(tag, move |profiles| Down::Profiles { tag, profiles });
+
                 self.post(Post::Profiles(reply));
             }
             Up::Loadable { tag, profile } => {
-                let output = self.output.clone();
-                let reply = Sink::new(move |result: lh_core::error::Result<Vec<Loadable>>| {
-                    output.send(match result {
-                        Ok(files) => Down::Loadable { tag, files },
-                        Err(error) => Down::Failed {
-                            tag,
-                            error: error.report(false),
-                        },
-                    })
-                });
+                let reply = self.answer(tag, move |files| Down::Loadable { tag, files });
+
                 self.post(Post::Loadable { profile, reply });
-            }
-            Up::Subscribe { session } => {
-                if let Some(previous) = self.subscriptions.remove(&session) {
-                    previous.store(false, Ordering::Release);
-                }
-                if self.subscriptions.len() == SUBSCRIPTIONS {
-                    self.output.close();
-                    return;
-                }
-                let active = Arc::new(AtomicBool::new(true));
-                self.subscriptions.insert(session.clone(), active.clone());
-                let output = self.output.clone();
-                let id = session.clone();
-                let sink = Sink::new(move |event| {
-                    if !active.load(Ordering::Acquire) || !output.alive.load(Ordering::Acquire) {
-                        return false;
-                    }
-                    output.send(Down::Event {
-                        session: id.clone(),
-                        event,
-                    })
-                });
-                self.mail(session, Mail::Subscribe(sink));
-            }
-            Up::Leave { session } => {
-                if let Some(active) = self.subscriptions.remove(&session) {
-                    active.store(false, Ordering::Release);
-                }
             }
             Up::Read {
                 tag,
                 session,
                 from,
                 limit,
-            } => {
-                if limit > PAGE_RECORDS {
-                    self.output.send(Down::Failed {
-                        tag,
-                        error: "PageLimit".into(),
-                    });
-                    return;
-                }
-                let output = self.output.clone();
-                let id = session.clone();
-                let reply = Sink::new(
-                    move |result: lh_core::error::Result<Vec<lh_session::record::Record>>| {
-                        output.send(match result {
-                            Ok(records) => Down::Page {
-                                tag,
-                                session: id.clone(),
-                                from,
-                                records: records.into_iter().map(Arc::new).collect(),
-                            },
-                            Err(error) => Down::Failed {
-                                tag,
-                                error: error.report(false),
-                            },
-                        })
-                    },
-                );
-                self.mail(session, Mail::Read { from, limit, reply });
-            }
+            } => self.page(tag, session, from, limit),
+
             Up::Prompt {
                 session,
                 key,
                 text,
                 load,
-            } => self.submit(
-                session,
-                Input::Prompt {
+            } => {
+                let input = Input::Prompt {
                     own: None,
-                    attended: self.attended,
+                    attended,
                     grant: None,
                     client,
                     key,
                     text,
                     origin: InputOrigin::View,
-                },
-                load,
-            ),
+                };
+
+                self.submit(session, input, load);
+            }
             Up::Compact {
                 session,
                 key,
@@ -352,25 +254,27 @@ impl Connection {
                 call,
                 approval,
                 note,
-            } => self.input(
-                session,
-                Input::Answer {
+            } => {
+                let input = Input::Answer {
                     call,
                     approval,
                     note,
-                },
-            ),
+                };
+
+                self.input(session, input);
+            }
             Up::Rewind { session, key, to } => {
                 self.input(session, Input::Rewind { client, key, to });
             }
-            Up::Continue { session, key } => self.input(
-                session,
-                Input::Continue {
-                    attended: self.attended,
+            Up::Continue { session, key } => {
+                let input = Input::Continue {
+                    attended,
                     client,
                     key,
-                },
-            ),
+                };
+
+                self.input(session, input);
+            }
             Up::Set {
                 session,
                 key,
@@ -379,45 +283,153 @@ impl Connection {
                 profile,
                 shell,
             } => {
-                let shell = match shell.map(Argv::try_from).transpose() {
-                    Ok(shell) => shell,
-
-                    // No session need be opened to say so.
-                    Err(error) => {
-                        let event = Event::Refused {
-                            client,
-                            key,
-                            error: error.report(false),
-                        };
-                        self.output.send(Down::Event { session, event });
-                        return;
-                    }
-                };
                 let change = SettingsChange {
                     name: name.map(|name| Some(name).filter(|name| !name.is_empty())),
                     effort: effort.map(Some),
                     profile,
-                    shell,
                     ..SettingsChange::default()
                 };
-                let change = Box::new(change);
 
-                self.input(
-                    session,
-                    Input::Settings {
-                        client,
-                        key,
-                        change,
-                    },
-                );
-            }
-            Up::Seen { session, seq } => self.post(Post::Seen { id: session, seq }),
-            Up::Recall => {
-                let prompts = self.house.journal.prompts();
-
-                self.output.send(Down::Recall { prompts });
+                self.set(session, (client, key), change, shell);
             }
         }
+    }
+
+    /// Takes the first message: only a `Hello` of this version, from a
+    /// client with an id of its own, is one to serve.
+    fn hello(&mut self, up: Up) {
+        let Up::Hello {
+            version,
+            client,
+            attended,
+            build,
+        } = up
+        else {
+            return self.output.close();
+        };
+
+        let hex = |byte: u8| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte);
+        let valid = client.len() == 16 && client.bytes().all(hex) && client != PARENT;
+        let serve = version == VERSION && valid;
+
+        if serve {
+            let _ = self.output.client.set(client);
+            self.attended = attended;
+        }
+        self.greet(&build, serve);
+    }
+
+    /// Sends the list of sessions as it changes, in place of any watch
+    /// asked for before.
+    fn watch(&mut self) {
+        self.watching.store(false, Ordering::Release);
+
+        let watching = Arc::new(AtomicBool::new(true));
+        self.watching = watching.clone();
+
+        let output = self.output.clone();
+        let sink = Sink::new(move |down| watching.load(Ordering::Acquire) && output.send(down));
+
+        self.post(Post::Watch(sink));
+    }
+
+    /// Follows `session`, in place of any earlier following of it. One
+    /// that follows more than the bound is closed.
+    fn subscribe(&mut self, session: String) {
+        if let Some(previous) = self.subscriptions.remove(&session) {
+            previous.store(false, Ordering::Release);
+        }
+        if self.subscriptions.len() == SUBSCRIPTIONS {
+            return self.output.close();
+        }
+
+        let active = Arc::new(AtomicBool::new(true));
+        self.subscriptions.insert(session.clone(), active.clone());
+
+        let output = self.output.clone();
+        let id = session.clone();
+        let sink = Sink::new(move |event| {
+            if !active.load(Ordering::Acquire) || !output.alive.load(Ordering::Acquire) {
+                return false;
+            }
+            let session = id.clone();
+
+            output.send(Down::Event { session, event })
+        });
+
+        self.mail(session, Mail::Subscribe(sink));
+    }
+
+    /// Asks for at most `limit` records of `session`, the first numbered
+    /// `from`.
+    fn page(&self, tag: u64, session: String, from: u64, limit: usize) {
+        if limit > PAGE_RECORDS {
+            let error = "PageLimit".into();
+            self.output.send(Down::Failed { tag, error });
+            return;
+        }
+
+        let id = session.clone();
+        let reply = self.answer(tag, move |records: Vec<Record>| Down::Page {
+            tag,
+            session: id.clone(),
+            from,
+            records: records.into_iter().map(Arc::new).collect(),
+        });
+
+        self.mail(session, Mail::Read { from, limit, reply });
+    }
+
+    /// Changes how `session` goes on. A launcher of no words is refused
+    /// here: no session need be opened to say so.
+    fn set(
+        &self,
+        session: String,
+        (client, key): (String, u64),
+        mut change: SettingsChange,
+        shell: Option<Vec<String>>,
+    ) {
+        match shell.map(Argv::try_from).transpose() {
+            Ok(shell) => change.shell = shell,
+            Err(error) => {
+                let event = Event::Refused {
+                    client,
+                    key,
+                    error: error.report(false),
+                };
+                self.output.send(Down::Event { session, event });
+                return;
+            }
+        }
+
+        let change = Box::new(change);
+        let input = Input::Settings {
+            client,
+            key,
+            change,
+        };
+
+        self.input(session, input);
+    }
+
+    /// Where the answer to the request `tag` goes: what `said` makes of
+    /// it, or why it failed.
+    fn answer<T>(
+        &self,
+        tag: u64,
+        mut said: impl FnMut(T) -> Down + Send + 'static,
+    ) -> Sink<Result<T>> {
+        let output = self.output.clone();
+
+        Sink::new(move |result: Result<T>| {
+            output.send(match result {
+                Ok(value) => said(value),
+                Err(error) => Down::Failed {
+                    tag,
+                    error: error.report(false),
+                },
+            })
+        })
     }
 
     /// An input with no files. Only a keyed one has a sender to tell of
@@ -458,16 +470,7 @@ impl Connection {
 
     /// Asks for the session `id` to be put away, or brought `back`.
     fn archive(&self, tag: u64, id: String, back: bool) {
-        let output = self.output.clone();
-        let reply = Sink::new(move |result: lh_core::error::Result<()>| {
-            output.send(match result {
-                Ok(()) => Down::Done { tag },
-                Err(error) => Down::Failed {
-                    tag,
-                    error: error.report(false),
-                },
-            })
-        });
+        let reply = self.answer(tag, move |()| Down::Done { tag });
 
         self.post(Post::Archive { id, back, reply });
     }

@@ -73,155 +73,145 @@ impl Blocks {
         if raw.len() > RAW_BYTES {
             return Err(lh_core::error::Error::new("ProjectionLimit"));
         }
+
         let shown = safe_borrowed(raw);
         let text = shown.as_ref();
         let mut rows = Vec::new();
+
         if text.trim().is_empty() && !self.fenced() {
             rows.extend(self.close());
             self.blank = true;
             return Ok(rows);
         }
-        // Inside a fence every row is code, in the foreground color and
-        // shown as written, blank rows and their spaces too, until the row
-        // that closes it: its tag is the fence's own and shows once.
-        if let Block::Fence = self.block {
-            self.blank = false;
-            let (kind, line) = match fence(text) {
-                Some(_) => {
-                    self.block = Block::Text;
-                    (RowKind::FenceClose, fence_row(text))
-                }
-                None => (RowKind::FenceBody, Line::raw(Style::Text, text.to_owned())),
-            };
-            rows.push(row(kind, line));
-            return Ok(rows);
+
+        if self.fenced() {
+            rows.push(self.code(text));
+        } else {
+            self.outside(raw, text, style, &mut rows);
         }
-        if let Some(tag) = fence(text) {
+        self.blank = false;
+
+        Ok(rows)
+    }
+
+    /// A row inside a fence. Each is code, in the foreground color and
+    /// shown as written, blank rows and their spaces too, until the row
+    /// that closes it: its tag is the fence's own and shows once.
+    fn code(&mut self, text: &str) -> Row {
+        if fence(text).is_some() {
+            self.block = Block::Text;
+            return row(RowKind::FenceClose, fence_row(text));
+        }
+
+        row(RowKind::FenceBody, Line::raw(Style::Text, text.to_owned()))
+    }
+
+    /// Reads a row outside a fence as the first thing it can be.
+    fn outside(&mut self, raw: &str, text: &str, style: Style, rows: &mut Vec<Row>) {
+        if let Some(lang) = fence(text) {
             rows.extend(self.close());
-            rows.push(row(RowKind::FenceOpen { lang: tag }, fence_row(text)));
+            rows.push(row(RowKind::FenceOpen { lang }, fence_row(text)));
             self.block = Block::Fence;
-            self.blank = false;
-            return Ok(rows);
+            return;
         }
-        // Only first-row header recognition needs lookahead. Column layout
-        // belongs to grid/document over the resident rows, not a table cache.
-        if let Block::Table = self.block {
-            if pipe(text) {
-                if let Some(first) = self.table.take() {
-                    let delimiter = cells(text).all(dashed);
-                    rows.push(table_row(&first, delimiter));
-                    if !delimiter {
-                        rows.push(table_row(raw, false));
-                    }
-                } else {
-                    rows.push(table_row(raw, false));
-                }
-                self.blank = false;
-                return Ok(rows);
+
+        if self.tabular(raw, text, rows) {
+            return;
+        }
+
+        // The row before waited for this one: an underline makes it a
+        // heading.
+        if let Some(held) = self.pending.as_ref().filter(|_| underline(text)) {
+            let held = held.row();
+            let line = Line::raw(Style::Heading, held.line.text());
+
+            rows.push(linked(RowKind::Heading { level: 1 }, line, held.links));
+            self.pending = None;
+            self.block = Block::Text;
+            return;
+        }
+
+        // Whatever else this row is, the one before was no heading.
+        rows.extend(self.pending.take().map(|held| held.row()));
+
+        let listed = matches!(self.block, Block::List);
+        self.block = Block::Text;
+
+        if rule(text) {
+            rows.push(row(RowKind::Rule, Line::raw(Style::Muted, String::new())));
+        } else if let Some((indent, marker, content)) = list(text) {
+            let kind = RowKind::List {
+                depth: (indent / 2) as u8,
+                ordered: marker.as_bytes()[0].is_ascii_digit(),
+                marker: marker.to_owned(),
+            };
+            let (line, links) = spans_with(content, style);
+
+            rows.push(linked(kind, line, links));
+            self.block = Block::List;
+        } else if let Some(content) = quote(text) {
+            let (line, links) = spans_with(content, Style::Muted);
+
+            rows.push(linked(RowKind::Quote, line, links));
+        } else if self.blank && !listed && text.starts_with("    ") {
+            // Four spaces after a blank row, with no list item before it,
+            // are an indented code row.
+            let line = Line::raw(Style::Muted, text.to_owned());
+
+            rows.push(row(RowKind::FenceBody, line));
+        } else if let Some(rest) = heading(text) {
+            // A heading of no words shows nothing. The whole row is the
+            // heading, not only its `#`s: its own markup is parsed over
+            // the accent.
+            if !rest.trim().is_empty() {
+                let level = (text.len() - rest.len()) as u8;
+                let (line, links) = spans_with(text, Style::Heading);
+
+                rows.push(linked(RowKind::Heading { level }, line, links));
             }
-            rows.extend(self.close());
+        } else if !raw.is_empty() {
+            // A text row waits: the next row may be the underline that
+            // makes it a heading.
+            let text = raw.to_owned();
+
+            self.pending = Some(Pending { text, style });
         }
-        if pipe(text) {
+    }
+
+    /// Takes the row if it is one of a table, and ends a table it is not
+    /// of. Only a table's first row waits, for the row that says whether
+    /// it is the header: column layout belongs to grid and document over
+    /// the rows they hold, not to a table kept here.
+    fn tabular(&mut self, raw: &str, text: &str, rows: &mut Vec<Row>) -> bool {
+        let inside = matches!(self.block, Block::Table);
+
+        if !pipe(text) {
+            if inside {
+                rows.extend(self.close());
+            }
+            return false;
+        }
+
+        if !inside {
             rows.extend(self.close());
             self.table = Some(raw.to_owned());
             self.block = Block::Table;
-            self.blank = false;
-            return Ok(rows);
+            return true;
         }
-        if let Some(held) = self.pending.as_ref().filter(|_| underline(text)) {
-            let held = held.row();
-            let mut heading = row(
-                RowKind::Heading { level: 1 },
-                Line::raw(Style::Heading, held.line.text()),
-            );
-            heading.links = held.links;
-            self.pending = None;
-            self.block = Block::Text;
-            self.blank = false;
-            return Ok(vec![heading]);
-        }
-        if rule(text) {
-            rows.extend(self.pending.take().map(|held| held.row()));
-            rows.push(row(RowKind::Rule, Line::raw(Style::Muted, String::new())));
-            self.block = Block::Text;
-            self.blank = false;
-            return Ok(rows);
-        }
-        if let Some((indent, marker, content)) = list(text) {
-            rows.extend(self.pending.take().map(|held| held.row()));
-            let ordered = marker.as_bytes()[0].is_ascii_digit();
-            let (shown, links) = spans_with(content, style);
-            let mut line = Line(Vec::new());
-            line.0.extend(shown.0);
-            let mut held = row(
-                RowKind::List {
-                    depth: (indent / 2) as u8,
-                    ordered,
-                    marker: marker.to_owned(),
-                },
-                line,
-            );
-            held.links = links;
-            rows.push(held);
-            self.block = Block::List;
-            self.blank = false;
-            return Ok(rows);
-        }
-        if let Some(content) = quote(text) {
-            rows.extend(self.pending.take().map(|held| held.row()));
-            let (shown, links) = spans_with(content, Style::Muted);
-            let mut held = row(RowKind::Quote, shown);
-            held.links = links;
-            rows.push(held);
-            self.block = Block::Text;
-            self.blank = false;
-            return Ok(rows);
-        }
-        // Four spaces after a blank row, with no list item before it, are an
-        // indented code row.
-        if self.blank && !matches!(self.block, Block::List) && text.starts_with("    ") {
-            rows.push(row(
-                RowKind::FenceBody,
-                Line::raw(Style::Muted, text.to_owned()),
-            ));
-            self.block = Block::Text;
-            self.blank = false;
-            return Ok(rows);
-        }
-        if let Some(rest) = heading(text) {
-            rows.extend(self.pending.take().map(|held| held.row()));
-            self.block = Block::Text;
-            self.blank = false;
-            let hashes = text.len() - rest.len();
-            if rest.trim().is_empty() {
-                return Ok(rows);
+
+        if let Some(first) = self.table.take() {
+            let delimiter = cells(text).all(dashed);
+
+            rows.push(table_row(&first, delimiter));
+            if delimiter {
+                return true;
             }
-            // The whole row is the heading, not only its `#`s: its own
-            // markup is parsed over the accent.
-            let (line, links) = spans_with(text, Style::Heading);
-            let mut held = row(
-                RowKind::Heading {
-                    level: hashes as u8,
-                },
-                line,
-            );
-            held.links = links;
-            rows.push(held);
-            return Ok(rows);
         }
-        // A text row waits: the next row may be the underline that makes it a
-        // heading.
-        rows.extend(self.pending.take().map(|held| held.row()));
-        self.block = Block::Text;
-        self.blank = false;
-        if !raw.is_empty() {
-            self.pending = Some(Pending {
-                text: raw.to_owned(),
-                style,
-            });
-        }
-        Ok(rows)
+        rows.push(table_row(raw, false));
+
+        true
     }
+
     /// The last row the parser read, still waiting for the row that would turn
     /// it into a heading or make it a table's header.
     #[cfg(test)]
@@ -260,6 +250,14 @@ impl Blocks {
 
 fn row(kind: RowKind, line: Line) -> Row {
     Row::new(kind, line)
+}
+
+/// A row with the links its line holds.
+fn linked(kind: RowKind, line: Line, links: Vec<Link>) -> Row {
+    let mut row = Row::new(kind, line);
+    row.links = links;
+
+    row
 }
 
 /// A fence's own row: its backticks in the secondary color read as the fence's

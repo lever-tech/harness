@@ -19,94 +19,73 @@ pub(super) struct Annotation {
     name: String,
     kind: String,
 }
+/// The header annotations of a tool's input schema, each with the path of
+/// the argument it stands on.
 pub(super) fn annotations(schema: &Value) -> Result<Vec<Annotation>, Failure> {
-    fn walk(
-        schema: &Value,
-        path: &mut Vec<String>,
-        reachable: bool,
-        names: &mut BTreeSet<String>,
-        out: &mut Vec<Annotation>,
-        budget: &mut (usize, usize),
-        depth: usize,
-    ) -> Result<(), Failure> {
-        if budget.0 == 0 || depth >= 128 {
+    let mut walk = Walk {
+        path: Vec::new(),
+        names: BTreeSet::new(),
+        found: Vec::new(),
+        visits: 65536,
+        bytes: super::catalog::CATALOG_LIMIT,
+    };
+    walk.schema(schema, true, 0)?;
+
+    Ok(walk.found)
+}
+
+/// One reading of a schema for its annotations, within bounds.
+struct Walk {
+    /// The property names from the root to the schema being read.
+    path: Vec<String>,
+    /// The header names found, in lowercase: each may stand once.
+    names: BTreeSet<String>,
+    found: Vec<Annotation>,
+    /// How many schemas may still be read, and how many bytes kept.
+    visits: usize,
+    bytes: usize,
+}
+
+impl Walk {
+    /// Reads one schema and those inside it. It is `reachable` when only
+    /// `properties` lead to it from the root: then `path` names an
+    /// argument a call can hold.
+    fn schema(&mut self, schema: &Value, reachable: bool, depth: usize) -> Result<(), Failure> {
+        if self.visits == 0 || depth >= 128 {
             return Err(protocol("schema traversal limit"));
         }
-        budget.0 -= 1;
+        self.visits -= 1;
+
         let object = match schema {
             Value::Object(object) => object,
             Value::Bool(_) => return Ok(()),
             _ => return Err(protocol("invalid schema location")),
         };
         if let Some(name) = object.get("x-mcp-header") {
-            let name = name
-                .as_str()
-                .ok_or_else(|| protocol("invalid header annotation"))?;
-            let kind = object.get("type").and_then(Value::as_str).unwrap_or("");
-            if !reachable
-                || path.is_empty()
-                || !mcp_header_name(name)
-                || !matches!(kind, "string" | "integer" | "boolean")
-                || !names.insert(name.to_ascii_lowercase())
-            {
-                return Err(protocol("invalid header annotation"));
-            }
-            let bytes = path.iter().map(String::len).sum::<usize>() + name.len() + kind.len();
-            if bytes > budget.1 {
-                return Err(protocol("routing allocation limit"));
-            }
-            budget.1 -= bytes;
-            out.push(Annotation {
-                path: path.clone(),
-                name: name.into(),
-                kind: kind.into(),
-            });
+            self.annotate(object, name, reachable)?;
         }
+
         // Only schema-valued keywords are traversed. Defaults, examples,
         // constants, enum values and unknown/vendor keywords are instance data,
         // even when they contain objects that look like routing annotations.
+        let inside = depth + 1;
         for (key, value) in object {
             match key.as_str() {
                 "properties" | "patternProperties" | "$defs" | "definitions"
                 | "dependentSchemas" | "dependencies" => {
-                    let schemas = value
-                        .as_object()
-                        .ok_or_else(|| protocol("invalid schema location"))?;
-                    for (name, schema) in schemas {
-                        // Draft-07 property dependencies are names, not schemas.
-                        if key == "dependencies"
-                            && let Value::Array(names) = schema
-                        {
-                            if !names.iter().all(Value::is_string) {
-                                return Err(protocol("invalid schema location"));
-                            }
-                            continue;
-                        }
-                        let reachable = reachable && key == "properties";
-                        if reachable {
-                            path.push(name.clone());
-                        }
-                        walk(schema, path, reachable, names, out, budget, depth + 1)?;
-                        if reachable {
-                            path.pop();
-                        }
-                    }
+                    self.named(key, value, reachable, inside)?;
                 }
                 "allOf" | "anyOf" | "oneOf" | "prefixItems" => {
-                    let schemas = value
-                        .as_array()
-                        .ok_or_else(|| protocol("invalid schema location"))?;
-                    for schema in schemas {
-                        walk(schema, path, false, names, out, budget, depth + 1)?;
-                    }
+                    let schemas = value.as_array();
+                    let schemas = schemas.ok_or_else(|| protocol("invalid schema location"))?;
+
+                    self.each(schemas, inside)?;
                 }
-                "items" if value.is_array() => {
-                    for schema in value.as_array().expect("array checked") {
-                        walk(schema, path, false, names, out, budget, depth + 1)?;
-                    }
-                }
-                "items"
-                | "additionalItems"
+                "items" => match value {
+                    Value::Array(schemas) => self.each(schemas, inside)?,
+                    one => self.schema(one, false, inside)?,
+                },
+                "additionalItems"
                 | "additionalProperties"
                 | "contains"
                 | "unevaluatedItems"
@@ -116,26 +95,96 @@ pub(super) fn annotations(schema: &Value) -> Result<Vec<Annotation>, Failure> {
                 | "if"
                 | "then"
                 | "else"
-                | "contentSchema" => {
-                    walk(value, path, false, names, out, budget, depth + 1)?;
-                }
+                | "contentSchema" => self.schema(value, false, inside)?,
                 _ => {}
             }
         }
+
         Ok(())
     }
-    let mut out = Vec::new();
-    walk(
-        schema,
-        &mut Vec::new(),
-        true,
-        &mut BTreeSet::new(),
-        &mut out,
-        &mut (65536, super::catalog::CATALOG_LIMIT),
-        0,
-    )?;
-    Ok(out)
+
+    /// Reads schemas that no argument path leads to.
+    fn each(&mut self, schemas: &[Value], depth: usize) -> Result<(), Failure> {
+        for schema in schemas {
+            self.schema(schema, false, depth)?;
+        }
+
+        Ok(())
+    }
+
+    /// Reads the schemas the keyword `key` holds by name. Those of
+    /// `properties` are one step further along the path.
+    fn named(
+        &mut self,
+        key: &str,
+        value: &Value,
+        reachable: bool,
+        depth: usize,
+    ) -> Result<(), Failure> {
+        let schemas = value.as_object();
+        let schemas = schemas.ok_or_else(|| protocol("invalid schema location"))?;
+        let reachable = reachable && key == "properties";
+
+        for (name, schema) in schemas {
+            // Draft-07 property dependencies are names, not schemas.
+            if key == "dependencies"
+                && let Value::Array(names) = schema
+            {
+                if !names.iter().all(Value::is_string) {
+                    return Err(protocol("invalid schema location"));
+                }
+                continue;
+            }
+
+            if reachable {
+                self.path.push(name.clone());
+            }
+            self.schema(schema, reachable, depth)?;
+            if reachable {
+                self.path.pop();
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Keeps the annotation `name` of the schema `object`, which must
+    /// stand on an argument of a plain type, under a name not used before.
+    fn annotate(
+        &mut self,
+        object: &Map<String, Value>,
+        name: &Value,
+        reachable: bool,
+    ) -> Result<(), Failure> {
+        let invalid = || protocol("invalid header annotation");
+        let name = name.as_str().ok_or_else(invalid)?;
+        let kind = object.get("type").and_then(Value::as_str).unwrap_or("");
+
+        let valid = reachable
+            && !self.path.is_empty()
+            && mcp_header_name(name)
+            && matches!(kind, "string" | "integer" | "boolean")
+            && self.names.insert(name.to_ascii_lowercase());
+        if !valid {
+            return Err(invalid());
+        }
+
+        let bytes = self.path.iter().map(String::len).sum::<usize>() + name.len() + kind.len();
+        if bytes > self.bytes {
+            return Err(protocol("routing allocation limit"));
+        }
+        self.bytes -= bytes;
+
+        self.found.push(Annotation {
+            path: self.path.clone(),
+            name: name.into(),
+            kind: kind.into(),
+        });
+
+        Ok(())
+    }
 }
+
 /// Collisions fail even when an annotated optional argument is absent.
 pub(super) fn validate(
     annotations: &[Annotation],

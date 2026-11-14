@@ -7,7 +7,7 @@
 //! or replaced whole.
 #![deny(unsafe_code, unreachable_pub, clippy::pub_use)]
 
-use saphyr_parser::{Event, Parser, ScalarStyle};
+use saphyr_parser::{Event, Parser, ScalarStyle, ScanError};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -280,6 +280,75 @@ impl Reader<'_> {
         self.charge(entry.size, entry.height, mark)?;
         self.attach(id)
     }
+
+    /// Takes a scalar written at `mark`.
+    fn scalar(
+        &mut self,
+        text: String,
+        plain: bool,
+        anchor: usize,
+        mark: Mark,
+    ) -> Result<(), Error> {
+        self.charge(1, 1, mark)?;
+
+        let entry = Entry {
+            mark,
+            data: Data::Scalar { text, plain },
+            size: 1,
+            height: 1,
+        };
+
+        self.insert(entry, anchor)
+    }
+
+    /// Begins a list or a map: what follows is inside it until it closes.
+    fn open(&mut self, data: Data, anchor: usize, tagged: bool, mark: Mark) -> Result<(), Error> {
+        if tagged {
+            return Err(error(
+                mark,
+                "ExplicitTag",
+                "remove the explicit collection tag",
+            ));
+        }
+
+        // Reject collection keys before allocating any of their children.
+        let key = |frame: &Frame| matches!(frame.entry.data, Data::Map(_)) && frame.key.is_none();
+        if self.stack.last().is_some_and(key) {
+            return Err(error(mark, "NonScalarKey", "use a scalar mapping key"));
+        }
+
+        self.charge(1, 1, mark)?;
+        if anchor != 0 {
+            self.anchors.insert(anchor, None);
+        }
+
+        let entry = Entry {
+            mark,
+            data,
+            size: 1,
+            height: 1,
+        };
+        self.stack.push(Frame {
+            entry,
+            anchor,
+            key: None,
+            keys: BTreeSet::new(),
+            merge: false,
+        });
+
+        Ok(())
+    }
+
+    /// Ends the list or map that is open, with what a merge key gave it.
+    fn close(&mut self) -> Result<(), Error> {
+        let mut frame = self.stack.pop().expect("parser pairs collection events");
+
+        if frame.merge {
+            self.merge(&mut frame)?;
+        }
+
+        self.insert(frame.entry, frame.anchor)
+    }
 }
 
 /// Read one document without inferring scalar types or interpreting includes.
@@ -291,6 +360,7 @@ pub fn read(text: &str, limits: &Limits) -> Result<Node, Error> {
     if text.len() > limits.bytes {
         return Err(bound(start, "ByteLimit", "input byte", limits.bytes));
     }
+
     let mut reader = Reader {
         limits,
         arena: Vec::new(),
@@ -300,25 +370,16 @@ pub fn read(text: &str, limits: &Limits) -> Result<Node, Error> {
         nodes: 0,
     };
     let mut documents = 0;
+
     for parsed in Parser::new_from_str(text) {
         let (event, span) = match parsed {
             Ok(event) => event,
-            Err(e) => {
-                let mark = position(e.marker().line(), e.marker().col() + 1)?;
-                return Err(if e.info() == "while parsing node, found unknown anchor" {
-                    error(
-                        mark,
-                        "UnknownAnchor",
-                        "define the anchor before using its alias",
-                    )
-                } else {
-                    error(mark, "Parser", e.info())
-                });
-            }
+            Err(stopped) => return Err(unparsed(&stopped)?),
         };
         let mark = position(span.start.line(), span.start.col() + 1)?;
-        let (data, anchor, tag) = match event {
-            Event::StreamStart | Event::Nothing | Event::DocumentEnd => continue,
+
+        match event {
+            Event::StreamStart | Event::Nothing | Event::DocumentEnd => {}
             Event::StreamEnd => break,
             Event::DocumentStart(_) => {
                 documents += 1;
@@ -329,12 +390,8 @@ pub fn read(text: &str, limits: &Limits) -> Result<Node, Error> {
                         "read exactly one YAML document; split the documents into separate files",
                     ));
                 }
-                continue;
             }
-            Event::Alias(anchor) => {
-                reader.alias(anchor, mark)?;
-                continue;
-            }
+            Event::Alias(anchor) => reader.alias(anchor, mark)?,
             Event::Scalar(text, style, anchor, tag) => {
                 if tag.is_some() {
                     return Err(error(
@@ -343,90 +400,52 @@ pub fn read(text: &str, limits: &Limits) -> Result<Node, Error> {
                         "remove the explicit tag; the schema decides the scalar type",
                     ));
                 }
-                reader.charge(1, 1, mark)?;
-                reader.insert(
-                    Entry {
-                        mark,
-                        data: Data::Scalar {
-                            text: text.into_owned(),
-                            plain: style == ScalarStyle::Plain,
-                        },
-                        size: 1,
-                        height: 1,
-                    },
-                    anchor,
-                )?;
-                continue;
+                let plain = style == ScalarStyle::Plain;
+
+                reader.scalar(text.into_owned(), plain, anchor, mark)?;
             }
-            Event::SequenceStart(anchor, tag) => (Data::List(Vec::new()), anchor, tag),
-            Event::MappingStart(anchor, tag) => (Data::Map(Vec::new()), anchor, tag),
-            Event::SequenceEnd | Event::MappingEnd => {
-                let mut frame = reader.stack.pop().expect("parser pairs collection events");
-                if frame.merge {
-                    reader.merge(&mut frame)?;
-                }
-                reader.insert(frame.entry, frame.anchor)?;
-                continue;
+            Event::SequenceStart(anchor, tag) => {
+                reader.open(Data::List(Vec::new()), anchor, tag.is_some(), mark)?;
             }
-        };
-        if tag.is_some() {
-            return Err(error(
-                mark,
-                "ExplicitTag",
-                "remove the explicit collection tag",
-            ));
+            Event::MappingStart(anchor, tag) => {
+                reader.open(Data::Map(Vec::new()), anchor, tag.is_some(), mark)?;
+            }
+            Event::SequenceEnd | Event::MappingEnd => reader.close()?,
         }
-        // Reject collection keys before allocating any of their children.
-        if reader
-            .stack
-            .last()
-            .is_some_and(|frame| matches!(frame.entry.data, Data::Map(_)) && frame.key.is_none())
-        {
-            return Err(error(mark, "NonScalarKey", "use a scalar mapping key"));
-        }
-        reader.charge(1, 1, mark)?;
-        if anchor != 0 {
-            reader.anchors.insert(anchor, None);
-        }
-        reader.stack.push(Frame {
-            entry: Entry {
-                mark,
-                data,
-                size: 1,
-                height: 1,
-            },
-            anchor,
-            key: None,
-            keys: BTreeSet::new(),
-            merge: false,
-        });
     }
+
     if documents == 0 {
-        let empty = text
-            .trim_start_matches('\u{feff}')
-            .lines()
-            .all(|line| line.trim().is_empty() || line.trim_start().starts_with('#'));
+        let unwritten = |line: &str| line.trim().is_empty() || line.trim_start().starts_with('#');
+        let empty = text.trim_start_matches('\u{feff}').lines().all(unwritten);
+
         if !empty {
             return Err(error(start, "NoDocument", "provide one YAML document"));
         }
-        reader.charge(1, 1, start)?;
-        reader.insert(
-            Entry {
-                mark: start,
-                data: Data::Scalar {
-                    text: String::new(),
-                    plain: true,
-                },
-                size: 1,
-                height: 1,
-            },
-            0,
-        )?;
+        reader.scalar(String::new(), true, 0, start)?;
     }
+
     let root = reader
         .root
         .ok_or_else(|| error(start, "NoDocument", "provide one YAML document"))?;
+
     Ok(expand(root, &reader.arena))
+}
+
+/// Why the parser stopped, as an error of this reader; `Err` when where it
+/// stopped is no position.
+fn unparsed(stopped: &ScanError) -> Result<Error, Error> {
+    let at = stopped.marker();
+    let mark = position(at.line(), at.col() + 1)?;
+
+    if stopped.info() == "while parsing node, found unknown anchor" {
+        return Ok(error(
+            mark,
+            "UnknownAnchor",
+            "define the anchor before using its alias",
+        ));
+    }
+
+    Ok(error(mark, "Parser", stopped.info()))
 }
 
 // Copy only after the expanded size and depth are known to fit. An explicit
