@@ -105,6 +105,8 @@ impl App {
                 let text = self.view.composer.take();
                 let load = self.mentioned(&text);
 
+                self.wrote(&text);
+
                 self.key += 1;
                 let sent = Sent {
                     key: self.key,
@@ -271,6 +273,7 @@ impl App {
 
             Action::Shell => self.shell(),
             Action::Load => self.load(intents),
+            Action::Recall => self.recall(),
         }
     }
 

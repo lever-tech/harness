@@ -137,6 +137,7 @@ fn it_opens_by_watching_and_following_once() {
         app.open(),
         [
             Intent::Send(Up::Watch),
+            Intent::Send(Up::Recall),
             Intent::Send(Up::Subscribe { session: session() })
         ]
     );
@@ -412,6 +413,7 @@ fn a_connection_found_again_follows_anew_and_sends_the_unanswered_prompt_again()
         found,
         [
             Intent::Send(Up::Watch),
+            Intent::Send(Up::Recall),
             Intent::Send(Up::Subscribe {
                 session: "root".into()
             }),
@@ -429,6 +431,7 @@ fn a_connection_found_again_follows_anew_and_sends_the_unanswered_prompt_again()
         app.handle(Occurrence::Found, 30),
         [
             Intent::Send(Up::Watch),
+            Intent::Send(Up::Recall),
             Intent::Send(Up::Subscribe {
                 session: "root".into()
             }),
@@ -600,3 +603,6 @@ mod along;
 
 /// A screen of few rows and columns keeps whole what must be read.
 mod tiny;
+
+/// The prompts of every session, recalled in a draft.
+mod recalling;

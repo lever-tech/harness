@@ -42,6 +42,8 @@ pub(super) enum Choice {
     Profile(String),
     /// This file of a mount, to send along.
     File(String),
+    /// This text, into the draft.
+    Text(String),
     /// Go back to the context after record `to`. `draft` is the prompt that
     /// stood right after it, which comes back to be sent again. Nothing
     /// that loses work is one key away: only a point the person is `sure`
@@ -280,6 +282,11 @@ impl App {
 
                 self.menus.clear();
                 self.say(action, profile, intents);
+            }
+
+            Some(Choice::Text(text)) => {
+                self.menus.clear();
+                self.write(&text);
             }
 
             Some(Choice::File(name)) => {

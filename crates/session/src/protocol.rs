@@ -23,7 +23,7 @@ use std::{collections::VecDeque, sync::Arc};
 
 /// The version of what goes over a connection: `Up`, `Down` and all they
 /// hold. Owner and client must agree on it.
-pub const VERSION: u32 = 9;
+pub const VERSION: u32 = 10;
 
 /// What every version reads of a first message, up or down, whatever else
 /// the message holds: a `Hello` only ever gains fields. It is how two of
@@ -128,6 +128,8 @@ pub enum Up {
         tag: u64,
         profile: String,
     },
+    /// The prompts people wrote before, in any session. `Recall` answers.
+    Recall,
     /// Take queued prompts back.
     Withdraw {
         session: String,
@@ -240,6 +242,11 @@ pub enum Down {
     Loadable {
         tag: u64,
         files: Vec<Loadable>,
+    },
+    /// The prompts the owner was sent before, the newest first, each once:
+    /// as many as it gives at a time. None where it kept none.
+    Recall {
+        prompts: Vec<String>,
     },
     /// What was asked with `tag` is done, where nothing more is to say.
     Done {

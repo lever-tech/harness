@@ -1,5 +1,6 @@
 use lh_daemon::{
     connection::PAGE_RECORDS,
+    journal::Journal,
     log,
     registry::Post,
     socket::{Client, Server},
@@ -83,7 +84,12 @@ fn done(client: &mut Client, mirror: &mut Mirror) {
 fn a_real_socket_mirror_reconnects_and_finishes_with_the_owners_history() {
     let dir = Dir::new();
     let registry = daemon(&dir, 8);
-    let server = Server::bind(&dir.0.path().join("socket"), String::new()).unwrap();
+    let server = Server::bind(
+        &dir.0.path().join("socket"),
+        String::new(),
+        Journal::default(),
+    )
+    .unwrap();
     assert_eq!(
         fs::metadata(server.path().parent().unwrap())
             .unwrap()
@@ -216,7 +222,12 @@ fn a_real_socket_mirror_reconnects_and_finishes_with_the_owners_history() {
 #[test]
 fn wrong_hello_is_answered_before_the_server_closes_and_malformed_json_closes() {
     let dir = Dir::new();
-    let server = Server::bind(&dir.0.path().join("socket"), String::new()).unwrap();
+    let server = Server::bind(
+        &dir.0.path().join("socket"),
+        String::new(),
+        Journal::default(),
+    )
+    .unwrap();
     let (registry, _posts) = channel();
     let mut client = Client::connect(server.path(), lh_testkit::HANG).unwrap();
     let peer = server.accept(registry.clone()).unwrap();
@@ -248,30 +259,35 @@ fn wrong_hello_is_answered_before_the_server_closes_and_malformed_json_closes() 
 fn bind_reuses_stale_sockets_but_never_live_or_unsafe_names() {
     let dir = Dir::new();
     let path = dir.0.path().join("socket");
-    let server = Server::bind(&path, String::new()).unwrap();
-    assert!(Server::bind(&path, String::new()).is_err());
+    let server = Server::bind(&path, String::new(), Journal::default()).unwrap();
+    assert!(Server::bind(&path, String::new(), Journal::default()).is_err());
     let socket = server.path().to_owned();
     drop(server);
     assert!(!socket.exists());
     drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
-    let server = Server::bind(&path, String::new()).unwrap();
+    let server = Server::bind(&path, String::new(), Journal::default()).unwrap();
     assert_eq!(
         fs::metadata(server.path()).unwrap().permissions().mode() & 0o7777,
         0o600
     );
     drop(server);
     fs::write(&socket, "keep").unwrap();
-    assert!(Server::bind(&path, String::new()).is_err());
+    assert!(Server::bind(&path, String::new(), Journal::default()).is_err());
     assert_eq!(fs::read_to_string(&socket).unwrap(), "keep");
     fs::remove_file(&socket).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-    assert!(Server::bind(&path, String::new()).is_err());
+    assert!(Server::bind(&path, String::new(), Journal::default()).is_err());
 }
 
 #[test]
 fn dropping_a_peer_wakes_and_joins_its_idle_reader_and_writer() {
     let dir = Dir::new();
-    let server = Server::bind(&dir.0.path().join("socket"), String::new()).unwrap();
+    let server = Server::bind(
+        &dir.0.path().join("socket"),
+        String::new(),
+        Journal::default(),
+    )
+    .unwrap();
     let (registry, _posts) = channel();
     let _client = Client::connect(server.path(), lh_testkit::HANG).unwrap();
     let peer = server.accept(registry).unwrap();
@@ -286,7 +302,12 @@ fn dropping_a_peer_wakes_and_joins_its_idle_reader_and_writer() {
 #[test]
 fn server_admission_refuses_one_over_and_drop_releases_its_slot() {
     let dir = Dir::new();
-    let server = Server::bind(&dir.0.path().join("socket"), String::new()).unwrap();
+    let server = Server::bind(
+        &dir.0.path().join("socket"),
+        String::new(),
+        Journal::default(),
+    )
+    .unwrap();
     let (registry, _posts) = channel();
     let mut clients = Vec::new();
     let mut peers = Vec::new();

@@ -2,6 +2,7 @@
 //! reply is a callback; taking an Up never waits for a session or a thread.
 use crate::{
     actor::{Mail, Sink},
+    journal::Journal,
     registry::{PARENT, Post},
 };
 use lh_core::{argv::Argv, record::InputOrigin};
@@ -57,13 +58,16 @@ pub struct House {
     build: String,
     /// The clients it has greeted and serves.
     clients: AtomicUsize,
+    /// What they asked to be done.
+    journal: Journal,
 }
 
 impl House {
-    pub fn new(build: String) -> Arc<Self> {
+    pub fn new(build: String, journal: Journal) -> Arc<Self> {
         Arc::new(Self {
             build,
             clients: AtomicUsize::new(0),
+            journal,
         })
     }
 }
@@ -104,6 +108,9 @@ impl Connection {
     /// not a message closes the connection.
     pub fn read(&mut self, line: &[u8]) {
         if let Ok(up) = serde_json::from_slice(line) {
+            if let Some(client) = &self.client {
+                self.house.journal.took(client, &up, line);
+            }
             return self.take(up);
         }
 
@@ -399,6 +406,11 @@ impl Connection {
                 );
             }
             Up::Seen { session, seq } => self.post(Post::Seen { id: session, seq }),
+            Up::Recall => {
+                let prompts = self.house.journal.prompts();
+
+                self.output.send(Down::Recall { prompts });
+            }
         }
     }
 

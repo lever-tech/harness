@@ -2,6 +2,7 @@
 use super::{Invocation, config_path};
 use lh_core::error::{Error, Result};
 use lh_daemon::{
+    journal::Journal,
     registry::{Post, Registry, scan},
     sessions::{Host, LIVE_BUDGET},
     socket::Server,
@@ -26,7 +27,10 @@ pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u
         Some(build) => build.to_owned(),
         None => lh_daemon::client::build(&std::env::current_exe()?)?,
     };
-    let mut server = Server::bind(&state, build).map_err(|error| {
+    let clock = Clock::from_env();
+    let directory = Directory::open(&state)?;
+    let journal = Journal::open(&directory, clock.clone());
+    let mut server = Server::bind(&state, build, journal).map_err(|error| {
         if error.name() == "SocketInUse" {
             Error::new("DaemonAlreadyRunning").with(lh_core::error::Fact::Reason(
                 "a daemon is already running for this state directory".into(),
@@ -35,7 +39,6 @@ pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u
             error
         }
     })?;
-    let directory = Directory::open(&state)?;
     let log = directory.file("daemon.log", Open::Either)?;
     // SAFETY: only live owned descriptors; subsequent stdout/stderr, including
     // main's error path, go to this private append-only diagnostic file.
@@ -50,7 +53,6 @@ pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u
     let config = config_path(invocation)?;
     let sessions = state.join("sessions");
     file::create_dir(&sessions)?;
-    let clock = Clock::from_env();
     let host = Host::new(&config, clock.clone());
     let (registry, mailbox) = Registry::new(sessions.clone(), host, LIVE_BUDGET);
     let inbox = registry.inbox();

@@ -43,7 +43,12 @@ impl App {
     /// Puts `session` on screen, under whatever menu is open.
     fn turn(&mut self, session: &str) {
         let held = self.hidden.remove(session);
-        let next = held.unwrap_or_else(|| View::new(session.into()));
+        let next = held.unwrap_or_else(|| {
+            let mut view = View::new(session.into());
+
+            view.composer.recalls(self.written.iter().cloned());
+            view
+        });
         let last = std::mem::replace(&mut self.view, next);
 
         // A session that was put away is not one to come back to.

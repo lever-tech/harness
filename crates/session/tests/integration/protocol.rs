@@ -121,6 +121,7 @@ fn every_message_up_reads_back_as_it_was() {
             tag: 16,
             profile: "review".into(),
         },
+        Up::Recall,
     ];
 
     for up in &ups {
@@ -158,6 +159,7 @@ fn every_message_up_reads_back_as_it_was() {
         to_value(&ups[20]).unwrap(),
         json!({"type": "loadable", "tag": 16, "profile": "review"})
     );
+    assert_eq!(to_value(&ups[21]).unwrap(), json!({"type": "recall"}));
 
     assert_eq!(
         to_value(&ups[14]).unwrap(),
@@ -290,6 +292,9 @@ fn every_message_down_reads_back_as_it_was() {
             about: "How a change is reviewed.".into(),
         }],
     });
+    downs.push(Down::Recall {
+        prompts: vec!["go on".into(), "fix the\nlogin".into()],
+    });
 
     let written: Vec<Value> = downs.iter().map(written).collect();
 
@@ -340,6 +345,10 @@ fn every_message_down_reads_back_as_it_was() {
         json!({"type": "loadable", "tag": 5, "files": [
             {"name": "skill/review/SKILL.md", "about": "How a change is reviewed."}
         ]})
+    );
+    assert_eq!(
+        written[20],
+        json!({"type": "recall", "prompts": ["go on", "fix the\nlogin"]})
     );
 }
 
