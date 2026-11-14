@@ -203,6 +203,27 @@ fn deferred_clears_are_changes_not_missing_fields() {
 }
 
 #[test]
+fn an_effort_is_one_the_profile_offers() {
+    let config = lh_session::machine::Config {
+        efforts: Some(vec![Effort::Low, Effort::High]),
+        ..auto()
+    };
+    let mut session = Session::new(config);
+    let end = session.log.len();
+
+    // The wire would take it; the profile does not offer it.
+    change(&mut session, effort(Some(Effort::Medium)));
+    refused(&mut session, "InvalidEffort");
+    assert_eq!(session.log.len(), end);
+
+    change(&mut session, effort(Some(Effort::High)));
+    assert_eq!(
+        session.machine.state().frame().unwrap().effort,
+        Some(Effort::High)
+    );
+}
+
+#[test]
 fn bad_changes_refuse_atomically_and_do_not_replace_pending_intent() {
     let mut session = Session::new(auto());
     let mut frame = session.machine.state().frame().unwrap().clone();

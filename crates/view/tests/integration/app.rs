@@ -247,6 +247,46 @@ fn a_refused_prompt_comes_back_unless_another_was_begun() {
 }
 
 #[test]
+fn a_prompt_given_back_returns_to_the_draft_unless_another_was_begun() {
+    let input = |id: u64, client: &str, text: &str| {
+        let input = serde_json::json!({
+            "type": "input", "id": id, "client": client, "key": id, "text": text, "at_ms": 1,
+        });
+
+        recorded(id - 1, input)
+    };
+    let waited = |app: &mut App| {
+        app.handle(input(1, ME, "mine"), 0);
+        app.handle(input(2, "00000000000000bb", "theirs"), 0);
+    };
+    let given_back = || {
+        recorded(
+            2,
+            serde_json::json!({"type": "withdrawn", "inputs": [1, 2]}),
+        )
+    };
+
+    // Only what this client wrote is its to send again.
+    let mut app = following();
+    waited(&mut app);
+    app.handle(given_back(), 0);
+
+    let shown = text(&mut app);
+    assert!(shown.contains("mine") && !shown.contains("theirs"));
+    assert!(shown.contains("did not end well: back in the draft"));
+
+    // A draft begun meanwhile is kept: recall has the other.
+    let mut app = following();
+    waited(&mut app);
+    kind(&mut app, "next");
+    app.handle(given_back(), 0);
+
+    let shown = text(&mut app);
+    assert!(shown.contains("next") && !shown.contains("mine"));
+    assert!(shown.contains("did not end well: recall has it"));
+}
+
+#[test]
 fn a_new_question_takes_the_keys_and_none_typed_before_it() {
     let mut app = following();
     kind(&mut app, "y");

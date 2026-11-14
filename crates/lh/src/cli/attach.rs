@@ -31,6 +31,14 @@ use std::{
 const CREATE: u64 = 0;
 
 pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u8> {
+    if invocation.has("session") && (invocation.has("profile") || invocation.has("auto")) {
+        // They are what a session is made with, and this one is made: its
+        // profile is changed from within.
+        let made = "--profile and --auto make a new session: leave --session out";
+
+        return Err(super::invalid(made, None));
+    }
+
     // What cannot be read is said first, wherever it was typed.
     let begin = Begin {
         name: invocation.get("name").map(str::to_owned),

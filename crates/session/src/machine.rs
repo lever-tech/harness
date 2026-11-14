@@ -34,7 +34,7 @@ use lh_core::{
     },
     error::{Error, Fact, Result},
     grant::Grant,
-    model::ModelResult,
+    model::{Effort, ModelResult},
     policy::{self, Action, Approval},
     record::{Dispatch, Failure, Frame, InputOrigin},
     status::{Ledger, Phase, Status, Timing},
@@ -75,6 +75,8 @@ pub struct Config {
     pub compaction: lh_core::compaction::Policy,
     /// Overrides the built-in summary instruction; focus always augments it.
     pub compact_prompt: Option<String>,
+    /// The efforts the profile offers; unset, those its wire takes.
+    pub efforts: Option<Vec<Effort>>,
 }
 
 pub enum Input {

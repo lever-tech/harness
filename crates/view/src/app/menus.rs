@@ -438,6 +438,14 @@ impl App {
 
     /// Asks for the session's settings to change.
     pub(super) fn set(&mut self, change: Change, intents: &mut Vec<Intent>) {
+        // A name or an effort asked for during a turn is taken at its end:
+        // the session refuses the rest then, and says so.
+        let waits = change.profile.is_none() && change.shell.is_none();
+
+        if waits && self.view.mirror.status.is_some() {
+            self.tell("taken when this turn ends".into());
+        }
+
         let set = |session, key| Up::Set {
             session,
             key,

@@ -1,6 +1,7 @@
 //! Few rows and columns: what must be read is whole while it can be, what
 //! is cut says so, and the border says a part whole or not at all.
 use super::*;
+use crate::common::{call, started};
 
 /// The screen at `width` by `height`, a row an entry, without what trails.
 fn rows(app: &mut App, width: u16, height: u16) -> Vec<String> {
@@ -70,8 +71,78 @@ fn what_does_not_fit_ends_in_a_mark() {
 
     assert_eq!(
         rows(&mut app, 20, 6)[1..4],
-        ["allow? rm -rf", "/tmp/lh-nothing-here", "/tmp/and-more…"]
+        ["allow? rm -rf", "/tmp/lh-nothing-here", "/tmp/and-more… +1"]
     );
+}
+
+#[test]
+fn a_question_is_its_call_whole_once_the_record_is_here() {
+    let mut app = following();
+    let script = "cat > /tmp/x <<'EOF'\none\ntwo\nthree\nfour\nfive\nsix\nEOF";
+    let said = call("shell", serde_json::json!({"command": script}));
+    let [_, asked] = asking("a");
+
+    app.handle(recorded(0, started(1)), 0);
+    app.handle(recorded(1, said), 0);
+
+    // The status has only the command's beginning.
+    status(&mut app, Phase::Approval, Some("cat > /tmp/x <<'EOF'"));
+    app.handle(asked, 0);
+
+    let tall = rows(&mut app, 30, 30).join("\n");
+    let whole = "allow? cat > /tmp/x <<'EOF'\none\ntwo\nthree\nfour\nfive\nsix\nEOF\nshell asks";
+    assert!(tall.contains(whole), "{tall}");
+
+    // Where the rows are few, what is left out is counted.
+    let short = rows(&mut app, 30, 10);
+    let asked = short.iter().position(|row| row.starts_with("allow?"));
+    assert_eq!(
+        short[asked.unwrap()..][..5],
+        [
+            "allow? cat > /tmp/x <<'EOF'",
+            "one",
+            "two",
+            "three",
+            "four… +3"
+        ]
+    );
+}
+
+#[test]
+fn a_session_nothing_happened_in_says_how_to_begin() {
+    let mut app = app();
+    let glance = Glance {
+        profile: "p".into(),
+        model: "m".into(),
+        shell: Some(vec!["sh".to_owned(), "-c".to_owned()].try_into().unwrap()),
+        ..Glance::default()
+    };
+    let head = Event::Head {
+        next: 0,
+        glance: Box::new(glance),
+        status: None,
+    };
+
+    app.open();
+    app.handle(event(head), 0);
+
+    assert_eq!(
+        rows(&mut app, 60, 8)[4..6],
+        [
+            "enter sends · ctrl+p every command · esc ? every key",
+            "commands run as `sh -c`",
+        ]
+    );
+
+    // Few rows: an aside has a third of them.
+    assert_eq!(
+        rows(&mut app, 20, 6)[2..4],
+        ["enter sends · ctrl+p", "every command · esc…"]
+    );
+
+    // The first thing that happens takes its place.
+    app.handle(recorded(0, started(1)), 0);
+    assert!(!rows(&mut app, 60, 8).join("\n").contains("every command"));
 }
 
 #[test]

@@ -546,6 +546,22 @@ impl History {
         self.unmeasured = None;
     }
 
+    /// The open turn's call `id` that has no result yet, to read.
+    pub fn waiting(&self, id: &str) -> Option<&Called> {
+        let turn = self.nodes.last().filter(|_| self.open)?;
+
+        let calls = (turn.children.iter().rev())
+            .filter(|node| matches!(node.kind, Kind::Work))
+            .flat_map(|work| work.children.iter().rev());
+
+        calls
+            .filter_map(|node| match &node.kind {
+                Kind::Call(called) => Some(called),
+                _ => None,
+            })
+            .find(|called| called.result.is_none() && called.call().id == id)
+    }
+
     /// The open turn's call `id` that has no result yet.
     fn called(&mut self, id: &str) -> Option<&mut Called> {
         let (_, children) = self.turn()?;

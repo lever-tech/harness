@@ -36,6 +36,38 @@ fn sent(key: u64, text: &str, load: &[&str]) -> Vec<Intent> {
 }
 
 #[test]
+fn a_prompt_of_the_way_in_that_names_a_file_waits_for_the_list() {
+    let mut app = super::app();
+    app.open();
+
+    let asked = app.begin(None, None, Some("as @prompts/fix.md says".into()));
+    assert!(asked.is_empty());
+    assert_eq!(app.handle(head(0), 0), [files(1)]);
+
+    let listed = Down::Loadable {
+        tag: 1,
+        files: vec![file("prompts/fix.md", "")],
+    };
+    assert_eq!(
+        app.handle(Occurrence::Down(listed), 0),
+        sent(1, "as @prompts/fix.md says", &["prompts/fix.md"])
+    );
+
+    // Where the files cannot be listed, it goes as it was written.
+    let mut other = super::app();
+    other.open();
+    other.begin(None, None, Some("mail @max about it".into()));
+    other.handle(head(0), 0);
+
+    let error = "UnknownProfile".into();
+    let failed = Down::Failed { tag: 1, error };
+    assert_eq!(
+        other.handle(Occurrence::Down(failed), 0),
+        sent(1, "mail @max about it", &[])
+    );
+}
+
+#[test]
 fn an_at_where_a_word_begins_names_a_file_and_the_prompt_goes_with_it() {
     let mut app = offered();
 

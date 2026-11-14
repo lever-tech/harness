@@ -143,16 +143,15 @@ impl Machine {
                 return Err(Error::new("InvalidRecord"));
             }
 
+            // The profile the session goes on with says what it offers.
+            let config = change.config.as_ref().unwrap_or(&self.config);
+            let offered = config.efforts.as_deref().unwrap_or(frame.wire.efforts());
+
             if frame
                 .effort
-                .is_some_and(|effort| !frame.wire.efforts().contains(&effort))
+                .is_some_and(|effort| !offered.contains(&effort))
             {
-                let labels: Vec<_> = frame
-                    .wire
-                    .efforts()
-                    .iter()
-                    .map(|effort| effort.label())
-                    .collect();
+                let labels: Vec<_> = offered.iter().map(|effort| effort.label()).collect();
                 let labels = labels.join(", ");
 
                 return Err(Error::new("InvalidEffort").with(Fact::Detail("efforts", labels)));
