@@ -519,7 +519,17 @@ mod tests {
         let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("stale.sock");
         drop(UnixListener::bind(&path).unwrap());
-        let error = connect(&path, Duration::from_secs(1)).unwrap_err();
+
+        // A process that another test is starting holds the listener too
+        // until it execs, and a connect meanwhile is taken: only then does
+        // nobody listen.
+        let begun = std::time::Instant::now();
+        let error = loop {
+            match connect(&path, Duration::from_secs(1)) {
+                Err(error) => break error,
+                Ok(_) => assert!(begun.elapsed() < lh_testkit::HANG, "somebody listens"),
+            }
+        };
         assert!(
             error
                 .facts()
