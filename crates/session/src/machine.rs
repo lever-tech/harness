@@ -30,7 +30,7 @@ use crate::{
 use lh_core::{
     argv::Argv,
     conversation::{
-        AgentArguments, McpArguments, Message, Role, Skip, Status as CallStatus, ToolResult,
+        AgentArguments, McpArguments, Message, Role, Skip, Status as CallStatus, ToolResult, moved,
     },
     error::{Error, Fact, Result},
     grant::Grant,
@@ -650,8 +650,23 @@ impl Machine {
     /// Starts a prompt-driven turn and enters its request loop.
     fn begin(&mut self, now: Now) -> Result<()> {
         self.start_turn(now)?;
+        self.relocate()?;
 
         self.step(now)
+    }
+
+    /// Says in the conversation that the person changed the shell since the
+    /// model last worked: once, before anything else of the turn.
+    fn relocate(&mut self) -> Result<()> {
+        let (Some(before), Some(after)) = (self.state.moved(), self.state.shell()) else {
+            return Ok(());
+        };
+        let note = Message::text(Role::User, moved(before, after));
+
+        self.append(Record::Message {
+            message: Box::new(note),
+            input: None,
+        })
     }
 
     /// Opens a durable turn and resets its timing and compaction guard.

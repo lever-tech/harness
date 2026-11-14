@@ -86,6 +86,9 @@ pub struct State {
     measured_len: usize,
     names: names::Names,
 
+    /// The shell the latest message was written under.
+    spoken: Option<Argv>,
+
     /// The last request for a reply failed, and nothing was said since.
     after_failure: bool,
     /// What a reply that broke off had shown: text the model did not end.
@@ -114,6 +117,7 @@ impl Default for State {
             children: BTreeMap::new(),
             measured_len: 0,
             names: names::Names::default(),
+            spoken: None,
             after_failure: false,
             broken: BTreeSet::new(),
         }
@@ -168,6 +172,14 @@ impl State {
     pub fn shell(&self) -> Option<&Argv> {
         let chosen = self.settings.as_ref().and_then(|s| s.shell.as_ref());
         chosen.or(self.header.as_ref().map(|header| &header.shell))
+    }
+
+    /// The shell the model last worked under, when the session's is another
+    /// now: the person changed it, and the conversation does not say so yet.
+    pub fn moved(&self) -> Option<&Argv> {
+        let spoken = self.spoken.as_ref()?;
+
+        (Some(spoken) != self.shell()).then_some(spoken)
     }
 
     /// The messages the next request sends, after the frame's instructions.
@@ -395,6 +407,10 @@ impl State {
                 require(message.own == prompt)?;
 
                 self.transcript.commit(message);
+                if self.spoken.as_ref() != self.shell() {
+                    self.spoken = self.shell().cloned();
+                }
+
                 if let Some(call) = &message.tool_call_id {
                     if self.decision(call).is_some() {
                         self.decided = None;

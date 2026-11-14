@@ -373,6 +373,13 @@ fn the_shell_tool_names_the_sessions_shell_and_no_other_tool_changes() {
     let text = tools[0]["description"].as_str().unwrap();
     assert!(text.ends_with(" Commands run as the last argument of `env -C '/srv/a b'`."));
     assert_eq!(tools[1], other);
+    // The same words say that it changed, as they were measured.
+    let after: crate::argv::Argv = vec!["sh".into(), "-c".into()].try_into().unwrap();
+    assert_eq!(
+        moved(&shell, &after),
+        "[the session's shell changed: commands ran as the last argument of \
+         `env -C '/srv/a b'` until now, and run as the last argument of `sh -c` from now on]"
+    );
     // Mounts stand in a paragraph of their own, before the facts.
     let mounted = shell_schema("Run.", 60, &[], "Mounted: a.\n- a/x/SKILL.md: X.\n");
     let text = mounted["description"].as_str().unwrap();

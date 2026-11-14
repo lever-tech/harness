@@ -25,7 +25,10 @@ fn said(message: Message) -> Record {
 }
 
 fn user(text: &str) -> Record {
-    said(Message::text(Role::User, text.into()))
+    Record::Message {
+        message: Box::new(Message::text(Role::User, text.into())),
+        input: Some(1),
+    }
 }
 
 fn reply(reasoning: &str, text: &str, calls: &[&str]) -> Record {
@@ -117,6 +120,7 @@ fn outline(nodes: &[Node]) -> Vec<String> {
                     format!("turn {} {end}", turn.number)
                 }
                 Kind::User(said) => format!("user {}", said.content.as_deref().unwrap()),
+                Kind::Note(said) => format!("note {}", said.content.as_deref().unwrap()),
                 Kind::Work => "work".into(),
                 Kind::Thought(said) => format!("thought {}", said.reasoning.as_deref().unwrap()),
                 Kind::Text(said) => format!("text {}", said.content.as_deref().unwrap()),

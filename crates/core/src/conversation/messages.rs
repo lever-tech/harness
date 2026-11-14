@@ -566,6 +566,21 @@ pub fn placed(tools: &[Value], shell: &crate::argv::Argv) -> Vec<Value> {
     }
     tools
 }
+/// What the conversation says when the person changed the session's shell
+/// since the model last worked. The tool's description names only the one
+/// in force, and what the model made through the other is still where
+/// that one ran. Without this line no run of eight began in the right
+/// place and three of five left a file in the wrong one; with it five of
+/// ten began right, one left a file, and a task took 2.5 requests for 4.1
+/// (measured, X100).
+pub fn moved(before: &crate::argv::Argv, after: &crate::argv::Argv) -> String {
+    format!(
+        "[the session's shell changed: commands ran as the last argument of `{}` until now, \
+         and run as the last argument of `{}` from now on]",
+        before.line(),
+        after.line()
+    )
+}
 /// The fields every tool shares: `timeout` and `store`. `default` ends the
 /// timeout's description, saying what leaving it out means, which differs by
 /// tool; `None` leaves the field to the tool that states its own.

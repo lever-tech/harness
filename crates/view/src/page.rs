@@ -238,7 +238,7 @@ fn nodes(nodes: &[Node], depth: usize, zoom: Zoom, blocks: &mut Vec<Block<Key>>)
             // A prompt sent with files holds them as its detail.
             Kind::User(said) if said.own.is_some() => blocks.push(block(leaf, 0)),
 
-            Kind::User(_) | Kind::Text(_) => blocks.push(block(Shape::Plain, 0)),
+            Kind::User(_) | Kind::Text(_) | Kind::Note(_) => blocks.push(block(Shape::Plain, 0)),
 
             Kind::Thought(_) | Kind::Call(_) | Kind::Failure(_) | Kind::Edit(_) => {
                 blocks.push(block(leaf, stamp(node)));

@@ -52,6 +52,8 @@ pub enum Kind {
     Turn(Box<Turn>),
     /// A prompt, when the model got it.
     User(Said),
+    /// What lh told the model in the conversation, in a prompt's place.
+    Note(Said),
     /// What the model did between two things it said: its children are the
     /// thoughts, the calls and the failed requests, however many replies
     /// they came in.
@@ -377,8 +379,14 @@ impl History {
             Role::User => {
                 self.flush_unreplied();
 
+                // Nobody sent it: lh wrote it.
+                let kind = match **record {
+                    Record::Message { input: None, .. } => Kind::Note(said),
+                    _ => Kind::User(said),
+                };
+
                 if let Some((_, children)) = self.turn() {
-                    children.push(leaf(Part::User, Kind::User(said)));
+                    children.push(leaf(Part::User, kind));
                 }
             }
 

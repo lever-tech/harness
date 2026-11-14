@@ -75,7 +75,7 @@ impl<'a> Lines<'a> {
             Some(Kind::Thought(_)) => "thought",
             Some(Kind::Call(_)) => "call",
             Some(Kind::Failure(_)) => "failed",
-            Some(Kind::Edit(_)) => "note",
+            Some(Kind::Edit(_) | Kind::Note(_)) => "note",
             Some(Kind::Work | Kind::Rewind { .. } | Kind::Turn(_)) | None => "",
         }
     }
@@ -105,7 +105,9 @@ impl<'a> Lines<'a> {
         };
 
         match &entry.node.kind {
-            Kind::User(said) | Kind::Text(said) => said.content.clone().unwrap_or_default(),
+            Kind::User(said) | Kind::Text(said) | Kind::Note(said) => {
+                said.content.clone().unwrap_or_default()
+            }
             Kind::Thought(said) => said.reasoning.clone().unwrap_or_default(),
             Kind::Edit(edited) => edited.summary().unwrap_or_default().into(),
             Kind::Failure(tried) => {
@@ -144,6 +146,7 @@ impl<'a> Lines<'a> {
             Kind::Text(said) => {
                 return format::markdown(said.content.as_deref().unwrap_or_default(), width);
             }
+            Kind::Note(said) => said.content.clone().unwrap_or_default(),
             Kind::Thought(_) => "thought".into(),
             Kind::Call(called) => return calls::head(called, width),
             Kind::Failure(tried) => {
