@@ -239,7 +239,7 @@ fn greet(
     // Its reads are ended by a `shutdown` of `writer`, from the thread that
     // owns the connection.
     let mut input = BufReader::new(Reader::new(writer.try_clone()?));
-    writer.write_all(&encode(
+    let hello = encode(
         &Up::Hello {
             attended,
             version: VERSION,
@@ -247,7 +247,10 @@ fn greet(
             build: build.into(),
         },
         RECORD_LIMIT,
-    )?)?;
+    )?;
+    writer
+        .write_all(&hello)
+        .map_err(|error| closed(error.into()))?;
     let greeting = read_line_checked(&mut input, 1024, |reader| {
         let stream = reader.get_ref().stream();
         stream.set_read_timeout(Some(remaining()?))?;
@@ -272,7 +275,8 @@ fn greet(
         unsafe { libc::poll(waited.as_mut_ptr(), 2, ms) };
 
         cancel::check(&cancel::CANCELLED)
-    })?
+    })
+    .map_err(closed)?
     .ok_or(Error::new("DaemonClosed"))?;
     match Greeting::read(&greeting) {
         Some(owner) if owner.version == VERSION => {}
@@ -309,6 +313,19 @@ fn greet(
         client: client.into(),
         through: None,
     })
+}
+
+/// The far side went before it answered: a command that ends with our hello
+/// unread gives a reset or a broken pipe, where a quiet end gives an end of
+/// file. Each is the same close, without an answer.
+fn closed(error: Error) -> Error {
+    let named = |fact: &Fact| matches!(fact, Fact::Os(code) if [libc::EPIPE, libc::ECONNRESET].contains(code));
+
+    if error.facts().iter().any(named) {
+        Error::new("DaemonClosed")
+    } else {
+        error
+    }
 }
 
 impl Connection {

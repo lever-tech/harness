@@ -15,7 +15,10 @@ use serde_json::json;
 use std::{
     fs,
     io::Write,
-    os::{fd::AsRawFd, unix::fs::PermissionsExt},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{MetadataExt, PermissionsExt},
+    },
     path::{Path, PathBuf},
     process::{Child, Stdio},
     sync::{Arc, Barrier, mpsc},
@@ -76,11 +79,25 @@ impl Owner {
 
     pub(super) fn stop(&mut self, signal: i32) {
         let child = self.child.as_ref().unwrap();
+        let socket = self.state.join("daemon.sock");
+        let lock = self.state.join(".daemon.lock");
+        // A client may have another owner started before this one is reaped:
+        // the names then belong to the newcomer, so what must be gone is
+        // what this owner made, not the names themselves.
+        let made = [identity(&socket), identity(&lock)];
+
         // SAFETY: the child is owned and unreaped, so this PID cannot be reused.
         assert_eq!(unsafe { libc::kill(child.id() as _, signal) }, 0);
         self.left();
-        assert!(!self.state.join("daemon.sock").exists());
-        assert!(!self.state.join(".daemon.lock").exists());
+        for (path, made) in [(&socket, made[0]), (&lock, made[1])] {
+            let now = identity(path);
+
+            assert!(
+                now.is_none() || now != made,
+                "{} survived the owner",
+                path.display()
+            );
+        }
     }
 
     /// Waits until the owner has left, which it did in good order.
@@ -94,6 +111,14 @@ impl Owner {
             fs::read_to_string(self.state.join("daemon.log")).unwrap()
         );
     }
+}
+
+/// What a path names now, to tell what an owner made from what a newcomer
+/// made at the same name: a reused inode number still has a new change time.
+fn identity(path: &Path) -> Option<(u64, u64, i64, i64)> {
+    let meta = fs::symlink_metadata(path).ok()?;
+
+    Some((meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()))
 }
 
 impl Drop for Owner {
