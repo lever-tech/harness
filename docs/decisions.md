@@ -1,8 +1,8 @@
 The owner’s words and the delegated decisions that still guide lh.
 Quoted questions and ideas preserve intent, not claims of built behaviour.
 
-A `[D-NN]` is the round of the overhaul in which he said it; the full
-record of each round is on the branch `wt/overhaul-AGt0lS`, `docs/overhaul.md`.
+A `[D-NN]` is the round of the overhaul in which he said it: rounds are in
+order, so a higher number is the later word.
 
 ## The owner's words
 

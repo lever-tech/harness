@@ -15,7 +15,9 @@ person or agent. Read it, then `decisions.md` (the owner's words), then
 | What is open, in the order to do it | `docs/backlog.md` |
 | Findings, reasons and what was rejected, a file an area | `docs/research/` |
 | Scripts: fake provider, screenshots of terminal and page, model trials, cache probe | `docs/kit/` (they name `/tmp` paths of the overhaul: adjust) |
-| The raw record, not merged | branch `wt/overhaul-AGt0lS`: `docs/overhaul.md` (every item and decision round with its history), `docs/overhaul/` (66 reports, 230 MB of trial data) |
+
+The raw reports and the item-by-item history these files were made from
+were deleted at the owner's word once distilled: what is here is the record.
 
 `docs/research/`: `architecture` (why the concepts are these), `prior-art`
 (what other systems teach), `config`, `dependencies` (what is bought and

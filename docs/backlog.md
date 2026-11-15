@@ -1,6 +1,7 @@
 Open work left by the overhaul, checked against the code at the merge.
 Paths are repository-relative; an item "only if" waits for its trigger. An
-X-, A- or K-number is the item's name in the full record (`handover.md`).
+X-, A- or K-number is the item's name during the overhaul, kept so that
+the research files and commit messages can point at it.
 
 ## What did the owner answer at the merge? [D-63]
 - A profile may have no shell: built (`shells: {}`). With no `mcp` and no

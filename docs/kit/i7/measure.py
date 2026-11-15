@@ -1,6 +1,6 @@
 import os,sys,json,time,subprocess,tempfile,selectors,signal,fcntl,random,hashlib,shlex
 from pathlib import Path
-ROOT=Path('/tmp/lhn-i7/long');ROOT.mkdir(exist_ok=True)
+ROOT=Path('/tmp/lh-i7/long');ROOT.mkdir(exist_ok=True)
 BIN='/tmp/lhs.FdBk/x100/lh.note';CONFIG='/Users/max/.config/lh/config.next.yaml'
 RATES={'luna':.125,'sol':2.5,'opus':8,'haiku':.2,'astra':10,'selfhost-ai':20,'fable':16}
 def locked_update(fn):
@@ -69,7 +69,7 @@ def call(state,profile,session,prompt,cwd,label,file=False):
  (ROOT/(label+'.json')).write_text(json.dumps(result,indent=2));return result
 
 def series(profile,arm):
- state=(ROOT/'state').read_text().strip();cwd=os.path.realpath(tempfile.mkdtemp(prefix=f'lhn-i7-{profile}-{arm}-'))
+ state=(ROOT/'state').read_text().strip();cwd=os.path.realpath(tempfile.mkdtemp(prefix=f'lh-i7-{profile}-{arm}-'))
  # Common English words predominantly tokenize as one token after a space.
  words='the of and to in a is that for it as was with be by on not he this are or his from at which but have an had they you were their one all we can her has there been if more when will would who so no out do what up about into than them could only other new some time these two may then first any like now my such make over our even most me state after also made many did must before back see through way where get much go well your know should down work year because come people just say each those take day good how long world very still own use last great here'.split()
  n=14500 if profile=='fable' else 39000
@@ -97,6 +97,6 @@ if __name__=='__main__':
  elif sys.argv[1]=='preflight':
   state=(ROOT/'state').read_text().strip()
   for profile in sys.argv[2:]:
-   cwd=tempfile.mkdtemp(prefix='lhn-i7-check-')
+   cwd=tempfile.mkdtemp(prefix='lh-i7-check-')
    r=call(state,profile,'new','Reply with the single word ok.',cwd,'preflight-'+profile)
    print(json.dumps(r),flush=True)
