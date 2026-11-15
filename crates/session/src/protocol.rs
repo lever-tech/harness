@@ -564,6 +564,9 @@ pub struct Mirror {
     /// An event came that does not follow the last: nothing is taken until
     /// the next `Head`.
     lost: bool,
+    /// The first record of the window a lost connection interrupted: after
+    /// the next `Head`, the window is read back at least this far again.
+    resume: Option<Seq>,
     /// Records it reads back at a time.
     page: usize,
 }
@@ -579,6 +582,7 @@ impl Mirror {
             question: None,
             fault: None,
             lost: true,
+            resume: None,
             page,
         }
     }
@@ -594,8 +598,10 @@ impl Mirror {
                 glance,
                 status,
             } => {
-                // What was held is kept only if nothing was missed.
-                if self.lost || self.history.next() != next {
+                // What was held is kept only if nothing was missed. A
+                // connection that went loses nothing by itself: the head
+                // says whether the log moved while it was away.
+                if self.history.next() != next {
                     self.records.clear();
                     self.history = History::new(next);
                 }
@@ -638,6 +644,7 @@ impl Mirror {
     /// next `Head`.
     pub fn lose(&mut self) {
         self.lost = true;
+        self.resume = Some(self.history.first());
         self.status = None;
         self.stream = Stream::default();
         self.question = None;
@@ -661,7 +668,11 @@ impl Mirror {
 
         let first = self.history.first();
         let shows = self.history.whole() && !self.history.nodes().is_empty();
-        if first == 0 || (shows && !more) {
+        // A reconnect reads back what the loss took from the screen, not
+        // only until some turn shows: that would drop the history the
+        // person already had.
+        let enough = shows && self.resume.is_none_or(|resume| first <= resume);
+        if first == 0 || (enough && !more) {
             return None;
         }
 

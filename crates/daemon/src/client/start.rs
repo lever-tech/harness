@@ -48,11 +48,14 @@ pub(super) fn connect(state: &Path, launch: &Launch) -> Result<Connection> {
         Err(error) if hung_up(&error) => Some(error),
         Err(error) => return Err(error),
     };
-    // An owner that hung up unanswered makes way for this lh, and still
-    // holds the state until its sessions are closed: the one started here
-    // would find it taken. One that keeps it never left: it had no room.
-    if let Some(error) = left {
-        drop(startup_lock(&state, until).map_err(|_| error)?);
+    // An owner that went, or is going, still holds the state until its
+    // sessions are closed: the one started here would find it taken and
+    // leave at once. A refused or missing socket beside a held state is
+    // that same owner a moment before its socket goes, so the wait is not
+    // only for one that hung up. One that keeps the state never left: it
+    // had no room.
+    if let Err(error) = startup_lock(&state, until) {
+        return Err(left.unwrap_or(error));
     }
     let mut log = directory.file("daemon.log", Open::Either)?;
     // Diagnostic output is append-only across competing launchers.
