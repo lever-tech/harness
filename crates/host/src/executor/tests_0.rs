@@ -449,8 +449,11 @@ fn a_pair_made_beside_spawns_is_in_no_child() {
                 let mut children: Vec<Child> = Vec::new();
 
                 while !done.load(Ordering::Relaxed) {
-                    let mut command = Command::new("/bin/sleep");
-                    command.arg("30").stdin(Stdio::null());
+                    // `/bin/sleep` is not there on every UNIX (NixOS has
+                    // only `/bin/sh`); the shell finds sleep in every
+                    // environment this test runs in.
+                    let mut command = Command::new("/bin/sh");
+                    command.args(["-c", "sleep 30"]).stdin(Stdio::null());
                     children.push(spawn(&mut command).unwrap());
 
                     if children.len() == 16 || done.load(Ordering::Relaxed) {

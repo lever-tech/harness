@@ -213,18 +213,30 @@ fn merge_only_bases_check_cleanly() {
 
 #[test]
 fn config_help_is_quiet_when_its_reader_closes_after_the_first_line() {
-    use std::{io::Read, process::Stdio};
+    #[cfg(target_os = "linux")]
+    use std::os::fd::AsRawFd;
+    use std::{io::Read, os::fd::OwnedFd, process::Stdio};
+
     let _forking = super::FORKING
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let root = tempdir();
+    // On Linux the help fits in a pipe's default capacity, so the writer
+    // could finish before the reader closes. A small pipe makes the close
+    // happen while the help is still being written, as on a terminal.
+    let (mut stdout, writer) = std::io::pipe().unwrap();
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        // SAFETY: a live pipe descriptor; F_SETPIPE_SZ takes an integer size.
+        unsafe { libc::fcntl(stdout.as_raw_fd(), libc::F_SETPIPE_SZ, 4096) },
+        4096
+    );
     let mut child = lh_testkit::lh(env!("CARGO_BIN_EXE_lh"), root.path())
         .args(["config", "help"])
-        .stdout(Stdio::piped())
+        .stdout(Stdio::from(OwnedFd::from(writer)))
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let mut stdout = child.stdout.take().unwrap();
     let first = lh_testkit::joined(std::thread::spawn(move || {
         let mut line = [0; b"# Configuring lh\n".len()];
         stdout.read_exact(&mut line).unwrap();
