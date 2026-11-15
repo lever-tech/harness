@@ -449,6 +449,25 @@ mod mirror {
         mirror.apply(head(20));
         assert_eq!(mirror.history().first(), 0);
     }
+
+    #[test]
+    fn a_head_that_follows_a_loss_keeps_the_window() {
+        let records = two_turns();
+        let mut mirror = Mirror::new(4);
+
+        mirror.apply(head(20));
+        read(&mut mirror, &records, false);
+        let first = mirror.history().first();
+        assert!(first > 0, "a window, not the whole log");
+
+        // The connection went, but the log did not move: nothing is read
+        // again, and the window is as it was.
+        mirror.lose();
+        mirror.apply(head(20));
+
+        assert_eq!(mirror.history().first(), first);
+        assert_eq!(mirror.want(false), None);
+    }
 }
 
 /// Looks through work groups without teaching a view to infer retry state.
