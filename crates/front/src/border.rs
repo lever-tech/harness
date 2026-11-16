@@ -1,6 +1,8 @@
-//! What the border of the draft says of a session, part by part.
+//! What the border of the draft says of a session at its right, part by
+//! part. The left is fixed: the session, what it and its agents have cost,
+//! and the context against the model's window.
 
-/// One thing the border says of the session.
+/// One thing the right of the border says of the session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Part {
     /// How the history is shown, when not the usual way.
@@ -9,26 +11,20 @@ pub enum Part {
     Model,
     /// The effort, when the person or the profile chose one.
     Effort,
-    /// How many tokens the provider last counted for the context.
-    Context,
     /// For how long the provider still has the context, or that it has
     /// let go and what the next request costs for it.
     Cache,
-    /// What the session has cost.
-    Cost,
 }
 
 impl Part {
     /// Every part by its name, in the order a file that names them all
     /// has them.
-    pub const ALL: [(Self, &'static str); 7] = [
+    pub const ALL: [(Self, &'static str); 5] = [
         (Self::Zoom, "zoom"),
         (Self::Profile, "profile"),
         (Self::Model, "model"),
         (Self::Effort, "effort"),
-        (Self::Context, "context"),
         (Self::Cache, "cache"),
-        (Self::Cost, "cost"),
     ];
 
     pub fn named(name: &str) -> Option<Self> {

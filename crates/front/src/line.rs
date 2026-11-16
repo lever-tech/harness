@@ -406,6 +406,18 @@ pub fn tokens(tokens: u64) -> String {
     }
 }
 
+/// A model's window in brief: `1M`, `1.5M`, and below where `tokens` would
+/// round up to `1000k`, what `tokens` says. One decimal, no trailing zero.
+pub fn token_window(count: u64) -> String {
+    if count < 999_500 {
+        return tokens(count);
+    }
+    let millions = count as f64 / 1e6;
+    let text = format!("{millions:.1}");
+
+    format!("{}M", text.strip_suffix(".0").unwrap_or(&text))
+}
+
 #[cfg(test)]
 #[path = "line/tests.rs"]
 mod tests;

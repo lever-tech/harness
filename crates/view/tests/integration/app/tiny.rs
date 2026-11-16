@@ -20,30 +20,6 @@ fn rows(app: &mut App, width: u16, height: u16) -> Vec<String> {
         .collect()
 }
 
-/// The session is in `phase`, at `call` if any.
-fn status(app: &mut App, phase: Phase, call: Option<&str>) {
-    let status = Status {
-        run: 1,
-        phase,
-        phase_elapsed_ms: 0,
-        turn_started_unix_ms: 0,
-        turn_elapsed_ms: 0,
-        attempt: 1,
-        retry: None,
-        call: call.map(str::to_owned),
-    };
-
-    app.handle(event(Event::Status(Some(status))), 0);
-}
-
-/// The owner asks whether `command` may run.
-fn ask_to_run(app: &mut App, command: &str) {
-    let [_, asked] = asking("c1");
-
-    status(app, Phase::Approval, Some(command));
-    app.handle(asked, 0);
-}
-
 #[test]
 fn a_question_is_whole_before_the_history_and_what_else_stands() {
     let mut app = following();
@@ -290,7 +266,7 @@ fn the_border_says_a_part_whole_or_not_at_all() {
 #[test]
 fn the_border_says_what_a_person_weighs_before_the_next_prompt() {
     let mut app = app();
-    let counted = json!({"prompt_tokens": 41_000, "completion_tokens": 200});
+    let counted = json!({"prompt_tokens": 41_000, "completion_tokens": 1_400});
     let usage = UsageTotal {
         cost_usd: 1.5,
         priced: true,
@@ -326,11 +302,12 @@ fn the_border_says_what_a_person_weighs_before_the_next_prompt() {
     );
     let border = |app: &mut App, at| app.screen(at).lines[4].text().trim_end().to_owned();
 
-    // How much the context holds, for how long the provider still has it,
-    // what the session has cost: and the minute's end is when it changes.
+    // What the session spent and how full its context is stand after where
+    // the person is, and for how long the provider still has the context
+    // after what it runs on: the minute's end is when it changes.
     assert_eq!(
         border(&mut app, 0),
-        "─ root ─────── fake · m · 41k · warm 43m · $1.50 ─"
+        "─ root · $1.50 · 42k ─────── fake · m · warm 43m ─"
     );
     assert_eq!(app.due(0), Some(60_000));
 
@@ -341,7 +318,7 @@ fn the_border_says_what_a_person_weighs_before_the_next_prompt() {
     assert!(border(&mut app, 43 * minute - 1).contains("warm 1m"));
     assert_eq!(
         border(&mut app, 43 * minute),
-        "─ root ───── fake · m · 41k · cold $0.34 · $1.50 ─"
+        "─ root · $1.50 · 42k ───── fake · m · cold $0.34 ─"
     );
     assert_eq!(app.due(43 * minute), None);
 
@@ -352,25 +329,26 @@ fn the_border_says_what_a_person_weighs_before_the_next_prompt() {
         ..glance.clone()
     };
     app.handle(head(&unpriced), 43 * minute);
-    assert!(border(&mut app, 43 * minute).contains("41k · cold · $1.50"));
+    assert!(border(&mut app, 43 * minute).contains("fake · m · cold"));
 
     let unstated = Glance {
         cache_ttl: None,
         ..glance.clone()
     };
     app.handle(head(&unstated), 0);
-    assert!(border(&mut app, 0).ends_with("fake · m · 41k · $1.50 ─"));
+    assert!(border(&mut app, 0).ends_with("fake · m ─"));
 
     // A turn at work keeps the context there: nothing is said of it.
     app.handle(head(&glance), 0);
     status(&mut app, Phase::Thinking, None);
-    assert!(border(&mut app, 0).ends_with("fake · m · 41k · $1.50 ─"));
+    assert!(border(&mut app, 0).ends_with("fake · m ─"));
 
-    // A file lists the parts and their order, and may list none.
+    // A file lists the parts of the right and their order, and may list
+    // none: the cost and the context stand at the left either way.
     for (parts, said) in [
         (vec![Part::Profile], " fake ─"),
-        (vec![Part::Cost, Part::Model, Part::Zoom], "── $1.50 · m ─"),
-        (Vec::new(), "─ root ────"),
+        (vec![Part::Model, Part::Profile], " m · fake ─"),
+        (Vec::new(), "─ root · $1.50 · 42k "),
     ] {
         let origin = Origin {
             border: parts,
@@ -447,6 +425,24 @@ fn the_default_border_says_the_effort_the_profile_chose() {
     let border = rows(&mut app, 50, 6)[4].clone();
     assert!(border.contains("fake"), "{border}");
     assert!(!border.contains("fake ·"), "{border}");
+
+    // What the session spent stands after its name, whatever the right
+    // lists.
+    known(
+        &mut app,
+        vec![Brief {
+            usage: UsageTotal {
+                cost_usd: 1.5,
+                priced: true,
+                ..UsageTotal::default()
+            },
+            ..brief("root", 0)
+        }],
+        0,
+    );
+
+    let border = rows(&mut app, 50, 6)[4].clone();
+    assert!(border.contains("─ root · $1.50 "), "{border}");
 }
 
 #[test]

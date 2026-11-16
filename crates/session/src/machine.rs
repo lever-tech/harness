@@ -69,7 +69,8 @@ pub struct Config {
     pub view: bool,
     /// Compact at this many input tokens; unset disables automatic summaries.
     pub compact_threshold: Option<u64>,
-    /// Model window, including the output reservation from the frame.
+    /// The model's window, as the profile states it: what the context is
+    /// shown against, and what the compaction threshold derives from.
     pub context_tokens: Option<u64>,
     pub compaction: lh_core::compaction::Policy,
     /// Overrides the built-in summary instruction; focus always augments it.
@@ -428,6 +429,13 @@ impl Machine {
     /// The running turn's phase and times, as every view shows them.
     pub fn status(&self, now: Moment) -> Option<Status> {
         self.ledger.as_ref().map(|ledger| ledger.snapshot(now))
+    }
+
+    /// The model's window, where the profile states it: what the context is
+    /// shown against. The room a request must fit in is smaller, as the
+    /// compaction window takes the reply's reservation off it.
+    pub fn model_window(&self) -> Option<u64> {
+        self.config.context_tokens
     }
 
     /// When the machine wants a `Tick`.

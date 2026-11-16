@@ -16,7 +16,12 @@ use crate::{
     page::{self, Key, lines::Lines},
     roster,
 };
-use lh_front::{Line, line::Style, width::columns};
+use lh_core::usage::dollars;
+use lh_front::{
+    Line,
+    line::{Style, token_window, tokens},
+    width::columns,
+};
 use lh_session::{
     protocol::Up,
     record::Seq,
@@ -29,6 +34,10 @@ const FOLLOWED: usize = 16;
 
 /// How long the end of a turn is in sight before it counts as looked at.
 const DWELL_MS: u64 = 1_000;
+
+/// How the border begins: a rule and a space, before the rule that fills
+/// the rest of it.
+const LEAD: &str = "─ ";
 
 impl App {
     /// Puts `session` on screen. The one that was there stays as it was
@@ -388,18 +397,16 @@ impl App {
         let (further, parent) = self.above();
         let (id, name) = parent?;
 
-        // The border begins with a rule and a space.
-        let from = 2 + columns(further);
+        let from = columns(LEAD) + columns(further);
         let named = from..from + columns(&name);
 
         named.contains(&column).then(|| id.to_owned())
     }
 
-    /// What the draft's border says at its left: where the person is, how
-    /// many agents of this session run, and how many other sessions need
-    /// the person or run. What is zero is not said.
-    pub(super) fn place(&self, waiting: usize) -> Line {
-        let session = &self.view.session;
+    /// Where the person is, as the border begins: the mark for what is
+    /// further up than the session's parent, the parent's name and then the
+    /// session's own.
+    pub(super) fn identity(&self) -> Line {
         let (further, parent) = self.above();
 
         let mut crumbs = String::from(further);
@@ -407,33 +414,95 @@ impl App {
             crumbs.push_str(name);
             crumbs.push_str(" › ");
         }
-        crumbs.push_str(&self.label(session));
+        crumbs.push_str(&self.label(&self.view.session));
 
-        let others = || self.briefs.values().filter(|brief| brief.id != *session);
-        let running = others()
-            .filter(|brief| brief.parent().is_none() && brief.attention() == Attention::Running)
-            .count();
-
-        let beneath = format!("{session}/");
-        let agents = others()
-            .filter(|brief| brief.id.starts_with(&beneath))
-            .filter(|brief| brief.attention() == Attention::Running)
-            .count();
-
-        let mut line = Line::new(Style::Chrome, "─ ");
+        let mut line = Line::new(Style::Chrome, LEAD);
         line.0
             .extend(Line::new(Style::Muted, &format!("{crumbs} ")).0);
+        line
+    }
+
+    /// The left badge: `identity`, then what `pieces` holds that `room`
+    /// columns take whole.
+    pub(super) fn left(&self, identity: Line, waiting: usize, room: usize) -> Line {
+        let mut line = identity;
+        let mut room = room.saturating_sub(columns(&line.text()));
+
+        for (style, text) in self.pieces(waiting) {
+            let width = columns(&text);
+
+            if width > room {
+                break;
+            }
+            room -= width;
+            line = line.and(style, text);
+        }
+
+        line
+    }
+
+    /// What the left says after the identity, each whole: what the session
+    /// and the agents beneath it have cost once any of them had a price,
+    /// how much of the model's window the provider last counted, how many
+    /// agents of this session run, and how many other sessions need the
+    /// person or run. What is zero is not said.
+    fn pieces(&self, waiting: usize) -> Vec<(Style, String)> {
+        let session = &self.view.session;
+        let beneath = format!("{session}/");
+        let own = self.briefs.get(session);
+        let (mut running, mut agents) = (0, 0);
+        let (mut spent, mut priced) = (0.0, false);
+
+        for brief in self.briefs.values() {
+            if brief.id == *session || brief.id.starts_with(&beneath) {
+                spent += brief.usage.cost_usd;
+                priced |= brief.usage.priced;
+
+                if brief.id != *session && brief.attention() == Attention::Running {
+                    agents += 1;
+                }
+            } else if brief.parent().is_none() && brief.attention() == Attention::Running {
+                running += 1;
+            }
+        }
+
+        // The shown session before its brief is heard: what the view holds.
+        if own.is_none() {
+            let usage = &self.view.mirror.glance.usage;
+            spent += usage.cost_usd;
+            priced |= usage.priced;
+        }
+
+        let mut said = Vec::new();
+        if priced {
+            said.push((Style::Muted, format!("· {} ", dollars(spent))));
+        }
+        if let Some(context) = self.context(own.and_then(|brief| brief.context_tokens)) {
+            said.push((Style::Muted, format!("· {context} ")));
+        }
         if agents > 0 {
             let agents = page::count(agents, "agent");
 
-            line = line.and(Style::Muted, format!("· {agents} at work "));
+            said.push((Style::Muted, format!("· {agents} at work ")));
         }
         if waiting > 0 {
-            line = line.and(Style::Ask, format!("· {waiting} waiting "));
+            said.push((Style::Ask, format!("· {waiting} waiting ")));
         }
         if running > 0 {
-            line = line.and(Style::Muted, format!("· {running} running "));
+            said.push((Style::Muted, format!("· {running} running ")));
         }
-        line
+        said
+    }
+
+    /// How much of the model's window the provider last counted as used:
+    /// `41k/1M`, or `41k` where the profile states no window.
+    fn context(&self, window: Option<u64>) -> Option<String> {
+        let usage = self.view.mirror.glance.measured?;
+        let counted = usage.prompt_tokens.saturating_add(usage.completion_tokens);
+
+        Some(match window {
+            Some(window) => format!("{}/{}", tokens(counted), token_window(window)),
+            None => tokens(counted),
+        })
     }
 }
