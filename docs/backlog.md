@@ -131,8 +131,7 @@ the research files and commit messages can point at it.
   need; the stdio initialization path is `crates/host/src/mcp/stdio.rs`.
 - X120 — Cache display gaps
   Fix Claude cold-price estimates over other wires before a write is known
-  (`crates/daemon/src/workers/request.rs`). Add context-window threshold to
-  the glance before showing the window beside context usage.
+  (`crates/daemon/src/workers/request.rs`).
 - X120 — Explain the cold-price choice
   Tell the owner there is no cold-request threshold or approval question.
   The border warns before sending; send, compact and new already provide

@@ -321,3 +321,23 @@ fn token_counts_round_into_one_unit() {
         assert_eq!(tokens(count), text, "{count}");
     }
 }
+
+#[test]
+fn a_window_in_millions_keeps_one_decimal() {
+    let cases = [
+        (0, "0"),
+        (999, "999"),
+        (200_000, "200k"),
+        (999_499, "999k"),
+        (999_500, "1M"),
+        (999_999, "1M"),
+        (1_000_000, "1M"),
+        (1_050_000, "1.1M"),
+        (1_500_000, "1.5M"),
+        (2_000_000, "2M"),
+        (10_000_000, "10M"),
+    ];
+    for (count, text) in cases {
+        assert_eq!(token_window(count), text, "{count}");
+    }
+}

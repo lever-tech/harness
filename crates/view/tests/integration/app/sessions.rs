@@ -15,6 +15,7 @@ pub(super) fn brief(id: &str, active_ms: u64) -> Brief {
         model: "m".into(),
         turns: 1,
         usage: Default::default(),
+        context_tokens: None,
         active_ms,
         phase: None,
         call: None,

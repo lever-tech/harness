@@ -403,8 +403,8 @@ impl UsageTotal {
 }
 /// Dollars, in cents from half of one (`$0.12`, `$3.40`, `$0.01`), and below
 /// that down to the first digit that is not zero (`$0.002`, `$0.0004`). Every
-/// amount rounds up, never down, so a spend never reads as less than it was,
-/// and never as `$0.00`.
+/// amount rounds up, never down, so a positive spend never reads as less
+/// than it was, nor as `$0.00`.
 pub fn dollars(cost: f64) -> String {
     if !cost.is_finite() || cost <= 0.0 {
         return "$0.00".into();

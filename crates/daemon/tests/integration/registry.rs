@@ -112,6 +112,7 @@ pub(super) fn idle(mark: u64) -> Report {
             profile: "reviewer".into(),
             ..Glance::default()
         },
+        context_tokens: None,
         phase: None,
         call: None,
         ended: None,
@@ -706,6 +707,21 @@ fn a_brief_goes_to_the_lists_when_it_changes_and_seen_is_kept_on_disk() {
     let (list, briefs) = sync_channel::<Down>(8);
     registry.deliver(Post::Watch(list.into()), at(0));
     assert_eq!(listed(&briefs)[0].seen, Some(6));
+}
+
+#[test]
+fn a_brief_says_the_model_window_its_report_states() {
+    let mut stage = Stage::new(8);
+    let root = stage.root.clone();
+    let (list, briefs) = sync_channel::<Down>(8);
+    stage.post(Post::Watch(list.into()));
+    let _ = listed(&briefs);
+
+    let mut report = idle(0);
+    report.context_tokens = Some(200_000);
+    stage.says(&root, report);
+
+    assert_eq!(listed(&briefs)[0].context_tokens, Some(200_000));
 }
 
 #[test]
