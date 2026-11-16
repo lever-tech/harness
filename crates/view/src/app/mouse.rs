@@ -44,7 +44,11 @@ impl App {
             }
             return;
         }
-        if row < self.view.rows {
+        let history = row
+            .checked_sub(self.start_rows)
+            .filter(|row| *row < self.view.rows);
+
+        if let Some(row) = history {
             match self.view.outline.hit(column, row) {
                 Some(Hit::Fold(key)) => {
                     self.view.outline.toggle(key);
