@@ -61,7 +61,8 @@ struct Begun {
     #[serde(default)]
     session: Option<String>,
     /// What the border of the draft says of a session, by the names the
-    /// configuration has for the parts. Absent is the profile alone.
+    /// configuration has for the parts. Absent is the profile and its
+    /// effort.
     #[serde(default)]
     border: Option<Vec<String>>,
     width: u16,
