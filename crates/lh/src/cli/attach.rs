@@ -134,7 +134,7 @@ pub(super) fn looks(invocation: &Invocation<'_>) -> Result<Looks> {
     match Config::looks(&config_path(invocation)?) {
         Err(error) if error.name() == Error::FILE_NOT_FOUND => Ok(Looks {
             theme: Default::default(),
-            border: lh_front::border::Part::all(),
+            border: lh_front::border::Part::unsaid(),
         }),
         read => read,
     }
