@@ -665,7 +665,8 @@ impl App {
 
             Down::Recall { prompts } => self.recalled(prompts),
 
-            Down::Gone { sessions } => self.gone(&sessions, intents),
+            Down::Gone { sessions } => self.departed(&sessions, false, intents),
+            Down::Deleted { sessions } => self.departed(&sessions, true, intents),
 
             Down::Failed { tag, error } => {
                 for view in self.views() {

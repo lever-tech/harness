@@ -27,7 +27,7 @@ use std::{
 
 /// The version of what goes over a connection: `Up`, `Down` and all they
 /// hold. Owner and client must agree on it.
-pub const VERSION: u32 = 17;
+pub const VERSION: u32 = 18;
 
 /// What every version reads of a first message, up or down, whatever else
 /// the message holds: a `Hello` only ever gains fields. It is how two of
@@ -215,6 +215,14 @@ pub enum Up {
         tag: u64,
         session: String,
     },
+    /// Delete a session, with every agent beneath it: out of the list, its
+    /// files gone. Only one a person began, and only while nothing runs in
+    /// it. `Deleted` tells every list, and `Done` or `Failed` answers by
+    /// `tag`; `Done` comes once the files are gone.
+    Delete {
+        tag: u64,
+        session: String,
+    },
     /// Bring back a session that was put away, by its whole id. Its brief
     /// tells every list, and `Done` or `Failed` answers by `tag`.
     Restore {
@@ -256,6 +264,12 @@ pub enum Down {
     },
     /// Sessions that left the list: they were put away.
     Gone {
+        sessions: Vec<String>,
+    },
+    /// Sessions that left the list because they were deleted: the root and
+    /// every session of its tree the owner knew. `Done` says the files are
+    /// gone; `Failed` says what is left for the next start.
+    Deleted {
         sessions: Vec<String>,
     },
     Created {

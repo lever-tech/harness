@@ -1,10 +1,10 @@
 //! The owner's list, printed once or followed without taking a terminal,
-//! and the sessions put away from it, brought back, or made again.
+//! and the sessions put away from it, brought back, deleted, or made again.
 use super::{Invocation, resolve};
 use lh_core::error::{Error, Fact, Result};
 use lh_daemon::client::{self, Connection};
 use lh_front::{line::safe, width::columns};
-use lh_host::{clock::Clock, output};
+use lh_host::{clock::Clock, output, session::id};
 use lh_session::{
     protocol::{Down, Up},
     roster::{self, Brief},
@@ -12,7 +12,7 @@ use lh_session::{
 use serde_json::json;
 use std::{collections::BTreeMap, io::Write, time::Duration};
 
-/// The tag of the one request `archive`, `restore` and `fork` make.
+/// The tag of the one request `archive`, `restore`, `delete` and `fork` make.
 const ASKED: u64 = 1;
 
 pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
@@ -36,6 +36,32 @@ pub(super) fn archive(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Resu
     let done = asked(&mut connection, up, Some(client::WAIT));
 
     done.map_err(|told| Error::new("SessionNotArchived").with(Fact::Told(told)))?;
+    Ok(0)
+}
+
+/// `delete`: removes a session and its agents, files and all.
+pub(super) fn delete(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u8> {
+    let mut connection = connect(invocation)?;
+    let text = invocation.values[0];
+    let session = match resolve::session(&mut connection, text) {
+        Ok(session) => session,
+        // A whole root id that is not in the list may be archived, or not
+        // yet read. The daemon decides: SessionArchived or UnknownSession.
+        Err(error)
+            if error.name() == "SessionNotOpened" && id::valid_id(text) && !text.contains('/') =>
+        {
+            text.to_owned()
+        }
+        Err(error) => return Err(error),
+    };
+
+    let up = Up::Delete {
+        tag: ASKED,
+        session,
+    };
+    let done = asked(&mut connection, up, None);
+
+    done.map_err(|told| Error::new("SessionNotDeleted").with(Fact::Told(told)))?;
     Ok(0)
 }
 
@@ -140,7 +166,15 @@ fn list(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
 
             Down::Gone { sessions } => {
                 for id in sessions {
-                    left(out, &briefs, &id, json)?;
+                    left(out, &briefs, &id, false, json)?;
+                    briefs.remove(&id);
+                }
+                out.flush()?;
+            }
+
+            Down::Deleted { sessions } => {
+                for id in sessions {
+                    left(out, &briefs, &id, true, json)?;
                     briefs.remove(&id);
                 }
                 out.flush()?;
@@ -153,15 +187,26 @@ fn list(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
 
 /// Says that the session `id` left the list: whoever follows the list
 /// keeps one row a session, and this is the row to drop.
-fn left(out: &mut dyn Write, briefs: &BTreeMap<String, Brief>, id: &str, json: bool) -> Result<()> {
+fn left(
+    out: &mut dyn Write,
+    briefs: &BTreeMap<String, Brief>,
+    id: &str,
+    deleted: bool,
+    json: bool,
+) -> Result<()> {
     if json {
+        if deleted {
+            return output::json(out, &json!({"id": id, "gone": true, "deleted": true}));
+        }
         return output::json(out, &json!({"id": id, "gone": true}));
     }
 
     let depth = id.matches('/').count();
     let name = lh_view::roster::label(briefs, id);
 
-    writeln!(out, "{}{}  archived", "  ".repeat(depth), safe(&name))?;
+    let how = if deleted { "deleted" } else { "archived" };
+
+    writeln!(out, "{}{}  {how}", "  ".repeat(depth), safe(&name))?;
     Ok(())
 }
 

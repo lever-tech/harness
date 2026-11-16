@@ -97,6 +97,12 @@ const SPECS: &[Spec] = &[
         sessions::archive,
     ),
     (
+        "delete",
+        "[--state-dir DIR | --host COMMAND] [--config FILE] SESSION",
+        "delete a session and its agents: its files are gone",
+        sessions::delete,
+    ),
+    (
         "restore",
         "[--state-dir DIR | --host COMMAND] [--config FILE] ID",
         "bring back a session that was put away",

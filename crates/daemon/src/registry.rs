@@ -46,6 +46,7 @@ use std::{
 
 pub mod agents;
 mod archive;
+mod beside;
 mod fork;
 pub mod scan;
 
@@ -162,6 +163,12 @@ pub enum Post {
         back: bool,
         reply: Sink<Result<()>>,
     },
+    /// Delete the session `id`, with every agent beneath it: see `delete`.
+    /// The reply says when the files are gone, or why not.
+    Delete {
+        id: String,
+        reply: Sink<Result<()>>,
+    },
     /// Make the session `id` again, with all beneath it, as a new session
     /// a person began: see `fork`. The reply is the copy's id.
     Fork {
@@ -218,9 +225,9 @@ pub struct Registry<H> {
     /// The parents whose turns rest for their agents, and the key each
     /// is answered under.
     rests: BTreeMap<String, u64>,
-    /// The sessions put away since this start: a word of the first look
-    /// at the directory that comes after is of nothing here.
-    shelved: BTreeSet<String>,
+    /// The sessions put away or deleted since this start: a word of the
+    /// first look at the directory that comes after is of nothing here.
+    away: BTreeSet<String>,
     watchers: Vec<Sink<Down>>,
     lives: u64,
     used: u64,
@@ -253,7 +260,7 @@ impl<H: Host> Registry<H> {
     pub fn new(root: PathBuf, host: H, budget: usize) -> (Self, Receiver<Post>) {
         let (inbox, mailbox) = channel();
 
-        fork::sweep(&root);
+        beside::sweep(&root);
 
         let registry = Self {
             root,
@@ -264,7 +271,7 @@ impl<H: Host> Registry<H> {
             known: BTreeMap::new(),
             waits: Vec::new(),
             rests: BTreeMap::new(),
-            shelved: BTreeSet::new(),
+            away: BTreeSet::new(),
             watchers: Vec::new(),
             lives: 0,
             used: 0,
@@ -372,6 +379,8 @@ impl<H: Host> Registry<H> {
                 };
                 let _ = reply.send(done);
             }
+
+            Post::Delete { id, reply } => self.delete(&id, reply),
 
             Post::Fork { id, reply } => self.fork(&id, reply),
 
@@ -598,7 +607,7 @@ impl<H: Host> Registry<H> {
     }
 
     fn report(&mut self, id: &str, life: u64, report: Report) {
-        let shelved = self.shelved(id);
+        let away = self.is_away(id);
 
         match self.live.get_mut(id) {
             Some(entry) if entry.life == life => {
@@ -625,10 +634,10 @@ impl<H: Host> Registry<H> {
                 }
             }
 
-            None if life == 0 && !shelved => {}
+            None if life == 0 && !away => {}
 
             // A word from an actor that is gone already, or of a session
-            // that was put away.
+            // that was put away or deleted.
             _ => return,
         }
 

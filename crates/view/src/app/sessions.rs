@@ -6,7 +6,7 @@
 //! unless its end stayed in sight: passing through marks nothing.
 use super::{
     App, Intent,
-    menus::{Choice, Stage, item},
+    menus::{Choice, Stage, confirm, item},
     view::View,
 };
 use crate::{
@@ -97,25 +97,41 @@ impl App {
         }
     }
 
+    /// The session on screen, or the one the cursor is on in the list.
+    fn target(&self, listed: bool) -> Option<String> {
+        match (listed, self.menus.last()) {
+            (false, _) => Some(self.view.session.clone()),
+
+            (true, Some(stage)) if stage.sessions => match stage.menu.chosen() {
+                Some(Choice::Session(session)) => Some(session.clone()),
+                _ => None,
+            },
+
+            // The key is the list's: in another menu it does nothing.
+            (true, _) => None,
+        }
+    }
+
+    /// Whether `session` or an agent beneath it holds a draft.
+    fn holds_draft(&mut self, session: &str) -> bool {
+        let beneath = format!("{session}/");
+
+        self.views().any(|view| {
+            (view.session == session || view.session.starts_with(&beneath))
+                && !view.composer.is_empty()
+        })
+    }
+
     /// Asks for a session to be put away: the one on screen, or the one
     /// the cursor is on in the list, which stays open for the next. A
     /// draft is the person's: a session that holds one is not put away
     /// under it.
     pub(super) fn archive(&mut self, listed: bool, intents: &mut Vec<Intent>) {
-        let session = match (listed, self.menus.last()) {
-            (false, _) => self.view.session.clone(),
-
-            (true, Some(stage)) if stage.sessions => match stage.menu.chosen() {
-                Some(Choice::Session(session)) => session.clone(),
-                _ => return,
-            },
-
-            // The key is the list's: in another menu it does nothing.
-            (true, _) => return,
+        let Some(session) = self.target(listed) else {
+            return;
         };
 
-        let drafted = |view: &&mut View| view.session == session && !view.composer.is_empty();
-        if self.views().find(drafted).is_some() {
+        if self.holds_draft(&session) {
             let label = self.label(&session);
 
             self.tell(format!("{label} holds a draft: send it or clear it first"));
@@ -129,16 +145,64 @@ impl App {
         }));
     }
 
-    /// Sessions were put away: nothing of them is kept here. When the one
-    /// on screen went, the person is where they were before it, or at the
+    /// Asks for a session, and its agents, to be deleted. A child has no
+    /// files of its own here: it goes with the session that began it. A
+    /// draft is the person's, as with putting one away. A confirmation
+    /// stands between the key and the request.
+    pub(super) fn delete(&mut self, listed: bool) {
+        let Some(session) = self.target(listed) else {
+            return;
+        };
+
+        if session.contains('/') {
+            self.tell(format!(
+                "{session}: an agent goes with the session that began it"
+            ));
+            return;
+        }
+
+        if self.holds_draft(&session) {
+            let label = self.label(&session);
+
+            self.tell(format!("{label} holds a draft: send it or clear it first"));
+            return;
+        }
+
+        let label = self.label(&session);
+        let aside = if label == session {
+            String::new()
+        } else {
+            session.clone()
+        };
+
+        self.menus.push(confirm(
+            "delete",
+            &label,
+            "its files are gone, and its agents' too",
+            aside,
+            Choice::Delete { session, listed },
+        ));
+    }
+
+    /// Sessions left the list: put away, or deleted. When the one on
+    /// screen went, the person is where they were before it, or at the
     /// first of the list, or in a new session when none is left.
-    pub(super) fn gone(&mut self, sessions: &[String], intents: &mut Vec<Intent>) {
+    pub(super) fn departed(
+        &mut self,
+        sessions: &[String],
+        deleted: bool,
+        intents: &mut Vec<Intent>,
+    ) {
         // An agent goes with its session, which is the one to name, while
         // its name is still known.
         let told = sessions.iter().find(|id| !id.contains('/')).map(|id| {
             let label = self.label(id);
 
-            format!("archived {label}: \"lh restore {id}\" brings it back")
+            if deleted {
+                format!("deleted {label}: its files are gone")
+            } else {
+                format!("archived {label}: \"lh restore {id}\" brings it back")
+            }
         });
 
         for session in sessions {

@@ -53,6 +53,11 @@ pub(super) enum Choice {
     File(String),
     /// This text, into the draft.
     Text(String),
+    /// Delete this session, and its agents, from the list or the screen.
+    Delete {
+        session: String,
+        listed: bool,
+    },
     /// Go back to the context after record `to`. `draft` is the prompt that
     /// stood right after it, which comes back to be sent again. Nothing
     /// that loses work is one key away: only a point the person is `sure`
@@ -191,7 +196,7 @@ impl App {
 
             // From the history, the block the cursor is on is the point.
             (Argument::Point, _) => match self.point().filter(|_| self.menus.is_empty()) {
-                Some((to, draft)) => confirm(to, draft),
+                Some((to, draft)) => rewind_confirm(to, draft),
                 None => {
                     let mut items = Vec::new();
                     prompts(self.view.mirror.history().nodes(), &mut items);
@@ -402,7 +407,7 @@ impl App {
                 to,
                 draft,
                 sure: false,
-            }) => self.menus.push(confirm(to, draft)),
+            }) => self.menus.push(rewind_confirm(to, draft)),
 
             Some(Choice::Point {
                 to,
@@ -413,6 +418,20 @@ impl App {
 
                 let key = self.keyed(|session, key| Up::Rewind { session, key, to }, intents);
                 self.view.rewinding = draft.map(|draft| (key, draft));
+            }
+
+            Some(Choice::Delete { session, listed }) => {
+                if listed {
+                    self.menus.pop();
+                } else {
+                    self.menus.clear();
+                }
+
+                self.tag += 1;
+                intents.push(Intent::Send(Up::Delete {
+                    tag: self.tag,
+                    session,
+                }));
             }
 
             // The query leaves nothing to choose.
@@ -603,8 +622,19 @@ pub(super) struct Change {
     pub(super) switch: Option<Switch>,
 }
 
+/// The one stage between a choice that loses something and taking it.
+pub(super) fn confirm(
+    title: &str,
+    name: &str,
+    about: &str,
+    aside: String,
+    choice: Choice,
+) -> Stage {
+    listed(title, vec![item(name, about, aside, choice)])
+}
+
 /// The one stage between a point and going back to it.
-fn confirm(to: Seq, draft: Option<String>) -> Stage {
+fn rewind_confirm(to: Seq, draft: Option<String>) -> Stage {
     let (name, about) = match draft {
         Some(_) => (
             "back to before this prompt",
@@ -618,7 +648,7 @@ fn confirm(to: Seq, draft: Option<String>) -> Stage {
         sure: true,
     };
 
-    listed("rewind", vec![item(name, about, String::new(), sure)])
+    confirm("rewind", name, about, String::new(), sure)
 }
 
 /// Every prompt the model got, in the order of the history.

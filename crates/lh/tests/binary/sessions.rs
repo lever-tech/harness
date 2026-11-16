@@ -14,6 +14,15 @@ use std::{collections::BTreeSet, fs, path::Path, process::Output};
 
 /// Copies one real empty log to deterministic ids without changing the id generator.
 fn inventory(provider: &Peer, ids: &[&str]) -> (TempDir, Owner, Connection) {
+    inventory_with(provider, ids, &[])
+}
+
+/// `inventory`, and an agent under each `(parent, child)`.
+fn inventory_with(
+    provider: &Peer,
+    ids: &[&str],
+    agents: &[(&str, &str)],
+) -> (TempDir, Owner, Connection) {
     let root = tempdir();
     daemon::settings(root.path(), provider);
     let (mut owner, mut connection) = Owner::start(root.path());
@@ -30,15 +39,36 @@ fn inventory(provider: &Peer, ids: &[&str]) -> (TempDir, Owner, Connection) {
         file::create_file(&path.join("log.jsonl"), &log).unwrap();
     }
 
+    for (parent, child) in agents {
+        let path = owner
+            .state
+            .join("sessions")
+            .join(parent)
+            .join("agents")
+            .join(child);
+        file::create_dir(path.parent().unwrap()).unwrap();
+        Directory::create(&path).unwrap();
+        file::create_file(&path.join("log.jsonl"), &log).unwrap();
+    }
+
     let (owner, mut connection) = Owner::start(root.path());
     connection.send(&Up::Watch).unwrap();
+    let expected: BTreeSet<_> = ids
+        .iter()
+        .map(|id| (*id).to_owned())
+        .chain(
+            agents
+                .iter()
+                .map(|(parent, child)| format!("{parent}/{child}")),
+        )
+        .collect();
     let mut known = BTreeSet::new();
-    while known.len() < ids.len() {
+    while known.len() < expected.len() {
         if let Down::Briefs { briefs } = daemon::next(&connection) {
             known.extend(briefs.into_iter().map(|brief| brief.id));
         }
     }
-    assert_eq!(known, ids.iter().map(|id| (*id).to_owned()).collect());
+    assert_eq!(known, expected);
     (root, owner, connection)
 }
 
@@ -371,4 +401,79 @@ fn fork_prints_the_id_of_a_copy_that_goes_on_alone_from_what_the_first_held() {
 
     drop(connection);
     owner.stop(libc::SIGTERM);
+}
+
+#[test]
+fn a_session_is_deleted_with_its_agents_from_the_command_line() {
+    let provider = Peer::start(vec![]);
+    let (root, owner, connection) = inventory_with(
+        &provider,
+        &["alpha001", "alpha002", "beta0001"],
+        &[("alpha001", "review"), ("beta0001", "review")],
+    );
+    let lh = |words: &[&str]| {
+        let mut command = crate::lh(root.path());
+        command.args(words).args(["--state-dir", "daemon"]);
+
+        super::command::output(&mut command)
+    };
+    let said = |output: &Output| String::from_utf8(output.stderr.clone()).unwrap();
+
+    let mut command = crate::lh(root.path());
+    command.args(["sessions", "--state-dir", "daemon", "--watch", "--json"]);
+    let mut watch = Script::spawn(root.path(), &mut command, "watch", owner);
+    watch.until_text("\"id\":\"beta0001\"");
+
+    let ambiguous = lh(&["delete", "alpha"]);
+    assert_eq!(ambiguous.status.code(), Some(1));
+    assert!(
+        said(&ambiguous).starts_with("lh: SessionAmbiguous"),
+        "{}",
+        said(&ambiguous)
+    );
+
+    lh_testkit::succeeded(&lh(&["delete", "bet"]));
+    watch.until_text("{\"deleted\":true,\"gone\":true,\"id\":\"beta0001\"}\n");
+    watch.until_text("{\"deleted\":true,\"gone\":true,\"id\":\"beta0001/review\"}\n");
+
+    let state = watch.owner.state.clone();
+    assert!(!state.join("sessions/beta0001").exists());
+    assert!(!state.join("archive/beta0001").exists());
+    let trash: Vec<_> = fs::read_dir(&state)
+        .unwrap()
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(".delete-"))
+        .collect();
+    assert!(trash.is_empty(), "{trash:?}");
+
+    let unknown = lh(&["delete", "nosuch"]);
+    assert_eq!(unknown.status.code(), Some(1));
+    assert!(
+        said(&unknown).starts_with("lh: SessionNotDeleted: UnknownSession"),
+        "{}",
+        said(&unknown)
+    );
+
+    let child = lh(&["delete", "alpha001/review"]);
+    assert_eq!(child.status.code(), Some(1));
+    assert!(
+        said(&child).starts_with("lh: SessionNotDeleted: NotARootSession"),
+        "{}",
+        said(&child)
+    );
+
+    lh_testkit::succeeded(&lh(&["archive", "alpha001"]));
+    let archived = lh(&["delete", "alpha001"]);
+    assert_eq!(archived.status.code(), Some(1));
+    assert!(
+        said(&archived).starts_with("lh: SessionNotDeleted: SessionArchived"),
+        "{}",
+        said(&archived)
+    );
+    assert!(state.join("archive/alpha001/log.jsonl").is_file());
+
+    watch.lose();
+    drop(connection);
+    watch.owner.stop(libc::SIGTERM);
+    assert!(provider.finish().is_empty());
 }

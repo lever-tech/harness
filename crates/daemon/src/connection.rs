@@ -198,6 +198,7 @@ impl Connection {
             }
 
             Up::Archive { tag, session } => self.archive(tag, session, false),
+            Up::Delete { tag, session } => self.delete(tag, session),
             Up::Restore { tag, session } => self.archive(tag, session, true),
             Up::Fork { tag, session } => self.post(Post::Fork {
                 id: session,
@@ -487,6 +488,13 @@ impl Connection {
         let reply = self.answer(tag, move |()| Down::Done { tag });
 
         self.post(Post::Archive { id, back, reply });
+    }
+
+    /// Asks for the session `id` to be deleted, files and all.
+    fn delete(&self, tag: u64, id: String) {
+        let reply = self.answer(tag, move |()| Down::Done { tag });
+
+        self.post(Post::Delete { id, reply });
     }
 
     fn mail(&self, id: String, mail: Mail) {

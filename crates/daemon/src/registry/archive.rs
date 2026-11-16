@@ -1,23 +1,24 @@
-//! Putting a session away, and bringing it back.
+//! Putting a session away, bringing it back, and deleting it.
 //!
 //! The sessions are the directories under one root, and the list is what
 //! is there. So a session is put away by moving its directory, with every
 //! agent in it, to `archive` beside that root, and brought back by moving
-//! it home. Nothing of it is changed either way, and lh keeps no other
-//! record of it: a person may move the directories themselves, and an lh
-//! that starts later finds what they left.
-use super::{Host, Registry, scan, unknown};
-use crate::actor::Mail;
+//! it home. Deletion also moves the directory out of the list first, then
+//! removes it. Nothing of a session is changed on the way out, and lh keeps
+//! no other record of it: a person may move the directories themselves, and
+//! an lh that starts later finds what they left.
+use super::{Host, Registry, beside, scan, unknown};
+use crate::actor::{Mail, Sink};
 use lh_core::error::{Error, Fact, Result};
 use lh_host::{file, session::id};
 use lh_session::protocol::Down;
-use std::path::PathBuf;
+use std::{ffi::OsStr, path::PathBuf, thread};
 
 /// The directory beside the sessions that holds those put away.
 const ARCHIVE: &str = "archive";
 
-/// Only a session a person began is put away or brought back: an agent
-/// goes with it.
+/// Only a session a person began is put away, brought back, or deleted:
+/// an agent goes with it.
 fn root(id: &str) -> Result<()> {
     if id.contains('/') {
         let why = "an agent goes with the session that began it";
@@ -32,22 +33,50 @@ impl<H: Host> Registry<H> {
         self.root.with_file_name(ARCHIVE)
     }
 
+    /// The session `root` and every session beneath it that the owner
+    /// knows, root first and sorted.
+    fn tree(&self, root: &str) -> Vec<String> {
+        let beneath = format!("{root}/");
+        let within = |other: &&String| *other == root || other.starts_with(&beneath);
+        let mut tree = vec![root.to_owned()];
+
+        tree.extend(
+            self.known
+                .keys()
+                .chain(self.live.keys())
+                .filter(within)
+                .cloned(),
+        );
+        tree.sort();
+        tree.dedup();
+        tree
+    }
+
+    /// Takes a session out of the list: its actors are closed, what the
+    /// owner knows of it is dropped, and it is kept out of later reports
+    /// from a first look at the disk.
+    fn forget(&mut self, root: &str, tree: &[String]) {
+        for id in tree {
+            if let Some(entry) = self.live.remove(id) {
+                let _ = entry.handle.mail(Mail::Close);
+            }
+            self.known.remove(id);
+            self.rests.remove(id);
+        }
+
+        self.away.insert(root.to_owned());
+    }
+
     /// Puts away the session `id`, with all beneath it. One in which
     /// anything runs stays: it is stopped first.
     pub(super) fn archive(&mut self, id: &str) -> Result<()> {
         root(id)?;
         let path = id::find(&self.root, id).ok_or_else(|| unknown(id))?;
-        let name = path.file_name().ok_or_else(|| unknown(id))?;
-
-        let beneath = format!("{id}/");
-        let within = |other: &&String| *other == id || other.starts_with(&beneath);
-        let mut tree: Vec<String> = (self.known.keys())
-            .chain(self.live.keys())
-            .filter(within)
-            .cloned()
-            .collect();
-        tree.sort();
-        tree.dedup();
+        let name = path
+            .file_name()
+            .and_then(OsStr::to_str)
+            .ok_or_else(|| unknown(id))?;
+        let tree = self.tree(name);
 
         if tree.iter().any(|id| self.busy(id)) {
             return Err(Error::new("SessionRuns").with(Fact::Reason("stop it first".into())));
@@ -57,26 +86,72 @@ impl<H: Host> Registry<H> {
         file::create_dir(&shelf)?;
         file::move_dir(&path, &shelf.join(name))?;
 
-        // Its actors hold the directory itself, wherever it is: they leave
-        // it as it is, and nothing they still say is heard.
-        for id in &tree {
-            if let Some(entry) = self.live.remove(id) {
-                let _ = entry.handle.mail(Mail::Close);
-            }
-            self.known.remove(id);
-            self.rests.remove(id);
-        }
-
-        self.shelved.insert(id.to_owned());
+        self.forget(name, &tree);
         self.tell(&Down::Gone { sessions: tree });
         Ok(())
     }
 
-    /// Whether `id` is a session put away since this start, or beneath one.
-    pub(super) fn shelved(&self, id: &str) -> bool {
+    /// Deletes the session `id`, with all beneath it. One in which anything
+    /// runs stays: it is stopped first. The directory leaves the list by a
+    /// rename; a thread removes it and answers `reply`.
+    pub(super) fn delete(&mut self, id: &str, mut reply: Sink<Result<()>>) {
+        let taken = self.take_out(id);
+
+        let (trash, _) = match taken {
+            Ok(taken) => taken,
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
+
+        thread::spawn(move || {
+            let done = beside::remove(&trash).map_err(|error| {
+                error.with(Fact::Reason("the rest is removed at the next start".into()))
+            });
+
+            let _ = reply.send(done);
+        });
+    }
+
+    /// Moves the session `id` out of the list, then tells every list.
+    fn take_out(&mut self, id: &str) -> Result<(PathBuf, Vec<String>)> {
+        root(id)?;
+        let path = match id::find(&self.root, id) {
+            Some(path) => path,
+            None if id::find(&self.shelf(), id).is_some() => {
+                let why = "restore it first";
+
+                return Err(Error::new("SessionArchived").with(Fact::Reason(why.into())));
+            }
+            None => return Err(unknown(id)),
+        };
+        let name = path
+            .file_name()
+            .and_then(OsStr::to_str)
+            .ok_or_else(|| unknown(id))?;
+        let tree = self.tree(name);
+
+        if tree.iter().any(|id| self.busy(id)) {
+            return Err(Error::new("SessionRuns").with(Fact::Reason("stop it first".into())));
+        }
+
+        let trash = beside::delete(&self.root)?;
+        file::move_dir(&path, &trash)?;
+
+        self.forget(name, &tree);
+        self.tell(&Down::Deleted {
+            sessions: tree.clone(),
+        });
+        Ok((trash, tree))
+    }
+
+    /// Whether `id` is a session put away or deleted since this start, or
+    /// beneath one.
+    pub(super) fn is_away(&self, id: &str) -> bool {
         let root = id.split('/').next().unwrap_or(id);
 
-        self.shelved.contains(root)
+        self.away.contains(root)
     }
 
     /// Brings back the session `id` that was put away. The lists hear of
@@ -87,11 +162,13 @@ impl<H: Host> Registry<H> {
             return Err(unknown(id));
         }
         let path = id::find(&self.shelf(), id).ok_or_else(|| unknown(id))?;
-        let name = path.file_name().ok_or_else(|| unknown(id))?;
-        let name = name.to_str().ok_or_else(|| unknown(id))?;
+        let name = path
+            .file_name()
+            .and_then(OsStr::to_str)
+            .ok_or_else(|| unknown(id))?;
 
         file::move_dir(&path, &self.root.join(name))?;
-        self.shelved.remove(id);
+        self.away.remove(name);
 
         // It is home, and as unreadable there as it was when put away.
         scan::session(&self.root, name, &self.inbox).readable()

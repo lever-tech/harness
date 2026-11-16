@@ -209,6 +209,7 @@ impl App {
             Action::Fork => self.fork(intents),
             Action::Before => self.before(),
             Action::Archive { listed } => self.archive(listed, intents),
+            Action::Delete { listed } => self.delete(listed),
             Action::Waiting(way) => self.waiting(way),
 
             // These say what they need in the menu, and run from there. A
