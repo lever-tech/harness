@@ -98,6 +98,11 @@ pub enum Action {
     Archive {
         listed: bool,
     },
+    /// Delete a session and its files: the one `listed` under the cursor,
+    /// or the one on screen.
+    Delete {
+        listed: bool,
+    },
 
     // Where the keys go.
     Palette,
@@ -336,6 +341,18 @@ pub static COMMANDS: &[Command] = &[
         "put the session under the cursor away",
         Action::Archive { listed: true },
         &[(M, "ctrl+x")],
+    ),
+    named(
+        "delete",
+        "delete the session on screen: its files are gone",
+        Action::Delete { listed: false },
+        Argument::None,
+        &[],
+    ),
+    key(
+        "delete the session under the cursor",
+        Action::Delete { listed: true },
+        &[(M, "ctrl+d")],
     ),
     key(
         "the next session that needs you",

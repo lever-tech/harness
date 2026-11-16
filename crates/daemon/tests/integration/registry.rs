@@ -292,6 +292,23 @@ fn mail_starts_its_session_and_a_view_of_none_is_told() {
 }
 
 #[test]
+fn a_session_in_which_something_runs_is_not_deleted() {
+    let mut stage = Stage::new(8);
+    let root = stage.root.clone();
+
+    stage.says(&root, running(0));
+
+    let (sender, done) = channel();
+    stage.post(Post::Delete {
+        id: root.clone(),
+        reply: sender.into(),
+    });
+
+    assert_eq!(done.try_recv().unwrap().unwrap_err().name(), "SessionRuns");
+    assert!(stage.dir.0.path().join(&root).is_dir());
+}
+
+#[test]
 fn a_send_is_answered_by_the_child_or_for_it_when_it_is_gone() {
     let mut stage = Stage::new(8);
     let root = stage.root.clone();

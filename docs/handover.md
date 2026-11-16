@@ -72,7 +72,7 @@ His words are in `decisions.md`; these are the patterns that matter.
   lines, comments that say why in plain words (read a few files first and
   match them), crates deny `unreachable_pub`.
 - A change of the log's format bumps `session::record::VERSION` (now 29); of
-  the protocol, `protocol::VERSION` (now 17), and new pinned messages go at
+  the protocol, `protocol::VERSION` (now 18), and new pinned messages go at
   the END of `downs`/`ups` in `crates/session/tests/integration/protocol.rs`.
 - A text a model reads changes only after a measured trial on real models:
   `research/model-facing.md`. Such texts are pinned in
@@ -90,7 +90,7 @@ His words are in `decisions.md`; these are the patterns that matter.
 - Done: the terminal daily driver (one daemon that owns the sessions, every
   way in a client of it; configuration by include; named shells, or none;
   MCP local and remote in own code; agents as sessions beneath a session;
-  compaction with stored outputs; fork; `--host` and `lh pipe`), and the
+  compaction with stored outputs; fork; delete; `--host` and `lh pipe`), and the
   foundation of the web client (`lh serve` and the page).
 - Never tested: the page on a real device or through any tunnel; a lid
   close during a turn; official MCP conformance.

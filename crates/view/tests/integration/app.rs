@@ -698,6 +698,9 @@ mod sessions;
 /// A session put away leaves the screen, the list and what was kept of it.
 mod archiving;
 
+/// A session deleted leaves the screen, the list, and the disk.
+mod deleting;
+
 /// Session transitions notify only when the person is looking away.
 mod notifying;
 

@@ -15,7 +15,6 @@ use std::{
     path::PathBuf,
     sync::mpsc::{Receiver, Sender, channel},
     thread,
-    time::Duration,
 };
 
 /// The sessions of `dir`, in a directory of their own as the daemon has
@@ -56,6 +55,39 @@ fn gone(list: &Receiver<Down>) -> Vec<String> {
     }
 }
 
+/// The next delete the list is told of.
+fn deleted(list: &Receiver<Down>) -> Vec<String> {
+    loop {
+        if let Down::Deleted { sessions } = heard(list) {
+            return sessions;
+        }
+    }
+}
+
+/// Waits until `id` is idle in the list, with no sleep and no clock.
+fn idle_brief(list: &Receiver<Down>, id: &str) {
+    loop {
+        if let Down::Briefs { briefs } = heard(list)
+            && briefs
+                .iter()
+                .any(|brief| brief.id == id && brief.phase.is_none())
+        {
+            return;
+        }
+    }
+}
+
+fn delete(inbox: &Sender<Post>, id: &str) -> Result<()> {
+    let (sender, done) = channel();
+    let post = Post::Delete {
+        id: id.into(),
+        reply: sender.into(),
+    };
+    inbox.send(post).ok().unwrap();
+
+    heard(&done)
+}
+
 fn fork(inbox: &Sender<Post>, id: &str) -> Result<String> {
     let (sender, made) = channel();
     let post = Post::Fork {
@@ -70,11 +102,20 @@ fn fork(inbox: &Sender<Post>, id: &str) -> Result<String> {
 /// A session with an agent, `review`, that has answered: the session's
 /// id, and the answer.
 fn begun(inbox: &Sender<Post>) -> (String, String) {
+    begun_with(inbox, None)
+}
+
+/// `begun` at a name of the caller's.
+fn begun_named(inbox: &Sender<Post>, id: &str) -> (String, String) {
+    begun_with(inbox, Some(id))
+}
+
+fn begun_with(inbox: &Sender<Post>, id: Option<&str>) -> (String, String) {
     let (sender, made) = channel();
     let create = Post::Create {
         tree: None,
         directory: None,
-        id: None,
+        id: id.map(str::to_owned),
         profile: "default".into(),
         reply: sender.into(),
     };
@@ -109,17 +150,24 @@ fn listed(list: &Receiver<Down>, count: usize) -> Vec<String> {
 }
 
 #[test]
-fn half_a_copy_left_by_a_daemon_that_died_is_gone_at_the_next_start() {
+fn leftovers_from_a_daemon_that_died_are_gone_at_the_next_start() {
     let dir = Dir::new();
-    let (half, other) = (dir.0.path().join(".fork-abc"), dir.0.path().join("auth"));
+    let (half, trash, other) = (
+        dir.0.path().join(".fork-abc"),
+        dir.0.path().join(".delete-def"),
+        dir.0.path().join("auth"),
+    );
 
     std::fs::create_dir_all(half.join("agents")).unwrap();
     std::fs::write(half.join("agents/log"), "{}").unwrap();
+    std::fs::create_dir_all(trash.join("agents")).unwrap();
+    std::fs::write(trash.join("agents/log"), "{}").unwrap();
     std::fs::create_dir(&other).unwrap();
 
     let _inbox = owner(&dir);
 
     assert!(!half.exists());
+    assert!(!trash.exists());
     assert!(other.is_dir());
 }
 
@@ -134,10 +182,9 @@ fn a_session_is_put_away_with_its_agents_and_comes_back_as_it_was() {
     inbox.send(Post::Watch(list.into())).ok().unwrap();
 
     // The agent has answered, and may not have said yet that it is idle.
-    while let Err(error) = archive(&inbox, &root, false) {
-        assert_eq!(error.name(), "SessionRuns");
-        thread::sleep(Duration::from_millis(2));
-    }
+    idle_brief(&lists, &root);
+
+    archive(&inbox, &root, false).unwrap();
 
     assert_eq!(gone(&lists), [root.clone(), review.clone()]);
 
@@ -260,6 +307,142 @@ fn a_session_is_made_again_with_its_agents_and_is_nobodys_but_its_own() {
     let beside = std::fs::read_dir(dir.0.path()).unwrap();
     let beside: Vec<_> = beside.map(|entry| entry.unwrap().file_name()).collect();
     assert_eq!(beside, ["sessions"]);
+
+    inbox.send(Post::Close).ok().unwrap();
+}
+
+#[test]
+fn a_session_is_deleted_with_its_agents_and_its_files_are_gone() {
+    let dir = Dir::new();
+    let inbox = owner(&dir);
+    let (root, _) = begun(&inbox);
+    let review = format!("{root}/review");
+    let (home, state) = (sessions(&dir), dir.0.path().to_owned());
+
+    let (list, lists) = channel();
+    inbox.send(Post::Watch(list.into())).ok().unwrap();
+    idle_brief(&lists, &root);
+
+    // A symlink is removed, not followed.
+    let outside = state.join("outside");
+    std::fs::write(&outside, "kept").unwrap();
+    std::os::unix::fs::symlink(&outside, home.join(&root).join("outside-link")).unwrap();
+    std::fs::create_dir(state.join("archive")).unwrap();
+
+    let (sender, done) = channel();
+    let post = Post::Delete {
+        id: root.clone(),
+        reply: sender.into(),
+    };
+    inbox.send(post).ok().unwrap();
+
+    assert_eq!(deleted(&lists), [root.clone(), review.clone()]);
+    assert!(!home.join(&root).exists());
+    assert!(state.join("archive").is_dir());
+
+    heard(&done).unwrap();
+    assert!(outside.is_file());
+    assert!(state.join("archive").is_dir());
+
+    let trash: Vec<_> = std::fs::read_dir(&state)
+        .unwrap()
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(".delete-"))
+        .collect();
+    assert!(trash.is_empty(), "{trash:?}");
+
+    // A word of a first look that comes late is of nothing here.
+    let post = Post::Report {
+        id: root.clone(),
+        life: 0,
+        report: Box::new(idle(0)),
+    };
+    inbox.send(post).ok().unwrap();
+
+    let (late, told) = channel();
+    inbox.send(Post::Watch(late.into())).ok().unwrap();
+    let Down::Briefs { briefs } = heard(&told) else {
+        panic!("the briefs");
+    };
+    assert!(briefs.is_empty());
+
+    assert_eq!(delete(&inbox, &root).unwrap_err().name(), "UnknownSession");
+
+    inbox.send(Post::Close).ok().unwrap();
+}
+
+#[test]
+fn a_folded_id_names_the_session_as_it_is_put_away_and_deleted() {
+    let dir = Dir::new();
+    let inbox = owner(&dir);
+    let (root, _) = begun_named(&inbox, "k7m2x9qd");
+    assert_eq!(root, "k7m2x9qd");
+    let review = format!("{root}/review");
+
+    let (list, lists) = channel();
+    inbox.send(Post::Watch(list.into())).ok().unwrap();
+    idle_brief(&lists, &root);
+
+    archive(&inbox, "K7M2X9QD", false).unwrap();
+    assert_eq!(gone(&lists), [root.clone(), review.clone()]);
+    assert!(
+        dir.0
+            .path()
+            .join("archive")
+            .join(&root)
+            .join(lh_daemon::log::NAME)
+            .is_file()
+    );
+
+    archive(&inbox, "K7M2X9QD", true).unwrap();
+    assert_eq!(listed(&lists, 2), [root.clone(), review.clone()]);
+
+    // A report after the restore is heard: the restored name is the one
+    // the owner keeps away, not the text the person typed.
+    let mut report = idle(1);
+    report.glance.name = Some("renamed".into());
+    let post = Post::Report {
+        id: root.clone(),
+        life: 0,
+        report: Box::new(report),
+    };
+    inbox.send(post).ok().unwrap();
+
+    loop {
+        if let Down::Briefs { briefs } = heard(&lists)
+            && briefs
+                .iter()
+                .any(|brief| brief.id == root && brief.name.as_deref() == Some("renamed"))
+        {
+            break;
+        }
+    }
+
+    delete(&inbox, "K7M2X9QD").unwrap();
+    assert_eq!(deleted(&lists), [root.clone(), review]);
+    assert!(!sessions(&dir).join(&root).exists());
+    assert_eq!(
+        delete(&inbox, "K7M2X9QD").unwrap_err().name(),
+        "UnknownSession"
+    );
+
+    inbox.send(Post::Close).ok().unwrap();
+}
+
+#[test]
+fn an_off_list_root_is_deleted_by_its_exact_id() {
+    let dir = Dir::new();
+    let inbox = owner(&dir);
+
+    let (list, lists) = channel();
+    inbox.send(Post::Watch(list.into())).ok().unwrap();
+
+    let root = sessions(&dir).join("offlist");
+    std::fs::create_dir(&root).unwrap();
+
+    delete(&inbox, "offlist").unwrap();
+    assert_eq!(deleted(&lists), ["offlist"]);
+    assert!(!root.exists());
 
     inbox.send(Post::Close).ok().unwrap();
 }

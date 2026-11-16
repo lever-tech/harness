@@ -152,8 +152,9 @@ the research files and commit messages can point at it.
   Ask after use. Do not add approval from a row: it cannot show the whole
   call, its reason and loads. `crates/view/src/app/sessions.rs` opens it first.
 - X60 — Archive conveniences
-  Build named archive listing or terminal restore on demand. Deletion stays
-  filesystem removal; reuse `crates/lh/src/cli/sessions.rs`, not a new database.
+  Build named archive listing or terminal restore on demand. Deletion is
+  `lh delete` and stays filesystem removal; reuse
+  `crates/lh/src/cli/sessions.rs`, not a new database.
 - X63 — Search while text arrives
   An open search is a snapshot for new lines, and matches are not marked
   on the page. Improve only with a use; `crates/view/src/app/search.rs`.

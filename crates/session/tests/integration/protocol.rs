@@ -149,6 +149,10 @@ fn every_message_up_reads_back_as_it_was() {
             tag: 18,
             session: session(),
         },
+        Up::Delete {
+            tag: 19,
+            session: "abcd1234".into(),
+        },
     ];
 
     for up in &ups {
@@ -188,6 +192,10 @@ fn every_message_up_reads_back_as_it_was() {
         to_value(&ups[19]).unwrap(),
         json!({"type": "prompt", "session": "abcd1234/review", "key": 15,
                "text": "as @skill/review/SKILL.md says", "load": ["skill/review/SKILL.md"]})
+    );
+    assert_eq!(
+        to_value(&ups[25]).unwrap(),
+        json!({"type": "delete", "tag": 19, "session": "abcd1234"})
     );
     assert_eq!(
         to_value(&ups[20]).unwrap(),
@@ -345,6 +353,9 @@ fn every_message_down_reads_back_as_it_was() {
             key: 4,
         },
     });
+    downs.push(Down::Deleted {
+        sessions: vec!["abcd1234".into(), "abcd1234/review".into()],
+    });
 
     let written: Vec<Value> = downs.iter().map(written).collect();
 
@@ -403,6 +414,10 @@ fn every_message_down_reads_back_as_it_was() {
     assert_eq!(
         written[21]["event"],
         json!({"type": "taken", "data": {"client": "00000000000000aa", "key": 4}})
+    );
+    assert_eq!(
+        written[22],
+        json!({"type": "deleted", "sessions": ["abcd1234", "abcd1234/review"]})
     );
 }
 

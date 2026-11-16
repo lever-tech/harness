@@ -37,6 +37,10 @@ Paths point to the surviving code, not to the removed implementation.
 - An archive is not a second database. Keeping archive bookkeeping outside
   the session would make a filesystem move cease to mean the same thing;
   preserve the self-contained session directory. [X60]
+- A delete is a rename out of `sessions/` to a random `.delete-<name>` beside
+  it, then `remove_dir_all`; the rename is what takes it out of the list,
+  and a startup sweep finishes what the removal left. The random name keeps
+  a leftover from making a later delete of the same session fail. [X60]
 
 ## Config: why not add convenience forms?
 

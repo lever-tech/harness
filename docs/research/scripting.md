@@ -37,7 +37,7 @@ client of it, so nothing a script does needs a private door.
   --json`: one turn, followed to its end. `--prompt-file -` reads stdin.
 - `lh sessions --json --watch`: the list, then every change of it: the
   event source for "which session needs me" and "is it done".
-- `lh fork`, `lh archive`, `lh restore`, `lh next`.
+- `lh fork`, `lh archive`, `lh restore`, `lh delete`, `lh next`.
 - `lh policy check TOOL TEXT`: which rule would decide a call.
 - `lh pipe`: the daemon's socket on stdin and stdout, the whole protocol.
   `--host COMMAND` on every command makes the same script work on the
