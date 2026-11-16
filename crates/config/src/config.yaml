@@ -62,6 +62,9 @@ profiles:
 # fields once, anchor a map and take its fields with `<<`:
 #   base: &base {rules: [instructions.md], policy: {shell: {'rm .*': ask}}}
 #   profiles: {claude: {<<: *base, model: models/claude}}
+# What the border of the draft says of the session, at its right. A part with
+# nothing to say is left out; `lh config help` lists them all.
+border: [profile]
 # How the terminal client looks: a look per role. A look is a color, or
 # {fg, bg, bold, dim, italic, underline, reverse}; a color is `default`, a
 # name (red, bright-blue), a palette index 0 to 255, or '#rrggbb'. Remove a

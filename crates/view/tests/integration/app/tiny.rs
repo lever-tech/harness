@@ -326,6 +326,7 @@ fn the_border_says_what_a_person_weighs_before_the_next_prompt() {
 
     // A file lists the parts and their order, and may list none.
     for (parts, said) in [
+        (vec![Part::Profile], " fake ─"),
         (vec![Part::Cost, Part::Model, Part::Zoom], "── $1.50 · m ─"),
         (Vec::new(), "─ root ────"),
     ] {

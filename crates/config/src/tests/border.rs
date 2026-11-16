@@ -9,16 +9,16 @@ fn read(body: &str) -> Result<Vec<Part>> {
 
 #[test]
 fn a_file_lists_the_parts_of_the_border_in_its_order() {
-    // Saying nothing is every part, and an empty list is none.
-    assert_eq!(read("profiles: {}\n").unwrap(), Part::all());
+    // Saying nothing is the profile alone, and an empty list is none.
+    assert_eq!(read("profiles: {}\n").unwrap(), Part::unsaid());
     assert_eq!(read("border: []\n").unwrap(), []);
 
     let listed = read("border: [cost, model, cache]\n").unwrap();
     assert_eq!(listed, [Part::Cost, Part::Model, Part::Cache]);
 
-    // The default file says nothing of it.
+    // The default file names the profile alone.
     let tree = files(&[("/home/config.yaml", DEFAULT)]).unwrap();
-    assert_eq!(border(&tree).unwrap(), Part::all());
+    assert_eq!(border(&tree).unwrap(), Part::unsaid());
 }
 
 #[test]

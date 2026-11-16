@@ -19,8 +19,8 @@ pub enum Part {
 }
 
 impl Part {
-    /// Every part by its name, in the order a file that says nothing has
-    /// them.
+    /// Every part by its name, in the order a file that names them all
+    /// has them.
     pub const ALL: [(Self, &'static str); 7] = [
         (Self::Zoom, "zoom"),
         (Self::Profile, "profile"),
@@ -37,8 +37,14 @@ impl Part {
         found.map(|(part, _)| *part)
     }
 
-    /// The parts of a file that says nothing.
+    /// Every part, in the order of `ALL`.
     pub fn all() -> Vec<Self> {
         Self::ALL.iter().map(|(part, _)| *part).collect()
+    }
+
+    /// The parts of a file that says nothing: the profile alone, since the
+    /// model is what it names.
+    pub fn unsaid() -> Vec<Self> {
+        vec![Self::Profile]
     }
 }

@@ -61,9 +61,9 @@ struct Begun {
     #[serde(default)]
     session: Option<String>,
     /// What the border of the draft says of a session, by the names the
-    /// configuration has for the parts. None is all of them.
+    /// configuration has for the parts. Absent is the profile alone.
     #[serde(default)]
-    border: Vec<String>,
+    border: Option<Vec<String>>,
     width: u16,
     height: u16,
     /// The time there, in milliseconds since 1970, when `now_ms` was 0.
@@ -243,12 +243,9 @@ impl Page {
             directory: String::new(),
             auto: false,
             program: String::new(),
-            border: match begun.border.is_empty() {
-                true => Part::all(),
-                false => (begun.border.iter())
-                    .filter_map(|name| Part::named(name))
-                    .collect(),
-            },
+            border: begun.border.as_ref().map_or_else(Part::unsaid, |names| {
+                names.iter().filter_map(|name| Part::named(name)).collect()
+            }),
             started_unix_ms: begun.started_unix_ms,
         };
         let env = Env {

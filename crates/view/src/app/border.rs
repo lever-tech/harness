@@ -71,21 +71,15 @@ impl App {
     }
 
     /// What the border says of the session, each part the file lists that
-    /// has something to say. As a file that says nothing has them: how
-    /// the history is shown when that is not the usual way, since it is
-    /// why it looks as it does; what the session runs on; and what a
-    /// person weighs before the next prompt.
+    /// has something to say. As a file that says nothing has it: what the
+    /// session runs on, which is its profile, naming the model.
     fn runs(&self) -> Vec<String> {
         let glance = &self.view.mirror.glance;
 
-        if glance.model.is_empty() {
-            return Vec::new();
-        }
-
         let says = |part: &Part| match part {
             Part::Zoom => (self.zoom != Zoom::Steps).then(|| self.zoom.name().to_owned()),
-            Part::Profile => Some(glance.profile.clone()),
-            Part::Model => Some(glance.model.clone()),
+            Part::Profile => (!glance.profile.is_empty()).then(|| glance.profile.clone()),
+            Part::Model => (!glance.model.is_empty()).then(|| glance.model.clone()),
 
             Part::Effort => {
                 let chosen = glance.effort.filter(|effort| *effort != Effort::Default);
