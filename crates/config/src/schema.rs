@@ -41,7 +41,7 @@ fields!(PROFILE {
 fields!(MODEL {
     id: "text" => "Required provider model id, 1 to 256 bytes; MODEL must be replaced.",
     provider: "PROVIDER name or record" => "Required provider connection settings.",
-    context_tokens: "1 to 1000000000" => "Model window used to derive the compaction threshold.",
+    context_tokens: "1 to 1000000000" => "Model window: the compaction threshold derives from it, and the border shows the context against it.",
     max_tokens: "1 to 4294967295" => "Reply cap, smaller than the window; required for Claude.",
     cost: "rates record" => "Nonnegative USD per million tokens, for displayed estimates only.",
     media: "[MIME...]" => "Supported media types, without repeats.",

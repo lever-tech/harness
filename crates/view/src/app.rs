@@ -122,7 +122,8 @@ pub struct Origin {
     /// What the program calls itself, with its version: shown with its
     /// mark where a session has not begun. Empty, neither is.
     pub program: String,
-    /// What the border of the draft says of the session, in this order.
+    /// What the border of the draft says of the session at its right, in
+    /// this order.
     pub border: Vec<Part>,
     /// The time, in milliseconds since 1970, at which the clock `handle`
     /// and `screen` are given read 0.

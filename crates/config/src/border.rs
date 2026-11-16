@@ -1,4 +1,5 @@
-//! The `border` of a file: what the draft's border says of the session.
+//! The `border` of a file: what the right of the draft's border says of
+//! the session. The left is fixed: the session, its cost and its context.
 use crate::tree::{Tree, scalar};
 use lh_core::error::Result;
 use lh_front::border::Part;
@@ -18,8 +19,14 @@ pub fn border(tree: &Tree) -> Result<Vec<Part>> {
         match part.filter(|part| !parts.contains(part)) {
             Some(part) => parts.push(part),
             None => {
-                let names: Vec<_> = Part::ALL.iter().map(|(_, name)| *name).collect();
-                let reason = format!("a part of the border is one of {}, once", names.join(", "));
+                let left = matches!(scalar(at.node), Some("cost" | "context"));
+                let reason = if left {
+                    "the cost and the context stand at the left of the border, always".into()
+                } else {
+                    let names: Vec<_> = Part::ALL.iter().map(|(_, name)| *name).collect();
+
+                    format!("a part of the border is one of {}, once", names.join(", "))
+                };
 
                 return Err(tree.fail(at, "InvalidConfig", &reason));
             }

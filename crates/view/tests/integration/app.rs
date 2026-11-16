@@ -193,6 +193,30 @@ fn ask(app: &mut App, call: &str) -> Vec<Intent> {
     intents
 }
 
+/// The session is in `phase`, at `call` if any.
+fn status(app: &mut App, phase: Phase, call: Option<&str>) {
+    let status = Status {
+        run: 1,
+        phase,
+        phase_elapsed_ms: 0,
+        turn_started_unix_ms: 0,
+        turn_elapsed_ms: 0,
+        attempt: 1,
+        retry: None,
+        call: call.map(str::to_owned),
+    };
+
+    app.handle(event(Event::Status(Some(status))), 0);
+}
+
+/// The owner asks whether `command` may run.
+fn ask_to_run(app: &mut App, command: &str) {
+    let [_, asked] = asking("c1");
+
+    status(app, Phase::Approval, Some(command));
+    app.handle(asked, 0);
+}
+
 #[test]
 fn it_opens_by_watching_and_following_once() {
     let mut app = app();
@@ -697,6 +721,9 @@ mod along;
 
 /// A screen of few rows and columns keeps whole what must be read.
 mod tiny;
+
+/// The border says the tree's cost and how full the context is.
+mod cost;
 
 /// The prompts of every session, recalled in a draft.
 mod recalling;

@@ -282,6 +282,7 @@ fn every_message_down_reads_back_as_it_was() {
         model: "m".into(),
         turns: 2,
         usage: UsageTotal::default(),
+        context_tokens: Some(200_000),
         active_ms: 5,
         phase: None,
         call: None,

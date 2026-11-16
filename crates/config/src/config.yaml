@@ -62,8 +62,10 @@ profiles:
 # fields once, anchor a map and take its fields with `<<`:
 #   base: &base {rules: [instructions.md], policy: {shell: {'rm .*': ask}}}
 #   profiles: {claude: {<<: *base, model: models/claude}}
-# What the border of the draft says of the session, at its right. A part with
-# nothing to say is left out; `lh config help` lists them all.
+# What the border of the draft says of the session, at its right; at its left
+# it always names the session with what it and its agents have cost and how
+# full the model's context is. A part with nothing to say is left out;
+# `lh config help` lists them all.
 border: [profile, effort]
 # How the terminal client looks: a look per role. A look is a color, or
 # {fg, bg, bold, dim, italic, underline, reverse}; a color is `default`, a
