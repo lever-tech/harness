@@ -418,26 +418,39 @@ theme:
 
 ## Border
 
-`border` lists what the border of the draft says of the session, at its
-right, in the order written. A part with nothing to say is left out, and
-where the columns run short the last parts are: the order is also what
-matters most to you.
+The border of the draft has two ends. At its left it always says the session,
+then what the session and every agent beneath it has cost, then how much of
+the model's window the provider last counted as used:
+
+```text
+─ root · $1.50 · 124k/1M ───── claude · max ─
+```
+
+The cost is said once any response has a price, and it is the known sum,
+plainly, with no mark for what a failed call or an unpriced response may have
+spent besides. The context is said once the provider has counted one, against
+the model's `context_tokens` where the profile states a window (`41k` alone
+where it does not).
+
+`border` lists what the border says of the session at its right, in the order
+written. A part with nothing to say is left out, and where the columns run
+short the last parts are: the order is also what matters most to you.
 
 ```yaml
-border: [profile, model, effort, context, cache, cost]
+border: [profile, model, effort, cache]
 ```
 
 - `zoom`: how the history is shown, when not the usual way.
 - `profile`, `model`, `effort`: what the session runs on; the effort only
   when you or the profile chose one.
-- `context`: how many tokens the provider last counted for the context.
 - `cache`: for how long the provider still has it, or that it has let go
   and what the next request costs for it; see `cache_ttl` under Cost.
-- `cost`: what the session has cost.
 
 A file with no `border` says the profile and the effort it chose, since the
-model is what the profile names; `border: []` says nothing. Like `theme`, the
-client reads it from its own file when it starts.
+model is what the profile names; `border: []` says nothing at its right. Like
+`theme`, the client reads it from its own file when it starts. Where the
+columns run short, the right's parts are kept before the left's cost and
+context.
 
 ## Checking a file
 

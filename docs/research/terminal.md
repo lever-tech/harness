@@ -71,8 +71,9 @@ This records the choices behind its keys, layout, attention and appearance.
   of omitted rows. A long approval is not replaced by its short status label;
   history and zoom remain available to inspect it.
 - The border spends space on the consequence of the next action before
-  ordinary session metadata. Normal metadata drops whole trailing parts;
-  an identity cut to too few letters gives way to the rule.
+  ordinary session metadata, and that before what the session spent, how
+  full its context is and its counts. Parts drop whole, on either side; an
+  identity cut to too few letters gives way to the rule.
 - Branding stands at the top of the screen, fits whole or gives way to useful
   text, and occupies only an empty session (`crates/view/src/app/start.rs`).
 - Agent standing is the history's last block, not another permanent panel.
@@ -97,9 +98,10 @@ This records the choices behind its keys, layout, attention and appearance.
 ## Why a list of status parts, not a format language?
 
 - The owner limits the formatting idea: "only status line clicked with me".
-  The implementation narrows it further to ordered border parts. Optional
-  fields make separators the hard part of a format language; a list avoids
-  that language entirely (`crates/view/src/app/border.rs`).
+  The implementation narrows it further to ordered border parts, which
+  stand at the right of the border; its left is fixed. Optional fields make
+  separators the hard part of a format language; a list avoids that language
+  entirely (`crates/view/src/app/border.rs`).
 - Cache warmth is an estimate from the last request and configured lifetime,
   not a provider query. Its purpose is to expose the choice before paying:
   continue, compact with a cheaper summarizer, or start anew. A cold-request

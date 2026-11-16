@@ -660,6 +660,7 @@ impl<H: Host> Registry<H> {
             model: glance.model,
             turns: glance.turns,
             usage: glance.usage,
+            context_tokens: report.context_tokens,
             active_ms: glance.active_ms,
             phase: report.phase,
             call: report.call,

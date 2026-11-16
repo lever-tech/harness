@@ -5,6 +5,25 @@ use lh_session::{fold::State, protocol::Glance, record::Record};
 use serde_json::json;
 
 #[test]
+fn the_models_window_is_the_one_the_profile_states() {
+    let mut config = auto();
+    let session = Session::new(config.clone());
+    assert_eq!(session.machine.model_window(), None);
+
+    // A reply's reservation makes the room a request must fit in smaller:
+    // the border still shows the whole window.
+    let mut log = opening();
+    let Record::Frame(frame) = &mut log[1] else {
+        unreachable!("the opening log holds a frame");
+    };
+    frame.max_tokens = Some(64_000);
+
+    config.context_tokens = Some(200_000);
+    let session = Session::resumed(config, log);
+    assert_eq!(session.machine.model_window(), Some(200_000));
+}
+
+#[test]
 fn refused_records_cannot_change_the_queue_or_usage() {
     let mut session = Session::new(auto());
     session.prompt("task");

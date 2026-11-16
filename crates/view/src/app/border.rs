@@ -1,39 +1,51 @@
-//! The draft's border: at its left where the person is, at its right what
-//! sending or the next key does, or else what the session runs on.
+//! The draft's border: at its left where the person is, then what the
+//! session has spent and how full its context is; at its right what sending
+//! or the next key does, or else what the session runs on.
 use super::App;
 use crate::{
     command::{Action, Focus, Way},
+    composer_paint::left_room,
     page::{self, Zoom},
 };
 use lh_core::usage::dollars;
-use lh_front::{
-    Line,
-    border::Part,
-    line::{Style, tokens},
-    width::columns,
-};
+use lh_front::{Line, border::Part, line::Style, width::columns};
 
 impl App {
-    /// What stands on the border. What the next key does comes before
-    /// where the person is, and that before what the session runs on:
-    /// each has the columns the one before it left, and says a part whole
-    /// or not at all.
+    /// What stands on the border, in the order the columns go: what the
+    /// next key does comes before where the person is, and that before what
+    /// the session runs on, the left's cost and context, and its counts.
+    /// Every piece of the left is said whole or not at all; the first
+    /// answer stands even cut, and an identity too long for the width keeps
+    /// its mark.
     pub(super) fn badges(&self, waiting: usize) -> (Line, Line) {
         let width = usize::from(self.width);
-        let left = self.place(waiting);
+        let identity = self.identity();
+        let right = self.right(&identity, width);
 
+        (
+            self.left(identity, waiting, left_room(width, &right)),
+            right,
+        )
+    }
+
+    /// What the border says at its right: the answers where there are any,
+    /// else the parts the file lists that fit after the identity.
+    fn right(&self, identity: &Line, width: usize) -> Line {
+        // The answers take the whole width: they are what the person is to
+        // do next, and the left keeps what their room holds whole.
         if let Some(does) = self.does() {
             // The first part is said even where it has to be cut.
             let parts = fitting(&does, width).max(1);
 
-            return (left, badge(Style::Ask, &does[..parts]));
+            return badge(Style::Ask, &does[..parts]);
         }
 
+        // What the session runs on is fitted after where the person is, so
+        // one rule always stands between the two.
+        let room = width.saturating_sub(columns(&identity.text()) + 1);
         let runs = self.runs();
-        let room = width.saturating_sub(columns(&left.text()));
-        let parts = fitting(&runs, room);
 
-        (left, badge(Style::Muted, &runs[..parts]))
+        badge(Style::Muted, &runs[..fitting(&runs, room)])
     }
 
     /// What the next key or sending the draft does, where that is not
@@ -70,9 +82,9 @@ impl App {
         (files > 0).then(|| vec![format!("sends {} along", page::count(files, "file"))])
     }
 
-    /// What the border says of the session, each part the file lists that
-    /// has something to say. As a file that says nothing has it: what the
-    /// session runs on, which is its profile, naming the model.
+    /// What the border says of the session at its right, each part the file
+    /// lists that has something to say. As a file that says nothing has it:
+    /// what the session runs on, which is its profile, naming the model.
     fn runs(&self) -> Vec<String> {
         let glance = &self.view.mirror.glance;
 
@@ -83,15 +95,7 @@ impl App {
 
             Part::Effort => glance.effort.map(|effort| effort.label().to_owned()),
 
-            Part::Context => {
-                let usage = glance.measured?;
-                let counted = usage.prompt_tokens.saturating_add(usage.completion_tokens);
-
-                Some(tokens(counted))
-            }
-
             Part::Cache => self.cache(),
-            Part::Cost => glance.usage.cost(),
         };
 
         self.origin.border.iter().filter_map(says).collect()

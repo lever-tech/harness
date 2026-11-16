@@ -1,4 +1,5 @@
-//! A file's `border` lists what the draft's border says, in its order.
+//! A file's `border` lists what the draft's border says at its right, in
+//! its order.
 use super::{closed::files, *};
 use crate::border::border;
 use lh_front::border::Part;
@@ -16,8 +17,8 @@ fn a_file_lists_the_parts_of_the_border_in_its_order() {
     );
     assert_eq!(read("border: []\n").unwrap(), []);
 
-    let listed = read("border: [cost, model, cache]\n").unwrap();
-    assert_eq!(listed, [Part::Cost, Part::Model, Part::Cache]);
+    let listed = read("border: [model, cache, zoom]\n").unwrap();
+    assert_eq!(listed, [Part::Model, Part::Cache, Part::Zoom]);
 
     // The default file names the profile and its effort too.
     let tree = files(&[("/home/config.yaml", DEFAULT)]).unwrap();
@@ -32,7 +33,20 @@ fn a_part_is_one_of_those_there_are_and_listed_once() {
 
         assert_eq!(error.name(), "InvalidConfig", "{body}");
         assert!(
-            report.contains("one of zoom, profile, model, effort, context, cache, cost, once"),
+            report.contains("one of zoom, profile, model, effort, cache, once"),
+            "{report}"
+        );
+    }
+
+    // The cost and the context stand at the left: naming them says where
+    // they are instead of listing what the right takes.
+    for body in ["border: [cost]\n", "border: [model, context]\n"] {
+        let error = read(body).unwrap_err();
+        let report = error.report(false);
+
+        assert_eq!(error.name(), "InvalidConfig", "{body}");
+        assert!(
+            report.contains("stand at the left of the border, always"),
             "{report}"
         );
     }

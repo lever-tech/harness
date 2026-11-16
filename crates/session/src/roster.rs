@@ -46,6 +46,10 @@ pub struct Brief {
     pub model: String,
     pub turns: u64,
     pub usage: UsageTotal,
+    /// The model's window, where its profile states it: what the context is
+    /// shown against.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u64>,
     /// When it last took a prompt, or began or ended a turn.
     pub active_ms: u64,
     /// The running turn's phase.
@@ -184,6 +188,7 @@ mod tests {
             model: "m".into(),
             turns: 1,
             usage: UsageTotal::default(),
+            context_tokens: None,
             active_ms,
             phase: None,
             call: None,
