@@ -5,7 +5,7 @@ use super::sessions::{brief, known};
 use super::*;
 use crate::common::{call, started};
 use lh_core::{model::CacheTtl, usage::UsageTotal};
-use lh_front::{border::Part, keys::MouseKind};
+use lh_front::{border::Part, keys::MouseKind, width::columns};
 use serde_json::json;
 
 /// The screen at `width` by `height`, a row an entry, without what trails.
@@ -133,24 +133,26 @@ fn the_mark_stands_beside_how_to_begin_only_where_all_of_it_shows() {
     app.open();
     app.handle(event(head), 0);
 
-    // Three rows of it, attached to the top, also where there is less to
-    // say.
+    // One clear row above it, and two cells at each side, also where
+    // there is less to say.
     let screen = rows(&mut app, 80, 18);
 
     assert_eq!(
-        screen[0..3],
+        screen[0..4],
         [
-            "    ▄█    ▄█  lever harness v1",
-            "  ▄███  ▄███  enter sends · ctrl+p every command · esc ? every key",
-            "▄█████▄█████",
+            "",
+            "      ▄█    ▄█  lever harness v1",
+            "    ▄███  ▄███  enter sends · ctrl+p every command · esc ? every key",
+            "  ▄█████▄█████",
         ]
     );
+    assert!(screen[0..4].iter().all(|line| columns(line) <= 78));
     // The draft stays at the bottom, with its border one row above it.
     assert!(screen[16].starts_with('─'), "{screen:#?}");
 
     // Too few rows for it whole, or columns for the lines beside it: the
     // lines alone, as wide as the screen.
-    for (width, height) in [(80, 8), (53, 18)] {
+    for (width, height) in [(80, 8), (80, 9), (53, 18)] {
         let screen = rows(&mut app, width, height).join("\n");
 
         assert!(!screen.contains('▄'), "{screen}");
@@ -482,8 +484,8 @@ fn the_mark_at_the_top_is_no_row_of_the_history() {
     app.handle(
         Occurrence::Mouse {
             kind: MouseKind::Press,
-            column: 0,
-            row: 0,
+            column: 2,
+            row: 1,
         },
         0,
     );

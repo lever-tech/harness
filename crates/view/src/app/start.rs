@@ -23,6 +23,10 @@ const MARK: [&str; 3] = ["    ▄█    ▄█", "  ▄███  ▄███",
 const MARK_WIDTH: usize = 14;
 /// The fewest cells the lines beside the mark are left.
 const BESIDE: usize = 40;
+/// The blank cells around the mark and its lines: one row above, two at
+/// each side.
+const PAD_TOP: usize = 1;
+const PAD_X: usize = 2;
 
 impl App {
     pub(super) fn start(&self, width: usize) -> Option<Fact> {
@@ -98,7 +102,8 @@ impl App {
 
             lines.flat_map(|line| line.wrap(width)).collect()
         };
-        let lines = match self.marked(wrapped(width.saturating_sub(MARK_WIDTH)), width) {
+        let inner = width.saturating_sub(PAD_X * 2);
+        let lines = match self.marked(wrapped(inner.saturating_sub(MARK_WIDTH)), inner) {
             Some(lines) => lines,
             None => wrapped(width),
         };
@@ -114,7 +119,7 @@ impl App {
         let rows = (lines.len() + 1).max(MARK.len());
 
         // An aside has a third of the screen's rows.
-        let fits = width >= MARK_WIDTH + BESIDE && rows <= usize::from(self.height) / 3;
+        let fits = width >= MARK_WIDTH + BESIDE && rows + PAD_TOP <= usize::from(self.height) / 3;
 
         if program.is_empty() || !fits {
             return None;
@@ -124,11 +129,16 @@ impl App {
         let mut lines: Vec<Line> = std::iter::once(name).chain(lines).collect();
         lines.resize_with(rows, || Line(Vec::new()));
 
+        let pad = " ".repeat(PAD_X);
         for (row, line) in lines.iter_mut().enumerate() {
             let mark = MARK.get(row).copied().unwrap_or_default();
-            let mark = format!("{mark:<MARK_WIDTH$}");
+            let mark = format!("{pad}{mark:<MARK_WIDTH$}");
 
             line.0.insert(0, (Style::Text, mark));
+        }
+
+        for _ in 0..PAD_TOP {
+            lines.insert(0, Line(Vec::new()));
         }
 
         Some(lines)
