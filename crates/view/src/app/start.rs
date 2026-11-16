@@ -62,21 +62,19 @@ impl App {
             ));
         }
 
-        // What the conversation will be told it has, and what the person
-        // turned off of it.
+        // What the conversation will be told its MCP servers are, and what
+        // the person turned off of them.
         let glance = &mirror.glance;
-        let labels = [("mcp", "mcp servers"), ("agent", "agent profiles")];
+        let held = glance
+            .held
+            .get("mcp")
+            .map(Vec::as_slice)
+            .unwrap_or_default();
 
-        for (tool, label) in labels {
-            let held = glance.held.get(tool).map(Vec::as_slice).unwrap_or_default();
+        if !held.is_empty() {
             let is_off =
-                |name: &&String| glance.off.get(tool).is_some_and(|off| off.contains(*name));
+                |name: &&String| glance.off.get("mcp").is_some_and(|off| off.contains(*name));
             let (off, on): (Vec<_>, Vec<_>) = held.iter().partition(is_off);
-
-            if held.is_empty() {
-                continue;
-            }
-
             let names = |names: Vec<&String>| match names.as_slice() {
                 [] => "none".to_owned(),
                 names => names
@@ -85,7 +83,7 @@ impl App {
                     .collect::<Vec<_>>()
                     .join(", "),
             };
-            let mut has = format!("{label}: {}", names(on));
+            let mut has = format!("mcp servers: {}", names(on));
 
             if !off.is_empty() {
                 has += &format!(" · off: {}", names(off));

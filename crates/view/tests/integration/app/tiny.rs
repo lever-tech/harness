@@ -193,6 +193,36 @@ fn a_session_nothing_happened_in_says_how_to_begin() {
 }
 
 #[test]
+fn a_session_nothing_happened_in_says_the_servers_it_holds_and_not_the_profiles_an_agent_may_start()
+{
+    let mut app = app();
+    let names = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+    let glance = Glance {
+        profile: "p".into(),
+        model: "m".into(),
+        held: [
+            ("mcp".to_owned(), names(&["github"])),
+            ("agent".to_owned(), names(&["lead"])),
+        ]
+        .into(),
+        ..Glance::default()
+    };
+    let head = Event::Head {
+        next: 0,
+        glance: Box::new(glance),
+        status: None,
+    };
+
+    app.open();
+    app.handle(event(head), 0);
+
+    let screen = rows(&mut app, 60, 12).join("\n");
+
+    assert!(screen.contains("mcp servers: github"), "{screen}");
+    assert!(!screen.contains("lead"), "{screen}");
+}
+
+#[test]
 fn feedback_wraps_and_comes_before_the_status() {
     let mut app = following();
     let error = "cannot do that here, it is too far".into();
