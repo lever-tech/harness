@@ -106,7 +106,6 @@ impl Default for Theme {
             ..plain
         };
 
-        theme.set(Style::Prompt, bold);
         theme.set(Style::Muted, Look::fg(8));
         theme.set(Style::Chrome, Look::fg(8));
         theme.set(Style::Heading, bold);
@@ -228,6 +227,16 @@ mod tests {
         ] {
             assert_eq!(Color::parse(text), None, "{text}");
         }
+    }
+
+    #[test]
+    fn a_prompt_is_plain_in_the_theme_a_file_with_none_wears() {
+        let theme = Theme::default();
+
+        assert_eq!(theme.stated(Style::Prompt), Look::default());
+        assert!(theme.stated(Style::Heading).bold);
+        assert!(theme.stated(Style::Strong).bold);
+        assert!(theme.stated(Style::Ask).bold);
     }
 
     #[test]

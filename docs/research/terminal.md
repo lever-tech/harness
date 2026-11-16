@@ -61,18 +61,20 @@ This records the choices behind its keys, layout, attention and appearance.
 ## What survives when the grid shrinks?
 
 - The owner requires tiny grids to stay "easy to parse by eye" [D-54].
-- History gets the remaining space after the draft and live facts. The draft
-  grows to a third of the screen; essential facts can take half, while
-  optional facts stay within a third. Approvals outrank feedback, faults and
-  asides when allocating those rows (`crates/view/src/page/lines/live.rs`).
+- History gets the remaining space after the draft, live facts and the start
+  block. The start block stands at the top of the screen, in what the facts
+  leave of a third. The draft grows to a third of the screen; essential facts
+  can take half, while optional facts stay within a third. Approvals outrank
+  feedback, faults and asides when allocating those rows
+  (`crates/view/src/page/lines/live.rs`).
 - Truncated essential facts end with an ellipsis and, when it fits, a count
   of omitted rows. A long approval is not replaced by its short status label;
   history and zoom remain available to inspect it.
 - The border spends space on the consequence of the next action before
   ordinary session metadata. Normal metadata drops whole trailing parts;
   an identity cut to too few letters gives way to the rule.
-- Branding fits whole or gives way to useful text, and occupies only an
-  empty session (`crates/view/src/app/start.rs`).
+- Branding stands at the top of the screen, fits whole or gives way to useful
+  text, and occupies only an empty session (`crates/view/src/app/start.rs`).
 - Agent standing is the history's last block, not another permanent panel.
   The border carries counts. Stable fold identity and bottom-follow preserve
   the reading position when a branch opens (`crates/view/src/outline.rs`).
