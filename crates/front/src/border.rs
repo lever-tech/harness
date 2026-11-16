@@ -42,9 +42,9 @@ impl Part {
         Self::ALL.iter().map(|(part, _)| *part).collect()
     }
 
-    /// The parts of a file that says nothing: the profile alone, since the
-    /// model is what it names.
+    /// The parts of a file that says nothing: the profile and its effort,
+    /// since the model is what the profile names.
     pub fn unsaid() -> Vec<Self> {
-        vec![Self::Profile]
+        vec![Self::Profile, Self::Effort]
     }
 }

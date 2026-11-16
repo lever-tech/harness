@@ -1,8 +1,9 @@
 //! A session nothing happened in yet says how to begin: what sends, where
 //! every command and every key is, and what its commands run through. It is
-//! an aside: the first thing that happens takes its place, and on a small
-//! screen whatever must be read does. Where there is room for it whole, the
-//! program's mark stands beside it, with its name: the one place it shows.
+//! an aside at the top of the screen: the first thing that happens takes its
+//! place, and on a small screen whatever must be read does. Where there is
+//! room for it whole, the program's mark stands beside it, with its name:
+//! the one place it shows.
 use super::App;
 use crate::{
     command::{Action, Focus},

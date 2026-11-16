@@ -5,7 +5,7 @@ use crate::{
     command::{Action, Focus, Way},
     page::{self, Zoom},
 };
-use lh_core::{model::Effort, usage::dollars};
+use lh_core::usage::dollars;
 use lh_front::{
     Line,
     border::Part,
@@ -81,11 +81,7 @@ impl App {
             Part::Profile => (!glance.profile.is_empty()).then(|| glance.profile.clone()),
             Part::Model => (!glance.model.is_empty()).then(|| glance.model.clone()),
 
-            Part::Effort => {
-                let chosen = glance.effort.filter(|effort| *effort != Effort::Default);
-
-                chosen.map(|effort| effort.label().to_owned())
-            }
+            Part::Effort => glance.effort.map(|effort| effort.label().to_owned()),
 
             Part::Context => {
                 let usage = glance.measured?;

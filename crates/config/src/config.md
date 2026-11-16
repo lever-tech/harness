@@ -435,9 +435,9 @@ border: [profile, model, effort, context, cache, cost]
   and what the next request costs for it; see `cache_ttl` under Cost.
 - `cost`: what the session has cost.
 
-A file with no `border` says only the profile, since the model is what it
-names; `border: []` says nothing. Like `theme`, the client reads it from its
-own file when it starts.
+A file with no `border` says the profile and the effort it chose, since the
+model is what the profile names; `border: []` says nothing. Like `theme`, the
+client reads it from its own file when it starts.
 
 ## Checking a file
 

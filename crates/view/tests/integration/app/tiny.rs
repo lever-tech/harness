@@ -1,9 +1,11 @@
 //! Few rows and columns: what must be read is whole while it can be, what
 //! is cut says so, and the border says a part whole or not at all.
+use super::navigation::selected;
+use super::sessions::{brief, known};
 use super::*;
 use crate::common::{call, started};
 use lh_core::{model::CacheTtl, usage::UsageTotal};
-use lh_front::border::Part;
+use lh_front::{border::Part, keys::MouseKind};
 use serde_json::json;
 
 /// The screen at `width` by `height`, a row an entry, without what trails.
@@ -131,15 +133,20 @@ fn the_mark_stands_beside_how_to_begin_only_where_all_of_it_shows() {
     app.open();
     app.handle(event(head), 0);
 
-    // Three rows of it, also where there is less to say.
+    // Three rows of it, attached to the top, also where there is less to
+    // say.
+    let screen = rows(&mut app, 80, 18);
+
     assert_eq!(
-        rows(&mut app, 80, 18)[13..16],
+        screen[0..3],
         [
             "    ▄█    ▄█  lever harness v1",
             "  ▄███  ▄███  enter sends · ctrl+p every command · esc ? every key",
             "▄█████▄█████",
         ]
     );
+    // The draft stays at the bottom, with its border one row above it.
+    assert!(screen[16].starts_with('─'), "{screen:#?}");
 
     // Too few rows for it whole, or columns for the lines beside it: the
     // lines alone, as wide as the screen.
@@ -173,17 +180,20 @@ fn a_session_nothing_happened_in_says_how_to_begin() {
     app.open();
     app.handle(event(head), 0);
 
+    let screen = rows(&mut app, 60, 8);
+
     assert_eq!(
-        rows(&mut app, 60, 8)[4..6],
+        screen[0..2],
         [
             "enter sends · ctrl+p every command · esc ? every key",
             "shell runs commands as `sh -c`",
         ]
     );
+    assert!(screen[6].starts_with('─'), "{screen:#?}");
 
-    // Few rows: an aside has a third of them.
+    // Few rows: an aside has a third of them, at the top.
     assert_eq!(
-        rows(&mut app, 20, 6)[2..4],
+        rows(&mut app, 20, 6)[0..2],
         ["enter sends · ctrl+p", "every command · esc…"]
     );
 
@@ -399,4 +409,123 @@ fn a_question_leaves_the_ways_out_and_up_open() {
         session: "root".into(),
     });
     assert_eq!(press(&mut app, control('c')), [stop]);
+}
+
+#[test]
+fn the_default_border_says_the_effort_the_profile_chose() {
+    let origin = Origin {
+        border: Part::unsaid(),
+        ..origin()
+    };
+    let mut app = App::new("root".into(), ME.into(), origin, Env::default(), 50, 6).unwrap();
+    let head = |effort| {
+        let glance = Glance {
+            profile: "fake".into(),
+            model: "m".into(),
+            effort,
+            ..Glance::default()
+        };
+
+        event(Event::Head {
+            next: 0,
+            glance: Box::new(glance),
+            status: None,
+        })
+    };
+
+    app.open();
+    app.handle(head(Some(Effort::Max)), 0);
+
+    let border = rows(&mut app, 50, 6)[4].clone();
+    assert!(border.contains("fake · max"), "{border}");
+
+    // No effort was chosen: the border says no more than the profile.
+    app.handle(head(None), 0);
+
+    let border = rows(&mut app, 50, 6)[4].clone();
+    assert!(border.contains("fake"), "{border}");
+    assert!(!border.contains("fake ·"), "{border}");
+}
+
+#[test]
+fn the_mark_at_the_top_is_no_row_of_the_history() {
+    let origin = Origin {
+        program: "lever harness v1".into(),
+        ..origin()
+    };
+    let mut app = App::new("root".into(), ME.into(), origin, Env::default(), 80, 18).unwrap();
+    let glance = Glance {
+        model: "m".into(),
+        ..Glance::default()
+    };
+
+    app.open();
+    app.handle(
+        event(Event::Head {
+            next: 0,
+            glance: Box::new(glance),
+            status: None,
+        }),
+        0,
+    );
+    known(&mut app, vec![brief("root/child", 3)], 0);
+
+    let screen = rows(&mut app, 80, 18);
+    let agents = screen
+        .iter()
+        .position(|line| line.contains("agents:"))
+        .unwrap();
+
+    assert!(agents >= 3, "{screen:#?}");
+
+    // A press on the mark is no press on the block below it.
+    app.handle(
+        Occurrence::Mouse {
+            kind: MouseKind::Press,
+            column: 0,
+            row: 0,
+        },
+        0,
+    );
+    assert_eq!(app.focus(), Focus::Composer);
+    assert!(selected(&mut app).is_empty());
+
+    // The block below the mark takes the press.
+    app.handle(
+        Occurrence::Mouse {
+            kind: MouseKind::Press,
+            column: 0,
+            row: agents as u16,
+        },
+        0,
+    );
+    assert!(
+        selected(&mut app).join("").contains("agents:"),
+        "{screen:#?}"
+    );
+}
+
+#[test]
+fn the_caret_stays_at_the_bottom_under_the_mark() {
+    let origin = Origin {
+        program: "lever harness v1".into(),
+        ..origin()
+    };
+    let mut app = App::new("root".into(), ME.into(), origin, Env::default(), 80, 18).unwrap();
+    let glance = Glance {
+        model: "m".into(),
+        ..Glance::default()
+    };
+
+    app.open();
+    app.handle(
+        event(Event::Head {
+            next: 0,
+            glance: Box::new(glance),
+            status: None,
+        }),
+        0,
+    );
+
+    assert_eq!(app.screen(0).caret, Some((17, 0)));
 }

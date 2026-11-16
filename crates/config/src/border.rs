@@ -3,8 +3,8 @@ use crate::tree::{Tree, scalar};
 use lh_core::error::Result;
 use lh_front::border::Part;
 
-/// The parts the file lists under `border`, in its order: the profile
-/// where it says nothing, and none where the list is empty.
+/// The parts the file lists under `border`, in its order: the profile and
+/// its effort where it says nothing, and none where the list is empty.
 pub fn border(tree: &Tree) -> Result<Vec<Part>> {
     let Some(found) = tree.find("border")? else {
         return Ok(Part::unsaid());

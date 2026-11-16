@@ -168,6 +168,8 @@ pub struct App {
     focused: bool,
     /// The draft border's row on the last screen.
     border: usize,
+    /// The rows the session's start took at the top of the last screen.
+    start_rows: usize,
     /// The left badge's visible display columns on the last screen.
     badge: usize,
     /// The end of a turn that is in sight, and since when.
@@ -228,6 +230,7 @@ impl App {
             creating: None,
             focused: true,
             border: 0,
+            start_rows: 0,
             badge: 0,
             regarded: None,
             notice: None,
@@ -411,7 +414,6 @@ impl App {
 
         // What is always in sight, between the history and the draft.
         let mut facts = Live::new(&self.view.mirror, self.view.status_ms).facts(now_ms, width);
-        facts.extend(self.start(width));
         if let Some(notice) = self.notice.as_ref().or(self.lost.as_ref()) {
             let lines = Line::new(Style::Notice, notice).wrap(width);
 
@@ -423,20 +425,31 @@ impl App {
         let above = height.saturating_sub(draft.lines.len());
         let facts = live::fit(facts, width, above.min(height / 2), height / 3);
 
-        let history = height.saturating_sub(facts.len() + draft.lines.len());
+        // The start of a session stands at the top of the screen, in what
+        // the facts left of a third: branding gives way to what must be
+        // read.
+        let room = above.saturating_sub(facts.len()).min(height / 3);
+        let start = self
+            .start(width)
+            .map(|fact| live::fit(vec![fact], width, room, room))
+            .unwrap_or_default();
+
+        let history = height.saturating_sub(start.len() + facts.len() + draft.lines.len());
         self.view.rows = history;
         self.lay();
 
-        self.border = history + facts.len();
+        self.start_rows = start.len();
+        self.border = start.len() + history + facts.len();
         self.badge = draft.badge;
 
-        let above = u16::try_from(history + facts.len()).unwrap_or(u16::MAX);
+        let above = u16::try_from(self.border).unwrap_or(u16::MAX);
         let caret = draft
             .cursor
             .filter(|_| self.focus() == Focus::Composer)
             .map(|(row, column)| (row.saturating_add(above), column));
 
-        let mut lines = paint::paint(&self.view.outline, history);
+        let mut lines = start;
+        lines.extend(paint::paint(&self.view.outline, history));
         lines.extend(facts);
         lines.extend(draft.lines);
         lines.truncate(height);
