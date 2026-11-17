@@ -43,14 +43,17 @@ fn user_and_answer() {
     assert!(
         prompt
             .iter()
-            .flat_map(|line| &line.0)
+            .flat_map(|line| &line.spans)
             .all(|(style, _)| *style == Style::Prompt)
     );
+    // What a person wrote stands on the ground of their messages.
+    assert!(prompt.iter().all(|line| line.paper == Some(Style::Paper)));
 
     let answer = lines.head(&node(2, Part::Text), 40);
+    assert!(answer.iter().all(|line| line.paper.is_none()));
     assert_eq!(words(answer.clone()), ["bold and code", "", "- item"]);
-    assert!(answer[0].0.contains(&(Style::Strong, "bold".into())));
-    assert!(answer[0].0.contains(&(Style::Code, "code".into())));
+    assert!(answer[0].spans.contains(&(Style::Strong, "bold".into())));
+    assert!(answer[0].spans.contains(&(Style::Code, "code".into())));
 }
 
 /// What lh told the model stands where it was said, and is nobody's prompt.
@@ -69,7 +72,7 @@ fn a_note_is_read_as_said_and_is_no_prompt() {
     assert_eq!(words(said.clone()), ["[the session's shell changed]"]);
     assert!(
         said.iter()
-            .flat_map(|line| &line.0)
+            .flat_map(|line| &line.spans)
             .all(|(style, _)| *style == Style::Muted)
     );
     assert_eq!(lines.kind(&key), "note");
@@ -92,7 +95,7 @@ fn thought() {
     assert_eq!(words(body.clone()), ["consider", "carefully"]);
     assert!(
         body.iter()
-            .flat_map(|line| &line.0)
+            .flat_map(|line| &line.spans)
             .all(|(style, _)| *style == Style::Muted)
     );
 }
@@ -129,7 +132,7 @@ fn shell() {
         let lines = Lines::new(&named, &env);
         let head = lines.head(&key, 24);
 
-        assert_eq!(head[0].0[0], (Style::Muted, "db ".to_owned()));
+        assert_eq!(head[0].spans[0], (Style::Muted, "db ".to_owned()));
         assert_eq!(words(head), [said]);
         assert!(!lines.source(&key).starts_with("db"));
     }
@@ -551,10 +554,10 @@ fn session_screen() {
             "",
         ]
     );
-    assert_eq!(screen[5].0.last().unwrap().0, Style::Strong);
-    assert_eq!(screen[7].0[0], (Style::Chrome, "▾ ".into()));
+    assert_eq!(screen[5].spans.last().unwrap().0, Style::Strong);
+    assert_eq!(screen[7].spans[0], (Style::Chrome, "▾ ".into()));
     assert!(screen[7..10].iter().all(|line| {
-        line.0
+        line.spans
             .iter()
             .skip(1)
             .all(|(style, _)| *style == Style::Selection)

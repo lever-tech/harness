@@ -9,7 +9,7 @@ pub(super) fn selected(app: &mut App) -> Vec<String> {
         .into_iter()
         .filter_map(|line| {
             let text: String = line
-                .0
+                .spans
                 .into_iter()
                 .filter(|(style, _)| *style == Style::Selection)
                 .map(|(_, text)| text)

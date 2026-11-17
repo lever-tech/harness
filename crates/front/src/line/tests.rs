@@ -27,7 +27,10 @@ fn a_tree_items_wrapped_rows_keep_the_stem_under_its_text() {
     let rows = |line: Line| line.wrap(10).iter().map(Line::text).collect::<Vec<_>>();
     assert_eq!(rows(item(" ├ ")), [" ├ $ aaa", " │   bbb", " │   ccc"]);
     assert_eq!(rows(item(" └ ")), [" └ $ aaa", "     bbb", "     ccc"]);
-    assert_eq!(item(" ├ ").wrap(10)[1].0[0], (Style::Muted, " │   ".into()));
+    assert_eq!(
+        item(" ├ ").wrap(10)[1].spans[0],
+        (Style::Muted, " │   ".into())
+    );
     let narrow: Vec<_> = item(" ├ ").wrap(5).iter().map(Line::text).collect();
     assert!(
         narrow.iter().all(|row| !row.starts_with(" │   ")),
@@ -284,11 +287,11 @@ fn wrapping_keeps_every_style_and_breaks_between_words() {
         .and(Style::Strong, " done".into());
     let rows = line.wrap(8);
     assert_eq!(texts(&rows), ["$ ls -la", "file", "done"]);
-    assert_eq!(rows[0].0[0], (Style::Heading, "$ ".into()));
-    assert_eq!(rows[1].0, [(Style::Text, "file".into())]);
-    assert_eq!(rows[2].0, [(Style::Strong, "done".into())]);
+    assert_eq!(rows[0].spans[0], (Style::Heading, "$ ".into()));
+    assert_eq!(rows[1].spans, [(Style::Text, "file".into())]);
+    assert_eq!(rows[2].spans, [(Style::Strong, "done".into())]);
     assert_eq!(line.wrap(80), std::slice::from_ref(&line));
-    assert_eq!(Line(Vec::new()).wrap(10), [Line(Vec::new())]);
+    assert_eq!(Line::default().wrap(10), [Line::default()]);
     let wrapped = |style, text: &str, width| texts(&Line::raw(style, text.into()).wrap(width));
     assert_eq!(wrapped(Style::Text, "\u{17d8}a", 1), ["\u{17d8}", "a"]);
     let url = wrapped(Style::Text, "see https://example.com/a/b now", 10);
@@ -340,4 +343,15 @@ fn a_window_in_millions_keeps_one_decimal() {
     for (count, text) in cases {
         assert_eq!(token_window(count), text, "{count}");
     }
+}
+
+#[test]
+fn a_row_keeps_its_paper_through_wrap_and_clip() {
+    let line = Line::new(Style::Prompt, "a b c").on(Some(Style::Paper));
+    let rows = line.wrap(3);
+
+    assert!(rows.len() > 1);
+    assert!(rows.iter().all(|row| row.paper == Some(Style::Paper)));
+    assert_eq!(line.clip(2).paper, Some(Style::Paper));
+    assert_eq!(Line::new(Style::Text, "a").paper, None);
 }

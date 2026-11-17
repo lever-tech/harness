@@ -36,14 +36,15 @@ impl From<Look> for Ink {
 struct Row {
     text: String,
     inks: Vec<(usize, Ink)>,
+    /// The cells the row's spans leave over: its paper's background, or the
+    /// text's where it names none.
+    ground: Ink,
 }
 
 pub(crate) struct Frame {
     size: (u16, u16),
     rows: Vec<Row>,
     caret: Option<(u16, u16)>,
-    /// What a row is in where no span covers it.
-    ground: Ink,
 }
 
 impl Frame {
@@ -55,10 +56,15 @@ impl Frame {
     ) -> Result<Self> {
         let rows = (0..usize::from(size.1))
             .map(|index| {
-                let mut row = Row::default();
+                let line = lines.get(index);
+                let paper = line.and_then(|line| line.paper);
+                let mut row = Row {
+                    ground: theme.look(paper.unwrap_or(Style::Text)).into(),
+                    ..Row::default()
+                };
                 let mut left = (usize::from(size.0) * 16).min(16_384);
-                if let Some(line) = lines.get(index) {
-                    for (style, text) in &line.0 {
+                if let Some(line) = line {
+                    for (style, text) in &line.spans {
                         let prefix: String = text.chars().take(left).collect();
                         if prefix.len() < text.len() {
                             return Err(Error::new("TerminalLineLimit"));
@@ -67,7 +73,8 @@ impl Frame {
                         if prefix.is_empty() {
                             continue;
                         }
-                        row.inks.push((row.text.len(), theme.look(*style).into()));
+                        row.inks
+                            .push((row.text.len(), theme.ink(*style, paper).into()));
                         row.text.push_str(&safe(&prefix));
                     }
                 }
@@ -90,16 +97,12 @@ impl Frame {
             size,
             rows,
             caret: caret.filter(|&(row, column)| column < size.0 && row < size.1),
-            ground: Ink {
-                background: theme.look(Style::Text).bg.unwrap_or_default(),
-                ..Ink::default()
-            },
         })
     }
 
     /// An empty diff does not even toggle synchronized output or the cursor.
     pub(crate) fn diff(&self, old: Option<&Self>) -> Vec<u8> {
-        let old = old.filter(|old| old.size == self.size && old.ground == self.ground);
+        let old = old.filter(|old| old.size == self.size);
         let mut body = String::new();
         for (index, row) in self.rows.iter().enumerate() {
             if old.is_some_and(|old| old.rows[index] == *row) {
@@ -135,7 +138,7 @@ impl Frame {
             // cells, to the background set when it is sent. A row that fills
             // the width has nothing left to clear, and autowrap is off: the
             // cursor stands on its last cell, where EL would erase it.
-            paint(&mut body, self.ground);
+            paint(&mut body, row.ground);
             if used < usize::from(self.size.0) {
                 body.push_str("\x1b[K");
             }

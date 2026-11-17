@@ -154,7 +154,7 @@ fn fitting(parts: &[String], width: usize) -> usize {
 /// The parts as they stand on the border, and nothing for none.
 fn badge(style: Style, parts: &[String]) -> Line {
     if parts.is_empty() {
-        return Line(Vec::new());
+        return Line::default();
     }
 
     Line::new(style, &format!(" {} ", parts.join(" · "))).and(Style::Chrome, "─".into())

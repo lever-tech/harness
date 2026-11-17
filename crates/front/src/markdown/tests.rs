@@ -29,12 +29,12 @@ fn all_at(text: &str, width: usize) -> Vec<Line> {
                         format!("{}{marker}", "  ".repeat(usize::from(depth))),
                     );
                     line = line.and(Style::Text, " ".into());
-                    line.0.extend(row.line.0);
+                    line.spans.extend(row.line.spans);
                     line
                 }
                 RowKind::Quote => {
                     let mut line = Line::raw(Style::Muted, "  ".into());
-                    line.0.extend(row.line.0);
+                    line.spans.extend(row.line.spans);
                     line
                 }
                 _ => row.line,
@@ -55,7 +55,7 @@ fn texts(rows: &[Line]) -> Vec<String> {
 }
 
 fn spans(text: &str) -> Vec<(Style, String)> {
-    rendered(text).0
+    rendered(text).spans
 }
 
 fn owned(spans: &[(Style, &str)]) -> Vec<(Style, String)> {
@@ -209,7 +209,7 @@ fn link_ranges_count_literal_utf8_through_nesting_escapes_code_and_autolinks() {
         (S::Strong, "x"),
         (S::Link, " (v)"),
     ];
-    assert_eq!(line.0, owned(&expected));
+    assert_eq!(line.spans, owned(&expected));
     assert_eq!(line.text(), "é 中 x (u) * 😀 https://例.test *é 中 x (v)");
     let expected = [
         link(3, 8, "u"),
@@ -241,12 +241,12 @@ fn lawful_many_links_use_constant_time_length_accounting_and_literal_offsets() {
             assert_eq!(*got, link(start, start + label_bytes, href));
         }
         if raw == "[a](u)" {
-            assert_eq!(output.line.0.len(), 2 * LINKS);
-            for pair in output.line.0.as_chunks::<2>().0 {
+            assert_eq!(output.line.spans.len(), 2 * LINKS);
+            for pair in output.line.spans.as_chunks::<2>().0 {
                 assert_eq!(pair[..], owned(&[(S::Text, "a"), (S::Link, " (u)")]));
             }
         } else {
-            assert_eq!(output.line.0, [(Style::Link, "ab:u".repeat(LINKS))]);
+            assert_eq!(output.line.spans, [(Style::Link, "ab:u".repeat(LINKS))]);
         }
     }
 }
@@ -296,10 +296,10 @@ fn a_fence_left_open_ends_with_the_text_block() {
 fn bullets_and_quotes_keep_their_markers_and_indent() {
     let line = rendered("- one **two**");
     assert_eq!(line.text(), "- one two");
-    assert_eq!(line.0[0], (Style::Marker, "-".into()));
-    assert!(line.0.contains(&(Style::Strong, "two".into())));
-    assert_eq!(rendered("- `a`").0[2], (Style::Code, "a".into()));
-    let quote = rendered("> a").0;
+    assert_eq!(line.spans[0], (Style::Marker, "-".into()));
+    assert!(line.spans.contains(&(Style::Strong, "two".into())));
+    assert_eq!(rendered("- `a`").spans[2], (Style::Code, "a".into()));
+    let quote = rendered("> a").spans;
     assert!(quote.iter().all(|(style, _)| *style == Style::Muted));
     for (source, text) in [
         ("  - two", "  - two"),
@@ -373,7 +373,7 @@ fn a_table_consumes_the_delimiter_and_preserves_cells_and_header_styles() {
         assert!(
             cells
                 .iter()
-                .all(|c| c.line.0.iter().all(|(s, _)| *s == style))
+                .all(|c| c.line.spans.iter().all(|(s, _)| *s == style))
         );
     }
     let rows = blocks_of("| a | b |\n| c | d |");

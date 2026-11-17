@@ -16,7 +16,7 @@ impl Row {
     /// Begin a visual row at a whole source-cluster seam.
     fn new(start: usize) -> Self {
         Self {
-            line: Line(Vec::new()),
+            line: Line::default(),
             start,
             end: start,
             marks: Vec::new(),
@@ -25,7 +25,7 @@ impl Row {
 
     /// Keep the byte boundary and display column of the row's current gap.
     fn gap(&self) -> (usize, usize) {
-        (self.line.0.len(), self.marks.len())
+        (self.line.spans.len(), self.marks.len())
     }
 
     /// Drop the gap that moved with its following word, preserving source caret positions.
@@ -33,7 +33,7 @@ impl Row {
         if let Some(mark) = self.marks.get(marks) {
             self.end = mark.0;
         }
-        self.line.0.truncate(spans);
+        self.line.spans.truncate(spans);
         self.marks.truncate(marks);
     }
 
@@ -121,7 +121,7 @@ pub(super) fn rows(text: &str, width: usize) -> Vec<Row> {
         }
         row.marks.push((at, used, cells));
         row.end = index;
-        row.line.0.push((Style::Prompt, cell));
+        row.line.spans.push((Style::Prompt, cell));
         used += cells;
     }
     rows.push(row);
