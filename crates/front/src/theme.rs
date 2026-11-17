@@ -106,6 +106,17 @@ impl Default for Theme {
             ..plain
         };
 
+        // A person's message stands on its own ground: gray 236 of the 256,
+        // fixed so that a band shows on a terminal of any theme, with bright
+        // white on it so that the text reads on a light terminal too.
+        theme.set(
+            Style::Paper,
+            Look {
+                fg: Some(Color::Index(15)),
+                bg: Some(Color::Index(236)),
+                ..plain
+            },
+        );
         theme.set(Style::Muted, Look::fg(8));
         theme.set(Style::Chrome, Look::fg(8));
         theme.set(Style::Heading, bold);
@@ -171,11 +182,18 @@ impl Theme {
     /// The look `style` is drawn with: the colors it does not name are
     /// those of `text`.
     pub fn look(&self, style: Style) -> Look {
-        let (own, text) = (self.stated(style), self.stated(Style::Text));
+        self.ink(style, None)
+    }
+
+    /// The look `style` is drawn with on `paper`: the colors it does not
+    /// name are the paper's, and those of `text` beyond them.
+    pub fn ink(&self, style: Style, paper: Option<Style>) -> Look {
+        let own = self.stated(style);
+        let ground = paper.map_or_else(|| self.stated(Style::Text), |paper| self.look(paper));
 
         Look {
-            fg: own.fg.or(text.fg),
-            bg: own.bg.or(text.bg),
+            fg: own.fg.or(ground.fg),
+            bg: own.bg.or(ground.bg),
             ..own
         }
     }
@@ -237,6 +255,35 @@ mod tests {
         assert!(theme.stated(Style::Heading).bold);
         assert!(theme.stated(Style::Strong).bold);
         assert!(theme.stated(Style::Ask).bold);
+    }
+
+    #[test]
+    fn a_row_on_a_paper_takes_the_papers_colors() {
+        let theme = Theme::default();
+        let paper = theme.look(Style::Paper);
+
+        assert_eq!(
+            (paper.fg, paper.bg),
+            (Some(Color::Index(15)), Some(Color::Index(236)))
+        );
+
+        // A role that names no color is drawn in the paper's.
+        let prompt = theme.ink(Style::Prompt, Some(Style::Paper));
+        assert_eq!(
+            (prompt.fg, prompt.bg),
+            (Some(Color::Index(15)), Some(Color::Index(236)))
+        );
+
+        // One that names a color keeps it, on the paper's background.
+        let code = theme.ink(Style::Code, Some(Style::Paper));
+        assert_eq!(
+            (code.fg, code.bg),
+            (Some(Color::Index(6)), Some(Color::Index(236)))
+        );
+
+        // A row on no paper is drawn as before: over the colors of text.
+        let plain = theme.ink(Style::Prompt, None);
+        assert_eq!((plain.fg, plain.bg), (None, None));
     }
 
     #[test]

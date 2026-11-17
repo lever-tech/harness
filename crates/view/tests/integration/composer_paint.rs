@@ -31,9 +31,9 @@ fn snapshots_at_two_widths() {
     let narrow = paint(&editor.lay(12, 3), 12, 3, &left, &right);
     assert_eq!(words(&narrow), ["sessi…─14:32", "hello 世界", "next", ""]);
     assert_eq!(narrow.cursor, Some((2, 4)));
-    assert_eq!(narrow.lines[0].0[0], (Style::Ask, "sessi".into()));
+    assert_eq!(narrow.lines[0].spans[0], (Style::Ask, "sessi".into()));
     assert_eq!(
-        narrow.lines[0].0.last().unwrap(),
+        narrow.lines[0].spans.last().unwrap(),
         &(Style::Notice, "14:32".into())
     );
 }
@@ -58,7 +58,7 @@ fn badge_priority_and_clusters() {
     assert_eq!(frame.lines[0].text(), "ri");
 
     // A badge cut down to no letter gives its place to the rule.
-    let frame = paint(&editor.lay(1, 1), 1, 1, &left, &Line(Vec::new()));
+    let frame = paint(&editor.lay(1, 1), 1, 1, &left, &Line::default());
     assert_eq!(frame.lines[0].text(), "─");
 }
 
@@ -66,7 +66,7 @@ fn badge_priority_and_clusters() {
 #[test]
 fn empty_and_zero_geometry() {
     let mut editor = Composer::new();
-    let empty = Line(Vec::new());
+    let empty = Line::default();
     for (width, rows, expected, cursor) in [
         (4, 2, vec!["────", "", ""], Some((1, 0))),
         (4, 0, vec!["────"], None),

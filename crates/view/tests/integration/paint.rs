@@ -24,6 +24,21 @@ impl Content<u8> for Words {
     }
 }
 
+/// One block whose row stands on a ground of its own.
+struct Papered;
+
+impl Content<u8> for Papered {
+    type Line = Line;
+
+    fn head(&self, _: &u8, _: usize) -> Vec<Line> {
+        vec![Line::new(Style::Prompt, "asked").on(Some(Style::Paper))]
+    }
+
+    fn body(&self, _: &u8, _: usize) -> Vec<Line> {
+        Vec::new()
+    }
+}
+
 /// Construct a small outline block without irrelevant revisions.
 fn block(key: u8, depth: usize, shape: Shape) -> Block<u8> {
     Block {
@@ -72,14 +87,14 @@ fn gutters_and_cursor() {
         ]
     );
     assert!(words[14..].iter().all(String::is_empty));
-    assert_eq!(screen[12].0[0], (Style::Chrome, "▸ ".into()));
-    assert_eq!(screen[12].0[1].0, Style::Selection);
-    assert_eq!(screen[13].0[1].0, Style::Selection);
-    assert_eq!(screen[1].0[1].0, Style::Code);
+    assert_eq!(screen[12].spans[0], (Style::Chrome, "▸ ".into()));
+    assert_eq!(screen[12].spans[1].0, Style::Selection);
+    assert_eq!(screen[13].spans[1].0, Style::Selection);
+    assert_eq!(screen[1].spans[1].0, Style::Code);
     assert!(
         screen[..12]
             .iter()
-            .flat_map(|line| &line.0)
+            .flat_map(|line| &line.spans)
             .all(|(style, _)| *style != Style::Selection)
     );
 }
@@ -97,4 +112,27 @@ fn exact_height() {
     assert_eq!(paint(&outline, 0).len(), 0);
     assert_eq!(paint(&outline, 1)[0].text(), "item 1");
     assert_eq!(outline.screen().len(), 2);
+}
+
+#[test]
+fn a_row_keeps_the_ground_of_its_content() {
+    let blocks = [block(1, 0, Shape::Plain)];
+    let mut outline = Outline::default();
+    outline.lay(&blocks, &Papered, 40, 4);
+
+    // The ground is the content's, under the cursor as well; the cursor then
+    // paints the spans it covers.
+    let screen = paint(&outline, 4);
+    assert_eq!(screen[0].paper, Some(Style::Paper));
+
+    outline.step(Step::Last);
+    let screen = paint(&outline, 4);
+    assert_eq!(screen[0].paper, Some(Style::Paper));
+    assert!(
+        screen[0]
+            .spans
+            .iter()
+            .filter(|(_, text)| !text.is_empty())
+            .all(|(style, _)| *style == Style::Selection)
+    );
 }

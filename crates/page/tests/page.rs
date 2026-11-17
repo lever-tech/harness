@@ -11,7 +11,7 @@ fn told(now_ms: u64, what: Value) -> Value {
 fn screen(answer: &Value) -> String {
     let rows = answer["rows"].as_array().unwrap().iter();
     let text = |row: &Value| -> String {
-        let spans = row.as_array().unwrap().iter();
+        let spans = row[1].as_array().unwrap().iter();
 
         spans.map(|span| span[1].as_str().unwrap()).collect()
     };
@@ -55,7 +55,14 @@ fn a_page_greets_makes_its_session_and_is_the_terminal_from_there() {
         sent.iter()
             .any(|line| line.as_str().unwrap().contains(r#""type":"watch""#))
     );
-    assert_eq!(answer["rows"].as_array().unwrap().len(), 12);
+    let rows = answer["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 12);
+    // A row is its ground, if any, and its spans.
+    assert!(
+        rows.iter()
+            .all(|row| row[0].is_null() || row[0].is_string())
+    );
+    assert!(rows.iter().all(|row| row[1].is_array()));
 
     // A key is the view's: it is in the draft, where the caret is.
     let answer = told(5, json!({"key": {"code": {"char": "q"}}}));

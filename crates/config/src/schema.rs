@@ -86,6 +86,7 @@ fields!(SELECTION {
 fields!(THEME {
     text: "LOOK" => "What the model says; its colors are those of every role that names none.",
     prompt: "LOOK" => "What you wrote: a prompt in the history, the draft.",
+    paper: "LOOK" => "The ground of what you wrote: a message in the history in its background, across the width.",
     muted: "LOOK" => "Output, facts, times, hints.",
     chrome: "LOOK" => "Tree marks, borders, rules.",
     heading: "LOOK" => "A Markdown heading.",
