@@ -10,8 +10,12 @@ pub enum Style {
     /// What the model says, and anything with no other role.
     #[default]
     Text,
-    /// What the person wrote: a prompt in the history, the draft.
+    /// What the person wrote: a prompt in the history, the draft. A row of
+    /// the history stands on the ground of `Paper`; the draft names no ground.
     Prompt,
+    /// The ground of what the person wrote: a row of the history in its
+    /// background, across the width.
+    Paper,
     /// What stands around the conversation: output, facts, times, hints.
     Muted,
     /// What only holds the screen together: tree marks, borders, rules.
@@ -39,9 +43,10 @@ pub enum Style {
 
 impl Style {
     /// The roles a theme names, each with its name there.
-    pub const ROLES: [(Self, &'static str); 14] = [
+    pub const ROLES: [(Self, &'static str); 15] = [
         (Self::Text, "text"),
         (Self::Prompt, "prompt"),
+        (Self::Paper, "paper"),
         (Self::Muted, "muted"),
         (Self::Chrome, "chrome"),
         (Self::Heading, "heading"),
@@ -121,47 +126,60 @@ impl Row {
     }
 }
 
-/// One terminal line, already escaped, as styled spans.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Line(pub Vec<(Style, String)>);
+/// One terminal line, already escaped, as styled spans, on a ground.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Line {
+    pub spans: Vec<(Style, String)>,
+    /// The role whose ground the row stands on: its background runs the
+    /// row's whole width, and a span that names no color takes its own.
+    pub paper: Option<Style>,
+}
 impl Line {
     pub fn new(style: Style, text: &str) -> Self {
         Self::raw(style, safe(text))
     }
     /// The text is used as given, so it must be escaped already.
     pub fn raw(style: Style, text: String) -> Self {
-        Self(vec![(style, text)])
+        Self {
+            spans: vec![(style, text)],
+            paper: None,
+        }
     }
     /// Escaped parts, with ` · ` in the secondary style between them.
     pub fn parts(parts: impl IntoIterator<Item = (Style, String)>) -> Self {
-        let mut line = Self(Vec::new());
+        let mut line = Self::default();
         for (index, part) in parts.into_iter().enumerate() {
             if index > 0 {
-                line.0.push((Style::Muted, " · ".into()));
+                line.spans.push((Style::Muted, " · ".into()));
             }
-            line.0.push(part);
+            line.spans.push(part);
         }
         line
     }
     /// Appends one span of text that is escaped already.
     pub fn and(mut self, style: Style, text: String) -> Self {
-        self.0.push((style, text));
+        self.spans.push((style, text));
+        self
+    }
+    /// The row on this role's ground, its background across the whole width.
+    pub fn on(mut self, paper: Option<Style>) -> Self {
+        self.paper = paper;
         self
     }
     pub fn text(&self) -> String {
-        self.0.iter().map(|(_, text)| text.as_str()).collect()
+        self.spans.iter().map(|(_, text)| text.as_str()).collect()
     }
     /// Trims the line to the longest prefix that fits in `width` columns.
     pub fn clip(mut self, width: usize) -> Self {
         let text = self.text();
         let end = clip_end(&text, width);
         let mut at = 0;
-        for (_, text) in &mut self.0 {
+        for (_, text) in &mut self.spans {
             let keep = end.saturating_sub(at).min(text.len());
             at += text.len();
             text.truncate(keep);
         }
-        self.0.retain(|(_, text)| !text.is_empty());
+        self.spans.retain(|(_, text)| !text.is_empty());
         self
     }
     pub fn wrap(&self, width: usize) -> Vec<Line> {
@@ -208,11 +226,11 @@ impl Line {
             None if leading < width => leading,
             None => 0,
         };
-        let style = self.0.first().map_or(Style::Text, |(style, _)| *style);
+        let style = self.spans.first().map_or(Style::Text, |(style, _)| *style);
         let spans: Vec<usize> = if requested.is_empty() {
             Vec::new()
         } else {
-            self.0
+            self.spans
                 .iter()
                 .scan(0, |at, (_, text)| {
                     let start = *at;
@@ -223,7 +241,10 @@ impl Line {
         };
         let mut rows = Vec::new();
         let mut index = 0;
-        let mut current = requested.contains(&0).then(|| Line(Vec::new()));
+        let mut current = requested.contains(&0).then(|| Line {
+            paper: self.paper,
+            ..Line::default()
+        });
         let mut next = |current: &mut Option<Line>, byte| {
             if let Some(line) = current.take() {
                 rows.push(line);
@@ -231,7 +252,7 @@ impl Line {
             index += 1;
             started(index, byte);
             *current = requested.contains(&index).then(|| match tree {
-                Some(stem) => Line::raw(style, stem.into()),
+                Some(stem) => Line::raw(style, stem.into()).on(self.paper),
                 None => self.slice(0..indent),
             });
         };
@@ -294,13 +315,13 @@ impl Line {
             .partition_point(|at| *at <= range.start)
             .saturating_sub(1);
         let mut at = starts.get(first).copied().unwrap_or(0);
-        for (style, text) in self.0.iter().skip(first) {
+        for (style, text) in self.spans.iter().skip(first) {
             let from = range.start.saturating_sub(at).min(text.len());
             let to = range.end.saturating_sub(at).min(text.len());
             if from < to {
-                match row.0.last_mut() {
+                match row.spans.last_mut() {
                     Some((last, run)) if last == style => run.push_str(&text[from..to]),
-                    _ => row.0.push((*style, text[from..to].to_owned())),
+                    _ => row.spans.push((*style, text[from..to].to_owned())),
                 }
             }
             at += text.len();
@@ -312,7 +333,7 @@ impl Line {
     fn slice(&self, range: std::ops::Range<usize>) -> Line {
         let mut out = Vec::new();
         let mut at = 0;
-        for (style, text) in &self.0 {
+        for (style, text) in &self.spans {
             let from = range.start.saturating_sub(at).min(text.len());
             let to = range.end.saturating_sub(at).min(text.len());
             if from < to {
@@ -323,7 +344,10 @@ impl Line {
                 break;
             }
         }
-        Line(out)
+        Line {
+            spans: out,
+            paper: self.paper,
+        }
     }
 }
 
@@ -353,12 +377,12 @@ fn shown(ch: char, out: &mut String) {
 }
 
 fn trim_gap(line: &mut Line) {
-    while let Some((_, text)) = line.0.last_mut() {
+    while let Some((_, text)) = line.spans.last_mut() {
         text.truncate(text.trim_end_matches(' ').len());
         if !text.is_empty() {
             break;
         }
-        line.0.pop();
+        line.spans.pop();
     }
 }
 fn clip_end(text: &str, width: usize) -> usize {

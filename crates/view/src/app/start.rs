@@ -127,18 +127,18 @@ impl App {
 
         let name = Line::new(Style::Heading, program);
         let mut lines: Vec<Line> = std::iter::once(name).chain(lines).collect();
-        lines.resize_with(rows, || Line(Vec::new()));
+        lines.resize_with(rows, Line::default);
 
         let pad = " ".repeat(PAD_X);
         for (row, line) in lines.iter_mut().enumerate() {
             let mark = MARK.get(row).copied().unwrap_or_default();
             let mark = format!("{pad}{mark:<MARK_WIDTH$}");
 
-            line.0.insert(0, (Style::Text, mark));
+            line.spans.insert(0, (Style::Text, mark));
         }
 
         for _ in 0..PAD_TOP {
-            lines.insert(0, Line(Vec::new()));
+            lines.insert(0, Line::default());
         }
 
         Some(lines)

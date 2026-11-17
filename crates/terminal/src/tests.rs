@@ -207,6 +207,33 @@ fn painter_sanitizes_even_raw_lines_and_preserves_columns() {
 }
 
 #[test]
+fn a_papered_row_states_its_ground_across_the_width() {
+    let mut colors = Theme::default();
+    colors.set(
+        Style::Paper,
+        Look {
+            fg: Some(Color::Rgb(1, 2, 3)),
+            bg: Some(Color::Rgb(4, 5, 6)),
+            ..Look::default()
+        },
+    );
+    let lines = [Line::new(Style::Prompt, "hi").on(Some(Style::Paper))];
+    let frame = Frame::new((8, 1), &lines, None, &colors).unwrap();
+    let text = String::from_utf8(frame.diff(None)).unwrap();
+
+    // The words take the paper's ink, and its background runs to the edge.
+    assert!(text.contains("38;2;1;2;3"), "{text:?}");
+    assert!(text.contains("48;2;4;5;6m\x1b[K"), "{text:?}");
+
+    // A row that fills the width has nothing to erase: its cells borrow the
+    // same ground, to the last one.
+    let frame = Frame::new((2, 1), &lines, None, &colors).unwrap();
+    let text = String::from_utf8(frame.diff(None)).unwrap();
+    assert!(text.contains("48;2;4;5;6m"), "{text:?}");
+    assert!(!text.contains("\x1b[K"), "{text:?}");
+}
+
+#[test]
 fn painter_styles_use_palette_and_caret_is_row_column() {
     let mut colors = Theme::default();
     colors.set(
@@ -216,11 +243,14 @@ fn painter_styles_use_palette_and_caret_is_row_column() {
             ..Look::default()
         },
     );
-    let lines = [Line(vec![
-        (Style::Muted, "s".into()),
-        (Style::Heading, "a".into()),
-        (Style::StrongEmphasis, "b".into()),
-    ])];
+    let lines = [Line {
+        spans: vec![
+            (Style::Muted, "s".into()),
+            (Style::Heading, "a".into()),
+            (Style::StrongEmphasis, "b".into()),
+        ],
+        paper: None,
+    }];
     let frame = Frame::new((8, 2), &lines, Some((1, 3)), &colors).unwrap();
     let text = String::from_utf8(frame.diff(None)).unwrap();
     assert!(text.contains("38;5;8"));

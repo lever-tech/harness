@@ -481,8 +481,8 @@ impl App {
         crumbs.push_str(&self.label(&self.view.session));
 
         let mut line = Line::new(Style::Chrome, LEAD);
-        line.0
-            .extend(Line::new(Style::Muted, &format!("{crumbs} ")).0);
+        line.spans
+            .extend(Line::new(Style::Muted, &format!("{crumbs} ")).spans);
         line
     }
 

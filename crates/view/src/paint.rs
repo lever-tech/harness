@@ -24,7 +24,8 @@ pub fn paint<K: Copy + Ord>(outline: &Outline<K, Line>, height: usize) -> Vec<Li
 
         if let Some(content) = row.line() {
             let selected = cursor == Some(row.key) && row.part != Part::Gap;
-            line.0.extend(content.0.iter().map(|(style, text)| {
+            line.paper = content.paper;
+            line.spans.extend(content.spans.iter().map(|(style, text)| {
                 let style = if selected { Style::Selection } else { *style };
                 (style, text.clone())
             }));
@@ -33,6 +34,6 @@ pub fn paint<K: Copy + Ord>(outline: &Outline<K, Line>, height: usize) -> Vec<Li
         lines.push(line);
     }
 
-    lines.resize_with(height, || Line(Vec::new()));
+    lines.resize_with(height, Line::default);
     lines
 }

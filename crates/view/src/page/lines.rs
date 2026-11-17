@@ -132,7 +132,7 @@ impl<'a> Lines<'a> {
         let text = match &entry.node.kind {
             Kind::User(said) => {
                 let (written, along) = parts(said);
-                let mut lines = format::text(written, Style::Prompt, width);
+                let mut lines = format::words(written, width);
 
                 // What went with it is its detail: here, how much it is.
                 if let Some(along) = along {

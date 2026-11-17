@@ -89,6 +89,10 @@ This records the choices behind its keys, layout, attention and appearance.
 - With no theme, colors come from the terminal. The brand palette lives in
   the configuration written by init, not hidden defaults. The fallback avoids
   blue text because common dark palettes make it unreadable.
+- A message of the person's stands on `paper`, a ground of its own, across
+  the width (`crates/front/src/line.rs`: `Line::paper`). The fallback draws it
+  in 256-color 236 under bright white: a band must be dark on a light terminal
+  too, and palette 8 is already the selection's.
 - Amber distinguishes requests or client feedback; red marks faults. There
   is no decorative accent role. RGB degradation and colorless selection live
   in `crates/terminal/src/palette.rs`.

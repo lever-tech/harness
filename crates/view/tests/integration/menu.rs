@@ -105,7 +105,11 @@ fn the_screen_is_the_title_the_query_and_the_list_with_the_cursor_in_sight() {
     assert_eq!(caret, Some((1, 1)));
 
     // The row the cursor is on stands out; the others do not.
-    let badge = |line: &Line| line.0.iter().all(|(style, _)| *style == Style::Selection);
+    let badge = |line: &Line| {
+        line.spans
+            .iter()
+            .all(|(style, _)| *style == Style::Selection)
+    };
     assert!(badge(&lines[2]) && !badge(&lines[3]));
 
     // Two rows of list: stepping past them scrolls, and back again.
