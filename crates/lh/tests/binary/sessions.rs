@@ -6,7 +6,8 @@ use super::{
 use lh_daemon::client::Connection;
 use lh_host::file::{self, Directory};
 use lh_session::{
-    protocol::{Down, Up},
+    protocol::{Down, Mirror, Up},
+    record::Outcome,
     roster::Brief,
 };
 use lh_testkit::{Peer, TempDir, chat, response, tempdir};
@@ -27,11 +28,27 @@ fn inventory_with(
     daemon::settings(root.path(), provider);
     let (mut owner, mut connection) = Owner::start(root.path());
     let template = daemon::create(&mut connection, false);
-    let path = owner.state.join("sessions").join(template);
+    // A name taken and let go writes a log, and leaves no turn in it.
+    name(&mut connection, &template, "template");
+    connection
+        .send(&Up::Set {
+            session: template.clone(),
+            key: 43,
+            name: Some(String::new()),
+            effort: None,
+            profile: None,
+            shell: None,
+            switch: None,
+        })
+        .unwrap();
+    daemon::brief(&mut connection, |brief| {
+        brief.id == template && brief.name.is_none()
+    });
+    let path = owner.state.join("sessions").join(&template);
     let log = fs::read(path.join("log.jsonl")).unwrap();
     drop(connection);
     owner.stop(libc::SIGTERM);
-    fs::remove_dir_all(path).unwrap();
+    fs::remove_dir_all(&path).unwrap();
 
     for id in ids {
         let path = owner.state.join("sessions").join(id);
@@ -100,6 +117,42 @@ fn name(connection: &mut Connection, id: &str, name: &str) {
     daemon::brief(connection, |brief| {
         brief.id == id && brief.name.as_deref() == Some(name)
     });
+}
+
+#[test]
+fn a_session_nothing_was_sent_to_is_not_listed_and_keeps_only_a_draft() {
+    let provider = Peer::start(vec![response(&chat(None))]);
+    let root = tempdir();
+    daemon::settings(root.path(), &provider);
+    let (mut owner, mut connection) = Owner::start(root.path());
+    let session = daemon::create(&mut connection, false);
+    let path = owner.state.join("sessions").join(&session);
+
+    let listed = || {
+        let mut command = crate::lh(root.path());
+        command.args(["sessions", "--state-dir", "daemon"]);
+        let output = super::command::output(&mut command);
+        lh_testkit::succeeded(&output);
+
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    assert_eq!(listed(), "");
+    assert!(!path.join("log.jsonl").exists());
+    assert!(path.join("log.draft").is_file());
+
+    // The first prompt makes it, and the list shows it from then on.
+    daemon::prompt(&mut connection, &session, 1);
+    assert_eq!(
+        daemon::done(&connection, &mut Mirror::new(4)),
+        Outcome::Completed
+    );
+    assert!(path.join("log.jsonl").is_file());
+    assert!(!path.join("log.draft").exists());
+    assert_ne!(listed(), "");
+
+    drop(connection);
+    owner.stop(libc::SIGTERM);
 }
 
 #[test]

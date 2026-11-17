@@ -120,6 +120,7 @@ pub(super) fn idle(mark: u64) -> Report {
         views: 0,
         mark,
         gone: false,
+        saved: true,
         fault: None,
     }
 }

@@ -218,6 +218,12 @@ fn print(
     json: bool,
     now: u64,
 ) -> Result<()> {
+    // A session nothing was sent to is not in the list until its first
+    // record, and no brief of it is printed.
+    if changed.is_some_and(|brief| !brief.saved) {
+        return Ok(());
+    }
+
     if json {
         let listed = match changed {
             Some(brief) => vec![brief],

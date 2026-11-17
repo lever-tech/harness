@@ -10,6 +10,7 @@ use lh_session::{
 pub(super) fn brief(id: &str, active_ms: u64) -> Brief {
     Brief {
         id: id.into(),
+        saved: true,
         name: None,
         profile: "p".into(),
         model: "m".into(),

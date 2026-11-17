@@ -7,16 +7,28 @@ use std::{
     fs::File,
     io::{BufRead, BufReader, Read},
     os::unix::fs::FileExt,
+    path::PathBuf,
 };
 
 /// The log's name in its session's directory.
 pub const NAME: &str = "log.jsonl";
+
+/// The log of a session nothing was sent to: no session until a record is.
+pub const DRAFT: &str = "log.draft";
 
 /// Bytes of one record's line.
 pub const RECORD_LIMIT: usize = crate::transport::RECORD_LIMIT;
 
 pub struct Log {
     file: Locked,
+    /// The session's directory, kept to promote a draft.
+    path: PathBuf,
+    /// The file is `DRAFT` until the session's first record.
+    draft: bool,
+    /// Promote to `NAME` after the next sync, when what is written is on
+    /// disk: a crash then leaves a session with a message, never an empty
+    /// session.
+    promote: bool,
     /// Where each record's line begins, then where the log ends.
     offsets: Vec<u64>,
     /// Appended since the last sync.
@@ -26,12 +38,25 @@ pub struct Log {
 impl Log {
     /// A new log in `dir`, which must not hold one yet.
     pub fn create(dir: &Directory) -> Result<Self> {
-        let file = dir.file(NAME, Open::New)?;
+        Self::create_named(dir, NAME, false)
+    }
+
+    /// A new log for a session nothing was sent to: it is a draft until
+    /// its first record.
+    pub fn draft(dir: &Directory) -> Result<Self> {
+        Self::create_named(dir, DRAFT, true)
+    }
+
+    fn create_named(dir: &Directory, name: &str, draft: bool) -> Result<Self> {
+        let file = dir.file(name, Open::New)?;
         let file = lock(file)?;
         dir.sync()?;
 
         Ok(Self {
             file,
+            path: dir.path().to_owned(),
+            draft,
+            promote: false,
             offsets: vec![0],
             dirty: false,
         })
@@ -41,7 +66,16 @@ impl Log {
     /// a write the process did not survive: it is cut off, since nobody was
     /// told of it. Any other line that is no record fails the open.
     pub fn open(dir: &Directory) -> Result<(Self, Vec<Record>)> {
-        let file = dir.file(NAME, Open::Write)?;
+        Self::open_named(dir, NAME, false)
+    }
+
+    /// The draft of a session nothing was sent to, and its records.
+    pub fn open_draft(dir: &Directory) -> Result<(Self, Vec<Record>)> {
+        Self::open_named(dir, DRAFT, true)
+    }
+
+    fn open_named(dir: &Directory, name: &str, draft: bool) -> Result<(Self, Vec<Record>)> {
+        let file = dir.file(name, Open::Write)?;
         let file = lock(file)?;
 
         let mut records = Vec::new();
@@ -63,10 +97,23 @@ impl Log {
 
         let log = Self {
             file,
+            path: dir.path().to_owned(),
+            draft,
+            promote: false,
             offsets,
             dirty: false,
         };
         Ok((log, records))
+    }
+
+    /// Whether the session has no record yet: only its draft exists.
+    pub fn is_draft(&self) -> bool {
+        self.draft
+    }
+
+    /// Makes the next sync rename the draft to the session's log.
+    pub fn promote(&mut self) {
+        self.promote = true;
     }
 
     /// How many records the log holds: the number the next one gets.
@@ -100,6 +147,15 @@ impl Log {
         if self.dirty {
             file::sync(&self.file)?;
             self.dirty = false;
+        }
+
+        if self.promote {
+            let dir = Directory::open(&self.path)?;
+            dir.rename(DRAFT, NAME)?;
+            dir.sync()?;
+
+            self.draft = false;
+            self.promote = false;
         }
         Ok(())
     }

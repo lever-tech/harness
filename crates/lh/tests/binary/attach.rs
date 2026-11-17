@@ -36,19 +36,30 @@ fn fixture(provider: &Peer) -> TempDir {
     root
 }
 
-/// Only complete physical records: a concurrent append may end halfway through its last line.
 /// The session the border means: it shows as much of an id as tells it
-/// from the others, six symbols at the least.
+/// from the others, six symbols at the least. The owner knows a session
+/// before its first message, when it has only a draft.
 fn whole(state: &Path, shown: &str) -> Option<String> {
-    let sessions = state.join("sessions");
-    let mut begin_so = std::fs::read_dir(&sessions)
-        .ok()?
-        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
-        .filter(|id| shown.len() >= 6 && id.starts_with(shown))
-        .filter(|id| sessions.join(id).join("log.jsonl").is_file());
+    if shown.len() < 6 {
+        return None;
+    }
 
-    let id = begin_so.next()?;
-    begin_so.next().is_none().then_some(id)
+    let mut connection = lh_daemon::client::open(&state.join("daemon.sock"), true).ok()?;
+    connection.send(&Up::Watch).ok()?;
+
+    let depth = shown.matches('/').count();
+    loop {
+        let Ok(Down::Briefs { briefs }) = connection.events.recv_timeout(HANG) else {
+            continue;
+        };
+        let mut ids = briefs
+            .into_iter()
+            .map(|brief| brief.id)
+            .filter(|id| id.starts_with(shown) && id.matches('/').count() == depth);
+
+        let id = ids.next()?;
+        return ids.next().is_none().then_some(id);
+    }
 }
 
 fn journal(state: &Path, session: &str) -> Vec<Record> {
@@ -57,7 +68,9 @@ fn journal(state: &Path, session: &str) -> Vec<Record> {
     for child in parts {
         path = path.join("agents").join(child);
     }
-    let bytes = fs::read(path.join("log.jsonl")).unwrap();
+    let Ok(bytes) = fs::read(path.join("log.jsonl")) else {
+        return Vec::new();
+    };
     bytes
         .split_inclusive(|byte| *byte == b'\n')
         .filter(|line| line.ends_with(b"\n"))
