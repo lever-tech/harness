@@ -285,6 +285,7 @@ fn every_message_down_reads_back_as_it_was() {
 
     let brief = Brief {
         id: "abcd1234".into(),
+        saved: true,
         name: Some("fix".into()),
         profile: "default".into(),
         model: "m".into(),

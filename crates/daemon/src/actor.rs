@@ -196,6 +196,9 @@ pub struct Report {
     pub mark: u64,
     /// The actor is gone: asked to, or on `fault`.
     pub gone: bool,
+    /// The session's log is on disk. A session nothing was sent to has
+    /// only a draft, and is in no list.
+    pub saved: bool,
     pub fault: Option<String>,
 }
 
@@ -220,6 +223,7 @@ impl Report {
             views: 0,
             mark: 0,
             gone: true,
+            saved: true,
             fault: None,
         })
     }
@@ -318,6 +322,9 @@ impl Shown {
 pub struct Actor<W> {
     machine: Machine,
     log: Log,
+    /// The input being taken may write the session's first record: then
+    /// the draft becomes its log.
+    opening: bool,
     workers: W,
     inbox: Handle,
     subscribers: Vec<Sink<Event>>,
@@ -342,8 +349,28 @@ impl<W: Workers> Actor<W> {
         config: Config,
         workers: W,
     ) -> Result<(Self, Receiver<Mail>)> {
+        Self::start(|| Log::create(dir), opening, config, workers)
+    }
+
+    /// A new session in `dir`, a draft until its first record: nothing it
+    /// holds is a session before then.
+    pub fn draft(
+        dir: &Directory,
+        opening: &[Record],
+        config: Config,
+        workers: W,
+    ) -> Result<(Self, Receiver<Mail>)> {
+        Self::start(|| Log::draft(dir), opening, config, workers)
+    }
+
+    fn start(
+        log: impl FnOnce() -> Result<Log>,
+        opening: &[Record],
+        config: Config,
+        workers: W,
+    ) -> Result<(Self, Receiver<Mail>)> {
         let (state, standing) = Standing::replay(opening)?;
-        let mut log = Log::create(dir)?;
+        let mut log = log()?;
 
         for record in opening {
             log.append(record)?;
@@ -408,6 +435,7 @@ impl<W: Workers> Actor<W> {
         let actor = Self {
             machine,
             log,
+            opening: false,
             workers,
             inbox,
             subscribers: Vec::new(),
@@ -544,6 +572,8 @@ impl<W: Workers> Actor<W> {
     /// Takes one input, with the files it is sent with, and says what
     /// came of it.
     fn take(&mut self, mut input: Input, load: &[String], now: Now) -> Taken {
+        self.opening = self.log.is_draft();
+
         let effects = match self.along(&mut input, load) {
             Err(refused) => vec![refused],
 
@@ -562,7 +592,10 @@ impl<W: Workers> Actor<W> {
             },
         };
 
-        match self.perform(effects) {
+        let came = self.perform(effects);
+        self.opening = false;
+
+        match came {
             Ok(None) => Ok(()),
             Ok(Some(refusal)) => Err(refusal),
 
@@ -680,6 +713,10 @@ impl<W: Workers> Actor<W> {
 
             match effect {
                 Effect::Append(record) => {
+                    if self.opening && self.log.is_draft() {
+                        self.log.promote();
+                    }
+
                     let seq = self.log.append(&record)?;
                     self.stream.record(&record);
                     self.standing.record(seq, &record, self.machine.state());
@@ -780,6 +817,7 @@ impl<W: Workers> Actor<W> {
             views: self.subscribers.len(),
             mark: self.mark,
             gone,
+            saved: !self.log.is_draft(),
             fault: self.fault.clone(),
         });
     }

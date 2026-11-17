@@ -41,6 +41,10 @@ pub enum Attention {
 pub struct Brief {
     /// `ROOT`, or `PARENT/NAME` for a child.
     pub id: String,
+    /// Its log is on disk. A session nothing was sent to keeps only a
+    /// draft, and is in no list, until its first record.
+    #[serde(default = "saved")]
+    pub saved: bool,
     pub name: Option<String>,
     pub profile: String,
     pub model: String,
@@ -105,6 +109,11 @@ impl Brief {
     }
 }
 
+/// What a brief of an older owner says of a session: it had a log.
+fn saved() -> bool {
+    true
+}
+
 /// The sessions in the order of the list, each with how far beneath its
 /// root it is.
 ///
@@ -114,7 +123,8 @@ impl Brief {
 /// when each was last active.
 ///
 /// Of the agents, those at work or in need are listed, and all of the tree
-/// `near` is in: the others are found from their parent.
+/// `near` is in: the others are found from their parent. A session nothing
+/// was sent to has only a draft, and is in no list.
 pub fn list<'a>(
     briefs: impl IntoIterator<Item = &'a Brief>,
     near: Option<&str>,
@@ -139,6 +149,7 @@ pub fn list<'a>(
     let near = near.map(root);
     let mut listed: Vec<&Brief> = briefs
         .into_iter()
+        .filter(|brief| brief.saved)
         .filter(|brief| {
             let quiet = ranks[brief.id.as_str()].0 == Attention::Idle;
 
@@ -183,6 +194,7 @@ mod tests {
     fn brief(id: &str, active_ms: u64) -> Brief {
         Brief {
             id: id.into(),
+            saved: true,
             name: None,
             profile: "default".into(),
             model: "m".into(),

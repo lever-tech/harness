@@ -104,6 +104,8 @@ impl RegistryHost for Host {
 
         let existing = if start.dir.path().join(log::NAME).try_exists()? {
             Some(Log::open(start.dir)?)
+        } else if start.dir.path().join(log::DRAFT).try_exists()? {
+            Some(Log::open_draft(start.dir)?)
         } else {
             None
         };
@@ -209,7 +211,7 @@ impl RegistryHost for Host {
 
                 Actor::resume(log, records, machine, profile, workers, now)?
             }
-            None => Actor::create(start.dir, &opening, machine, workers)?,
+            None => Actor::draft(start.dir, &opening, machine, workers)?,
         };
         actor.watch(start.watcher, now);
         let handle = actor.handle();

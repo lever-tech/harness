@@ -664,6 +664,7 @@ impl<H: Host> Registry<H> {
         let glance = report.glance;
         let brief = Brief {
             id: id.to_owned(),
+            saved: report.saved,
             name: glance.name,
             profile: glance.profile,
             model: glance.model,

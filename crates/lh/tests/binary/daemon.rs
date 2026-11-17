@@ -202,7 +202,32 @@ pub(super) fn create(connection: &mut Connection, auto: bool) -> String {
     session
 }
 
-fn prompt(connection: &mut Connection, session: &str, key: u64) {
+/// Makes a new session's log without a turn in it: a change taken is the
+/// first thing written.
+fn save(connection: &mut Connection, session: &str) {
+    connection
+        .send(&Up::Set {
+            session: session.into(),
+            key: 0,
+            name: Some("saved".into()),
+            effort: None,
+            profile: None,
+            shell: None,
+            switch: None,
+        })
+        .unwrap();
+    loop {
+        if let Down::Event {
+            event: Event::Taken { key: 0, .. },
+            ..
+        } = next(connection)
+        {
+            return;
+        }
+    }
+}
+
+pub(super) fn prompt(connection: &mut Connection, session: &str, key: u64) {
     connection
         .send(&Up::Prompt {
             session: session.into(),
@@ -467,6 +492,7 @@ fn reopened_root_keeps_the_saved_attended_tree() {
     drop(connection);
     let mut connection = client::open(&owner.state.join("daemon.sock"), true).unwrap();
     let session = create(&mut connection, false);
+    save(&mut connection, &session);
     drop(connection);
     owner.stop(libc::SIGTERM);
     let (mut owner, mut connection) = Owner::start(root.path());
@@ -810,6 +836,7 @@ fn a_foreign_version_with_a_torn_tail_is_refused_without_changing_bytes() {
     settings(root.path(), &provider);
     let (mut owner, mut connection) = Owner::start(root.path());
     let session = create(&mut connection, true);
+    save(&mut connection, &session);
     drop(connection);
     owner.stop(libc::SIGTERM);
 

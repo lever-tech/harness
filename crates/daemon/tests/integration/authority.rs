@@ -8,7 +8,7 @@ use lh_daemon::{
 };
 use lh_host::{clock::Clock, config::Config, file::Directory};
 use lh_session::{
-    machine::Input,
+    machine::{Input, settings::SettingsChange},
     protocol::Event,
     record::{Outcome, Record},
 };
@@ -236,6 +236,18 @@ fn child_start(host: &mut Host, dir: &Directory, birth: Option<&Birth>) {
             watcher: Box::new(|report| assert!(report.fault.is_none())),
         })
         .unwrap();
+    // A child is always sent something: the change writes its log.
+    handle
+        .send(Input::Settings {
+            client: "0123456789abcdef".into(),
+            key: 0,
+            change: Box::new(SettingsChange {
+                name: Some(Some("child".into())),
+                ..SettingsChange::default()
+            }),
+        })
+        .then_some(())
+        .expect("the child took the change");
     handle
         .mail(Mail::Close)
         .unwrap_or_else(|_| panic!("actor closed early"));
