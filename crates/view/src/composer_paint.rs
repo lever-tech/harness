@@ -24,7 +24,7 @@ pub fn paint(laid: &Laid, width: u16, rows: u16, left: &Line, right: &Line) -> P
             .cloned()
             .map(|line| line.clip(usize::from(width))),
     );
-    lines.resize_with(usize::from(rows) + 1, || Line(Vec::new()));
+    lines.resize_with(usize::from(rows) + 1, Line::default);
     let cursor = laid
         .cursor
         .filter(|&(row, column)| row < rows && column < width)
@@ -65,13 +65,13 @@ fn border(width: usize, left: &Line, right: &Line) -> (Line, usize) {
 
         left = match columns(&letters) >= KEPT {
             true => left.and(Style::Muted, "…".into()),
-            false => Line(Vec::new()),
+            false => Line::default(),
         };
     }
 
     let badge = columns(&left.text());
     let gap = width.saturating_sub(badge + right_width);
     left = left.and(Style::Chrome, "─".repeat(gap));
-    left.0.extend(right.0);
+    left.spans.extend(right.spans);
     (left, badge)
 }

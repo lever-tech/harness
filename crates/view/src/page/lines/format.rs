@@ -30,6 +30,14 @@ pub(super) fn text(text: &str, style: Style, width: usize) -> Vec<Line> {
         .collect()
 }
 
+/// What a person wrote, standing on the ground a message of theirs has.
+pub(super) fn words(written: &str, width: usize) -> Vec<Line> {
+    text(written, Style::Prompt, width)
+        .into_iter()
+        .map(|line| line.on(Some(Style::Paper)))
+        .collect()
+}
+
 /// Render markdown through the front's parser, without a second view model.
 pub(super) fn markdown(text: &str, width: usize) -> Vec<Line> {
     if text.is_empty() {
@@ -54,7 +62,7 @@ pub(super) fn markdown(text: &str, width: usize) -> Vec<Line> {
             }
         }
         if blank {
-            lines.push(Line(Vec::new()));
+            lines.push(Line::default());
         }
     }
 
@@ -73,22 +81,22 @@ fn markdown_row(row: Row, width: usize) -> Vec<Line> {
         RowKind::List { depth, marker, .. } => {
             let prefix = format!("{}{marker} ", "  ".repeat(usize::from(depth)));
             let mut line = Line::new(Style::Marker, &prefix);
-            line.0.extend(row.line.0);
+            line.spans.extend(row.line.spans);
             line
         }
         RowKind::Quote => {
             let mut line = Line::new(Style::Muted, "  ");
-            line.0.extend(row.line.0);
+            line.spans.extend(row.line.spans);
             line
         }
         RowKind::Rule => Line::new(Style::Chrome, &"─".repeat(width)),
         RowKind::Table { cells, .. } => {
-            let mut line = Line(Vec::new());
+            let mut line = Line::default();
             for (index, cell) in cells.into_iter().enumerate() {
                 if index > 0 {
                     line = line.and(Style::Chrome, " │ ".into());
                 }
-                line.0.extend(cell.line.0);
+                line.spans.extend(cell.line.spans);
             }
             line
         }

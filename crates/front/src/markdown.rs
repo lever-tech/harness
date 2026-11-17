@@ -267,9 +267,9 @@ fn fence_row(text: &str) -> Line {
     let rest = &text[indent..];
     let size = rest.bytes().take_while(|byte| *byte == b'`').count();
     let mut line = Line::raw(Style::Text, text[..indent].to_owned());
-    line.0.push((Style::Muted, rest[..size].to_owned()));
-    line.0.push((Style::Text, rest[size..].to_owned()));
-    line.0.retain(|(_, text)| !text.is_empty());
+    line.spans.push((Style::Muted, rest[..size].to_owned()));
+    line.spans.push((Style::Text, rest[size..].to_owned()));
+    line.spans.retain(|(_, text)| !text.is_empty());
     line
 }
 
@@ -362,7 +362,7 @@ fn table_row(raw: &str, header: bool) -> Row {
             header,
             cells: parsed,
         },
-        Line(Vec::new()),
+        Line::default(),
     )
 }
 
@@ -641,7 +641,7 @@ struct InlineOutput {
 impl InlineOutput {
     fn parse(text: &str, style: Style) -> Self {
         let mut output = Self {
-            line: Line(Vec::new()),
+            line: Line::default(),
             links: Vec::new(),
             bytes: 0,
             #[cfg(test)]
@@ -675,9 +675,9 @@ impl InlineOutput {
         {
             self.length_ops += 1;
         }
-        match self.line.0.last_mut() {
+        match self.line.spans.last_mut() {
             Some((last, held)) if *last == style => held.push_str(&text),
-            _ => self.line.0.push((style, text)),
+            _ => self.line.spans.push((style, text)),
         }
     }
 }

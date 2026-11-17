@@ -408,6 +408,9 @@ theme:
   `bright-`, a palette index from 0 to 255, or six hex digits, bare or as
   `'#rrggbb'`. YAML reads an unquoted `#` as a comment.
 - A look that is only a color is the color of its text.
+- `paper` is the ground a message of yours stands on: its `bg` runs the
+  whole width of the row in the history, and a role inside the row that
+  names no color takes its own. The draft names no ground.
 - `theme` may name a record elsewhere, as `theme: themes/night`. With
   `themes: {include: themes.yaml}` that record is in a file of its own, so
   a color scheme your dotfiles generate stays apart from the rest.

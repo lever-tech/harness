@@ -20,6 +20,10 @@ const CREATE: u64 = 0;
 /// How long a page that never reached the owner waits to try again.
 const AGAIN_MS: u64 = 2_000;
 
+/// One row a script paints: the ground it stands on, if any, then its spans,
+/// each the name of its role and its text.
+type PaintedRow = (Option<&'static str>, Vec<(&'static str, String)>);
+
 /// What the script says: when, on a clock that counts from the page's
 /// start and never stands, and what.
 #[derive(Deserialize)]
@@ -92,9 +96,10 @@ struct Answer {
     /// The session shown, for an address that comes back to it.
     session: String,
     title: String,
-    /// One row a line, top to bottom: each a run of spans, a span the name
-    /// of its role and its text.
-    rows: Vec<Vec<(&'static str, String)>>,
+    /// One row a line, top to bottom: the name of the role the row stands
+    /// on, if any, and a run of spans, a span the name of its role and its
+    /// text.
+    rows: Vec<PaintedRow>,
     /// Row and column, from 0.
     caret: Option<(u16, u16)>,
     /// When to say `due`, on the clock of `now_ms`.
@@ -327,16 +332,20 @@ fn line(up: &Up) -> String {
     serde_json::to_string(up).unwrap_or_default()
 }
 
-fn row(style: Style, text: &str) -> Vec<(&'static str, String)> {
+fn row(style: Style, text: &str) -> PaintedRow {
     spans(Line::new(style, text))
 }
 
-/// A line as spans a script can paint: each role by the name a theme has
-/// for it, which is the name of its class in the page.
-fn spans(line: Line) -> Vec<(&'static str, String)> {
+/// A line as a script can paint it: the role whose ground the row stands on,
+/// and its spans, each role by the name a theme has for it, which is the name
+/// of its class in the page.
+fn spans(line: Line) -> PaintedRow {
     let named = |(style, text): (Style, String)| (role(style), text);
 
-    line.0.into_iter().map(named).collect()
+    (
+        line.paper.map(role),
+        line.spans.into_iter().map(named).collect(),
+    )
 }
 
 fn role(style: Style) -> &'static str {

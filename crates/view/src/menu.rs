@@ -221,9 +221,9 @@ impl<T> Menu<T> {
 
         let mut title = Line::new(Style::Chrome, "─ ");
         title
-            .0
-            .extend(Line::new(Style::Muted, &format!("{} ", self.title)).0);
-        let typed = composer_paint::paint(&laid, width, rows, &title, &Line(Vec::new()));
+            .spans
+            .extend(Line::new(Style::Muted, &format!("{} ", self.title)).spans);
+        let typed = composer_paint::paint(&laid, width, rows, &title, &Line::default());
 
         let (width, height) = (usize::from(width), usize::from(height));
         let room = height.saturating_sub(typed.lines.len());
@@ -247,7 +247,7 @@ impl<T> Menu<T> {
         let mut lines = typed.lines;
         let shown = self.left.iter().enumerate().skip(self.top).take(room);
         lines.extend(shown.map(|(at, item)| row(&self.items[*item], at == self.at, names, width)));
-        lines.resize_with(height, || Line(Vec::new()));
+        lines.resize_with(height, Line::default);
         lines.truncate(height);
 
         (lines, typed.cursor)
@@ -273,7 +273,8 @@ fn row<T>(item: &Item<T>, chosen: bool, names: usize, width: usize) -> Line {
         let about = format!("{}{}", " ".repeat(gap), item.about);
 
         begins += gap;
-        line.0.extend(Line::new(style(Style::Muted), &about).0);
+        line.spans
+            .extend(Line::new(style(Style::Muted), &about).spans);
     }
 
     let aside = Line::new(style(Style::Muted), &item.aside);
@@ -291,7 +292,7 @@ fn row<T>(item: &Item<T>, chosen: bool, names: usize, width: usize) -> Line {
 
     let gap = " ".repeat(width - columns(&line.text()) - wanted);
     line = line.and(style(Style::Muted), gap);
-    line.0.extend(aside.0);
+    line.spans.extend(aside.spans);
     line
 }
 

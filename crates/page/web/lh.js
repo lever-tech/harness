@@ -150,10 +150,13 @@ function send(lines) {
 // --- the screen
 
 function paint(rows, caret) {
-  const lines = rows.map((row) => {
+  const lines = rows.map(([paper, spans]) => {
     const line = document.createElement("div");
 
-    for (const [role, text] of row) {
+    // A row on a ground of its own: the class paints the whole width.
+    if (paper) line.className = paper;
+
+    for (const [role, text] of spans) {
       const span = document.createElement("span");
       span.className = role;
       span.textContent = text;

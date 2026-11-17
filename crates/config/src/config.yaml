@@ -74,7 +74,8 @@ border: [profile, effort]
 # `bg` from `text` to keep your terminal's background.
 theme:
   text: {fg: '#d5d1c8', bg: '#15161b'}
-  prompt: {fg: '#f1eee6', bg: '#22242d'}
+  prompt: '#f1eee6'
+  paper: {bg: '#22242d'}
   muted: '#817f7a'
   chrome: '#4b4e5c'
   heading: {fg: '#f1eee6', bold: true}
@@ -86,4 +87,4 @@ theme:
   ask: {fg: '#f0b866', bold: true}
   notice: '#f0b866'
   fault: '#ec8573'
-  selection: {bg: '#2b2e3a'}
+  selection: {bg: '#343849'}
