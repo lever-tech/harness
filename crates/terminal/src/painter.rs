@@ -132,9 +132,13 @@ impl Frame {
                 offset += cluster.len();
             }
             // EL clears the old wide glyph's trailing half as well as ordinary
-            // cells, to the background set when it is sent.
+            // cells, to the background set when it is sent. A row that fills
+            // the width has nothing left to clear, and autowrap is off: the
+            // cursor stands on its last cell, where EL would erase it.
             paint(&mut body, self.ground);
-            body.push_str("\x1b[K");
+            if used < usize::from(self.size.0) {
+                body.push_str("\x1b[K");
+            }
         }
         if body.is_empty() && old.is_some_and(|old| old.caret == self.caret) {
             return Vec::new();

@@ -180,6 +180,19 @@ fn painter_minimizes_rows_and_invalidates_on_resize() {
 }
 
 #[test]
+fn a_full_row_keeps_its_last_cell_but_a_short_row_is_cleared() {
+    // Autowrap is off while a frame draws: after the last cell of a full row
+    // the cursor still stands on it, and an erase from there would take the
+    // cell back. A short row has cells after the cursor for the erase.
+    let full = String::from_utf8(self::frame((4, 1), &["abcd"]).diff(None)).unwrap();
+    assert!(full.contains("abcd"), "{full:?}");
+    assert!(!full.contains("\x1b[K"), "{full:?}");
+    let short = String::from_utf8(self::frame((4, 1), &["ab"]).diff(None)).unwrap();
+    assert!(short.contains("ab"), "{short:?}");
+    assert!(short.contains("\x1b[K"), "{short:?}");
+}
+
+#[test]
 fn painter_sanitizes_even_raw_lines_and_preserves_columns() {
     let lines = [Line::raw(Style::Text, "a\x1b[2J\n\r\t\u{009b}b".into())];
     let frame = Frame::new((80, 1), &lines, None, &Theme::default()).unwrap();
