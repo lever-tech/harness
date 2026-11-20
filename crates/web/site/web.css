@@ -1,0 +1,695 @@
+:root {
+  color-scheme: dark;
+  --background: #000;
+  --surface: #111;
+  --hover: #1c1c1c;
+  --edge: #606060;
+  --rule: #292929;
+  --ink: #e9e9e9;
+  --muted: #aaa;
+  --accent: #c3d0ff;
+  --caution: #efcc96;
+  --gutter: clamp(1rem, 4vw, 3rem);
+  --measure: 43rem;
+  --mono: ui-monospace, "SFMono-Regular", Consolas, monospace;
+}
+
+* {
+  box-sizing: border-box;
+}
+[hidden] {
+  display: none !important;
+}
+
+body {
+  margin: 0;
+  overflow: hidden;
+  background: var(--background);
+  color: var(--ink);
+  font: 1rem/1.65 system-ui, sans-serif;
+}
+
+h1, h2, p, pre, dl, dd {
+  margin: 0;
+}
+
+button, summary {
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+button, textarea, select, input {
+  color: inherit;
+  font: inherit;
+}
+
+button {
+  min-block-size: 2.75rem;
+  padding: 0.35rem 0.7rem;
+  border: 0;
+  border-radius: 0.35rem;
+  background: transparent;
+  font-size: 0.875rem;
+  font-weight: 600;
+}
+
+button:enabled:hover, summary:hover {
+  background: var(--hover);
+}
+button:disabled {
+  color: #767676;
+  cursor: default;
+}
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.sr-only {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.hint {
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+
+#app {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  grid-template-areas: 'feedback' 'workspace';
+  block-size: 100vh;
+  block-size: 100dvh;
+}
+
+/* The first row has zero height in normal operation. */
+#feedback {
+  grid-area: feedback;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.35rem 1rem;
+  padding: 0.125rem var(--gutter);
+  max-block-size: min(10rem, 24dvh);
+  overflow: auto;
+  color: var(--muted);
+  font-size: 0.875rem;
+  overflow-wrap: anywhere;
+}
+
+#feedback:not(:has(p:not([hidden], :empty), button:not([hidden]))),
+#feedback p:empty {
+  display: none;
+}
+
+#workspace {
+  grid-area: workspace;
+  display: grid;
+  grid-template-columns: clamp(14rem, 21vw, 18rem) minmax(0, 1fr);
+  min-block-size: 0;
+}
+
+#roster-pane, #transcript, .prose pre, .table-scroll {
+  scrollbar-color: #4b4b4b transparent;
+  scrollbar-width: thin;
+}
+
+#roster-pane {
+  min-block-size: 0;
+  min-inline-size: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 1.5rem 1.15rem;
+  border-inline-end: 1px solid var(--rule);
+}
+
+#roster-heading {
+  padding-inline: 0.65rem;
+  margin-block-end: 0.4rem;
+  color: var(--muted);
+  font-size: 0.875rem;
+  font-weight: 600;
+}
+
+#create-toggle {
+  display: list-item;
+  align-content: center;
+  min-block-size: 2.75rem;
+  padding-inline: 0.65rem;
+  border-radius: 0.35rem;
+  list-style-position: inside;
+  font-size: 0.875rem;
+  font-weight: 600;
+}
+
+#create-form {
+  display: grid;
+  gap: 0.75rem;
+  padding: 0.55rem 0.65rem 0.75rem;
+}
+
+#create-submit {
+  justify-self: start;
+}
+
+.field {
+  display: grid;
+  gap: 0.25rem;
+}
+.field label {
+  font-size: 0.875rem;
+}
+.field .hint {
+  display: block;
+  font-size: 0.75rem;
+}
+
+input, select, textarea {
+  min-inline-size: 0;
+  inline-size: 100%;
+  min-block-size: 2.75rem;
+  padding: 0.5rem 0.65rem;
+  border: 1px solid var(--edge);
+  border-radius: 0.4rem;
+  background: var(--surface);
+}
+
+#roster, #blocks {
+  padding: 0;
+  margin: 0;
+  list-style: none;
+}
+
+#roster {
+  margin-block-start: 0.75rem;
+}
+#roster-empty {
+  margin: 0.75rem 0.65rem;
+}
+
+/* What the page holds that no session on screen shows: a prompt whose
+   session left the list, one still in the air from another session, and a
+   draft whose session the list does not show. */
+#recovery {
+  margin-block-start: 1.25rem;
+  padding-block-start: 0.75rem;
+  border-block-start: 1px solid var(--rule);
+  overflow-wrap: anywhere;
+}
+#recovery h2 {
+  padding-inline: 0.65rem;
+  margin-block-end: 0.4rem;
+  color: var(--muted);
+  font-size: 0.875rem;
+  font-weight: 600;
+}
+#recovery-items {
+  padding: 0;
+  margin: 0;
+  list-style: none;
+}
+.held {
+  padding: 0.45rem 0.65rem 0.5rem;
+  border-radius: 0.35rem;
+}
+.held + .held {
+  margin-block-start: 0.3rem;
+}
+.held[data-kind="kept"] {
+  background: var(--surface);
+}
+.held-head {
+  font-size: 0.875rem;
+  font-weight: 600;
+}
+.held-session {
+  font: 0.8125rem/1.6 var(--mono);
+  overflow-wrap: anywhere;
+}
+.held-why {
+  margin-block: 0.1rem 0.35rem;
+  color: var(--muted);
+  font-size: 0.8125rem;
+}
+.held-text {
+  max-block-size: 9rem;
+  overflow: auto;
+  padding: 0.4rem 0.5rem;
+  border-radius: 0.3rem;
+  background: var(--background);
+  font: 0.8125rem/1.5 var(--mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.held .controls {
+  margin-block-start: 0.35rem;
+}
+
+.row-button {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem;
+  inline-size: 100%;
+  padding-inline-start: calc(0.65rem + var(--depth, 0) * 0.4rem);
+  text-align: start;
+  font-weight: 500;
+}
+
+.row[data-selected="true"] .row-button {
+  background: var(--surface);
+  font-weight: 650;
+}
+.row-button:focus-visible {
+  outline-offset: -2px;
+}
+.session-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.attention {
+  color: var(--muted);
+  font-size: 0.75rem;
+}
+.row[data-attention="asking"] .attention {
+  color: var(--caution);
+}
+
+#conversation-pane {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-block-size: 0;
+  min-inline-size: 0;
+}
+
+.conversation-nav {
+  display: flex;
+  align-items: center;
+  gap: 0.7rem;
+  inline-size: min(100%, calc(var(--measure) + 2 * var(--gutter)));
+  min-block-size: 3rem;
+  margin-inline: auto;
+  padding-inline: var(--gutter);
+}
+
+#conversation-heading {
+  min-inline-size: 0;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 0.875rem;
+  font-weight: 550;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#back {
+  display: none;
+}
+
+#empty {
+  display: grid;
+  flex: 1 1 auto;
+  place-content: center;
+  padding: 1rem var(--gutter);
+}
+
+#transcript {
+  position: relative;
+  flex: 1 1 0;
+  min-block-size: 0;
+  overflow: auto;
+  overflow-anchor: none;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable both-edges;
+  padding: 1rem var(--gutter) 1.25rem;
+}
+
+#transcript:focus-visible {
+  outline-offset: -2px;
+}
+.reading {
+  max-inline-size: var(--measure);
+  margin-inline: auto;
+}
+
+.window-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.window-head:has(:not([hidden])) {
+  margin-block-end: 1.1rem;
+}
+
+#blocks {
+  display: grid;
+  gap: 1.2rem;
+}
+.block {
+  min-inline-size: 0;
+  margin-inline-start: calc(var(--depth, 0) * min(0.55rem, 1.2vw));
+}
+.block-kind {
+  color: var(--muted);
+  font-size: 0.8125rem;
+}
+.plain {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  font: inherit;
+}
+
+.block[data-kind="you"], .block[data-kind="answer"] {
+  margin-block: 0.55rem;
+}
+
+.block[data-kind="you"] {
+  justify-self: end;
+  max-inline-size: min(92%, 36rem);
+  padding: 0.55rem 0.85rem;
+  border-radius: 0.55rem;
+  background: var(--surface);
+}
+
+/* A list of what was done, and what a rewind left behind, stands at the
+   depth of the work it holds: one line, secondary, and never folded. */
+.block:is([data-kind="work"], [data-kind="group"], [data-kind="rewound"]) {
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+
+.activity {
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+.activity summary {
+  overflow: hidden;
+  padding: 0.25rem 0.35rem;
+  list-style-position: inside;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+:is(.activity, #create-panel) > summary::marker {
+  content: '▸  ';
+}
+
+:is(.activity, #create-panel)[open] > summary::marker {
+  content: '▾  ';
+}
+.activity-body {
+  margin: 0.25rem 0 0.5rem;
+  padding: 0.65rem 0.8rem;
+  background: var(--surface);
+  font: 0.8125rem/1.6 var(--mono);
+}
+
+.prose {
+  overflow-wrap: anywhere;
+}
+.prose > :first-child {
+  margin-block-start: 0;
+}
+.prose > :last-child {
+  margin-block-end: 0;
+}
+
+.prose p, .prose ul, .prose ol, .prose blockquote, .prose .table-scroll,
+.prose pre {
+  margin-block: 0.7rem;
+}
+
+.prose :is(h1, h2, h3, h4, h5, h6) {
+  margin: 1.3em 0 0.45em;
+  font-size: 1.05rem;
+  font-weight: 650;
+  line-height: 1.25;
+  text-wrap: pretty;
+}
+
+.prose h1 {
+  font-size: 1.55rem;
+}
+.prose h2 {
+  font-size: 1.3rem;
+}
+.prose h3 {
+  font-size: 1.15rem;
+}
+.prose li > :is(ul, ol) {
+  margin-block: 0;
+}
+.prose :is(ul, ol) {
+  padding-inline-start: 1.65em;
+}
+.prose blockquote {
+  margin-inline: 0;
+  padding-inline-start: 0.9rem;
+  border-inline-start: 2px solid var(--edge);
+  color: var(--muted);
+}
+
+.prose a {
+  color: var(--accent);
+  text-underline-offset: 0.2em;
+}
+.prose hr {
+  margin-block: 1.2rem;
+  border: 0;
+  border-block-start: 1px solid var(--rule);
+}
+.prose code {
+  font: 0.875em/1.6 var(--mono);
+}
+.prose :not(pre) > code {
+  padding: 0.08em 0.28em;
+  border-radius: 0.2em;
+  background: var(--hover);
+}
+.prose pre {
+  overflow: auto;
+  padding: 0.8rem 0.95rem;
+  border-radius: 0.35rem;
+  background: var(--surface);
+  font: 0.875rem/1.6 var(--mono);
+}
+.prose pre code {
+  font: inherit;
+}
+.prose .table-scroll {
+  overflow: auto;
+}
+.prose table {
+  border-collapse: collapse;
+}
+.prose th, .prose td {
+  padding: 0.35rem 0.85rem;
+  text-align: start;
+}
+.prose [data-align="left"] {
+  text-align: left;
+}
+
+.prose [data-align="center"] {
+  text-align: center;
+}
+
+.prose [data-align="right"] {
+  text-align: right;
+}
+
+.prose th {
+  background: var(--surface);
+  font-weight: 650;
+}
+.prose td {
+  border-block-end: 1px solid var(--rule);
+}
+
+.turn-end {
+  margin-block-start: 1.05rem;
+}
+#blocks:not(:has(.block:not([hidden]))) + .turn-end {
+  margin-block-start: 0;
+}
+.turn-end > :not([hidden]) ~ :not([hidden]) {
+  margin-block-start: 0.7rem;
+}
+
+/* The dock: the draft and what is running, pinned below the reading area,
+   outside the transcript, so scrolling back leaves both in reach. */
+#dock {
+  position: relative;
+  flex: none;
+  border-block-start: 1px solid var(--rule);
+  padding-block: 0.5rem 0.6rem;
+}
+
+.dock-main {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  inline-size: min(100%, calc(var(--measure) + 2 * var(--gutter)));
+  margin-inline: auto;
+  padding-inline: var(--gutter);
+}
+
+#turn-state {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+
+#phase[data-active="true"]::before,
+.block[data-active="true"] summary::after {
+  display: inline-block;
+  inline-size: 0.65em;
+  block-size: 0.65em;
+  border: 0.1em solid currentColor;
+  border-inline-end-color: transparent;
+  border-radius: 50%;
+  content: '';
+  animation: progress-turn 0.8s linear infinite;
+}
+#phase[data-active="true"]::before {
+  margin-inline-end: 0.5em;
+}
+.block[data-active="true"] summary {
+  position: relative;
+  padding-inline-end: 1.65em;
+}
+.block[data-active="true"] summary::after {
+  position: absolute;
+  inset-inline-end: 0.6em;
+  inset-block-start: 0.65em;
+}
+@keyframes progress-turn {
+  to { transform: rotate(1turn); }
+}
+@media (prefers-reduced-motion: reduce) {
+  #phase[data-active="true"]::before,
+  .block[data-active="true"] summary::after {
+    animation: none;
+  }
+}
+
+#stop {
+  margin-inline-start: auto;
+}
+
+#approval, #pending, #refused {
+  overflow-wrap: anywhere;
+}
+#approval h2, #pending h2, #refused h2 {
+  font-size: 1rem;
+  font-weight: 650;
+}
+#approval-heading {
+  color: var(--caution);
+}
+#approval dl {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 0.3rem 0.75rem;
+  margin-block: 0.6rem;
+  font-size: 0.875rem;
+}
+#approval dt {
+  color: var(--muted);
+}
+#approval pre, #pending pre, #refused pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: inherit;
+}
+#approval pre:is(#approval-arguments, #approval-loads) {
+  font: 0.8125rem/1.6 var(--mono);
+}
+.controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+#approval .allow, #create-submit:enabled {
+  background: var(--hover);
+}
+
+#composer {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  gap: 0.25rem 0.5rem;
+}
+
+#draft-limit {
+  grid-column: 1 / -1;
+  grid-row: 2;
+  margin-block-start: 0.25rem;
+}
+#draft {
+  min-block-size: 3rem;
+  max-block-size: min(14rem, 48dvh);
+  resize: vertical;
+  line-height: 1.35;
+}
+#draft::placeholder {
+  color: var(--muted);
+}
+#send {
+  min-inline-size: 3.6rem;
+}
+#send:enabled {
+  color: var(--accent);
+}
+/* The way back to the tail stands just above the dock it belongs to. */
+#latest {
+  position: absolute;
+  inset-block-end: calc(100% + 0.4rem);
+  inset-inline-end: max(var(--gutter), calc((100% - var(--measure)) / 2));
+  background: var(--hover);
+  box-shadow: 0 1px 10px var(--background);
+}
+
+@media (min-width: 47.501rem) {
+  .conversation-nav {
+    display: none;
+  }
+}
+
+@media (max-width: 47.5rem) {
+  #workspace {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  #roster-pane {
+    padding-inline: var(--gutter);
+    border-inline-end: 0;
+  }
+
+  #app[data-view="roster"] #conversation-pane,
+  #app[data-view="conversation"] #roster-pane {
+    display: none;
+  }
+
+  #back {
+    display: block;
+    margin-inline-start: -0.55rem;
+  }
+  #transcript {
+    scrollbar-gutter: auto;
+    padding-block-start: 0.55rem;
+  }
+}

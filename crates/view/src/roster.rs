@@ -10,8 +10,11 @@ use std::collections::BTreeMap;
 /// One session in the list, in words.
 pub struct Row {
     pub id: String,
-    /// What it is called, set in by how far beneath its root it is.
+    /// What it is called, set in by how far beneath its root it is where
+    /// the list prints it that way: see `row` and `tree`.
     pub name: String,
+    /// How far beneath its root it stands: 0 for a session a person began.
+    pub depth: usize,
     /// How it stands, in a word or two.
     pub about: String,
     /// Of what: see [`detail`]. Empty when there is nothing to say.
@@ -31,15 +34,43 @@ pub fn rows(briefs: &BTreeMap<String, Brief>, shown: Option<&str>, now_unix_ms: 
         .collect()
 }
 
-/// One session of `briefs` as the list words it at `now_unix_ms`.
+/// The whole tree at `now_unix_ms`, in the order of `roster::tree`: every
+/// saved session, each with how far beneath its root it stands and the
+/// name it is called. Where a list sets a name in by that depth is the
+/// list's to decide.
+pub fn tree(briefs: &BTreeMap<String, Brief>, shown: Option<&str>, now_unix_ms: u64) -> Vec<Row> {
+    let listed = roster::tree(briefs.values());
+
+    listed
+        .into_iter()
+        .map(|(_, brief)| worded(briefs, brief, shown, now_unix_ms))
+        .collect()
+}
+
+/// One session of `briefs` as a printed line words it at `now_unix_ms`:
+/// its name set in by how far beneath its root it is.
 pub fn row(
     briefs: &BTreeMap<String, Brief>,
     brief: &Brief,
     shown: Option<&str>,
     now_unix_ms: u64,
 ) -> Row {
+    let mut row = worded(briefs, brief, shown, now_unix_ms);
+
+    row.name = format!("{}{}", "  ".repeat(row.depth), row.name);
+    row
+}
+
+/// One session as a row says it: the words of `name`, `about`, `detail`
+/// and `aside`, and how far in it stands.
+fn worded(
+    briefs: &BTreeMap<String, Brief>,
+    brief: &Brief,
+    shown: Option<&str>,
+    now_unix_ms: u64,
+) -> Row {
     let depth = brief.id.matches('/').count();
-    let name = format!("{}{}", "  ".repeat(depth), label(briefs, &brief.id));
+    let name = label(briefs, &brief.id);
 
     let unseen =
         matches!(brief.attention(), Attention::Failed | Attention::Unseen) && brief.fault.is_none();
@@ -58,6 +89,7 @@ pub fn row(
     Row {
         id: brief.id.clone(),
         name,
+        depth,
         about: about.join(" · "),
         detail: detail(brief).unwrap_or_default().into(),
         aside,

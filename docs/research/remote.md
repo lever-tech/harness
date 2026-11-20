@@ -43,25 +43,29 @@ becoming another product. Desktop and mobile Tauri shells are in scope.
   The browser serializes posts; the bridge never retries a lost mutation.
 - Keep the cross-site stream-request refusal on every new session route.
   A browser can carry proxy admission even for a request another page made.
-- Keep reconnect in the shared view, not a second browser state machine.
-  `lh.js` aborts after 45 s of silence, including keepalives sent every 15 s.
-  This is not evidence that a suspended phone keeps running timers or JS.
+- The native page uses a 45 s silence watchdog with the bridge's 15 s
+  keepalives. Browser suspension still needs an actual device test.
 
-## Why compile the view instead of replacing it?
+## What can the native page reuse?
 
-- `crates/page` uses the terminal's `lh_view::app::App`. Two JSON exports
-  leave browser effects and DOM painting to a framework-free `web/lh.js`.
-  One behaviour avoids divergent commands, approvals and session identities.
-  Server-side input adds network latency; a JS rewrite duplicates the reducer.
-- `crates/lh/build.rs` builds the module offline with the same lockfile and
-  embeds it. The separate target directory avoids the outer Cargo lock;
-  host compiler flags and wrappers must not leak into the WebAssembly build.
-- Rows are the foundation, not the intended default. The owner wants native
-  page elements with a terminal-look toggle: "Make sure it is lean, coherent
-  and lightweight so users do not need to instal megabytes of wasm binaries
-  first to get it work." [D-59]
-- The phone roster is intended as the first screen; on a wide page it stands
-  beside the conversation. This is not implemented by painting terminal rows.
+- `mk build-web` builds `target/release/lh` with the native page. Run
+  `target/release/lh serve` and open its printed address privately, with
+  the trailing slash. The ordinary Cargo build still serves the HTTP
+  bridge only. The virtual terminal grid and its toggle stay removed.
+- The pre-rewrite client did render semantic DOM, including a native
+  composer, Markdown blocks, and call and approval controls. See
+  `62ef59a:web/{composer,document,app}.mjs` and the old audit at
+  `6b0537c:docs/overhaul/web.md`. They are references; their endpoints and
+  reducer differ from the current daemon's.
+- The rewrite retains the `Up`/`Down` protocol, `lh_session::protocol::Mirror`
+  and portable view types. `lh-web` projects semantic blocks and the same
+  session order as the TUI. The browser wraps, scrolls and edits. Narrow
+  pages open at the roster; wide pages show it beside the conversation.
+  The conversation renders assistant Markdown, folds technical activity and
+  puts the composer at the end of the thread. Deeper tool inspection is open.
+- The removed grid compiled `lh_view::app::App` into a Wasm module:
+  1,143,412 bytes raw and 328,779 bytes with gzip in release. That measures
+  the old grid, not a size requirement for the native page.
 
 ## What does the app cost beyond a window?
 
@@ -79,8 +83,11 @@ becoming another product. Desktop and mobile Tauri shells are in scope.
 - An unsigned Tauri 2.12.5 attach spike built and passed offline file-input
   tests on aarch64-darwin without a GUI session. Its measured Nix closure is
   50,086,024 bytes, excluding macOS frameworks, not an APK/IPA or app size.
-  No live WKWebView attachment or signed distribution is qualified; the
-  spike is not a shipped app in the rewritten workspace.
+  The source is in `62ef59a:desktop/`; the rewrite removed it in `82f4417`.
+  It took a private startup file from the old `lh serve`, opened its page,
+  stayed on that origin, and gave the page no Tauri capabilities. It had no
+  sidecar. Live WKWebView attachment, mobile builds and signed distribution
+  were not tested.
 - Native notifications do not supply remote push. iOS web push requires a
   Home Screen web app and permission requested after user interaction.
   Source: <https://webkit.org/blog/13878/web-push-for-web-apps-on-ios-and-ipados/>.
@@ -99,38 +106,46 @@ becoming another product. Desktop and mobile Tauri shells are in scope.
   open. Trying `websocketd lh pipe` is an unqualified carrier experiment,
   not a reason to add a second built-in browser protocol. [X118]
 
-## What is left, in order?
+## What did the browser smoke test establish?
 
-1. **Real devices and carriers.** Nothing is tried outside headless Chrome
-   on the development machine: no real device and no carrier. For each
-   carrier, check event buffering, stream survival, backgrounding and return
-   on a phone, including the 45 s watchdog. Put each working recipe in the
-   manual in two or three lines. This live check needs the owner on a phone.
-2. **The native page.** Export `lh_view` conversation blocks beside rows
-   (`crates/view/src/page`, `outline`), including role, spans and state.
-   Let the browser wrap, scroll, select text and follow links. Give the phone
-   its own keyboard, a real draft text field and question buttons. Keep key
-   and tap meaning in the reducer. Start with reading, answering `allow?`,
-   sending a prompt and moving between sessions needing attention. Keep rows
-   as the toggle.
-3. **Size.** The foundation release module measures 1,143,412 bytes raw and
-   328,779 bytes with gzip. Find the large parts before cutting, using
-   `twiggy` or `wasm-objdump` through Nix. Candidates are `serde_json`,
-   Markdown, width tables and formatting. Do not add an lh compressor:
-   document compression at the proxy.
-4. **Missing page actions.** `Edit` and `Read` return "a page has no editor
-   to open": show text in the page and edit it in a text field. Initial
-   creation uses the daemon's default profile and sends an empty directory,
-   which selects the host's home. Decide remote profile/directory selection
-   with the environment contract.
-   The shared new-session menu already accepts a profile. Finish row-view
-   copy and selection, links, notifications with permission asked on a tap,
-   never at load, and the mark as the page icon.
-5. **The app.** A Tauri window opens a running `lh serve` address or starts
-   `lh pipe` and speaks its lines directly, without device-side HTTP. On a
-   phone the host is elsewhere, so use the address. Keep the shell free of
-   product logic. Build this second toolchain outside the main workspace so
-   ordinary lh builds do not acquire it.
-6. **The manual.** Expand the current `cli/help.rs` note into a `serve`
-   section. Add `lh serve` to the unattended-host launcher recipe with
-   `--rest 0`.
+The native browser smoke starts a scratch daemon and a local fake provider:
+
+```sh
+mk build-web
+node docs/kit/web/smoke.mjs target/release/lh /path/to/chromium
+```
+
+Chromium 156 passed the workflow at desktop and phone widths. A newly made
+draft stayed out of the roster until its first prompt. The second tab
+picked up the running session through a loopback proxy mounted at a path
+prefix. A forced stream drop caught up without duplicating the prompt or
+provider request. The provider released the held reply after both tabs
+closed, and a fresh tab showed the result. Switching restored the draft,
+selection and transcript position on a saved session.
+The smoke checks Stop, the draft limits, Markdown structure and link safety,
+folded tool output, and approval with the full call visible. This does not
+qualify a soft keyboard, backgrounding or a remote carrier.
+
+The `mk build-web` module with Markdown measures 1,136,012 bytes. The bridge
+serves it uncompressed. For an interactive test against a local fake, run
+`python3 docs/kit/web/phone.py --lh target/release/lh`. Keep the keyed URL
+private. The fixture releases its held reply on Enter or after two minutes.
+
+## What remains open?
+
+See the [native web client plan](web-client-plan.md) for the implementation
+sequence and acceptance checks.
+
+1. **Phone qualification.** Check the soft keyboard, touch selection,
+   background and return, then test a forced disconnect through the carrier.
+2. **Everyday web actions.** Add the queue controls, recall and attached
+   files, history search and browser equivalents for Read and
+   Edit. A browser-created session takes a configured profile and a path
+   on the daemon host; leave notifications for a demonstrated need.
+3. **App.** Reuse the native page in a thin Tauri window. First qualify
+   attachment in a real WebView. On desktop, opening a running `lh serve`
+   address is the smaller step; `lh pipe` is a possible local host path,
+   not part of the old spike. On mobile use a remote host. Keep the app
+   toolchain outside the main workspace.
+4. **Manual.** Document qualified carriers and the unattended-host recipe
+   with `lh serve` and daemon `--rest 0`.

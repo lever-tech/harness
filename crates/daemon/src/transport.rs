@@ -3,9 +3,10 @@ use lh_core::error::{Error, Result};
 use serde::Serialize;
 use std::io::{self, BufRead, Write};
 
-pub(crate) const RECORD_LIMIT: usize = 16 * 1024 * 1024;
-pub(crate) const PAGE_RECORDS: usize = 4;
-pub(crate) const LINE_LIMIT: usize = PAGE_RECORDS * RECORD_LIMIT + 64 * 1024;
+pub(crate) use lh_session::protocol::{LINE_LIMIT, RECORD_LIMIT};
+
+#[cfg(feature = "server")]
+pub(crate) use lh_session::protocol::PAGE_RECORDS;
 
 pub(crate) fn read_line(reader: &mut impl BufRead, limit: usize) -> Result<Option<Vec<u8>>> {
     read_line_checked(reader, limit, |_| Ok(()))

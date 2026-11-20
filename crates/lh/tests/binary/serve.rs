@@ -1,4 +1,4 @@
-//! The page and the daemon's lines over HTTP, through the real executable.
+//! The real HTTP bridge, with a page only in builds that bundle one.
 use super::daemon::{self, Owner};
 use lh_session::protocol::VERSION;
 use lh_testkit::{Peer, tempdir};
@@ -21,7 +21,7 @@ fn asked(address: &str, request: &str) -> String {
 }
 
 #[test]
-fn serve_gives_the_page_under_its_key_and_joins_a_stream_to_the_daemon() {
+fn serve_confines_routes_and_joins_a_stream_to_the_daemon() {
     let provider = Peer::start(Vec::new());
     let root = tempdir();
     daemon::settings(root.path(), &provider);
@@ -48,22 +48,40 @@ fn serve_gives_the_page_under_its_key_and_joins_a_stream_to_the_daemon() {
 
     let get = |path: &str| asked(address, &format!("GET {path} HTTP/1.1\r\nhost: x\r\n\r\n"));
 
-    // The page, its script and its module are under the key, and nothing
-    // is anywhere else.
-    let page = get(&format!("/{key}/"));
-    assert!(page.starts_with("HTTP/1.1 200 OK\r\n"), "{page}");
-    assert!(page.contains("cache-control: no-store") && page.contains("lh.js"));
-    assert!(get(&format!("/{key}/lh.js")).contains("text/javascript"));
-    assert!(get(&format!("/{key}/lh.wasm")).contains("application/wasm"));
+    let root = get(&format!("/{key}/"));
+    assert!(root.contains("cache-control: no-store"));
+
+    #[cfg(not(feature = "web"))]
+    {
+        assert!(root.starts_with("HTTP/1.1 404 "));
+        assert!(root.contains("content-type: text/plain; charset=utf-8"));
+        assert!(root.ends_with("\r\n\r\nno web client is served"));
+    }
+
+    #[cfg(feature = "web")]
+    {
+        assert!(root.starts_with("HTTP/1.1 200 "));
+        assert!(root.contains("content-type: text/html; charset=utf-8"));
+        assert!(root.contains("frame-ancestors 'none'\r\n"));
+    }
 
     for path in [
         "/",
         "/lh.js",
+        "/lh.wasm",
+        "/web.wasm",
+        "/web.mjs",
         "/wrong/",
         &format!("/{key}"),
+        &format!("/{key}/lh.js"),
+        &format!("/{key}/lh.wasm"),
+        &format!("/{key}/%2e%2e/web.wasm"),
         &format!("/{key}/up/a"),
     ] {
-        assert!(get(path).starts_with("HTTP/1.1 404 "), "{path}");
+        let answer = get(path);
+
+        assert!(answer.starts_with("HTTP/1.1 404 "), "{path}");
+        assert!(answer.ends_with("\r\n\r\nnothing here"), "{path}");
     }
 
     // A stream is a connection to the daemon: what is sent up to its name
@@ -107,6 +125,10 @@ fn serve_gives_the_page_under_its_key_and_joins_a_stream_to_the_daemon() {
         line,
         format!("data: {{\"type\":\"hello\",\"version\":{VERSION}}}\n")
     );
+
+    line.clear();
+    events.read_line(&mut line).unwrap();
+    assert_eq!(line, "\n", "the SSE event must end with a blank line");
 
     serve.kill().unwrap();
     serve.wait().unwrap();

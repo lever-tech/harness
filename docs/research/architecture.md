@@ -57,9 +57,11 @@ It preserves the reasons for them, rejected alternatives and useful open ideas.
 - A client may disappear while accepted work continues. Separating its
   lifetime from execution supports many windows and remote supervision
   without transferring ownership of the session.
-- `lh-view::app::App` holds interaction state for both surfaces. Separate
-  controllers lose because keys, folds and approvals would acquire different
-  meanings. `lh-terminal` handles the tty; `lh-page` supplies browser glue.
+- `lh-view::app::App` holds terminal interaction state. A native browser
+  client in `lh-web` shares the session mirror, roster, transcript block
+  structure and seen timer. Its small Wasm boundary carries semantic data
+  and protocol lines. The browser edits and renders in the DOM; no code
+  calls the terminal screen painter. The `lh-page` grid adapter was removed.
 - The host connection can travel through a command; `lh pipe` and the HTTP
   page carrier forward it rather than interpret agent operations. Transport
   frameworks do not remove the need to define lh's own messages.
@@ -129,9 +131,8 @@ It preserves the reasons for them, rejected alternatives and useful open ideas.
   learning provider codecs. The daemon joins them. A separate view-vocabulary
   crate loses because the remaining pieces have too few users. [D-38]
 - `lh-front` depends on core and holds text/display primitives. `lh-view`
-  depends on core, session and front. `lh-page` depends on front, session and
-  view; `lh-terminal` depends on core and front. Platform input and painting
-  must not become prerequisites for reusing interaction semantics.
+  depends on core, session and front. `lh-terminal` depends on core and front.
+  `lh-web` depends on core, session and view, without terminal I/O.
 - `lh-yaml` owns parsing policy over `saphyr-parser`. `lh-config` depends on
   yaml, core, wire and front. The wire edge checks reserved request fields;
   it is not permission for the session or view to depend on provider code.
@@ -139,10 +140,9 @@ It preserves the reasons for them, rejected alternatives and useful open ideas.
   `lh-daemon` depends on host, core, session, wire and optional config. `lh`
   composes config, core, front, host, daemon, session, terminal and view.
   `lh-testkit` is test support, not a production execution layer.
-- The browser-target check covers core, wire, yaml, config, front, session
-  and view (`flake.nix`). Page is itself built as browser Wasm. Host, daemon
-  and terminal use native Unix facilities; a browser client is not a
-  process-free phone host. The latter still needs a different host adapter.
+- The browser-target check covers core, wire, yaml, config, front, session,
+  view and web (`flake.nix`). Host, daemon and terminal use native Unix
+  facilities; the browser is a client, not a phone host.
 - The native owner uses blocking workers, not Tokio. Changing the executor
   would not remove admission, descriptor or ownership limits. Dependency
   seams stay replaceable; importing a networking stack is not a structural

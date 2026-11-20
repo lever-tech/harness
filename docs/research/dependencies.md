@@ -78,12 +78,18 @@ Native Windows is not a goal, removing crossterm's main adoption argument.
 mouse/focus and row diffs, not emulation. A framework does not replace history
 or the composer; the browser shares the pure view, not native terminal I/O.
 
+`lh-web` uses `pulldown-cmark` without its HTML renderer for semantic
+CommonMark blocks, including nested lists that the terminal's line projection
+cannot represent. The parser adds `unicase` to the lockfile. The ES modules
+use the browser's DOM, fetch and WebAssembly APIs. Plain native builds need
+neither the browser parser nor a Wasm linker.
+
 ## Which packages are in Cargo.lock now?
 
-Lock enumeration gives 66 package/version identities: 13 workspace, 53 registry.
+Lock enumeration gives 68 package/version identities: 13 workspace, 55 registry.
 Build/dev and inactive targets count, not just linked runtime crates.
 - `arraydeque`: YAML scanner lookahead.
-- `bitflags`: Apple security flags.
+- `bitflags`: Apple security flags and Markdown parser options.
 - `cc`: build ring native code.
 - `cfg-if`: target-specific selection.
 - `core-foundation`: Apple object wrappers.
@@ -98,18 +104,19 @@ Build/dev and inactive targets count, not just linked runtime crates.
 - `lh-daemon`: session actors and workers.
 - `lh-front`: styled lines, Markdown and widths.
 - `lh-host`: native I/O, HTTP, MCP and credentials.
-- `lh-page`: browser/WASM view adapter.
 - `lh-session`: log fold and pure session machine.
 - `lh-terminal`: Unix terminal input and painting.
 - `lh-testkit`: development-only fixtures and peers.
 - `lh-view`: shared composer, outline and interaction.
+- `lh-web`: portable browser session coordinator and Wasm boundary.
 - `lh-wire`: provider codecs and SSE.
 - `lh-yaml`: bounded marked YAML trees.
 - `libc`: Unix syscall bindings.
-- `memchr`: JSON byte searching.
+- `memchr`: byte searching in JSON and Markdown.
 - `once_cell`: TLS lazy initialization.
 - `openssl-probe`: Unix certificate paths, not OpenSSL TLS.
 - `proc-macro2`: derive token representation.
+- `pulldown-cmark`: CommonMark parsing for browser DOM projection.
 - `quote`: derive token generation.
 - `regex-lite`: policy and tool-pattern matching.
 - `ring`: TLS crypto, hashes and signatures.
@@ -130,6 +137,7 @@ Build/dev and inactive targets count, not just linked runtime crates.
 - `syn`: derive syntax parsing.
 - `thiserror`: YAML parser error derives.
 - `thiserror-impl`: error derive implementation.
+- `unicase`: case-insensitive Markdown reference labels.
 - `unicode-ident`: derive identifier parsing.
 - `unicode-width`: terminal display-cell widths.
 - `untrusted`: checked crypto-input reading.

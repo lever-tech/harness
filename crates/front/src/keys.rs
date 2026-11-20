@@ -97,13 +97,13 @@ impl Key {
 }
 
 impl Key {
-    /// A key as config writes it: `esc`, `enter`, `tab`, `up`, `ctrl+g`,
-    /// `alt+x`, `shift+tab`. Only what a terminal sends apart is accepted:
-    /// Ctrl-I, Ctrl-M, and Ctrl-H are Tab, Enter, and Backspace; a bare letter
-    /// would replace typing; a capital arrives as itself.
-    pub fn parse(text: &str) -> Result<Self> {
-        let invalid = || Error::new("InvalidKey").with(Fact::Detail("key", text.into()));
-        let (modifiers, name) = text.rsplit_once('+').unwrap_or(("", text));
+    /// One binding token, including names, a lone `+`, and bare characters.
+    pub fn read(text: &str) -> Option<Self> {
+        let (modifiers, name) = if text == "+" {
+            ("", text)
+        } else {
+            text.rsplit_once('+').unwrap_or(("", text))
+        };
         let mut key = Self::new(Code::Other);
         if !modifiers.is_empty() {
             for modifier in modifiers.split('+') {
@@ -111,10 +111,10 @@ impl Key {
                     "ctrl" => &mut key.control,
                     "alt" => &mut key.alt,
                     "shift" => &mut key.shift,
-                    _ => return Err(invalid()),
+                    _ => return None,
                 };
                 if std::mem::replace(flag, true) {
-                    return Err(invalid());
+                    return None;
                 }
             }
         }
@@ -122,6 +122,7 @@ impl Key {
             "esc" | "escape" => Code::Esc,
             "enter" | "return" => Code::Enter,
             "tab" => Code::Tab,
+            "space" => Code::Char(' '),
             "backspace" => Code::Backspace,
             "delete" => Code::Delete,
             "left" => Code::Left,
@@ -134,22 +135,34 @@ impl Key {
             "pgdn" | "pagedown" => Code::PageDown,
             _ => {
                 let mut chars = name.chars();
-                match (chars.next(), chars.next()) {
-                    (Some(ch), None) if !ch.is_control() && !ch.is_whitespace() => Code::Char(ch),
-                    _ => return Err(invalid()),
+                let ch = chars.next()?;
+                if chars.next().is_some() || ch.is_control() || ch.is_whitespace() {
+                    return None;
                 }
+                Code::Char(ch)
             }
         };
+        Some(key)
+    }
+
+    /// One standalone shortcut that does not take a character from typing.
+    /// Ctrl-I, Ctrl-M and Ctrl-H are Tab, Enter and Backspace.
+    pub fn parse(text: &str) -> Result<Self> {
+        let invalid = || Error::new("InvalidKey").with(Fact::Detail("key", text.into()));
+        let key = Self::read(text).ok_or_else(invalid)?;
         let ok = match key.code {
             Code::Esc => !(key.control || key.alt || key.shift),
             Code::Backspace => !(key.control || key.shift),
             Code::Enter | Code::Tab => !key.control,
             Code::Char(ch) => {
                 let typed = key.control || key.alt;
-                let letter =
-                    key.control && ch.is_ascii_lowercase() && !matches!(ch, 'i' | 'm' | 'h');
-                let plain = !key.control && !key.alt;
-                typed && !key.shift && !ch.is_uppercase() && (!key.control || letter) && !plain
+                let distinct =
+                    ch == '_' || (ch.is_ascii_lowercase() && !matches!(ch, 'i' | 'm' | 'h'));
+                typed
+                    && !key.shift
+                    && !ch.is_uppercase()
+                    && !ch.is_whitespace()
+                    && (!key.control || distinct)
             }
             _ => true,
         };
@@ -205,6 +218,7 @@ mod tests {
         assert_eq!(parsed("enter"), Some(Key::new(Code::Enter)));
         assert_eq!(parsed("ctrl+g"), Some(Key::control('g')));
         assert_eq!(parsed("ctrl+j"), Some(Key::control('j')));
+        assert_eq!(parsed("ctrl+_"), Some(Key::control('_')));
         let mut tab = Key::new(Code::Tab);
         tab.shift = true;
         assert_eq!(parsed("shift+tab"), Some(tab));

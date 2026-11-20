@@ -1,5 +1,5 @@
 //! A composer viewport with one border row and caller-owned badge spans.
-use crate::composer::Laid;
+use crate::composer::{Composer, Laid};
 use lh_front::{Line, line::Style, width::columns};
 
 /// Painted composer rows and a caret relative to the whole frame, including its border.
@@ -9,6 +9,37 @@ pub struct Painted {
     /// The display columns taken by the visible left badge.
     pub badge: usize,
     pub cursor: Option<(u16, u16)>,
+}
+
+/// The composer at the bottom of a screen: what it needs, up to a third of
+/// the `height` there is, and one row at least. Its border comes first, and
+/// the caller places the rows above it.
+pub fn bottom(
+    composer: &mut Composer,
+    width: u16,
+    height: u16,
+    left: &Line,
+    right: &Line,
+) -> Painted {
+    let most = (height / 3).max(1);
+    let laid = composer.lay(width, most);
+    let rows = u16::try_from(laid.total_rows)
+        .unwrap_or(most)
+        .clamp(1, most);
+
+    let mut block = paint(&laid, width, rows, left, right);
+    if height < 2 {
+        let clipped = usize::from(height);
+
+        block.lines.drain(..block.lines.len() - clipped);
+        block.cursor = block
+            .cursor
+            .filter(|_| height == 1)
+            .map(|(_, col)| (0, col));
+        block.badge = 0;
+    }
+
+    block
 }
 
 /// Paint exactly one border plus rows prompt lines, using the geometry passed to Composer::lay.

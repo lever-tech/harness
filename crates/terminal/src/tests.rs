@@ -90,6 +90,20 @@ fn legacy_and_kitty_bound_keys() {
     }
 }
 
+/// Ctrl+_ comes as 0x1f, the byte above the letters, and is a key of its own:
+/// the draft's undo, where Ctrl+Z keeps the byte the terminal takes to
+/// suspend.
+#[test]
+fn ctrl_underscore_is_a_key_of_its_own_and_ctrl_z_stays_the_terminals() {
+    for (bytes, key) in [
+        (b"\x1f".as_slice(), Key::control('_')),
+        (b"\x1b[95;5u", Key::control('_')),
+        (b"\x1a", Key::control('z')),
+    ] {
+        assert_eq!(decode(bytes), vec![Input::Key(key)], "{bytes:?}");
+    }
+}
+
 #[test]
 fn escape_uses_injected_expiry() {
     let mut decoder = Decoder::default();

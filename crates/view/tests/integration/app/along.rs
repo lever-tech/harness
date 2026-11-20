@@ -76,8 +76,9 @@ fn an_at_where_a_word_begins_names_a_file_and_the_prompt_goes_with_it() {
     assert_eq!(press(&mut app, char('@')), [files(2)]);
     assert_eq!(app.focus(), Focus::Menu);
 
+    assert!(border(&mut app).starts_with("─ send along · a file of a mount ─"));
+
     let screen = text(&mut app);
-    assert!(screen.starts_with("─ send along · a file of a mount ─"));
     assert!(screen.contains("prompts/fix.md"));
     assert!(screen.contains("skill/review/SKILL.md  How a change is reviewed."));
 
@@ -199,7 +200,7 @@ fn what_went_along_is_the_detail_of_a_prompt_and_only_the_person_s_part_comes_ba
 
     press(&mut app, Key::new(Code::Esc));
     kind(&mut app, "gg");
-    kind(&mut app, "za");
+    enter(&mut app);
     let screen = text(&mut app);
     assert!(screen.contains("▾ as @prompts/fix.md says"));
     assert!(screen.contains("Then test it."));

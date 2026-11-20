@@ -185,6 +185,11 @@ impl Line {
     pub fn wrap(&self, width: usize) -> Vec<Line> {
         self.wrap_range(width, 0..usize::MAX, |_, _| {}).0
     }
+    /// The screen rows `wrap` would keep at `width`, from that one geometry and
+    /// owning none of them: a caller measuring a layout pays for the count only.
+    pub fn rows(&self, width: usize) -> usize {
+        self.wrap_range(width, 0..0, |_, _| {}).1
+    }
     /// Full-layout callers collect every start. Viewport and copy callers
     /// keep sparse source/selected-row geometry through `wrap_range` below.
     #[cfg(test)]

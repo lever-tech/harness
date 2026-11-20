@@ -1,0 +1,27 @@
+[package]
+name = "lh-web"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "What a browser page makes of the owner's sessions: one coordinator and one bounded projection, a native library and a Wasm module"
+
+[lib]
+# A library a native test drives, and the module a page loads. No glue is
+# generated and nothing of the web is linked: the page writes into a buffer
+# this crate owns and reads back one length and one JSON state.
+crate-type = ["rlib", "cdylib"]
+doctest = false
+
+[dependencies]
+lh-core = { path = "../core" }
+lh-session = { path = "../session" }
+lh-view = { path = "../view" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+pulldown-cmark = { version = "0.13.4", default-features = false }
+
+[dev-dependencies]
+lh-front = { path = "../front" }
+
+[lints]
+workspace = true

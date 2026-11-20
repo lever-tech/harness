@@ -140,3 +140,31 @@ fn each_new_need_in_a_batch_notifies_with_the_sessions_current_name() {
         ]
     );
 }
+
+/// A list that answers a watch is not news, however its rows stand, and
+/// never is a session this client has not seen before.
+#[test]
+fn a_list_that_answers_a_watch_is_not_news_but_a_change_after_it_is() {
+    let mut app = following();
+    app.handle(Occurrence::Focused(false), 0);
+    known(&mut app, vec![at(brief("other", 1), Phase::Tool)], 0);
+
+    // The whole list again, now asking: what is already known is no arrival.
+    app.handle(Occurrence::Found, 1);
+    assert!(known(&mut app, vec![at(brief("other", 1), Phase::Approval)], 2).is_empty());
+
+    // Nor is a row no one here has seen, whatever it needs.
+    app.handle(Occurrence::Found, 3);
+    let fresh = [
+        at(brief("other", 1), Phase::Approval),
+        at(brief("fresh", 1), Phase::Approval),
+    ];
+    assert!(known(&mut app, fresh.into(), 4).is_empty());
+
+    // A change after the list is news, as it was before it.
+    known(&mut app, vec![at(brief("other", 1), Phase::Tool)], 5);
+    assert_eq!(
+        known(&mut app, vec![at(brief("other", 1), Phase::Approval)], 6),
+        [Intent::Notify("other: asks you".into())]
+    );
+}

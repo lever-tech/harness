@@ -13,11 +13,7 @@ const LIMIT: usize = 16 * 1024 * 1024;
 /// `$VISUAL`, else `$EDITOR`, else `vi`: a command line, so it may carry
 /// options. It edits a private file that is gone again after.
 pub(super) fn edit(terminal: &mut Terminal, draft: &str) -> Result<String> {
-    let editor = ["VISUAL", "EDITOR"]
-        .into_iter()
-        .filter_map(|name| std::env::var(name).ok())
-        .find(|line| !line.trim().is_empty())
-        .unwrap_or_else(|| "vi".into());
+    let editor = command_line();
 
     // Markdown is what a prompt is read as.
     let name = format!("lh-draft-{}.md", &file::random()?[..12]);
@@ -31,6 +27,19 @@ pub(super) fn edit(terminal: &mut Terminal, draft: &str) -> Result<String> {
     let _ = std::fs::remove_file(&path);
 
     edited
+}
+
+/// Open the source file directly, under the same editor preference as a draft.
+pub(super) fn edit_file(path: &Path) -> Result<()> {
+    run(&command_line(), path)
+}
+
+fn command_line() -> String {
+    ["VISUAL", "EDITOR"]
+        .into_iter()
+        .filter_map(|name| std::env::var(name).ok())
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or_else(|| "vi".into())
 }
 
 /// Runs the editor on `path` until it leaves.
