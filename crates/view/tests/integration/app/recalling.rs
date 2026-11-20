@@ -46,14 +46,14 @@ fn the_command_lists_them_and_the_one_chosen_goes_in_the_draft() {
     kind(&mut app, "recall");
     assert!(enter(&mut app).is_empty());
 
-    let listed = text(&mut app);
-    let listed: Vec<&str> = listed.lines().take(4).map(str::trim_end).collect();
     assert_eq!(
-        listed[0].trim_end_matches('─'),
+        border(&mut app).trim_end_matches('─'),
         "─ recall · a prompt written before "
     );
-    assert_eq!(listed[2], "go on");
-    assert!(listed[3].starts_with("fix the") && listed[3].ends_with("2 lines"));
+
+    let listed = listed(&mut app);
+    assert_eq!(listed[0], "go on");
+    assert!(listed[1].starts_with("fix the") && listed[1].ends_with("2 lines"));
 
     // Any word of it finds it.
     kind(&mut app, "login");

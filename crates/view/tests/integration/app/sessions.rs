@@ -17,6 +17,7 @@ pub(super) fn brief(id: &str, active_ms: u64) -> Brief {
         turns: 1,
         usage: Default::default(),
         context_tokens: None,
+        context_used: None,
         active_ms,
         phase: None,
         call: None,
@@ -76,6 +77,14 @@ fn alt(ch: char) -> Key {
     Key {
         alt: true,
         ..char(ch)
+    }
+}
+
+/// Enter with Alt held, as a menu reads it.
+fn alt_enter() -> Key {
+    Key {
+        alt: true,
+        ..Key::new(Code::Enter)
     }
 }
 
@@ -146,14 +155,49 @@ fn the_list_is_a_tree_with_what_needs_the_person_first() {
     // An agent that asks brings its parent up with it; an end nobody saw
     // comes before what runs; the rest by when it was last active.
     let order = [
-        "build", "lint", "docs", "tests", "recent", "older", "root", "helper",
+        "build", "lint", "docs", "tests", "recent", "quiet", "older", "root", "helper",
     ];
     assert!(order.map(row).is_sorted(), "{screen}");
 
-    // Another session's agent that needs nobody is found from its parent.
-    assert!(!screen.contains("quiet"));
+    // The whole tree is listed, open: an agent that needs nobody stands
+    // under its parent though it is another session's.
+    assert!(
+        screen
+            .lines()
+            .nth(row("quiet"))
+            .unwrap()
+            .contains("  quiet")
+    );
 
-    assert!(screen.lines().nth(row("lint")).unwrap().contains("  lint"));
+    // Only what has something beneath it has a chevron, and it is open.
+    assert!(
+        screen
+            .lines()
+            .nth(row("build"))
+            .unwrap()
+            .starts_with("▾ build")
+    );
+    assert!(
+        screen
+            .lines()
+            .nth(row("recent"))
+            .unwrap()
+            .starts_with("▾ recent")
+    );
+    assert!(
+        screen
+            .lines()
+            .nth(row("root"))
+            .unwrap()
+            .starts_with("▾ root")
+    );
+    assert!(
+        screen
+            .lines()
+            .nth(row("lint"))
+            .unwrap()
+            .starts_with("    lint")
+    );
     assert!(
         screen
             .lines()
@@ -569,6 +613,68 @@ fn a_row_says_what_its_session_asks_about_runs_ran_into_or_said() {
     assert!(screen.contains("runs") && !screen.contains("asks you"));
 }
 
+/// The rows of the list, as the owner's roster leaves them: the list is
+/// opened for them, and closed again.
+fn rows_of(app: &mut App) -> Vec<String> {
+    press(app, control('s'));
+
+    let rows = listed(app);
+
+    press(app, Key::new(Code::Esc));
+
+    rows
+}
+
+/// A watch is answered with the whole list: it replaces what was known,
+/// while a change that comes without one is added to it.
+#[test]
+fn the_list_after_a_watch_is_all_of_it_and_a_change_without_one_is_added() {
+    let mut app = following();
+    known(&mut app, vec![brief("root", 2), brief("other", 1)], 0);
+
+    // No watch was asked for: what comes is a change.
+    known(&mut app, vec![brief("third", 3)], 1);
+
+    let rows = rows_of(&mut app);
+    assert!(rows.iter().any(|row| row.contains("other")), "{rows:?}");
+    assert!(rows.iter().any(|row| row.contains("third")), "{rows:?}");
+
+    // The whole list again: what it leaves out is gone from the list.
+    app.handle(Occurrence::Found, 2);
+    known(&mut app, vec![brief("root", 2)], 3);
+
+    let rows = rows_of(&mut app);
+    assert!(rows.iter().any(|row| row.contains("root")), "{rows:?}");
+    assert!(!rows.iter().any(|row| row.contains("other")), "{rows:?}");
+    assert!(!rows.iter().any(|row| row.contains("third")), "{rows:?}");
+}
+
+/// A row the roster leaves out is not put back, even where it is the one on
+/// screen: nothing here is added to the list, and nobody is taken out of a
+/// session by a list they are not in.
+#[test]
+fn a_row_the_roster_leaves_out_is_gone_even_where_it_is_shown() {
+    let mut app = following();
+    known(&mut app, vec![brief("root", 2), brief("other", 1)], 0);
+    choose(&mut app, "other");
+    kind(&mut app, "kept");
+
+    app.handle(Occurrence::Found, 1);
+    let gone = known(&mut app, vec![brief("root", 1)], 2);
+
+    assert!(
+        !gone
+            .iter()
+            .any(|intent| matches!(intent, Intent::Send(Up::Leave { .. }))),
+        "{gone:?}"
+    );
+    assert!(text(&mut app).contains("kept"), "{}", text(&mut app));
+
+    let rows = rows_of(&mut app);
+    assert!(!rows.iter().any(|row| row.contains("other")), "{rows:?}");
+    assert!(rows.iter().any(|row| row.contains("root")), "{rows:?}");
+}
+
 #[test]
 fn only_the_sessions_left_last_are_followed_and_the_others_keep_their_draft() {
     let mut app = following();
@@ -599,4 +705,260 @@ fn only_the_sessions_left_last_are_followed_and_the_others_keep_their_draft() {
     // Coming back follows it anew, and the draft is as it was left.
     assert_eq!(choose(&mut app, "root"), [leave("s03"), subscribe("root")]);
     assert!(text(&mut app).contains("left in the first"));
+}
+
+/// An app following `root`, with `other` over its agent in the list: the
+/// row the cursor begins on has something beneath it.
+fn closing() -> App {
+    let mut app = following();
+
+    known(
+        &mut app,
+        vec![
+            brief("root", 1),
+            brief("other", 2),
+            brief("other/helper", 1),
+        ],
+        0,
+    );
+    press(&mut app, control('s'));
+
+    app
+}
+
+#[test]
+fn enter_opens_the_session_under_the_cursor_even_over_its_agents() {
+    let mut app = closing();
+    let screen = text(&mut app);
+    assert!(
+        screen.contains("▾ other") && screen.contains("helper"),
+        "{screen}"
+    );
+
+    // What stands beneath the row does not stand between it and the
+    // choice: the session is shown, and the list is gone with it.
+    assert_eq!(enter(&mut app), [subscribe("other")]);
+    assert_eq!(app.focus(), Focus::Composer);
+
+    // A row with nothing beneath it is the session itself, as it was.
+    let mut app = closing();
+    press(&mut app, Key::new(Code::Down));
+    assert_eq!(enter(&mut app), [subscribe("other/helper")]);
+}
+
+#[test]
+fn left_closes_the_branch_the_cursor_is_on_and_right_opens_it_again() {
+    let mut app = closing();
+
+    // Closed where it stands: the agent goes, and the list stays with the
+    // row still chosen.
+    assert!(press(&mut app, Key::new(Code::Left)).is_empty());
+    assert_eq!(app.focus(), Focus::Menu);
+    let screen = text(&mut app);
+    assert!(
+        screen.contains("▸ other") && !screen.contains("helper"),
+        "{screen}"
+    );
+
+    // The same row opens again, and is still the one chosen.
+    assert!(press(&mut app, Key::new(Code::Right)).is_empty());
+    let screen = text(&mut app);
+    assert!(
+        screen.contains("▾ other") && screen.contains("helper"),
+        "{screen}"
+    );
+
+    assert_eq!(enter(&mut app), [subscribe("other")]);
+}
+
+#[test]
+fn right_goes_in_under_a_branch_and_left_comes_back_out_to_it() {
+    let mut app = closing();
+
+    // In under the branch that holds an agent, and out of the agent, which
+    // holds nothing of its own, to the branch it stands under.
+    assert!(press(&mut app, Key::new(Code::Right)).is_empty());
+    assert!(press(&mut app, Key::new(Code::Left)).is_empty());
+    assert_eq!(enter(&mut app), [subscribe("other")]);
+
+    // In again: the agent is the row, and choosing it shows it.
+    let mut app = closing();
+    assert!(press(&mut app, Key::new(Code::Right)).is_empty());
+    assert_eq!(enter(&mut app), [subscribe("other/helper")]);
+}
+
+#[test]
+fn a_closed_branch_two_deep_steps_out_to_the_one_it_stands_under() {
+    let mut app = following();
+    known(
+        &mut app,
+        vec![
+            brief("root", 1),
+            brief("other", 3),
+            brief("other/helper", 2),
+            brief("other/helper/deep", 1),
+        ],
+        0,
+    );
+    press(&mut app, control('s'));
+
+    // Down to the agent's own agent, and out of it to the branch it is in,
+    // not to the root above that.
+    assert!(press(&mut app, Key::new(Code::Down)).is_empty());
+    assert!(press(&mut app, Key::new(Code::Down)).is_empty());
+    assert!(press(&mut app, Key::new(Code::Left)).is_empty());
+    assert_eq!(enter(&mut app), [subscribe("other/helper")]);
+
+    // Closed, that branch is a step out again, and no deeper one.
+    let mut app = following();
+    known(
+        &mut app,
+        vec![
+            brief("root", 1),
+            brief("other", 3),
+            brief("other/helper", 2),
+            brief("other/helper/deep", 1),
+        ],
+        0,
+    );
+    press(&mut app, control('s'));
+    press(&mut app, Key::new(Code::Right));
+    assert!(press(&mut app, Key::new(Code::Left)).is_empty());
+    let screen = text(&mut app);
+    assert!(
+        screen.contains("▸ helper") && !screen.contains("deep"),
+        "{screen}"
+    );
+
+    assert!(press(&mut app, Key::new(Code::Left)).is_empty());
+    assert_eq!(enter(&mut app), [subscribe("other")]);
+}
+
+#[test]
+fn alt_enter_is_no_key_of_the_list_and_its_row_is_unchanged() {
+    let mut app = closing();
+
+    // Nothing opens, and nothing folds: what the row holds stands as it
+    // was, and the list stays.
+    assert!(press(&mut app, alt_enter()).is_empty());
+    assert_eq!(app.focus(), Focus::Menu);
+    let screen = text(&mut app);
+    assert!(
+        screen.contains("▾ other") && screen.contains("helper"),
+        "{screen}"
+    );
+
+    assert_eq!(enter(&mut app), [subscribe("other")]);
+}
+
+#[test]
+fn what_is_typed_finds_a_session_closed_over_and_choosing_it_is_direct() {
+    let mut app = closing();
+    assert!(press(&mut app, Key::new(Code::Left)).is_empty());
+    assert!(!text(&mut app).contains("helper"));
+
+    // Found inside the closed row, and listed flat: no chevron to press,
+    // and the row is the session itself.
+    kind(&mut app, "helper");
+    let screen = text(&mut app);
+    assert!(
+        screen.contains("helper") && !screen.contains("other"),
+        "{screen}"
+    );
+    assert!(!screen.contains("▸") && !screen.contains("▾"), "{screen}");
+
+    assert_eq!(enter(&mut app), [subscribe("other/helper")]);
+}
+
+#[test]
+fn a_query_leaves_left_and_right_to_the_caret() {
+    let mut app = closing();
+    kind(&mut app, "helper");
+
+    // What a query leaves is a flat list: the arrows are the caret's, and
+    // no row folds or moves. Two rows back of the end, on past, and one
+    // before what stands there goes.
+    for key in [Code::Left, Code::Left, Code::Right, Code::Left] {
+        assert!(press(&mut app, Key::new(key)).is_empty());
+    }
+    press(&mut app, Key::new(Code::Backspace));
+
+    let screen = text(&mut app);
+    assert_eq!(screen.split('\n').next_back(), Some("heler"));
+}
+
+#[test]
+fn the_folds_are_the_lists_and_what_is_taken_from_the_query_brings_them_back() {
+    let mut app = closing();
+    assert!(press(&mut app, Key::new(Code::Left)).is_empty());
+
+    // Searched through, and taken back: the row is closed as it was left.
+    kind(&mut app, "help");
+    assert!(text(&mut app).contains("helper"));
+    for _ in 0..4 {
+        press(&mut app, Key::new(Code::Backspace));
+    }
+    let screen = text(&mut app);
+    assert!(
+        screen.contains("▸ other") && !screen.contains("helper"),
+        "{screen}"
+    );
+
+    // Escape leaves the list, and the folds with it.
+    press(&mut app, Key::new(Code::Esc));
+    assert_eq!(app.focus(), Focus::Composer);
+
+    press(&mut app, control('s'));
+    let screen = text(&mut app);
+    assert!(
+        screen.contains("▾ other") && screen.contains("helper"),
+        "{screen}"
+    );
+}
+
+#[test]
+fn a_closed_row_stays_closed_as_the_owner_says_what_changed_and_opens_once_it_is_no_parent() {
+    let mut app = closing();
+    assert!(press(&mut app, Key::new(Code::Left)).is_empty());
+
+    // Another session begins to work: the rows move, the row closed is
+    // still the one closed, and still closed.
+    known(
+        &mut app,
+        vec![
+            at(brief("root", 1), Phase::Tool),
+            brief("other", 2),
+            brief("other/helper", 1),
+        ],
+        0,
+    );
+    let screen = text(&mut app);
+    assert!(
+        screen.contains("▸ other") && !screen.contains("helper"),
+        "{screen}"
+    );
+
+    // Its agent goes: there is nothing beneath it to close any more.
+    app.handle(
+        Occurrence::Down(Down::Deleted {
+            sessions: vec!["other/helper".into()],
+        }),
+        0,
+    );
+    let screen = text(&mut app);
+    assert!(
+        !screen.contains("▸ other") && !screen.contains("▾ other"),
+        "{screen}"
+    );
+}
+
+#[test]
+fn opening_the_session_already_on_screen_closes_the_menu() {
+    let mut app = following();
+    known(&mut app, vec![brief("root", 2), brief("root/helper", 1)], 0);
+    press(&mut app, control('s'));
+
+    assert!(enter(&mut app).is_empty());
+    assert_eq!(app.session(), "root");
+    assert_eq!(app.focus(), Focus::Composer);
 }

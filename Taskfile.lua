@@ -52,13 +52,13 @@ task("loc", bin("python3")("scripts/loc-table.py", args()))
 -- The fast gate, `mk check`: offline, lockfile-pinned, every workspace crate.
 task("clippy", warmed(1, "clippy", "--offline", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"))
 -- One step per target, or per crate when its suite fits one window. Windows
--- sum to 33 s. `crates/lh/tests/worker.rs` is the spawn tests' child program, a module of
+-- sum to 32 s. `crates/lh/tests/worker.rs` is the spawn tests' child program, a module of
 -- their binary. `lh-testkit` has no test target: the tests that use it are its tests.
 task("test", seq(
   tests(2, "-p", "lh-session"),
   tests(2, "-p", "lh-daemon"),
   tests(2, "-p", "lh-view"),
-  tests(1, "-p", "lh-page"),
+  tests(1, "-p", "lh-web"),
   tests(2, "-p", "lh-terminal"),
   tests(1, "-p", "lh", "--bin", "lh"),
   -- Cut ports, unscaled: binary 9.32 s (96 passed, 4 ignored).
@@ -74,7 +74,7 @@ task("test", seq(
 ))
 -- The portable crates build for the browser target. With Cargo's edges and
 -- their `clippy.toml` lists of host calls, this is their fence.
-task("wasm-core", warmed(1, "check", "--offline", "--locked", "-p", "lh-core", "-p", "lh-wire", "-p", "lh-yaml", "-p", "lh-config", "-p", "lh-front", "-p", "lh-session", "-p", "lh-view", "--target", "wasm32-unknown-unknown"))
+task("wasm-core", warmed(1, "check", "--offline", "--locked", "-p", "lh-core", "-p", "lh-wire", "-p", "lh-yaml", "-p", "lh-config", "-p", "lh-front", "-p", "lh-session", "-p", "lh-view", "-p", "lh-web", "--target", "wasm32-unknown-unknown"))
 task("check", needs("fmt-check", "clippy", "test", "wasm-core"))
 
 -- Slow checks, outside the fast gate.
@@ -84,6 +84,17 @@ task("test-release", cargo("test", "--offline", "--locked", "--release", "--work
 task("fuzz", with_env({ LH_RUNS = "20" }, cargo("test", "--offline", "--locked", "--workspace", "--lib", "--test", "binary")))
 -- Native distribution; no browser artifact is embedded.
 task("build", cargo("build", "--offline", "--locked", "--release", "-p", "lh", "--bin", "lh"))
+-- Web distribution: build the module explicitly, then embed it in lh.
+local wasm = target .. "/wasm32-unknown-unknown/release/lh_web.wasm"
+task("build-web", seq(
+  budget(root .. "/scripts/web-wasm", target),
+  with_env({ LH_WEB_WASM = wasm }, cargo("build", "--offline", "--locked", "--release", "-p", "lh", "--bin", "lh", "--features", "web"))
+))
+-- Run after build-web, or set LH_BIN to the installed web binary to smoke.
+task("test-web-bridge", with_env({
+  LH_BIN = absolute(os.getenv("LH_BIN") or (target .. "/release/lh")),
+  LH_WEB_WASM = wasm
+}, cargo("test", "--offline", "--locked", "-p", "lh", "--features", "web", "--test", "binary", "serve::serve_confines_routes_and_joins_a_stream_to_the_daemon", "--", "--exact")))
 -- CI evaluates the same reduced workspace and portable fence hermetically.
 task("ci", nix("flake", "check", args()))
 

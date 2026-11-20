@@ -54,6 +54,22 @@ fn the_session_on_screen_is_put_away_and_the_one_before_it_is_shown() {
 }
 
 #[test]
+fn going_back_skips_a_session_that_was_put_away() {
+    let mut app = following();
+    known(
+        &mut app,
+        vec![brief("root", 3), brief("other", 2), brief("third", 1)],
+        0,
+    );
+    choose(&mut app, "other");
+    choose(&mut app, "third");
+
+    assert_eq!(gone(&mut app, &["other"]), [leave("other")]);
+    press(&mut app, control('o'));
+    assert_eq!(app.session(), "root");
+}
+
+#[test]
 fn in_the_list_the_session_under_the_cursor_goes_and_the_list_stays() {
     let mut app = following();
     let briefs = vec![brief("root", 3), brief("other", 2), brief("third", 1)];
@@ -65,7 +81,7 @@ fn in_the_list_the_session_under_the_cursor_goes_and_the_list_stays() {
     press(&mut app, Key::new(Code::Esc));
 
     press(&mut app, control('s'));
-    assert!(text(&mut app).contains("sessions · ctrl+x archives"));
+    assert!(text(&mut app).contains("─ sessions ─"));
 
     kind(&mut app, "third");
     let asked = press(&mut app, control('x'));
@@ -104,8 +120,17 @@ fn in_the_list_the_session_under_the_cursor_goes_and_the_list_stays() {
     assert!(text(&mut app).contains("─ other "), "{}", text(&mut app));
 }
 
+/// The row of the notice the menu's border stands under.
+fn over_border(app: &mut App) -> String {
+    let screen = text(app);
+    let rows: Vec<&str> = screen.lines().collect();
+    let border = rows.iter().rposition(|row| row.starts_with('─')).unwrap();
+
+    rows[border - 1].to_owned()
+}
+
 #[test]
-fn what_keeps_a_session_is_said_under_the_list() {
+fn what_keeps_a_session_is_said_over_the_border() {
     let mut app = following();
     known(&mut app, vec![brief("root", 2), brief("other", 1)], 0);
     kind(&mut app, "half a thought");
@@ -115,9 +140,10 @@ fn what_keeps_a_session_is_said_under_the_list() {
     kind(&mut app, "root");
     assert!(press(&mut app, control('x')).is_empty());
 
-    let screen = text(&mut app);
-    let last = screen.lines().last().unwrap();
-    assert_eq!(last, "root holds a draft: send it or clear it first");
+    assert_eq!(
+        over_border(&mut app),
+        "root holds a draft: send it or clear it first"
+    );
 
     // The owner keeps one in which something runs, and says so.
     for _ in "root".chars() {
@@ -132,9 +158,8 @@ fn what_keeps_a_session_is_said_under_the_list() {
     let error = "SessionRuns: stop it first".to_owned();
     app.handle(Occurrence::Down(Down::Failed { tag, error }), 0);
 
-    let screen = text(&mut app);
-    assert_eq!(screen.lines().last().unwrap(), "SessionRuns: stop it first");
-    assert!(screen.contains("other"), "{screen}");
+    assert_eq!(over_border(&mut app), "SessionRuns: stop it first");
+    assert!(text(&mut app).contains("other"));
 }
 
 #[test]

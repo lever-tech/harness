@@ -3,7 +3,7 @@
 use super::navigation::selected;
 use super::sessions::{brief, known};
 use super::*;
-use crate::common::{call, started};
+use crate::common::{call, started, user};
 use lh_core::{model::CacheTtl, usage::UsageTotal};
 use lh_front::{border::Part, keys::MouseKind, width::columns};
 use serde_json::json;
@@ -25,17 +25,17 @@ fn a_question_is_whole_before_the_history_and_what_else_stands() {
     let mut app = following();
     ask_to_run(&mut app, "rm -rf /tmp/lh-nothing-here");
 
-    // With rows to spare, the rule that asks and the time are said too.
+    // With rows to spare, show the rule that asks too.
     let wide = rows(&mut app, 60, 18).join("\n");
-    assert!(wide.contains("allow? rm -rf /tmp/lh-nothing-here\nshell asks\napproval"));
+    assert!(wide.starts_with("allow? rm -rf /tmp/lh-nothing-here\nshell asks\n"));
 
     assert_eq!(
         rows(&mut app, 20, 6),
         [
-            "",
-            "",
             "allow? rm -rf",
             "/tmp/lh-nothing-here",
+            "",
+            "",
             "─ y allow · n deny ─",
             "",
         ]
@@ -51,7 +51,7 @@ fn what_does_not_fit_ends_in_a_mark() {
     );
 
     assert_eq!(
-        rows(&mut app, 20, 6)[1..4],
+        rows(&mut app, 20, 6)[..3],
         ["allow? rm -rf", "/tmp/lh-nothing-here", "/tmp/and-more… +1"]
     );
 }
@@ -211,21 +211,18 @@ fn a_session_nothing_happened_in_says_the_servers_it_holds_and_not_the_profiles_
 }
 
 #[test]
-fn feedback_wraps_and_comes_before_the_status() {
+fn feedback_wraps_above_the_phase_on_the_border() {
     let mut app = following();
     let error = "cannot do that here, it is too far".into();
 
     status(&mut app, Phase::Thinking, None);
     app.handle(Occurrence::Down(Down::Failed { tag: 99, error }), 0);
 
-    // The status has what the feedback left of a third of the rows.
-    assert_eq!(
-        rows(&mut app, 20, 9)[4..7],
-        [
-            "⠋ thinking 0s · tur…",
-            "cannot do that here,",
-            "it is too far"
-        ]
+    let lines = rows(&mut app, 20, 9);
+    assert_eq!(&lines[..2], ["cannot do that here,", "it is too far"]);
+    assert!(
+        lines[7].starts_with('─') && lines[7].contains("⠋ thinking"),
+        "{lines:?}"
     );
 }
 
@@ -466,17 +463,12 @@ fn the_mark_at_the_top_is_no_row_of_the_history() {
         }),
         0,
     );
-    known(&mut app, vec![brief("root/child", 3)], 0);
 
+    // The mark stands in the rows the history has not begun at.
     let screen = rows(&mut app, 80, 18);
-    let agents = screen
-        .iter()
-        .position(|line| line.contains("agents:"))
-        .unwrap();
+    assert!(screen[1].contains('▄'), "{screen:#?}");
 
-    assert!(agents >= 3, "{screen:#?}");
-
-    // A press on the mark is no press on the block below it.
+    // A press on it is a press on no block.
     app.handle(
         Occurrence::Mouse {
             kind: MouseKind::Press,
@@ -488,19 +480,123 @@ fn the_mark_at_the_top_is_no_row_of_the_history() {
     assert_eq!(app.focus(), Focus::Composer);
     assert!(selected(&mut app).is_empty());
 
-    // The block below the mark takes the press.
+    // Once something was said, those rows are the history's: the prompt
+    // there takes the press.
+    app.handle(recorded(0, started(1)), 0);
+    app.handle(recorded(1, user("hello there")), 0);
+
+    let screen = rows(&mut app, 80, 18);
+    let said = screen
+        .iter()
+        .position(|line| line.contains("hello there"))
+        .unwrap();
+
     app.handle(
         Occurrence::Mouse {
             kind: MouseKind::Press,
             column: 0,
-            row: agents as u16,
+            row: said as u16,
         },
         0,
     );
+    assert_eq!(app.focus(), Focus::History);
     assert!(
-        selected(&mut app).join("").contains("agents:"),
+        selected(&mut app).join("").contains("hello there"),
         "{screen:#?}"
     );
+}
+
+#[test]
+fn a_menu_keeps_the_query_at_the_bottom_and_the_list_over_its_border() {
+    let mut app = following();
+    kind(&mut app, "/e");
+
+    // Rows to spare: the list over the border, and the query under it.
+    let screen = rows(&mut app, 40, 10);
+    assert!(screen[8].starts_with("─ commands "), "{screen:#?}");
+    assert_eq!(screen[9], "e");
+    assert_eq!(app.screen(0).caret, Some((9, 1)));
+
+    // Few rows: the list gives way first, then the border, and the query is
+    // what stays with the caret on it.
+    let screen = rows(&mut app, 40, 3);
+    assert!(!screen[0].is_empty() && !screen[0].starts_with('─'));
+    assert!(screen[1].starts_with("─ commands "), "{screen:#?}");
+    assert_eq!(screen[2], "e");
+    assert_eq!(app.screen(0).caret, Some((2, 1)));
+
+    let screen = rows(&mut app, 40, 2);
+    assert!(screen[0].starts_with("─ commands ") && screen[1] == "e");
+
+    assert_eq!(rows(&mut app, 40, 1), ["e"]);
+    assert_eq!(app.screen(0).caret, Some((0, 1)));
+}
+
+#[test]
+fn a_menu_is_exactly_as_tall_as_asked_with_the_caret_in_the_query() {
+    let mut app = following();
+    kind(&mut app, "/");
+
+    for height in [0u16, 1, 2, 3, 6, 18] {
+        for width in [0u16, 1, 2, 5, 12, 40] {
+            let screen = rows(&mut app, width, height);
+
+            assert_eq!(screen.len(), usize::from(height), "{width}x{height}");
+            assert!(
+                screen
+                    .iter()
+                    .all(|row| columns(row) <= usize::from(width) || width == 0),
+                "{width}x{height}: {screen:#?}"
+            );
+
+            if width == 0 || height == 0 {
+                continue;
+            }
+
+            // The border stands over the query, and the caret is on the
+            // last row, which is the query's.
+            assert_eq!(
+                app.screen(0).caret,
+                Some((height - 1, 0)),
+                "{width}x{height}: {screen:#?}"
+            );
+            if height > 1 {
+                assert!(
+                    screen[usize::from(height) - 2].starts_with('─'),
+                    "{width}x{height}: {screen:#?}"
+                );
+            }
+
+            // Rows to spare: what the menu lists stands over the border.
+            if width >= 12 && height > 2 {
+                assert!(
+                    !screen[0].is_empty() && !screen[0].starts_with('─'),
+                    "{width}x{height}: {screen:#?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn what_is_typed_stands_under_the_border_with_the_caret_on_it() {
+    let mut app = following();
+    kind(&mut app, "/effort");
+
+    for (width, height) in [(40u16, 18u16), (12, 6), (8, 4)] {
+        let screen = rows(&mut app, width, height);
+
+        assert_eq!(
+            screen[usize::from(height) - 1],
+            "effort",
+            "{width}x{height}"
+        );
+        assert_eq!(
+            app.screen(0).caret,
+            Some((height - 1, 6)),
+            "{width}x{height}"
+        );
+    }
 }
 
 #[test]

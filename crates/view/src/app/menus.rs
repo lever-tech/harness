@@ -52,7 +52,7 @@ pub(super) enum Choice {
     /// This file of a mount, to send along.
     File(String),
     /// This text, into the draft.
-    Text(String),
+    Text(std::sync::Arc<str>),
     /// Delete this session, and its agents, from the list or the screen.
     Delete {
         session: String,
@@ -74,6 +74,7 @@ pub(super) fn item(name: &str, about: &str, aside: String, value: Choice) -> Ite
         name: name.into(),
         about: about.into(),
         aside,
+        depth: 0,
         value,
     }
 }
@@ -319,6 +320,7 @@ impl App {
         }
     }
 
+    /// Activates the selected item; disclosure is handled before choosing.
     pub(super) fn choose(&mut self, intents: &mut Vec<Intent>) {
         let Some(stage) = self.menus.last() else {
             return;
@@ -353,13 +355,20 @@ impl App {
                 self.set(change, intents);
             }
 
-            Some(Choice::Session(session)) => self.show(&session),
-
-            Some(Choice::Line { key, .. }) => {
-                self.sought = stage.menu.query().to_owned();
-
+            Some(Choice::Session(session)) => {
+                self.show(&session);
                 self.menus.clear();
-                self.reveal(key);
+            }
+
+            Some(Choice::Line { key, line }) => {
+                // The line chosen, not a word of what was typed: the block
+                // may show more than one of them, and this is the one the
+                // person read and went to.
+                let chosen = self.source_line(key, line);
+
+                self.sought = stage.menu.query().to_owned();
+                self.menus.clear();
+                self.reveal(key, chosen.as_deref());
             }
 
             Some(Choice::Profile(profile)) => {
@@ -421,6 +430,10 @@ impl App {
             }
 
             Some(Choice::Delete { session, listed }) => {
+                // The name it had when it was asked for, while it is still
+                // known: only this request's own `Done` speaks of its files.
+                let label = self.label(&session);
+
                 if listed {
                     self.menus.pop();
                 } else {
@@ -428,6 +441,7 @@ impl App {
                 }
 
                 self.tag += 1;
+                self.deleting = Some((self.tag, label));
                 intents.push(Intent::Send(Up::Delete {
                     tag: self.tag,
                     session,

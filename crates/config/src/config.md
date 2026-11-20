@@ -17,6 +17,8 @@ a typo that passes silently.
 
 ```text
 lh config help      # this manual
+lh config path      # the effective source path
+lh config edit      # open it in $VISUAL or $EDITOR, even if it has an error
 lh config default   # the built-in file, comments and all
 lh config show      # effective fields and their file:line origins
 lh config check     # every listed profile and the agents it reaches, running nothing

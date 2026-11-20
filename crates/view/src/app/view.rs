@@ -4,7 +4,12 @@
 //! the place in the history, a question put off. Each follows its session
 //! whether it is shown or not, so coming back asks the owner for nothing.
 use super::Intent;
-use crate::{command::Focus, composer::Composer, outline::Outline, page};
+use crate::{
+    command::Focus,
+    composer::Composer,
+    outline::Outline,
+    page::{self, Key},
+};
 use lh_core::{argv::Shell, conversation::Message};
 use lh_front::Line;
 use lh_session::{
@@ -84,7 +89,7 @@ impl View {
         Self {
             session,
             mirror: Mirror::new(PAGE),
-            outline: Outline::default(),
+            outline: Outline::default().with_tail_space(),
             zoom: page::Zoom::default(),
             composer: Composer::new(),
             base: Focus::Composer,
@@ -163,7 +168,13 @@ impl View {
         let (shells, profile) = (glance.shells.clone(), glance.profile.clone());
         let off = glance.off.clone();
 
+        let live_reply = !self.mirror.stream.is_empty();
+        let recorded = page::recorded(&self.mirror, &event);
         self.mirror.apply(event);
+
+        if live_reply && self.mirror.stream.is_empty() {
+            self.finish_reply(&recorded);
+        }
 
         // What the session goes on with changed: whoever asked for it,
         // it is said to whoever looks.
@@ -236,9 +247,23 @@ impl View {
         }
     }
 
+    fn finish_reply(&mut self, recorded: &[(Key, Key)]) {
+        for from in [Key::Thinking, Key::Saying, Key::Calling] {
+            let to = recorded
+                .iter()
+                .find(|(old, _)| *old == from)
+                .map(|(_, to)| *to);
+            let flip_default = from == Key::Thinking && self.zoom != page::Zoom::All;
+            self.outline.finish(from, to, flip_default);
+        }
+    }
+
     /// The connection to the owner went: what was asked of it will not be
     /// answered, and the session is followed anew once there is one again.
     pub(super) fn lose(&mut self) {
+        if !self.mirror.stream.is_empty() {
+            self.finish_reply(&[]);
+        }
         self.mirror.lose();
         self.subscribing = false;
         self.reading = None;

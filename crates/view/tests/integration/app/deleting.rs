@@ -1,5 +1,5 @@
 //! Sessions deleted: the confirmation, the key in the list, and what the
-//! app does once the owner says the files are gone.
+//! app says as the owner takes one out of the list and its files go.
 use super::{
     sessions::{brief, choose, known},
     *,
@@ -11,12 +11,23 @@ fn deleted(app: &mut App, sessions: &[&str]) -> Vec<Intent> {
     asked(app.handle(Occurrence::Down(Down::Deleted { sessions }), 0))
 }
 
-/// The session an `Delete` among `intents` asks for.
+/// The session a `Delete` among `intents` asks for.
 fn deleting(intents: &[Intent]) -> Option<&str> {
     intents.iter().find_map(|intent| match intent {
         Intent::Send(Up::Delete { session, .. }) => Some(session.as_str()),
         _ => None,
     })
+}
+
+/// The tag a `Delete` among `intents` was asked under.
+fn tag_of(intents: &[Intent]) -> u64 {
+    intents
+        .iter()
+        .find_map(|intent| match intent {
+            Intent::Send(Up::Delete { tag, .. }) => Some(*tag),
+            _ => None,
+        })
+        .expect("a delete")
 }
 
 fn leave(session: &str) -> Intent {
@@ -33,7 +44,7 @@ fn the_session_on_screen_is_deleted_after_a_confirmation() {
     kind(&mut app, "/delete");
     assert!(enter(&mut app).is_empty());
     assert_eq!(app.focus(), Focus::Menu);
-    assert!(text(&mut app).contains("its files are gone"));
+    assert!(text(&mut app).contains("delete its files and its agents'"));
 
     press(&mut app, Key::new(Code::Esc));
     assert!(text(&mut app).contains("commands"));
@@ -56,13 +67,75 @@ fn the_session_on_screen_is_deleted_after_a_confirmation() {
             })
         ]
     );
+    // The list lost it: what became of its files is the owner's to say, by
+    // the tag the delete was asked under, and it has not said yet.
     let screen = text(&mut app);
-    assert!(
-        screen.contains("deleted root: its files are gone"),
-        "{screen}"
-    );
+    assert!(screen.contains("root removed from the list"), "{screen}");
+    assert!(!screen.contains("files are gone"), "{screen}");
     assert!(!screen.contains("lh restore"), "{screen}");
     assert!(screen.contains("other"), "{screen}");
+
+    // This client's own delete, answered under its own tag, is done.
+    app.handle(
+        Occurrence::Down(Down::Done {
+            tag: tag_of(&asked),
+        }),
+        0,
+    );
+    let screen = text(&mut app);
+    assert!(
+        screen.contains("root deleted: its files are gone"),
+        "{screen}"
+    );
+    assert!(!screen.contains("removed from the list"), "{screen}");
+}
+
+#[test]
+fn another_clients_delete_is_never_called_done_by_this_one() {
+    // A list told of a delete it did not ask for.
+    let mut app = following();
+    known(&mut app, vec![brief("root", 2), brief("other", 1)], 0);
+    deleted(&mut app, &["other"]);
+    assert!(text(&mut app).contains("other removed from the list"));
+
+    // Whatever tags come up the wire, none of them is this client's.
+    for tag in [1, 2, 7] {
+        app.handle(Occurrence::Down(Down::Done { tag }), 0);
+
+        let screen = text(&mut app);
+        assert!(!screen.contains("files are gone"), "tag {tag}: {screen}");
+    }
+}
+
+#[test]
+fn a_delete_that_fails_and_one_lost_with_the_connection_are_not_called_done() {
+    let mut app = following();
+    kind(&mut app, "/delete");
+    enter(&mut app);
+    let tag = tag_of(&enter(&mut app));
+
+    // The connection went: no `Done` of that request can come, and none is
+    // taken for one that did.
+    app.handle(Occurrence::Lost(None), 0);
+    app.handle(Occurrence::Down(Down::Done { tag }), 0);
+    assert!(!text(&mut app).contains("files are gone"));
+
+    // Nor is a request the owner refused, answered by its own tag.
+    let mut app = following();
+    kind(&mut app, "/delete");
+    enter(&mut app);
+    let tag = tag_of(&enter(&mut app));
+    app.handle(
+        Occurrence::Down(Down::Failed {
+            tag,
+            error: "SessionRuns: stop it first".into(),
+        }),
+        0,
+    );
+    app.handle(Occurrence::Down(Down::Done { tag }), 0);
+
+    let screen = text(&mut app);
+    assert!(!screen.contains("files are gone"), "{screen}");
 }
 
 #[test]
@@ -78,13 +151,13 @@ fn in_the_list_the_session_under_the_cursor_is_deleted_and_the_list_stays() {
 
     press(&mut app, control('s'));
     let screen = text(&mut app);
-    assert!(screen.contains("sessions · ctrl+x archives"), "{screen}");
+    assert!(screen.contains("─ sessions ─"), "{screen}");
     assert!(!screen.contains("ctrl+d"), "{screen}");
 
     kind(&mut app, "third");
     assert!(press(&mut app, control('d')).is_empty());
     assert_eq!(app.focus(), Focus::Menu);
-    assert!(text(&mut app).contains("its files are gone"));
+    assert!(text(&mut app).contains("delete its files and its agents'"));
 
     let asked = enter(&mut app);
     assert_eq!(deleting(&asked), Some("third"));
@@ -205,6 +278,6 @@ fn the_palette_names_delete_and_the_session_list_title_does_not() {
 
     press(&mut app, control('s'));
     let screen = text(&mut app);
-    assert!(screen.contains("sessions · ctrl+x archives"), "{screen}");
+    assert!(screen.contains("─ sessions ─"), "{screen}");
     assert!(!screen.contains("ctrl+d"), "{screen}");
 }

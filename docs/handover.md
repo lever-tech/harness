@@ -14,7 +14,7 @@ person or agent. Read it, then `decisions.md` (the owner's words), then
 | The owner's words by topic, and standing decisions | `docs/decisions.md` |
 | What is open, in the order to do it | `docs/backlog.md` |
 | Findings, reasons and what was rejected, a file an area | `docs/research/` |
-| Scripts: fake provider, screenshots of terminal and page, model trials, cache probe | `docs/kit/` (they name `/tmp` paths of the overhaul: adjust) |
+| Scripts: fake provider, terminal screenshots, model trials, cache probe | `docs/kit/` (they name `/tmp` paths of the overhaul: adjust) |
 
 The raw reports and the item-by-item history these files were made from
 were deleted at the owner's word once distilled: what is here is the record.
@@ -78,12 +78,8 @@ His words are in `decisions.md`; these are the patterns that matter.
   `research/model-facing.md`. Such texts are pinned in
   `crates/core/src/conversation/tests_0.rs`, `crates/lh/tests/binary/agent.rs`
   and `agent/wires.rs`.
-- Seeing the clients: `docs/kit/shot/run.sh` drives the debug binary in a
-  pty against a fake provider and renders PNGs through headless Chrome;
-  `docs/kit/web/run.sh` does the same for the page of `lh serve`.
-- The page's module is built by `crates/lh/build.rs` with a nested cargo:
-  it needs the `wasm32-unknown-unknown` standard library and `lld`, which
-  the nix shell and the flake have.
+- Seeing the terminal: `docs/kit/shot/run.sh` drives the debug binary in a
+  pty against a fake provider and renders PNGs through headless Chrome.
 
 ## The state at the merge
 
@@ -94,8 +90,11 @@ His words are in `decisions.md`; these are the patterns that matter.
   foundation of the web client (`lh serve` and the page).
 - Never tested: the page on a real device or through any tunnel; a lid
   close during a turn; official MCP conformance.
-- The largest open piece is the native page and the app:
-  `research/remote.md` holds the plan in its order.
+- The native page has a first working slice: create and switch sessions,
+  read and send, stop and answer approvals. `mk build-web` bundles it into
+  `lh serve` without restoring the grid. Parity and real-phone qualification
+  are open. See `research/web-client-plan.md` for the acceptance checks and
+  `research/remote.md` for the earlier Tauri prototype.
 - Sessions of the lh before the rewrite stay in `~/.local/state/lh`;
   nothing reads them. Its configuration format is not read either.
 - Provider spend of the overhaul: about $250 of a $100 budget the owner

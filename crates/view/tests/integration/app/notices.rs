@@ -72,13 +72,13 @@ fn a_key_or_paste_clears_feedback_before_its_deadline() {
 
 /// Keyboard feedback is timed just like feedback from the owner.
 #[test]
-fn the_idle_stop_notice_uses_the_key_occurrences_clock() {
+fn the_zoom_notice_uses_the_key_occurrences_clock() {
     let mut app = following();
-    assert!(asked(app.handle(Occurrence::Key(control('c')), 250)).is_empty());
+    assert!(asked(app.handle(Occurrence::Key(control('t')), 250)).is_empty());
 
     assert_eq!(app.due(250), Some(6_250));
-    assert!(shown(&mut app, 6_249).contains("ctrl+c again leaves; the session goes on"));
-    assert!(!shown(&mut app, 6_250).contains("ctrl+c again leaves"));
+    assert!(shown(&mut app, 6_249).contains("every output and thought"));
+    assert!(!shown(&mut app, 6_250).contains("every output and thought"));
     assert_eq!(app.due(6_250), None);
 }
 
@@ -86,15 +86,25 @@ fn the_idle_stop_notice_uses_the_key_occurrences_clock() {
 #[test]
 fn feedback_and_live_status_share_the_earliest_repaint_deadline() {
     let mut app = following();
-    let [status, _] = asking("pending");
-    app.handle(status, 0);
+    status(&mut app, Phase::Thinking, None);
     failed(&mut app, 1);
 
-    assert_eq!(app.due(1), Some(1_000));
+    assert_eq!(app.due(1), Some(125));
     assert_eq!(app.due(6_000), Some(6_001));
     assert!(shown(&mut app, 6_000).contains("cannot do that"));
     assert!(!shown(&mut app, 6_001).contains("cannot do that"));
-    assert_eq!(app.due(6_001), Some(7_000));
+    assert_eq!(app.due(6_001), Some(6_125));
+}
+
+#[test]
+fn losing_the_connection_replaces_stale_feedback() {
+    let mut app = following();
+    failed(&mut app, 100);
+    app.handle(Occurrence::Lost(None), 200);
+
+    let screen = shown(&mut app, 200);
+    assert!(screen.contains("the connection to lh is gone"));
+    assert!(!screen.contains("cannot do that"));
 }
 
 /// A lost connection is said for as long as it lasts; feedback shows over it and leaves.
@@ -122,6 +132,25 @@ fn feedback_expires_behind_an_open_menu() {
 
     shown(&mut app, 7_000);
     assert_eq!(app.due(7_000), None);
+}
+
+/// Behind a menu, feedback stands over the border of its query, as it does
+/// over the draft's, and the list gives it a row.
+#[test]
+fn feedback_behind_a_menu_stands_over_the_border() {
+    let mut app = following();
+    app.handle(Occurrence::Key(char('/')), 0);
+    failed(&mut app, 1_000);
+
+    let screen = shown(&mut app, 2_000);
+    let rows: Vec<&str> = screen.lines().collect();
+    let notice = rows
+        .iter()
+        .rposition(|row| *row == "cannot do that")
+        .unwrap();
+
+    assert_eq!(notice, rows.len() - 2, "{screen}");
+    assert!(rows[rows.len() - 1].starts_with("─ commands "), "{screen}");
 }
 
 /// An occurrence can retire expired feedback before the next screen is requested.

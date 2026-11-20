@@ -62,6 +62,9 @@ pub enum Action {
     // The session.
     Send,
     Newline,
+    /// Empty the whole draft, or the menu's query, from any caret: undo
+    /// brings it back, and recall holds only what was sent.
+    Clear,
     /// Write the draft in the person's own editor.
     Edit,
     Stop,
@@ -133,6 +136,10 @@ pub enum Action {
 
     // The menu.
     Move(Way),
+    /// Left or right in a list that is a tree: out of the row's branch, or
+    /// in under it. Where the list is flat, or a query has narrowed it,
+    /// the key is the query's caret.
+    Tree(Way),
     Choose,
     Complete,
     Back,
@@ -142,6 +149,10 @@ pub enum Action {
     Deny,
     Explain,
     Later,
+    /// Read the whole request a waiting question asks about: the call as it
+    /// was recorded, why it is asked, and every input it would be given.
+    /// Reading grants nothing and answers nothing.
+    Review,
 }
 
 impl Action {
@@ -156,7 +167,9 @@ impl Action {
                 | Self::Prompt(_)
                 | Self::Again(_)
                 | Self::Newline
+                | Self::Clear
                 | Self::Move(_)
+                | Self::Tree(_)
                 | Self::Choose
                 | Self::Complete
                 | Self::Back
@@ -210,6 +223,11 @@ pub static COMMANDS: &[Command] = &[
         Action::Newline,
         &[(C, "shift+enter"), (C, "alt+enter"), (C, "ctrl+j")],
     ),
+    key(
+        "empty the draft: undo brings it back",
+        Action::Clear,
+        &[(C, "ctrl+u"), (M, "ctrl+u")],
+    ),
     named(
         "edit",
         "write the draft in your editor",
@@ -222,7 +240,7 @@ pub static COMMANDS: &[Command] = &[
         "stop the turn",
         Action::Stop,
         Argument::None,
-        &[(H, "ctrl+c"), (C, "ctrl+c"), (Q, "ctrl+c")],
+        &[(H, "ctrl+c"), (C, "ctrl+c"), (Q, "ctrl+c"), (M, "ctrl+c")],
     ),
     named(
         "continue",
@@ -307,7 +325,7 @@ pub static COMMANDS: &[Command] = &[
         "every session, those that need you first",
         Action::Sessions,
         Argument::None,
-        &[(C, "ctrl+s"), (H, "ctrl+s"), (H, "g s"), (Q, "ctrl+s")],
+        &[(C, "ctrl+s"), (H, "ctrl+s"), (Q, "ctrl+s")],
     ),
     named(
         "new",
@@ -344,7 +362,7 @@ pub static COMMANDS: &[Command] = &[
     ),
     named(
         "delete",
-        "delete the session on screen: its files are gone",
+        "delete the session on screen, with its files and its agents",
         Action::Delete { listed: false },
         Argument::None,
         &[],
@@ -368,13 +386,7 @@ pub static COMMANDS: &[Command] = &[
     key(
         "every command",
         Action::Palette,
-        &[
-            (C, "ctrl+p"),
-            (H, "ctrl+p"),
-            (H, ":"),
-            (H, "space"),
-            (Q, "ctrl+p"),
-        ],
+        &[(C, "ctrl+p"), (H, "ctrl+p"), (H, ":"), (Q, "ctrl+p")],
     ),
     named(
         "help",
@@ -384,17 +396,19 @@ pub static COMMANDS: &[Command] = &[
         &[(H, "?")],
     ),
     key("to the history", Action::Focus(H), &[(C, "esc")]),
-    key(
-        "to the draft",
-        Action::Focus(C),
-        &[(H, "i"), (H, "a"), (H, "esc")],
-    ),
+    key("to the draft", Action::Focus(C), &[(H, "i"), (H, "esc")]),
     named(
         "quit",
         "leave lh; the session goes on",
         Action::Quit,
         Argument::None,
-        &[(H, "q"), (H, "ctrl+q"), (C, "ctrl+q"), (Q, "ctrl+q")],
+        &[
+            (H, "q"),
+            (H, "ctrl+q"),
+            (C, "ctrl+q"),
+            (Q, "ctrl+q"),
+            (M, "ctrl+q"),
+        ],
     ),
     // The history.
     key("down", Action::Step(Step::Down), &[(H, "j"), (H, "down")]),
@@ -428,12 +442,17 @@ pub static COMMANDS: &[Command] = &[
     key(
         "scroll a screen",
         Action::Scroll(Scroll::Page(Way::On)),
-        &[(H, "pagedown"), (C, "pagedown"), (Q, "pagedown")],
+        &[
+            (H, "pagedown"),
+            (C, "pagedown"),
+            (Q, "pagedown"),
+            (M, "pagedown"),
+        ],
     ),
     key(
         "scroll a screen back",
         Action::Scroll(Scroll::Page(Way::Back)),
-        &[(H, "pageup"), (C, "pageup"), (Q, "pageup")],
+        &[(H, "pageup"), (C, "pageup"), (Q, "pageup"), (M, "pageup")],
     ),
     key("the next prompt", Action::Prompt(Way::On), &[(H, "] ]")]),
     key(
@@ -441,11 +460,7 @@ pub static COMMANDS: &[Command] = &[
         Action::Prompt(Way::Back),
         &[(H, "[ [")],
     ),
-    key(
-        "open",
-        Action::Open,
-        &[(H, "l"), (H, "enter"), (H, "right"), (H, "z o")],
-    ),
+    key("open", Action::Open, &[(H, "l"), (H, "right")]),
     key(
         "close, or step out",
         Action::Close,
@@ -470,7 +485,7 @@ pub static COMMANDS: &[Command] = &[
         Action::Again(Way::Back),
         &[(H, "N")],
     ),
-    key("open or close", Action::Toggle, &[(H, "z a")]),
+    key("open or close", Action::Toggle, &[(H, "enter")]),
     named(
         "zoom",
         "show more or less: the story, the steps, everything",
@@ -499,15 +514,17 @@ pub static COMMANDS: &[Command] = &[
         &[(H, "z R")],
     ),
     // The menu.
+    key("down", Action::Move(Way::On), &[(M, "down"), (M, "ctrl+n")]),
+    key("up", Action::Move(Way::Back), &[(M, "up"), (M, "ctrl+p")]),
     key(
-        "down",
-        Action::Move(Way::On),
-        &[(M, "down"), (M, "ctrl+n"), (M, "ctrl+j")],
+        "close, or step out to the branch above",
+        Action::Tree(Way::Back),
+        &[(M, "left")],
     ),
     key(
-        "up",
-        Action::Move(Way::Back),
-        &[(M, "up"), (M, "ctrl+p"), (M, "ctrl+k")],
+        "open, step in beneath it, or on past it",
+        Action::Tree(Way::On),
+        &[(M, "right")],
     ),
     key("choose", Action::Choose, &[(M, "enter")]),
     key("complete", Action::Complete, &[(M, "tab")]),
@@ -524,4 +541,11 @@ pub static COMMANDS: &[Command] = &[
         &[(Q, "e")],
     ),
     key("answer later", Action::Later, &[(Q, "esc")]),
+    named(
+        "review approval",
+        "read the whole request a waiting approval asks about",
+        Action::Review,
+        Argument::None,
+        &[(C, "alt+a"), (H, "alt+a"), (M, "alt+a"), (Q, "alt+a")],
+    ),
 ];

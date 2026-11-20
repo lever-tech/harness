@@ -557,7 +557,7 @@ fn attach_approval_allow_then_later_return_and_deny() {
     tty.shown("allow? ");
     tty.shown(ANSWERS);
     tty.send(b"\x1b");
-    tty.shown("alt+] answer");
+    tty.shown("approval deferred");
     assert!(!root.path().join("forbidden").exists());
     tty.send(b"\x1b]");
     tty.shown(ANSWERS);

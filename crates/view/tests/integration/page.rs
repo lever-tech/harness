@@ -39,10 +39,10 @@ fn zoomed(mirror: &Mirror, zoom: Zoom) -> Vec<String> {
                 },
                 Key::Footer(_) => "footer".into(),
                 Key::Thinking => "thinking".into(),
+                Key::Calling => "calling".into(),
                 Key::Saying => "saying".into(),
                 Key::Queued(id) => format!("queued {id}"),
                 Key::Between(id) => format!("between, from {}", id.seq),
-                Key::Agents => "agents".into(),
             };
 
             format!("{}{shape}: {what}", "  ".repeat(block.depth))
@@ -160,28 +160,76 @@ fn told_and_done() -> Mirror {
 }
 
 #[test]
-fn the_story_is_what_was_asked_and_answered_with_the_rest_one_closed_list() {
+fn every_message_stands_in_the_story_and_the_rest_is_one_closed_list_each() {
     let mirror = told_and_done();
 
     assert_eq!(
         zoomed(&mirror, Zoom::Story),
         [
             "plain: prompt",
-            "group closed: between, from 2",
-            "  plain: text",
-            "  group closed: work",
-            "    leaf: call 0 of 3",
-            "    leaf: call 1 of 3",
-            "  plain: text",
-            "  leaf: call 0 of 7",
+            "plain: text",
+            "group closed: work",
+            "  leaf: call 0 of 3",
+            "  leaf: call 1 of 3",
+            "plain: text",
+            "leaf: call 0 of 7",
             "plain: text",
             "leaf: footer",
-            // A turn that runs has answered nothing yet: what it said so
-            // far is part of what it does.
+            // A turn that still runs has said what it said: each message of
+            // its is a message here too.
             "plain: prompt",
-            "group closed: between, from 13",
-            "  leaf: call 0 of 13",
-            "  plain: text",
+            "leaf: call 0 of 13",
+            "plain: text",
+        ]
+    );
+}
+
+#[test]
+fn a_turn_stopped_short_keeps_every_message_it_showed() {
+    let mirror = mirror(vec![
+        started(1),
+        user("go"),
+        answer("let me look"),
+        calls(&["a"]),
+        result("a"),
+        answer("and this"),
+        calls(&["b", "c"]),
+        result("b"),
+        result("c"),
+        json!({
+            "type": "done",
+            "turn": 1,
+            "outcome": "cancelled",
+            "timing": {"total_ms": 0, "ended_unix_ms": 0, "by_phase": {}},
+        }),
+    ]);
+
+    assert_eq!(
+        zoomed(&mirror, Zoom::Story),
+        [
+            "plain: prompt",
+            "plain: text",
+            "leaf: call 0 of 3",
+            "plain: text",
+            "group closed: work",
+            "  leaf: call 0 of 6",
+            "  leaf: call 1 of 6",
+            "leaf: footer",
+        ]
+    );
+
+    // Steps shows the same messages, and the calls between them.
+    assert_eq!(
+        outline(&mirror),
+        [
+            "plain: prompt",
+            "plain: text",
+            "leaf: call 0 of 3",
+            "plain: text",
+            "group: work",
+            "  leaf: call 0 of 6",
+            "  leaf: call 1 of 6",
+            "leaf: footer",
         ]
     );
 }
@@ -257,6 +305,135 @@ fn everything_opens_every_fold_and_the_steps_only_the_lists() {
             "  plain: text",
             "  leaf: footer",
         ]
+    );
+}
+
+#[test]
+fn what_is_no_record_yet_stands_where_its_record_will() {
+    // A turn that did two calls and goes on thinking.
+    let mut mirror = mirror(vec![
+        started(1),
+        user("go"),
+        calls(&["a", "b"]),
+        result("a"),
+        result("b"),
+    ]);
+    mirror.apply(Event::Live(Live::Delta(Delta::Reasoning("hm".into()))));
+    let work = node(2, Part::Work(1));
+
+    assert_eq!(
+        outline(&mirror),
+        [
+            "plain: prompt",
+            "group: work",
+            "  leaf: call 0 of 2",
+            "  leaf: call 1 of 2",
+            "  leaf open: thinking",
+        ]
+    );
+
+    // The reasoning becomes a thought of the work it was arriving under: the
+    // row keeps its place and its depth, and only what it is said changes.
+    let said: Record = serde_json::from_value(message(json!({
+        "role": "assistant", "reasoning": "hm",
+    })))
+    .unwrap();
+    mirror.apply(Event::Record {
+        seq: 5,
+        record: Arc::new(said),
+    });
+
+    assert_eq!(
+        outline(&mirror),
+        [
+            "plain: prompt",
+            "group: work",
+            "  leaf: call 0 of 2",
+            "  leaf: call 1 of 2",
+            "  leaf: thought",
+        ]
+    );
+    let planned = page::blocks(&mirror, Zoom::Steps);
+    let keys: Vec<Key> = planned.iter().map(|block| block.key).collect();
+
+    assert_eq!(keys.last(), Some(&node(5, Part::Thought)));
+    assert!(!keys.contains(&Key::Thinking));
+    // The work it joined is the same block as it was before.
+    assert!(keys.contains(&work));
+}
+
+#[test]
+fn the_arguments_of_a_call_that_is_no_record_yet_stand_for_themselves() {
+    let mut mirror = mirror(vec![started(1), user("go")]);
+
+    // The reasoning comes first, then the text, then the call it is writing:
+    // the order its record will keep.
+    for delta in [
+        Delta::Reasoning("hm".into()),
+        Delta::Text("so".into()),
+        Delta::Call,
+    ] {
+        mirror.apply(Event::Live(Live::Delta(delta)));
+    }
+
+    assert_eq!(
+        outline(&mirror),
+        [
+            "plain: prompt",
+            "leaf open: thinking",
+            "plain: saying",
+            "plain: calling",
+        ]
+    );
+}
+
+/// The stamp of the block `key` at `now_ms`.
+fn stamp_at(mirror: &Mirror, key: Key, now_ms: u64) -> Option<u64> {
+    (page::blocks_at(mirror, Zoom::Steps, now_ms).iter())
+        .find(|block| block.key == key)
+        .map(|block| block.stamp)
+}
+
+#[test]
+fn a_work_a_tool_still_owes_turns_its_mark_until_the_result_is_here() {
+    let mut mirror = mirror(vec![
+        started(1),
+        user("go"),
+        calls(&["a", "b"]),
+        result("a"),
+    ]);
+    let call = node(2, Part::Call(1));
+
+    // Nothing is owed while the owner reports no phase.
+    assert_eq!(stamp_at(&mirror, call, 0), stamp_at(&mirror, call, 125));
+
+    mirror.apply(Event::Status(Some(working())));
+
+    assert_eq!(stamp_at(&mirror, call, 0), stamp_at(&mirror, call, 125));
+
+    let allowed = serde_json::from_value(ruled("b", "allow", None)).unwrap();
+    mirror.apply(Event::Record {
+        seq: 4,
+        record: Arc::new(allowed),
+    });
+
+    // The authorized call and its list turn; the undecided call did not.
+    let slack = stamp_at(&mirror, call, 0).unwrap();
+    assert_ne!(Some(slack), stamp_at(&mirror, call, 125));
+    let group = stamp_at(&mirror, node(2, Part::Work(1)), 0).unwrap();
+    assert_ne!(Some(group), stamp_at(&mirror, node(2, Part::Work(1)), 125));
+
+    // The result is here: nothing turns, whatever the clock says.
+    let said: Record = serde_json::from_value(result("b")).unwrap();
+    mirror.apply(Event::Record {
+        seq: 5,
+        record: Arc::new(said),
+    });
+
+    assert_eq!(stamp_at(&mirror, call, 0), stamp_at(&mirror, call, 125));
+    assert_eq!(
+        stamp_at(&mirror, node(2, Part::Work(1)), 0),
+        stamp_at(&mirror, node(2, Part::Work(1)), 125)
     );
 }
 

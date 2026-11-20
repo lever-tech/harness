@@ -365,7 +365,11 @@ fn a_rewind_past_the_window_takes_everything_shown() {
 
 mod mirror {
     use super::*;
-    use lh_session::protocol::{Event, Glance, Mirror, Want};
+    use lh_core::status::{Phase, Status};
+    use lh_session::{
+        machine::{Delta, Live},
+        protocol::{Event, Glance, Mirror, Question, Want},
+    };
 
     fn head(next: u64) -> Event {
         Event::Head {
@@ -466,6 +470,134 @@ mod mirror {
         mirror.apply(head(20));
 
         assert_eq!(mirror.history().first(), first);
+        assert_eq!(mirror.want(false), None);
+    }
+
+    /// A non-default glance and status, as a head brings them.
+    fn told() -> (Glance, Status) {
+        let glance = Glance {
+            name: Some("review".into()),
+            profile: "review".into(),
+            model: "m".into(),
+            ..Glance::default()
+        };
+        let status = Status {
+            run: 1,
+            phase: Phase::Tool,
+            phase_elapsed_ms: 2_000,
+            turn_started_unix_ms: 1_690_000_000_000,
+            turn_elapsed_ms: 3_000,
+            attempt: 1,
+            retry: None,
+            call: Some("a".into()),
+        };
+
+        (glance, status)
+    }
+
+    #[test]
+    fn a_trim_keeps_where_the_log_is_and_all_that_was_told() {
+        let records = two_turns();
+        let (glance, status) = told();
+        let mut mirror = Mirror::new(4);
+
+        mirror.apply(Event::Head {
+            next: 20,
+            glance: Box::new(glance.clone()),
+            status: Some(status.clone()),
+        });
+        read(&mut mirror, &records, false);
+        assert_eq!(mirror.history().first(), 12, "a window, not the whole log");
+        assert_eq!(mirror.history().next(), 20);
+
+        let question = Question {
+            call: "c".into(),
+            why: "ask".into(),
+            loads: Vec::new(),
+        };
+        mirror.apply(Event::Live(Live::Asked {
+            call: question.call.clone(),
+            why: question.why.clone(),
+            loads: question.loads.clone(),
+        }));
+        mirror.apply(Event::Live(Live::Delta(Delta::Text("half a reply".into()))));
+
+        mirror.trim_before(15);
+
+        assert_eq!(mirror.history().first(), 15);
+        assert_eq!(mirror.history().next(), 20, "the head is where it was");
+        assert_eq!(mirror.glance, glance, "what only a record said is kept");
+        assert_eq!(mirror.status, Some(status));
+        assert_eq!(mirror.question, Some(question));
+        assert_eq!(mirror.stream.text, "half a reply");
+        assert_eq!(
+            outline(mirror.history().nodes()),
+            ["15 turn 2 done", "  16 user thanks", "  18 text welcome",]
+        );
+    }
+
+    #[test]
+    fn a_trim_at_or_before_the_window_takes_nothing_away() {
+        let records = two_turns();
+        let mut mirror = Mirror::new(4);
+
+        mirror.apply(head(20));
+        read(&mut mirror, &records, false);
+        assert_eq!(mirror.history().first(), 12);
+        let shown = outline(mirror.history().nodes());
+
+        mirror.trim_before(0);
+        assert_eq!(
+            mirror.history().first(),
+            12,
+            "nothing is before the log's start"
+        );
+        mirror.trim_before(12);
+        assert_eq!(mirror.history().first(), 12, "the first record stays");
+        assert_eq!(mirror.history().next(), 20);
+        assert_eq!(outline(mirror.history().nodes()), shown);
+    }
+
+    #[test]
+    fn a_trim_past_the_window_keeps_its_place_and_the_log_still_reads() {
+        let records = two_turns();
+        let mut mirror = Mirror::new(4);
+
+        mirror.apply(head(20));
+        read(&mut mirror, &records, false);
+
+        mirror.trim_before(1_000);
+
+        assert_eq!(
+            (mirror.history().first(), mirror.history().next()),
+            (20, 20)
+        );
+        assert!(mirror.history().nodes().is_empty());
+        assert_eq!(mirror.want(false), Some(Want::Read { from: 16, limit: 4 }));
+
+        // The log itself went nowhere: what went reads back.
+        assert_eq!(read(&mut mirror, &records, false), [(16, 4), (12, 4)]);
+        assert_eq!(outline(mirror.history().nodes())[0], "15 turn 2 done");
+    }
+
+    #[test]
+    fn a_trim_cuts_the_read_back_a_loss_asked_for() {
+        let records = two_turns();
+        let mut mirror = Mirror::new(4);
+
+        mirror.apply(head(20));
+        read(&mut mirror, &records, false);
+        assert_eq!(mirror.history().first(), 12);
+
+        // A loss is not a trim, and a trim is not a connection.
+        mirror.lose();
+        mirror.trim_before(15);
+        assert_eq!(mirror.want(false), Some(Want::Subscribe));
+
+        // The window still shows a whole turn, so nothing below what is
+        // kept is read again, though the loss reached further back.
+        mirror.apply(head(20));
+        assert_eq!(mirror.history().first(), 15);
         assert_eq!(mirror.want(false), None);
     }
 }

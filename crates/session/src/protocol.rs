@@ -29,6 +29,12 @@ use std::{
 /// hold. Owner and client must agree on it.
 pub const VERSION: u32 = 18;
 
+/// The most bytes of an encoded record, and how many records a read may ask.
+pub const RECORD_LIMIT: usize = 16 * 1024 * 1024;
+pub const PAGE_RECORDS: usize = 4;
+/// The most bytes of one line the owner sends, excluding the line feed.
+pub const LINE_LIMIT: usize = PAGE_RECORDS * RECORD_LIMIT + 64 * 1024;
+
 /// What every version reads of a first message, up or down, whatever else
 /// the message holds: a `Hello` only ever gains fields. It is how two of
 /// different versions still tell each other so.
@@ -709,5 +715,29 @@ impl Mirror {
             self.records.push_front(record);
         }
         self.history = History::of(from, self.records.make_contiguous());
+    }
+
+    /// Keeps only the records from `seq` on: a window that would hold more
+    /// than its owner may give up its beginning. `seq` is clamped to the
+    /// window: at or before its first record nothing goes, and at or past
+    /// its next the window is left empty there. Where the log is stays: the
+    /// next record, the glance, the status, the reply arriving and the
+    /// question are not read again from what went. The tree is folded from
+    /// what is kept, so a turn whose `started` went shows when a window
+    /// holds it whole, as any window shows only whole turns. A loss that
+    /// asked to read back to where its window began asks no further back
+    /// than what is kept.
+    pub fn trim_before(&mut self, seq: Seq) {
+        let first = self.history.first();
+        let keep = seq.clamp(first, self.history.next());
+        if keep == first {
+            return;
+        }
+
+        let gone = (keep - first) as usize;
+        self.records.drain(..gone);
+        self.history = History::of(keep, self.records.make_contiguous());
+
+        self.resume = self.resume.map(|resume| resume.max(keep));
     }
 }

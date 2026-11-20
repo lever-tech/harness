@@ -115,7 +115,7 @@ fn a_word_that_begins_commands_names_what_may_follow_it() {
 
     let config = usage("config");
     assert!(config.contains("argument: config\n"), "{config}");
-    assert!(config.contains("usage: lh config check | show | help | default"));
+    assert!(config.contains("usage: lh config check | show | path | edit | help | default"));
 
     let mcp = usage("mcp sign-in files");
     assert!(mcp.contains("argument: mcp sign-in\n"), "{mcp}");
@@ -139,7 +139,7 @@ fn a_command_after_options_is_told_that_it_comes_first() {
     assert!(run.contains("usage: lh run [--config FILE]"), "{run}");
 
     let config = usage("--config c.yaml config check");
-    assert!(config.contains("usage: lh config check | show | help | default"));
+    assert!(config.contains("usage: lh config check | show | path | edit | help | default"));
 
     // Any other word there is only one the options do not take.
     let word = usage("--auto fast");

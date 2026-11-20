@@ -64,11 +64,11 @@ fn gutters_and_cursor() {
     let mut outline = Outline::default();
     outline.lay(&blocks, &Words, 40, 30);
     outline.step(Step::Last);
-    let screen = paint(&outline, 30);
+    let screen = paint(&outline, 30, true);
     let words: Vec<_> = screen.iter().map(Line::text).collect();
 
     assert_eq!(
-        &words[..14],
+        &words[..18],
         [
             "item 1",
             "continued",
@@ -77,22 +77,26 @@ fn gutters_and_cursor() {
             "│ continued",
             "│ detail",
             "",
-            "├ item 4",
+            "▾ item 3",
             "│ continued",
-            "  └ item 6",
-            "    continued",
+            "  ├ item 4",
+            "  │ continued",
+            "  ▾ item 5",
+            "  │ continued",
+            "    └ item 6",
+            "      continued",
             "",
             "▸ item 7",
             "  continued",
         ]
     );
-    assert!(words[14..].iter().all(String::is_empty));
-    assert_eq!(screen[12].spans[0], (Style::Chrome, "▸ ".into()));
-    assert_eq!(screen[12].spans[1].0, Style::Selection);
-    assert_eq!(screen[13].spans[1].0, Style::Selection);
+    assert!(words[18..].iter().all(String::is_empty));
+    assert_eq!(screen[16].spans[0], (Style::Selection, "▸ ".into()));
+    assert_eq!(screen[16].spans[1].0, Style::Selection);
+    assert_eq!(screen[17].spans[1].0, Style::Selection);
     assert_eq!(screen[1].spans[1].0, Style::Code);
     assert!(
-        screen[..12]
+        screen[..16]
             .iter()
             .flat_map(|line| &line.spans)
             .all(|(style, _)| *style != Style::Selection)
@@ -103,31 +107,31 @@ fn gutters_and_cursor() {
 #[test]
 fn exact_height() {
     let mut outline = Outline::<u8, Line>::default();
-    assert_eq!(paint(&outline, 0).len(), 0);
-    let empty = paint(&outline, 4);
+    assert_eq!(paint(&outline, 0, true).len(), 0);
+    let empty = paint(&outline, 4, true);
     assert_eq!(empty.len(), 4);
     assert!(empty.iter().all(|line| line.text().is_empty()));
 
     outline.lay(&[block(1, 0, Shape::Plain)], &Words, 40, 4);
-    assert_eq!(paint(&outline, 0).len(), 0);
-    assert_eq!(paint(&outline, 1)[0].text(), "item 1");
+    assert_eq!(paint(&outline, 0, true).len(), 0);
+    assert_eq!(paint(&outline, 1, true)[0].text(), "item 1");
     assert_eq!(outline.screen().len(), 2);
 }
 
 #[test]
-fn a_row_keeps_the_ground_of_its_content() {
+fn a_focused_row_overrides_its_paper_until_focus_leaves() {
     let blocks = [block(1, 0, Shape::Plain)];
     let mut outline = Outline::default();
     outline.lay(&blocks, &Papered, 40, 4);
 
-    // The ground is the content's, under the cursor as well; the cursor then
-    // paints the spans it covers.
-    let screen = paint(&outline, 4);
+    // Without history focus the content keeps its own ground.
+    let screen = paint(&outline, 4, true);
     assert_eq!(screen[0].paper, Some(Style::Paper));
 
     outline.step(Step::Last);
-    let screen = paint(&outline, 4);
-    assert_eq!(screen[0].paper, Some(Style::Paper));
+    assert_eq!(paint(&outline, 4, false)[0].paper, Some(Style::Paper));
+    let screen = paint(&outline, 4, true);
+    assert_eq!(screen[0].paper, Some(Style::Selection));
     assert!(
         screen[0]
             .spans

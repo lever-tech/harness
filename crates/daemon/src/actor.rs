@@ -180,9 +180,11 @@ pub fn mailbox() -> (Handle, Receiver<Mail>) {
 #[derive(Clone, Debug)]
 pub struct Report {
     pub glance: Glance,
-    /// The model's window, where the profile states it. A report read from
-    /// a log says nothing: a window is the running config's, not the log's.
+    /// The automatic compaction trigger, not the hard request limit.
     pub context_tokens: Option<u64>,
+    /// The owner's input count against that trigger. A log-only report has
+    /// no running configuration and says neither.
+    pub context_used: Option<u64>,
     /// The running turn's phase.
     pub phase: Option<Phase>,
     /// The call that turn is at.
@@ -216,6 +218,7 @@ impl Report {
         Ok(Self {
             glance: state.glance().clone(),
             context_tokens: None,
+            context_used: None,
             phase: None,
             call: None,
             ended: standing.ended,
@@ -809,7 +812,8 @@ impl<W: Workers> Actor<W> {
 
         watcher(Report {
             glance: self.machine.state().glance().clone(),
-            context_tokens: self.machine.model_window(),
+            context_tokens: self.machine.compaction_threshold(),
+            context_used: self.machine.compaction_context(),
             phase,
             call: call.flatten(),
             ended: self.standing.ended.clone(),
