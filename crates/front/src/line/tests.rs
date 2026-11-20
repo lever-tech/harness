@@ -170,10 +170,31 @@ fn counting_a_long_word_owns_no_wrapped_lines() {
     assert_eq!(height, 64 * 1024);
     assert_eq!(count, height);
     assert_eq!(measured.capacity(), 0);
+    assert_eq!(line.rows(1), height);
     let (visible, height) = line.wrap_range(1, 32768..32788, |_, _| {});
     assert_eq!(height, count);
     assert_eq!(visible.len(), 20);
     assert!(visible.iter().all(|line| line.text() == "x"));
+}
+
+#[test]
+fn counting_rows_owns_none_and_agrees_with_wrapping() {
+    for (text, widths) in [
+        ("", &[1, 4][..]),
+        ("one two three", &[1, 5, 80][..]),
+        ("  ab    cd ef", &[4, 9][..]),
+        ("中文字 ab", &[1, 7][..]),
+        (" ├ $ aaa bbb ccc", &[10][..]),
+    ] {
+        let line = Line::new(Style::Text, text);
+        for width in widths {
+            assert_eq!(
+                line.rows(*width),
+                line.wrap(*width).len(),
+                "{text:?} at {width}"
+            );
+        }
+    }
 }
 
 #[test]

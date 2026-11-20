@@ -1,9 +1,10 @@
 //! Compaction stages driven by values, including every failure boundary.
 use super::common::*;
 use lh_core::{
-    compaction::Policy,
-    conversation::{Message, PROMPT_LIMIT, Prompt, Role, Status},
+    compaction::{Policy, estimate},
+    conversation::{Message, PROMPT_LIMIT, Prompt, Replay, Role, Status},
     error::Error,
+    model::Wire,
     status::Phase,
     usage::Usage,
 };
@@ -142,6 +143,54 @@ fn provider_measurement_plus_batch_additions_triggers_compaction() {
     assert_eq!(edits(&session), 0);
     session.ran("one", Status::Exited);
     assert_eq!(session.request_body().1.purpose, Purpose::Summary);
+}
+
+#[test]
+fn a_counted_context_below_the_window_compacts_despite_opaque_replay() {
+    // Opaque replay weighs its sealed size in the local estimate, but the
+    // provider counted the prompt it was part of. The replay is spread over
+    // several atoms, so halving the estimate still leaves it over the window.
+    let mut written = Session::new(auto());
+    for turn in 0..6 {
+        written.prompt(&format!("task {turn}"));
+        let (id, request) = written.request_body();
+        assert_eq!(request.purpose, Purpose::Reply);
+        let mut message = Message::text(Role::Assistant, "answer".into());
+        message.provider_state = Some(Replay::new(
+            Wire::OpenaiResponses,
+            vec![json!({"type": "reasoning", "encrypted_content": "x".repeat(600_000)})],
+        ));
+        send(&mut written, id, said(message));
+    }
+
+    written.prompt("again");
+    let (id, request) = written.request_body();
+    assert_eq!(request.purpose, Purpose::Reply);
+    let mut reply = answer("done");
+    reply.usage = Some(
+        serde_json::from_value::<Usage>(json!({"prompt_tokens": 240_000, "completion_tokens": 7}))
+            .unwrap(),
+    );
+    send(&mut written, id, reply);
+
+    let mut cfg = auto();
+    cfg.context_tokens = Some(272_000);
+    let mut session = Session::resumed(cfg, written.log);
+    let context: Vec<_> = (session.machine.state().context().iter())
+        .map(|slot| (*slot.message).clone())
+        .collect();
+    assert!(
+        estimate(&context) > 544_000,
+        "the estimate alone would refuse"
+    );
+
+    session.feed(Input::Compact {
+        client: CLIENT.into(),
+        key: 7,
+        focus: None,
+    });
+    let (_, request) = session.request_body();
+    assert_eq!(request.purpose, Purpose::Summary);
 }
 
 #[test]

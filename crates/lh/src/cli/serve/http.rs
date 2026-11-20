@@ -124,11 +124,33 @@ pub(super) fn answer(
     kind: &str,
     body: &[u8],
 ) -> io::Result<()> {
+    counted(out, status, kind, "", body)
+}
+
+/// The bundled content can load only this origin's scripts, styles and
+/// connections. It cannot run inline JavaScript or be embedded by a page.
+pub(super) fn asset(out: &mut impl Write, kind: &str, body: &[u8]) -> io::Result<()> {
+    let policy = concat!(
+        "content-security-policy: default-src 'none'; ",
+        "script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; ",
+        "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n",
+    );
+
+    counted(out, "200 OK", kind, policy, body)
+}
+
+fn counted(
+    out: &mut impl Write,
+    status: &str,
+    kind: &str,
+    extra: &str,
+    body: &[u8],
+) -> io::Result<()> {
     let length = body.len();
 
     write!(
         out,
-        "HTTP/1.1 {status}\r\ncontent-type: {kind}\r\ncontent-length: {length}\r\n{ALWAYS}\r\n"
+        "HTTP/1.1 {status}\r\ncontent-type: {kind}\r\ncontent-length: {length}\r\n{ALWAYS}{extra}\r\n"
     )?;
     out.write_all(body)?;
     out.flush()

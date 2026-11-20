@@ -75,7 +75,7 @@ const SPECS: &[Spec] = &[
     (
         "serve",
         "[--config FILE] [--state-dir DIR] [--listen ADDRESS]",
-        "give a browser the page and the daemon's lines over HTTP, on this machine only",
+        "carry the daemon's lines over HTTP, on this machine only: web builds include the browser client",
         serve::run,
     ),
     (
@@ -161,6 +161,18 @@ const SPECS: &[Spec] = &[
         "[--config FILE] [--profile NAME]",
         "print the config that applies",
         show,
+    ),
+    (
+        "config path",
+        "[--config FILE]",
+        "print the path of the configuration file, even if it does not exist",
+        config_location,
+    ),
+    (
+        "config edit",
+        "[--config FILE]",
+        "open the configuration in your editor without parsing it first",
+        config_edit,
     ),
     (
         "config help",
@@ -557,6 +569,22 @@ fn show(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     let shown = Config::show(&path, invocation.get("profile"));
     output::text(out, &missing(shown, &path, invocation)?)?;
     out.flush()?;
+    Ok(0)
+}
+
+/// A path to open or pass to another command, not a display abbreviation.
+fn config_location(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
+    let path = config_path(invocation)?;
+    out.write_all(path.as_os_str().as_encoded_bytes())?;
+    out.write_all(b"\n")?;
+    out.flush()?;
+    Ok(0)
+}
+
+/// Let a person repair the source, even when it is not valid YAML yet.
+fn config_edit(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u8> {
+    let path = config_path(invocation)?;
+    editor::edit_file(&path)?;
     Ok(0)
 }
 

@@ -52,11 +52,24 @@ fn letters_are_commands_in_the_history_and_text_in_the_draft() {
     // A chord is a command in the draft too.
     let palette = Some((Action::Palette, None));
     assert_eq!(run(Focus::Composer, &[Key::control('p')]), [palette]);
-    assert_eq!(run(Focus::History, &[ch(' ')]), [palette]);
+    assert_eq!(run(Focus::History, &[ch(':')]), [palette]);
 
     // The same key means what its focus says.
     let up = Some((Action::Move(Way::Back), None));
     assert_eq!(run(Focus::Menu, &[Key::control('p')]), [up]);
+}
+
+/// One command empties the editor the keys are in, and the history keeps
+/// the chord it always had.
+#[test]
+fn ctrl_u_clears_the_editor_and_scrolls_the_history() {
+    let clear = Some((Action::Clear, None));
+
+    assert_eq!(run(Focus::Composer, &[Key::control('u')]), [clear]);
+    assert_eq!(run(Focus::Menu, &[Key::control('u')]), [clear]);
+
+    let back = Some((Action::Scroll(Scroll::Half(Way::Back)), None));
+    assert_eq!(run(Focus::History, &[Key::control('u')]), [back]);
 }
 
 #[test]
@@ -112,7 +125,7 @@ fn the_palette_can_say_which_keys_reach_a_command() {
     let palette = (COMMANDS.iter())
         .find(|command| command.action == Action::Palette)
         .unwrap();
-    assert_eq!(map.keys(palette, Focus::History), ["space", ":", "ctrl+p"]);
+    assert_eq!(map.keys(palette, Focus::History), [":", "ctrl+p"]);
 
     assert!(parse("ctrl+").is_none());
     assert!(parse("hyper+x").is_none());

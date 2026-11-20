@@ -10,7 +10,7 @@ use super::{
     view::View,
 };
 use crate::{
-    command::{Action, Focus, Way},
+    command::Way,
     menu::{Item, Menu},
     outline::Block,
     page::{self, Key, lines::Lines},
@@ -31,9 +31,6 @@ use lh_session::{
 /// How many sessions are followed beside the one on screen: coming back
 /// to one of them asks the owner for nothing.
 const FOLLOWED: usize = 16;
-
-/// How long the end of a turn is in sight before it counts as looked at.
-const DWELL_MS: u64 = 1_000;
 
 /// How the border begins: a rule and a space, before the rule that fills
 /// the rest of it.
@@ -63,20 +60,17 @@ impl App {
         let last = std::mem::replace(&mut self.view, next);
 
         // A session that was put away is not one to come back to.
-        if std::mem::take(&mut self.orphan) {
-            self.before = None;
-        } else {
+        if !std::mem::take(&mut self.orphan) {
             let mut last = last;
             self.leavings += 1;
             last.left = self.leavings;
 
-            self.before = Some(last.session.clone());
             self.hidden.insert(last.session.clone(), last);
         }
 
         self.view.rest(false);
         self.pending.clear();
-        self.regarded = None;
+        self.seen_dwell.forget();
     }
 
     /// Stops following the sessions left longest ago, while more are
@@ -178,7 +172,7 @@ impl App {
         self.menus.push(confirm(
             "delete",
             &label,
-            "its files are gone, and its agents' too",
+            "delete its files and its agents'",
             aside,
             Choice::Delete { session, listed },
         ));
@@ -198,8 +192,10 @@ impl App {
         let told = sessions.iter().find(|id| !id.contains('/')).map(|id| {
             let label = self.label(id);
 
+            // Leaving the list is all the owner said: what became of the
+            // files is its own word to give, under the tag it was asked by.
             if deleted {
-                format!("deleted {label}: its files are gone")
+                format!("{label} removed from the list")
             } else {
                 format!("archived {label}: \"lh restore {id}\" brings it back")
             }
@@ -215,7 +211,6 @@ impl App {
                 }));
             }
         }
-        self.before.take_if(|before| sessions.contains(before));
 
         if sessions.contains(&self.view.session) && !self.orphan {
             self.orphan = true;
@@ -223,7 +218,7 @@ impl App {
 
             let listed = lh_session::roster::list(self.briefs.values(), None);
             let first = listed.first().map(|(_, brief)| brief.id.clone());
-            let next = self.before.clone().or(first);
+            let next = self.last_shown().or(first);
 
             match next {
                 Some(next) => self.turn(&next),
@@ -239,10 +234,17 @@ impl App {
 
     /// Back to the session shown before this one.
     pub(super) fn before(&mut self) {
-        match self.before.clone() {
+        match self.last_shown() {
             Some(session) => self.show(&session),
             None => self.tell("no other session was shown yet".into()),
         }
+    }
+
+    fn last_shown(&self) -> Option<String> {
+        self.hidden
+            .values()
+            .max_by_key(|view| view.left)
+            .map(|view| view.session.clone())
     }
 
     /// On to the next session that needs the person, or back to the one
@@ -305,17 +307,10 @@ impl App {
         }));
     }
 
-    /// The list of sessions, as a stage of the menu. Its title says what
-    /// only this list can do.
+    /// The list of sessions, as a stage of the menu.
     pub(super) fn sessions(&self) -> Stage {
-        let archive = Action::Archive { listed: true };
-        let title = match self.chord(archive, Focus::Menu) {
-            Some(key) => format!("sessions · {key} archives"),
-            None => "sessions".into(),
-        };
-
         Stage {
-            menu: Menu::new(&title, self.listing()),
+            menu: Menu::new("sessions", self.listing()),
             text: None,
             sessions: true,
             search: None,
@@ -337,9 +332,11 @@ impl App {
         );
     }
 
-    /// Every session to list, as `roster::rows` orders and words them.
+    /// Every session to list, as `roster::tree` orders and words them:
+    /// the whole tree, each with how far beneath its root it stands, so
+    /// that what is beneath a session can be closed under it.
     fn listing(&self) -> Vec<Item<Choice>> {
-        let rows = roster::rows(&self.briefs, Some(&self.view.session), self.wall_ms());
+        let rows = roster::tree(&self.briefs, Some(&self.view.session), self.wall_ms());
 
         let listed = rows.into_iter().map(|row| {
             let session = Choice::Session(row.id);
@@ -348,7 +345,7 @@ impl App {
                 false => format!("{} · {}", row.about, row.detail),
             };
 
-            item(&row.name, &about, row.aside, session)
+            item(&row.name, &about, row.aside, session).at(row.depth)
         });
         listed.collect()
     }
@@ -356,33 +353,15 @@ impl App {
     /// Says that the end of the shown session's last turn was looked at,
     /// once it has stayed in sight for a moment.
     pub(super) fn regard(&mut self, now_ms: u64, intents: &mut Vec<Intent>) {
-        let Some(seq) = self.in_sight() else {
-            self.regarded = None;
+        let Some(seq) = self.seen_dwell.sample(self.in_sight(), now_ms) else {
             return;
         };
 
-        match self.regarded {
-            Some((same, since)) if same == seq => {
-                if now_ms >= since.saturating_add(DWELL_MS) {
-                    self.regarded = None;
-                    self.view.seen = Some(seq);
-
-                    intents.push(Intent::Send(Up::Seen {
-                        session: self.view.session.clone(),
-                        seq,
-                    }));
-                }
-            }
-
-            _ => self.regarded = Some((seq, now_ms)),
-        }
-    }
-
-    /// When an end in sight will have been looked at.
-    pub(super) fn regarded_at(&self) -> Option<u64> {
-        let (_, since) = self.regarded?;
-
-        Some(since.saturating_add(DWELL_MS))
+        self.view.seen = Some(seq);
+        intents.push(Intent::Send(Up::Seen {
+            session: self.view.session.clone(),
+            seq,
+        }));
     }
 
     /// The end of a turn nobody has looked at that the person can see now:
@@ -410,34 +389,14 @@ impl App {
         }
     }
 
-    /// How the sessions beneath the one shown stand, in words: empty when
-    /// there are none.
-    pub(super) fn beneath(&self) -> String {
-        let beneath = format!("{}/", self.view.session);
-
-        let each: Vec<String> = (self.briefs.values())
-            .filter(|brief| brief.id.starts_with(&beneath))
-            .map(|brief| format!("{} {}", &brief.id[beneath.len()..], roster::state(brief)))
-            .collect();
-
-        match each.is_empty() {
-            true => String::new(),
-            false => format!("agents: {}", each.join(" · ")),
-        }
-    }
-
-    /// The blocks of the session shown: its history, and after it how the
-    /// sessions beneath it stood when the screen was last laid out.
+    /// The blocks of the session shown: its history.
     pub(super) fn blocks(&self) -> Vec<Block<Key>> {
-        let mut blocks = page::blocks(&self.view.mirror, self.zoom);
-
-        blocks.extend(page::beneath(&self.agents));
-        blocks
+        page::blocks_at(&self.view.mirror, self.zoom, self.now_ms)
     }
 
     /// What those blocks say.
     pub(super) fn content(&self) -> Lines<'_> {
-        Lines::new(&self.view.mirror, &self.env).beneath(&self.agents)
+        Lines::new(&self.view.mirror, &self.env)
     }
 
     /// The way down to the session shown, as the border says it: a mark
@@ -507,7 +466,7 @@ impl App {
 
     /// What the left says after the identity, each whole: what the session
     /// and the agents beneath it have cost once any of them had a price,
-    /// how much of the model's window the provider last counted, how many
+    /// how full the context is against auto-compaction, how many
     /// agents of this session run, and how many other sessions need the
     /// person or run. What is zero is not said.
     fn pieces(&self, waiting: usize) -> Vec<(Style, String)> {
@@ -541,7 +500,7 @@ impl App {
         if priced {
             said.push((Style::Muted, format!("· {} ", dollars(spent))));
         }
-        if let Some(context) = self.context(own.and_then(|brief| brief.context_tokens)) {
+        if let Some(context) = self.context(own) {
             said.push((Style::Muted, format!("· {context} ")));
         }
         if agents > 0 {
@@ -558,15 +517,19 @@ impl App {
         said
     }
 
-    /// How much of the model's window the provider last counted as used:
-    /// `41k/1M`, or `41k` where the profile states no window.
-    fn context(&self, window: Option<u64>) -> Option<String> {
+    /// A ratio needs both numbers from the owner. Before an owner reports
+    /// its gauge, the last provider count can still stand on its own.
+    fn context(&self, brief: Option<&Brief>) -> Option<String> {
+        if let Some(brief) = brief
+            && let Some(used) = brief.context_used
+            && let Some(threshold) = brief.context_tokens
+        {
+            return Some(format!("{}/{}", tokens(used), token_window(threshold)));
+        }
+
         let usage = self.view.mirror.glance.measured?;
         let counted = usage.prompt_tokens.saturating_add(usage.completion_tokens);
 
-        Some(match window {
-            Some(window) => format!("{}/{}", tokens(counted), token_window(window)),
-            None => tokens(counted),
-        })
+        Some(tokens(counted))
     }
 }

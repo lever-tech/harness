@@ -5,30 +5,43 @@
 //!
 //! - a turn is no block: its children stand at the left edge, and its end
 //!   is a footer after them;
-//! - work with one step is that step, with several it is a group, so a list
-//!   of calls folds to one line and a lone call stands for itself;
+//! - every message a turn showed stands as itself, and what it did between
+//!   two of them is a group: a list of calls folds to one line and a lone
+//!   call stands for itself;
 //! - what a rewind left behind is a closed group;
-//! - after the history comes what is no record yet: the reply as it streams,
-//!   then the prompts that wait.
+//! - the reply that is no record yet stands where its record will put it,
+//!   and the prompts that wait come after the turn.
 //!
 //! How much of it shows is the person's [`Zoom`]: the same tree, with other
 //! folds closed until they open them.
 //!
 //! What a block's lines say is the renderer's business ([`Key`] names what
 //! to draw); which blocks there are, how deep, and when their lines change
-//! is decided here, once, for every surface.
+//! is decided here, once, for every surface. A block that shows work still
+//! going is stamped anew at every frame of its mark, so whoever paints it
+//! knows to paint it again and no surface keeps a frame past its time.
 pub mod lines;
 
-use crate::outline::{Block, Shape};
+use crate::{
+    outline::{Block, Shape},
+    spinner::FRAME_MS,
+};
+use lh_core::{conversation::Role, status::Phase};
 use lh_session::{
-    history::{End, Id, Kind, Node, Turn},
-    protocol::Mirror,
+    history::{End, Id, Kind, Node, Part, Turn},
+    protocol::{Event, Mirror},
+    record::Record,
 };
 use std::{
     collections::hash_map::DefaultHasher,
     hash::{Hash, Hasher},
     mem::discriminant,
 };
+
+/// Which frame `now_ms` is in: a number that moves when a mark turns.
+fn frame(now_ms: u64) -> u64 {
+    now_ms / FRAME_MS
+}
 
 /// What a block of the page is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -39,14 +52,50 @@ pub enum Key {
     Footer(Id),
     /// The reasoning of the reply that is arriving.
     Thinking,
+    /// The arguments of a call that are arriving: a call with no record yet.
+    Calling,
     /// Its text.
     Saying,
     /// A prompt that waits for a turn, by its number.
     Queued(u64),
-    /// In the story: what a turn did before it answered, from node `Id` on.
+    /// In the story: what a turn did between two things it told, from node
+    /// `Id` on.
     Between(Id),
-    /// How the sessions beneath this one stand: the last block of all.
-    Agents,
+}
+
+/// Which live blocks an in-order event will record, if the mirror takes it.
+/// A generic call preview has no one successor in a reply with tool calls.
+pub fn recorded(mirror: &Mirror, event: &Event) -> Vec<(Key, Key)> {
+    let Event::Record { seq, record } = event else {
+        return Vec::new();
+    };
+    let Record::Message { message, .. } = &**record else {
+        return Vec::new();
+    };
+    if *seq != mirror.history().next() || message.role != Role::Assistant {
+        return Vec::new();
+    }
+
+    [
+        (
+            Key::Thinking,
+            Part::Thought,
+            &mirror.stream.reasoning,
+            &message.reasoning,
+        ),
+        (
+            Key::Saying,
+            Part::Text,
+            &mirror.stream.text,
+            &message.content,
+        ),
+    ]
+    .into_iter()
+    .filter(|(_, _, live, recorded)| {
+        !live.is_empty() && recorded.as_ref().is_some_and(|text| !text.is_empty())
+    })
+    .map(|(from, part, _, _)| (from, Key::Node(Id { seq: *seq, part })))
+    .collect()
 }
 
 /// A number of things in words: `1 call`, `3 calls`.
@@ -109,48 +158,109 @@ impl Zoom {
     }
 }
 
-/// What a turn told the person: a prompt of theirs, and the answer it
-/// ended with. The rest is what it did in between.
-fn told(turn: &Turn, children: &[Node], child: &Node) -> bool {
-    let last = children.last().is_some_and(|last| last.id == child.id);
-    let answer = last && matches!(turn.end, End::Done(_)) && matches!(child.kind, Kind::Text(_));
-
-    answer || matches!(child.kind, Kind::User(_))
+/// What a turn told the person: a prompt of theirs, and every message the
+/// model stood behind. The rest is what it did in between, and that is what
+/// a list folds.
+fn told(kind: &Kind) -> bool {
+    matches!(kind, Kind::User(_) | Kind::Text(_))
 }
 
 /// A turn's children in runs: `true` with what it told, `false` with what
 /// it did in between.
-pub(crate) fn story<'a>(turn: &Turn, children: &'a [Node]) -> Vec<(bool, &'a [Node])> {
+pub(crate) fn story(children: &[Node]) -> Vec<(bool, &[Node])> {
     children
-        .chunk_by(|a, b| told(turn, children, a) == told(turn, children, b))
-        .map(|run| (told(turn, children, &run[0]), run))
+        .chunk_by(|a, b| told(&a.kind) == told(&b.kind))
+        .map(|run| (told(&run[0].kind), run))
         .collect()
 }
 
-/// The blocks of everything `mirror` holds, as `zoom` folds them.
-pub fn blocks(mirror: &Mirror, zoom: Zoom) -> Vec<Block<Key>> {
-    let mut blocks = Vec::new();
+/// What is no record yet: a part of the reply that is arriving.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Arriving {
+    /// Its reasoning.
+    Thought,
+    /// Its text.
+    Text,
+    /// The arguments of a call it is writing.
+    Call,
+}
 
-    nodes(mirror.history().nodes(), 0, zoom, &mut blocks);
+impl Arriving {
+    fn key(self) -> Key {
+        match self {
+            Self::Thought => Key::Thinking,
+            Self::Text => Key::Saying,
+            Self::Call => Key::Calling,
+        }
+    }
 
+    /// Whether the record will put it among the steps of the turn's work.
+    fn work(self) -> bool {
+        matches!(self, Self::Thought | Self::Call)
+    }
+}
+
+/// The parts of the reply that are arriving, in the order its record will
+/// put them: the reasoning it began with, then its text, then the calls it
+/// wrote after it.
+fn arriving(mirror: &Mirror) -> Vec<Arriving> {
     let stream = &mirror.stream;
+    let mut arriving = Vec::new();
+
     if !stream.reasoning.is_empty() {
-        blocks.push(Block {
-            key: Key::Thinking,
-            depth: 0,
-            // While it arrives it is read; as a record it folds.
-            shape: Shape::Leaf { open: true },
-            stamp: stream.reasoning.len() as u64,
-        });
+        arriving.push(Arriving::Thought);
     }
     if !stream.text.is_empty() {
-        blocks.push(Block {
-            key: Key::Saying,
-            depth: 0,
-            shape: Shape::Plain,
-            stamp: stream.text.len() as u64,
-        });
+        arriving.push(Arriving::Text);
     }
+    if stream.calling {
+        arriving.push(Arriving::Call);
+    }
+    arriving
+}
+
+/// What the log does not hold yet, as the layout sees it: whether work is
+/// still going, which frame its mark shows, and how much has arrived.
+#[derive(Clone, Copy)]
+struct Fresh {
+    /// The owner reports a phase: what is not a record yet is still coming.
+    running: bool,
+    thinking: bool,
+    /// The frame a mark of work still going shows now.
+    frame: u64,
+    /// What has arrived of the reasoning and of the text.
+    reasoning: u64,
+    text: u64,
+}
+
+/// The blocks of everything `mirror` holds, as `zoom` folds them. What is
+/// no record yet stands where its record will put it, without a frame of
+/// its mark turning: a surface with a clock asks for those.
+pub fn blocks(mirror: &Mirror, zoom: Zoom) -> Vec<Block<Key>> {
+    blocks_at(mirror, zoom, 0)
+}
+
+/// The blocks at `now_ms`: a mark of work still going shows the frame of
+/// then, and every block that shows one is stamped anew at each frame.
+pub fn blocks_at(mirror: &Mirror, zoom: Zoom, now_ms: u64) -> Vec<Block<Key>> {
+    let stream = &mirror.stream;
+    let fresh = Fresh {
+        running: actions_active(mirror),
+        thinking: thought_active(mirror),
+        frame: frame(now_ms),
+        reasoning: stream.reasoning.len() as u64,
+        text: stream.text.len() as u64,
+    };
+    let mut blocks = Vec::new();
+
+    nodes(
+        mirror.history().nodes(),
+        0,
+        zoom,
+        &arriving(mirror),
+        &fresh,
+        &mut blocks,
+    );
 
     for input in &mirror.glance.queue {
         blocks.push(Block {
@@ -164,85 +274,266 @@ pub fn blocks(mirror: &Mirror, zoom: Zoom) -> Vec<Block<Key>> {
     blocks
 }
 
-/// The block that says `agents`, how the sessions beneath this one stand,
-/// when there are any. It comes after everything `blocks` gives: a mirror
-/// holds one session, and whoever holds them all knows the rest.
-pub fn beneath(agents: &str) -> Option<Block<Key>> {
-    let mut hasher = DefaultHasher::new();
-    agents.hash(&mut hasher);
-
-    (!agents.is_empty()).then(|| Block {
-        key: Key::Agents,
-        depth: 0,
-        shape: Shape::Plain,
-        stamp: hasher.finish(),
-    })
+/// Is there still work to show as active rather than waiting on consent?
+pub(crate) fn actions_active(mirror: &Mirror) -> bool {
+    mirror
+        .status
+        .as_ref()
+        .is_some_and(|status| !matches!(status.phase, Phase::Approval))
+        && mirror.question.is_none()
 }
 
-fn nodes(nodes: &[Node], depth: usize, zoom: Zoom, blocks: &mut Vec<Block<Key>>) {
+/// Reasoning stops spinning as soon as the owner starts the message or call.
+pub(crate) fn thought_active(mirror: &Mirror) -> bool {
+    !mirror.stream.reasoning.is_empty()
+        && mirror
+            .status
+            .as_ref()
+            .is_some_and(|status| status.phase == Phase::Thinking)
+        && mirror.question.is_none()
+}
+
+/// The work the log ends in: where the reply arriving now adds a step.
+pub(crate) fn trailing_work(nodes: &[Node]) -> Option<Id> {
+    let mut list = nodes;
+
+    loop {
+        let last = list.last()?;
+
+        match &last.kind {
+            Kind::Turn(_) => {
+                let end = last.children.last()?;
+
+                return matches!(end.kind, Kind::Work).then_some(end.id);
+            }
+            // What a rewind left behind holds the turn that goes on.
+            Kind::Rewind { .. } => list = &last.children,
+            _ => return None,
+        }
+    }
+}
+
+/// The blocks of these nodes in order, with what is arriving going on with
+/// the last of them.
+fn nodes(
+    nodes: &[Node],
+    depth: usize,
+    zoom: Zoom,
+    arriving: &[Arriving],
+    fresh: &Fresh,
+    blocks: &mut Vec<Block<Key>>,
+) {
+    for (index, node) in nodes.iter().enumerate() {
+        let tail = if index + 1 == nodes.len() {
+            arriving
+        } else {
+            &[]
+        };
+
+        node_blocks(node, depth, zoom, tail, fresh, blocks);
+    }
+}
+
+/// One node of the log, and what is arriving after it.
+fn node_blocks(
+    node: &Node,
+    depth: usize,
+    zoom: Zoom,
+    tail: &[Arriving],
+    fresh: &Fresh,
+    blocks: &mut Vec<Block<Key>>,
+) {
     // What holds detail is open only when everything shows.
     let leaf = Shape::Leaf {
         open: zoom == Zoom::All,
     };
+    let block = |shape, stamp| Block {
+        key: Key::Node(node.id),
+        depth,
+        shape,
+        stamp,
+    };
 
-    for node in nodes {
-        let key = Key::Node(node.id);
-        let block = |shape, stamp| Block {
-            key,
-            depth,
-            shape,
-            stamp,
+    match &node.kind {
+        Kind::Turn(turn) => {
+            let tail = if matches!(turn.end, End::Open) {
+                tail
+            } else {
+                &[]
+            };
+            let fresh = Fresh {
+                running: fresh.running && matches!(turn.end, End::Open),
+                ..*fresh
+            };
+            turn_blocks(node, depth, zoom, tail, &fresh, blocks);
+            footer(node, turn, depth, leaf, blocks);
+        }
+
+        Kind::Work => work(node, &node.children, tail, depth, zoom, fresh, blocks),
+
+        Kind::Rewind { .. } => {
+            let open = zoom == Zoom::All;
+            blocks.push(block(Shape::Group { open }, 0));
+            let fresh = Fresh {
+                running: false,
+                thinking: false,
+                ..*fresh
+            };
+            nodes(&node.children, depth + 1, zoom, tail, &fresh, blocks);
+        }
+
+        // A prompt sent with files holds them as its detail.
+        Kind::User(said) if said.own.is_some() => blocks.push(block(leaf, 0)),
+
+        Kind::User(_) | Kind::Text(_) | Kind::Note(_) => blocks.push(block(Shape::Plain, 0)),
+
+        Kind::Thought(_) | Kind::Call(_) | Kind::Failure(_) | Kind::Edit(_) => {
+            blocks.push(block(leaf, stamp(node, fresh)));
+        }
+    }
+}
+
+/// A turn: what it told at the left edge, what it did between two things it
+/// told in one line each, and the reply arriving where its record will go.
+fn turn_blocks(
+    node: &Node,
+    depth: usize,
+    zoom: Zoom,
+    arriving: &[Arriving],
+    fresh: &Fresh,
+    blocks: &mut Vec<Block<Key>>,
+) {
+    let units = units(&node.children, arriving);
+
+    match zoom {
+        Zoom::Story => {
+            for run in runs(&units) {
+                match run {
+                    // One thing done stands for itself, as a lone call does.
+                    [only] => walk(std::slice::from_ref(only), depth, zoom, fresh, blocks),
+                    _ if run[0].told() => walk(run, depth, zoom, fresh, blocks),
+                    _ => between(run, depth, zoom, fresh, blocks),
+                }
+            }
+        }
+        _ => walk(&units, depth, zoom, fresh, blocks),
+    }
+}
+
+/// A child of a turn as it stands: a node of the log, or what is no record
+/// yet, or the work the reply arriving now goes on doing.
+enum Unit<'a> {
+    Node(&'a Node),
+    /// The work the turn ends in, and the steps its record will add to it.
+    Work(&'a Node, Vec<Arriving>),
+    Arriving(Arriving),
+}
+
+impl Unit<'_> {
+    fn told(&self) -> bool {
+        match self {
+            Self::Node(node) => told(&node.kind),
+            // Work is never told, whatever arrives with it.
+            Self::Work(_, _) => false,
+            Self::Arriving(Arriving::Text) => true,
+            Self::Arriving(_) => false,
+        }
+    }
+}
+
+/// The turn's children as they stand, with the work it ends in taking what
+/// the reply arriving is doing, as its record will.
+fn units<'a>(children: &'a [Node], arriving: &[Arriving]) -> Vec<Unit<'a>> {
+    let mut units: Vec<Unit<'a>> = children.iter().map(Unit::Node).collect();
+
+    let ends_in_work = children
+        .last()
+        .is_some_and(|last| matches!(last.kind, Kind::Work));
+    if ends_in_work
+        && arriving.iter().any(|item| item.work())
+        && let Some(Unit::Node(work)) = units.pop()
+    {
+        units.push(Unit::Work(work, Vec::new()));
+    }
+
+    for item in arriving {
+        let joined = match units.last_mut() {
+            // A message of its own never joins the work, and a call of a
+            // later reply begins its own.
+            Some(Unit::Work(_, steps)) if item.work() => {
+                steps.push(*item);
+                true
+            }
+            _ => false,
         };
 
-        match &node.kind {
-            Kind::Turn(turn) if zoom == Zoom::Story => {
-                for (told, run) in story(turn, &node.children) {
-                    match run {
-                        // One thing done stands for itself, as a lone call does.
-                        _ if told => self::nodes(run, depth, zoom, blocks),
-                        [only] => self::nodes(std::slice::from_ref(only), depth, zoom, blocks),
-                        _ => between(run, depth, zoom, blocks),
-                    }
-                }
-                footer(node, turn, depth, leaf, blocks);
+        if !joined {
+            units.push(Unit::Arriving(*item));
+        }
+    }
+
+    units
+}
+
+/// The units in runs: `true` with what the turn told, `false` with what it
+/// did in between.
+fn runs<'u, 'a>(units: &'u [Unit<'a>]) -> Vec<&'u [Unit<'a>]> {
+    units.chunk_by(|a, b| a.told() == b.told()).collect()
+}
+
+fn walk(units: &[Unit], depth: usize, zoom: Zoom, fresh: &Fresh, blocks: &mut Vec<Block<Key>>) {
+    for unit in units {
+        match unit {
+            Unit::Node(node) => node_blocks(node, depth, zoom, &[], fresh, blocks),
+            Unit::Work(node, steps) => {
+                work(node, &node.children, steps, depth, zoom, fresh, blocks)
+            }
+            Unit::Arriving(arriving) => blocks.push(arrival(*arriving, depth, fresh)),
+        }
+    }
+}
+
+/// What the turn did in one stretch: one step stands for itself, as a lone
+/// call does, and several are a list whose summary counts them.
+fn work(
+    node: &Node,
+    steps: &[Node],
+    tail: &[Arriving],
+    depth: usize,
+    zoom: Zoom,
+    fresh: &Fresh,
+    blocks: &mut Vec<Block<Key>>,
+) {
+    match (steps, tail) {
+        // Nothing came of this stretch.
+        ([], []) => {}
+
+        // A step that stands alone keeps the place the list would have.
+        ([only], []) => nodes(std::slice::from_ref(only), depth, zoom, &[], fresh, blocks),
+        ([], [only]) => blocks.push(arrival(*only, depth, fresh)),
+
+        _ => {
+            let mut within = Vec::new();
+            nodes(steps, depth + 1, zoom, &[], fresh, &mut within);
+            for item in tail {
+                within.push(arrival(*item, depth + 1, fresh));
             }
 
-            Kind::Turn(turn) => {
-                self::nodes(&node.children, depth, zoom, blocks);
-                footer(node, turn, depth, leaf, blocks);
+            // Its summary counts its steps and says how they stand, and
+            // moves with them while one of them is still going.
+            let mut revision = DefaultHasher::new();
+            for block in &within {
+                (block.key, block.stamp).hash(&mut revision);
             }
 
-            Kind::Work => match node.children.as_slice() {
-                [only] => self::nodes(std::slice::from_ref(only), depth, zoom, blocks),
-                steps => {
-                    // Its summary counts its steps and says how they stand.
-                    let mut revision = DefaultHasher::new();
-                    for step in steps {
-                        step.id.hash(&mut revision);
-                        stamp(step).hash(&mut revision);
-                    }
-                    let stamp = revision.finish();
-
-                    let open = zoom != Zoom::Story;
-                    blocks.push(block(Shape::Group { open }, stamp));
-                    self::nodes(steps, depth + 1, zoom, blocks);
-                }
-            },
-
-            Kind::Rewind { .. } => {
-                let open = zoom == Zoom::All;
-                blocks.push(block(Shape::Group { open }, 0));
-                self::nodes(&node.children, depth + 1, zoom, blocks);
-            }
-
-            // A prompt sent with files holds them as its detail.
-            Kind::User(said) if said.own.is_some() => blocks.push(block(leaf, 0)),
-
-            Kind::User(_) | Kind::Text(_) | Kind::Note(_) => blocks.push(block(Shape::Plain, 0)),
-
-            Kind::Thought(_) | Kind::Call(_) | Kind::Failure(_) | Kind::Edit(_) => {
-                blocks.push(block(leaf, stamp(node)));
-            }
+            let open = zoom != Zoom::Story;
+            blocks.push(Block {
+                key: Key::Node(node.id),
+                depth,
+                shape: Shape::Group { open },
+                stamp: revision.finish(),
+            });
+            blocks.append(&mut within);
         }
     }
 }
@@ -260,9 +551,16 @@ fn footer(node: &Node, turn: &Turn, depth: usize, shape: Shape, blocks: &mut Vec
 }
 
 /// What a turn did between two things it told, as one closed group.
-fn between(run: &[Node], depth: usize, zoom: Zoom, blocks: &mut Vec<Block<Key>>) {
+fn between(run: &[Unit], depth: usize, zoom: Zoom, fresh: &Fresh, blocks: &mut Vec<Block<Key>>) {
+    // The head of a list is a record's own: what is still arriving and has
+    // no record to begin it stands for itself.
+    let first = match &run[0] {
+        Unit::Node(node) | Unit::Work(node, _) => node.id,
+        Unit::Arriving(_) => return walk(run, depth, zoom, fresh, blocks),
+    };
+
     let mut within = Vec::new();
-    nodes(run, depth + 1, zoom, &mut within);
+    walk(run, depth + 1, zoom, fresh, &mut within);
 
     // Its summary counts what is in it and says how it stands.
     let mut revision = DefaultHasher::new();
@@ -271,7 +569,7 @@ fn between(run: &[Node], depth: usize, zoom: Zoom, blocks: &mut Vec<Block<Key>>)
     }
 
     blocks.push(Block {
-        key: Key::Between(run[0].id),
+        key: Key::Between(first),
         depth,
         shape: Shape::Group { open: false },
         stamp: revision.finish(),
@@ -279,8 +577,39 @@ fn between(run: &[Node], depth: usize, zoom: Zoom, blocks: &mut Vec<Block<Key>>)
     blocks.append(&mut within);
 }
 
+/// A block for a part of the reply that is no record yet.
+fn arrival(arriving: Arriving, depth: usize, fresh: &Fresh) -> Block<Key> {
+    let (shape, stamp) = match arriving {
+        Arriving::Thought => (
+            Shape::Leaf { open: true },
+            mark(fresh.reasoning, fresh.frame, fresh.thinking),
+        ),
+        // Its text stands as a message of its own, with nothing to fold.
+        Arriving::Text => (Shape::Plain, fresh.text),
+        Arriving::Call => (Shape::Plain, mark(0, fresh.frame, fresh.running)),
+    };
+
+    Block {
+        key: arriving.key(),
+        depth,
+        shape,
+        stamp,
+    }
+}
+
+/// A stamp that moves as what is arriving grows, and as its mark turns.
+fn mark(size: u64, frame: u64, active: bool) -> u64 {
+    let mut revision = DefaultHasher::new();
+    size.hash(&mut revision);
+
+    if active {
+        frame.hash(&mut revision);
+    }
+    revision.finish()
+}
+
 /// A number that changes whenever the node's lines would.
-fn stamp(node: &Node) -> u64 {
+fn stamp(node: &Node, fresh: &Fresh) -> u64 {
     match &node.kind {
         Kind::Call(called) => {
             let policy = called.decision.as_ref().map(|decision| {
@@ -292,6 +621,10 @@ fn stamp(node: &Node) -> u64 {
             });
             let mut revision = DefaultHasher::new();
             (policy, called.result.is_some()).hash(&mut revision);
+
+            if fresh.running && lines::call_going(called) {
+                fresh.frame.hash(&mut revision);
+            }
 
             revision.finish()
         }

@@ -6,7 +6,10 @@ mod undo;
 use lh_core::{conversation::PROMPT_LIMIT, text::Texts};
 use lh_front::Line;
 use lh_front::keys::{Code, Key};
+use std::sync::Arc;
 use undo::Undo;
+
+pub(crate) const RECALL_BYTES: usize = 1024 * 1024;
 
 /// Why an atomic insertion was refused; the existing text and caret are unchanged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,7 +31,7 @@ pub struct Laid {
 pub struct Composer {
     text: String,
     cursor: usize,
-    history: Texts<String, 128, { 1024 * 1024 }>,
+    history: Texts<Arc<str>, 128, RECALL_BYTES>,
     draft: String,
     undo: Undo,
     killed: String,
@@ -81,7 +84,7 @@ impl Composer {
     }
 
     /// What was sent before, the oldest first, in place of what was held.
-    pub fn recalls(&mut self, texts: impl IntoIterator<Item = String>) {
+    pub fn recalls(&mut self, texts: impl IntoIterator<Item = Arc<str>>) {
         self.history = Texts::default();
 
         for text in texts {
@@ -92,6 +95,10 @@ impl Composer {
     /// A prompt sent now, here or elsewhere: the nearest to recall, unless
     /// it is empty or the one before it.
     pub fn remember(&mut self, text: String) {
+        self.remember_shared(text.into());
+    }
+
+    pub(crate) fn remember_shared(&mut self, text: Arc<str>) {
         self.history.end();
 
         if !text.is_empty() && self.history.last() != Some(&text) {
@@ -103,11 +110,17 @@ impl Composer {
     pub fn take(&mut self) -> String {
         let text = std::mem::take(&mut self.text);
 
-        self.remember(text.clone());
+        self.remember_shared(Arc::from(text.as_str()));
         self.draft.clear();
         self.cursor = 0;
         self.reset();
         text
+    }
+
+    /// Empty the whole draft from wherever the caret is, as one undo step:
+    /// what was sent stays to recall and nothing is left to yank.
+    pub fn clear(&mut self) {
+        self.erase(0, self.text.len());
     }
 
     /// Insert a bracketed paste as one undo step, keeping LF and dropping other controls.
@@ -147,7 +160,6 @@ impl Composer {
                 'h' => self.erase(motion::before(&self.text, self.cursor), self.cursor),
                 'd' => self.erase(self.cursor, motion::after(&self.text, self.cursor)),
                 'k' => self.kill(self.cursor, self.kill_end(), false),
-                'u' => self.kill(self.start(), self.cursor, true),
                 'w' => self.kill(
                     motion::word_back(&self.text, self.cursor),
                     self.cursor,
@@ -159,6 +171,8 @@ impl Composer {
                     let _ = self.insert(&text, false);
                 }
                 'z' if key.shift => self.restore(true),
+                // A terminal keeps Ctrl+Z to suspend: the byte above the
+                // letters, Ctrl+_, is the undo it sends instead.
                 'z' | '_' => self.restore(false),
                 'j' | 'm' => {
                     self.stop();
@@ -422,7 +436,7 @@ impl Composer {
         self.text = self
             .history
             .get(next)
-            .cloned()
+            .map(|text| text.to_string())
             .unwrap_or_else(|| self.draft.clone());
         self.cursor = self.text.len();
         self.history.seek(next);

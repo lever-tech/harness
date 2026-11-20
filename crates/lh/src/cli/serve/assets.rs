@@ -1,0 +1,101 @@
+//! The page and its local assets, at exact paths inside the admitted prefix.
+use super::http;
+use std::io::{self, Write};
+
+type Asset = (&'static str, &'static str, &'static [u8]);
+
+#[cfg(not(feature = "web"))]
+pub(super) const BUNDLED: &[Asset] = &[];
+
+#[cfg(feature = "web")]
+pub(super) const BUNDLED: &[Asset] = &[
+    (
+        "/",
+        "text/html; charset=utf-8",
+        include_bytes!("../../../../web/site/index.html"),
+    ),
+    (
+        "/web.css",
+        "text/css; charset=utf-8",
+        include_bytes!("../../../../web/site/web.css"),
+    ),
+    (
+        "/web.mjs",
+        "text/javascript; charset=utf-8",
+        include_bytes!("../../../../web/site/web.mjs"),
+    ),
+    (
+        "/transport.mjs",
+        "text/javascript; charset=utf-8",
+        include_bytes!("../../../../web/site/transport.mjs"),
+    ),
+    (
+        "/web.wasm",
+        "application/wasm",
+        include_bytes!(env!(
+            "LH_WEB_WASM",
+            "use mk build-web to compile and embed the browser module"
+        )),
+    ),
+];
+
+pub(super) fn answer(out: &mut impl Write, path: &str, assets: &[Asset]) -> io::Result<()> {
+    if let Some((_, kind, body)) = assets.iter().find(|&&(name, _, _)| name == path) {
+        return http::asset(out, kind, body);
+    }
+
+    let text = "text/plain; charset=utf-8";
+    let body = match path {
+        "/" => b"no web client is served".as_slice(),
+        _ => b"nothing here".as_slice(),
+    };
+
+    http::answer(out, "404 Not Found", text, body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FIXTURE: &[Asset] = &[
+        ("/", "text/html; charset=utf-8", b"<!doctype html>"),
+        ("/web.wasm", "application/wasm", b"module"),
+    ];
+
+    fn response(path: &str, assets: &[Asset]) -> String {
+        let mut bytes = Vec::new();
+        answer(&mut bytes, path, assets).unwrap();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn a_page_and_its_module_are_allowlisted_with_their_own_types() {
+        let page = response("/", FIXTURE);
+        assert!(page.starts_with("HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\n"));
+        assert!(page.contains("script-src 'self' 'wasm-unsafe-eval';"));
+        assert!(page.contains("frame-ancestors 'none'\r\n"));
+        assert!(page.contains("referrer-policy: no-referrer\r\n"));
+        assert!(page.contains("cache-control: no-store\r\n"));
+        assert!(page.ends_with("\r\n\r\n<!doctype html>"));
+
+        let wasm = response("/web.wasm", FIXTURE);
+        assert!(wasm.starts_with("HTTP/1.1 200 OK\r\ncontent-type: application/wasm\r\n"));
+        assert!(wasm.ends_with("\r\n\r\nmodule"));
+    }
+
+    #[test]
+    fn unlisted_and_unadmitted_paths_do_not_resolve_to_assets() {
+        for path in [
+            "",
+            "/../web.wasm",
+            "/%2e%2e/web.wasm",
+            "/web.wasm/",
+            "/lh.js",
+        ] {
+            let refused = response(path, FIXTURE);
+            assert!(refused.starts_with("HTTP/1.1 404 Not Found\r\n"), "{path}");
+            assert!(refused.ends_with("\r\n\r\nnothing here"), "{path}");
+        }
+        assert!(response("/", &[]).ends_with("\r\n\r\nno web client is served"));
+    }
+}

@@ -1,6 +1,6 @@
 //! Width-bounded leaf rendering and recorded turn facts.
-use super::{Env, calendar};
-use lh_core::usage::dollars;
+use super::{Env, calendar, table};
+use lh_core::usage::{Rate, dollars};
 use lh_front::{
     Line,
     line::{Row, RowKind, Style, tokens},
@@ -12,7 +12,7 @@ use lh_session::{
 };
 
 /// Wrap escaped spans and enforce the bound even for an overwide grapheme.
-fn wrap(line: Line, width: usize) -> Vec<Line> {
+pub(super) fn wrap(line: &Line, width: usize) -> Vec<Line> {
     line.wrap(width)
         .into_iter()
         .map(|line| line.clip(width))
@@ -26,7 +26,7 @@ pub(super) fn text(text: &str, style: Style, width: usize) -> Vec<Line> {
     }
 
     text.split('\n')
-        .flat_map(|raw| wrap(Line::new(style, raw), width))
+        .flat_map(|raw| wrap(&Line::new(style, raw), width))
         .collect()
 }
 
@@ -45,34 +45,64 @@ pub(super) fn markdown(text: &str, width: usize) -> Vec<Line> {
     }
 
     let mut parser = Blocks::default();
-    let mut lines = Vec::new();
+    let mut layout = Markdown {
+        lines: Vec::new(),
+        cells: Vec::new(),
+        width,
+    };
 
     for raw in text.split('\n') {
         let blank = raw.trim().is_empty() && !parser.fenced();
         match parser.push(raw, Style::Text) {
-            Ok(rows) => lines.extend(rows.into_iter().flat_map(|row| markdown_row(row, width))),
+            Ok(rows) => layout.add(rows),
             Err(_) => {
-                lines.extend(
-                    parser
-                        .flush()
-                        .into_iter()
-                        .flat_map(|row| markdown_row(row, width)),
-                );
-                lines.extend(self::text(raw, Style::Text, width));
+                layout.add(parser.flush());
+                layout.flush();
+                layout.lines.extend(self::text(raw, Style::Text, width));
             }
         }
         if blank {
-            lines.push(Line::default());
+            layout.flush();
+            layout.lines.push(Line::default());
         }
     }
 
-    lines.extend(
-        parser
-            .flush()
-            .into_iter()
-            .flat_map(|row| markdown_row(row, width)),
-    );
-    lines
+    layout.add(parser.flush());
+    layout.flush();
+    layout.lines
+}
+
+struct Markdown {
+    lines: Vec<Line>,
+    cells: Vec<Row>,
+    width: usize,
+}
+
+impl Markdown {
+    fn add(&mut self, rows: Vec<Row>) {
+        for row in rows {
+            if matches!(row.kind, RowKind::Table { .. }) {
+                self.cells.push(row);
+            } else {
+                self.flush();
+                self.lines.extend(markdown_row(row, self.width));
+            }
+        }
+    }
+
+    fn flush(&mut self) {
+        if let Some(table) = table::boxed(&self.cells, self.width) {
+            self.lines.extend(table);
+            self.cells.clear();
+        } else {
+            let width = self.width;
+            self.lines.extend(
+                self.cells
+                    .drain(..)
+                    .flat_map(|row| markdown_row(row, width)),
+            );
+        }
+    }
 }
 
 /// Materialize the structural markers not stored in a markdown row's spans.
@@ -103,7 +133,7 @@ fn markdown_row(row: Row, width: usize) -> Vec<Line> {
         _ => row.line,
     };
 
-    wrap(line, width)
+    wrap(&line, width)
 }
 
 /// Format execution time compactly, or a turn's total with spaced units.
@@ -141,10 +171,11 @@ pub(super) fn edit(edited: &Edited) -> String {
     format!("{label} · {measurement}")
 }
 
-/// Render the outcome, recorded total, local end time and known usage price.
-pub(super) fn footer(turn: &Turn, env: &Env, width: usize) -> Vec<Line> {
+/// The turn's end in one line: its outcome, its recorded total, the local
+/// time it ended and the usage known of it. None until the turn has ended.
+pub(super) fn footer_line(turn: &Turn, env: &Env) -> Option<(String, Style)> {
     let End::Done(done) = &turn.end else {
-        return Vec::new();
+        return None;
     };
     let mut parts = Vec::new();
     match done.outcome {
@@ -179,6 +210,18 @@ pub(super) fn footer(turn: &Turn, env: &Env, width: usize) -> Vec<Line> {
         ));
     }
 
+    parts.extend(speed("encode", usage.encode));
+    if let Some(decode) = speed("decode", usage.decode) {
+        parts.push(decode);
+    } else if let Some(first) = turn.first_output_ms {
+        let elapsed = if first < 1000 {
+            format!("{first}ms")
+        } else {
+            duration(first, false)
+        };
+        parts.push(format!("request TTFT {elapsed}"));
+    }
+
     // A turn that failed says so where the eye lands when it looks for how
     // the turn went.
     let style = match done.outcome {
@@ -186,26 +229,32 @@ pub(super) fn footer(turn: &Turn, env: &Env, width: usize) -> Vec<Line> {
         _ => Style::Muted,
     };
 
-    text(&parts.join(" · "), style, width)
+    Some((parts.join(" · "), style))
+}
+
+/// Render the outcome, recorded total, local end time and known usage price.
+pub(super) fn footer(turn: &Turn, env: &Env, width: usize) -> Vec<Line> {
+    match footer_line(turn, env) {
+        Some((line, style)) => text(&line, style, width),
+        None => Vec::new(),
+    }
+}
+
+fn speed(label: &str, rate: Rate) -> Option<String> {
+    if rate.tokens == 0 || rate.ms == 0 {
+        return None;
+    }
+
+    let per_second = rate.tokens as f64 * 1000.0 / rate.ms as f64;
+    Some(format!("{label} {per_second:.1} tok/s"))
 }
 
 /// Show each recorded phase in phase order, usage counts, then failure detail.
 pub(super) fn ledger(turn: &Turn, done: &Done, env: &Env, width: usize) -> Vec<Line> {
-    let ended = calendar::datetime(done.timing.ended_unix_ms, env.utc_offset_seconds);
-    let mut lines = text(&format!("ended · {ended}"), Style::Muted, width);
-    for (phase, ms) in &done.timing.by_phase {
-        let fact = format!("{} · {}", phase.label(), duration(*ms, true));
+    let mut lines = Vec::new();
+    for fact in ledger_facts(turn, done, env) {
         lines.extend(text(&fact, Style::Muted, width));
     }
-
-    let usage = &turn.usage;
-    let counts = format!(
-        "{} in · {} out · {} cached",
-        tokens(usage.prompt),
-        tokens(usage.completion),
-        tokens(usage.cached),
-    );
-    lines.extend(text(&counts, Style::Muted, width));
 
     if let Some(detail) = done
         .failure
@@ -215,4 +264,37 @@ pub(super) fn ledger(turn: &Turn, done: &Done, env: &Env, width: usize) -> Vec<L
         lines.extend(text(detail, Style::Fault, width));
     }
     lines
+}
+
+/// The same ledger with no width, for a surface that places its own: one
+/// recorded fact each line, then how the turn failed.
+pub(super) fn ledger_detail(turn: &Turn, done: &Done, env: &Env) -> String {
+    let mut facts = ledger_facts(turn, done, env);
+    if let Some(detail) = done
+        .failure
+        .as_ref()
+        .and_then(|failure| failure.detail.as_deref())
+        .filter(|detail| !detail.is_empty())
+    {
+        facts.push(detail.to_owned());
+    }
+    facts.join("\n")
+}
+
+/// What a turn's ledger records: when it ended, its phases, what it counted.
+fn ledger_facts(turn: &Turn, done: &Done, env: &Env) -> Vec<String> {
+    let ended = calendar::datetime(done.timing.ended_unix_ms, env.utc_offset_seconds);
+    let mut facts = vec![format!("ended · {ended}")];
+    for (phase, ms) in &done.timing.by_phase {
+        facts.push(format!("{} · {}", phase.label(), duration(*ms, true)));
+    }
+
+    let usage = &turn.usage;
+    facts.push(format!(
+        "{} in · {} out · {} cached",
+        tokens(usage.prompt),
+        tokens(usage.completion),
+        tokens(usage.cached),
+    ));
+    facts
 }

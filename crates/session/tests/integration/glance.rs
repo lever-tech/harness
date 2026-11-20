@@ -5,13 +5,14 @@ use lh_session::{fold::State, protocol::Glance, record::Record};
 use serde_json::json;
 
 #[test]
-fn the_models_window_is_the_one_the_profile_states() {
+fn the_compaction_trigger_is_distinct_from_the_models_window() {
     let mut config = auto();
     let session = Session::new(config.clone());
     assert_eq!(session.machine.model_window(), None);
+    assert_eq!(session.machine.compaction_threshold(), None);
 
-    // A reply's reservation makes the room a request must fit in smaller:
-    // the border still shows the whole window.
+    // Both the hard request window and the earlier auto-compaction trigger
+    // come from the owner; the status border uses the trigger.
     let mut log = opening();
     let Record::Frame(frame) = &mut log[1] else {
         unreachable!("the opening log holds a frame");
@@ -19,8 +20,10 @@ fn the_models_window_is_the_one_the_profile_states() {
     frame.max_tokens = Some(64_000);
 
     config.context_tokens = Some(200_000);
+    config.compact_threshold = Some(120_000);
     let session = Session::resumed(config, log);
     assert_eq!(session.machine.model_window(), Some(200_000));
+    assert_eq!(session.machine.compaction_threshold(), Some(120_000));
 }
 
 #[test]

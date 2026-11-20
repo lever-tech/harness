@@ -85,7 +85,7 @@ fn wheels_scroll_history_anywhere_on_the_page_and_request_earlier_pages() {
     assert_eq!(paging.focus(), Focus::Composer);
 }
 
-/// History rows select blocks and glyphs toggle groups, while a question ignores presses.
+/// History rows select blocks and their glyphs fold them, while a question ignores presses.
 #[test]
 fn history_presses_select_and_fold_unless_a_question_has_the_keys() {
     let mut app = super::folding::worked();
@@ -96,10 +96,13 @@ fn history_presses_select_and_fold_unless_a_question_has_the_keys() {
     kind(&mut app, "zM");
     let group = row(&mut app, "2 calls");
     point(&mut app, MouseKind::Press, 0, group);
-    assert!(!text(&mut app).contains("2 calls"));
+    assert!(text(&mut app).contains("▾ 2 calls"));
     let call = row(&mut app, "shell");
-    point(&mut app, MouseKind::Press, 0, call);
-    assert!(text(&mut app).contains("2 calls"));
+    point(&mut app, MouseKind::Press, 2, call);
+    assert!(text(&mut app).contains("ok"));
+    let group = row(&mut app, "2 calls");
+    point(&mut app, MouseKind::Press, 0, group);
+    assert!(text(&mut app).contains("▸ 2 calls"));
     ask(&mut app, "pending");
     let before = text(&mut app);
     let group = row(&mut app, "2 calls");
@@ -154,7 +157,8 @@ fn a_press_on_the_parent_name_shows_the_parent_and_the_rest_lists_sessions() {
     }
 }
 
-/// Menu wheels step once and presses choose only item rows, ignoring query and blank rows.
+/// Menu wheels step once and presses choose only item rows: the list begins
+/// at the first row, and the border, the query and the empty rows choose none.
 #[test]
 fn menu_wheels_step_and_menu_presses_choose_the_painted_item() {
     let mut app = following();
@@ -173,14 +177,74 @@ fn menu_wheels_step_and_menu_presses_choose_the_painted_item() {
             session: "aaa".into()
         })]
     );
+
+    // The list is the first rows of the screen: three of them, then nothing.
     press(&mut app, control('s'));
     let bbb = row(&mut app, "bbb");
-    assert!(point(&mut app, MouseKind::Press, 3, 0).is_empty());
-    assert!(point(&mut app, MouseKind::Press, 3, 17).is_empty());
+    for at in [3, 16, 17] {
+        assert!(
+            point(&mut app, MouseKind::Press, 3, at).is_empty(),
+            "row {at}"
+        );
+        assert_eq!(app.focus(), Focus::Menu);
+    }
     assert_eq!(
         point(&mut app, MouseKind::Press, 3, bbb),
         [Intent::Send(Up::Subscribe {
             session: "bbb".into()
         })]
     );
+
+    // The first row of the list is the first thing listed.
+    let mut app = following();
+    kind(&mut app, "/effort ");
+    assert_eq!(row(&mut app, "default"), 0);
+    assert_eq!(
+        point(&mut app, MouseKind::Press, 3, 0),
+        [Intent::Send(Up::Set {
+            session: "root".into(),
+            key: 1,
+            name: None,
+            effort: Some(Effort::Default),
+            profile: None,
+            shell: None,
+            switch: None,
+        })]
+    );
+}
+
+/// A press on a chevron closes the row where it stands; a press on the row
+/// itself is the session, closed over its agents or not.
+#[test]
+fn a_press_on_a_chevron_folds_a_row_and_a_press_on_the_row_shows_the_session() {
+    let mut app = following();
+    known(
+        &mut app,
+        vec![
+            brief("root", 1),
+            brief("other", 2),
+            brief("other/helper", 1),
+        ],
+        0,
+    );
+    press(&mut app, control('s'));
+
+    // The chevron stands in the first two columns of a row that has one.
+    let parent = row(&mut app, "other");
+    assert!(point(&mut app, MouseKind::Press, 0, parent).is_empty());
+    assert_eq!(app.focus(), Focus::Menu);
+    let screen = text(&mut app);
+    assert!(
+        screen.contains("▸ other") && !screen.contains("helper"),
+        "{screen}"
+    );
+
+    let parent = row(&mut app, "other");
+    assert_eq!(
+        point(&mut app, MouseKind::Press, 4, parent),
+        [Intent::Send(Up::Subscribe {
+            session: "other".into()
+        })]
+    );
+    assert_eq!(app.focus(), Focus::Composer);
 }

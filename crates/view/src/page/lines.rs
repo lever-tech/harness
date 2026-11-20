@@ -4,16 +4,24 @@ mod calls;
 mod format;
 mod index;
 pub mod live;
+mod table;
 
-use super::Key;
+pub(super) use calls::going as call_going;
+
+use super::{Key, actions_active, thought_active, trailing_work};
 use crate::outline::Content;
+use crate::spinner;
 use lh_core::conversation::Message;
-use lh_front::{Line, line::Style};
+use lh_front::{Line, line::Style, width::columns};
 use lh_session::{
-    history::{End, Id, Kind},
+    history::{End, Id, Kind, Tried, Turn},
     protocol::Mirror,
 };
 use std::collections::BTreeMap;
+
+/// The most columns a block's statement takes where a surface places no
+/// width of its own: a page keeps the one row and does not wrap it.
+const STATEMENT_MOST: usize = 200;
 
 /// Local calendar information, supplied by the surface rather than read here.
 #[derive(Clone, Copy, Debug, Default)]
@@ -25,21 +33,29 @@ pub struct Env {
 pub struct Lines<'a> {
     mirror: &'a Mirror,
     env: &'a Env,
+    /// The client's time, which a mark of work still going shows a frame of.
+    now_ms: u64,
     nodes: BTreeMap<Id, index::Entry<'a>>,
     between: BTreeMap<Id, index::Counts>,
     queued: BTreeMap<u64, &'a str>,
-    /// What the block of the sessions beneath this one says.
-    agents: &'a str,
 }
 
 impl<'a> Lines<'a> {
     /// Index nodes and queued prompts once, before the outline asks for lines.
     pub fn new(mirror: &'a Mirror, env: &'a Env) -> Self {
-        let index = index::nodes(mirror.history().nodes());
+        // The steps the reply arriving now will add: they are no records
+        // yet, so the index is told where they will land.
+        let stream = &mirror.stream;
+        let coming = thought_active(mirror) || stream.calling;
+        let trailing = coming
+            .then(|| trailing_work(mirror.history().nodes()))
+            .flatten();
+        let index = index::nodes(trailing, mirror.history().nodes());
 
         Self {
             mirror,
             env,
+            now_ms: 0,
             nodes: index.nodes,
             between: index.between,
             queued: mirror
@@ -48,13 +64,13 @@ impl<'a> Lines<'a> {
                 .iter()
                 .map(|input| (input.id, Message::written(&input.text, input.own)))
                 .collect(),
-            agents: "",
         }
     }
 
-    /// With what [`Key::Agents`] says.
-    pub fn beneath(mut self, agents: &'a str) -> Self {
-        self.agents = agents;
+    /// The same lines at `now_ms`: a mark of work still going shows the
+    /// frame of then. Without a time it shows the first frame, still.
+    pub fn at(mut self, now_ms: u64) -> Self {
+        self.now_ms = now_ms;
         self
     }
 
@@ -62,9 +78,9 @@ impl<'a> Lines<'a> {
     pub fn kind(&self, key: &Key) -> &'static str {
         let id = match key {
             Key::Thinking => return "thought",
+            Key::Calling => return "call",
             Key::Saying => return "answer",
             Key::Queued(_) => return "queued",
-            Key::Agents => return "agents",
             Key::Between(_) | Key::Footer(_) => return "",
             Key::Node(id) => id,
         };
@@ -76,7 +92,10 @@ impl<'a> Lines<'a> {
             Some(Kind::Call(_)) => "call",
             Some(Kind::Failure(_)) => "failed",
             Some(Kind::Edit(_) | Kind::Note(_)) => "note",
-            Some(Kind::Work | Kind::Rewind { .. } | Kind::Turn(_)) | None => "",
+            Some(Kind::Work) => "work",
+            // What a rewind left behind stands as the closed list it is.
+            Some(Kind::Rewind { .. }) => "rewound",
+            Some(Kind::Turn(_)) | None => "",
         }
     }
 
@@ -84,14 +103,14 @@ impl<'a> Lines<'a> {
     pub fn source(&self, key: &Key) -> String {
         let id = match key {
             Key::Thinking => return self.mirror.stream.reasoning.clone(),
+            Key::Calling => return String::new(),
             Key::Saying => return self.mirror.stream.text.clone(),
             Key::Queued(id) => return self.queued.get(id).copied().unwrap_or_default().into(),
-            Key::Agents => return self.agents.into(),
             // A list is copied as what is in it.
             Key::Between(_) => return String::new(),
             Key::Footer(_) => {
                 return self
-                    .head(key, 200)
+                    .shown(key, 200)
                     .into_iter()
                     .chain(self.body(key, 200))
                     .map(|line| line.text())
@@ -123,13 +142,149 @@ impl<'a> Lines<'a> {
         }
     }
 
+    /// A block's statement with no width: what it is and what the log
+    /// recorded of it, in one bounded row. A block whose words are its own
+    /// (a prompt, an answer, a note) says nothing here.
+    pub fn statement(&self, key: &Key) -> String {
+        let text = match key {
+            Key::Thinking => title("thinking", &self.mirror.stream.reasoning),
+            // A call whose arguments are arriving has no record to name yet.
+            Key::Calling => "call".into(),
+            Key::Saying => String::new(),
+            Key::Queued(id) => self
+                .queued
+                .get(id)
+                .map_or_else(String::new, |text| format!("queued · {text}")),
+            Key::Between(id) => self
+                .between
+                .get(id)
+                .map_or_else(String::new, index::Counts::summary),
+            Key::Footer(id) => self
+                .turn(id)
+                .and_then(|turn| format::footer_line(turn, self.env))
+                .map_or_else(String::new, |(line, _)| line),
+            Key::Node(id) => self
+                .nodes
+                .get(id)
+                .map_or_else(String::new, |entry| self.statement_of(entry)),
+        };
+
+        bounded(&text)
+    }
+
+    /// A block's detail with no width: everything it holds below its
+    /// statement, the log's own lines kept whole. A surface with a width of
+    /// its own splits these itself.
+    pub fn detail(&self, key: &Key) -> String {
+        let id = match key {
+            Key::Thinking => return self.mirror.stream.reasoning.clone(),
+            Key::Saying => return self.mirror.stream.text.clone(),
+            // A prompt waiting is its statement, and a list what it holds.
+            Key::Queued(_) | Key::Calling | Key::Between(_) => return String::new(),
+            Key::Footer(id) => return self.footer_detail(id),
+            Key::Node(id) => id,
+        };
+        let Some(entry) = self.nodes.get(id) else {
+            return String::new();
+        };
+
+        match &entry.node.kind {
+            Kind::Call(called) => calls::detail(called),
+            Kind::Failure(tried) => tried.detail.clone().unwrap_or_default(),
+            Kind::Edit(edited) => edited.summary().unwrap_or_default().into(),
+            Kind::Thought(said) => said.reasoning.clone().unwrap_or_default(),
+            Kind::User(said) | Kind::Text(said) | Kind::Note(said) => {
+                said.content.clone().unwrap_or_default()
+            }
+            Kind::Work | Kind::Rewind { .. } | Kind::Turn(_) => String::new(),
+        }
+    }
+
+    /// The node's one row, where its words are not its own.
+    fn statement_of(&self, entry: &index::Entry<'_>) -> String {
+        match &entry.node.kind {
+            Kind::Thought(said) => title("thought", said.reasoning.as_deref().unwrap_or_default()),
+            Kind::Call(called) => calls::statement(called),
+            Kind::Failure(tried) => failure(tried, entry.retried),
+            Kind::Edit(edited) => format::edit(edited),
+            Kind::Work => entry.counts.summary(),
+            Kind::Rewind { .. } => {
+                let turns = crate::page::count(entry.counts.turns, "turn");
+                format!("rewound · {turns} left behind")
+            }
+            _ => String::new(),
+        }
+    }
+
+    /// The turn a footer ends, where `id` names one.
+    fn turn(&self, id: &Id) -> Option<&Turn> {
+        match &self.nodes.get(id)?.node.kind {
+            Kind::Turn(turn) => Some(turn),
+            _ => None,
+        }
+    }
+
+    /// What the end of a turn holds below its statement, with no width.
+    fn footer_detail(&self, id: &Id) -> String {
+        let Some(turn) = self.turn(id) else {
+            return String::new();
+        };
+        let End::Done(done) = &turn.end else {
+            return String::new();
+        };
+        format::ledger_detail(turn, done, self.env)
+    }
+
+    /// A block's words, before any mark of work still going is put to them.
+    fn shown(&self, key: &Key, width: usize) -> Vec<Line> {
+        match key {
+            Key::Node(id) => self.node(id, width),
+            Key::Footer(id) => match self.turn(id) {
+                Some(turn) => format::footer(turn, self.env, width),
+                None => Vec::new(),
+            },
+            Key::Thinking => thought("thinking", &self.mirror.stream.reasoning, width),
+            // A call whose arguments are arriving has no words yet.
+            Key::Calling => format::text("call", Style::Muted, width),
+            Key::Saying => format::markdown(&self.mirror.stream.text, width),
+            Key::Queued(id) => self.queued.get(id).map_or_else(Vec::new, |text| {
+                format::text(&format!("queued · {text}"), Style::Muted, width)
+            }),
+            Key::Between(id) => self.between.get(id).map_or_else(Vec::new, |counts| {
+                format::text(&counts.summary(), Style::Muted, width)
+            }),
+        }
+    }
+
+    /// What a block shows of work still going: a call the log let run and a
+    /// tool owes its result, the reply still arriving, and whatever list
+    /// holds either. Nothing turns once the owner reports no phase.
+    pub fn active(&self, key: &Key) -> bool {
+        if !actions_active(self.mirror) {
+            return false;
+        }
+
+        match key {
+            Key::Thinking => thought_active(self.mirror),
+            Key::Calling => self.mirror.stream.calling,
+            Key::Saying | Key::Queued(_) | Key::Footer(_) => false,
+            Key::Between(id) => self.between.get(id).is_some_and(|counts| counts.going),
+            Key::Node(id) => match self.nodes.get(id) {
+                // What a rewind left behind is not going anywhere.
+                Some(entry) if matches!(entry.node.kind, Kind::Rewind { .. }) => false,
+                Some(entry) => entry.counts.going,
+                None => false,
+            },
+        }
+    }
+
     /// Render the recorded node's head without searching its ancestry.
     fn node(&self, id: &Id, width: usize) -> Vec<Line> {
         let Some(entry) = self.nodes.get(id) else {
             return Vec::new();
         };
 
-        let text = match &entry.node.kind {
+        match &entry.node.kind {
             Kind::User(said) => {
                 let (written, along) = parts(said);
                 let mut lines = format::words(written, width);
@@ -141,34 +296,66 @@ impl<'a> Lines<'a> {
 
                     lines.extend(format::text(&note, Style::Muted, width));
                 }
-                return lines;
+                lines
             }
             Kind::Text(said) => {
-                return format::markdown(said.content.as_deref().unwrap_or_default(), width);
+                format::markdown(said.content.as_deref().unwrap_or_default(), width)
             }
-            Kind::Note(said) => said.content.clone().unwrap_or_default(),
-            Kind::Thought(_) => "thought".into(),
-            Kind::Call(called) => return calls::head(called, width),
-            Kind::Failure(tried) => {
-                let mut facts = vec![tried.error.as_deref().unwrap_or("UnknownError").to_owned()];
-                if tried.http_status != 0 {
-                    facts.push(tried.http_status.to_string());
-                }
-                if entry.retried {
-                    facts.push("retried".into());
-                }
-                facts.join(" · ")
+            Kind::Note(said) => format::text(
+                said.content.as_deref().unwrap_or_default(),
+                Style::Muted,
+                width,
+            ),
+            // A thought shows one clipped row of itself, whatever its length.
+            Kind::Thought(said) => thought(
+                "thought",
+                said.reasoning.as_deref().unwrap_or_default(),
+                width,
+            ),
+            Kind::Call(called) => calls::head(called, width),
+            Kind::Turn(_) => Vec::new(),
+            // What stands for work, and a request that failed, say what
+            // they were in one row of their own.
+            Kind::Failure(_) | Kind::Edit(_) | Kind::Work | Kind::Rewind { .. } => {
+                format::text(&self.statement_of(entry), Style::Muted, width)
             }
-            Kind::Edit(edited) => format::edit(edited),
-            Kind::Work => entry.counts.summary(),
-            Kind::Rewind { .. } => {
-                let turns = crate::page::count(entry.counts.turns, "turn");
-                format!("rewound · {turns} left behind")
-            }
-            Kind::Turn(_) => return Vec::new(),
-        };
+        }
+    }
+}
 
-        format::text(&text, Style::Muted, width)
+/// A request that failed, as it stands: what it was, and whether another
+/// attempt followed it.
+fn failure(tried: &Tried, retried: bool) -> String {
+    let mut facts = vec![tried.error.as_deref().unwrap_or("UnknownError").to_owned()];
+    if tried.http_status != 0 {
+        facts.push(tried.http_status.to_string());
+    }
+    if retried {
+        facts.push("retried".into());
+    }
+    facts.join(" · ")
+}
+
+/// One row of a statement: what it begins with, bounded to the columns a
+/// surface with no width of its own is given.
+fn bounded(text: &str) -> String {
+    let first = text.lines().next().unwrap_or_default();
+
+    Line::new(Style::Muted, first).clip(STATEMENT_MOST).text()
+}
+
+/// A disclosure says what it is and shows one line of the work itself.
+fn thought(label: &str, text: &str, width: usize) -> Vec<Line> {
+    vec![Line::new(Style::Muted, &title(label, text)).clip(width)]
+}
+
+/// `label · the first thing it says`, or the label alone.
+fn title(label: &str, text: &str) -> String {
+    let preview = text.lines().map(str::trim).find(|line| !line.is_empty());
+
+    match preview {
+        Some(preview) => format!("{label} · {preview}"),
+        None => label.into(),
     }
 }
 
@@ -187,29 +374,15 @@ fn parts(said: &Message) -> (&str, Option<&str>) {
 impl Content<Key> for Lines<'_> {
     type Line = Line;
 
-    /// A block's visible text, clipped or wrapped to the outline's content width.
+    /// A block's visible text, clipped or wrapped to the outline's content
+    /// width, with the mark of work still going where the block shows it.
     fn head(&self, key: &Key, width: usize) -> Vec<Line> {
-        match key {
-            Key::Node(id) => self.node(id, width),
-            Key::Footer(id) => {
-                let Some(index::Entry { node, .. }) = self.nodes.get(id) else {
-                    return Vec::new();
-                };
-                let Kind::Turn(turn) = &node.kind else {
-                    return Vec::new();
-                };
-                format::footer(turn, self.env, width)
-            }
-            Key::Thinking => format::text("thinking", Style::Muted, width),
-            Key::Saying => format::markdown(&self.mirror.stream.text, width),
-            Key::Queued(id) => self.queued.get(id).map_or_else(Vec::new, |text| {
-                format::text(&format!("queued · {text}"), Style::Muted, width)
-            }),
-            Key::Between(id) => self.between.get(id).map_or_else(Vec::new, |counts| {
-                format::text(&counts.summary(), Style::Muted, width)
-            }),
-            Key::Agents => format::text(self.agents, Style::Muted, width),
+        let mut lines = self.shown(key, width);
+
+        if self.active(key) {
+            marked(&mut lines, width, spinner::frame(self.now_ms));
         }
+        lines
     }
 
     /// An unfolded block's detail, retaining the same source and width bound.
@@ -252,5 +425,21 @@ impl Content<Key> for Lines<'_> {
             }
             _ => Vec::new(),
         }
+    }
+}
+
+/// Put the mark of work still going at the end of the block's last row.
+fn marked(lines: &mut Vec<Line>, width: usize, frame: &str) {
+    let after = match width {
+        0 => return,
+        // A screen too narrow for a space keeps the mark alone.
+        1 => frame.to_owned(),
+        _ => format!(" {frame}"),
+    };
+    let room = width.saturating_sub(columns(&after));
+
+    match lines.pop() {
+        Some(last) => lines.push(last.clip(room).and(Style::Muted, after)),
+        None => lines.push(Line::new(Style::Muted, &after)),
     }
 }

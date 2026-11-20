@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+<meta name="color-scheme" content="dark">
+<meta name="referrer" content="no-referrer">
+<title>lh</title>
+<link rel="stylesheet" href="web.css">
+<script type="module" src="web.mjs"></script>
+</head>
+<body>
+<div id="app" data-view="roster" data-connection="offline">
+  <div id="feedback" aria-label="Connection and status">
+    <p id="connection" aria-live="polite">Offline</p>
+    <p id="notice" aria-live="polite"></p>
+    <p id="transport" aria-live="polite"></p>
+    <button id="reconnect" type="button" hidden>Reconnect</button>
+  </div>
+
+  <main id="workspace">
+    <section id="roster-pane" aria-labelledby="roster-heading">
+      <h1 id="roster-heading" tabindex="-1">Sessions</h1>
+      <details id="create-panel">
+        <summary id="create-toggle">New session</summary>
+        <form id="create-form" autocomplete="off">
+          <div class="field">
+            <label for="create-profile">Profile</label>
+            <select id="create-profile"></select>
+          </div>
+          <div class="field">
+            <label for="create-directory">Directory on the daemon</label>
+            <input id="create-directory" type="text" spellcheck="false" autocomplete="off" placeholder="Daemon home">
+          </div>
+          <button id="create-submit" type="submit" disabled>Create</button>
+        </form>
+      </details>
+      <ul id="roster" role="list"></ul>
+      <p id="roster-empty" class="hint" hidden>No sessions yet.</p>
+
+      <section id="recovery" aria-labelledby="recovery-heading" hidden>
+        <h2 id="recovery-heading" tabindex="-1">Held here</h2>
+        <ul id="recovery-items" role="list"></ul>
+      </section>
+    </section>
+
+    <section id="conversation-pane" aria-labelledby="conversation-heading">
+      <div class="conversation-nav">
+        <button id="back" type="button" aria-label="Back to sessions"><span aria-hidden="true">←</span> Sessions</button>
+        <h2 id="conversation-heading" tabindex="-1">Conversation</h2>
+      </div>
+
+      <p id="empty" class="hint">No session selected.</p>
+      <div id="transcript" tabindex="0" role="region" aria-label="Conversation" hidden>
+        <div class="reading">
+          <div class="window-head">
+            <button id="older" type="button" hidden>Load earlier</button>
+            <p id="partial-note" class="hint" hidden></p>
+          </div>
+          <ol id="blocks" role="list" aria-label="Conversation history"></ol>
+
+          <div class="turn-end">
+            <section id="approval" aria-labelledby="approval-heading" tabindex="-1" hidden>
+              <h2 id="approval-heading">Tool approval</h2>
+              <dl>
+                <dt>Tool</dt>
+                <dd id="approval-tool"></dd>
+                <dt>Arguments</dt>
+                <dd><pre id="approval-arguments"></pre></dd>
+                <dt>Why</dt>
+                <dd><pre id="approval-why"></pre></dd>
+                <dt>Loads</dt>
+                <dd><pre id="approval-loads"></pre></dd>
+              </dl>
+              <div id="approval-controls" class="controls"></div>
+            </section>
+
+            <section id="pending" aria-labelledby="pending-heading" hidden>
+              <h2 id="pending-heading">Unconfirmed prompt</h2>
+              <pre id="pending-text"></pre>
+              <p id="pending-note" class="hint"></p>
+              <button id="retry" type="button" hidden>Retry send</button>
+            </section>
+
+            <section id="refused" aria-labelledby="refused-heading" hidden>
+              <h2 id="refused-heading">Not sent</h2>
+              <pre id="refused-text"></pre>
+              <button id="dismiss-refusal" type="button">Dismiss</button>
+            </section>
+          </div>
+        </div>
+      </div>
+
+      <div id="dock" hidden>
+        <button id="latest" type="button" hidden>Latest</button>
+        <div class="dock-main">
+          <div id="turn-state" hidden>
+            <p id="phase" aria-live="polite" hidden></p>
+            <button id="stop" type="button" hidden>Stop</button>
+          </div>
+          <form id="composer">
+            <label for="draft" class="sr-only">Message</label>
+            <textarea id="draft" rows="2" placeholder="Message" spellcheck="true" aria-describedby="draft-limit" readonly></textarea>
+            <p id="draft-limit" class="hint" hidden></p>
+            <button id="send" type="submit" disabled>Send</button>
+          </form>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+</body>
+</html>

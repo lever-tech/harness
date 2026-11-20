@@ -76,9 +76,28 @@ This records the choices behind its keys, layout, attention and appearance.
   identity cut to too few letters gives way to the rule.
 - Branding stands at the top of the screen, fits whole or gives way to useful
   text, and occupies only an empty session (`crates/view/src/app/start.rs`).
-- Agent standing is the history's last block, not another permanent panel.
-  The border carries counts. Stable fold identity and bottom-follow preserve
-  the reading position when a branch opens (`crates/view/src/outline.rs`).
+- Agent status belongs to the sessions menu. The border counts active agents;
+  history contains no synthetic agent row.
+- Group headers remain visible after opening. Enter toggles the selected
+  history disclosure; its mouse target uses the same chevron at every depth
+  (`crates/view/src/outline.rs`).
+
+## What would drag-to-copy require?
+
+`y` already copies the selected block's recorded content through OSC 52.
+The painter only has styled terminal rows. It cannot tell which bytes belong
+to a source line once a wrap dropped a space, or which fragments belong to the
+same table cell once neighboring cells wrapped independently.
+
+OpenCode's TUI `src/util/selection.ts` delegates range extraction to its
+OpenTUI renderer. lh would need that mapping in its own formatter. The smallest
+route is a sparse map from displayed ranges to logical text and table cells,
+plus primary-button drag and release reports. Copy a nonempty drag on release;
+keep a plain click for focus and disclosure. Copy the selected text with soft
+wraps joined, and emit adjacent cells in table order. Reuse the clipboard limit
+and clear the drag after copying. This needs tests for Unicode column widths,
+rewrap or stream updates during a drag, wrapped cells and emulator passthrough.
+A clipboard slice of the painted rows would copy the wrong text.
 
 ## Why explicit theme roles rather than seed colors?
 
@@ -111,6 +130,10 @@ This records the choices behind its keys, layout, attention and appearance.
   continue, compact with a cheaper summarizer, or start anew. A cold-request
   confirmation/threshold is rejected in favor of this display and existing
   commands, so unattended work gains no new question [X120].
+- The context gauge uses the owner's input estimate and automatic compaction
+  threshold. The hard request limit is separate. Rates use provider timings
+  or an adequately long observed stream; without a decode rate, request TTFT
+  is the observed first output timed from that attempt's start.
 - The expanded ledger keeps end date-time for retrospective reading. Mixed
   prices explain unpriced tokens instead of showing an unexplained bound.
 

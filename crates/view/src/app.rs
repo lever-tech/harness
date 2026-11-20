@@ -11,6 +11,7 @@ mod keys;
 mod menus;
 mod mouse;
 mod recall;
+mod review;
 mod search;
 mod sessions;
 mod start;
@@ -19,6 +20,7 @@ mod view;
 use crate::{
     command::{Action, COMMANDS, Focus},
     composer_paint,
+    dwell::Dwell,
     keys::{Fault, Keymap, Pending},
     outline::{Glyph, Shape},
     page::{
@@ -35,10 +37,12 @@ use lh_front::keys::{Key, MouseKind};
 use lh_front::{Line, border::Part, line::Style};
 use lh_session::{
     protocol::{Down, Up},
-    record::Seq,
     roster::{Attention, Brief},
 };
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::Arc,
+};
 use view::View;
 
 /// The most a count repeats a motion.
@@ -137,8 +141,6 @@ pub struct App {
     zoom: Zoom,
     /// Those shown before, each as it was left, by id.
     hidden: BTreeMap<String, View>,
-    /// The session shown before this one.
-    before: Option<String>,
     /// The session on screen was put away: it is left for good.
     orphan: bool,
     /// How many times a session was left for another: the order in which
@@ -146,6 +148,9 @@ pub struct App {
     leavings: u64,
     /// Every session the owner has, by id.
     briefs: BTreeMap<String, Brief>,
+    /// The owner was asked for its whole list and has not answered yet: the
+    /// next `Briefs` is all of it, and what it leaves out is gone.
+    watching: bool,
     origin: Origin,
     /// Who this client's prompts are from, as it said in its `Hello`.
     client: String,
@@ -154,6 +159,9 @@ pub struct App {
     /// The menu surface, a stage on top of the one it was opened from. The
     /// last is the one shown, and it has the keys.
     menus: Vec<menus::Stage>,
+    /// The request a waiting question asks about, read whole: which one it
+    /// is, and how far in it is read. What it says is the owner's.
+    review: Option<review::Review>,
     env: Env,
     width: u16,
     height: u16,
@@ -165,23 +173,24 @@ pub struct App {
     now_ms: u64,
     /// The session asked for under this tag, and not made yet.
     creating: Option<u64>,
+    /// The delete asked for last, and the name it had then: only its own
+    /// `Done` says that its files are gone.
+    deleting: Option<(u64, String)>,
     /// The person can see the surface.
     focused: bool,
-    /// The draft border's row on the last screen.
-    border: usize,
-    /// The rows the session's start took at the top of the last screen.
-    start_rows: usize,
+    /// The first draft row on the last screen, below the border if any.
+    editor_top: usize,
+    /// The rows above history on the last screen.
+    top_rows: usize,
     /// The left badge's visible display columns on the last screen.
     badge: usize,
-    /// The end of a turn that is in sight, and since when.
-    regarded: Option<(Seq, u64)>,
+    /// The end of a turn in sight, and for how long it has been: what
+    /// `Up::Seen` waits on.
+    seen_dwell: Dwell,
     /// One line the person should read: a refusal, what a key did.
     notice: Option<String>,
     /// When that line leaves.
     notice_until: Option<u64>,
-    /// The notice on screen says that another Ctrl+C leaves, so the next
-    /// one does: gone with that notice, whatever takes it away.
-    quit_armed: bool,
     /// While there is no connection to the owner: what the person reads
     /// of it.
     lost: Option<String>,
@@ -191,10 +200,8 @@ pub struct App {
     tries: u32,
     /// The files a prompt can be sent with.
     along: along::Along,
-    /// How the sessions beneath the one shown stood at the last layout.
-    agents: String,
     /// The prompts written before in any session, the oldest first.
-    written: Vec<String>,
+    written: VecDeque<Arc<str>>,
     /// What a line was last searched for and gone to by.
     sought: String,
 }
@@ -213,15 +220,16 @@ impl App {
             view: View::new(session),
             zoom: Zoom::default(),
             hidden: BTreeMap::new(),
-            before: None,
             orphan: false,
             leavings: 0,
             briefs: BTreeMap::new(),
+            watching: false,
             origin,
             client,
             keymap: Keymap::new()?,
             pending: Pending::default(),
             menus: Vec::new(),
+            review: None,
             env,
             width,
             height,
@@ -229,20 +237,19 @@ impl App {
             tag: 0,
             now_ms: 0,
             creating: None,
+            deleting: None,
             focused: true,
-            border: 0,
-            start_rows: 0,
+            editor_top: 0,
+            top_rows: 0,
             badge: 0,
-            regarded: None,
+            seen_dwell: Dwell::default(),
             notice: None,
             notice_until: None,
-            quit_armed: false,
             lost: None,
             again: None,
             tries: 0,
             along: along::Along::default(),
-            agents: String::new(),
-            written: Vec::new(),
+            written: VecDeque::new(),
             sought: String::new(),
         })
     }
@@ -254,6 +261,8 @@ impl App {
 
     /// What to ask of the owner first.
     pub fn open(&mut self) -> Vec<Intent> {
+        self.watching = true;
+
         let mut intents = vec![Intent::Send(Up::Watch), Intent::Send(Up::Recall)];
 
         self.want(&mut intents);
@@ -291,7 +300,6 @@ impl App {
 
             Occurrence::Paste(text) => {
                 self.notice = None;
-                self.quit_armed = false;
 
                 match (self.focus(), self.menus.last_mut()) {
                     (Focus::Question, _) => {}
@@ -358,6 +366,17 @@ impl App {
             intents.push(Intent::DiscardInput);
         }
 
+        // A review reads one question: another one, or none at all, is
+        // not what it was opened for. A menu over it covers the rows, and
+        // leaves what is read as it was.
+        let stands = self
+            .review
+            .as_ref()
+            .is_none_or(|review| review.stands(&self.view.session, self.waiting_question()));
+        if !stands {
+            self.review = None;
+        }
+
         self.regard(now_ms, &mut intents);
         self.want(&mut intents);
         intents
@@ -383,75 +402,92 @@ impl App {
             title = format!("({waiting}) {title}");
         }
 
-        if let Some(stage) = self.menus.last_mut() {
-            // What the person should read stays in sight under a menu.
+        if !self.menus.is_empty() {
+            // What the person should read stays in sight over the border of
+            // the query, as it does over the draft's, and so does a question
+            // that waits: neither takes the query the person types in.
             let notice = self.notice.as_ref().or(self.lost.as_ref());
             let notice =
                 notice.map(|notice| Line::new(Style::Notice, notice).clip(usize::from(self.width)));
+            let waits = self.waits(Focus::Menu);
 
-            let rows = self.height - u16::from(notice.is_some() && self.height > 1);
-            let (mut lines, caret) = stage.menu.screen(self.width, rows);
+            if let Some(stage) = self.menus.last_mut() {
+                stage.menu.indicate(waits);
 
-            lines.extend(notice);
-            lines.truncate(usize::from(self.height));
+                let (lines, caret) = stage.menu.screen(self.width, self.height, notice);
 
-            return Screen {
-                title,
-                lines,
-                caret,
-            };
+                return Screen {
+                    title,
+                    lines,
+                    caret,
+                };
+            }
         }
 
         let (width, height) = (usize::from(self.width), usize::from(self.height));
 
         // The draft takes what it needs, up to a third of the screen.
-        let most = (self.height / 3).max(1);
-        let laid = self.view.composer.lay(self.width, most);
-        let rows = u16::try_from(laid.total_rows)
-            .unwrap_or(most)
-            .clamp(1, most);
         let (left, right) = self.badges(waiting);
-        let draft = composer_paint::paint(&laid, self.width, rows, &left, &right);
+        let draft = composer_paint::bottom(
+            &mut self.view.composer,
+            self.width,
+            self.height,
+            &left,
+            &right,
+        );
 
-        // What is always in sight, between the history and the draft.
-        let mut facts = Live::new(&self.view.mirror, self.view.status_ms).facts(now_ms, width);
+        // Consent and feedback are transient header rows. There is nothing
+        // between the transcript and the draft border.
+        let above = height.saturating_sub(draft.lines.len());
+        let most = above.min(height / 2);
+        let live = Live::new(&self.view.mirror, self.view.status_ms);
+        let mut facts = if self.review.is_some() {
+            live.fault(width).into_iter().collect()
+        } else {
+            live.facts(width)
+        };
         if let Some(notice) = self.notice.as_ref().or(self.lost.as_ref()) {
             let lines = Line::new(Style::Notice, notice).wrap(width);
 
             facts.push(Fact::new(Weight::Told, lines));
         }
 
-        // What must be read takes rows from the history, up to half the
-        // screen. The rest keeps to a third.
-        let above = height.saturating_sub(draft.lines.len());
-        let facts = live::fit(facts, width, above.min(height / 2), height / 3);
+        // A request read whole stands where the question's rows stood: what
+        // waits says all of itself there, in the rows the question had.
+        let reading = self
+            .review
+            .as_mut()
+            .map(|review| review.region(&self.view.mirror, width, most));
+        let read = reading.as_ref().map_or(0, |lines| lines.len());
 
-        // The start of a session stands at the top of the screen, in what
-        // the facts left of a third: branding gives way to what must be
-        // read.
-        let room = above.saturating_sub(facts.len()).min(height / 3);
-        let start = self
-            .start(width)
-            .map(|fact| live::fit(vec![fact], width, room, room))
-            .unwrap_or_default();
+        let mut lines = live::fit(facts, width, most.saturating_sub(read), height / 3);
+        if let Some(reading) = reading {
+            lines.splice(0..0, reading);
+        }
+        let room = above.saturating_sub(lines.len()).min(height / 3);
+        if let Some(start) = self.start(width) {
+            lines.extend(live::fit(vec![start], width, room, room));
+        }
 
-        let history = height.saturating_sub(start.len() + facts.len() + draft.lines.len());
+        self.top_rows = lines.len();
+        let history = above.saturating_sub(self.top_rows);
         self.view.rows = history;
         self.lay();
 
-        self.start_rows = start.len();
-        self.border = start.len() + history + facts.len();
+        self.editor_top = above + usize::from(draft.lines.len() > 1);
         self.badge = draft.badge;
 
-        let above = u16::try_from(self.border).unwrap_or(u16::MAX);
+        let above = u16::try_from(above).unwrap_or(u16::MAX);
         let caret = draft
             .cursor
             .filter(|_| self.focus() == Focus::Composer)
             .map(|(row, column)| (row.saturating_add(above), column));
 
-        let mut lines = start;
-        lines.extend(paint::paint(&self.view.outline, history));
-        lines.extend(facts);
+        lines.extend(paint::paint(
+            &self.view.outline,
+            history,
+            self.focus() == Focus::History,
+        ));
         lines.extend(draft.lines);
         lines.truncate(height);
 
@@ -473,10 +509,10 @@ impl App {
             self.view.outline.unfold();
         }
 
-        self.agents = self.beneath();
-
         let blocks = self.blocks();
-        let content = Lines::new(&self.view.mirror, &self.env).beneath(&self.agents);
+        // The block kinds and what they say are borrowed from the mirror
+        // and the environment, so that the outline beneath is alone.
+        let content = Lines::new(&self.view.mirror, &self.env).at(self.now_ms);
         let width = usize::from(self.width);
 
         self.view
@@ -486,12 +522,17 @@ impl App {
 
     /// When the screen next changes with nothing happening, if it does.
     pub fn due(&self, now_ms: u64) -> Option<u64> {
-        Live::new(&self.view.mirror, self.view.status_ms)
-            .due(now_ms)
+        let phase = self
+            .menus
+            .is_empty()
+            .then(|| Live::new(&self.view.mirror, self.view.status_ms).due(now_ms));
+
+        phase
+            .flatten()
             .into_iter()
             .chain(self.notice_until)
             .chain(self.again)
-            .chain(self.regarded_at())
+            .chain(self.seen_dwell.due())
             .chain(self.border_due(now_ms))
             .min()
     }
@@ -505,7 +546,6 @@ impl App {
     fn tell(&mut self, text: String) {
         self.notice = Some(text);
         self.notice_until = None;
-        self.quit_armed = false;
     }
 
     /// Drops feedback once its time is up.
@@ -513,7 +553,6 @@ impl App {
         if self.notice_until.is_some_and(|until| now_ms >= until) {
             self.notice = None;
             self.notice_until = None;
-            self.quit_armed = false;
         }
     }
 
@@ -527,12 +566,25 @@ impl App {
         }
     }
 
-    /// The call of the question that has the keys.
+    /// The call of the question that has the keys: one that waits, with no
+    /// menu over it.
     fn asking(&self) -> Option<&str> {
-        let call = self.view.question()?;
-        let shown = self.menus.is_empty() && self.view.deferred.as_deref() != Some(call);
+        if self.menus.is_empty() {
+            self.waiting_question()
+        } else {
+            None
+        }
+    }
 
-        shown.then_some(call)
+    /// The call of the question that still waits on the person in the
+    /// session shown: one they neither answered nor put off. A menu opened
+    /// over it takes the keys, not the question, so what is read of it and
+    /// the answer it takes are there again when the menu closes.
+    fn waiting_question(&self) -> Option<&str> {
+        let call = self.view.question()?;
+        let put_off = self.view.deferred.as_deref() == Some(call);
+
+        (!put_off).then_some(call)
     }
 
     /// Folds or unfolds what the cursor is on: always, or only when it
@@ -545,15 +597,15 @@ impl App {
         let Some(block) = blocks.iter().find(|block| block.key == cursor) else {
             return false;
         };
-        if when.is_some_and(|glyph| {
-            matches!(block.shape, Shape::Plain)
-                || self.view.outline.is_open(block) != (glyph == Glyph::Open)
-        }) {
+        if matches!(block.shape, Shape::Plain)
+            || when.is_some_and(|glyph| self.view.outline.is_open(block) != (glyph == Glyph::Open))
+        {
             return false;
         }
 
         self.view.outline.toggle(cursor);
         self.lay();
+        self.view.outline.go(cursor);
         true
     }
 
@@ -668,14 +720,31 @@ impl App {
             Down::Gone { sessions } => self.departed(&sessions, false, intents),
             Down::Deleted { sessions } => self.departed(&sessions, true, intents),
 
+            // Only the delete asked for last, answered under its own tag, is
+            // known to be finished. Another client's delete is not this
+            // client's to call done.
+            Down::Done { tag } => {
+                if let Some((_, label)) = self.deleting.take_if(|asked| asked.0 == tag) {
+                    self.tell(format!("{label} deleted: its files are gone"));
+                }
+            }
+
             Down::Failed { tag, error } => {
                 for view in self.views() {
                     view.settle(tag);
                 }
+                self.deleting.take_if(|asked| asked.0 == tag);
                 self.tell(error);
             }
 
             Down::Briefs { briefs } => {
+                // A watch is answered with the whole list: what it leaves
+                // out is gone, and nothing of it is added back here. What
+                // comes without a watch is a change, and is merged.
+                if std::mem::take(&mut self.watching) {
+                    self.briefs.clear();
+                }
+
                 for brief in briefs {
                     let id = brief.id.clone();
                     let needs = matches!(
@@ -719,6 +788,20 @@ impl App {
             view.want(&mut self.tag, intents);
         }
         self.files(false, intents);
+    }
+
+    /// What a surface says of a question that waits on the person, with the
+    /// key that reads it whole where one reaches it from `focus`.
+    fn waits(&self, focus: Focus) -> Option<Line> {
+        self.view.question()?;
+
+        let mut line = Line::new(Style::Ask, "approval waits");
+
+        if let Some(key) = self.chord(Action::Review, focus) {
+            line = line.and(Style::Muted, format!(" · {key} review"));
+        }
+
+        Some(line.clip(usize::from(self.width)))
     }
 
     /// The first key that does `action` from `focus`, as a person reads it.

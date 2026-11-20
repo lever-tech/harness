@@ -4,7 +4,7 @@ use lh_front::{Line, line::Style, width::columns};
 use lh_session::{
     history::{Id, Part},
     machine::{Delta, Live},
-    protocol::Event,
+    protocol::{Event, Question},
 };
 use lh_view::{
     outline::Content,
@@ -90,7 +90,7 @@ fn thought() {
     let lines = Lines::new(&mirror, &env);
     let key = node(1, Part::Thought);
 
-    assert_eq!(words(lines.head(&key, 40)), ["thought"]);
+    assert_eq!(words(lines.head(&key, 40)), ["thought · consider"]);
     let body = lines.body(&key, 40);
     assert_eq!(words(body.clone()), ["consider", "carefully"]);
     assert!(
@@ -113,16 +113,19 @@ fn shell() {
     let key = node(1, Part::Call(0));
 
     assert_eq!(words(lines.head(&key, 24)), ["printf hello        0.2s"]);
-    assert_eq!(words(lines.body(&key, 40)), ["model saw this"]);
+    assert_eq!(
+        words(lines.body(&key, 40)),
+        ["request · printf hello", "pwd", "model saw this"]
+    );
 
-    // A shell a profile named says where its command ran, and what it
-    // loads when it runs none; what is copied is the command alone.
+    // A shell a profile named says where its command ran, and the value
+    // it reads when it runs none; what is copied carries no shell name.
     for (arguments, said) in [
         (
             json!({"command": "select 1\nfrom t"}),
             "db select 1         0.2s",
         ),
-        (json!({"load": "out"}), "db load             0.2s"),
+        (json!({"load": "out"}), "db load \"out\"       0.2s"),
     ] {
         let named = mirror(vec![
             started(1),
@@ -402,7 +405,10 @@ fn live_and_queued() {
     let env = Env::default();
     let lines = Lines::new(&mirror, &env);
 
-    assert_eq!(words(lines.head(&Key::Thinking, 40)), ["thinking"]);
+    assert_eq!(
+        words(lines.head(&Key::Thinking, 40)),
+        ["thinking · consider"]
+    );
     assert_eq!(words(lines.body(&Key::Thinking, 40)), ["consider"]);
     assert_eq!(words(lines.head(&Key::Saying, 40)), ["answer"]);
     assert_eq!(words(lines.head(&Key::Queued(8), 40)), ["queued · wait"]);
@@ -486,7 +492,12 @@ fn resolved_approval() {
     assert_eq!(words(lines.head(&key, 12)), ["abcdefg 0.2s"]);
     assert_eq!(
         words(lines.body(&key, 40)),
-        ["needs consent", "model saw this"]
+        [
+            "needs consent",
+            "request · abcdefghijklmnopqrstuvwxyz",
+            "pwd",
+            "model saw this"
+        ]
     );
 }
 
@@ -535,15 +546,16 @@ fn session_screen() {
     outline.toggle(footer);
     outline.lay(&blocks, &lines, 40, 12);
     outline.step(Step::Last);
-    let screen = paint(&outline, 12);
+    let screen = paint(&outline, 12, true);
 
     assert_eq!(
         words(screen.clone()),
         [
             "inspect",
             "",
-            "├ ls",
-            "└ pwd",
+            "▾ 2 calls",
+            "  ▸ ls",
+            "  ▸ pwd",
             "",
             "done",
             "",
@@ -551,12 +563,11 @@ fn session_screen() {
             "│ ended · 1970-01-01 00:00",
             "│ 0 in · 0 out · 0 cached",
             "",
-            "",
         ]
     );
-    assert_eq!(screen[5].spans.last().unwrap().0, Style::Strong);
-    assert_eq!(screen[7].spans[0], (Style::Chrome, "▾ ".into()));
-    assert!(screen[7..10].iter().all(|line| {
+    assert_eq!(screen[6].spans.last().unwrap().0, Style::Strong);
+    assert_eq!(screen[8].spans[0], (Style::Selection, "▾ ".into()));
+    assert!(screen[8..11].iter().all(|line| {
         line.spans
             .iter()
             .skip(1)
@@ -565,7 +576,7 @@ fn session_screen() {
 
     outline.lay(&blocks, &lines, 40, 3);
     assert_eq!(
-        words(paint(&outline, 3)),
+        words(paint(&outline, 3, true)),
         [
             "▾ 0s · 00:00",
             "│ ended · 1970-01-01 00:00",
@@ -576,3 +587,490 @@ fn session_screen() {
 
 /// Clipboard sources stay independent of display formatting.
 mod source;
+
+/// What each call's line says it was asked for.
+mod calls {
+    use super::*;
+
+    /// The head and the copy of one recorded call at a width that keeps its facts.
+    fn shown(records: Vec<serde_json::Value>, width: usize) -> (Vec<String>, String) {
+        let mirror = mirror(records);
+        let env = Env::default();
+        let lines = Lines::new(&mirror, &env);
+        let key = node(1, Part::Call(0));
+
+        (words(lines.head(&key, width)), lines.source(&key))
+    }
+
+    /// A shell that runs no command names the value it reads, not only that it reads one.
+    #[test]
+    fn a_load_alone_names_the_value_it_reads() {
+        let (head, source) = shown(
+            vec![
+                started(1),
+                call("shell", json!({"load": "out"})),
+                tool_result(json!({"status": "exited", "exit_code": 0})),
+            ],
+            40,
+        );
+
+        assert_eq!(head, ["load \"out\""]);
+        assert_eq!(source, "load \"out\"\nmodel saw this");
+    }
+
+    /// A command that reads a value says so; the copy keeps the command whole.
+    #[test]
+    fn a_command_that_reads_a_value_shows_its_stdin() {
+        let (head, source) = shown(
+            vec![
+                started(1),
+                call(
+                    "shell",
+                    json!({"command": "printf first\nprintf second", "load": "out"}),
+                ),
+                tool_result(json!({"status": "exited", "exit_code": 0, "elapsed_ms": 200})),
+            ],
+            40,
+        );
+
+        assert_eq!(head, ["printf first < \"out\"                0.2s"]);
+        assert_eq!(
+            source,
+            "printf first\nprintf second < \"out\"\nmodel saw this"
+        );
+    }
+
+    /// Where the whole output goes, whether stdout is a file, and the time allowed all show.
+    #[test]
+    fn a_call_shows_where_its_output_goes_and_the_bounds_it_set() {
+        for (arguments, expected) in [
+            (
+                json!({"command": "cargo test", "store": "log"}),
+                "cargo test → \"log\"",
+            ),
+            (json!({"command": "shot", "view": true}), "shot · view"),
+            (
+                json!({"command": "sleep 60", "timeout": 30}),
+                "sleep 60 · timeout 30s",
+            ),
+            (
+                json!({"load": "out", "store": "copy"}),
+                "load \"out\" → \"copy\"",
+            ),
+        ] {
+            let (head, source) = shown(
+                vec![
+                    started(1),
+                    call("shell", arguments),
+                    tool_result(json!({"status": "exited", "exit_code": 0})),
+                ],
+                40,
+            );
+
+            assert_eq!(head, [expected]);
+            assert_eq!(source, format!("{expected}\nmodel saw this"));
+        }
+    }
+
+    /// An MCP call shows the arguments it sent, or the value it reads them from.
+    #[test]
+    fn an_mcp_call_shows_its_arguments_and_its_load() {
+        let (head, source) = shown(
+            vec![
+                started(1),
+                call(
+                    "mcp",
+                    json!({"server": "docs", "tool": "find", "arguments": {"query": "x"}}),
+                ),
+                tool_result(json!({"status": "exited", "exit_code": 0})),
+            ],
+            40,
+        );
+        assert_eq!(head, ["docs find {\"query\":\"x\"}"]);
+        assert_eq!(source, "docs find {\"query\":\"x\"}\nmodel saw this");
+
+        let (head, _) = shown(
+            vec![
+                started(1),
+                call(
+                    "mcp",
+                    json!({"server": "docs", "tool": "find", "load": "args.json",
+                           "store": "res", "timeout": 45}),
+                ),
+                tool_result(json!({"status": "exited", "exit_code": 0})),
+            ],
+            60,
+        );
+        assert_eq!(head, ["docs find < \"args.json\" → \"res\" · timeout 45s"]);
+    }
+
+    /// A child's send names what was added to its prompt.
+    #[test]
+    fn an_agent_send_shows_the_value_added_to_its_prompt() {
+        let (head, source) = shown(
+            vec![
+                started(1),
+                call(
+                    "agent",
+                    json!({"name": "review", "prompt": "check this", "load": "notes.md"}),
+                ),
+                tool_result(json!({"status": "skipped", "reason": "not_run"})),
+            ],
+            40,
+        );
+
+        // What the log says of the child stands under what it was told to do.
+        assert_eq!(head, ["review: check this < \"notes.md\"", "not run"]);
+        assert_eq!(source, "review: check this < \"notes.md\"\nmodel saw this");
+    }
+
+    /// A call still waiting for its result says what it asked for, and nothing it never got.
+    #[test]
+    fn a_requested_call_shows_its_request_before_any_result() {
+        let mirror = mirror(vec![started(1), call("shell", json!({"load": "out"}))]);
+        let env = Env::default();
+        let lines = Lines::new(&mirror, &env);
+        let key = node(1, Part::Call(0));
+
+        assert_eq!(words(lines.head(&key, 40)), ["load \"out\""]);
+        assert_eq!(words(lines.body(&key, 40)), ["request · load \"out\""]);
+        assert_eq!(lines.source(&key), "load \"out\"");
+    }
+
+    /// A call no tool could read keeps the arguments the reply sent, shown unfolded.
+    #[test]
+    fn an_unreadable_call_shows_the_arguments_it_sent() {
+        let mirror = mirror(vec![
+            started(1),
+            call("shell", json!({"timeout": 30})),
+            tool_result(
+                json!({"status": "skipped", "reason": "invalid", "error": "timeout needs command"}),
+            ),
+        ]);
+        let env = Env::default();
+        let lines = Lines::new(&mirror, &env);
+        let key = node(1, Part::Call(0));
+
+        assert_eq!(
+            words(lines.head(&key, 40)),
+            ["shell                            not run"]
+        );
+        assert_eq!(
+            words(lines.body(&key, 40)),
+            ["request · {\"timeout\":30}", "model saw this"]
+        );
+        assert_eq!(lines.source(&key), "shell\nmodel saw this");
+    }
+}
+
+#[test]
+fn sub_tenth_second_tool_times_are_absent() {
+    let key = node(1, Part::Call(0));
+    for ms in [0, 99, 100] {
+        let view = head(
+            vec![
+                started(1),
+                call("shell", json!({"command": "printf hello"})),
+                tool_result(json!({"status": "exited", "exit_code": 0, "elapsed_ms": ms})),
+            ],
+            key,
+        );
+
+        assert!(!view[0].contains("0.0s"));
+        assert_eq!(view[0].ends_with("0.1s"), ms == 100);
+    }
+}
+
+#[test]
+fn a_turn_shows_rates_when_known_and_falls_back_to_observed_first_output() {
+    let key = Key::Footer(Id {
+        seq: 0,
+        part: Part::Turn,
+    });
+    let show = |details| head(vec![started(1), attempt(details), done(1)], key).join(" ");
+    let speeds = show(json!({
+        "http_status": 200, "output_ms": [300, 1850],
+        "timings": {"encode": {"tokens": 100, "ms": 250, "measured": false},
+                    "decode": {"tokens": 60, "ms": 1000, "measured": false}},
+    }));
+    assert!(
+        speeds.contains("encode 400.0 tok/s · decode 60.0 tok/s"),
+        "{speeds}"
+    );
+    assert!(!speeds.contains("TTFT"));
+
+    let measured = show(json!({
+        "http_status": 200, "answer_ms": [300, 1300], "output_ms": [250, 1300],
+        "usage": {"prompt_tokens": 100, "completion_tokens": 61, "reasoning_tokens": 0},
+    }));
+    assert!(measured.contains("decode 60.0 tok/s"), "{measured}");
+    assert!(!measured.contains("TTFT"));
+
+    let buffered = show(json!({"http_status": 200, "output_ms": [237, 238]}));
+    assert!(buffered.contains("TTFT 237ms"), "{buffered}");
+    assert!(!buffered.contains("tok/s"));
+    assert!(!show(json!({"http_status": 200})).contains("TTFT"));
+}
+
+/// What is still arriving carries a mark of work still going, and it turns.
+#[test]
+fn reasoning_animates_until_the_owner_moves_on_to_the_message() {
+    let mut mirror = mirror(vec![started(1), user("go")]);
+    mirror.apply(Event::Live(Live::Delta(Delta::Reasoning("hm".into()))));
+    let env = Env::default();
+
+    // No phase is reported: nothing is coming, so nothing turns.
+    assert_eq!(
+        words(Lines::new(&mirror, &env).head(&Key::Thinking, 40)),
+        ["thinking · hm"]
+    );
+
+    mirror.apply(Event::Status(Some(lh_core::status::Status {
+        phase: lh_core::status::Phase::Thinking,
+        ..working()
+    })));
+
+    assert_eq!(
+        words(Lines::new(&mirror, &env).at(0).head(&Key::Thinking, 40)),
+        ["thinking · hm ⠋"]
+    );
+    assert_eq!(
+        words(Lines::new(&mirror, &env).at(125).head(&Key::Thinking, 40)),
+        ["thinking · hm ⠙"]
+    );
+
+    mirror.apply(Event::Status(Some(lh_core::status::Status {
+        phase: lh_core::status::Phase::Generating,
+        ..working()
+    })));
+    mirror.apply(Event::Live(Live::Delta(Delta::Text("so".into()))));
+    assert_eq!(
+        words(Lines::new(&mirror, &env).at(0).head(&Key::Thinking, 40)),
+        ["thinking · hm"]
+    );
+
+    // A message is a message: its own text carries no mark, and a prompt of
+    // the person's never does.
+    assert_eq!(
+        words(Lines::new(&mirror, &env).at(0).head(&Key::Saying, 40)),
+        ["so"]
+    );
+    assert_eq!(
+        words(
+            Lines::new(&mirror, &env)
+                .at(0)
+                .head(&node(1, Part::User), 40)
+        ),
+        ["go"]
+    );
+
+    // The owner went quiet: the mark goes with the work.
+    mirror.apply(Event::Status(None));
+    assert_eq!(
+        words(Lines::new(&mirror, &env).at(0).head(&Key::Thinking, 40)),
+        ["thinking · hm"]
+    );
+}
+
+/// A reply's calls run one at a time: only the call a recorded decision let
+/// run turns, and its result ends the mark.
+#[test]
+fn only_the_call_a_decision_let_run_shows_work_still_going() {
+    let two = message(json!({
+        "role": "assistant",
+        "tool_calls": [
+            {"id": "a", "type": "function", "function": {"name": "shell", "arguments": json!({"command": "ls"}).to_string()}},
+            {"id": "b", "type": "function", "function": {"name": "shell", "arguments": json!({"command": "pwd"}).to_string()}},
+        ],
+    }));
+    let replied = || vec![started(1), user("go"), two.clone()];
+    let clean = |call: &str| {
+        message(json!({
+            "role": "tool", "tool_call_id": call, "content": "ok",
+            "result": {"status": "exited", "exit_code": 0},
+        }))
+    };
+
+    // The folded list, then each of its calls, at the first frame of the mark.
+    let rows = |records: Vec<serde_json::Value>, owner: Option<lh_core::status::Status>| {
+        let mut mirror = mirror(records);
+        mirror.status = owner;
+        let env = Env::default();
+        let lines = Lines::new(&mirror, &env).at(0);
+        let keys = [
+            node(2, Part::Work(1)),
+            node(2, Part::Call(0)),
+            node(2, Part::Call(1)),
+        ];
+
+        keys.into_iter()
+            .flat_map(|key| words(lines.head(&key, 40)))
+            .collect::<Vec<_>>()
+    };
+
+    let decided = || [replied(), vec![ruled("a", "allow", None)]].concat();
+
+    // The owner reports no phase: nothing goes, whatever the log decided.
+    assert_eq!(rows(decided(), None), ["2 calls", "ls", "pwd"]);
+
+    // Neither call is decided yet: both wait, and neither turns.
+    assert_eq!(rows(replied(), Some(working())), ["2 calls", "ls", "pwd"]);
+
+    // The first is decided: it runs, and only its row and its list turn.
+    assert_eq!(
+        rows(decided(), Some(working())),
+        ["2 calls ⠋", "ls ⠋", "pwd"]
+    );
+
+    // Its result lets the next be decided: the mark moves with the run.
+    let next = || [decided(), vec![clean("a"), ruled("b", "allow", None)]].concat();
+
+    assert_eq!(rows(next(), Some(working())), ["2 calls ⠋", "ls", "pwd ⠋"]);
+
+    // The last result is here: the list owes nothing, and nothing turns.
+    assert_eq!(
+        rows([next(), vec![clean("b")]].concat(), Some(working())),
+        ["2 calls", "ls", "pwd"]
+    );
+}
+
+/// An ask is still while the person is asked, and turns once they allow it
+/// once, without going on saying that it needs approval.
+#[test]
+fn an_ask_turns_only_once_the_person_allows_it() {
+    let asked = |answer: Option<serde_json::Value>| {
+        let mut records = vec![
+            started(1),
+            user("go"),
+            call("shell", json!({"command": "ls"})),
+        ];
+        records.extend(answer);
+        records
+    };
+    let env = Env::default();
+    let key = node(2, Part::Call(0));
+
+    // The approver holds the call: its row says what waits and nothing turns.
+    let mut waiting = mirror(asked(Some(ruled("a", "ask", None))));
+    waiting.status = Some(lh_core::status::Status {
+        phase: lh_core::status::Phase::Approval,
+        ..working()
+    });
+    waiting.question = Some(Question {
+        call: "a".into(),
+        loads: Vec::new(),
+        why: "outside workspace".into(),
+    });
+
+    assert_eq!(
+        words(Lines::new(&waiting, &env).at(0).head(&key, 40)),
+        [format!("ls{:>38}", "needs approval")]
+    );
+
+    // Allowed once, it runs: the row stops asking, and its mark turns.
+    let mut allowed = mirror(asked(Some(ruled("a", "ask", Some("allow_once")))));
+    allowed.status = Some(working());
+
+    assert_eq!(
+        words(Lines::new(&allowed, &env).at(0).head(&key, 40)),
+        ["ls ⠋"]
+    );
+}
+
+/// A closed list counts a call that did not run apart from one that failed,
+/// and says when the context inside it was made anew.
+#[test]
+fn a_closed_list_says_what_did_not_run_and_what_was_compacted() {
+    let tool = |id: &str, facts: serde_json::Value| {
+        message(json!({"role": "tool", "tool_call_id": id, "content": "said", "result": facts}))
+    };
+    let mirror = mirror(vec![
+        started(1),
+        calls(&["a", "b", "c"]),
+        tool("a", json!({"status": "skipped", "reason": "denied"})),
+        tool("b", json!({"status": "exited", "exit_code": 1})),
+        tool("c", json!({"status": "skipped", "reason": "not_run"})),
+        json!({"type": "edit", "kind": "compaction", "entries": []}),
+        answer("done"),
+        done(1),
+    ]);
+    let env = Env::default();
+    let lines = Lines::new(&mirror, &env);
+    let work = node(1, Part::Work(1));
+
+    assert_eq!(
+        words(lines.head(&work, 80)),
+        ["3 calls · 1 failed · 1 denied · 1 not run"]
+    );
+    // The stretch between two things the turn told holds the work and the
+    // edit that kept it out of the model's view.
+    assert_eq!(
+        words(lines.head(
+            &Key::Between(Id {
+                seq: 1,
+                part: Part::Work(1)
+            }),
+            80
+        )),
+        ["3 calls · 1 failed · 1 denied · 1 not run · 1 compaction"]
+    );
+}
+
+/// A child call answers with a word of its own: nothing forked a process.
+#[test]
+fn an_agent_call_says_it_failed_in_words_of_its_own() {
+    let mirror = mirror(vec![
+        started(1),
+        call("agent", json!({"name": "review", "prompt": "check this"})),
+        tool_result(json!({"status": "exited", "exit_code": 1, "elapsed_ms": 200})),
+    ]);
+    let env = Env::default();
+    let lines = Lines::new(&mirror, &env);
+    let key = node(1, Part::Call(0));
+
+    // The child's own row says what became of it, and never an exit code.
+    assert_eq!(
+        words(lines.head(&key, 40)),
+        ["review: check this", "failed"]
+    );
+    assert_eq!(lines.statement(&key), "review: check this · failed · 0.2s");
+}
+
+/// A surface with no width of its own gets a block's statement and what it
+/// holds below it, from the same facts a terminal row is made of.
+#[test]
+fn a_block_states_itself_and_holds_its_detail_without_a_width() {
+    let mirror = mirror(vec![
+        started(1),
+        call("shell", json!({"command": "printf first\nprintf second"})),
+        json!({"type": "policy", "tool_call_id": "a", "decision": "ask", "why": "outside workspace"}),
+        tool_result(json!({"status": "exited", "exit_code": 1, "elapsed_ms": 200})),
+        answer("done"),
+        done(1),
+    ]);
+    let env = Env::default();
+    let lines = Lines::new(&mirror, &env);
+    let called = node(1, Part::Call(0));
+
+    assert_eq!(lines.statement(&called), "printf first · exit 1 · 0.2s");
+    assert_eq!(
+        lines.detail(&called),
+        "outside workspace\nrequest · printf first\nprintf second\nmodel saw this"
+    );
+
+    // What was said is its own words, and holds no statement above them.
+    let said = node(4, Part::Text);
+    assert_eq!(lines.statement(&said), "");
+    assert_eq!(lines.detail(&said), "done");
+
+    // The end of a turn is one row of facts, and its ledger below it.
+    let footer = Key::Footer(Id {
+        seq: 0,
+        part: Part::Turn,
+    });
+    assert_eq!(lines.statement(&footer), "0s · 00:00");
+    assert_eq!(
+        lines.detail(&footer),
+        "ended · 1970-01-01 00:00\n0 in · 0 out · 0 cached"
+    );
+}

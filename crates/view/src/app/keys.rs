@@ -14,12 +14,6 @@ impl App {
     /// Gives a key to the command map or the focused editor.
     pub(super) fn key(&mut self, key: Key, intents: &mut Vec<Intent>) {
         self.notice = None;
-        let armed = std::mem::take(&mut self.quit_armed);
-
-        if armed && key == Key::control('c') {
-            intents.push(Intent::Quit);
-            return;
-        }
 
         let focus = self.focus();
 
@@ -113,6 +107,16 @@ impl App {
                 self.full();
             }
 
+            // The editor the keys are in: the menu's query or the draft.
+            Action::Clear => match self.focus() {
+                Focus::Menu => {
+                    if let Some(stage) = self.menus.last_mut() {
+                        stage.menu.clear_query();
+                    }
+                }
+                _ => self.view.composer.clear(),
+            },
+
             Action::Edit => {
                 let draft = self.view.composer.text().to_owned();
 
@@ -133,6 +137,25 @@ impl App {
                     stage.menu.step(way);
                 }
             }
+            Action::Tree(way) => {
+                let in_tree = self
+                    .menus
+                    .last_mut()
+                    .is_some_and(|stage| stage.menu.browse(way));
+
+                // A list that is flat, and one a query has narrowed, leaves
+                // the key to the caret of what is typed.
+                if !in_tree {
+                    let key = match way {
+                        Way::Back => Key::new(Code::Left),
+                        Way::On => Key::new(Code::Right),
+                    };
+
+                    self.typed(key, intents);
+                }
+            }
+            // In the list the row under the cursor is the choice itself:
+            // what stands beneath it is the arrows' to open and close.
             Action::Choose => self.choose(intents),
             Action::Complete => self.complete(intents),
             // A list that stayed open is left by whoever is done with it:
@@ -154,6 +177,17 @@ impl App {
                 if step == Step::Last {
                     self.view.outline.follow();
                 }
+            }
+
+            Action::Scroll(Scroll::Page(way)) if !self.menus.is_empty() => {
+                if let Some(stage) = self.menus.last_mut() {
+                    stage.menu.page(way);
+                }
+            }
+
+            // A request read whole is what a page scrolls, while it is read.
+            Action::Scroll(Scroll::Page(way)) if self.review.is_some() => {
+                self.page_review(way);
             }
 
             Action::Scroll(scroll) => {
@@ -185,8 +219,14 @@ impl App {
             Action::Toggle => {
                 self.fold(None);
             }
+
+            // In the history, what the cursor is on is opened even where
+            // what stands beneath it is closed: the chevron opens those. A
+            // menu has no open of its own: the row is its choice.
             Action::Open => {
-                self.fold(Some(Glyph::Closed));
+                if self.menus.is_empty() {
+                    self.fold(Some(Glyph::Closed));
+                }
             }
             Action::Close => {
                 if !self.fold(Some(Glyph::Open)) {
@@ -196,6 +236,8 @@ impl App {
             }
 
             Action::Zoom(zooming) => self.zooms(zooming),
+
+            Action::Review => self.open_review(),
 
             Action::Allow => self.answer(Approval::AllowOnce, None, intents),
             Action::Deny => self.answer(Approval::Deny, None, intents),
@@ -259,19 +301,15 @@ impl App {
         self.view.outline.follow();
     }
 
-    /// Clears the draft, else stops the turn, else says how to leave.
+    /// Stops the turn the owner runs, and nothing else: the draft is the
+    /// person's, and leaving has keys of its own.
     fn stop(&mut self, intents: &mut Vec<Intent>) {
-        if self.focus() == Focus::Composer && !self.view.composer.is_empty() {
-            self.view.composer.take();
-        } else if self.view.mirror.status.is_some() || !self.view.follows() {
-            // Whether a turn runs is not known before the session
-            // is followed: a stop with nothing to stop does no harm.
+        // Whether a turn runs is not known before the session is followed:
+        // a stop with nothing to stop does no harm.
+        if self.view.mirror.status.is_some() || !self.view.follows() {
             intents.push(Intent::Send(Up::Stop {
                 session: self.view.session.clone(),
             }));
-        } else {
-            self.tell("ctrl+c again leaves; the session goes on".into());
-            self.quit_armed = true;
         }
     }
 

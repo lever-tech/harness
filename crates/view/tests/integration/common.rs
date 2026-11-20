@@ -1,4 +1,5 @@
 //! Records written by hand, shared by the page and its line snapshots.
+use lh_core::status::{Phase, Status};
 use lh_session::{
     protocol::{Event, Glance, Mirror},
     record::Record,
@@ -36,6 +37,14 @@ pub fn result(call: &str) -> Value {
     }))
 }
 
+/// Record what policy decided about one call, and the person's answer when
+/// they gave one: `allow`, `ask`, or `deny`, and `allow_once` for an ask.
+pub fn ruled(call: &str, decision: &str, approval: Option<&str>) -> Value {
+    json!({
+        "type": "policy", "tool_call_id": call, "decision": decision, "approval": approval,
+    })
+}
+
 /// Record an assistant answer.
 pub fn answer(text: &str) -> Value {
     message(json!({"role": "assistant", "content": text}))
@@ -58,6 +67,20 @@ pub fn queued(id: u64) -> Value {
         "type": "input", "id": id, "client": "00000000000000aa", "key": id,
         "text": "wait", "at_ms": 1,
     })
+}
+
+/// What the owner reports while a tool runs: a phase, and no call named.
+pub fn working() -> Status {
+    Status {
+        run: 1,
+        phase: Phase::Tool,
+        phase_elapsed_ms: 0,
+        turn_started_unix_ms: 0,
+        turn_elapsed_ms: 0,
+        attempt: 1,
+        retry: None,
+        call: None,
+    }
 }
 
 /// Fold handwritten records into a subscribed mirror.

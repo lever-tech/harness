@@ -2,6 +2,7 @@
 use super::{App, Intent};
 use crate::{
     command::{Action, Focus, Way},
+    menu::Hit as MenuHit,
     outline::Hit,
 };
 use lh_front::keys::MouseKind;
@@ -27,8 +28,17 @@ impl App {
         if let Some(stage) = self.menus.last_mut() {
             if let Some(way) = way {
                 stage.menu.step(way);
-            } else if stage.menu.hit(row) {
-                self.act(Action::Choose, intents);
+
+                return;
+            }
+            match stage.menu.hit(row, column, usize::from(self.width)) {
+                // The chevron closes or opens what it stands before: the
+                // list stays, the row chosen with it.
+                Some(MenuHit::Fold) => {
+                    stage.menu.fold();
+                }
+                Some(MenuHit::Item) => self.choose(intents),
+                None => {}
             }
             return;
         }
@@ -37,7 +47,7 @@ impl App {
         // that shows only a part of itself in the draft, anywhere else in
         // the history.
         if let Some(way) = way {
-            let over = row > self.border && self.focus() != Focus::Question;
+            let over = row >= self.editor_top && self.focus() != Focus::Question;
 
             if !over || !self.view.composer.wheel(way == Way::On, 3) {
                 self.scroll(3, way);
@@ -45,14 +55,15 @@ impl App {
             return;
         }
         let history = row
-            .checked_sub(self.start_rows)
+            .checked_sub(self.top_rows)
             .filter(|row| *row < self.view.rows);
 
         if let Some(row) = history {
             match self.view.outline.hit(column, row) {
                 Some(Hit::Fold(key)) => {
-                    self.view.outline.toggle(key);
-                    self.lay();
+                    self.view.outline.go(key);
+                    self.view.base = Focus::History;
+                    self.fold(None);
                 }
                 Some(Hit::Block { key, .. }) => {
                     self.view.outline.go(key);
@@ -60,9 +71,9 @@ impl App {
                 }
                 None => {}
             }
-        } else if row > self.border {
+        } else if row >= self.editor_top {
             self.view.base = Focus::Composer;
-        } else if row == self.border && column < self.badge {
+        } else if row + 1 == self.editor_top && column < self.badge {
             // The parent's name goes to the parent; the rest lists them all.
             match self.parent_at(column) {
                 Some(parent) => self.show(&parent),

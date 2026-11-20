@@ -7,9 +7,9 @@ fn running(app: &mut App) {
     app.handle(status, 0);
 }
 
-/// Clearing is an editor action even while the session runs.
+/// The draft is the person's: a stop leaves it where it was.
 #[test]
-fn ctrl_c_clears_the_draft_without_stopping_and_up_recalls_it() {
+fn ctrl_c_stops_the_turn_and_keeps_the_draft() {
     for active in [false, true] {
         let mut app = following();
         if active {
@@ -17,12 +17,17 @@ fn ctrl_c_clears_the_draft_without_stopping_and_up_recalls_it() {
         }
         kind(&mut app, "keep this draft");
 
-        assert!(press(&mut app, control('c')).is_empty());
-        assert!(!text(&mut app).contains("keep this draft"));
-        assert!(!text(&mut app).contains("ctrl+c again leaves"));
+        let stop = [Intent::Send(Up::Stop {
+            session: "root".into(),
+        })];
 
-        assert!(press(&mut app, Key::new(Code::Up)).is_empty());
+        if active {
+            assert_eq!(press(&mut app, control('c')), stop);
+        } else {
+            assert!(press(&mut app, control('c')).is_empty());
+        }
         assert!(text(&mut app).contains("keep this draft"));
+
         assert_eq!(
             enter(&mut app),
             [Intent::Send(Up::Prompt {
@@ -35,7 +40,7 @@ fn ctrl_c_clears_the_draft_without_stopping_and_up_recalls_it() {
     }
 }
 
-/// An empty draft cancels work, never arms an idle exit.
+/// An empty draft cancels work, and asks nothing of the person.
 #[test]
 fn ctrl_c_with_an_empty_draft_stops_the_running_turn_each_time() {
     let mut app = following();
@@ -46,7 +51,7 @@ fn ctrl_c_with_an_empty_draft_stops_the_running_turn_each_time() {
 
     assert_eq!(press(&mut app, control('c')), stop);
     assert_eq!(press(&mut app, control('c')), stop);
-    assert!(!text(&mut app).contains("ctrl+c again leaves"));
+    assert!(!text(&mut app).contains("leaves"));
 }
 
 /// A client that has just attached does not know yet whether a turn runs.
@@ -61,7 +66,6 @@ fn ctrl_c_before_the_session_is_followed_stops_whatever_runs() {
             session: "root".into()
         })]
     );
-    assert!(!text(&mut app).contains("ctrl+c again leaves"));
 }
 
 /// History never clears the draft left below it.
@@ -82,18 +86,22 @@ fn ctrl_c_in_history_stops_work_without_touching_the_draft() {
     assert_eq!(app.focus(), Focus::History);
 }
 
-/// Owner updates and resizes are not intervening keys.
+/// With nothing to stop, Ctrl+C neither leaves nor says that it would: the
+/// way out has keys of its own.
 #[test]
-fn two_consecutive_idle_ctrl_c_keys_leave_from_draft_or_history() {
+fn an_idle_ctrl_c_neither_leaves_nor_warns() {
     for history in [false, true] {
         let mut app = following();
+        kind(&mut app, "not cleared");
         if history {
-            kind(&mut app, "not cleared in history");
             press(&mut app, Key::new(Code::Esc));
         }
 
         assert!(press(&mut app, control('c')).is_empty());
-        assert!(text(&mut app).contains("ctrl+c again leaves; the session goes on"));
+        assert!(!text(&mut app).contains("leaves"));
+
+        // Another session's news and a resize are no intervening key, and
+        // twice in a row is no way out either.
         app.handle(
             Occurrence::Resize {
                 width: 60,
@@ -102,43 +110,44 @@ fn two_consecutive_idle_ctrl_c_keys_leave_from_draft_or_history() {
             100,
         );
         app.handle(event(Event::Status(None)), 200);
-        assert_eq!(press(&mut app, control('c')), [Intent::Quit]);
+        assert!(press(&mut app, control('c')).is_empty());
+        assert!(!text(&mut app).contains("leaves"));
+
+        // The draft is still there; leaving is a key of its own.
+        assert!(text(&mut app).contains("not cleared"));
+        if history {
+            assert_eq!(press(&mut app, char('q')), [Intent::Quit]);
+        }
+        assert_eq!(press(&mut app, control('q')), [Intent::Quit]);
     }
 }
 
-/// An intervening key, including a chord prefix, forgets the first stop.
+/// Ctrl+U is the draft's alone: it empties it and stops nothing, a turn
+/// running or not. Ctrl+C is still what stops one.
 #[test]
-fn any_other_key_makes_the_next_idle_ctrl_c_ask_again() {
-    let mut app = following();
-    press(&mut app, Key::new(Code::Esc));
-    assert!(press(&mut app, control('c')).is_empty());
+fn ctrl_u_empties_the_draft_and_stops_nothing() {
+    for active in [false, true] {
+        let mut app = following();
+        if active {
+            running(&mut app);
+        }
+        kind(&mut app, "an unsent line");
+        press(&mut app, control('j'));
+        kind(&mut app, "and a second");
 
-    assert!(press(&mut app, char('g')).is_empty());
-    assert!(!text(&mut app).contains("ctrl+c again leaves"));
-    assert!(press(&mut app, control('c')).is_empty());
-    assert!(text(&mut app).contains("ctrl+c again leaves; the session goes on"));
-    assert_eq!(press(&mut app, control('c')), [Intent::Quit]);
-}
+        assert!(press(&mut app, control('u')).is_empty());
+        let cleared = text(&mut app);
+        assert!(!cleared.contains("an unsent line"), "{cleared}");
+        assert!(!cleared.contains("and a second"), "{cleared}");
 
-/// The second key leaves only while the screen still says that it will.
-#[test]
-fn a_ctrl_c_after_the_notice_is_gone_asks_again() {
-    let mut app = following();
-    assert!(asked(app.handle(Occurrence::Key(control('c')), 0)).is_empty());
-
-    assert!(asked(app.handle(Occurrence::Key(control('c')), 6_000)).is_empty());
-    assert!(text(&mut app).contains("ctrl+c again leaves; the session goes on"));
-
-    app.handle(
-        Occurrence::Down(Down::Failed {
-            tag: 99,
-            error: "cannot do that".into(),
-        }),
-        6_100,
-    );
-    assert!(asked(app.handle(Occurrence::Key(control('c')), 6_200)).is_empty());
-    assert_eq!(
-        app.handle(Occurrence::Key(control('c')), 6_300),
-        [Intent::Quit]
-    );
+        // The turn is where it was: only Ctrl+C is what stops it.
+        let stop = [Intent::Send(Up::Stop {
+            session: "root".into(),
+        })];
+        if active {
+            assert_eq!(press(&mut app, control('c')), stop);
+        } else {
+            assert!(press(&mut app, control('c')).is_empty());
+        }
+    }
 }

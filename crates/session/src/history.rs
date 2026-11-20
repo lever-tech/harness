@@ -152,6 +152,8 @@ pub struct Turn {
     pub started_ms: u64,
     /// What its requests counted so far.
     pub usage: UsageTotal,
+    /// First output from the first reply attempt with an observed stream.
+    pub first_output_ms: Option<u64>,
     pub end: End,
 }
 
@@ -217,6 +219,8 @@ pub struct History {
     whole: bool,
     /// The last node is a turn that has not ended.
     open: bool,
+    /// The last completion this window could attach to its turn.
+    last_done: Option<(Seq, Id)>,
     /// Tokens of the context as the last request measured it.
     measured: Option<u64>,
     /// An edit no request has measured yet.
@@ -235,6 +239,7 @@ impl History {
             nodes: Vec::new(),
             whole: first == 0,
             open: false,
+            last_done: None,
             measured: None,
             unmeasured: None,
             last_attempt: None,
@@ -264,6 +269,11 @@ impl History {
         &self.nodes
     }
 
+    /// The latest `done` record with a turn in the fold, and that turn's id.
+    pub fn last_done(&self) -> Option<(Seq, Id)> {
+        self.last_done
+    }
+
     /// Whether the tree shows everything the window holds. If not, records
     /// before `first` are needed to show the window's first turn.
     pub fn whole(&self) -> bool {
@@ -290,6 +300,7 @@ impl History {
                     number: *turn,
                     started_ms: *at_ms,
                     usage: UsageTotal::default(),
+                    first_output_ms: None,
                     end: End::Open,
                 })),
                 children: Vec::new(),
@@ -324,6 +335,7 @@ impl History {
 
                 if let Some((turn, _)) = self.turn() {
                     turn.end = End::Done(done.clone());
+                    self.last_done = self.nodes.last().map(|node| (seq, node.id));
                 }
                 self.open = false;
             }
@@ -441,6 +453,9 @@ impl History {
     fn attempt(&mut self, seq: Seq, record: &Arc<Record>, attempt: &Attempt) {
         if let Some((turn, _)) = self.turn() {
             turn.usage.count(attempt);
+            if !attempt.summary && turn.first_output_ms.is_none() {
+                turn.first_output_ms = attempt.output_ms.map(|[first, _]| first);
+            }
         }
 
         self.flush_unreplied();
