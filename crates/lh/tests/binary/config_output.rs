@@ -58,7 +58,7 @@ fn check_prints_separate_ordinary_errors_then_summary() {
 }
 
 const DEFAULTS: &str = r#"compact_reserve: 32000  # default
-compaction: {"keep_user_tokens":0,"mask_outputs":false,"summary_model":null,"tail_tokens":20000}  # default
+compaction: {"keep_user_tokens":0,"mask_outputs":false,"summary_model":null,"tail_tokens":8000}  # default
 command_output_bytes: 32768  # default
 command_timeout_s: 60  # default
 max_running_agents: 32  # default

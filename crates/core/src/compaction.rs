@@ -34,7 +34,7 @@ pub struct Policy {
 impl Default for Policy {
     fn default() -> Self {
         Self {
-            tail_tokens: 20_000,
+            tail_tokens: 8_000,
             keep_user_tokens: 0,
             mask_outputs: false,
             summary_model: None,
@@ -308,7 +308,7 @@ mod tests {
     fn policy_roundtrip_defaults_and_limits() {
         let policy: Policy = serde_json::from_str("{}").unwrap();
         assert_eq!(policy, Policy::default());
-        assert_eq!(policy.tail_tokens, 20_000);
+        assert_eq!(policy.tail_tokens, 8_000);
         assert!(!policy.mask_outputs);
         assert_eq!(policy.keep_user_tokens, 0);
         assert!(
