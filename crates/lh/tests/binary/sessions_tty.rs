@@ -76,7 +76,7 @@ fn next_opens_the_session_that_asks() {
     assert_eq!(tty.session(&owner.state), asking);
     tty.shown(ANSWERS);
     tty.send(b"\x1b");
-    tty.shown("alt+] answer");
+    tty.shown("approval deferred");
     tty.quit();
     drop(connection);
     owner.stop(libc::SIGTERM);

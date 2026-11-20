@@ -2,7 +2,7 @@
 use lh_front::{Line, line::Style, width::columns};
 use lh_view::{
     composer::Composer,
-    composer_paint::{Painted, paint},
+    composer_paint::{Painted, bottom, paint},
 };
 
 /// Preserve all row boundaries when comparing a painted frame.
@@ -60,6 +60,31 @@ fn badge_priority_and_clusters() {
     // A badge cut down to no letter gives its place to the rule.
     let frame = paint(&editor.lay(1, 1), 1, 1, &left, &Line::default());
     assert_eq!(frame.lines[0].text(), "─");
+}
+
+/// The draft's place at the bottom of a screen: what it needs, up to a
+/// third of the rows there are, and always under its border.
+#[test]
+fn the_bottom_takes_a_third_of_the_screen_at_most() {
+    let empty = Line::default();
+    let mut editor = Composer::new();
+
+    // An empty draft is one row under its border.
+    let frame = bottom(&mut editor, 20, 9, &empty, &empty);
+    assert_eq!(words(&frame), ["────────────────────", ""]);
+    assert_eq!(frame.cursor, Some((1, 0)));
+
+    // What it needs, while that is under a third of nine rows.
+    editor.set("one\ntwo".into()).unwrap();
+    let frame = bottom(&mut editor, 20, 9, &empty, &empty);
+    assert_eq!(words(&frame), ["────────────────────", "one", "two"]);
+
+    // A third of six rows is two: the rest of the draft scrolls, and the
+    // caret comes with it.
+    editor.set("one\ntwo\nthree\nfour\nfive".into()).unwrap();
+    let frame = bottom(&mut editor, 20, 6, &empty, &empty);
+    assert_eq!(words(&frame), ["────────────────────", "four", "five"]);
+    assert_eq!(frame.cursor, Some((2, 4)));
 }
 
 /// Empty badges are a plain border; zero rows or zero columns have no drawable caret.

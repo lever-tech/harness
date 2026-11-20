@@ -2,11 +2,14 @@
 //!
 //! The palette, a command's argument, the points a rewind can go back to
 //! and a confirmation are all this one thing, and differ only in what they
-//! list. It takes the whole screen for one choice and is gone. It does not
-//! know what its items mean: whoever opens it says what to list, and acts
-//! on the one chosen. With nothing to list, what was typed is the choice.
-use crate::{command::Way, composer::Composer, composer_paint};
+//! list. It takes the whole screen for one choice: the results above and
+//! the query where the draft was. A tree can fold under its chevrons, and
+//! the arrows go out of a row's branch or in under what it holds; a query
+//! searches the whole tree and lists its matches directly, where the arrows
+//! stay the query's own.
+use crate::{command::Way, composer::Composer, composer_paint, outline::Glyph};
 use lh_front::{Line, keys::Key, line::Style, width::columns};
+use std::collections::BTreeSet;
 
 /// The widest a column of names is, so that what stands after it lines up:
 /// this, or a third of a narrower screen.
@@ -23,10 +26,20 @@ pub struct Item<T> {
     pub about: String,
     /// What stands at the right edge: a command's keys.
     pub aside: String,
+    /// How far beneath its root it stands, in a list that is a tree: 0 in
+    /// every other list.
+    pub depth: usize,
     pub value: T,
 }
 
 impl<T> Item<T> {
+    /// The item standing `depth` rows beneath its root: what comes right
+    /// after it, deeper than it, stands beneath it.
+    pub fn at(mut self, depth: usize) -> Self {
+        self.depth = depth;
+        self
+    }
+
     /// Its three texts as one, whatever their case.
     fn text(&self) -> String {
         format!("{} {} {}", self.name, self.about, self.aside).to_lowercase()
@@ -40,20 +53,34 @@ impl<T> Item<T> {
     }
 }
 
+/// What a click on the list lands on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hit {
+    /// The chevron of an item that has children: it closes or opens.
+    Fold,
+    /// The item's own row: it is the choice.
+    Item,
+}
+
 pub struct Menu<T> {
     title: String,
     query: Composer,
     items: Vec<Item<T>>,
-    /// The items the query leaves, in the order shown.
+    /// The items the query leaves, in the order shown, with what stands
+    /// beneath a closed one left out while the list shows the tree.
     left: Vec<usize>,
     /// The chosen one's place in `left`.
     at: usize,
     /// The first of `left` on screen.
     top: usize,
-    /// The first item row of the last screen.
-    first: usize,
-    /// The number of item rows on the last screen.
+    /// The number of item rows on the last screen, from row 0.
     shown: usize,
+    /// Those closed by the person, by their place in `items`.
+    folded: BTreeSet<usize>,
+    /// What stands under the list of a surface that has something to say
+    /// besides it: a question that waits on the person. It takes a row, and
+    /// nothing else: the query and the list stay the person's.
+    indicator: Option<Line>,
 }
 
 impl<T> Menu<T> {
@@ -65,8 +92,9 @@ impl<T> Menu<T> {
             left: Vec::new(),
             at: 0,
             top: 0,
-            first: 0,
             shown: 0,
+            folded: BTreeSet::new(),
+            indicator: None,
         };
 
         menu.filter();
@@ -82,14 +110,28 @@ impl<T> Menu<T> {
         self
     }
 
-    /// The menu with nothing typed: all of it is listed again, the cursor
-    /// on the item it was on.
+    /// The menu with nothing typed: all of it is listed again, as it was
+    /// closed before, the cursor on the item it was on.
     pub fn clear(&mut self) {
         let was = self.left.get(self.at).copied();
         let _ = self.query.set(String::new());
 
         self.filter();
         self.at = (self.left.iter().position(|item| Some(*item) == was)).unwrap_or(0);
+    }
+
+    /// Empty the query as one undo step, from any caret, and list what
+    /// that leaves: all of it, from the first.
+    pub fn clear_query(&mut self) {
+        self.query.clear();
+
+        self.filter();
+    }
+
+    /// What the surface says besides the list, over the query and under
+    /// whatever the person should read now.
+    pub fn indicate(&mut self, line: Option<Line>) {
+        self.indicator = line;
     }
 
     pub fn title(&self) -> &str {
@@ -131,12 +173,23 @@ impl<T> Menu<T> {
 
     /// Lists `items` instead, under the query as it is typed. The cursor
     /// stays on the item that is the `same` as the one it was on, if that
-    /// is still listed.
+    /// is still listed, and what was closed stays closed where it is still
+    /// a parent.
     pub fn relist(&mut self, items: Vec<Item<T>>, same: impl Fn(&T, &T) -> bool) {
         let old = std::mem::replace(&mut self.items, items);
         let was = self.left.get(self.at).map(|item| &old[*item].value);
         let (at, top) = (self.at, self.top);
 
+        let folded: BTreeSet<usize> = (self.folded.iter())
+            .filter_map(|index| {
+                let closed = &old.get(*index)?.value;
+                let at = (self.items.iter()).position(|item| same(&item.value, closed))?;
+
+                self.has_children(at).then_some(at)
+            })
+            .collect();
+
+        self.folded = folded;
         self.filter();
 
         let now = was.and_then(|was| {
@@ -147,29 +200,98 @@ impl<T> Menu<T> {
         self.top = top;
     }
 
-    /// Moves the cursor by one, and stops at either end.
-    pub fn step(&mut self, way: Way) {
-        self.at = match way {
-            Way::Back => self.at.saturating_sub(1),
-            Way::On => (self.at + 1).min(self.left.len().saturating_sub(1)),
-        };
-    }
-
-    /// Selects an item on a row of the last screen, ignoring query and empty rows.
-    pub fn hit(&mut self, row: usize) -> bool {
-        let Some(offset) = row
-            .checked_sub(self.first)
-            .filter(|offset| *offset < self.shown)
-        else {
+    /// Opens or closes what the cursor is on, where it has something
+    /// beneath it: what stands there shows or not. Says whether it did.
+    /// Nothing else moves: the list stays, the row chosen with it.
+    pub fn fold(&mut self) -> bool {
+        let Some(index) = self.left.get(self.at).copied() else {
             return false;
         };
-        let at = self.top + offset;
-        if at >= self.left.len() {
+        if !self.whole() || !self.has_children(index) {
             return false;
         }
 
-        self.at = at;
+        self.toggle(index);
         true
+    }
+
+    /// Left or right in a list that is a tree: out of the row's branch, or
+    /// in under the row. Says whether the tree took the key: a list that is
+    /// flat, and one a query has narrowed, leaves the key to the caret.
+    ///
+    /// Out of a branch open over what it holds closes it; out of a closed
+    /// branch, or of a row with nothing beneath it, goes to the branch the
+    /// row stands under. In under a closed branch opens it; in under an
+    /// open one goes to its first row; and in at a row with nothing beneath
+    /// it goes on to the row after everything its branch holds. Either way
+    /// the row a branch closes keeps the cursor, as a chevron's does.
+    pub fn browse(&mut self, way: Way) -> bool {
+        if !self.tree() {
+            return false;
+        }
+        let Some(index) = self.left.get(self.at).copied() else {
+            return false;
+        };
+
+        let branch = self.has_children(index);
+        let closed = branch && self.folded.contains(&index);
+        let to = match way {
+            Way::Back if branch && !closed => {
+                self.toggle(index);
+                return true;
+            }
+            Way::On if closed => {
+                self.toggle(index);
+                return true;
+            }
+            Way::On if branch => self.child(self.at),
+            Way::Back => self.parent(self.at),
+            // The branch a row with nothing beneath it stands in, whose
+            // subtree is what the key goes past.
+            Way::On => self.past(self.parent(self.at).unwrap_or(self.at)),
+        };
+
+        if let Some(place) = to {
+            self.at = place;
+        }
+        true
+    }
+
+    /// Moves the cursor by one, and stops at either end.
+    pub fn step(&mut self, way: Way) {
+        self.advance(way, 1);
+    }
+
+    /// Moves by as many results as the last page showed.
+    pub fn page(&mut self, way: Way) {
+        self.advance(way, self.shown.max(1));
+    }
+
+    fn advance(&mut self, way: Way, rows: usize) {
+        self.at = match way {
+            Way::Back => self.at.saturating_sub(rows),
+            Way::On => self
+                .at
+                .saturating_add(rows)
+                .min(self.left.len().saturating_sub(1)),
+        };
+    }
+
+    /// Moves the cursor to a painted item. Query, notice and blank rows
+    /// are not choices; only a painted chevron can fold an item.
+    pub fn hit(&mut self, row: usize, column: usize, width: usize) -> Option<Hit> {
+        if row >= self.shown {
+            return None;
+        }
+        let at = self.top + row;
+        let index = *self.left.get(at)?;
+        self.at = at;
+
+        let gutter = self.gutter(index, width, self.tree());
+        let on_chevron =
+            gutter >= 2 && self.has_children(index) && (gutter - 2..gutter).contains(&column);
+
+        Some(if on_chevron { Hit::Fold } else { Hit::Item })
     }
 
     /// Makes the query the chosen item's name.
@@ -182,6 +304,89 @@ impl<T> Menu<T> {
         if self.query.set(name).is_ok() {
             self.filter();
         }
+    }
+
+    /// Whether the list shows the tree: nothing is typed, so everything is
+    /// listed and what has children is closed or opened in place.
+    fn whole(&self) -> bool {
+        self.query.text().trim().is_empty()
+    }
+
+    /// Whether the list is a tree at all: nothing is typed, and something
+    /// stands beneath a root. Only then do the arrows move about the tree,
+    /// and only then has a row a chevron.
+    fn tree(&self) -> bool {
+        self.whole() && (self.items.iter()).any(|item| item.depth > 0)
+    }
+
+    /// The place of the row the one at `at` stands under: the nearest
+    /// before it that stands less deep.
+    fn parent(&self, at: usize) -> Option<usize> {
+        let depth = self.items[self.left[at]].depth;
+
+        (self.left[..at].iter()).rposition(|index| self.items[*index].depth < depth)
+    }
+
+    /// The place of the first row under the branch at `at`, while it is
+    /// open over them.
+    fn child(&self, at: usize) -> Option<usize> {
+        let next = at + 1;
+        let depth = self.items[self.left[at]].depth;
+        let beneath = (self.left.get(next)).is_some_and(|index| self.items[*index].depth > depth);
+
+        beneath.then_some(next)
+    }
+
+    /// The place of the row after everything the branch at `at` holds.
+    fn past(&self, at: usize) -> Option<usize> {
+        let depth = self.items[self.left[at]].depth;
+        let after = at + 1..self.left.len();
+
+        after
+            .into_iter()
+            .find(|place| self.items[self.left[*place]].depth <= depth)
+    }
+
+    /// Closes the branch at `index` over what it holds, or opens it. The
+    /// list stays, the row chosen with it.
+    fn toggle(&mut self, index: usize) {
+        if !self.folded.remove(&index) {
+            self.folded.insert(index);
+        }
+        let top = self.top;
+
+        self.filter();
+        self.at = (self.left.iter().position(|item| *item == index)).unwrap_or(0);
+        self.top = top.min(self.at);
+    }
+
+    /// Whether the item at `index` has children: the item right after it
+    /// stands deeper than it does.
+    fn has_children(&self, index: usize) -> bool {
+        let depth = self.items[index].depth;
+
+        (self.items.get(index + 1)).is_some_and(|next| next.depth > depth)
+    }
+
+    fn gutter(&self, index: usize, width: usize, tree: bool) -> usize {
+        if !tree || width < 3 {
+            return 0;
+        }
+
+        (self.items[index].depth.saturating_add(1).saturating_mul(2)).min(width - 1)
+    }
+
+    fn mark(&self, index: usize, gutter: usize) -> String {
+        if gutter == 0 {
+            return String::new();
+        }
+        let glyph = match self.has_children(index) {
+            false => Glyph::Blank,
+            true if self.folded.contains(&index) => Glyph::Closed,
+            true => Glyph::Open,
+        };
+
+        format!("{}{}", " ".repeat(gutter - 2), glyph.mark())
     }
 
     /// An item is left when it holds every word typed, whatever the case.
@@ -205,28 +410,72 @@ impl<T> Menu<T> {
         }
 
         begins.extend(holds);
-        self.left = begins;
+        self.left = self.shown(begins);
         self.at = 0;
         self.top = 0;
+        self.shown = 0;
     }
 
-    /// The whole screen: the title on a border, the query under it, then
-    /// the list. With them, where the caret is: row and column, from 0.
-    pub fn screen(&mut self, width: u16, height: u16) -> (Vec<Line>, Option<(u16, u16)>) {
-        let most = (height / 3).max(1);
-        let laid = self.query.lay(width, most);
-        let rows = u16::try_from(laid.total_rows)
-            .unwrap_or(most)
-            .clamp(1, most);
+    /// `listed` with what stands beneath a closed item left out, while the
+    /// list shows the tree. A query that is typed leaves all of it.
+    fn shown(&self, listed: Vec<usize>) -> Vec<usize> {
+        if !self.whole() {
+            return listed;
+        }
 
-        let mut title = Line::new(Style::Chrome, "─ ");
-        title
+        let mut shown = Vec::with_capacity(listed.len());
+        // How deep the closed item is whose children are being left out.
+        let mut closed: Option<usize> = None;
+
+        for index in listed {
+            let depth = self.items[index].depth;
+
+            if let Some(above) = closed {
+                if depth > above {
+                    continue;
+                }
+                closed = None;
+            }
+            if self.folded.contains(&index) && self.has_children(index) {
+                closed = Some(depth);
+            }
+            shown.push(index);
+        }
+
+        shown
+    }
+
+    /// The whole screen: what the query leaves at the top of it, then the
+    /// notice, the border of the query and the query. With them, where the
+    /// caret is: row and column, from 0. Too few rows for the border and the
+    /// query both, the border is what gives way: the person types into the
+    /// query, and it stays in sight.
+    pub fn screen(
+        &mut self,
+        width: u16,
+        height: u16,
+        notice: Option<Line>,
+    ) -> (Vec<Line>, Option<(u16, u16)>) {
+        let mut badge = Line::new(Style::Chrome, "─ ");
+        badge
             .spans
             .extend(Line::new(Style::Muted, &format!("{} ", self.title)).spans);
-        let typed = composer_paint::paint(&laid, width, rows, &title, &Line::default());
+        let aside = Line::default();
+        let typed = composer_paint::bottom(&mut self.query, width, height, &badge, &aside);
 
         let (width, height) = (usize::from(width), usize::from(height));
-        let room = height.saturating_sub(typed.lines.len());
+
+        let start = height - typed.lines.len();
+
+        // What the person should read comes first, then what the surface
+        // says besides the list: each takes a row where there is one, and
+        // neither is a row of the list.
+        let mut room = start;
+        let notice = notice.filter(|_| room > 0);
+        room = room.saturating_sub(usize::from(notice.is_some()));
+
+        let indicator = self.indicator.clone().filter(|_| room > 0);
+        room = room.saturating_sub(usize::from(indicator.is_some()));
 
         // The cursor stays in sight.
         self.top = self.top.min(self.at);
@@ -234,42 +483,62 @@ impl<T> Menu<T> {
             self.top = self.at + 1 - room;
         }
 
-        let names = self.left.iter().map(|item| &self.items[*item]);
-        let names = names
-            .filter(|item| !item.about.is_empty())
-            .map(|item| columns(&item.name))
+        // The column what an item is begins in, after its name and what
+        // stands before it.
+        let tree = self.tree();
+        let names = self
+            .left
+            .iter()
+            .copied()
+            .filter(|index| !self.items[*index].about.is_empty())
+            .map(|index| self.gutter(index, width, tree) + columns(&self.items[index].name))
             .max();
         let names = names.unwrap_or(0).min(NAMES).min(width / 3);
 
-        self.first = typed.lines.len().min(height);
         self.shown = self.left.len().saturating_sub(self.top).min(room);
 
-        let mut lines = typed.lines;
+        let mut lines = Vec::with_capacity(height);
         let shown = self.left.iter().enumerate().skip(self.top).take(room);
-        lines.extend(shown.map(|(at, item)| row(&self.items[*item], at == self.at, names, width)));
-        lines.resize_with(height, Line::default);
-        lines.truncate(height);
+        lines.extend(shown.map(|(at, index)| {
+            let item = &self.items[*index];
+            let gutter = self.gutter(*index, width, tree);
 
-        (lines, typed.cursor)
+            row(
+                item,
+                &self.mark(*index, gutter),
+                at == self.at,
+                names,
+                width,
+            )
+        }));
+        lines.resize_with(room, Line::default);
+        lines.extend(indicator);
+        lines.extend(notice);
+        lines.extend(typed.lines);
+
+        let start = u16::try_from(start).unwrap_or(u16::MAX);
+        let cursor = typed.cursor.map(|(row, column)| (start + row, column));
+
+        (lines, cursor)
     }
 }
 
-/// One item on one line: its name, what it is, and at the right edge its
-/// aside. What it is may be long: it is cut to leave the aside its place
-/// while enough of it stays, and on a line too narrow for that the aside
-/// gives way.
-fn row<T>(item: &Item<T>, chosen: bool, names: usize, width: usize) -> Line {
+/// The name, what it is, and at the right edge its aside. The aside
+/// gives way if too little of the description would remain. The chosen
+/// item's selection spans the whole width, just like a history row.
+fn row<T>(item: &Item<T>, mark: &str, chosen: bool, names: usize, width: usize) -> Line {
     let style = |style| if chosen { Style::Selection } else { style };
 
     // A name is one line, whatever it was taken from.
     let name = item.name.lines().next().unwrap_or_default();
-    let mut line = Line::new(style(Style::Text), name);
+    let mut line = Line::new(style(Style::Muted), mark).on(chosen.then_some(Style::Selection));
+    line.spans.extend(Line::new(style(Style::Text), name).spans);
 
     // The column the about begins in.
     let mut begins = columns(&line.text());
 
     if !item.about.is_empty() {
-        let gap = names.saturating_sub(columns(name)) + 2;
+        let gap = names.saturating_sub(begins) + 2;
         let about = format!("{}{}", " ".repeat(gap), item.about);
 
         begins += gap;
@@ -298,6 +567,9 @@ fn row<T>(item: &Item<T>, chosen: bool, names: usize, width: usize) -> Line {
 
 /// The line in `width` columns: what does not fit ends in a mark of `style`.
 fn cut(line: Line, width: usize, style: Style) -> Line {
+    if width == 0 {
+        return line.clip(0);
+    }
     if columns(&line.text()) <= width {
         return line;
     }

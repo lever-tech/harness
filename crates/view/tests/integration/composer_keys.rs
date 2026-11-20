@@ -66,7 +66,6 @@ fn deletion_keys() {
 fn kills_and_yank() {
     for (before, key, after) in [
         ("one two.three  |", "ctrl+w", "one |"),
-        ("one\ntw|o\nthree", "ctrl+u", "one\n|o\nthree"),
         ("one\ntw|o\nthree", "ctrl+k", "one\ntw|\nthree"),
         ("one two|", "alt+backspace", "one |"),
         ("one |two.three  next", "alt+d", "one |next"),
@@ -91,6 +90,40 @@ fn kills_and_yank() {
     press(&mut backward, "ctrl+w");
     press(&mut backward, "ctrl+y");
     assert_at(&mut backward, "one two three|");
+}
+
+/// Clearing empties the whole draft from any caret, and one undo brings it back whole.
+#[test]
+fn clearing_empties_the_draft_and_one_undo_brings_it_back() {
+    for marked in ["one\ntw|o\nthree", "|one", "one|"] {
+        let mut editor = at(marked);
+        let original = editor.text().to_owned();
+
+        editor.clear();
+        assert!(editor.is_empty());
+        assert_at(&mut editor, "|");
+
+        press(&mut editor, "ctrl+z");
+        assert_eq!(editor.text(), original);
+        assert_at(&mut editor, marked);
+
+        // A typed draft after a clear is the draft, not the cleared one.
+        editor.clear();
+        typing(&mut editor, "fresh");
+        assert_at(&mut editor, "fresh|");
+    }
+}
+
+/// What was cleared is nobody's to recall: only what was sent is.
+#[test]
+fn a_cleared_draft_is_not_recalled() {
+    let mut editor = Composer::new();
+    editor.remember("sent before".into());
+    typing(&mut editor, "unsent");
+    editor.clear();
+
+    press(&mut editor, "up");
+    assert_eq!(editor.text(), "sent before");
 }
 
 /// Marks, emoji modifiers, ZWJ families and regional pairs are never split by editing.

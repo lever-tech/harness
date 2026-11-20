@@ -1,0 +1,514 @@
+//! Reading the whole of a request that waits: the keys it keeps, the rows
+//! it takes, and what reading never does.
+use super::*;
+use lh_core::value::{Id, Kind as ValueKind, Load, Ref};
+
+/// An app following its session on a screen wide enough for a full line.
+fn wide() -> App {
+    let origin = origin();
+    let mut app = App::new("root".into(), ME.into(), origin, Env::default(), 100, 18).unwrap();
+
+    app.open();
+    app.handle(head(0), 0);
+    app
+}
+
+/// What the screen says at `now_ms`, on the clock it is given.
+fn shown(app: &mut App, now_ms: u64) -> String {
+    let lines: Vec<String> = app.screen(now_ms).lines.iter().map(Line::text).collect();
+
+    lines.join("\n")
+}
+
+/// The key that reads a request whole, as a person presses it.
+fn reading() -> Key {
+    Key::parse("alt+a").expect("a binding")
+}
+
+/// One input a call would be given, frozen as the question holds it.
+fn given(slot: &str, name: &str, bytes: u64) -> Load {
+    Load {
+        slot: slot.into(),
+        name: name.into(),
+        value: Ref {
+            id: Id::of(&[7; 32]),
+            kind: ValueKind::Bytes,
+            bytes,
+            media: Some("text/markdown".into()),
+            partial: false,
+            lines: Some(120),
+        },
+    }
+}
+
+/// The session is asked about the call `id`, which its record holds as the
+/// model wrote it, with `arguments` as they were written.
+fn ask_call(app: &mut App, id: &str, arguments: &str, why: &str, loads: Vec<Load>) {
+    let call = serde_json::json!({
+        "role": "assistant",
+        "tool_calls": [{
+            "id": id,
+            "type": "function",
+            "function": {"name": "shell", "arguments": arguments},
+        }],
+    });
+
+    app.handle(recorded(0, started(1)), 0);
+    app.handle(recorded(1, message(call)), 0);
+    app.handle(
+        event(Event::Live(Live::Asked {
+            call: id.into(),
+            why: why.into(),
+            loads,
+        })),
+        0,
+    );
+}
+
+/// Reading the whole request asks for nothing: the keys stay the question's,
+/// and only an answer is an answer.
+#[test]
+fn reading_the_whole_request_answers_nothing() {
+    let mut app = following();
+    let arguments = r#"{"command":"rm -rf build","store":"out"}"#;
+    ask_call(
+        &mut app,
+        "c1",
+        arguments,
+        "it writes outside the mount",
+        Vec::new(),
+    );
+    assert_eq!(app.focus(), Focus::Question);
+
+    // Nothing is asked of the owner by opening it, nor by closing it.
+    let read = press(&mut app, reading());
+    assert!(read.is_empty(), "{read:?}");
+    assert_eq!(app.focus(), Focus::Question);
+
+    // The call as it was recorded, its arguments as they were written, and
+    // why it is asked: all of it, in the rows the question had.
+    let screen = text(&mut app);
+    assert_eq!(
+        screen.matches("it writes outside the mount").count(),
+        1,
+        "{screen}"
+    );
+    assert!(screen.contains("tool · shell"), "{screen}");
+    assert!(screen.contains(r#""command":"rm -rf build""#), "{screen}");
+
+    // The keys are still the question's: a letter is its answer.
+    let answered = press(&mut app, char('y'));
+    assert!(
+        matches!(
+            answered.first(),
+            Some(Intent::Send(Up::Answer {
+                approval: Approval::AllowOnce,
+                ..
+            }))
+        ),
+        "{answered:?}"
+    );
+
+    // And it goes with the question it was reading.
+    assert!(!text(&mut app).contains("tool · shell"));
+}
+
+/// What a call would be given is frozen in the question, and shows whatever
+/// the record holds.
+#[test]
+fn what_a_request_would_be_given_is_read_with_it() {
+    let mut app = wide();
+    ask_call(
+        &mut app,
+        "c1",
+        r#"{"command":"ls"}"#,
+        "it lists a mount",
+        vec![given("stdin", "notes.md", 4096)],
+    );
+
+    assert!(press(&mut app, reading()).is_empty());
+
+    let screen = text(&mut app);
+    assert!(
+        screen.contains("given · stdin ← notes.md · 4096 bytes · text/markdown · 120 lines"),
+        "{screen}"
+    );
+}
+
+/// A call whose record is not here yet says so rather than nothing: what is
+/// not read is not what was asked.
+#[test]
+fn a_request_whose_record_is_not_here_yet_says_so() {
+    let mut app = following();
+    app.handle(
+        event(Event::Live(Live::Asked {
+            call: "c9".into(),
+            why: "the policy asks".into(),
+            loads: vec![given("stdin", "notes.md", 4096)],
+        })),
+        0,
+    );
+
+    assert!(press(&mut app, reading()).is_empty());
+
+    let screen = text(&mut app);
+    assert!(
+        screen.contains("the request is not in the session's records yet"),
+        "{screen}"
+    );
+    assert!(!screen.contains("tool · "), "{screen}");
+    assert!(screen.contains("given · stdin ← notes.md"), "{screen}");
+}
+
+/// The whole request is reachable: a page is the rows that show, and the
+/// marks say how much stands beyond them either way.
+#[test]
+fn a_long_request_and_what_it_would_be_given_are_read_a_page_at_a_time() {
+    let mut app = wide();
+    let fields: Vec<String> = (1..=40).map(|n| format!("  \"note{n}\": \"x\",")).collect();
+    let arguments = format!("{{\n{}\n  \"command\": \"ls\"\n}}", fields.join("\n"));
+
+    ask_call(
+        &mut app,
+        "c1",
+        &arguments,
+        "it runs a long one",
+        vec![given("stdin", "notes.md", 4096)],
+    );
+
+    assert!(press(&mut app, reading()).is_empty());
+
+    let first = text(&mut app);
+    assert!(first.contains("\"note1\":"), "{first}");
+    assert!(!first.contains("\"note40\":"), "{first}");
+    assert!(first.contains("… +"), "more stands beyond: {first}");
+
+    // A page at a time to the end of it: every row of the request is
+    // reachable, the last of its arguments too.
+    let mut reached = first.clone();
+    let mut last = first;
+    for _ in 0..12 {
+        press(&mut app, Key::new(Code::PageDown));
+
+        let screen = text(&mut app);
+        reached.push_str(&screen);
+        last = screen;
+    }
+
+    assert!(reached.contains("\"command\": \"ls\""), "the last of it");
+    assert!(
+        last.contains("given · stdin ← notes.md · 4096 bytes · text/markdown · 120 lines"),
+        "{last}"
+    );
+    assert!(last.contains("↑ "), "and how far in it is: {last}");
+}
+
+/// A menu takes the query and the list; a question that waits is said under
+/// them, with the key that reads it, and neither is taken from the person.
+#[test]
+fn a_menu_says_what_waits_without_taking_the_query_or_hiding_a_notice() {
+    let mut app = following();
+    ask_call(
+        &mut app,
+        "c1",
+        r#"{"command":"ls"}"#,
+        "it lists",
+        Vec::new(),
+    );
+
+    press(&mut app, control('p'));
+    let screen = text(&mut app);
+    assert!(screen.contains("approval waits · alt+a review"), "{screen}");
+
+    // What is typed is the query's: it narrows the list, and the question
+    // is still said under it.
+    assert!(text(&mut app).contains("sessions"), "{}", text(&mut app));
+
+    kind(&mut app, "zoom");
+    let screen = text(&mut app);
+    assert!(screen.contains("zoom"), "{screen}");
+    assert!(!screen.contains("sessions"), "{screen}");
+    assert!(screen.contains("approval waits"), "{screen}");
+
+    // What the person should read comes before it, and leaves on its own
+    // time while the question does not.
+    app.handle(
+        Occurrence::Down(Down::Failed {
+            tag: 99,
+            error: "not done: nope".into(),
+        }),
+        1_000,
+    );
+
+    let screen = shown(&mut app, 1_000);
+    assert!(screen.contains("not done: nope"), "{screen}");
+    assert!(screen.contains("approval waits"), "{screen}");
+
+    let screen = shown(&mut app, 7_000);
+    assert!(!screen.contains("not done: nope"), "{screen}");
+    assert!(screen.contains("approval waits"), "{screen}");
+
+    // The key is the menu's too, and it reads the request: no key reaches
+    // an answer from beyond the menu it was typed in.
+    let read = press(&mut app, reading());
+    assert_eq!(read, [Intent::DiscardInput], "{read:?}");
+    assert_eq!(app.focus(), Focus::Question);
+
+    let screen = text(&mut app);
+    assert!(screen.contains("tool · shell"), "{screen}");
+}
+
+/// The rows of a request being read are one screen's, and a menu opened over
+/// them covers them: what is read, and where in it, is there again when the
+/// menu closes, and no key of the menu answers anything.
+#[test]
+fn a_request_being_read_outlasts_a_menu_over_it() {
+    let mut app = wide();
+    let fields: Vec<String> = (1..=40).map(|n| format!("  \"note{n}\": \"x\",")).collect();
+    let arguments = format!("{{\n{}\n  \"command\": \"ls\"\n}}", fields.join("\n"));
+
+    ask_call(&mut app, "c1", &arguments, "it runs a long one", Vec::new());
+
+    assert!(press(&mut app, reading()).is_empty());
+    assert!(text(&mut app).contains(r#""note1":"#));
+    press(&mut app, Key::new(Code::PageDown));
+
+    let paged = text(&mut app);
+    assert!(paged.starts_with('↑'), "a page in, and it says so: {paged}");
+    assert!(paged.contains(r#""note9":"#), "{paged}");
+
+    // A menu takes the screen and nothing else: the question is not shown,
+    // and none of its keys is the menu's.
+    press(&mut app, control('p'));
+    assert_eq!(app.focus(), Focus::Menu);
+    assert!(!text(&mut app).contains("tool · shell"));
+
+    // What is typed narrows the list; the keys come back to the question
+    // with the reading where it was, and nothing typed in between counts.
+    kind(&mut app, "zzz");
+    assert_eq!(press(&mut app, Key::new(Code::Esc)), [Intent::DiscardInput]);
+    assert_eq!(app.focus(), Focus::Question);
+    assert_eq!(text(&mut app), paged);
+
+    // And put off, the reading ends with the keys it gives back.
+    press(&mut app, Key::new(Code::Esc));
+    assert_eq!(app.focus(), Focus::Composer);
+
+    let screen = text(&mut app);
+    assert!(!screen.contains("tool · shell"), "{screen}");
+    assert!(border(&mut app).contains("approval deferred"));
+}
+
+/// Reading it again, while it is read, starts it at its first rows, and
+/// answers nothing: reading is no consent however often it is asked for.
+#[test]
+fn reading_it_again_starts_the_whole_request_again() {
+    let mut app = wide();
+    let fields: Vec<String> = (1..=40).map(|n| format!("  \"note{n}\": \"x\",")).collect();
+    let arguments = format!("{{\n{}\n  \"command\": \"ls\"\n}}", fields.join("\n"));
+
+    ask_call(&mut app, "c1", &arguments, "it runs a long one", Vec::new());
+
+    assert!(press(&mut app, reading()).is_empty());
+    assert!(text(&mut app).contains(r#""note1":"#));
+    press(&mut app, Key::new(Code::PageDown));
+    assert!(!text(&mut app).contains(r#""note1":"#));
+
+    let again = press(&mut app, reading());
+    assert!(again.is_empty(), "{again:?}");
+    assert_eq!(app.focus(), Focus::Question);
+
+    let screen = text(&mut app);
+    assert!(screen.contains(r#""note1":"#), "{screen}");
+    assert!(
+        screen
+            .lines()
+            .next()
+            .is_some_and(|row| row.starts_with("tool · shell")),
+        "back at its first rows: {screen}"
+    );
+}
+
+/// The reading ends with what it reads: the question answered, another
+/// session shown, or the connection gone. Put off, it ends with the keys it
+/// gives back, as a question put off is come back to by reading it again.
+#[test]
+fn the_reading_ends_with_the_question_it_reads() {
+    // Answered: the call's rows are the history's again.
+    let mut app = following();
+    ask_call(
+        &mut app,
+        "c1",
+        r#"{"command":"ls"}"#,
+        "it lists",
+        Vec::new(),
+    );
+    assert!(press(&mut app, reading()).is_empty());
+    assert!(text(&mut app).contains("tool · shell"));
+
+    let answered = press(&mut app, char('y'));
+    assert!(
+        matches!(answered.first(), Some(Intent::Send(Up::Answer { .. }))),
+        "{answered:?}"
+    );
+    assert!(!text(&mut app).contains("tool · shell"));
+
+    // Another session: what is read is the session's it was opened in.
+    let mut app = following();
+    ask_call(
+        &mut app,
+        "c1",
+        r#"{"command":"ls"}"#,
+        "it lists",
+        Vec::new(),
+    );
+    assert!(press(&mut app, reading()).is_empty());
+    sessions::known(
+        &mut app,
+        vec![sessions::brief("root", 2), sessions::brief("other", 1)],
+        0,
+    );
+    sessions::choose(&mut app, "other");
+    assert_eq!(app.session(), "other");
+    assert!(!text(&mut app).contains("tool · shell"));
+
+    // Gone with the connection: what the owner held is not read from here.
+    let mut app = following();
+    ask_call(
+        &mut app,
+        "c1",
+        r#"{"command":"ls"}"#,
+        "it lists",
+        Vec::new(),
+    );
+    assert!(press(&mut app, reading()).is_empty());
+    app.handle(Occurrence::Lost(None), 0);
+
+    let screen = text(&mut app);
+    assert!(!screen.contains("tool · shell"), "{screen}");
+    assert!(screen.contains("the connection to lh is gone"), "{screen}");
+}
+
+/// A request being read stands over the question's rows, not over the end of
+/// the turn: what the person can still see there is seen, and no need of
+/// theirs goes unanswered.
+#[test]
+fn a_request_being_read_does_not_hide_the_end_of_the_turn() {
+    let mut app = wide();
+    app.handle(head(5), 0);
+
+    let loads: Vec<Load> = (1..=40)
+        .map(|n| given("stdin", &format!("note{n}.md"), 4096))
+        .collect();
+    app.handle(
+        event(Event::Live(Live::Asked {
+            call: "c1".into(),
+            why: "it reads a lot".into(),
+            loads,
+        })),
+        0,
+    );
+    assert!(press(&mut app, reading()).is_empty());
+    assert!(
+        text(&mut app).contains("the request is not in the session's records yet"),
+        "the request is being read"
+    );
+
+    let seen = |intents: Vec<Intent>| -> Vec<String> {
+        intents
+            .into_iter()
+            .filter_map(|intent| match intent {
+                Intent::Send(Up::Seen { session, seq }) => Some(format!("{session} {seq}")),
+                _ => None,
+            })
+            .collect()
+    };
+
+    let ended = sessions::done(sessions::brief("root", 1), 4);
+    assert!(sessions::known(&mut app, vec![ended], 100).is_empty());
+    assert_eq!(app.due(100), Some(1_100));
+    assert_eq!(seen(app.handle(Occurrence::Due, 1_100)), ["root 4"]);
+}
+
+/// A question put off is come back to by reading it, and none of the keys
+/// typed before it is taken for an answer.
+#[test]
+fn a_question_put_off_is_come_back_to_by_reading_it() {
+    let mut app = following();
+    ask_call(
+        &mut app,
+        "c1",
+        r#"{"command":"git push --force"}"#,
+        "it pushes",
+        Vec::new(),
+    );
+
+    press(&mut app, Key::new(Code::Esc));
+    assert_eq!(app.focus(), Focus::Composer);
+
+    let line = border(&mut app);
+    assert!(line.contains("approval deferred"), "{line}");
+    assert!(line.contains("alt+a review"), "{line}");
+
+    // The person writes, which no key of this draft answers.
+    kind(&mut app, "yy");
+
+    let read = press(&mut app, reading());
+    assert_eq!(read, [Intent::DiscardInput], "{read:?}");
+    assert_eq!(app.focus(), Focus::Question);
+
+    let screen = text(&mut app);
+    assert!(screen.contains("tool · shell"), "{screen}");
+    assert!(screen.contains("yy"), "the draft is as it was: {screen}");
+
+    // Put off again, the reading is over with the keys it gave back.
+    press(&mut app, Key::new(Code::Esc));
+    assert_eq!(app.focus(), Focus::Composer);
+
+    let screen = text(&mut app);
+    assert!(!screen.contains("tool · shell"), "{screen}");
+    assert!(screen.contains("approval deferred"), "{screen}");
+}
+
+/// A review reads one question: another one, or none, is not what it shows.
+#[test]
+fn a_review_is_not_shown_for_another_question() {
+    let mut app = following();
+    ask_call(
+        &mut app,
+        "c1",
+        r#"{"command":"ls"}"#,
+        "it lists",
+        Vec::new(),
+    );
+    press(&mut app, reading());
+    assert!(text(&mut app).contains("tool · shell"));
+
+    // The question answered and another asked: the rows are the new one's.
+    app.handle(
+        event(Event::Live(Live::Asked {
+            call: "c2".into(),
+            why: "it asks again".into(),
+            loads: Vec::new(),
+        })),
+        0,
+    );
+
+    let screen = text(&mut app);
+    assert!(screen.contains("allow? c2"), "{screen}");
+    assert!(!screen.contains("tool · shell"), "{screen}");
+
+    // And with no question at all, nothing is read.
+    app.handle(event(Event::Status(None)), 0);
+    assert_eq!(app.focus(), Focus::Composer);
+    assert!(!text(&mut app).contains("allow? "));
+}
+
+/// The key says so where there is nothing to read, and reads nothing then.
+#[test]
+fn reading_with_nothing_asked_says_so() {
+    let mut app = following();
+
+    assert!(press(&mut app, reading()).is_empty());
+    assert!(text(&mut app).contains("no approval waits"));
+}

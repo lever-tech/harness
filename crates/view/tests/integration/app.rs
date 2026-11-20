@@ -99,8 +99,13 @@ fn what_the_person_does_here_is_told_and_how_they_read_and_type_is_not() {
     let mut app = following();
     let key = |app: &mut App, key| app.handle(Occurrence::Key(key), 0);
 
-    // Typing, a line break and moving about are not told.
-    for typed in [char('a'), control('j'), Key::new(Code::PageUp)] {
+    // Typing, a line break, a clear and moving about are not told.
+    for typed in [
+        char('a'),
+        control('j'),
+        control('u'),
+        Key::new(Code::PageUp),
+    ] {
         assert!(did(&key(&mut app, typed)).is_empty());
     }
 
@@ -159,6 +164,25 @@ fn text(app: &mut App) -> String {
     let lines: Vec<String> = app.screen(0).lines.iter().map(Line::text).collect();
 
     lines.join("\n")
+}
+
+/// The row of a menu's border: the last one, the query standing under it.
+fn border(app: &mut App) -> String {
+    let screen = text(app);
+    let rows: Vec<&str> = screen.lines().collect();
+    let at = rows.iter().rposition(|row| row.starts_with('─')).unwrap();
+
+    rows[at].trim_end().to_owned()
+}
+
+/// What a menu lists: the rows over its border, without the empty ones.
+fn listed(app: &mut App) -> Vec<String> {
+    let screen = text(app);
+    let rows: Vec<&str> = screen.lines().collect();
+    let at = rows.iter().rposition(|row| row.starts_with('─')).unwrap();
+    let above = rows[..at].iter().map(|row| row.trim_end().to_owned());
+
+    above.filter(|row| !row.is_empty()).collect()
 }
 
 fn asking(call: &str) -> [Occurrence; 2] {
@@ -423,7 +447,7 @@ fn a_question_put_off_is_come_back_to_from_the_draft_and_the_history() {
 
     ask(&mut app, "c1");
     press(&mut app, Key::new(Code::Esc));
-    assert!(text(&mut app).contains("alt+] answer"));
+    assert!(text(&mut app).contains("approval deferred"));
 
     press(&mut app, waiting);
     assert_eq!(app.focus(), Focus::Question);
@@ -432,7 +456,7 @@ fn a_question_put_off_is_come_back_to_from_the_draft_and_the_history() {
     press(&mut app, Key::new(Code::Esc));
     press(&mut app, Key::new(Code::Esc));
     assert_eq!(app.focus(), Focus::History);
-    assert!(text(&mut app).contains("] a answer"));
+    assert!(text(&mut app).contains("approval deferred"));
 
     press(&mut app, char(']'));
     press(&mut app, char('a'));
@@ -620,7 +644,7 @@ fn the_screen_is_as_tall_as_asked_with_the_caret_in_the_draft() {
 }
 
 #[test]
-fn the_sessions_beneath_stand_in_one_line() {
+fn the_border_counts_the_agents_at_work_and_the_history_names_none_of_them() {
     let brief = |id: &str, phase| Brief {
         phase,
         ..sessions::brief(id, 0)
@@ -639,10 +663,12 @@ fn the_sessions_beneath_stand_in_one_line() {
         0,
     );
 
-    // After the history, and the border counts those at work.
+    // The border counts those at work; nothing of them is a block of the
+    // history.
     let shown = text(&mut app);
-    assert!(shown.contains("agents: dev requested · dev/test idle"));
     assert!(shown.contains("─ root · 1 agent at work ─"));
+    assert!(!shown.contains("agents:"));
+    assert!(!shown.contains("dev"));
     assert!(!shown.contains("other"));
 }
 
@@ -680,7 +706,10 @@ fn enter(app: &mut App) -> Vec<Intent> {
 /// The palette and what a command asks for run through the one menu.
 mod menus;
 
-/// Stop means clear, cancel, or ask to leave, depending on what is here.
+/// A waiting approval is read whole, and reading it answers nothing.
+mod reviewing;
+
+/// Stop cancels the turn the owner runs, and leaves the draft alone.
 mod stopping;
 
 /// History commands select prompts, not wrapped lines or call details.

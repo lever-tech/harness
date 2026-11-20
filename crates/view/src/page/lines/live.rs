@@ -1,8 +1,12 @@
-//! The always-visible status surface, separate from scrollable history.
+//! Pending consent and faults for the header, and phase for the border.
 use super::{calls, format};
-use lh_core::status::{Phase, Status};
+use crate::spinner;
+use lh_core::{
+    status::{Phase, Status},
+    value::{Kind as Shape, Load},
+};
 use lh_front::{Line, line::Style, width::columns};
-use lh_session::protocol::{Mirror, Question};
+use lh_session::protocol::Mirror;
 
 /// How much a fact matters where the rows are few: the first keeps its
 /// rows the longest.
@@ -18,7 +22,7 @@ pub enum Weight {
     Aside,
 }
 
-/// One thing kept in sight between the history and the draft.
+/// One detail that should remain in sight even when history scrolls.
 pub struct Fact {
     pub weight: Weight,
     pub lines: Vec<Line>,
@@ -79,121 +83,168 @@ fn cut(last: Line, more: Option<usize>, width: usize) -> Line {
 }
 
 /// An owner's live facts anchored to the client's monotonic observation time.
-/// Replace this snapshot on owner updates, not on each timer repaint.
-pub struct Live {
-    status: Option<Status>,
-    question: Option<Question>,
-    /// What the question's call would do, whole, once its record is here.
-    asked: Option<String>,
-    fault: Option<String>,
+pub struct Live<'a> {
+    mirror: &'a Mirror,
     at_ms: u64,
 }
 
-impl Live {
-    /// Capture live facts and when the client observed this status, without history layout.
-    pub fn new(mirror: &Mirror, at_ms: u64) -> Self {
-        let question = mirror.question.as_ref();
-        let asked = question.and_then(|question| mirror.history().waiting(&question.call));
-
-        Self {
-            status: mirror.status.clone(),
-            question: mirror.question.clone(),
-            asked: asked.map(calls::asked),
-            fault: mirror.fault.clone(),
-            at_ms,
-        }
+impl<'a> Live<'a> {
+    pub fn new(mirror: &'a Mirror, at_ms: u64) -> Self {
+        Self { mirror, at_ms }
     }
 
-    /// The fault, the question and the status at `now_ms`, each whole, in
-    /// the order they are shown.
-    pub fn facts(&self, now_ms: u64, width: usize) -> Vec<Fact> {
-        let mut facts = Vec::new();
+    /// Faults and questions that need their own rows at the top.
+    pub fn facts(&self, width: usize) -> Vec<Fact> {
+        let mut facts: Vec<Fact> = self.fault(width).into_iter().collect();
         let mut fact = |weight, text: &str, style| {
             facts.push(Fact::new(weight, format::text(text, style, width)));
         };
 
-        if let Some(fault) = &self.fault {
-            fact(Weight::Wrong, &format!("fault · {fault}"), Style::Fault);
-        }
-
-        if let Some(question) = &self.question {
+        if let Some(question) = &self.mirror.question {
             // Until the call's record is here, the status has its beginning.
-            let label = self.status.as_ref();
-            let label = label.and_then(|status| status.call.as_deref());
-            let label = self.asked.as_deref().or(label).unwrap_or(&question.call);
+            let asked = self
+                .mirror
+                .history()
+                .waiting(&question.call)
+                .map(calls::asked);
+            let label = self
+                .mirror
+                .status
+                .as_ref()
+                .and_then(|status| status.call.as_deref());
+            let label = asked.as_deref().or(label).unwrap_or(&question.call);
 
             fact(Weight::Asked, &format!("allow? {label}"), Style::Ask);
             fact(Weight::Aside, &question.why, Style::Muted);
         }
 
-        if let Some(status) = &self.status {
-            let delta = now_ms.saturating_sub(self.at_ms);
-
-            facts.push(Fact::new(Weight::Aside, status_lines(status, delta, width)));
-
-            if self.question.is_none()
-                && let Some(call) = &status.call
-            {
-                facts.push(Fact::new(
-                    Weight::Aside,
-                    format::text(call, Style::Muted, width),
-                ));
-            }
-        }
-
         facts
     }
 
-    /// When these lines next change with nothing happening: the clock in
-    /// the status, or the spinner beside it.
-    pub fn due(&self, now_ms: u64) -> Option<u64> {
-        let status = self.status.as_ref()?;
-        let delta = now_ms.saturating_sub(self.at_ms);
+    /// A fault is independent of the question being reviewed.
+    pub(crate) fn fault(&self, width: usize) -> Option<Fact> {
+        let fault = self.mirror.fault.as_ref()?;
+        let lines = format::text(&format!("fault · {fault}"), Style::Fault, width);
 
-        let left = if quiet(status.phase) {
-            // Whichever of the two ages turns a second over first.
-            let second = |elapsed: u64| 1000 - elapsed.saturating_add(delta) % 1000;
+        Some(Fact::new(Weight::Wrong, lines))
+    }
 
-            second(status.phase_elapsed_ms).min(second(status.turn_elapsed_ms))
-        } else {
-            FRAME_MS - delta % FRAME_MS
+    /// The whole of what waits on the person: the call as it was recorded,
+    /// with its arguments as they were written, why it is asked, and every
+    /// input it would be given. A call whose record is not here yet says so
+    /// rather than nothing: what is not read is not what was asked.
+    pub(crate) fn review(mirror: &Mirror, width: usize) -> Vec<Line> {
+        let Some(question) = &mirror.question else {
+            return Vec::new();
         };
 
-        Some(now_ms.saturating_add(left))
+        let asked = mirror.history().waiting(&question.call);
+        let title = match asked {
+            Some(called) => format!("tool · {}", called.call().function.name),
+            None => format!("approval · {}", question.call),
+        };
+        let mut lines = format::text(&title, Style::Ask, width);
+
+        lines.extend(format::text(&question.why, Style::Muted, width));
+
+        match asked {
+            Some(called) => {
+                let arguments = &called.call().function.arguments;
+
+                lines.extend(format::text(arguments, Style::Text, width));
+            }
+
+            // Nothing recorded yet: the request itself will stand here when
+            // the session writes it, and is not guessed at before.
+            None => lines.extend(format::text(
+                "the request is not in the session's records yet",
+                Style::Muted,
+                width,
+            )),
+        }
+
+        for load in &question.loads {
+            lines.extend(format::text(&given(load), Style::Muted, width));
+        }
+
+        lines
+    }
+
+    /// The phase in the composer border. Approval already has its own controls.
+    pub fn phase(&self, now_ms: u64) -> Option<String> {
+        let status = self.mirror.status.as_ref()?;
+        if status.phase == Phase::Approval || self.mirror.question.is_some() {
+            return None;
+        }
+        let delta = now_ms.saturating_sub(self.at_ms);
+        if let Some((attempt, left)) = retry_time(status, delta) {
+            return Some(format!("retry {attempt} in {}s", left.div_ceil(1000)));
+        }
+
+        let word = match status.phase {
+            Phase::Requested => "request",
+            Phase::Generating => "writing",
+            phase => phase.label(),
+        };
+
+        Some(if animates(status.phase) {
+            format!("{} {word}", spinner::frame(now_ms))
+        } else {
+            word.into()
+        })
+    }
+
+    /// The next animation frame or retry countdown change.
+    pub fn due(&self, now_ms: u64) -> Option<u64> {
+        let status = self.mirror.status.as_ref()?;
+        if self.mirror.question.is_some() {
+            return None;
+        }
+        if animates(status.phase) {
+            return spinner::due(now_ms);
+        }
+
+        let delta = now_ms.saturating_sub(self.at_ms);
+        let (_, left) = retry_time(status, delta)?;
+
+        (left > 0)
+            .then(|| (left - 1) % 1000 + 1)
+            .and_then(|change| now_ms.checked_add(change))
     }
 }
 
-/// How long one frame of the spinner stays.
-const FRAME_MS: u64 = 100;
+/// One input a call would be given, frozen: the slot it fills, the name it
+/// was given by, how much it is, and what the holder makes of it.
+fn given(load: &Load) -> String {
+    let value = &load.value;
+    let kind = match value.kind {
+        Shape::Bytes => "bytes",
+        Shape::Json => "json",
+    };
+    let mut says = format!(
+        "given · {} ← {} · {} {kind}",
+        load.slot, load.name, value.bytes
+    );
 
-/// A phase that waits on a person or a turn shows no spinner.
-fn quiet(phase: Phase) -> bool {
-    matches!(phase, Phase::Approval | Phase::Queued)
+    if let Some(media) = &value.media {
+        says.push_str(&format!(" · {media}"));
+    }
+    if let Some(lines) = value.lines {
+        says.push_str(&format!(" · {lines} lines"));
+    }
+    if value.partial {
+        says.push_str(" · partial");
+    }
+
+    says
 }
 
-/// Count on from the owner's elapsed fields, never from its Unix start timestamp.
-fn status_lines(status: &Status, delta: u64, width: usize) -> Vec<Line> {
-    let phase_ms = status.phase_elapsed_ms.saturating_add(delta);
-    let turn_ms = status.turn_elapsed_ms.saturating_add(delta);
-    let phase = status.phase.label();
-    let age = format::duration(phase_ms / 1000 * 1000, false);
-    let mut facts = Vec::new();
+fn animates(phase: Phase) -> bool {
+    !matches!(phase, Phase::Approval | Phase::Retrying | Phase::Queued)
+}
 
-    if quiet(status.phase) {
-        facts.push(format!("{phase} {age}"));
-    } else {
-        let frames = ["⠋", "⠙", "⠹", "⠸"];
-        let frame = frames[((delta / FRAME_MS) % frames.len() as u64) as usize];
-        facts.push(format!("{frame} {phase} {age}"));
-    }
-    if let Some(retry) = &status.retry {
-        let remaining = retry.in_ms.saturating_sub(delta).div_ceil(1000);
-        facts.push(format!("retry {} in {remaining}s", retry.attempt));
-    }
-    facts.push(format!(
-        "turn {}",
-        format::duration(turn_ms / 1000 * 1000, false)
-    ));
+fn retry_time(status: &Status, delta: u64) -> Option<(u32, u64)> {
+    let retry = status.retry.as_ref()?;
 
-    format::text(&facts.join(" · "), Style::Muted, width)
+    Some((retry.attempt, retry.in_ms.saturating_sub(delta)))
 }

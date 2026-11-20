@@ -3,9 +3,9 @@
 //! or the next key does, or else what the session runs on.
 use super::App;
 use crate::{
-    command::{Action, Focus, Way},
+    command::{Action, Focus},
     composer_paint::left_room,
-    page::{self, Zoom},
+    page::{self, Zoom, lines::live::Live},
 };
 use lh_core::usage::dollars;
 use lh_front::{Line, border::Part, line::Style, width::columns};
@@ -31,21 +31,27 @@ impl App {
     /// What the border says at its right: the answers where there are any,
     /// else the parts the file lists that fit after the identity.
     fn right(&self, identity: &Line, width: usize) -> Line {
+        let live = Live::new(&self.view.mirror, self.view.status_ms);
+        let phase = live.phase(self.now_ms);
+
         // The answers take the whole width: they are what the person is to
         // do next, and the left keeps what their room holds whole.
-        if let Some(does) = self.does() {
+        if let Some(mut does) = self.does() {
+            does.extend(phase);
             // The first part is said even where it has to be cut.
             let parts = fitting(&does, width).max(1);
 
             return badge(Style::Ask, &does[..parts]);
         }
 
-        // What the session runs on is fitted after where the person is, so
-        // one rule always stands between the two.
+        // Work already appears in history. Its phase takes precedence over
+        // profile details, which keep their usual space when they fit.
         let room = width.saturating_sub(columns(&identity.text()) + 1);
-        let runs = self.runs();
+        let has_phase = usize::from(phase.is_some());
+        let mut runs: Vec<String> = phase.into_iter().collect();
+        runs.extend(self.runs());
 
-        badge(Style::Muted, &runs[..fitting(&runs, room)])
+        badge(Style::Muted, &runs[..fitting(&runs, room).max(has_phase)])
     }
 
     /// What the next key or sending the draft does, where that is not
@@ -69,11 +75,16 @@ impl App {
             return Some(keys.collect());
         }
 
-        // A question put off: how to come back to it.
+        // A question can still be waiting without having the keys: the
+        // key that reads it whole is said with it, where it fits.
         if self.view.question().is_some() {
-            let key = chord(Action::Waiting(Way::On), self.view.base)?;
+            let mut waiting = vec!["approval deferred".into()];
 
-            return Some(vec![format!("{key} answer")]);
+            if let Some(key) = chord(Action::Review, Focus::Question) {
+                waiting.push(format!("{key} review"));
+            }
+
+            return Some(waiting);
         }
 
         // A draft that names files: they go with it.

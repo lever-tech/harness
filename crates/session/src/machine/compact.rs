@@ -28,6 +28,15 @@ pub(super) struct Compacting {
 }
 
 impl Machine {
+    /// The same numerator the automatic compaction check uses. A draft
+    /// without a frame, or a profile without a threshold, has no gauge.
+    pub fn compaction_context(&self) -> Option<u64> {
+        self.config.compact_threshold?;
+        self.state.frame()?;
+
+        Some(self.context_tokens())
+    }
+
     /// Counts the measured input plus local additions, or estimates the whole
     /// projection when no provider has measured it yet.
     fn context_tokens(&self) -> u64 {
@@ -213,6 +222,10 @@ impl Machine {
     /// one deterministic reduction, and an unchanged reduction is never sent.
     fn summary_input(&mut self, reduced: bool) -> Result<()> {
         let window = self.window();
+        // What the provider counted, not the local estimate: opaque replay
+        // weighs its sealed size here but fewer tokens there, and an estimate
+        // above the window must not refuse input the provider would take.
+        let used = self.context_tokens();
         let compacting = self.compacting.as_mut().expect("summary stage");
         compacting.reduced = reduced;
 
@@ -226,9 +239,11 @@ impl Machine {
             }
         }
 
+        // The estimate only says what share of the counted context remains.
+        let whole = estimate(&compacting.original).max(1);
         input.push(compacting.prompt.clone());
-        let estimate = estimate(&input);
-        let tokens = estimate.saturating_add(overhead(&compacting.frame));
+        let kept = estimate(&input);
+        let tokens = used.saturating_mul(kept).div_ceil(whole);
 
         if window.is_some_and(|window| tokens >= window) {
             if reduced {

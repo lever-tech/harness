@@ -69,8 +69,8 @@ pub struct Config {
     pub view: bool,
     /// Compact at this many input tokens; unset disables automatic summaries.
     pub compact_threshold: Option<u64>,
-    /// The model's window, as the profile states it: what the context is
-    /// shown against, and what the compaction threshold derives from.
+    /// The raw model window, from which request room and the default
+    /// automatic compaction threshold are derived.
     pub context_tokens: Option<u64>,
     pub compaction: lh_core::compaction::Policy,
     /// Overrides the built-in summary instruction; focus always augments it.
@@ -431,11 +431,14 @@ impl Machine {
         self.ledger.as_ref().map(|ledger| ledger.snapshot(now))
     }
 
-    /// The model's window, where the profile states it: what the context is
-    /// shown against. The room a request must fit in is smaller, as the
-    /// compaction window takes the reply's reservation off it.
+    /// The raw model window declared by the owner configuration.
     pub fn model_window(&self) -> Option<u64> {
         self.config.context_tokens
+    }
+
+    /// The owner's configured trigger for automatic compaction.
+    pub fn compaction_threshold(&self) -> Option<u64> {
+        self.config.compact_threshold
     }
 
     /// When the machine wants a `Tick`.

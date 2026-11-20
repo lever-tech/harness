@@ -6,11 +6,11 @@ members = [
     "crates/front",
     "crates/host",
     "crates/lh",
-    "crates/page",
     "crates/session",
     "crates/testkit",
     "crates/terminal",
     "crates/view",
+    "crates/web",
     "crates/wire",
     "crates/yaml",
 ]
@@ -54,12 +54,3 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = "debuginfo"
-
-# The module a page downloads (`crates/page`): small before fast, and a
-# fault ends it rather than unwinding through code nobody can catch it in.
-[profile.page]
-inherits = "release"
-opt-level = "z"
-lto = "fat"
-panic = "abort"
-strip = true

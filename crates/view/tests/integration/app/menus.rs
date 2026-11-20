@@ -26,12 +26,16 @@ fn rewind(key: u64, to: u64) -> Vec<Intent> {
 fn a_slash_on_an_empty_draft_is_a_command_and_its_name_and_a_space_ask_its_argument() {
     let mut app = following();
 
+    // The list stands over the border, and the query under it.
     kind(&mut app, "/");
     assert_eq!(app.focus(), Focus::Menu);
-    assert!(text(&mut app).starts_with("─ commands ─"));
+    assert!(border(&mut app).starts_with("─ commands ─"));
+
+    // The query stands under the border, empty until something is typed.
+    assert_eq!(text(&mut app).split('\n').next_back(), Some(""));
 
     kind(&mut app, "compact ");
-    assert!(text(&mut app).starts_with("─ compact · summarize the context now"));
+    assert!(border(&mut app).starts_with("─ compact · summarize the context now"));
 
     kind(&mut app, "the tests");
     assert_eq!(
@@ -74,10 +78,10 @@ fn escape_goes_back_one_stage_and_then_closes() {
     press(&mut app, control('p'));
     kind(&mut app, "name");
     press(&mut app, Key::new(Code::Tab));
-    assert!(text(&mut app).starts_with("─ name ─"));
+    assert!(border(&mut app).starts_with("─ name ─"));
 
     press(&mut app, Key::new(Code::Esc));
-    assert!(text(&mut app).starts_with("─ commands ─"));
+    assert!(border(&mut app).starts_with("─ commands ─"));
 
     press(&mut app, Key::new(Code::Esc));
     assert_eq!(app.focus(), Focus::Composer);
@@ -216,9 +220,7 @@ fn a_rewind_from_the_palette_lists_the_prompts_and_a_refusal_gives_nothing_back(
     let mut app = talked();
 
     kind(&mut app, "/rewind ");
-    let listed = text(&mut app);
-    let listed: Vec<&str> = listed.lines().skip(2).take(2).collect();
-    assert_eq!(listed, ["two", "one"]);
+    assert_eq!(listed(&mut app), ["two", "one"]);
 
     press(&mut app, Key::new(Code::Down));
     assert!(enter(&mut app).is_empty());
@@ -302,16 +304,14 @@ fn help_lists_every_key_by_where_it_is_one() {
     press(&mut app, Key::new(Code::Esc));
     press(&mut app, char('?'));
 
-    let all = text(&mut app);
-    assert!(all.starts_with("─ keys ─"));
+    assert!(border(&mut app).starts_with("─ keys ─"));
 
-    let first = all.lines().nth(2).unwrap();
+    let first = listed(&mut app)[0].clone();
     assert!(first.starts_with("enter  ") && first.contains("  send the draft  "));
     assert!(first.ends_with("  in the draft"));
 
     kind(&mut app, "question deny");
-    let left = text(&mut app);
-    let left: Vec<&str> = left.lines().skip(2).filter(|row| !row.is_empty()).collect();
+    let left = listed(&mut app);
     assert_eq!(left.len(), 2);
     assert!(left[0].starts_with("n  deny") && left[0].ends_with("at a question"));
     assert!(left[1].starts_with("e  deny"));
@@ -565,4 +565,40 @@ fn a_server_or_a_profile_is_turned_off_from_what_the_grant_holds_and_on_again() 
     assert!(enter(&mut app).is_empty());
     assert!(text(&mut app).contains("this session has no profile for agents"));
     assert_eq!(app.focus(), Focus::Composer);
+}
+
+/// Ctrl+U empties what a menu was asked for, from any caret, and the list
+/// is whole again; one undo is what it was.
+#[test]
+fn ctrl_u_empties_what_a_menu_was_asked_for() {
+    let mut app = following();
+    press(&mut app, control('p'));
+    kind(&mut app, "zoom");
+    let asked = "write the draft in your editor";
+    assert!(!text(&mut app).contains(asked));
+
+    // From the middle of what was typed, as from its end.
+    press(&mut app, Key::new(Code::Left));
+    press(&mut app, control('u'));
+    assert_eq!(app.focus(), Focus::Menu);
+    assert!(text(&mut app).contains(asked), "{}", text(&mut app));
+
+    // The cursor is on the first of everything listed, which is edit.
+    let told = app.handle(Occurrence::Key(Key::new(Code::Enter)), 0);
+    assert_eq!(did(&told), [("root", "edit")]);
+    assert_eq!(app.focus(), Focus::Composer);
+}
+
+#[test]
+fn a_menu_clear_is_undone_as_the_draft_s_is() {
+    let mut app = following();
+    press(&mut app, control('p'));
+    kind(&mut app, "zoom");
+    press(&mut app, control('u'));
+
+    // What was typed comes back, and the list is what it leaves.
+    assert!(press(&mut app, control('z')).is_empty());
+    assert_eq!(app.focus(), Focus::Menu);
+    let again = text(&mut app);
+    assert!(!again.contains("write the draft in your editor"), "{again}");
 }

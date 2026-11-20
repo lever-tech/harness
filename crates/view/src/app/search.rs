@@ -14,9 +14,10 @@ use super::{
 use crate::{
     command::{Focus, Way},
     menu::{Item, Menu},
-    outline::Shape,
+    outline::{Row, Shape},
     page,
 };
+use lh_front::Line;
 use lh_session::record::Seq;
 use std::collections::BTreeSet;
 
@@ -124,17 +125,27 @@ impl App {
         };
 
         match (next, way) {
-            (Some(block), _) => self.reveal(block.key),
+            (Some(block), _) => self.reveal(block.key, None),
             (None, Way::On) => self.tell("no more below".into()),
             (None, Way::Back) => self.tell("no more above".into()),
         }
     }
 
+    /// The line `at` of the block `key`, as the search listed it: its text,
+    /// trimmed, or none where the record no longer holds it.
+    pub(super) fn source_line(&self, key: page::Key, at: usize) -> Option<String> {
+        let source = self.content().source(&key);
+        let line = source.lines().nth(at)?.trim().to_owned();
+
+        Some(line)
+    }
+
     /// Puts the cursor on the block `key`, opening every list it is in and
-    /// the block itself, and brings in sight the first of its rows that
+    /// the block itself, and brings in sight the line `line` of it that was
+    /// chosen in the list, or, with none chosen, the first of its rows that
     /// holds what was searched for: its longest word, the likeliest to be
     /// the one meant.
-    pub(super) fn reveal(&mut self, key: page::Key) {
+    pub(super) fn reveal(&mut self, key: page::Key, line: Option<&str>) {
         let word = self.sought.split_whitespace().max_by_key(|word| word.len());
         let word = word.unwrap_or_default().to_lowercase();
 
@@ -162,18 +173,14 @@ impl App {
         self.view.outline.go(key);
 
         // The block may be taller than the screen: its head is in sight
-        // now, and the row looked for may be far below it.
+        // now, and the row come for may be far below it.
         let rows = self.view.outline.rows();
-        let holds = |row: &crate::outline::Row<page::Key, lh_front::Line>| {
-            let text = row.line().map(lh_front::Line::text);
-
-            row.key == key && text.is_some_and(|text| text.to_lowercase().contains(&word))
-        };
-
         let (top, height) = (self.view.outline.top(), self.view.rows);
-        if let Some(row) = rows.iter().position(holds).filter(|_| !word.is_empty())
-            && row >= top + height
-        {
+        let row = line
+            .and_then(|line| line_row(rows, key, line))
+            .or_else(|| word_row(rows, key, &word));
+
+        if let Some(row) = row.filter(|row| *row >= top + height) {
             let down = row - top - height / 3;
 
             self.view
@@ -181,6 +188,75 @@ impl App {
                 .scroll(isize::try_from(down).unwrap_or(isize::MAX));
         }
     }
+}
+
+/// The row of `key` that shows the line `text` of it: a block's rows and its
+/// source lines hold the same words, though a wrapped line comes in more than
+/// one row and the marks around a heading or a table's cells are no words of
+/// its own.
+fn line_row(rows: &[Row<page::Key, Line>], key: page::Key, text: &str) -> Option<usize> {
+    let line = words(text);
+    let mut best = 0;
+    let mut found = None;
+
+    for (at, row) in rows.iter().enumerate() {
+        if row.key != key {
+            continue;
+        }
+        let Some(row) = row.line() else {
+            continue;
+        };
+        let held = held(&words(&row.text()), &line);
+
+        // The first row that holds as much of the line as any: a line the
+        // block shows twice is gone to at the first of them.
+        if held > best {
+            best = held;
+            found = Some(at);
+        }
+    }
+
+    found
+}
+
+/// The first row of `key` that holds `word`, what was searched for.
+fn word_row(rows: &[Row<page::Key, Line>], key: page::Key, word: &str) -> Option<usize> {
+    if word.is_empty() {
+        return None;
+    }
+
+    rows.iter().position(|row| {
+        row.key == key
+            && row
+                .line()
+                .is_some_and(|line| line.text().to_lowercase().contains(word))
+    })
+}
+
+/// How many of the line's first words stand together in the row, in their
+/// order: the row a wrapped line begins in holds the first of them.
+fn held(row: &[String], line: &[String]) -> usize {
+    let mut most = 0;
+
+    for start in 0..row.len() {
+        let together = row[start..]
+            .iter()
+            .zip(line)
+            .take_while(|(row, line)| row == line)
+            .count();
+
+        most = most.max(together);
+    }
+
+    most
+}
+
+/// The words of a text, in one case: what stands between them is no word.
+fn words(text: &str) -> Vec<String> {
+    text.split(|ch: char| !ch.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect()
 }
 
 /// What the menu is called: while the history is read back, from where.

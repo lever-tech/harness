@@ -1,9 +1,10 @@
-//! The one menu, by itself: typing filters, the cursor chooses.
+//! The one menu, by itself: typing filters, the cursor chooses, and what it
+//! lists stands over the border and the query at the bottom of the screen.
 use lh_front::keys::{Code, Key};
 use lh_front::{Line, line::Style};
 use lh_view::{
     command::Way,
-    menu::{Item, Menu},
+    menu::{Hit, Item, Menu},
 };
 
 fn item(name: &str, about: &str, aside: &str) -> Item<&'static str> {
@@ -11,6 +12,7 @@ fn item(name: &str, about: &str, aside: &str) -> Item<&'static str> {
         name: name.into(),
         about: about.into(),
         aside: aside.into(),
+        depth: 0,
         value: Box::leak(name.to_owned().into_boxed_str()),
     }
 }
@@ -32,10 +34,18 @@ fn kind<T>(menu: &mut Menu<T>, text: &str) {
     }
 }
 
-/// The names the query leaves, as the screen lists them.
+/// The row of the border of the query: the first from the bottom that is one.
+fn border(lines: &[Line]) -> usize {
+    let text: Vec<String> = lines.iter().map(Line::text).collect();
+
+    text.iter().rposition(|row| row.starts_with('─')).unwrap()
+}
+
+/// What the menu lists, as the screen shows it over the border.
 fn listed<T>(menu: &mut Menu<T>) -> Vec<String> {
-    let (lines, _) = menu.screen(40, 12);
-    let rows = lines[2..].iter().map(Line::text);
+    let (lines, _) = menu.screen(40, 12, None);
+    let border = border(&lines);
+    let rows = lines[..border].iter().map(Line::text);
 
     rows.filter(|row| !row.is_empty())
         .map(|row| row.split_whitespace().next().unwrap().to_owned())
@@ -68,6 +78,27 @@ fn typing_leaves_what_holds_every_word_and_names_that_begin_with_it_first() {
     assert_eq!(listed(&mut menu).len(), 4);
 }
 
+/// Clearing empties the query whole, from any caret, and lists all of it;
+/// one undo is the query it was.
+#[test]
+fn clearing_the_query_lists_all_of_it_again() {
+    let mut menu = commands();
+    kind(&mut menu, "compact");
+    assert_eq!(listed(&mut menu), ["compact"]);
+
+    // From the middle of what was typed, as from its end.
+    menu.key(Key::new(Code::Left));
+    menu.key(Key::new(Code::Left));
+    menu.clear_query();
+    assert_eq!(menu.query(), "");
+    assert_eq!(listed(&mut menu), ["stop", "compact", "name", "effort"]);
+    assert_eq!(menu.chosen(), Some(&"stop"));
+
+    menu.key(Key::control('z'));
+    assert_eq!(menu.query(), "compact");
+    assert_eq!(listed(&mut menu), ["compact"]);
+}
+
 #[test]
 fn the_cursor_stops_at_either_end_and_completing_takes_its_name() {
     let mut menu = commands();
@@ -86,47 +117,50 @@ fn the_cursor_stops_at_either_end_and_completing_takes_its_name() {
 }
 
 #[test]
-fn the_screen_is_the_title_the_query_and_the_list_with_the_cursor_in_sight() {
+fn the_list_stands_over_the_border_and_the_query_with_the_cursor_in_sight() {
     let mut menu = commands();
     kind(&mut menu, "s");
 
-    let (lines, caret) = menu.screen(40, 4);
+    let (lines, caret) = menu.screen(40, 4, None);
     let text: Vec<String> = lines.iter().map(Line::text).collect();
 
     assert_eq!(
         text,
         [
-            "─ commands ─────────────────────────────",
-            "s",
             "stop     stop the turn            ctrl+c",
             "compact  summarize the context now",
+            "─ commands ─────────────────────────────",
+            "s",
         ]
     );
-    assert_eq!(caret, Some((1, 1)));
+    assert_eq!(caret, Some((3, 1)));
 
-    // The row the cursor is on stands out; the others do not.
-    let badge = |line: &Line| {
-        line.spans
+    // The row the cursor is on stands on the ground of the selection, as a
+    // row of the history does; the others do not.
+    let chosen = |line: &Line| line.paper == Some(Style::Selection);
+    assert!(chosen(&lines[0]) && !chosen(&lines[1]));
+    assert!(
+        lines[0]
+            .spans
             .iter()
             .all(|(style, _)| *style == Style::Selection)
-    };
-    assert!(badge(&lines[2]) && !badge(&lines[3]));
+    );
 
     // Two rows of list: stepping past them scrolls, and back again.
     menu.step(Way::On);
     menu.step(Way::On);
-    let (lines, _) = menu.screen(40, 4);
-    assert!(lines[2].text().starts_with("compact") && lines[3].text().starts_with("name"));
-    assert!(badge(&lines[3]));
+    let (lines, _) = menu.screen(40, 4, None);
+    assert!(lines[0].text().starts_with("compact") && lines[1].text().starts_with("name"));
+    assert!(chosen(&lines[1]));
 
     menu.step(Way::Back);
     menu.step(Way::Back);
-    let (lines, _) = menu.screen(40, 4);
-    assert!(lines[2].text().starts_with("stop") && badge(&lines[2]));
+    let (lines, _) = menu.screen(40, 4, None);
+    assert!(lines[0].text().starts_with("stop") && chosen(&lines[0]));
 
     // Too narrow for the aside, it is the aside that gives way.
-    let (lines, _) = menu.screen(24, 4);
-    assert_eq!(lines[2].text(), "stop     stop the turn");
+    let (lines, _) = menu.screen(24, 4, None);
+    assert_eq!(lines[0].text(), "stop     stop the turn");
 }
 
 #[test]
@@ -134,20 +168,81 @@ fn a_long_about_is_cut_to_leave_the_aside_its_place() {
     let about = "done · the parser now reads every form of include there is";
     let mut menu = Menu::new("sessions", vec![item("fix", about, "ab12cd · 2m")]);
 
-    let (lines, _) = menu.screen(50, 4);
+    let (lines, _) = menu.screen(50, 4, None);
     assert_eq!(
-        lines[2].text(),
+        lines[0].text(),
         "fix  done · the parser now reads eve…  ab12cd · 2m"
     );
 
     // All of it fits: nothing is cut.
-    let (lines, _) = menu.screen(80, 4);
+    let (lines, _) = menu.screen(80, 4, None);
     let whole = format!("fix  {about}");
-    assert_eq!(lines[2].text(), format!("{whole:<69}ab12cd · 2m"));
+    assert_eq!(lines[0].text(), format!("{whole:<69}ab12cd · 2m"));
 
     // Too little of it would stay: the aside gives way, and then the end.
-    let (lines, _) = menu.screen(40, 4);
-    assert_eq!(lines[2].text(), "fix  done · the parser now reads every …");
+    let (lines, _) = menu.screen(40, 4, None);
+    assert_eq!(lines[0].text(), "fix  done · the parser now reads every …");
+}
+
+#[test]
+fn a_notice_stands_over_the_border_and_the_list_gives_it_a_row() {
+    let mut menu = commands();
+    let notice = Line::new(Style::Notice, "the profile is now sol");
+
+    let (lines, caret) = menu.screen(40, 6, Some(notice));
+    let text: Vec<String> = lines.iter().map(Line::text).collect();
+
+    assert_eq!(
+        text,
+        [
+            "stop     stop the turn            ctrl+c",
+            "compact  summarize the context now",
+            "name     name the session",
+            "the profile is now sol",
+            "─ commands ─────────────────────────────",
+            "",
+        ]
+    );
+    assert_eq!(caret, Some((5, 0)));
+
+    // No row to spare over the border: the notice waits.
+    let notice = Line::new(Style::Notice, "the profile is now sol");
+    let (lines, _) = menu.screen(40, 2, Some(notice));
+    assert_eq!(
+        lines.iter().map(Line::text).collect::<Vec<_>>(),
+        ["─ commands ─────────────────────────────", ""]
+    );
+}
+
+#[test]
+fn a_press_chooses_on_a_row_of_the_list_and_on_no_other() {
+    let mut menu = commands();
+    menu.screen(40, 8, None);
+
+    // Four items at the top, then nothing, then the border and the query.
+    assert!(menu.hit(2, 0, 40).is_some());
+    assert_eq!(menu.chosen(), Some(&"name"));
+    assert!(menu.hit(4, 0, 40).is_none());
+    assert!(menu.hit(6, 0, 40).is_none());
+    assert!(menu.hit(7, 0, 40).is_none());
+    assert_eq!(menu.chosen(), Some(&"name"));
+
+    // The first row of the list is row 0, whatever the query takes below.
+    assert!(menu.hit(0, 0, 40).is_some());
+    assert_eq!(menu.chosen(), Some(&"stop"));
+
+    // Scrolled, a row is the item drawn on it.
+    for _ in 0..3 {
+        menu.step(Way::On);
+    }
+    let (lines, _) = menu.screen(40, 4, None);
+    assert!(lines[0].text().starts_with("name"));
+
+    assert!(menu.hit(0, 0, 40).is_some());
+    assert_eq!(menu.chosen(), Some(&"name"));
+    assert!(menu.hit(1, 0, 40).is_some());
+    assert_eq!(menu.chosen(), Some(&"effort"));
+    assert!(menu.hit(2, 0, 40).is_none() && menu.hit(3, 0, 40).is_none());
 }
 
 #[test]
@@ -160,8 +255,392 @@ fn with_nothing_to_list_what_is_typed_is_all_there_is() {
     menu.paste(" of the\nparser");
     assert_eq!(menu.query(), "review of the\nparser");
 
-    let (lines, caret) = menu.screen(20, 9);
+    let (lines, caret) = menu.screen(20, 9, None);
     assert_eq!(lines.len(), 9);
-    assert_eq!(lines[1].text(), "review of the");
-    assert_eq!(caret, Some((2, 6)));
+    assert_eq!(lines[7].text(), "review of the");
+    assert_eq!(caret, Some((8, 6)));
+
+    // A press on the empty rows above the border chooses nothing.
+    assert!(menu.hit(0, 0, 40).is_none());
+    assert!(menu.hit(6, 0, 40).is_none());
+}
+
+#[test]
+fn the_query_keeps_its_row_and_its_caret_however_few_rows_there_are() {
+    for height in 0..=5u16 {
+        for width in 0..=4u16 {
+            let mut menu = commands();
+            let (lines, caret) = menu.screen(width, height, None);
+            let at = (width > 0 && height > 0).then(|| (height - 1, 0));
+
+            assert_eq!(lines.len(), usize::from(height), "{width}x{height}");
+            assert_eq!(caret, at, "{width}x{height}");
+
+            // The border stands over the query while there are rows for
+            // both, and gives way to it when there are not.
+            if height >= 2 && width > 0 {
+                assert!(lines[usize::from(height) - 2].text().starts_with('─'));
+            }
+        }
+    }
+}
+
+#[test]
+fn the_cursor_stays_in_sight_and_the_caret_on_the_query_when_the_screen_shrinks() {
+    let mut menu = commands();
+    menu.step(Way::On);
+    menu.step(Way::On);
+
+    for (width, height) in [(40, 12), (20, 3), (12, 2), (8, 1), (1, 1), (40, 12)] {
+        let (lines, caret) = menu.screen(width, height, None);
+
+        assert_eq!(lines.len(), usize::from(height), "{width}x{height}");
+        assert_eq!(
+            caret.map(|(row, _)| row),
+            Some(height - 1),
+            "{width}x{height}"
+        );
+
+        // The rows over the border, and among them the one the cursor is
+        // on: one while the border and the query leave a row for it.
+        let room = usize::from(height.saturating_sub(2));
+        let chosen: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.paper == Some(Style::Selection))
+            .map(|(at, _)| at)
+            .collect();
+
+        assert_eq!(chosen.len(), usize::from(room > 0), "{width}x{height}");
+        assert!(chosen.iter().all(|at| *at < room), "{width}x{height}");
+    }
+}
+
+/// A menu that lists a tree: two sessions, one with two agents, and one of
+/// those with one of its own.
+fn sessions() -> Menu<&'static str> {
+    let items = vec![
+        item("build", "running", "1m").at(0),
+        item("lint", "asks you", "2m").at(1),
+        item("test", "idle", "3m").at(2),
+        item("docs", "done", "4m").at(1),
+        item("older", "idle", "5m").at(0),
+    ];
+
+    Menu::new("sessions", items)
+}
+
+fn named(names: &[(&'static str, usize)]) -> Vec<Item<&'static str>> {
+    let items = (names.iter()).map(|(name, depth)| item(name, "", "").at(*depth));
+
+    items.collect()
+}
+
+/// The rows the last screen lists, a row each, as they read.
+fn rows<T>(menu: &mut Menu<T>, height: u16) -> Vec<String> {
+    let (lines, _) = menu.screen(40, height, None);
+    let listed = lines[..usize::from(height - 2)].iter().map(Line::text);
+
+    listed.filter(|row| !row.is_empty()).collect()
+}
+
+/// The same item of another listing: what `relist` keeps the cursor and
+/// the folds by.
+fn same(a: &&'static str, b: &&'static str) -> bool {
+    a == b
+}
+
+/// The rows of the last screen with one space between what they say: where
+/// a name, a word of it and the aside stand is the screen's to align.
+fn said<T>(menu: &mut Menu<T>, height: u16) -> Vec<String> {
+    let rows = rows(menu, height);
+    let said = rows
+        .iter()
+        .map(|row| row.split_whitespace().collect::<Vec<_>>());
+
+    said.map(|words| words.join(" ")).collect()
+}
+
+#[test]
+fn a_tree_is_open_by_default_and_only_what_has_children_has_a_chevron() {
+    let mut menu = sessions();
+    let listed = rows(&mut menu, 12);
+
+    // Every saved row shows, each set in by how far beneath its root it
+    // stands, and a chevron stands only where something is beneath.
+    assert!(listed[0].starts_with("▾ build"), "{}", listed[0]);
+    assert!(listed[1].starts_with("  ▾ lint"), "{}", listed[1]);
+    assert!(listed[2].starts_with("      test"), "{}", listed[2]);
+    assert!(listed[3].starts_with("    docs"), "{}", listed[3]);
+    assert!(listed[4].starts_with("  older"), "{}", listed[4]);
+    assert_eq!(listed.len(), 5);
+}
+
+#[test]
+fn closing_a_row_leaves_what_is_beneath_it_out_and_keeps_the_row_chosen() {
+    let mut menu = sessions();
+
+    assert!(menu.fold());
+    assert_eq!(menu.chosen(), Some(&"build"));
+    assert_eq!(said(&mut menu, 12), ["▸ build running 1m", "older idle 5m"]);
+
+    // The row is still the one the cursor is on: the same key opens it.
+    assert!(menu.fold());
+    assert_eq!(rows(&mut menu, 12).len(), 5);
+
+    // A row with nothing beneath it is no fold, and no chevron: it is the
+    // choice itself.
+    menu.step(Way::On);
+    menu.step(Way::On);
+    menu.step(Way::On);
+    menu.step(Way::On);
+    assert_eq!(menu.chosen(), Some(&"older"));
+    assert!(!menu.fold());
+    assert_eq!(menu.chosen(), Some(&"older"));
+}
+
+#[test]
+fn a_fold_inside_a_closed_row_is_as_it_was_when_the_row_opens_again() {
+    let mut menu = sessions();
+
+    // `lint` closes over `test` alone.
+    menu.step(Way::On);
+    assert!(menu.fold());
+    assert_eq!(
+        said(&mut menu, 12),
+        [
+            "▾ build running 1m",
+            "▸ lint asks you 2m",
+            "docs done 4m",
+            "older idle 5m"
+        ]
+    );
+
+    // Closed over its children, `build` takes `lint` with it; opening it
+    // again leaves `lint` as it was left.
+    menu.step(Way::Back);
+    assert!(menu.fold());
+    assert_eq!(said(&mut menu, 12), ["▸ build running 1m", "older idle 5m"]);
+    assert!(menu.fold());
+    assert_eq!(
+        said(&mut menu, 12),
+        [
+            "▾ build running 1m",
+            "▸ lint asks you 2m",
+            "docs done 4m",
+            "older idle 5m"
+        ]
+    );
+}
+
+#[test]
+fn the_arrows_close_the_branch_the_cursor_is_on_and_open_it_again() {
+    let mut menu = sessions();
+
+    // Out of a branch open over what it holds: closed where it stands, and
+    // the row keeps the cursor.
+    assert!(menu.browse(Way::Back));
+    assert_eq!(menu.chosen(), Some(&"build"));
+    assert_eq!(said(&mut menu, 12), ["▸ build running 1m", "older idle 5m"]);
+
+    // In under it: open again, the row still chosen.
+    assert!(menu.browse(Way::On));
+    assert_eq!(menu.chosen(), Some(&"build"));
+    assert_eq!(rows(&mut menu, 12).len(), 5);
+
+    // Out of a branch with no branch above it: closed, and then nothing
+    // to move to.
+    assert!(menu.browse(Way::Back));
+    assert!(menu.browse(Way::Back));
+    assert_eq!(menu.chosen(), Some(&"build"));
+    assert_eq!(said(&mut menu, 12), ["▸ build running 1m", "older idle 5m"]);
+}
+
+#[test]
+fn in_under_an_open_branch_is_its_first_row_and_out_of_a_row_is_the_branch_it_is_in() {
+    let mut menu = sessions();
+
+    // build → lint, the first row under it, and → test under that.
+    assert!(menu.browse(Way::On));
+    assert_eq!(menu.chosen(), Some(&"lint"));
+    assert!(menu.browse(Way::On));
+    assert_eq!(menu.chosen(), Some(&"test"));
+
+    // test holds nothing: out of it is lint, the branch it stands under,
+    // and not the root above that one.
+    assert!(menu.browse(Way::Back));
+    assert_eq!(menu.chosen(), Some(&"lint"));
+
+    // Out of lint, open over test: closed where it stands.
+    assert!(menu.browse(Way::Back));
+    assert_eq!(menu.chosen(), Some(&"lint"));
+    assert_eq!(
+        said(&mut menu, 12),
+        [
+            "▾ build running 1m",
+            "▸ lint asks you 2m",
+            "docs done 4m",
+            "older idle 5m"
+        ]
+    );
+
+    // In under it again: open once more, the row kept.
+    assert!(menu.browse(Way::On));
+    assert_eq!(menu.chosen(), Some(&"lint"));
+    assert_eq!(rows(&mut menu, 12).len(), 5);
+
+    // Closed and nested, out of it is the branch it stands under.
+    assert!(menu.browse(Way::Back));
+    assert!(menu.browse(Way::Back));
+    assert_eq!(menu.chosen(), Some(&"build"));
+
+    // And out of build, open over both of them: closed with them.
+    assert!(menu.browse(Way::Back));
+    assert_eq!(said(&mut menu, 12), ["▸ build running 1m", "older idle 5m"]);
+}
+
+#[test]
+fn in_at_a_row_with_nothing_beneath_it_is_the_row_after_what_its_branch_holds() {
+    let mut menu = sessions();
+
+    // In from build to lint, in to test under it, and then past everything
+    // lint holds to the row after it.
+    assert!(menu.browse(Way::On));
+    assert!(menu.browse(Way::On));
+    assert!(menu.browse(Way::On));
+    assert_eq!(menu.chosen(), Some(&"docs"));
+
+    // docs holds nothing: past everything build holds is older, at the left
+    // edge, and nothing stands after that.
+    assert!(menu.browse(Way::On));
+    assert_eq!(menu.chosen(), Some(&"older"));
+    assert!(menu.browse(Way::On));
+    assert_eq!(menu.chosen(), Some(&"older"));
+    assert!(menu.browse(Way::Back));
+    assert_eq!(menu.chosen(), Some(&"older"));
+}
+
+#[test]
+fn a_query_and_a_flat_list_leave_the_arrows_to_the_caret() {
+    // A list with nothing beneath anything is no tree: the arrows are not
+    // its to move.
+    let mut flat = commands();
+    assert!(!flat.browse(Way::On));
+    assert!(!flat.browse(Way::Back));
+    assert_eq!(flat.chosen(), Some(&"stop"));
+
+    // A tree the query has narrowed is flat: the row stands, the folds
+    // stand, and the caret is the key's.
+    let mut menu = sessions();
+    menu.step(Way::On);
+    assert!(menu.fold());
+    kind(&mut menu, "test");
+    let (_, caret) = menu.screen(40, 12, None);
+    assert_eq!(caret, Some((11, 4)));
+    assert!(!menu.browse(Way::On));
+    assert!(!menu.browse(Way::Back));
+    assert_eq!(menu.chosen(), Some(&"test"));
+
+    menu.key(Key::new(Code::Left));
+    let (_, moved) = menu.screen(40, 12, None);
+    assert_eq!(moved, Some((11, 3)));
+
+    // Nothing typed again: the tree as the folds left it.
+    menu.clear();
+    assert_eq!(said(&mut menu, 12)[1], "▸ lint asks you 2m");
+}
+
+#[test]
+fn what_is_typed_searches_every_row_and_clearing_it_brings_the_folds_back() {
+    let mut menu = sessions();
+
+    menu.step(Way::On);
+    assert!(menu.fold());
+    assert!(!rows(&mut menu, 12).iter().any(|row| row.contains("test")));
+
+    // Found inside a closed row, and listed flat: no chevron, and no fold
+    // to make of it.
+    kind(&mut menu, "test");
+    assert_eq!(said(&mut menu, 12), ["test idle 3m"]);
+    assert_eq!(menu.chosen(), Some(&"test"));
+    assert!(!menu.fold());
+
+    // Nothing typed: the tree again, with the row still closed.
+    menu.clear();
+    assert!(rows(&mut menu, 12)[1].starts_with("  ▸ lint"));
+
+    // A name is found by what it is called, not by how far in it stands.
+    kind(&mut menu, "lin");
+    assert_eq!(said(&mut menu, 12), ["lint asks you 2m"]);
+}
+
+#[test]
+fn a_closed_row_stays_closed_when_the_list_changes_and_is_left_where_it_is_no_parent() {
+    let mut menu = sessions();
+    menu.step(Way::On);
+    assert!(menu.fold());
+
+    // The list comes again, the same: what was closed is still closed.
+    let listed = named(&[
+        ("build", 0),
+        ("lint", 1),
+        ("test", 2),
+        ("docs", 1),
+        ("older", 0),
+    ]);
+    menu.relist(listed, same);
+    assert_eq!(menu.chosen(), Some(&"lint"));
+    assert!(rows(&mut menu, 12)[1].starts_with("  ▸ lint"));
+
+    // The agent beneath `lint` goes: it is no parent any more, and has no
+    // chevron to close.
+    let listed = named(&[("build", 0), ("lint", 1), ("docs", 1), ("older", 0)]);
+    menu.relist(listed, same);
+    assert!(rows(&mut menu, 12)[1].starts_with("    lint"));
+    assert!(!menu.fold());
+
+    // A new agent beneath it is open, the fold forgotten with the leaf.
+    let listed = named(&[
+        ("build", 0),
+        ("lint", 1),
+        ("fresh", 2),
+        ("docs", 1),
+        ("older", 0),
+    ]);
+    menu.relist(listed, same);
+    assert!(rows(&mut menu, 12)[1].starts_with("  ▾ lint"));
+}
+
+#[test]
+fn a_press_on_the_chevron_folds_and_a_press_elsewhere_on_the_row_chooses() {
+    let mut menu = sessions();
+    menu.screen(40, 12, None);
+
+    // Results begin on row 0. A nested chevron is distinct from its indent.
+    assert_eq!(menu.hit(0, 0, 40), Some(Hit::Fold));
+    assert_eq!(menu.chosen(), Some(&"build"));
+    assert_eq!(menu.hit(0, 5, 40), Some(Hit::Item));
+    assert_eq!(menu.hit(1, 0, 40), Some(Hit::Item));
+    assert_eq!(menu.chosen(), Some(&"lint"));
+    assert_eq!(menu.hit(1, 2, 40), Some(Hit::Fold));
+    assert_eq!(menu.hit(4, 0, 40), Some(Hit::Item));
+    assert_eq!(menu.chosen(), Some(&"older"));
+    assert_eq!(menu.hit(9, 0, 40), None);
+    assert_eq!(menu.hit(11, 0, 40), None);
+
+    // A query cannot use the hit map of the previous frame.
+    kind(&mut menu, "bui");
+    assert_eq!(menu.hit(0, 0, 40), None);
+    menu.screen(40, 12, None);
+    assert_eq!(menu.hit(0, 0, 40), Some(Hit::Item));
+}
+
+#[test]
+fn paging_moves_through_the_results_above_the_query() {
+    let mut menu = commands();
+    menu.screen(40, 4, None);
+    menu.page(Way::On);
+    assert_eq!(menu.chosen(), Some(&"name"));
+    menu.page(Way::Back);
+    assert_eq!(menu.chosen(), Some(&"stop"));
 }

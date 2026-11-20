@@ -27,6 +27,10 @@ name = "spawn"
 path = "tests/spawn.rs"
 harness = false
 
+[features]
+# The release build embeds a Wasm file built by the separate web target.
+web = []
+
 [dependencies]
 libc = "0.2"
 serde_json = { workspace = true }

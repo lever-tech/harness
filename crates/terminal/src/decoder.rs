@@ -122,7 +122,10 @@ fn step(bytes: &[u8], end: bool) -> Step {
         0x7f | 0x08 => key(Code::Backspace),
         b'\n' => Step::Key(Key::control('j'), 1),
         c @ 0x01..=0x1a => Step::Key(Key::control(char::from(c - 1 + b'a')), 1),
-        0x00 | 0x1c..=0x1f => key(Code::Other),
+        // Ctrl+_ is the one control byte above the letters that the editor
+        // reads as itself: the draft's undo where Ctrl+Z suspends.
+        0x1f => Step::Key(Key::control('_'), 1),
+        0x00 | 0x1c..=0x1e => key(Code::Other),
         first => {
             let length = match first {
                 0xc2..=0xdf => 2,

@@ -23,12 +23,15 @@
           src = ./.;
           cargoLock.lockFile = ./Cargo.lock;
           inherit doCheck;
-          cargoBuildFlags = [ "-p" "lh" "--bin" "lh" ];
+          cargoBuildFlags = [ "-p" "lh" "--bin" "lh" ]
+            ++ lib.optionals (!doCheck) [ "--features" "web" ];
           # Every workspace crate's tests, as `mk test` runs them.
           cargoTestFlags = [ "--workspace" ];
-          # `lld` links the page's module, which the build script of `lh`
-          # builds for the browser.
-          nativeBuildInputs = [ pkgs.installShellFiles pkgs.lld ];
+          nativeBuildInputs = [ pkgs.installShellFiles ] ++ lib.optionals (!doCheck) [ pkgs.lld ];
+          preBuild = lib.optionalString (!doCheck) ''
+            sh scripts/web-wasm "$PWD/target"
+            export LH_WEB_WASM="$PWD/target/wasm32-unknown-unknown/release/lh_web.wasm"
+          '';
           # The page `man lh` reads is the one the binary prints, captured
           # while the build has it, so nothing in the tree is a second copy of
           # it. A build that cannot run its own binary, a cross build, installs
@@ -55,7 +58,7 @@
             version = "0.0.0";
             src = ./.;
             cargoLock.lockFile = ./Cargo.lock;
-            nativeBuildInputs = [ pkgs.rustfmt pkgs.clippy pkgs.lld ] ++ extraInputs;
+            nativeBuildInputs = [ pkgs.rustfmt pkgs.clippy ] ++ extraInputs;
             doCheck = false;
             buildPhase = command;
             installPhase = "touch $out";
@@ -63,6 +66,10 @@
     in {
       devShells = forAll (system:
         let pkgs = pkgsFor system; in {
+          web = pkgs.mkShell {
+            inputsFrom = [ self.devShells.${system}.default ];
+            packages = [ pkgs.lld ];
+          };
           default = pkgs.mkShell {
             # Each worktree builds in its own `target/`, cargo's default, so
             # one worktree's tests never run another's `lh`.
@@ -84,6 +91,7 @@
       checks = forAll (system:
         let pkgs = pkgsFor system; in {
           tests = lh system true;
+          web = self.packages.${system}.default;
           # `fmt` needs no dependencies, so it stays a plain command with
           # nothing to resolve; `clippy` compiles every target and so uses the
           # same offline, lockfile-pinned vendoring the build does.
@@ -99,7 +107,7 @@
           clippy = lint system "clippy" [] "cargo clippy --offline --locked --workspace --all-targets -- -D warnings";
           # The portable crates must build for the browser target, as
           # `mk wasm-core` runs it.
-          wasm-core = lint system "wasm-core" [] "cargo check --offline --locked -p lh-core -p lh-wire -p lh-yaml -p lh-config -p lh-front -p lh-session -p lh-view --target wasm32-unknown-unknown";
+          wasm-core = lint system "wasm-core" [] "cargo check --offline --locked -p lh-core -p lh-wire -p lh-yaml -p lh-config -p lh-front -p lh-session -p lh-view -p lh-web --target wasm32-unknown-unknown";
         });
     };
 }

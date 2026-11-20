@@ -58,9 +58,9 @@ fn plain_edits_match_model() {
                     }
                 }
                 9 => {
-                    press(&mut editor, "ctrl+u");
-                    text.replace_range(start..cursor, "");
-                    cursor = start;
+                    editor.clear();
+                    text.clear();
+                    cursor = 0;
                 }
                 10 => {
                     press(&mut editor, "ctrl+w");

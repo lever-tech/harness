@@ -254,3 +254,33 @@ fn config_help_is_quiet_when_its_reader_closes_after_the_first_line() {
         .unwrap();
     assert_eq!(stderr, "");
 }
+
+#[test]
+fn edit_opens_the_selected_source_even_when_it_is_invalid() {
+    let root = tempdir();
+    let file = root.path().join("work config.yaml");
+    let editor = root.path().join("editor.sh");
+    fs::write(&file, "not: [valid\n").unwrap();
+    fs::write(&editor, "printf '%s\\n' '# repaired' > \"$1\"\n").unwrap();
+
+    let command = lh_testkit::lh(env!("CARGO_BIN_EXE_lh"), root.path());
+    let mut command = command;
+    command
+        .env("VISUAL", "sh ./editor.sh")
+        .env("EDITOR", "false")
+        .args(["config", "edit", "--config", "work config.yaml"]);
+    let edited = output(&mut command);
+    assert!(edited.status.success(), "{edited:?}");
+    assert_eq!(fs::read_to_string(file).unwrap(), "# repaired\n");
+}
+
+#[test]
+fn config_path_names_the_effective_file_without_reading_or_creating_it() {
+    let root = tempdir();
+    let file = root.path().join("not-yet.yaml");
+    let shown = run(root.path(), &["config", "path", "--config", "not-yet.yaml"]);
+
+    assert!(shown.status.success(), "{shown:?}");
+    assert_eq!(text(&shown), format!("{}\n", file.display()));
+    assert!(!file.exists());
+}

@@ -30,8 +30,8 @@ fn status(phase: Phase) -> Status {
 }
 
 /// Every fact whole, in the order shown.
-fn lines(live: &Live, now_ms: u64, width: usize) -> Vec<Line> {
-    let facts = live.facts(now_ms, width);
+fn lines(live: &Live<'_>, width: usize) -> Vec<Line> {
+    let facts = live.facts(width);
 
     facts.into_iter().flat_map(|fact| fact.lines).collect()
 }
@@ -41,59 +41,22 @@ fn text(lines: Vec<Line>) -> String {
     lines.iter().map(Line::text).collect::<Vec<_>>().join("\n")
 }
 
-/// Each owner phase has a wide and a narrow snapshot at the same supplied instant.
 #[test]
-fn phases_at_two_widths() {
+fn compact_phases_stay_on_the_border() {
     let cases = [
-        (
-            Phase::Queued,
-            "queued 5s · turn 18s",
-            "queued 5s ·\nturn 18s",
-        ),
-        (
-            Phase::Requested,
-            "⠹ requested 5s · turn 18s",
-            "⠹ requested\n5s · turn\n18s",
-        ),
-        (
-            Phase::Thinking,
-            "⠹ thinking 5s · turn 18s",
-            "⠹ thinking\n5s · turn\n18s",
-        ),
-        (
-            Phase::Generating,
-            "⠹ generating 5s · turn 18s",
-            "⠹ generating\n5s · turn\n18s",
-        ),
-        (Phase::Tool, "⠹ tool 5s · turn 18s", "⠹ tool 5s ·\nturn 18s"),
-        (
-            Phase::Agents,
-            "⠹ agents 5s · turn 18s",
-            "⠹ agents 5s\n· turn 18s",
-        ),
-        (
-            Phase::Approval,
-            "approval 5s · turn 18s",
-            "approval 5s\n· turn 18s",
-        ),
-        (
-            Phase::Retrying,
-            "⠹ retrying 5s · retry 2 in 2s · turn 18s",
-            "⠹ retrying\n5s · retry 2\nin 2s · turn\n18s",
-        ),
-        (
-            Phase::Compacting,
-            "⠹ compacting 5s · turn 18s",
-            "⠹ compacting\n5s · turn\n18s",
-        ),
-        (
-            Phase::Stopping,
-            "⠹ stopping 5s · turn 18s",
-            "⠹ stopping\n5s · turn\n18s",
-        ),
+        (Phase::Queued, Some("queued")),
+        (Phase::Requested, Some("⠋ request")),
+        (Phase::Thinking, Some("⠋ thinking")),
+        (Phase::Generating, Some("⠋ writing")),
+        (Phase::Tool, Some("⠋ tool")),
+        (Phase::Agents, Some("⠋ agents")),
+        (Phase::Approval, None),
+        (Phase::Retrying, Some("retry 2 in 2s")),
+        (Phase::Compacting, Some("⠋ compacting")),
+        (Phase::Stopping, Some("⠋ stopping")),
     ];
 
-    for (phase, wide, narrow) in cases {
+    for (phase, expected) in cases {
         let mut mirror = mirror(Vec::new());
         let mut owner = status(phase);
         if phase == Phase::Retrying {
@@ -105,8 +68,8 @@ fn phases_at_two_widths() {
         mirror.apply(Event::Status(Some(owner)));
         let live = Live::new(&mirror, 1000);
 
-        assert_eq!(text(lines(&live, 2000, 40)), wide, "{phase:?}, 40");
-        assert_eq!(text(lines(&live, 2000, 12)), narrow, "{phase:?}, 12");
+        assert_eq!(live.phase(2000).as_deref(), expected, "{phase:?}");
+        assert!(lines(&live, 12).is_empty(), "{phase:?}");
     }
 }
 
@@ -126,20 +89,20 @@ fn faults_and_questions() {
     let live = Live::new(&mirror, 1000);
 
     assert_eq!(
-        text(lines(&live, 2000, 40)),
-        "fault · DiskFull: cannot write\nallow? rm report\noutside workspace\napproval 5s · turn 18s"
+        text(lines(&live, 40)),
+        "fault · DiskFull: cannot write\nallow? rm report\noutside workspace"
     );
-    let narrow = lines(&live, 2000, 12);
+    let narrow = lines(&live, 12);
     assert_eq!(
         text(narrow.clone()),
-        "fault ·\nDiskFull:\ncannot write\nallow? rm\nreport\noutside\nworkspace\napproval 5s\n· turn 18s"
+        "fault ·\nDiskFull:\ncannot write\nallow? rm\nreport\noutside\nworkspace"
     );
     assert_eq!(narrow[0].spans[0].0, Style::Fault);
 
     mirror.status = None;
     let live = Live::new(&mirror, 2000);
-    assert!(text(lines(&live, 2000, 40)).contains("allow? call-1"));
-    assert!(text(lines(&live, 2000, 40)).contains("DiskFull"));
+    assert!(text(lines(&live, 40)).contains("allow? call-1"));
+    assert!(text(lines(&live, 40)).contains("DiskFull"));
 
     // The question says where a command would run when a profile named
     // the shell; the shell of every default says nothing.
@@ -157,46 +120,35 @@ fn faults_and_questions() {
         });
         let live = Live::new(&named, 1000);
 
-        assert_eq!(text(lines(&live, 2000, 40)), format!("{asked}\na rule"));
+        assert_eq!(text(lines(&live, 40)), format!("{asked}\na rule"));
     }
 }
 
-/// Working phases animate; queued and approval phases are still between timer boundaries.
+/// Status animation schedules a repaint only at the next distinct frame.
 #[test]
-fn animation_and_still_phases() {
-    for phase in [Phase::Queued, Phase::Approval, Phase::Requested] {
-        let mut mirror = mirror(Vec::new());
-        mirror.status = Some(status(phase));
-        let live = Live::new(&mirror, 1000);
-        let before = text(lines(&live, 1000, 80));
-        let after = text(lines(&live, 1100, 80));
-
-        if phase == Phase::Requested {
-            assert_ne!(before, after);
-        } else {
-            assert_eq!(before, after);
-        }
-    }
-}
-
-/// The surface says when it next changes by itself: painting sooner shows nothing new.
-#[test]
-fn due_is_the_next_change() {
+fn animated_phases_schedule_and_waiting_phases_do_not() {
     let mut mirror = mirror(Vec::new());
     assert_eq!(Live::new(&mirror, 0).due(5), None);
 
-    for phase in [Phase::Queued, Phase::Approval, Phase::Requested] {
-        let mut owner = status(phase);
-        owner.phase_elapsed_ms = 4250;
-        owner.turn_elapsed_ms = 17600;
-        mirror.status = Some(owner);
-
+    for phase in [
+        Phase::Queued,
+        Phase::Approval,
+        Phase::Requested,
+        Phase::Thinking,
+    ] {
+        mirror.status = Some(status(phase));
         let live = Live::new(&mirror, 1000);
-        let now = text(lines(&live, 1030, 80));
-        let due = live.due(1030).unwrap();
+        let current = live.phase(1030);
 
-        assert_eq!(now, text(lines(&live, due - 1, 80)), "{phase:?}");
-        assert_ne!(now, text(lines(&live, due, 80)), "{phase:?}");
+        assert_eq!(current, live.phase(1124));
+        if matches!(phase, Phase::Requested | Phase::Thinking) {
+            assert_eq!(live.due(1030), Some(1125));
+            assert_ne!(current, live.phase(1125));
+            assert_eq!(live.due(u64::MAX), None);
+        } else {
+            assert_eq!(live.due(1030), None);
+            assert_eq!(current, live.phase(9000));
+        }
     }
 }
 
@@ -209,48 +161,28 @@ fn timer_boundaries() {
         in_ms: 2001,
         attempt: 2,
     });
-    mirror.status = Some(owner.clone());
+    mirror.status = Some(owner);
     let live = Live::new(&mirror, 1000);
 
-    assert!(text(lines(&live, 999, 80)).contains("retry 2 in 3s"));
-    assert!(text(lines(&live, 1001, 80)).contains("retry 2 in 2s"));
-    assert!(text(lines(&live, 9000, 80)).contains("retry 2 in 0s"));
-    assert!(text(lines(&live, u64::MAX, 80)).contains("retry 2 in 0s"));
-
-    owner.phase_elapsed_ms = u64::MAX;
-    owner.turn_elapsed_ms = u64::MAX;
-    mirror.status = Some(owner);
-    let saturated = Live::new(&mirror, 0);
-    assert!(text(lines(&saturated, u64::MAX, 80)).contains("307445734561825m51s"));
-    for width in [40, 12, 1, 0] {
-        assert!(
-            lines(&saturated, u64::MAX, width)
-                .iter()
-                .all(|line| columns(&line.text()) <= width)
-        );
-    }
+    assert_eq!(live.due(1000), Some(1001));
+    assert_eq!(live.due(1001), Some(2001));
+    assert_eq!(live.phase(999).as_deref(), Some("retry 2 in 3s"));
+    assert_eq!(live.phase(1001).as_deref(), Some("retry 2 in 2s"));
+    assert_eq!(live.phase(9000).as_deref(), Some("retry 2 in 0s"));
+    assert_eq!(live.phase(u64::MAX), live.phase(9000));
+    assert_eq!(live.due(9000), None);
 }
 
-/// A new owner snapshot replaces ages and retry state instead of inheriting a client phase.
 #[test]
-fn owner_updates_and_call_label() {
+fn a_status_call_label_does_not_repeat_the_transcript() {
     let mut mirror = mirror(Vec::new());
-    let first = Live::new(&mirror, 1000);
-    assert!(lines(&first, 9999, 40).is_empty());
-
     let mut owner = status(Phase::Tool);
     owner.call = Some("echo 世界".into());
     mirror.status = Some(owner);
     let tool = Live::new(&mirror, 1000);
-    assert_eq!(
-        text(lines(&tool, 2000, 40)),
-        "⠹ tool 5s · turn 18s\necho 世界"
-    );
 
-    mirror.status = Some(status(Phase::Thinking));
-    let thinking = Live::new(&mirror, 2000);
-    assert_eq!(text(lines(&thinking, 2000, 40)), "⠋ thinking 4s · turn 17s");
-    assert!(text(lines(&tool, 2000, 40)).contains("echo 世界"));
+    assert_eq!(tool.phase(2000).as_deref(), Some("⠋ tool"));
+    assert!(lines(&tool, 40).is_empty());
 }
 
 /// The full local end datetime is durable footer detail, including pre-epoch offsets.

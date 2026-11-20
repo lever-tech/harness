@@ -50,10 +50,13 @@ pub struct Brief {
     pub model: String,
     pub turns: u64,
     pub usage: UsageTotal,
-    /// The model's window, where its profile states it: what the context is
-    /// shown against.
+    /// The owner's auto-compaction threshold, where configured: the context
+    /// budget shown to the user, not the model's raw window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_tokens: Option<u64>,
+    /// Estimated current input, including additions since the last measurement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_used: Option<u64>,
     /// When it last took a prompt, or began or ended a turn.
     pub active_ms: u64,
     /// The running turn's phase.
@@ -129,12 +132,35 @@ pub fn list<'a>(
     briefs: impl IntoIterator<Item = &'a Brief>,
     near: Option<&str>,
 ) -> Vec<(usize, &'a Brief)> {
-    let briefs: Vec<&Brief> = briefs.into_iter().collect();
+    let briefs: Vec<&'a Brief> = briefs.into_iter().collect();
+    let ranks = ranked(&briefs);
+    let near = near.map(root);
 
-    // How each session stands with all beneath it.
+    let listed = briefs.into_iter().filter(|brief| {
+        let quiet = ranks[brief.id.as_str()].0 == Attention::Idle;
+
+        brief.saved && (brief.parent().is_none() || Some(root(&brief.id)) == near || !quiet)
+    });
+
+    ordered(&ranks, listed)
+}
+
+/// Every saved session in the order of the list, each with how far beneath
+/// its root it is: the whole tree, of which [`list`] leaves out the agents
+/// that need nobody and stand in another tree.
+pub fn tree<'a>(briefs: impl IntoIterator<Item = &'a Brief>) -> Vec<(usize, &'a Brief)> {
+    let briefs: Vec<&'a Brief> = briefs.into_iter().collect();
+    let ranks = ranked(&briefs);
+    let listed = briefs.into_iter().filter(|brief| brief.saved);
+
+    ordered(&ranks, listed)
+}
+
+/// How each session stands with all beneath it.
+fn ranked<'a>(briefs: &[&'a Brief]) -> BTreeMap<&'a str, Rank> {
     let mut ranks: BTreeMap<&str, Rank> = BTreeMap::new();
 
-    for brief in &briefs {
+    for brief in briefs {
         let own = brief.rank();
         let mut above = Some(brief.id.as_str());
 
@@ -146,17 +172,17 @@ pub fn list<'a>(
         }
     }
 
-    let near = near.map(root);
-    let mut listed: Vec<&Brief> = briefs
-        .into_iter()
-        .filter(|brief| brief.saved)
-        .filter(|brief| {
-            let quiet = ranks[brief.id.as_str()].0 == Attention::Idle;
+    ranks
+}
 
-            brief.parent().is_none() || Some(root(&brief.id)) == near || !quiet
-        })
-        .collect();
-    listed.sort_by_cached_key(|brief| path(&ranks, brief));
+/// `listed` in the order of the list, each with how far beneath its root it
+/// is.
+fn ordered<'a>(
+    ranks: &BTreeMap<&'a str, Rank>,
+    listed: impl Iterator<Item = &'a Brief>,
+) -> Vec<(usize, &'a Brief)> {
+    let mut listed: Vec<&Brief> = listed.collect();
+    listed.sort_by_cached_key(|brief| path(ranks, brief));
 
     let depth = |brief: &Brief| brief.id.matches('/').count();
     listed
@@ -175,7 +201,7 @@ fn root(session: &str) -> &str {
 
 /// What a session is sorted by: how each session from its root down to it
 /// stands, with the id that tells apart two that stand alike.
-fn path<'a>(ranks: &BTreeMap<&str, Rank>, brief: &'a Brief) -> Vec<(Rank, &'a str)> {
+fn path<'a>(ranks: &BTreeMap<&'a str, Rank>, brief: &'a Brief) -> Vec<(Rank, &'a str)> {
     let ends = brief.id.match_indices('/').map(|(at, _)| at);
 
     ends.chain([brief.id.len()])
@@ -201,6 +227,7 @@ mod tests {
             turns: 1,
             usage: UsageTotal::default(),
             context_tokens: None,
+            context_used: None,
             active_ms,
             phase: None,
             call: None,
@@ -296,5 +323,25 @@ mod tests {
         // From within its tree it is listed, right beneath its parent.
         let near: Vec<_> = ids(Some("new")).collect();
         assert_eq!(near[4..], [(0, "new"), (1, "new/resting"), (0, "old")]);
+
+        // The whole tree holds every saved session: an agent that needs
+        // nobody stands under its parent, in the order it would be found
+        // in from there.
+        let whole: Vec<(usize, &str)> = tree(&briefs)
+            .into_iter()
+            .map(|(depth, brief)| (depth, brief.id.as_str()))
+            .collect();
+        assert_eq!(
+            whole,
+            [
+                (1, "parent/asking"),
+                (0, "failed"),
+                (0, "unseen"),
+                (0, "running"),
+                (0, "new"),
+                (1, "new/resting"),
+                (0, "old")
+            ]
+        );
     }
 }

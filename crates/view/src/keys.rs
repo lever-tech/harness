@@ -1,9 +1,8 @@
 //! From keys to commands.
 //!
 //! A binding is a sequence of keys in one focus: `ctrl+p`, `g g`, `z M`.
-//! The keymap is built from the command table and whatever the person bound
-//! differently, and is the only place a key gets its meaning: a surface
-//! sends every key here and acts on the answer.
+//! The keymap is built from the command table. A surface sends every key
+//! here and acts on the answer.
 //!
 //! In the history a count may come first (`5 j`). In the draft a key that
 //! is no binding is text, so only chords and named keys are bound there.
@@ -14,57 +13,10 @@ use std::collections::BTreeMap;
 /// The keys of a binding written as `ctrl+p`, `g g` or `shift+enter`: keys
 /// apart by spaces, modifiers joined by `+`, a character as itself.
 pub fn parse(binding: &str) -> Option<Vec<Key>> {
-    let keys: Option<Vec<Key>> = binding.split(' ').map(key).collect();
-
-    keys.filter(|keys| !keys.is_empty())
-}
-
-fn key(text: &str) -> Option<Key> {
-    // A lone `+` is the character.
-    let (modifiers, name) = match text.rsplit_once('+') {
-        Some((modifiers, name)) if !name.is_empty() => (modifiers, name),
-        _ => ("", text),
-    };
-
-    let code = match name {
-        "esc" => Code::Esc,
-        "enter" => Code::Enter,
-        "tab" => Code::Tab,
-        "space" => Code::Char(' '),
-        "backspace" => Code::Backspace,
-        "delete" => Code::Delete,
-        "left" => Code::Left,
-        "right" => Code::Right,
-        "up" => Code::Up,
-        "down" => Code::Down,
-        "home" => Code::Home,
-        "end" => Code::End,
-        "pageup" => Code::PageUp,
-        "pagedown" => Code::PageDown,
-        _ => {
-            let mut chars = name.chars();
-            let first = chars.next()?;
-
-            match chars.next() {
-                None => Code::Char(first),
-                Some(_) => return None,
-            }
-        }
-    };
-
-    let mut key = Key::new(code);
-    if !modifiers.is_empty() {
-        for modifier in modifiers.split('+') {
-            match modifier {
-                "ctrl" => key.control = true,
-                "alt" => key.alt = true,
-                "shift" => key.shift = true,
-                _ => return None,
-            }
-        }
-    }
-
-    Some(key.for_binding())
+    binding
+        .split(' ')
+        .map(|text| Key::read(text).map(Key::for_binding))
+        .collect()
 }
 
 /// How a binding reads in the palette and in help.
@@ -142,7 +94,9 @@ impl Keymap {
                     return Err(Fault::Untypable((*binding).into()));
                 }
 
-                bound.insert((*focus, keys), command);
+                if bound.insert((*focus, keys), command).is_some() {
+                    return Err(Fault::Shadows((*binding).into(), (*binding).into()));
+                }
             }
         }
 

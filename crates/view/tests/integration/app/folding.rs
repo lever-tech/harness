@@ -59,30 +59,37 @@ fn global_folding_keeps_the_selected_call_or_its_group_in_a_small_screen() {
         0,
     );
     text(&mut app);
-    kind(&mut app, "j");
-    assert!(selected(&mut app)[0].starts_with("shell"));
+    kind(&mut app, "jj");
+    assert!(selected(&mut app)[0].contains("shell"));
 
     kind(&mut app, "zM");
-    assert!(selected(&mut app)[0].starts_with("2 calls"));
+    assert!(selected(&mut app)[0].contains("2 calls"));
     kind(&mut app, "zR");
-    assert!(selected(&mut app)[0].starts_with("shell"));
+    assert!(selected(&mut app)[0].contains("2 calls"));
     assert_eq!(app.focus(), Focus::History);
 }
 
-/// Opening and closing a call use its state, not the branch glyph of its open group.
+/// Enter toggles the item under the cursor, and its label remains available.
 #[test]
-fn opening_a_call_in_an_open_group_reveals_its_body_without_toggling_twice() {
+fn enter_toggles_a_call_and_its_group_independently() {
     let mut app = worked();
-    kind(&mut app, "j");
+    kind(&mut app, "jj");
     assert!(!text(&mut app).contains("ok"));
 
-    kind(&mut app, "zo");
-    assert_eq!(selected(&mut app).last().unwrap(), "ok");
-    kind(&mut app, "zo");
-    assert_eq!(selected(&mut app).last().unwrap(), "ok");
-    kind(&mut app, "h");
+    let enter = Key::new(Code::Enter);
+    press(&mut app, enter);
+    assert!(selected(&mut app).last().unwrap().ends_with(" ok"));
+    assert!(text(&mut app).contains("▾ 2 calls"));
+    press(&mut app, enter);
     assert!(!text(&mut app).contains("ok"));
-    assert!(!text(&mut app).contains("2 calls"));
+
+    kind(&mut app, "k");
+    press(&mut app, enter);
+    assert!(text(&mut app).contains("▸ 2 calls"));
+    assert!(!text(&mut app).contains("shell"));
+    press(&mut app, enter);
+    assert!(text(&mut app).contains("▾ 2 calls"));
+    assert!(text(&mut app).contains("shell"));
 }
 
 /// One chord goes around the three levels from the draft, says which it
@@ -119,7 +126,7 @@ fn the_zoom_goes_around_from_the_draft_and_says_where_it_is() {
 fn stepping_the_zoom_stops_at_its_ends_and_forgets_folds_made_by_hand() {
     let mut app = worked();
 
-    kind(&mut app, "jzo");
+    kind(&mut app, "jjl");
     assert!(text(&mut app).contains("ok"));
 
     kind(&mut app, "zm");
@@ -137,4 +144,55 @@ fn stepping_the_zoom_stops_at_its_ends_and_forgets_folds_made_by_hand() {
     let shown = text(&mut app);
     assert!(shown.contains("everything:"));
     assert_eq!(shown.matches("ok").count(), 2);
+}
+
+#[test]
+fn live_reasoning_keeps_its_fold_and_selection_when_recorded() {
+    use lh_session::machine::Delta;
+
+    for open in [true, false] {
+        let mut app = following();
+        app.handle(recorded(0, started(1)), 0);
+        app.handle(recorded(1, user("begin")), 0);
+        let more = "\nOne more line of reasoning.".repeat(20);
+        app.handle(
+            event(Event::Live(Live::Delta(Delta::Reasoning(format!(
+                "preview\nlive detail{more}",
+            ))))),
+            0,
+        );
+        app.handle(
+            event(Event::Live(Live::Delta(Delta::Text("reply".into())))),
+            0,
+        );
+        text(&mut app);
+        press(&mut app, Key::new(Code::Esc));
+        kind(&mut app, "Gk");
+        if !open {
+            enter(&mut app);
+        }
+        let before = text(&mut app);
+        assert_eq!(before.contains("live detail"), open);
+        let at = before
+            .lines()
+            .position(|line| line.contains("thinking · preview"));
+        assert!(at.is_some());
+
+        let reply = message(serde_json::json!({
+            "role": "assistant", "reasoning": format!("preview\nfinal detail{more}"), "content": "reply",
+        }));
+        app.handle(recorded(2, reply), 0);
+        let after = text(&mut app);
+        assert_eq!(after.contains("final detail"), open);
+        assert_eq!(
+            after
+                .lines()
+                .position(|line| line.contains("thought · preview")),
+            at
+        );
+        assert!(selected(&mut app)[0].contains("thought"));
+
+        enter(&mut app);
+        assert_eq!(text(&mut app).contains("final detail"), !open);
+    }
 }

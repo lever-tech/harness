@@ -20,6 +20,7 @@ impl App {
         self.tries = self.tries.saturating_add(1);
         self.again = Some(now_ms.saturating_add(wait));
 
+        self.notice = None;
         self.lost = Some(match why {
             Some(why) => format!("no connection to lh ({why}): trying again"),
             None => "the connection to lh is gone: connecting again".into(),
@@ -29,6 +30,9 @@ impl App {
             view.lose();
         }
         self.creating = None;
+        // A `Done` that answers the delete asked for is gone with the
+        // connection: nothing is promised about it from here.
+        self.deleting = None;
         self.along.lose();
     }
 
@@ -37,6 +41,7 @@ impl App {
         self.lost = None;
         self.again = None;
         self.tries = 0;
+        self.watching = true;
 
         intents.push(Intent::Send(Up::Watch));
         intents.push(Intent::Send(Up::Recall));

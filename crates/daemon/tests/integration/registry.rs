@@ -113,6 +113,7 @@ pub(super) fn idle(mark: u64) -> Report {
             ..Glance::default()
         },
         context_tokens: None,
+        context_used: None,
         phase: None,
         call: None,
         ended: None,

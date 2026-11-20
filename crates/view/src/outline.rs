@@ -10,13 +10,11 @@
 //!
 //! - plain: lines that are always there (a prompt, an answer);
 //! - leaf: a header, and a body under it when open (a call and its output);
-//! - group: its children when open, one summary line when closed (the calls
-//!   between two answers, what a rewind left behind).
+//! - group: a summary, then its children when open (the calls between two
+//!   answers, what a rewind left behind).
 //!
-//! The first column of a row is its glyph, and a click on it folds: a leaf
-//! at the left edge folds itself, and every row of a group's child folds
-//! the group, so a long list closes from anywhere in it. The rest of a row
-//! belongs to its block.
+//! Only a chevron discloses its item. Branches and rails mark the tree;
+//! the rest of a row belongs to its block.
 use std::{
     collections::{BTreeMap, BTreeSet},
     rc::Rc,
@@ -49,7 +47,7 @@ pub enum Shape {
 pub trait Content<K> {
     type Line;
 
-    /// A plain block's lines; a leaf's header; a closed group's summary.
+    /// A plain block's lines; a leaf's header; a group's summary.
     fn head(&self, key: &K, width: usize) -> Vec<Self::Line>;
 
     /// What an open leaf shows under its header.
@@ -74,6 +72,22 @@ pub enum Glyph {
     Blank,
 }
 
+impl Glyph {
+    /// How it is painted, in two columns: the mark and a space, or two
+    /// spaces where nothing is marked. What shows a tree spells it here.
+    pub fn mark(self) -> &'static str {
+        match self {
+            Self::None => "",
+            Self::Closed => "▸ ",
+            Self::Open => "▾ ",
+            Self::Branch => "├ ",
+            Self::Last => "└ ",
+            Self::Rail => "│ ",
+            Self::Blank => "  ",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Part {
     /// The empty row that sets a block at the left edge apart from the one
@@ -87,10 +101,11 @@ pub enum Part {
 pub struct Row<K, L> {
     pub key: K,
     pub part: Part,
-    pub depth: usize,
     pub glyph: Glyph,
-    /// What a click on the glyph folds or unfolds.
-    pub folds: Option<K>,
+    /// Columns the indent and the glyph take on this screen.
+    gutter: usize,
+    /// The group this block stands under: where a step out of it goes.
+    parent: Option<K>,
     lines: Option<Rc<[L]>>,
 }
 
@@ -104,17 +119,16 @@ impl<K, L> Row<K, L> {
         }
     }
 
-    /// Columns the glyph and the indent before it take.
+    /// Columns the indent and the glyph take on this screen.
     pub fn gutter(&self) -> usize {
-        gutter(self.depth, self.glyph != Glyph::None)
+        self.gutter
     }
 }
 
 fn gutter(depth: usize, marked: bool) -> usize {
     match (depth, marked) {
-        (0, false) => 0,
-        (0, true) => 2,
-        (depth, _) => depth * 2,
+        (depth, false) => depth * 2,
+        (depth, true) => depth * 2 + 2,
     }
 }
 
@@ -142,6 +156,7 @@ pub struct Outline<K, L> {
     lines: BTreeMap<K, Lines<L>>,
     rows: Vec<Row<K, L>>,
     height: usize,
+    tail_space: bool,
 }
 
 impl<K: Copy + Ord, L> Default for Outline<K, L> {
@@ -153,6 +168,7 @@ impl<K: Copy + Ord, L> Default for Outline<K, L> {
             lines: BTreeMap::new(),
             rows: Vec::new(),
             height: 0,
+            tail_space: false,
         }
     }
 }
@@ -175,6 +191,38 @@ impl<K: Copy + Ord, L> Outline<K, L> {
         self.lines.clear();
     }
 
+    /// Retire a provisional block. Its successor, if any, takes its place
+    /// and fold even if the successor's default differs. Lines draw afresh.
+    pub(crate) fn finish(&mut self, from: K, to: Option<K>, flip_default: bool) {
+        let mut visible = false;
+        self.rows.retain_mut(|row| {
+            if row.key != from {
+                return true;
+            }
+            visible = true;
+            if let Some(to) = to {
+                row.key = to;
+            }
+            to.is_some()
+        });
+
+        let toggled = self.toggled.remove(&from);
+        if let Some(to) = to
+            && (visible || toggled)
+            && toggled != flip_default
+        {
+            self.toggled.insert(to);
+        }
+        if self.cursor == Some(from) {
+            self.cursor = to;
+        }
+        if let Scroll::Pin { key, part, at } = self.scroll
+            && key == from
+        {
+            self.scroll = to.map_or(Scroll::Follow, |key| Scroll::Pin { key, part, at });
+        }
+    }
+
     /// Lays the tree out for a screen of `width` by `height`. Everything
     /// else reads this layout, so it comes first after any change.
     pub fn lay(
@@ -184,6 +232,10 @@ impl<K: Copy + Ord, L> Outline<K, L> {
         width: usize,
         height: usize,
     ) {
+        // Where the pin holds now: the part it sits on may be about to go.
+        let top = self.top();
+        let held = self.held(top);
+
         self.height = height;
 
         let mut kept = BTreeMap::new();
@@ -201,7 +253,7 @@ impl<K: Copy + Ord, L> Outline<K, L> {
             if let Some((depth, group)) = hidden
                 && block.depth > depth
             {
-                self.stand_in(block.key, group);
+                self.stand_in(block.key, group, top);
                 continue;
             }
             hidden = None;
@@ -215,15 +267,10 @@ impl<K: Copy + Ord, L> Outline<K, L> {
             let open = self.is_open(block);
             let last = is_last(blocks, index);
 
-            if let Shape::Group { .. } = block.shape
-                && open
-            {
-                groups.resize(block.depth + 1, block.key);
-                continue;
-            }
-
             let marked = block.depth > 0 || block.shape != Shape::Plain;
-            let room = width.saturating_sub(gutter(block.depth, marked));
+            // A narrow screen still keeps a column for the text.
+            let gutter = gutter(block.depth, marked).min(width.saturating_sub(1));
+            let room = width.saturating_sub(gutter);
 
             let fresh = |lines: &Lines<L>| lines.stamp == block.stamp && lines.width == room;
             let mut lines = match self.lines.remove(&block.key) {
@@ -245,39 +292,28 @@ impl<K: Copy + Ord, L> Outline<K, L> {
                 rows.push(Row {
                     key: block.key,
                     part: Part::Gap,
-                    depth: 0,
                     glyph: Glyph::None,
-                    folds: None,
+                    gutter: 0,
+                    parent: None,
                     lines: None,
                 });
             }
 
-            // At the left edge a block folds itself; under a group, every
-            // row of it folds the group.
-            let (first, further, folds) = match (parent, block.shape) {
-                (Some(parent), _) if last => (Glyph::Last, Glyph::Blank, Some(parent)),
-                (Some(parent), _) => (Glyph::Branch, Glyph::Rail, Some(parent)),
-                (None, Shape::Plain) => (Glyph::None, Glyph::None, None),
-                (None, _) if open => (Glyph::Open, Glyph::Rail, Some(block.key)),
-                (None, _) => (Glyph::Closed, Glyph::Blank, Some(block.key)),
-            };
-            // A closed group under a group shows that it opens.
-            let first = match block.shape {
-                Shape::Group { .. } => Glyph::Closed,
-                _ => first,
-            };
-            let folds = match block.shape {
-                Shape::Group { .. } => Some(block.key),
-                _ => folds,
+            let (first, further) = match (block.shape, parent) {
+                (Shape::Plain, Some(_)) if last => (Glyph::Last, Glyph::Blank),
+                (Shape::Plain, Some(_)) => (Glyph::Branch, Glyph::Rail),
+                (Shape::Plain, None) => (Glyph::None, Glyph::None),
+                (_, _) if open => (Glyph::Open, Glyph::Rail),
+                (_, _) => (Glyph::Closed, Glyph::Blank),
             };
 
             for line in 0..lines.head.len() {
                 rows.push(Row {
                     key: block.key,
                     part: Part::Head(line),
-                    depth: block.depth,
                     glyph: if line == 0 { first } else { further },
-                    folds,
+                    gutter,
+                    parent,
                     lines: Some(lines.head.clone()),
                 });
             }
@@ -287,23 +323,27 @@ impl<K: Copy + Ord, L> Outline<K, L> {
                     rows.push(Row {
                         key: block.key,
                         part: Part::Body(line),
-                        depth: block.depth,
                         glyph: further,
-                        folds,
+                        gutter,
+                        parent,
                         lines: Some(body.clone()),
                     });
                 }
             }
 
             if let Shape::Group { .. } = block.shape {
-                hidden = Some((block.depth, block.key));
+                if open {
+                    groups.resize(block.depth + 1, block.key);
+                } else {
+                    hidden = Some((block.depth, block.key));
+                }
             }
             kept.insert(block.key, lines);
         }
 
         self.lines = kept;
         self.rows = rows;
-        self.settle();
+        self.settle(held);
     }
 
     /// Reports the block's own fold state, regardless of its parent's glyph.
@@ -318,7 +358,7 @@ impl<K: Copy + Ord, L> Outline<K, L> {
 
     /// A closed group hides `key`: a cursor or a pin on it is on the group
     /// from now on, so closing never loses the place.
-    fn stand_in(&mut self, key: K, group: K) {
+    fn stand_in(&mut self, key: K, group: K, top: usize) {
         if self.cursor == Some(key) {
             self.cursor = Some(group);
         }
@@ -327,6 +367,12 @@ impl<K: Copy + Ord, L> Outline<K, L> {
         } = self.scroll
             && pinned == key
         {
+            // The group's head keeps the screen row it had.
+            let at = match self.index(group, Part::Head(0)) {
+                Some(index) => index.saturating_sub(top),
+                None => at,
+            };
+
             self.scroll = Scroll::Pin {
                 key: group,
                 part: Part::Head(0),
@@ -335,19 +381,38 @@ impl<K: Copy + Ord, L> Outline<K, L> {
         }
     }
 
-    /// After a layout: a cursor on a group that opened is on the first
-    /// thing the group shows; a cursor or a pin on what is gone is dropped.
-    fn settle(&mut self) {
+    /// The screen row the pinned block's head has now: where a pin on one
+    /// of its parts stands when that part goes.
+    fn held(&self, top: usize) -> Option<usize> {
+        let Scroll::Pin { key, .. } = self.scroll else {
+            return None;
+        };
+
+        self.index(key, Part::Head(0))
+            .map(|index| index.saturating_sub(top))
+    }
+
+    /// A cursor on what is no longer in the layout is dropped; a pin on a
+    /// part that went moves to the head that stands for it.
+    fn settle(&mut self, held: Option<usize>) {
         if let Some(key) = self.cursor
             && self.index(key, Part::Head(0)).is_none()
         {
-            let within = self.place(key, Part::Head(0));
-            self.cursor = within.map(|row| self.rows[row].key);
+            self.cursor = None;
         }
-        if let Scroll::Pin { key, part, .. } = self.scroll
-            && self.place(key, part).is_none()
+        if let Scroll::Pin { key, part, at } = self.scroll
+            && self.index(key, part).is_none()
         {
-            self.scroll = Scroll::Follow;
+            let at = held.unwrap_or(at);
+
+            self.scroll = match self.index(key, Part::Head(0)) {
+                Some(_) => Scroll::Pin {
+                    key,
+                    part: Part::Head(0),
+                    at,
+                },
+                None => Scroll::Follow,
+            };
         }
     }
 
@@ -355,27 +420,33 @@ impl<K: Copy + Ord, L> Outline<K, L> {
         (self.rows.iter()).position(|row| row.key == key && row.part == part)
     }
 
-    /// Where a pin holds: its row, or the first row of what an open group
-    /// shows instead of a line of its own.
-    fn place(&self, key: K, part: Part) -> Option<usize> {
-        let under = || (self.rows.iter()).position(|row| row.folds == Some(key));
-
-        self.index(key, part).or_else(under)
-    }
-
     /// Every row, top to bottom.
     pub fn rows(&self) -> &[Row<K, L>] {
         &self.rows
     }
 
+    /// Leave one unselectable row after the last content row, when there is room.
+    pub fn with_tail_space(mut self) -> Self {
+        self.tail_space = true;
+        self
+    }
+
+    fn last_top(&self) -> usize {
+        let gap = usize::from(self.tail_space && self.height > 1 && !self.rows.is_empty());
+        self.rows
+            .len()
+            .saturating_add(gap)
+            .saturating_sub(self.height)
+    }
+
     /// The first row on screen.
     pub fn top(&self) -> usize {
-        let most = self.rows.len().saturating_sub(self.height);
+        let most = self.last_top();
 
         match self.scroll {
             Scroll::Follow => most,
             Scroll::Pin { key, part, at } => {
-                let row = self.place(key, part).unwrap_or(most);
+                let row = self.index(key, part).unwrap_or(most);
                 row.saturating_sub(at).min(most)
             }
         }
@@ -401,7 +472,7 @@ impl<K: Copy + Ord, L> Outline<K, L> {
     /// Moves the rows by `lines`, down the tree when positive. At the end
     /// it follows again.
     pub fn scroll(&mut self, lines: isize) {
-        let most = self.rows.len().saturating_sub(self.height);
+        let most = self.last_top();
         let top = self.top().saturating_add_signed(lines).min(most);
 
         self.pin(top, 0);
@@ -426,49 +497,19 @@ impl<K: Copy + Ord, L> Outline<K, L> {
     }
 
     /// Folds or unfolds `key`. Lay out again afterwards. While following,
-    /// the end stays in sight; otherwise what was folded stays on the screen
-    /// row its first line was on.
+    /// the end stays in sight; otherwise what the pin holds stays on its
+    /// screen row.
     pub fn toggle(&mut self, key: K) {
         if !self.toggled.remove(&key) {
             self.toggled.insert(key);
         }
-        if self.follows() {
-            return;
-        }
-
-        let of_it =
-            |row: &Row<K, L>| row.part != Part::Gap && (row.key == key || row.folds == Some(key));
-
-        if let Some(at) = self.screen().iter().position(of_it) {
-            self.scroll = Scroll::Pin {
-                key,
-                part: Part::Head(0),
-                at,
-            };
-        }
     }
 
-    /// Forgets every fold the person made: each block is as its shape
-    /// says again. Lay out again afterwards. While following, the end
-    /// stays in sight; otherwise the cursor's block, or what stands in for
-    /// it, stays on its screen row.
+    /// Forgets every fold the person made: each block is as its shape says
+    /// again. Lay out again afterwards. What the pin holds, or the end
+    /// while following, stays on its screen row.
     pub fn unfold(&mut self) {
         self.toggled.clear();
-
-        let Some(cursor) = self.cursor.filter(|_| !self.follows()) else {
-            return;
-        };
-        let of_it = |row: &Row<K, L>| {
-            row.part != Part::Gap && (row.key == cursor || row.folds == Some(cursor))
-        };
-
-        if let Some(at) = self.screen().iter().position(of_it) {
-            self.scroll = Scroll::Pin {
-                key: cursor,
-                part: Part::Head(0),
-                at,
-            };
-        }
     }
 
     /// What a click on screen row `y`, column `x` means.
@@ -479,16 +520,17 @@ impl<K: Copy + Ord, L> Outline<K, L> {
         }
 
         let gutter = row.gutter();
-        let on_glyph = gutter > 0 && (gutter - 2..gutter).contains(&x);
+        let on_glyph = gutter >= 2 && (gutter - 2..gutter).contains(&x);
 
-        match row.folds {
-            Some(key) if on_glyph => Some(Hit::Fold(key)),
-            _ => Some(Hit::Block {
-                key: row.key,
-                part: row.part,
-                column: x.saturating_sub(gutter),
-            }),
+        if on_glyph && matches!(row.glyph, Glyph::Closed | Glyph::Open) {
+            return Some(Hit::Fold(row.key));
         }
+
+        Some(Hit::Block {
+            key: row.key,
+            part: row.part,
+            column: x.saturating_sub(gutter),
+        })
     }
 
     /// Moves the cursor from block to block, and brings it on screen.
@@ -528,7 +570,7 @@ impl<K: Copy + Ord, L> Outline<K, L> {
                 let from = at.unwrap_or(0).clamp(0, last) as usize;
                 let under = (self.rows.iter())
                     .find(|row| row.key == blocks[from])
-                    .and_then(|row| row.folds.filter(|group| *group != row.key));
+                    .and_then(|row| row.parent);
 
                 match under {
                     // Its children show, so it is open: this closes it.

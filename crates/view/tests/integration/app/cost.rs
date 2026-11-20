@@ -1,5 +1,4 @@
-//! The border's cost and context: the tree of a session, the model's
-//! window, and what gives way where the columns run short.
+//! The border's cost and context: the session tree, compaction gauge and fit.
 use super::sessions::{at, brief, known};
 use super::*;
 use crate::common::attempt;
@@ -25,9 +24,10 @@ fn paid(id: &str, usd: f64) -> Brief {
     }
 }
 
-/// The same brief, over a model window of `window` tokens.
-fn window(mut brief: Brief, window: u64) -> Brief {
-    brief.context_tokens = Some(window);
+/// A brief with the input count and the corresponding compaction threshold.
+fn gauge(mut brief: Brief, used: u64, threshold: u64) -> Brief {
+    brief.context_used = Some(used);
+    brief.context_tokens = Some(threshold);
     brief
 }
 
@@ -58,7 +58,7 @@ fn spending(app: &mut App) {
     known(
         app,
         vec![
-            window(paid("root", 1.2), 1_000_000),
+            gauge(paid("root", 1.2), 42_400, 1_000_000),
             at(paid("root/kid", 0.3), Phase::Thinking),
         ],
         0,
@@ -186,8 +186,7 @@ fn a_question_put_off_keeps_the_cost_and_the_context() {
     spending(&mut app);
     ask_to_run(&mut app, "ls");
 
-    // Esc puts the question off: the way back to it is what the border
-    // says, after where the person is and what the session spent.
+    // Esc puts the question off without replacing the session facts.
     press(&mut app, Key::new(Code::Esc));
 
     let line = border(&mut app, 80);
@@ -195,7 +194,7 @@ fn a_question_put_off_keeps_the_cost_and_the_context() {
         line.starts_with("─ root · $1.50 · 42k/1M · 1 agent at work "),
         "{line}"
     );
-    assert!(line.contains("answer"), "{line}");
+    assert!(line.contains("approval deferred"), "{line}");
 }
 
 #[test]
@@ -233,7 +232,7 @@ fn a_profile_switch_clears_the_context_until_the_next_count() {
         }),
         0,
     );
-    known(&mut app, vec![window(paid("root", 1.2), 200_000)], 0);
+    known(&mut app, vec![gauge(paid("root", 1.2), 42_400, 200_000)], 0);
 
     let line = border(&mut app, 100);
     assert!(line.contains("· 42k/200k "), "{line}");
@@ -241,12 +240,16 @@ fn a_profile_switch_clears_the_context_until_the_next_count() {
     // A profile switch writes a frame: what the old model was asked is no
     // longer what this one is.
     app.handle(recorded(0, frame), 0);
+    known(&mut app, vec![paid("root", 1.2)], 0);
 
     let line = border(&mut app, 100);
     assert!(!line.contains("42k"), "{line}");
 
-    // The next count fills the context again, against the same window.
+    // The next provider count can stand alone until the owner reports
+    // current input and the threshold on the new model.
     app.handle(recorded(1, recounted), 0);
+    assert!(border(&mut app, 100).contains("· 41k "));
+    known(&mut app, vec![gauge(paid("root", 1.2), 41_300, 200_000)], 0);
 
     let line = border(&mut app, 100);
     assert!(line.contains("· 41k/200k "), "{line}");
@@ -291,7 +294,7 @@ fn the_cost_before_the_brief_comes_is_what_the_view_holds() {
 }
 
 #[test]
-fn the_context_says_how_full_the_window_the_brief_states() {
+fn the_compaction_gauge_uses_both_numbers_from_the_brief() {
     let mut app = app();
     let measured = json!({"prompt_tokens": 41_000, "completion_tokens": 1_400});
     let glance = Glance {
@@ -316,9 +319,9 @@ fn the_context_says_how_full_the_window_the_brief_states() {
     let line = border(&mut app, 100);
     assert!(line.contains("· 42k "), "{line}");
 
-    // The report states the window: the context says how full it is.
-    known(&mut app, vec![window(paid("root", 1.2), 200_000)], 0);
+    // The owner counts additions made after the last provider measurement.
+    known(&mut app, vec![gauge(paid("root", 1.2), 80_000, 160_000)], 0);
 
     let line = border(&mut app, 100);
-    assert!(line.contains("· 42k/200k "), "{line}");
+    assert!(line.contains("· 80k/160k "), "{line}");
 }
