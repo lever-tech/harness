@@ -45,7 +45,7 @@ pub(super) enum Choice {
     /// This profile, for what the stage asks one for: a new session, or
     /// the session shown.
     Profile(String),
-    /// This shell of the session, to run through what its line prints.
+    /// This shell of the session, to run where what is typed says.
     Shell(String),
     /// This server or profile, turned the other way.
     Switch(Switch),
@@ -154,16 +154,16 @@ impl App {
             (Argument::Text, Action::Name) => typed("name", glance.name.as_deref().unwrap_or("")),
             (Argument::Text, Action::Explain) => typed("deny · what to do instead", ""),
 
-            // What a word means is its line's to say: the session's shells
-            // are listed, each with what it runs through now.
+            // The words typed say where the shell runs: the session's
+            // shells are listed, each with what it runs commands through now.
             (Argument::Text, Action::Shell) => {
                 let shell = |shell: &Shell| {
                     let choice = Choice::Shell(shell.name.clone());
 
-                    item(&shell.name, &shell.launcher.line(), String::new(), choice)
+                    item(&shell.name, &shell.display(), String::new(), choice)
                 };
                 let items = glance.shells.iter().map(shell).collect();
-                let asks = "shell · a shell, then what its line reads, such as a directory";
+                let asks = "shell · a shell, then where it runs, such as a directory";
 
                 Stage {
                     menu: Menu::new(asks, items).typed(""),
@@ -330,7 +330,7 @@ impl App {
         // the text is the choice only when it names nothing listed.
         let chosen = stage.menu.chosen().cloned();
 
-        // A shell's line reads any text, a word of what is listed too: a
+        // A shell runs where any text says, a word of what is listed too: a
         // shell is chosen from the list only while nothing is typed.
         let typed = !stage.menu.query().trim().is_empty();
         let chosen = chosen.filter(|_| !(typed && stage.text == Some(Action::Shell)));
@@ -573,10 +573,9 @@ impl App {
         self.key
     }
 
-    /// Asks for a shell of the session to run through what its profile's
-    /// line prints, given the rest of `text` to read: the shell `text`
-    /// begins with the name of, else the first. With nothing to read, the
-    /// line prints what it did when the session began.
+    /// Asks for a shell of the session to run where the rest of `text` says:
+    /// the shell `text` begins with the name of, else the first. With nothing
+    /// to read, the shell runs where it did when the session began.
     fn launch(&mut self, text: &str, intents: &mut Vec<Intent>) {
         let shells = &self.view.mirror.glance.shells;
         let (first, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));

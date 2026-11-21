@@ -12,7 +12,7 @@ use lh_daemon::client::{self, Connection};
 use lh_host::cancel::{self, Signals};
 use lh_session::{
     machine::Live,
-    protocol::{Down, Event, Up},
+    protocol::{Down, Event, Loadable, Up},
     record::{Done, Outcome, Record},
 };
 use std::{
@@ -23,6 +23,12 @@ use std::{
 
 /// The tag of the request for a new session.
 const CREATE: u64 = 0;
+
+/// The tag of the request for the profile's loadable mount files.
+const LOADABLE: u64 = 1;
+
+/// The tag of the request to put a finished session away.
+const ARCHIVE: u64 = 2;
 
 /// This client's number for its one prompt.
 const KEY: u64 = 1;
@@ -60,6 +66,13 @@ pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8
         // It is what a session is made with, and this one is made.
         return Err(invalid("--auto needs --session new", None));
     }
+    if named != "new" && invocation.has("shell") {
+        // Where a session's shells run is fixed when it begins.
+        return Err(invalid("--shell needs --session new", None));
+    }
+    if invocation.has("archive") && named.contains('/') {
+        return Err(invalid("--archive needs a root session", None));
+    }
     let wanted = Wanted::read(invocation)?;
 
     let _signals = Signals::install()?;
@@ -77,16 +90,23 @@ pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8
 
     let mut connection = super::connect(invocation, false, None)?;
 
-    let session = match named {
+    let (session, profile) = match named {
         "new" => {
             let session = create(&mut connection, invocation, out, json)?;
 
             if !json {
                 writeln!(std::io::stderr(), "session {session}")?;
             }
-            session
+            let profile = invocation.get("profile").unwrap_or_default().to_owned();
+            (session, profile)
         }
-        id => super::resolve::session(&mut connection, id)?,
+        id => {
+            let brief = super::resolve::brief(&mut connection, id)?;
+            let profile = invocation
+                .get("profile")
+                .map_or(brief.profile, str::to_owned);
+            (brief.id, profile)
+        }
     };
 
     // The prompt goes to the session that was asked for, or not at all.
@@ -95,6 +115,14 @@ pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8
         false => Ok(()),
     };
     wanted.settle(&mut connection, &session, named == "new", &mut seen)?;
+
+    let load = match text.as_deref() {
+        Some(text) if text.contains(Loadable::SIGIL) => {
+            let files = loadable(&mut connection, &profile)?;
+            Loadable::mentioned(text, &files)
+        }
+        _ => Vec::new(),
+    };
 
     connection.send(&Up::Subscribe {
         session: session.clone(),
@@ -108,7 +136,7 @@ pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8
             session: session.clone(),
             key: KEY,
             text,
-            load: Vec::new(),
+            load,
         },
         None => Up::Continue {
             session: session.clone(),
@@ -184,6 +212,9 @@ pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8
             }
             if !mine.stopping {
                 out.flush()?;
+            }
+            if code == 0 && !mine.stopping && invocation.has("archive") {
+                archive(&mut connection, &session)?;
             }
 
             return Ok(code);
@@ -301,6 +332,7 @@ fn create(
         tag: CREATE,
         profile: invocation.get("profile").unwrap_or_default().into(),
         directory,
+        shells: super::shells(invocation)?,
         auto: invocation.has("auto"),
     })?;
 
@@ -323,6 +355,62 @@ fn create(
             Down::Failed { tag: CREATE, error } => {
                 return Err(Error::new("SessionNotCreated").with(Fact::Told(error)));
             }
+
+            _ => {}
+        }
+    }
+}
+
+/// The files a prompt may send along for `profile`, filtered to names that
+/// can be spelled as `@MOUNT/PATH`.
+fn loadable(connection: &mut Connection, profile: &str) -> Result<Vec<Loadable>> {
+    connection.send(&Up::Loadable {
+        tag: LOADABLE,
+        profile: profile.to_owned(),
+    })?;
+
+    loop {
+        let down = connection
+            .events
+            .recv_timeout(client::WAIT)
+            .map_err(|_| Error::new("DaemonClosed"))?;
+
+        match down {
+            Down::Loadable {
+                tag: LOADABLE,
+                files,
+            } => return Ok(files.into_iter().filter(Loadable::spelled).collect()),
+
+            Down::Failed {
+                tag: LOADABLE,
+                error,
+            } => return Err(Error::new("FilesNotListed").with(Fact::Told(error))),
+
+            _ => {}
+        }
+    }
+}
+
+/// Puts `session` away once its turn has completed cleanly.
+fn archive(connection: &mut Connection, session: &str) -> Result<()> {
+    connection.send(&Up::Archive {
+        tag: ARCHIVE,
+        session: session.to_owned(),
+    })?;
+
+    loop {
+        let down = connection
+            .events
+            .recv_timeout(client::WAIT)
+            .map_err(|_| Error::new("DaemonClosed"))?;
+
+        match down {
+            Down::Done { tag: ARCHIVE } => return Ok(()),
+
+            Down::Failed {
+                tag: ARCHIVE,
+                error,
+            } => return Err(Error::new("SessionNotArchived").with(Fact::Told(error))),
 
             _ => {}
         }

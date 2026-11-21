@@ -61,8 +61,11 @@ pub struct Config {
     /// machine. The grant in force is the log's last: the machine writes
     /// this one first if the log holds another, or none.
     pub grant: Grant,
-    /// Seconds a command may take when its call names none.
-    pub command_timeout_s: u32,
+    /// What the profile says of each of its shells besides where and how
+    /// it runs: the deadline of a call that names none, and the output the
+    /// model reads at most. A shell it no longer names gets those of one
+    /// that says neither.
+    pub shells: Vec<ShellLimits>,
     pub retry: Budget,
     /// Whether shell image output was offered. Which tools were is the
     /// frame's to say.
@@ -77,6 +80,39 @@ pub struct Config {
     pub compact_prompt: Option<String>,
     /// The efforts the profile offers; unset, those its wire takes.
     pub efforts: Option<Vec<Effort>>,
+}
+
+/// What a profile says of one of its shells besides where and how it runs:
+/// the deadline of a call that names none, and the output the model reads
+/// at most, in bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShellLimits {
+    pub name: String,
+    pub timeout_s: u32,
+    pub output_bytes: usize,
+}
+
+impl Default for ShellLimits {
+    /// A shell that says neither: the deadline and the output of one the
+    /// profile names nothing of, with no name of its own.
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            timeout_s: lh_core::argv::SHELL_TIMEOUT_S,
+            output_bytes: lh_core::argv::SHELL_OUTPUT_BYTES as usize,
+        }
+    }
+}
+
+impl Config {
+    /// What the profile says of the shell `name`, or of every shell that
+    /// names neither.
+    pub fn limits(&self, name: &str) -> ShellLimits {
+        let named = |limits: &&ShellLimits| limits.name == name;
+        let limits = (self.shells.iter()).find(named);
+
+        limits.cloned().unwrap_or_default()
+    }
 }
 
 pub enum Input {

@@ -21,7 +21,7 @@ fn closed_includes_follow_symlinks_use_canonical_identity_and_read_reachable_pro
     let model = json!({"id":"m","provider":{"endpoint":"https://provider.invalid/x","api_key_command":"exit 99"}});
     let source = json!({
         "models":{"strong":model},
-        "profiles":{"home":{"model":"models/strong","agents":["crew/lead"],"shells":{"shell":"exit 99"}}},
+        "profiles":{"home":{"model":"models/strong","agents":["crew/lead"],"shells":[]}},
         "crew":{"include":"linked","with":{"m":"models/strong","rules":"mine.md"}}
     });
     std::fs::write(&path, source.to_string()).unwrap();
@@ -62,7 +62,7 @@ fn authentication_settings_do_not_require_a_usable_model_or_read_prompts() {
     let path = tmp.path().join("config.yaml");
     let source = json!({"profiles":{"chatgpt":{
         "model":{"id":"MODEL","provider":{"endpoint":"https://chatgpt.com/backend-api/codex/responses","ca_file":"ca.pem","proxy_env":true}},
-        "rules":["not-created.md"],"shells":{"shell":"exit 99"}
+        "rules":["not-created.md"],"shells":[]
     }}});
     std::fs::write(&path, source.to_string()).unwrap();
     let (ca, proxy) = Config::authentication(&path).unwrap();
@@ -131,7 +131,7 @@ fn every_foreign_path_kind_is_confined_before_prompt_reading() {
     for extra in [
         "rules: [out/file]",
         "compact: [out/file]",
-        "tool_descriptions: {shell: out/file}",
+        "shells: [{shell: {command: [sh], description: out/file}, name: shell}]",
         "mounts: {data: out}",
         "private_mounts: {data: out}",
         "policy: {shell: [./out/file]}",
@@ -219,16 +219,24 @@ fn all_starter_footer_examples_load_together_without_running_anything() {
         // The footer aligns prose after the YAML snippet. Only the snippet
         // is uncommented; each one is inserted at the scope it demonstrates.
         let example = example.trim_start().split("  ").next().unwrap();
-        if example.starts_with("base:") || example.starts_with("profiles:") {
+        let key = example.split(':').next().unwrap();
+        let value = example
+            .split_once(": ")
+            .map(|(_, value)| value)
+            .unwrap_or("");
+        // A record is written at the file's root, a field of the profile in
+        // the profile, and a merge under what it merges into.
+        let record = matches!(key, "crew" | "servers") || value.starts_with('{');
+        if matches!(key, "base" | "profiles") {
             merge += &format!("{example}\n");
-        } else if example.starts_with("crew:") || example.starts_with("servers:") {
+        } else if record {
             entries += &format!("{example}\n");
         } else {
             profile += &format!("    {example}\n");
         }
         count += 1;
     }
-    assert_eq!(count, 9);
+    assert_eq!(count, 11);
     let source = DEFAULT.replace(
         "  claude: {model: models/claude}\n",
         &format!("  claude:\n    model: models/claude\n{profile}"),
@@ -236,10 +244,10 @@ fn all_starter_footer_examples_load_together_without_running_anything() {
     std::fs::write(root.join("lh/config.yaml"), source).unwrap();
     let cfg = Config::load(&root.join("lh/config.yaml"), None).unwrap();
     assert_eq!(cfg.prompts.instructions, "Example instructions.");
-    assert_eq!(
-        cfg.profile.shells,
-        [("box".into(), "printf \"%s\\n\" ssh -T box".into())]
-    );
+    let boxed = &cfg.profile.shells[0];
+    assert_eq!(boxed.name, "box");
+    assert_eq!(boxed.command.words(), ["ssh", "-T", "box"]);
+    assert_eq!(boxed.input, lh_core::argv::InputMode::Stdin);
     assert_eq!(cfg.profile.servers(), ["slack"]);
     assert_eq!(cfg.profile.agents, ["openrouter"]);
 

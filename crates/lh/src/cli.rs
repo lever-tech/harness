@@ -38,19 +38,20 @@ type Spec = (&'static str, &'static str, &'static str, Handler);
 type Handler = fn(&Invocation<'_>, &mut dyn Write) -> Result<u8>;
 /// Each command's words, usage, one-line purpose, and handler.
 /// The usage is also the grammar: `--name` is an option taking the value named
-/// in capitals, and `A|B` takes either kind. A bare option is required,
-/// `(a | b)` exactly one of them, `[a | b]` at most one. Capitals after no
-/// option are ordered values, `[A]` optional; after `--` all are values.
+/// in capitals, `[NAME=]VALUE` or `A|B` one of either kind. A bare option is
+/// required, `(a | b)` exactly one of them, `[a | b]` at most one, and `...`
+/// after one makes it repeat. Capitals after no option are ordered values,
+/// `[A]` optional; after `--` all are values.
 const SPECS: &[Spec] = &[
     (
         "",
-        "[--config FILE] [--state-dir DIR | --host COMMAND] [--session ID] [--profile NAME] [--auto] [--name NAME] [--effort EFFORT] [--prompt TEXT | --prompt-file FILE]",
+        "[--config FILE] [--state-dir DIR | --host COMMAND] [--session ID] [--profile NAME] [--auto] [--name NAME] [--effort EFFORT] [--shell [NAME=]VALUE]... [--prompt TEXT | --prompt-file FILE]",
         "open the terminal UI in a new session, or in the one --session names",
         attach::run,
     ),
     (
         "run",
-        "[--config FILE] [--state-dir DIR | --host COMMAND] --session ID|new (--prompt TEXT | --prompt-file FILE | --continue) [--profile NAME] [--auto] [--name NAME] [--effort EFFORT] [--json]",
+        "[--config FILE] [--state-dir DIR | --host COMMAND] --session ID|new (--prompt TEXT | --prompt-file FILE | --continue) [--profile NAME] [--auto] [--name NAME] [--effort EFFORT] [--shell [NAME=]VALUE]... [--archive] [--json]",
         "print one reply, stopping at approval; --session new creates a session",
         run::run,
     ),
@@ -62,7 +63,7 @@ const SPECS: &[Spec] = &[
     ),
     (
         "attach",
-        "[--config FILE] [--state-dir DIR | --host COMMAND] [--session ID] [--profile NAME] [--auto] [--name NAME] [--effort EFFORT] [--prompt TEXT | --prompt-file FILE]",
+        "[--config FILE] [--state-dir DIR | --host COMMAND] [--session ID] [--profile NAME] [--auto] [--name NAME] [--effort EFFORT] [--shell [NAME=]VALUE]... [--prompt TEXT | --prompt-file FILE]",
         "open the terminal on a session the daemon holds, a new one unless --session names it",
         attach::run,
     ),
@@ -187,31 +188,48 @@ const SPECS: &[Spec] = &[
         default_config,
     ),
 ];
-/// A usage line's groups: whether one is required, plus each option's name
-/// and whether it takes a value.
-fn groups(usage: &str) -> Vec<(bool, Vec<(&str, bool)>)> {
+/// One group of a usage line: whether it is required, whether its option may
+/// be given again, then each option's name and whether it takes a value.
+type Group<'a> = (bool, bool, Vec<(&'a str, bool)>);
+/// A usage line's groups, in the order written.
+fn groups(usage: &str) -> Vec<Group<'_>> {
     let (mut groups, mut inside) = (Vec::new(), false);
     let mut tokens = usage.split(' ').peekable();
     while let Some(token) = tokens.next() {
+        // `...` after a group: its option may be written once per value.
+        let (token, repeated) = match token.strip_suffix("...") {
+            Some(token) => (token, true),
+            None => (token, false),
+        };
         let word = token.trim_start_matches(['[', '(']);
         let bare = word.trim_end_matches([']', ')']);
         let (opened, closed) = (word.len() < token.len(), bare.len() < word.len());
         if !inside && (opened || bare.starts_with("--")) {
-            groups.push((!token.starts_with('['), Vec::new()));
+            groups.push((!token.starts_with('['), false, Vec::new()));
         }
-        if let (Some(name), Some((_, options))) = (bare.strip_prefix("--"), groups.last_mut()) {
-            let valued = !closed
-                && tokens.peek().is_some_and(|next| {
-                    let next = next.trim_end_matches([']', ')']);
-                    next == "ID|new"
-                        || (!next.is_empty()
-                            && next.bytes().all(|b| b.is_ascii_uppercase() || b == b'|'))
-                });
+        if repeated && let Some((_, repeats, _)) = groups.last_mut() {
+            *repeats = true;
+        }
+        if let (Some(name), Some((_, _, options))) = (bare.strip_prefix("--"), groups.last_mut()) {
+            let valued = !closed && tokens.peek().is_some_and(|next| metavar(next));
             options.push((name, valued));
         }
         inside = (inside || opened) && !closed;
     }
     groups
+}
+/// Whether an option's next word is the value it takes: capitals, `A|B`, or
+/// a value written with its own brackets, as `[NAME=]VALUE`, before any `...`.
+fn metavar(next: &str) -> bool {
+    let next = next.strip_suffix("...").unwrap_or(next);
+    let next = next.trim_end_matches([']', ')']);
+    // Bracketed, and not another option: what stands in the brackets is a
+    // value's own form.
+    if let Some(inner) = next.strip_prefix('[') {
+        return !inner.starts_with("--");
+    }
+    next == "ID|new"
+        || (!next.is_empty() && next.bytes().all(|b| b.is_ascii_uppercase() || b == b'|'))
 }
 /// A usage line's values that follow no option, and whether each is required.
 fn positionals(usage: &str) -> Vec<(&str, bool)> {
@@ -228,19 +246,25 @@ fn positionals(usage: &str) -> Vec<(&str, bool)> {
 }
 struct Invocation<'a> {
     spec: &'static Spec,
-    options: BTreeMap<&'a str, &'a str>,
+    /// Each option's values, in the order written: one, unless the grammar
+    /// lets it repeat.
+    options: BTreeMap<&'a str, Vec<&'a str>>,
     values: Vec<&'a str>,
 }
 impl<'a> Invocation<'a> {
     fn get(&self, key: &str) -> Option<&'a str> {
-        self.options.get(key).copied()
+        self.all(key).first().copied()
+    }
+    /// Every value of `key`, in the order written, for one that repeats.
+    fn all(&self, key: &str) -> &[&'a str] {
+        self.options.get(key).map_or(&[], Vec::as_slice)
     }
     fn has(&self, key: &str) -> bool {
         self.options.contains_key(key)
     }
     /// Reject the exact option/group that failed, with its command's usage.
-    fn validate(&self, groups: &[(bool, Vec<(&str, bool)>)]) -> Result<()> {
-        for (required, options) in groups {
+    fn validate(&self, groups: &[Group]) -> Result<()> {
+        for (required, _, options) in groups {
             let count = options.iter().filter(|option| self.has(option.0)).count();
             if count > 1 || (*required && count == 0) {
                 let names = options
@@ -336,8 +360,9 @@ fn spec(args: &[String]) -> Option<&'static Spec> {
     (SPECS.iter().find(|(words, ..)| given(words))).or(bare.then_some(&SPECS[0]))
 }
 fn parse(args: &[String]) -> Result<Invocation<'_>> {
-    if args.len() > 32 {
-        return Err(invalid("too many arguments (maximum 32)", spec(args)));
+    // Sixteen `--shell NAME TARGET` pairs, the command, and what names it.
+    if args.len() > 64 {
+        return Err(invalid("too many arguments (maximum 64)", spec(args)));
     }
     let spec = spec(args).ok_or_else(|| unknown(args))?;
     let mut rest = &args[spec.0.split_whitespace().count()..];
@@ -347,7 +372,13 @@ fn parse(args: &[String]) -> Result<Invocation<'_>> {
         values: Vec::new(),
     };
     let groups = groups(spec.1);
-    let options = groups.iter().flat_map(|(_, options)| options);
+    let options = groups.iter().flat_map(|(_, _, options)| options);
+    let mut repeated: Vec<&str> = Vec::new();
+    for (_, repeats, of) in &groups {
+        if *repeats {
+            repeated.extend(of.iter().map(|(name, _)| *name));
+        }
+    }
     let positionals = positionals(spec.1);
     let mut ended = false;
     while let Some((arg, tail)) = rest.split_first() {
@@ -377,9 +408,11 @@ fn parse(args: &[String]) -> Result<Invocation<'_>> {
             }
             (true, _) => return Err(invalid(arg, Some(spec))),
         };
-        if invocation.options.insert(name, value).is_some() {
+        let values = invocation.options.entry(name).or_default();
+        if !values.is_empty() && !repeated.contains(&name) {
             return Err(invalid(arg, Some(spec)));
         }
+        values.push(value);
         rest = tail;
     }
     let required = positionals.iter().filter(|(_, required)| *required).count();
@@ -437,6 +470,27 @@ fn effort(invocation: &Invocation<'_>) -> Result<Option<Effort>> {
         Some(effort) => Ok(Some(effort)),
         None => Err(invalid(&format!("--effort {text}"), Some(invocation.spec))),
     }
+}
+/// Where each of a new session's shells runs, as `--shell [NAME=]VALUE` gave
+/// it: `VALUE` is the target of the shell `NAME`, or of the profile's first
+/// shell when it names none. The owner refuses a name its profile has not.
+fn shells(invocation: &Invocation<'_>) -> Result<Vec<(Option<String>, String)>> {
+    let mut shells = Vec::new();
+    for raw in invocation.all("shell") {
+        // A left side that is no shell's name leaves the whole value a
+        // target: a directory with an `=` in it is not one.
+        let (name, target) = match raw.split_once('=') {
+            Some((name, target)) if lh_core::conversation::shell_named(name) => {
+                (Some(name), target)
+            }
+            _ => (None, *raw),
+        };
+        if target.is_empty() {
+            return Err(invalid(&format!("--shell {raw}"), Some(invocation.spec)));
+        }
+        shells.push((name.map(str::to_owned), target.to_owned()));
+    }
+    Ok(shells)
 }
 /// The prompt from `--prompt` or `--prompt-file`, where `-` is stdin, if any.
 fn prompt(invocation: &Invocation<'_>) -> Result<Option<String>> {
@@ -517,7 +571,7 @@ fn check(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
         unreachable!("required by grammar")
     };
     let policy = &cfg.profile.policy;
-    let shells = cfg.profile.shells.iter().map(|(name, _)| name.as_str());
+    let shells = cfg.profile.shells.iter().map(|shell| shell.name.as_str());
     let mut tools: Vec<&str> = shells.chain(["mcp", "agent"]).collect();
     tools.extend(
         policy

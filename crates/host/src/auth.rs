@@ -59,11 +59,11 @@ pub(crate) fn command_key_with_environment(
 ) -> Result<String> {
     let failed = "ApiKeyCommandFailed";
     let bytes = printed(
-        (command, &[]),
+        command,
         cwd,
         variables,
         (8194, timeout),
-        (failed, false),
+        failed,
         (flag, clock),
     )?;
     let key = String::from_utf8(bytes).map_err(|_| Error::new(failed))?;
@@ -73,26 +73,22 @@ pub(crate) fn command_key_with_environment(
     Ok(key.to_owned())
 }
 
-/// What `command` prints when run with `words` as its arguments, at most
-/// `limit` bytes: run in `/bin/sh` in `cwd` with only `variables` and no
-/// startup file (`BASH_ENV`, `ENV`), in its own process group with no input,
-/// for at most `timeout`; anything else fails as `failed`, with the last
-/// line of its stderr as the reason if `said`. Cancel kills it.
+/// What `command` prints, at most `limit` bytes: run in `/bin/sh` in `cwd`
+/// with only `variables` and no startup file (`BASH_ENV`, `ENV`), in its own
+/// process group with no input, for at most `timeout`; anything else fails as
+/// `failed`. Cancel kills it.
 pub fn printed(
-    (command, words): (&str, &[String]),
+    command: &str,
     cwd: &Path,
     variables: &Variables,
     (limit, timeout): (usize, Duration),
-    failed: (&'static str, bool),
+    failed: &'static str,
     (flag, clock): (&Flag, &Clock),
 ) -> Result<Vec<u8>> {
     let mut shell = Command::new("/bin/sh");
     shell
         .arg("-c")
         .arg(command)
-        // The name the line runs under, before what it reads as `$1`.
-        .arg("sh")
-        .args(words)
         .current_dir(cwd)
         .env_clear()
         .envs(variables.iter().cloned());
@@ -100,14 +96,14 @@ pub fn printed(
     executor::output(shell, (limit, timeout), failed, flag, clock)
 }
 
-/// The key `command` prints, run on this machine in the config's directory
-/// with the configured command time limit: never through the environment,
+/// The key `command` prints, run on this machine in the config's directory,
+/// for at most `MCP_TIMEOUT_S`: never through the environment,
 /// so the key stays here, and never in the project, so a relative helper
 /// path cannot be one the project put there.
 /// A failure names the profile and the field, never the command, which may
 /// hold a key inline; `lh auth token` exiting 5 asks for a new login.
 pub fn api_key(cfg: &Config, command: &str, flag: &Flag, clock: &Clock) -> Result<String> {
-    let timeout = std::time::Duration::from_secs(cfg.profile.command_timeout_s.0.into());
+    let timeout = std::time::Duration::from_secs(lh_config::settings::MCP_TIMEOUT_S.into());
     let dir = cfg.path.parent().unwrap_or(Path::new("/"));
     command_key_with_environment(command, dir, &cfg.variables, timeout, flag, clock).map_err(
         |error| {

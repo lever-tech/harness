@@ -495,6 +495,7 @@ impl Coordinator {
             tag: self.tag,
             profile,
             directory,
+            shells: Vec::new(),
             auto: false,
         });
     }

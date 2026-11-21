@@ -1,6 +1,6 @@
 //! Resolved configuration value types and their bounded validators.
 use lh_core::{
-    argv::Argv,
+    argv::{Argv, InputMode},
     conversation::{server_named, tool_named},
     error::{Error, Result},
     json::Int,
@@ -13,10 +13,49 @@ use std::{
 
 /// The starter `lh config default` prints; never a layer of defaults.
 pub const DEFAULT: &str = include_str!("config.yaml");
-/// The line of the one shell of a profile that names none, which prints
-/// what its commands run through. The line's first argument is a
-/// directory, as a person writes one to `cd`: the commands run there.
-pub const SHELL: &str = "eval \"cd ${1:-.}\" >/dev/null && printf '%s\\n' env -C \"$PWD\" bash -c";
+/// One shell of a profile: the name of its tool, what its commands run
+/// through, and where and how they run. The host runs them; this is what
+/// the file says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShellSpec {
+    pub name: String,
+    /// What each command runs through: the command is its last argument,
+    /// unless `input` says its stdin.
+    pub command: Argv,
+    /// The directory its commands run in: a host path, or `$target`.
+    pub cwd: Option<String>,
+    /// What the shell runs on: text, or `$PWD` for where lh itself runs.
+    pub target: Option<String>,
+    pub input: InputMode,
+    /// Variables its commands get besides lh's own.
+    pub env: BTreeMap<String, String>,
+    /// The file that replaces the tool's own description.
+    pub description: Option<PathBuf>,
+    /// The deadline of a call that names none.
+    pub timeout_s: Int<1, { lh_core::conversation::TIMEOUT_LIMIT }>,
+    /// The output a call's model reads at most.
+    pub output_bytes: Int<1024, 1_048_576>,
+}
+impl ShellSpec {
+    /// The shell of a profile that names none: `/bin/sh -c`, in the
+    /// directory the session began in.
+    pub fn default_shell() -> Self {
+        let command = Argv::try_from(vec!["/bin/sh".to_owned(), "-c".to_owned()])
+            .expect("a launcher every session can keep");
+
+        Self {
+            name: lh_core::argv::SHELL_NAME.into(),
+            command,
+            cwd: Some("$target".into()),
+            target: Some("$PWD".into()),
+            input: InputMode::Arg,
+            env: BTreeMap::new(),
+            description: None,
+            timeout_s: Int(lh_core::argv::SHELL_TIMEOUT_S),
+            output_bytes: Int(lh_core::argv::SHELL_OUTPUT_BYTES),
+        }
+    }
+}
 /// A host directory the person sends files of; the model reads it too
 /// unless it is private.
 #[derive(Clone, Debug)]
@@ -25,10 +64,10 @@ pub struct Mount {
     pub private: bool,
 }
 /// The files that replace tools' own descriptions, each optional: a
-/// shell's by its name. lh adds the facts it knows, such as limits.
+/// shell's is its record's `description`. lh adds the facts it knows, such
+/// as limits.
 #[derive(Clone, Debug, Default)]
 pub struct ToolDescriptions {
-    pub shells: BTreeMap<String, PathBuf>,
     pub mcp: Option<PathBuf>,
     pub agent: Option<PathBuf>,
 }

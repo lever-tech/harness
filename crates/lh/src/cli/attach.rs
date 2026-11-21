@@ -81,6 +81,12 @@ pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u
 
         return Err(super::invalid(made, None));
     }
+    if invocation.has("session") && invocation.has("shell") {
+        // Where a session's shells run is fixed when it begins.
+        let made = "--shell makes a new session: leave --session out";
+
+        return Err(super::invalid(made, None));
+    }
 
     // What cannot be read is said first, wherever it was typed.
     let wanted = Wanted::read(invocation)?;
@@ -180,6 +186,7 @@ fn open(
     // A session the person makes from here starts as this one did.
     let origin = Origin {
         directory: here()?,
+        shells: super::shells(invocation)?,
         auto: invocation.has("auto"),
         program: format!("{} v{}", lh_host::TITLE, lh_host::VERSION),
         border: looks.border,
@@ -326,6 +333,7 @@ fn create(connection: &mut Connection, invocation: &Invocation<'_>) -> Result<St
         tag: CREATE,
         profile: invocation.get("profile").unwrap_or_default().into(),
         directory: here()?,
+        shells: super::shells(invocation)?,
         auto: invocation.has("auto"),
     })?;
 

@@ -333,8 +333,8 @@ fn settled(glance: Glance) -> App {
     app
 }
 
-/// A change of profile, or of a shell: its name and the word for its line,
-/// none when empty.
+/// A change of profile, or of a shell: its name and where it runs, none
+/// when empty.
 fn change(key: u64, profile: Option<&str>, shell: Option<(&str, &str)>) -> Vec<Intent> {
     let launch = |(name, word): (&str, &str)| Launch {
         name: name.into(),
@@ -404,20 +404,16 @@ fn the_session_goes_on_as_a_profile_the_owner_lists_and_says_so_once_it_does() {
 }
 
 #[test]
-fn a_shell_is_asked_for_by_name_with_what_its_line_reads() {
-    let shell = |name: &str, words: &[&str]| {
-        let words: Vec<String> = words.iter().map(|word| (*word).to_owned()).collect();
-
-        Shell {
-            name: name.into(),
-            launcher: words.try_into().unwrap(),
-        }
+fn a_shell_is_asked_for_by_name_with_where_it_runs() {
+    let database = Shell {
+        cwd: Some("/srv".into()),
+        ..shell("db", &["psql", "-c"])
     };
     let mut app = settled(Glance {
         profile: "p".into(),
         shells: vec![
             shell("shell", &["env", "-C", "/work", "sh", "-c"]),
-            shell("db", &["psql", "-c"]),
+            database,
         ],
         ..Glance::default()
     });
@@ -431,10 +427,10 @@ fn a_shell_is_asked_for_by_name_with_what_its_line_reads() {
     let screen = text(&mut app);
     let row = |name: &str| screen.lines().find(|line| line.starts_with(name));
     assert!(row("shell").unwrap().contains("env -C /work sh -c"));
-    assert!(row("db").unwrap().contains("psql -c"));
+    assert!(row("db").unwrap().contains("psql -c (cwd: /srv)"));
 
-    // What is typed is for the first shell's line to read, whole, also
-    // when it is a part of what is listed.
+    // What is typed is where the first shell runs, whole, also when it is a
+    // part of what is listed.
     kind(&mut app, "/work");
     assert_eq!(enter(&mut app), change(1, None, Some(("shell", "/work"))));
     assert_eq!(app.focus(), Focus::Composer);
@@ -444,12 +440,12 @@ fn a_shell_is_asked_for_by_name_with_what_its_line_reads() {
     let whole = change(2, None, Some(("shell", "~/my project")));
     assert_eq!(enter(&mut app), whole);
 
-    // A shell's name first, and the rest is for that one's line.
+    // A shell's name first, and the rest is where that one runs.
     asked(&mut app);
     kind(&mut app, "db test db");
     assert_eq!(enter(&mut app), change(3, None, Some(("db", "test db"))));
 
-    // With nothing typed, the shell the cursor is on: its line as it is.
+    // With nothing typed, the shell the cursor is on: where it runs now.
     asked(&mut app);
     press(&mut app, Key::new(Code::Down));
     assert_eq!(enter(&mut app), change(4, None, Some(("db", ""))));
@@ -457,13 +453,13 @@ fn a_shell_is_asked_for_by_name_with_what_its_line_reads() {
     // Whoever asked, the session says what the shell runs through now.
     let shells = serde_json::json!([
         {"name": "shell", "launcher": ["env", "-C", "/work", "sh", "-c"]},
-        {"name": "db", "launcher": ["psql", "-c", "test"]},
+        {"name": "db", "launcher": ["psql", "-c", "test"], "cwd": "/srv"},
     ]);
     let settings = serde_json::json!({
         "type": "settings", "name": null, "profile": "p", "effort": null, "shells": shells
     });
     app.handle(recorded(0, settings), 0);
-    assert!(text(&mut app).contains("db now runs commands as `psql -c test`"));
+    assert!(text(&mut app).contains("db now runs commands as `psql -c test (cwd: /srv)`"));
 
     // What the owner refuses is said: the shell is as it was.
     let refused = Event::Refused {

@@ -94,11 +94,104 @@ fn shell_call(program: &str) -> ShellCall {
         name: "shell".into(),
         command: Some("true".into()),
         shell: vec![program.into(), "-c".into()].try_into().unwrap(),
+        cwd: None,
+        input: InputMode::Arg,
+        env: std::collections::BTreeMap::new(),
         timeout: 1,
         view: false,
         load: None,
         store: None,
+        output_bytes: 1024,
     }
+}
+
+/// A call of `command` through the words `argv`, in Arg mode unless `input`
+/// says its stdin.
+fn argv_call(argv: &[&str], command: &str, input: InputMode) -> ShellCall {
+    let words = argv.iter().map(|word| (*word).to_owned()).collect::<Vec<_>>();
+
+    ShellCall {
+        shell: words.try_into().unwrap(),
+        command: Some(command.into()),
+        input,
+        ..shell_call("/bin/sh")
+    }
+}
+
+/// What `call` wrote, as its text, with `variables` as lh's own.
+fn written(
+    call: &ShellCall,
+    variables: &[(OsString, OsString)],
+) -> (Option<&'static str>, String) {
+    let flag = Flag::new(false);
+    let clock = Clock::test(None);
+    let mut sink = Vec::new();
+    let run = execute(
+        (call, None),
+        variables,
+        &mut sink,
+        &mut Vec::new(),
+        (64 * 1024, 64 * 1024),
+        &flag,
+        &clock,
+    )
+    .unwrap();
+
+    (run.error, String::from_utf8(sink).unwrap())
+}
+
+#[test]
+fn a_call_runs_where_it_says_with_its_own_variables_beside_lhs() {
+    let tmp = lh_testkit::tempdir();
+    let root = tmp.path().canonicalize().unwrap();
+    let variables = [("LH_TEST_KEPT".into(), "lh".into())];
+    let command = "printf '%s|%s|%s' \"$(pwd)\" \"$LH_TEST_OWN\" \"$LH_TEST_KEPT\"";
+    let mut call = argv_call(&["/bin/sh", "-c"], command, InputMode::Arg);
+    call.cwd = Some(root.clone());
+    let mut env = std::collections::BTreeMap::new();
+    env.insert("LH_TEST_OWN".to_owned(), "own".to_owned());
+    env.insert("LH_TEST_KEPT".to_owned(), "call".to_owned());
+    call.env = env;
+
+    let (error, text) = written(&call, &variables);
+    assert_eq!(error, None);
+    assert_eq!(text, format!("{}|own|call", root.display()));
+    // Without a directory of its own a call runs in `/`, whatever lh's own
+    // directory is.
+    let plain = argv_call(&["/bin/sh", "-c"], "pwd", InputMode::Arg);
+    assert_eq!(written(&plain, &[]), (None, "/\n".into()));
+}
+
+#[test]
+fn a_command_goes_where_the_launcher_takes_it_and_stdin_is_no_pipe() {
+    // Mid-argv, a launcher may name where its command goes.
+    let mid = argv_call(
+        &["/bin/sh", "-c", "{input}", "zero", "one"],
+        "printf '%s:%s' \"$0\" \"$1\"",
+        InputMode::Arg,
+    );
+    assert_eq!(written(&mid, &[]), (None, "zero:one".into()));
+    // Without `{input}` the command is the last word, as `-c` reads it.
+    let last = argv_call(&["/bin/sh", "-c"], "printf '%s' last", InputMode::Arg);
+    assert_eq!(written(&last, &[]), (None, "last".into()));
+    // A shell that reads its command on stdin takes no command word.
+    let piped = argv_call(&["/bin/sh"], "printf '%s' from-stdin", InputMode::Stdin);
+    assert_eq!(written(&piped, &[]), (None, "from-stdin".into()));
+    let words = argv_call(
+        &["/bin/sh", "-c", "printf '%s' args"],
+        "ignored",
+        InputMode::Stdin,
+    );
+    assert_eq!(written(&words, &[]), (None, "args".into()));
+    // A command longer than a pipe holds is read whole.
+    let long = "# comment\n".repeat(16 * 1024) + "printf '%s' long";
+    assert!(long.len() > 64 * 1024, "{}", long.len());
+    let whole = argv_call(&["/bin/sh"], &long, InputMode::Stdin);
+    assert_eq!(written(&whole, &[]), (None, "long".into()));
+    // A command that reads none of its stdin ends without waiting on it: the
+    // text is a file, not a pipe that fills.
+    let deaf = argv_call(&["/bin/sh", "-c", "true"], &long, InputMode::Stdin);
+    assert_eq!(written(&deaf, &[]), (None, String::new()));
 }
 
 /// A command may close its pipes and run on: the ended pipe is news once,

@@ -101,10 +101,15 @@ pub(super) fn watch(connection: &mut Connection) -> Result<Vec<Brief>> {
 
 /// An exact id wins; otherwise a unique beginning at the same tree depth names it.
 pub(super) fn session(connection: &mut Connection, text: &str) -> Result<String> {
+    brief(connection, text).map(|brief| brief.id)
+}
+
+/// The resolved session's brief, so callers know its current profile too.
+pub(super) fn brief(connection: &mut Connection, text: &str) -> Result<Brief> {
     let briefs = watch(connection)?;
 
-    if briefs.iter().any(|brief| brief.id == text) {
-        return Ok(text.into());
+    if let Some(found) = briefs.iter().find(|brief| brief.id == text) {
+        return Ok(found.clone());
     }
 
     let depth = text.matches('/').count();
@@ -114,7 +119,7 @@ pub(super) fn session(connection: &mut Connection, text: &str) -> Result<String>
         .collect();
 
     match matches.as_slice() {
-        [one] => Ok(one.id.clone()),
+        [one] => Ok((*one).clone()),
         [] => {
             Err(Error::new("SessionNotOpened")
                 .with(Fact::Reason(format!("UnknownSession: {text}"))))

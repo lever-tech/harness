@@ -28,14 +28,16 @@ fn a_prompt_file_of_dash_is_stdin() {
 fn a_config_edit_continues_the_session() {
     let calls = json!([call(0, "where", "pwd")]);
     let replies = [None, Some(calls), None].map(|calls| response(&chat(calls)));
-    let (tmp, peer) = fixture(replies.into(), json!({"command_output_bytes":32768}));
+    let mut shell = lh_testkit::sh();
+    shell["output_bytes"] = json!(32768);
+    let (tmp, peer) = fixture(replies.into(), json!({"shell": shell}));
     let dir = tmp.path();
     assert!(run_in(dir).status.success());
     let before = log(dir).len();
     // A config field no session records is not part of its identity, so the
     // edit continues the same log instead of failing.
     let mut config = config_of(dir);
-    config["command_output_bytes"] = json!(4096);
+    config["profiles"]["fixture"]["shells"][0]["shell"]["output_bytes"] = json!(4096);
     write(&dir.join("config"), config);
     assert!(run_in(dir).status.success());
     assert!(log(dir).len() > before, "the turn continued the log");

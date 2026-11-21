@@ -165,7 +165,7 @@ fn command_token(
     let output = executor::output(
         command,
         (8194, timeout),
-        ("McpCredentialCommandFailed", false),
+        "McpCredentialCommandFailed",
         until.1,
         clock,
     );

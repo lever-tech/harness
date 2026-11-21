@@ -6,15 +6,18 @@ use lh_daemon::{
     sessions::{Host, LIVE_BUDGET, Options},
 };
 use lh_host::clock::Clock;
+use lh_session::machine::settings::SettingsChange;
 use lh_session::{
     machine::Input,
-    protocol::Event,
+    protocol::{Event, Glance},
     record::{Outcome, Record},
 };
 use lh_testkit::{Peer, body, chat, events, response, sh, tempdir, write};
 use serde_json::{Value, json};
 use std::{
-    path::Path,
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, Sender},
     thread::JoinHandle,
 };
@@ -47,22 +50,7 @@ impl Running {
 
     /// Creates a watched parent before mailing its first prompt.
     fn prompt(&self) -> Receiver<Event> {
-        let (reply, made) = mpsc::channel();
-        self.inbox
-            .send(Post::Create {
-                tree: None,
-                directory: None,
-                id: Some("parent".into()),
-                profile: "parent".into(),
-                reply: reply.into(),
-            })
-            .unwrap();
-        assert_eq!(
-            made.recv_timeout(lh_testkit::HANG).unwrap().unwrap(),
-            "parent"
-        );
-        let (view, events) = mpsc::sync_channel(256);
-        self.mail(Mail::Subscribe(view.into()));
+        let events = self.begin(Vec::new(), None);
         self.mail(Mail::Input(Input::Prompt {
             own: None,
             attended: false,
@@ -73,6 +61,50 @@ impl Running {
             origin: InputOrigin::View,
         }));
         events
+    }
+
+    /// Starts the parent as `Up::Create` asks, without prompting it.
+    fn begin(
+        &self,
+        shells: Vec<(Option<String>, String)>,
+        directory: Option<PathBuf>,
+    ) -> Receiver<Event> {
+        let (reply, made) = mpsc::channel();
+        self.inbox
+            .send(Post::Create {
+                tree: None,
+                directory,
+                id: Some("parent".into()),
+                profile: "parent".into(),
+                shells,
+                reply: reply.into(),
+            })
+            .unwrap();
+        assert_eq!(
+            made.recv_timeout(lh_testkit::HANG).unwrap().unwrap(),
+            "parent"
+        );
+        let (view, events) = mpsc::sync_channel(256);
+        self.mail(Mail::Subscribe(view.into()));
+
+        events
+    }
+
+    /// Takes one change of the parent's settings, and says what came of it.
+    fn change(&self, key: u64, change: SettingsChange) -> lh_daemon::actor::Taken {
+        let (sender, taken) = mpsc::channel();
+        let input = Input::Settings {
+            client: "0123456789abcdef".into(),
+            key,
+            change: Box::new(change),
+        };
+        self.mail(Mail::Submit {
+            input,
+            load: Vec::new(),
+            taken: sender.into(),
+        });
+
+        taken.recv_timeout(lh_testkit::HANG).unwrap()
     }
 
     /// Routes every parent input through the registry's mark fence.
@@ -166,14 +198,10 @@ fn send_and_wait_put_child_answer_in_parent_context() {
     // parent's were.
     let directory = parent_records[0]["directory"].clone();
     let through = json!(["env", "-C", directory, "/bin/sh", "-c"]);
-    assert_eq!(
-        parent_records[0]["shells"],
-        json!([{"name": "shell", "launcher": through}])
-    );
-    assert_eq!(
-        child_records[0]["shells"],
-        json!([{"name": "box", "launcher": through}])
-    );
+    let shell = |name: &str| json!([{"name": name, "launcher": through, "cwd": directory}]);
+
+    assert_eq!(parent_records[0]["shells"], shell("shell"));
+    assert_eq!(child_records[0]["shells"], shell("box"));
     assert_eq!(child_records[0]["directory"], directory);
 
     let parent_grant = parent_records
@@ -442,4 +470,98 @@ fn oversized_agent_prompt_is_a_clear_error_and_never_starts_a_child() {
                     .contains("load \"notes\" makes the prompt over 256 KiB"))
     );
     assert!(!root.path().join("parent/agents/review").exists());
+}
+
+/// The profile of a session that never asks its provider anything: its
+/// shells, and where they run, are all these tests read.
+fn shells_only(config: &Path, shells: Value) {
+    write(
+        config,
+        json!({"profiles": {"parent": {
+            "endpoint": "http://127.0.0.1:1",
+            "wire": "chat_completions",
+            "model": "m",
+            "shells": shells,
+        }}}),
+    );
+}
+
+/// Where the parent's shells run, by name, as a new view's head says.
+fn shell_dirs(running: &Running) -> BTreeMap<String, Option<PathBuf>> {
+    let (view, events) = mpsc::sync_channel(8);
+    running.mail(Mail::Subscribe(view.into()));
+    let Event::Head { glance, .. } = events.recv_timeout(lh_testkit::HANG).unwrap() else {
+        panic!("a head")
+    };
+    let Glance { shells, .. } = *glance;
+    let placed = |shell: &lh_core::argv::Shell| (shell.name.clone(), shell.cwd.clone());
+
+    (shells.iter()).map(placed).collect()
+}
+
+#[test]
+fn a_session_begins_where_each_shell_override_says_it_runs() {
+    // An override names a shell by the name of its tool; the others run
+    // where their records say, read from where the session began.
+    let root = tempdir();
+    let other = root.path().join("other");
+    fs::create_dir_all(&other).unwrap();
+    let config = root.path().join("config.json");
+    shells_only(&config, json!({"shell": sh(), "box": sh()}));
+    let running = Running::new(root.path(), &config);
+    drop(running.begin(
+        vec![(Some("box".to_owned()), "other".into())],
+        Some(root.path().into()),
+    ));
+
+    let here = fs::canonicalize(root.path()).unwrap();
+    let there = fs::canonicalize(&other).unwrap();
+    let dirs = shell_dirs(&running);
+    assert_eq!(dirs["box"], Some(there));
+    assert_eq!(dirs["shell"], Some(here));
+
+    // The override that names no shell is the profile's first shell's.
+    let root = tempdir();
+    let work = root.path().join("work");
+    fs::create_dir_all(&work).unwrap();
+    let config = root.path().join("config.json");
+    shells_only(&config, json!({"shell": sh()}));
+    let running = Running::new(root.path(), &config);
+    drop(running.begin(vec![(None, "work".into())], Some(root.path().into())));
+
+    let moved = fs::canonicalize(&work).unwrap();
+    assert_eq!(shell_dirs(&running)["shell"], Some(moved));
+}
+
+#[test]
+fn a_shell_moves_from_where_it_runs_and_back_to_where_it_ran() {
+    let root = tempdir();
+    let work = root.path().join("work");
+    let other = root.path().join("other");
+    fs::create_dir_all(&work).unwrap();
+    fs::create_dir_all(&other).unwrap();
+    let config = root.path().join("config.json");
+    shells_only(&config, json!({"shell": sh()}));
+    let running = Running::new(root.path(), &config);
+    drop(running.begin(Vec::new(), Some(work.clone())));
+
+    let here = fs::canonicalize(&work).unwrap();
+    let there = fs::canonicalize(&other).unwrap();
+    let shell = |running: &Running| shell_dirs(running)["shell"].clone();
+    assert_eq!(shell(&running), Some(here.clone()));
+
+    // A relative directory is read from where the shell runs now.
+    let move_to = |target: &str| SettingsChange {
+        shell: Some(("shell".into(), vec![target.into()])),
+        ..SettingsChange::default()
+    };
+    assert_eq!(running.change(2, move_to("../other")), Ok(()));
+    assert_eq!(shell(&running), Some(there.clone()));
+
+    // `-` goes back to the directory it ran in before, and again from there.
+    assert_eq!(running.change(3, move_to("-")), Ok(()));
+    assert_eq!(shell(&running), Some(here));
+
+    assert_eq!(running.change(4, move_to("-")), Ok(()));
+    assert_eq!(shell(&running), Some(there));
 }

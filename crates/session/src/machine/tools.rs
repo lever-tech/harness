@@ -3,6 +3,7 @@
 use super::{AgentCall, Machine, McpCall, ToolRequest};
 use crate::record::Record;
 use lh_core::{
+    argv::InputMode,
     conversation::{AgentAction, Call, Tool, agent_text, mcp_line},
     error::Result,
     grant::unstartable,
@@ -109,7 +110,7 @@ impl ToolRequest {
     /// What a policy program reads about the call. Each load is there as it
     /// was frozen: slot, name, and the value's id, kind and size. The host
     /// adds the path of each value's object file. A shell's call says what
-    /// its command runs through.
+    /// its command runs through, and the directory it runs in.
     pub(super) fn policy_input(
         &self,
         tool: &str,
@@ -128,7 +129,13 @@ impl ToolRequest {
         }
 
         match self {
-            Self::Shell(call) => input["launcher"] = json!(call.shell.words()),
+            Self::Shell(call) => {
+                input["launcher"] = json!(call.shell.words());
+
+                if let Some(cwd) = &call.cwd {
+                    input["cwd"] = json!(cwd.display().to_string());
+                }
+            }
             Self::Mcp(call) => {
                 let args = &call.arguments;
 
@@ -198,21 +205,35 @@ impl Machine {
                     .as_deref()
                     .is_some_and(|command| command.starts_with('-'));
 
-                if dashed && !shell.takes_dash() {
+                if dashed && !shell.launcher.takes_dash() {
                     return Err("a command must not start with \"-\": the program \
                                 that runs it would read it as an option"
                         .into());
                 }
 
+                // A shell that reads its command on its stdin has no room
+                // there for what `load` would put.
+                if args.load.is_some() && shell.input == InputMode::Stdin {
+                    return Err(format!(
+                        "the tool {name:?} reads its command on its stdin: \
+                         give the command as it is, without `load`"
+                    ));
+                }
+
+                let limits = self.config.limits(name);
                 let call = ShellCall {
                     tool_call_id: call.id.clone(),
                     name: name.clone(),
                     command: args.command,
-                    shell: shell.clone(),
-                    timeout: args.timeout.unwrap_or(self.config.command_timeout_s),
+                    shell: shell.launcher.clone(),
+                    cwd: shell.cwd.clone(),
+                    input: shell.input,
+                    env: shell.env.clone(),
+                    timeout: args.timeout.unwrap_or(limits.timeout_s),
+                    view: args.view,
                     load: args.load,
                     store: args.store,
-                    view: args.view,
+                    output_bytes: limits.output_bytes,
                 };
 
                 Ok(ToolRequest::Shell(call))

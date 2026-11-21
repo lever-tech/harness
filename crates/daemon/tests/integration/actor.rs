@@ -1,6 +1,6 @@
 //! One session's actor over a real file, with workers that only take notes.
 use lh_core::{
-    argv::Argv,
+    argv::{Argv, Shell},
     conversation::{Call, Message, Prompt, Role},
     error::{Error, Result},
 };
@@ -105,7 +105,12 @@ enum Asked {
     },
     Kill(String),
     Remake(String),
-    Launch(String),
+    /// A shell, where it runs now and where it ran before.
+    Launch {
+        name: String,
+        current: Option<PathBuf>,
+        previous: Option<PathBuf>,
+    },
     Adopt(bool),
 }
 
@@ -193,11 +198,34 @@ impl Workers for Notes {
         })
     }
 
-    /// A shell's line prints the words it is run with.
-    fn launch(&mut self, name: &str, words: &[String], _: &State) -> Result<Argv> {
-        self.asked.push(Asked::Launch(name.into()));
+    /// A shell runs where the words say, read from where it runs now, and
+    /// a target of `-` where it ran before.
+    fn launch(
+        &mut self,
+        name: &str,
+        words: &[String],
+        current_cwd: Option<&Path>,
+        previous_cwd: Option<&Path>,
+        state: &State,
+    ) -> Result<Shell> {
+        self.asked.push(Asked::Launch {
+            name: name.into(),
+            current: current_cwd.map(Path::to_path_buf),
+            previous: previous_cwd.map(Path::to_path_buf),
+        });
 
-        Argv::try_from(words.to_vec())
+        let shell = state.shell(name).ok_or(Error::new("UnknownShell"))?;
+        let target = words.join(" ");
+        let cwd = match target.as_str() {
+            "" => shell.cwd.clone(),
+            "-" => previous_cwd.map(Path::to_path_buf),
+            target => Some(current_cwd.unwrap_or(Path::new("/")).join(target)),
+        };
+
+        Ok(Shell {
+            cwd,
+            ..shell.clone()
+        })
     }
 
     fn adopt(&mut self, taken: bool) {
@@ -711,31 +739,52 @@ fn a_profile_is_read_by_the_workers_and_taken_up_only_once_the_session_has_it() 
         "other"
     );
 
-    // A shell is named with the words for its line: what the line prints
-    // is the workers' to say, and the session takes it.
-    let launched = |name: &str, taken| [Asked::Launch(name.into()), Asked::Adopt(taken)];
+    // A shell is named with where it runs from now on: what the workers
+    // resolve is what the session takes.
+    let launched = |name: &str, (current, previous): (Option<&str>, Option<&str>), taken| {
+        let found = Asked::Launch {
+            name: name.into(),
+            current: current.map(PathBuf::from),
+            previous: previous.map(PathBuf::from),
+        };
 
-    actor.deliver(shell(6, "shell", &["env", "-C", "/srv"]), now(2_300));
-    assert_eq!(asked(&mut actor), launched("shell", true));
+        [found, Asked::Adopt(taken)]
+    };
+    let cwd = |actor: &Actor<Notes>| {
+        let shells = actor.machine().state().shells();
+        let shell = shells.first().expect("a shell");
+
+        shell.cwd.clone()
+    };
+
+    actor.deliver(shell(6, "shell", &["/srv"]), now(2_300));
+    assert_eq!(asked(&mut actor), launched("shell", (None, None), true));
     assert_eq!(refused(&events), None);
+    assert_eq!(cwd(&actor), Some(PathBuf::from("/srv")));
 
-    let shells = actor.machine().state().shells();
-    let lines: Vec<_> = shells.iter().map(|shell| shell.launcher.line()).collect();
-    assert_eq!(lines, ["env -C /srv"]);
+    // A shell that moved keeps the directory it ran in before, which is
+    // where a target of `-` goes back to.
+    actor.deliver(shell(7, "shell", &["/opt"]), now(2_400));
+    let moved = (Some("/srv"), None);
+    assert_eq!(asked(&mut actor), launched("shell", moved, true));
+    assert_eq!(refused(&events), None);
+    assert_eq!(cwd(&actor), Some(PathBuf::from("/opt")));
 
-    // A line that fails changes nothing, nor does a shell the session lacks.
+    actor.deliver(shell(8, "shell", &["-"]), now(2_500));
+    let back = (Some("/opt"), Some("/srv"));
+    assert_eq!(asked(&mut actor), launched("shell", back, true));
+    assert_eq!(refused(&events), None);
+    assert_eq!(cwd(&actor), Some(PathBuf::from("/srv")));
+
+    // A shell the session lacks changes nothing.
     let end = lines_of(&dir);
-    actor.deliver(shell(7, "shell", &[]), now(2_400));
-    assert_eq!(asked(&mut actor), launched("shell", false));
-    assert_eq!(refused(&events).as_deref(), Some("InvalidArgv"));
-
-    actor.deliver(shell(8, "db", &["psql"]), now(2_500));
-    assert_eq!(asked(&mut actor), launched("db", false));
+    actor.deliver(shell(9, "db", &["psql"]), now(2_600));
+    assert_eq!(asked(&mut actor), launched("db", (None, None), false));
     assert_eq!(refused(&events).as_deref(), Some("UnknownShell"));
     assert_eq!(lines_of(&dir), end);
 
     // The next request is the new profile's.
-    actor.deliver(prompt(9, "again"), now(3_000));
+    actor.deliver(prompt(10, "again"), now(3_000));
     assert!(matches!(
         asked(&mut actor)[..],
         [Asked::Request { id: 2, .. }]

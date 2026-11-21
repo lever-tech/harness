@@ -1,6 +1,7 @@
 //! All tools share durable policy, ordered execution and cancellation.
 use super::common::*;
 use lh_core::{
+    argv::{Argv, InputMode, Shell},
     conversation::{AgentAction, Call, Message, Role, Skip, Status},
     grant::Edge,
     policy::{Action, Approval},
@@ -8,10 +9,11 @@ use lh_core::{
 };
 use lh_session::{
     fold::State,
-    machine::{Config, Effect, Input, Ruling, ToolRequest},
+    machine::{Config, Effect, Input, Ruling, ShellLimits, ToolRequest},
     record::{Outcome, Record},
 };
 use serde_json::{Value, json};
+use std::{collections::BTreeMap, path::Path};
 
 /// The shared driver's policy defaults, with the server and the profiles
 /// these tests name in the grant.
@@ -804,6 +806,205 @@ fn each_shell_is_a_tool_of_its_name_with_its_own_launcher_and_rules() {
     assert_eq!(through(&session, "list"), ("shell".into(), "sh -c".into()));
     session.ran("list", Status::Exited);
     assert_eq!(consulted(&session, "drop")["text"], "ls");
+}
+
+/// A shell named `name`, running through `words`, with `cwd`, `input` and
+/// `env` as its record says.
+fn shell(name: &str, words: &[&str], cwd: Option<&str>, input: InputMode) -> Shell {
+    let argv = (words.iter())
+        .map(|word| (*word).to_owned())
+        .collect::<Vec<_>>();
+
+    Shell {
+        name: name.into(),
+        launcher: Argv::try_from(argv).unwrap(),
+        cwd: cwd.map(Into::into),
+        input,
+        env: BTreeMap::new(),
+    }
+}
+
+/// A session of two shells besides the one every profile begins with: `db`
+/// runs `psql -c` in `/srv/db` with a variable of its own, and `raw` reads
+/// its commands on its stdin. The profile says of each how long a call may
+/// take and how much of its output the model reads.
+fn two_shells(config: Config) -> Session {
+    let mut db = shell("db", &["psql", "-c"], Some("/srv/db"), InputMode::Arg);
+    db.env.insert("PGDATABASE".into(), "srv".into());
+    let raw = shell("raw", &["/bin/sh"], None, InputMode::Stdin);
+
+    let mut log = opening();
+    let Record::Session(header) = &mut log[0] else {
+        panic!("the session comes first");
+    };
+    header.shells.push(db);
+    header.shells.push(raw);
+
+    let Record::Frame(frame) = &mut log[1] else {
+        panic!("the frame comes second");
+    };
+    for name in ["db", "raw"] {
+        let tool = json!({"name": name, "parameters": {"properties": {}}});
+        frame.tools.push(tool);
+    }
+
+    let config = Config {
+        shells: vec![
+            ShellLimits {
+                name: "shell".into(),
+                timeout_s: 60,
+                output_bytes: 32768,
+            },
+            ShellLimits {
+                name: "db".into(),
+                timeout_s: 7,
+                output_bytes: 4096,
+            },
+            ShellLimits {
+                name: "raw".into(),
+                timeout_s: 30,
+                output_bytes: 1024,
+            },
+        ],
+        ..config
+    };
+
+    Session::resumed(config, log)
+}
+
+#[test]
+fn a_shell_call_says_where_and_how_it_runs_and_what_its_shell_allows() {
+    let mut session = two_shells(auto());
+    session.prompt("query");
+    batch(
+        &mut session,
+        vec![call("query", "db", json!({"command": "select 1"}))],
+    );
+
+    // Where the command runs, where it goes, and what it finds there.
+    let ToolRequest::Shell(planned) = running(&session, "query") else {
+        panic!("a command runs");
+    };
+    assert_eq!(planned.shell.words(), ["psql", "-c"]);
+    assert_eq!(planned.cwd.as_deref(), Some(Path::new("/srv/db")));
+    assert_eq!(planned.input, InputMode::Arg);
+    assert_eq!(planned.env["PGDATABASE"], "srv");
+    // The deadline and the output of a call that names neither.
+    assert_eq!(planned.timeout, 7);
+    assert_eq!(planned.output_bytes, 4096);
+
+    // A call that names a deadline keeps it, and the output is the shell's.
+    let mut named = two_shells(auto());
+    named.prompt("again");
+    batch(
+        &mut named,
+        vec![call(
+            "again",
+            "db",
+            json!({"command": "select 2", "timeout": 5}),
+        )],
+    );
+    let ToolRequest::Shell(planned) = running(&named, "again") else {
+        panic!("a command runs");
+    };
+    assert_eq!(planned.timeout, 5);
+    assert_eq!(planned.output_bytes, 4096);
+
+    // A shell the profile no longer names has the deadline and the output
+    // of one that names neither.
+    let mut dropped = auto();
+    dropped.shells = Vec::new();
+    let mut plain = Session::new(dropped);
+    plain.prompt("go");
+    batch(
+        &mut plain,
+        vec![call("go", "shell", json!({"command": "ls"}))],
+    );
+    let ToolRequest::Shell(planned) = running(&plain, "go") else {
+        panic!("a command runs");
+    };
+    assert_eq!(planned.timeout, 60);
+    assert_eq!(planned.output_bytes, 32768);
+    assert_eq!(planned.cwd, None);
+    assert!(planned.env.is_empty());
+}
+
+#[test]
+fn a_policy_program_reads_where_a_shells_commands_run() {
+    let asked = |session: &Session, id: &str| {
+        let found = session.effects.iter().find_map(|effect| match effect {
+            Effect::Consult { call, input, .. } if call == id => Some(input.clone()),
+            _ => None,
+        });
+
+        found.expect("a program is asked about this call")
+    };
+
+    let mut session = two_shells(offered(json!({"db": ["judge"]})));
+    session.prompt("consult");
+    batch(
+        &mut session,
+        vec![call("query", "db", json!({"command": "select 1"}))],
+    );
+
+    // A program reads what the command runs through, and where: what it
+    // read before is still there, so a rule of `launcher` still stands.
+    let input = asked(&session, "query");
+    assert_eq!(input["tool"], "db");
+    assert_eq!(input["launcher"], json!(["psql", "-c"]));
+    assert_eq!(input["cwd"], json!("/srv/db"));
+
+    // A shell that says no directory has none to say.
+    let mut plain = Session::new(offered(json!({"shell": ["judge"]})));
+    plain.prompt("consult");
+    batch(
+        &mut plain,
+        vec![call("list", "shell", json!({"command": "ls"}))],
+    );
+    let input = asked(&plain, "list");
+    assert_eq!(input["launcher"], json!(["sh", "-c"]));
+    assert!(input.get("cwd").is_none(), "{input}");
+}
+
+#[test]
+fn a_shell_that_reads_its_command_on_stdin_has_no_load() {
+    let mut session = two_shells(auto());
+    session.prompt("feed");
+    batch(
+        &mut session,
+        vec![call(
+            "feed",
+            "raw",
+            json!({"command": "echo hi", "load": "notes"}),
+        )],
+    );
+
+    // Its stdin is the command itself, so nothing else can be put there.
+    assert!(!session.runs("feed"));
+    let said = result(&session, "feed");
+    assert_eq!(said.result.as_ref().unwrap().reason, Some(Skip::Invalid));
+    assert_eq!(
+        said.content.as_deref().unwrap_or_default(),
+        "not run: the tool \"raw\" reads its command on its stdin: \
+         give the command as it is, without `load`"
+    );
+
+    // The command alone runs, on the stdin of the shell, with what its
+    // shell and the profile say of it.
+    let mut session = two_shells(auto());
+    session.prompt("feed");
+    batch(
+        &mut session,
+        vec![call("feed", "raw", json!({"command": "echo hi"}))],
+    );
+    let ToolRequest::Shell(planned) = running(&session, "feed") else {
+        panic!("a command runs");
+    };
+    assert_eq!(planned.command.as_deref(), Some("echo hi"));
+    assert_eq!(planned.input, InputMode::Stdin);
+    assert_eq!(planned.cwd, None);
+    assert_eq!(planned.timeout, 30);
+    assert_eq!(planned.output_bytes, 1024);
 }
 
 #[test]

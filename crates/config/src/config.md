@@ -21,7 +21,7 @@ lh config path      # the effective source path
 lh config edit      # open it in $VISUAL or $EDITOR, even if it has an error
 lh config default   # the built-in file, comments and all
 lh config show      # effective fields and their file:line origins
-lh config check     # every listed profile and the agents it reaches, running nothing
+lh config check     # every profile and the agents it reaches, running nothing
 ```
 
 A file is a closed unit. Entries have names from that file's root, and fields
@@ -44,6 +44,11 @@ An explicit profile can also name an entry outside `profiles`. Listed names omit
 `profiles` components: `crew/profiles/lead` is `crew/lead`. Agent names are entry
 paths or listed short names, counted from the file writing them.
 
+A profile may say `hidden: true`: it is left out of the listing, which is what
+`/profile` offers and what the only-listed-profile rule counts, while its name,
+short or as a path, and another profile's `agents` still reach it, and `lh
+config check` reads it as any other.
+
 Split files with `crew: {include: ../crew, with: {strong: models/small}}`.
 A directory include reads its `config.yaml`. The included file declares
 `inputs: [strong]` and uses `model: strong`; `with` supplies exactly its inputs.
@@ -63,14 +68,16 @@ boolean or JSON. Map order is preserved, including policy rule order.
 relative to its directory (full labels outside it); constants use `# default`.
 Header values and credential-command arguments are redacted. It is an inspection
 view, not a credential backup or an export of the whole delegation graph.
-`lh config check` reads every listed profile and its reachable agents, including
-prompts and skills, and reports independent failures together. Neither command runs a key command, a shell's line, policy program or server.
+`lh config check` reads every profile, a hidden one too, and its reachable
+agents, including prompts and skills, and reports independent failures
+together. Neither command runs a key command, a shell's command, policy program
+or server.
 
 A session at work keeps the profile as it was read. When a session that
 rested is opened again (after the daemon started anew, or after a long rest)
 its profile is read again, and the session goes on with the model, prompts,
 tools and rules the file names now: the change is a line of its log. Each
-of its shells runs through what it did (see Shells).
+of its shells goes on with the command it had (see Shells).
 
 A command's `--session` accepts an id or any unique beginning with the same
 number of `/` parts. An exact id wins over longer ids that begin alike.
@@ -130,30 +137,61 @@ hour, and not always after an hour and a half.
 ## Shells
 
 ```yaml
+shells:
+  bash: {command: [bash, -c]}
+  box: {command: [ssh, -T, box], input: stdin, target: box}
 profiles:
   claude:
-    shells:      # the default
-      shell: eval "cd ${1:-.}" >/dev/null && printf '%s\n' env -C "$PWD" bash -c
+    model: models/small
+    # no `shells`: the shell of every default, `/bin/sh -c`
   ops:
-    shells:
-      bash: printf '%s\n' env -C "$PWD" bash -c
-      box: printf '%s\n' ssh -T box
-      db: printf '%s\n' psql "${1:-main}" -c
+    model: models/small
+    shells: [shells/bash, {shell: shells/box, name: docker, target: /srv}]
+  talk:
+    model: models/small
+    shells: []          # no shell tool
 ```
 
-Each shell is a tool of its name, offered in the order written: 1 to 64 of
+A shell is a record, and a profile's `shells` is the list of those it
+offers, in the order written. Each is a tool of its name: 1 to 64 of
 `A-Z a-z 0-9 _ -`, and not `mcp` or `agent`. A profile has at most 16;
-without `shells` it has the one above, and with `shells: {}` none: a
-profile with no shell, no `mcp` and no `agents` offers the model no tool,
-and only talks. A shell's commands run through the
-words its line prints, one per line, each command appended last. The line
-runs in `/bin/sh`, with the variables and directory of the `lh` that starts
-the session, for at most `command_timeout_s`; a failure, or output that names
-no program, starts no session. Let a line print at once and leave connecting
-to what it prints: while a session's line runs, what is sent to the others
-waits. The session keeps what the line printed and says it in the
-conversation, so the model knows where it works: it holds no secret. Commands
-start in `/`, so only the shell says where they run.
+without `shells` it has the one of every default, and `shells: []` gives it
+none: a profile with no shell, no `mcp` and no `agents` offers the model no
+tool, and only talks. The one of every default is
+`{command: [/bin/sh, -c], cwd: $target, target: $PWD}`, running where the
+session began; a record written in the file says what it says, and no more.
+
+- `command` is `[PROGRAM, ARG...]`, required and at most 4096 bytes: what
+  each of the tool's commands runs through, as its last argument unless
+  `input` is `stdin`, which writes the command to its stdin instead. A word
+  `{input}` is where the command goes, in the middle of the argv, as in
+  `[ssh, -T, box, sh, -c, {input}]`; with `input: stdin` there is none, and
+  one is refused. A program written with a `/` resolves against the file
+  declaring it, including an include, and stays inside a foreign include's
+  directory; one without a `/` is looked up on the far side's `PATH`.
+- `cwd` is the directory its commands run in, 1 to 4096 bytes without NUL.
+  Unsaid, it is left to the far side's own directory, `/`; a shell runs
+  where its target does only when it says `cwd: $target`.
+- `target` names where the shell runs, a host or a container, or `$PWD` for
+  where lh itself runs. Unsaid, it names none, and a `$target` word of the
+  `command` or a `cwd` of `$target` is refused.
+- `env` adds variables to lh's own environment, at most 64 and 16384 bytes
+  together, with a name that is not empty and holds no `=` or NUL, and a
+  value without NUL.
+- `description` is the file that replaces the tool's own description; lh
+  adds what it knows, such as the limits and the mounts. Without one, the
+  built-in description of a shell applies, which a version brings anew.
+- `timeout_s` is the deadline of a call that names no `timeout`, 1 to 1800
+  seconds, 60 unless said.
+- `output_bytes` is the output the model reads of a call, 1024 to 1048576,
+  32768 unless said.
+
+A shell is written once and selected by name, as any record:
+`shells: [shells/bash]` offers the entry `bash` under its own name. A
+selection is `{shell, name, target}`: `name` names the tool where the shell
+is written in place, `{shell: {command: [psql]}, name: db}`, and is refused
+without one there; over a named entry it renames it. `target` overrides the
+record's for this profile alone.
 
 No tool's description says what a session works with, so a description is
 the same for every session of a profile. The conversation says it, in a
@@ -161,33 +199,17 @@ message nobody sent, where it begins and again after a compaction: what each
 shell's commands run through, the MCP servers, and the profiles an agent may
 run with. What changes later is said once, before the next request.
 
-A line runs once for a session. When the config changes, or the session goes
-on as another profile, a shell keeps what it runs through: only a shell the
-session had none of runs its line, and one the profile no longer has is gone.
-An agent has the shells of its own profile, their lines run where its
-parent's were.
+A session keeps the shells its profile named when it began. When the config
+changes, or the session goes on as another profile, a shell the session
+already has keeps its place, one the profile no longer has is gone, and a
+new one is offered before the next request; one line of the conversation
+says what changed. An agent has the shells of its own profile.
 
-lh has no directory of its own to change. To move a conversation to another
-directory, host or container, `/shell [NAME] TEXT` in the terminal runs the
-line of the shell `NAME` again, with `TEXT` as its one argument, `$1`: what
-it prints is what that shell's commands run through from then on. Without a
-shell's name first, it is the first shell's line; without text, the line
-prints what it does on its own. The default line reads a directory, written
-as for `cd` and relative to where the session began. Only this conversation
-changes, between turns: no agent of it, no other session, nothing in the
-config. One line of the conversation says that it changed, before the
-next prompt, naming what the commands ran through before and now: what the
-model made through the other is still where that one ran.
-
-`/mcp` and `/agent` in the terminal list the MCP servers, and the profiles an
-agent may run with, that the session has, and turn the chosen one off for this
-conversation, or on again. Like a shell's change it is the conversation's
-alone, between turns: nothing is written to the config, no other session and
-no agent of this one is without anything, and no rule is loosened, since only
-what the profile gives can be turned on. Turned off before the first prompt,
-a thing is never mentioned; later, one line says what there is from now on. A
-call of what is off is answered as one of what the profile lacks. No
-description changes with any of it, so the request's cached start stays.
+`/shell [NAME] TARGET` moves one: the shell `NAME` names runs where `TARGET`
+says from then on, a directory, a host or a container, as far as its
+`command` lets its words say. Without a name it is the first shell; with
+nothing typed, the shell goes on where it already runs. Only this session
+moves, and no other conversation of the profile.
 
 ## MCP servers
 
@@ -208,7 +230,7 @@ A server name is 1 to 64 of `A-Z a-z 0-9 _ -`. `command` is `[PROGRAM,
 ARG...]`, never empty, and starts in the config's directory, not the shell's:
 a server that works on a project names it in its arguments. `timeout_s` is the deadline of
 an `mcp` request that names no `timeout`, or of `lh mcp tools`' listing, in seconds from
-1 to 1800; without it, the profile's `command_timeout_s` decides. A server whose
+1 to 1800; without it, 60 seconds decides. A server whose
 call times out is stopped and started again on the next call, so a tool may be
 interrupted.
 Use `command` (stdio) or `url` (Streamable HTTP), never both. Neither means an
@@ -302,6 +324,9 @@ path is the config's. Its name is 1 to 64 of `A-Z a-z 0-9 _ -`, and is in
 one of the two maps. Nothing writes to a mount. Only those of `mounts` are
 named in the first shell's description or reachable by the model.
 
+A shell that reads its command from stdin, `input: stdin`, has no `load`:
+its stdin is the command.
+
 `load`, on a shell, `mcp` and `agent`, reads `MOUNT/PATH`: plain names of
 files and directories, none `.` or `..`, at most 1024 bytes in all. Links
 are followed while they stay in the mount, whose own directory may be a
@@ -373,9 +398,9 @@ policies:
   same regex twice is refused.
 - A rule's value is `allow`, `ask`, `deny`, or a program as `[PROGRAM,
   ARG...]`. The program gets the call as JSON on its stdin (`tool`, `text`,
-  `profile`, and per call the `launcher` a shell's command runs through,
-  `arguments`, `loads` (frozen value descriptors), or a child's `name` and
-  `prompt`);
+  `profile`, and per call the `launcher` a shell's command runs through and
+  the `cwd` it runs in, `arguments`, `loads` (frozen value descriptors), or a
+  child's `name` and `prompt`);
 
   exit 0 allows, exit 2 denies and the start of its stderr is the reason,
   anything else asks. It has 10 seconds.

@@ -10,10 +10,13 @@ use lh_session::{
     protocol::{Down, Event, Launch, Mirror, Up, VERSION, Want},
     record::Record,
 };
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-    mpsc::{Receiver, channel},
+use std::{
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{Receiver, channel},
+    },
 };
 
 use super::common::*;
@@ -98,6 +101,7 @@ impl Stage {
             tag: 1,
             profile: "test".into(),
             directory: String::new(),
+            shells: Vec::new(),
         });
         let Down::Created { tag: 1, session } = self.down.try_recv().unwrap() else {
             panic!("created")
@@ -143,6 +147,7 @@ fn hello_is_first_and_agrees_on_version_and_client_identity() {
             tag: 1,
             profile: "ignored".into(),
             directory: String::new(),
+            shells: Vec::new(),
         });
         assert!(stage.registry.host().started.is_empty());
     }
@@ -541,6 +546,7 @@ fn reads_and_creation_reply_without_waiting_and_keep_their_tags() {
         tag: 9,
         profile: "no".into(),
         directory: String::new(),
+        shells: Vec::new(),
     });
     let Post::Create {
         id: None,
@@ -625,6 +631,7 @@ fn a_connection_mirrors_a_turn_from_real_actors() {
         tag: 1,
         profile: "default".into(),
         directory: String::new(),
+        shells: Vec::new(),
     });
     let Down::Created { session, .. } = heard(&down) else {
         panic!("created")
@@ -684,6 +691,46 @@ fn unopened_prompt_is_refused_directly_without_a_subscription() {
     } if session == "missing" && client == CLIENT));
 }
 
+/// Where a session begins, and where each of its shells runs, are the
+/// registry's to resolve: the connection only carries them there.
+#[test]
+fn a_new_session_carries_its_directory_and_where_each_shell_runs() {
+    let (registry, posts) = channel();
+    let (send, down) = channel();
+    let mut connection = Connection::new(
+        registry,
+        House::new(String::new(), Journal::default()),
+        send.into(),
+    );
+    connection.take(hello(""));
+    down.try_recv().unwrap();
+    connection.take(Up::Create {
+        tag: 3,
+        profile: "p".into(),
+        directory: "/srv".into(),
+        shells: vec![
+            (None, "work".into()),
+            (Some("box".to_owned()), "/tmp".into()),
+        ],
+        auto: false,
+    });
+
+    let Post::Create {
+        directory, shells, ..
+    } = posts.try_recv().unwrap()
+    else {
+        panic!("create")
+    };
+    assert_eq!(directory.as_deref(), Some(Path::new("/srv")));
+    assert_eq!(
+        shells,
+        [
+            (None, "work".to_owned()),
+            (Some("box".to_owned()), "/tmp".to_owned()),
+        ]
+    );
+}
+
 #[test]
 fn hello_attendance_creates_and_promotes_roots() {
     attendance(false);
@@ -709,6 +756,7 @@ fn attendance(attended: bool) {
         tag: 2,
         profile: "p".into(),
         directory: String::new(),
+        shells: Vec::new(),
         auto: false,
     });
     assert!(matches!(

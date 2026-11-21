@@ -21,11 +21,12 @@ use rustls::{ClientConfig, RootCertStore, pki_types::CertificateDer, pki_types::
 use std::{
     ffi::OsString,
     io::{self, BufReader, Read, Write},
+    net::SocketAddr,
     path::Path,
     sync::{Arc, Mutex, OnceLock, PoisonError},
     time::{Duration, Instant},
 };
-use stream::{Idle, Stream};
+use stream::{CONNECT, Idle, Stream};
 
 /// Idle connections one client keeps.
 const POOL: usize = 4;
@@ -290,17 +291,125 @@ impl Client {
             true => Some(self.tls()?),
             false => None,
         };
-        let mut stream =
-            Stream::connect(peer.name(), peer.port, flags, idle, &self.clock, deadline)
-                .map_err(|error| error.with(host(peer)))?;
-        if let Some(tls) = tls {
-            if proxy.is_some() {
-                stream = tunnel(stream, url).map_err(|error| error.with(host(peer)))?;
+        let bound = self.clock.now() + CONNECT.min(idle);
+        let open_end = deadline.map_or(bound, |end| end.min(bound));
+        let addresses = stream::resolve(
+            peer.name(),
+            peer.port,
+            flags,
+            &self.clock,
+            open_end,
+            deadline,
+        )
+        .map_err(|error| error.with(host(peer)))?;
+        self.open_addresses(
+            &addresses,
+            url,
+            proxy,
+            tls.as_ref(),
+            flags,
+            idle,
+            open_end,
+            deadline,
+        )
+    }
+
+    /// Tries each resolved address with an equal share of the remaining open
+    /// budget for TCP connect, proxy tunnel, and TLS handshake, so an address
+    /// that drops packets (often IPv6) cannot stall the request past its share.
+    #[allow(clippy::too_many_arguments)]
+    fn open_addresses<'a>(
+        &'a self,
+        addresses: &[SocketAddr],
+        url: &Url,
+        proxy: Option<&Url>,
+        tls: Option<&Arc<ClientConfig>>,
+        flags: (&'a Flag, Option<&'a Flag>),
+        idle: Duration,
+        open_end: Instant,
+        deadline: Option<Instant>,
+    ) -> Result<Stream<'a>> {
+        let peer = proxy.unwrap_or(url);
+        let host = |url: &Url| Fact::Detail("host", format!("{}:{}", url.host, url.port));
+        let caller_ok = || {
+            cancel::check(flags.0)?;
+            if let Some(flag) = flags.1 {
+                cancel::check(flag)?;
             }
-            let tls = stream.tls(&tls, url.name());
-            stream = tls.map_err(|error| error.with(host(url)))?;
+            if deadline.is_some_and(|end| self.clock.now() >= end) {
+                return Err(Error::new("RequestTimeout"));
+            }
+            Ok(())
+        };
+
+        let mut last = None;
+        for (index, address) in addresses.iter().enumerate() {
+            caller_ok().map_err(|error| error.with(host(peer)))?;
+            let left = open_end.saturating_duration_since(self.clock.now());
+            if left.is_zero() {
+                return Err(Error::new("RequestTimeout").with(host(peer)));
+            }
+            let share = (left / (addresses.len() - index) as u32).max(Duration::from_nanos(1));
+            let attempt_end = self.clock.now() + share;
+            let more = index + 1 < addresses.len();
+
+            let mut stream = match Stream::connect_address(
+                *address,
+                flags,
+                idle,
+                &self.clock,
+                attempt_end,
+                Some(attempt_end),
+            ) {
+                Ok(stream) => stream,
+                Err(error)
+                    if more
+                        && matches!(error.name(), "ConnectFailed" | "RequestTimeout")
+                        && caller_ok().is_ok() =>
+                {
+                    last = Some(error.with(host(peer)));
+                    continue;
+                }
+                Err(error) => return Err(error.with(host(peer))),
+            };
+
+            if let Some(tls) = tls {
+                if proxy.is_some() {
+                    stream = match tunnel(stream, url) {
+                        Ok(stream) => stream,
+                        Err(error)
+                            if more
+                                && matches!(error.name(), "RequestTimeout" | "TransportFailed")
+                                && caller_ok().is_ok() =>
+                        {
+                            last = Some(error.with(host(peer)));
+                            continue;
+                        }
+                        Err(error) => return Err(error.with(host(peer))),
+                    };
+                }
+                stream = match stream.tls(tls, url.name()) {
+                    Ok(stream) => stream,
+                    Err(error)
+                        if more
+                            && matches!(error.name(), "RequestTimeout" | "TransportFailed")
+                            && caller_ok().is_ok() =>
+                    {
+                        last = Some(error.with(host(url)));
+                        continue;
+                    }
+                    Err(error) => return Err(error.with(host(url))),
+                };
+            }
+
+            // Handshake succeeded: restore the caller's request deadline.
+            stream
+                .set_deadline(deadline)
+                .map_err(|error| error.with(host(url)))?;
+            return Ok(stream);
         }
-        Ok(stream)
+
+        Err(last.unwrap_or_else(|| Error::new("ConnectFailed").with(host(peer))))
     }
 }
 fn config(roots: RootCertStore) -> Result<Arc<ClientConfig>> {

@@ -105,6 +105,7 @@ fn child_authority() {
             directory: None,
             id: Some("parent".into()),
             profile: "parent".into(),
+            shells: Vec::new(),
             reply: reply.into(),
         })
         .unwrap();
@@ -274,6 +275,7 @@ fn reopened_child_keeps_tree() {
         directory: Some(root.path().into()),
         profile: "child".into(),
         grant: Some(Arc::new(machine.grant)),
+        shells: Vec::new(),
     };
     let child_dir = Directory::create(&root.path().join("child")).unwrap();
     let mut host = Host::new(&path, clock.clone());

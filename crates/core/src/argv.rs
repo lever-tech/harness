@@ -2,10 +2,23 @@
 //! keeps its shell. Resolving and running one is the host's.
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize, Serializer};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 /// Bytes of a shell's whole text, as a session record keeps it.
 pub const LAUNCHER_LIMIT: usize = 4096;
+/// Variables a shell's environment may name at most.
+pub const ENV_LIMIT: usize = 64;
+/// Bytes of a shell's environment, keys and values together.
+pub const ENV_BYTES_LIMIT: usize = 16384;
+/// Seconds a shell's command may take when neither its call nor the profile's
+/// shell names one.
+pub const SHELL_TIMEOUT_S: u32 = 60;
+/// Bytes of a shell's output the model reads when neither its call nor the
+/// profile's shell names one.
+pub const SHELL_OUTPUT_BYTES: u32 = 32768;
+/// What a shell reads where its `{input}` is: its command, mid-argv.
+pub const INPUT: &str = "{input}";
 /// A program and its arguments, as a config names an MCP server or a session
 /// keeps the shell its commands run through, such as `["bash", "-c"]` or
 /// `["ssh", "-T", "host"]`. The program is never empty, and no part holds a
@@ -104,13 +117,60 @@ impl Argv {
     }
 }
 
-/// One of a session's shells: the name of its tool, and what the tool's
-/// commands run through, each as the last argument.
+/// Where a shell takes a command: as its launcher's last argument, or on its
+/// stdin.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InputMode {
+    /// The command is the last argument, as `bash -c` reads it.
+    #[default]
+    Arg,
+    /// The command is written to the shell's stdin, so `bash` alone runs it.
+    Stdin,
+}
+impl InputMode {
+    /// Whether the command is the launcher's last argument. A shell reading
+    /// stdin would take that argument as an option of its own, or as the name
+    /// of a script.
+    pub fn is_arg(&self) -> bool {
+        *self == Self::Arg
+    }
+}
+
+/// One of a session's shells: the name of its tool, what the tool's commands
+/// run through, and where and how they run.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Shell {
     pub name: String,
     pub launcher: Argv,
+    /// The directory every command of the shell runs in; the host's own when
+    /// it names none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<PathBuf>,
+    /// Where the command goes: the launcher's last argument, unless the shell
+    /// reads its stdin.
+    #[serde(default, skip_serializing_if = "InputMode::is_arg")]
+    pub input: InputMode,
+    /// Variables the shell's commands get besides lh's own.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+}
+impl Shell {
+    /// The shell as one row shows it: its launcher's line, then the directory
+    /// it runs in and what reads the command.
+    pub fn display(&self) -> String {
+        let mut line = self.launcher.line();
+
+        if let Some(cwd) = &self.cwd {
+            line.push_str(&format!(" (cwd: {})", cwd.display()));
+        }
+        if self.input == InputMode::Stdin {
+            line.push_str(" (stdin)");
+        }
+
+        line
+    }
 }
 
 /// The name of the one shell of a profile that names none.
@@ -121,17 +181,48 @@ pub const SHELL_NAME: &str = "shell";
 pub const SHELL_LIMIT: usize = 16;
 
 /// Whether a session can keep `shells`: at most `SHELL_LIMIT`, each under
-/// a name of its own, with a launcher it can keep. It may have none.
+/// a name of its own, with a launcher, a directory and an environment it can
+/// keep. It may have none.
 pub fn kept(shells: &[Shell]) -> bool {
     let named = |shell: &Shell| crate::conversation::shell_named(&shell.name);
     let once = |(index, shell): (usize, &Shell)| {
         (shells[..index].iter()).all(|other| other.name != shell.name)
     };
+    let sound = |shell: &Shell| {
+        shell.launcher.shell().is_ok() && cwd_kept(&shell.cwd) && env_kept(&shell.env)
+    };
 
     shells.len() <= SHELL_LIMIT
         && shells.iter().all(named)
         && shells.iter().enumerate().all(once)
-        && shells.iter().all(|shell| shell.launcher.shell().is_ok())
+        && shells.iter().all(sound)
+}
+
+/// Whether a session can keep a shell's directory: absolute, plain text, no
+/// NUL, and at most `LAUNCHER_LIMIT` bytes.
+fn cwd_kept(cwd: &Option<PathBuf>) -> bool {
+    let Some(path) = cwd else {
+        return true;
+    };
+    let plain = path.to_str().is_some_and(|text| !text.contains('\0'));
+
+    path.is_absolute() && plain && path.as_os_str().len() <= LAUNCHER_LIMIT
+}
+
+/// Whether a config or a session can keep a shell's environment: at most
+/// `ENV_LIMIT` variables, `ENV_BYTES_LIMIT` bytes of both together, each with a
+/// name that is not empty and holds no `=` or NUL, and a value that holds no
+/// NUL.
+pub fn env_kept(env: &BTreeMap<String, String>) -> bool {
+    let named = |key: &String| !key.is_empty() && !key.contains('=') && !key.contains('\0');
+    let plain = |value: &String| !value.contains('\0');
+    let bytes = (env.iter())
+        .map(|(key, value)| key.len() + value.len())
+        .sum::<usize>();
+
+    env.len() <= ENV_LIMIT
+        && bytes <= ENV_BYTES_LIMIT
+        && env.iter().all(|(key, value)| named(key) && plain(value))
 }
 
 #[cfg(test)]
@@ -162,6 +253,9 @@ mod tests {
         let shell = |name: &str, program: &str| Shell {
             name: name.into(),
             launcher: Argv::try_from(vec![program.to_owned(), "-c".to_owned()]).unwrap(),
+            cwd: None,
+            input: InputMode::Arg,
+            env: BTreeMap::new(),
         };
         let many =
             |n: usize| -> Vec<Shell> { (0..n).map(|i| shell(&format!("s{i}"), "sh")).collect() };
@@ -211,5 +305,141 @@ mod tests {
             "InvalidArgv"
         );
         assert!(Argv::read(&long(LAUNCHER_LIMIT - 8)).is_ok());
+    }
+
+    /// A shell named `db` running `psql`, with what the test gives it.
+    fn shell(cwd: Option<&str>, input: InputMode, env: &[(&str, &str)]) -> Shell {
+        let env = (env.iter())
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect::<BTreeMap<_, _>>();
+
+        Shell {
+            name: "db".into(),
+            launcher: Argv::try_from(vec!["psql".to_owned()]).unwrap(),
+            cwd: cwd.map(Into::into),
+            input,
+            env,
+        }
+    }
+
+    #[test]
+    fn a_shell_takes_its_command_as_an_argument_unless_it_reads_stdin() {
+        assert_eq!(InputMode::default(), InputMode::Arg);
+        assert!(InputMode::Arg.is_arg());
+        assert!(!InputMode::Stdin.is_arg());
+        // One lowercase word, so a record and a config read the same.
+        assert_eq!(serde_json::to_string(&InputMode::Arg).unwrap(), "\"arg\"");
+        assert_eq!(
+            serde_json::to_string(&InputMode::Stdin).unwrap(),
+            "\"stdin\""
+        );
+        for (text, mode) in [("\"arg\"", InputMode::Arg), ("\"stdin\"", InputMode::Stdin)] {
+            assert_eq!(serde_json::from_str::<InputMode>(text).unwrap(), mode);
+        }
+        for bad in ["\"Stdin\"", "\"command\"", "\"\""] {
+            assert!(serde_json::from_str::<InputMode>(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_shell_writes_only_what_it_adds_and_reads_it_back() {
+        let plain = shell(None, InputMode::Arg, &[]);
+        assert_eq!(
+            serde_json::to_value(&plain).unwrap(),
+            serde_json::json!({"name": "db", "launcher": ["psql"]})
+        );
+
+        let full = shell(Some("/srv/db"), InputMode::Stdin, &[("PGDATABASE", "srv")]);
+        let json = serde_json::to_value(&full).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "name": "db",
+                "launcher": ["psql"],
+                "cwd": "/srv/db",
+                "input": "stdin",
+                "env": {"PGDATABASE": "srv"},
+            })
+        );
+        assert_eq!(serde_json::from_value::<Shell>(json).unwrap(), full);
+        assert_eq!(
+            serde_json::from_value::<Shell>(serde_json::to_value(&plain).unwrap()).unwrap(),
+            plain
+        );
+    }
+
+    #[test]
+    fn a_shell_shows_its_launcher_then_where_it_runs_and_what_reads_the_command() {
+        let shell = |cwd: Option<&str>, input: InputMode| {
+            let mut shell = shell(cwd, input, &[]);
+            shell.launcher = Argv::try_from(vec!["/bin/bash".to_owned(), "-c".to_owned()]).unwrap();
+
+            shell
+        };
+
+        assert_eq!(shell(None, InputMode::Arg).display(), "/bin/bash -c");
+        assert_eq!(
+            shell(Some("/srv"), InputMode::Arg).display(),
+            "/bin/bash -c (cwd: /srv)"
+        );
+        assert_eq!(
+            shell(None, InputMode::Stdin).display(),
+            "/bin/bash -c (stdin)"
+        );
+        assert_eq!(
+            shell(Some("/srv/a b"), InputMode::Stdin).display(),
+            "/bin/bash -c (cwd: /srv/a b) (stdin)"
+        );
+    }
+
+    #[test]
+    fn a_shell_keeps_an_absolute_directory_and_a_plain_bounded_environment() {
+        let good = |shell: Shell| assert!(kept(std::slice::from_ref(&shell)), "{shell:?}");
+        let bad = |shell: Shell| assert!(!kept(std::slice::from_ref(&shell)), "{shell:?}");
+
+        good(shell(None, InputMode::Arg, &[]));
+        good(shell(Some("/"), InputMode::Stdin, &[("PGDATABASE", "srv")]));
+        good(shell(
+            Some(&format!("/{}", "a".repeat(LAUNCHER_LIMIT - 1))),
+            InputMode::Arg,
+            &[],
+        ));
+
+        // A directory is absolute, plain text, no NUL, and bounded.
+        for cwd in [
+            "srv",
+            "./srv",
+            "/srv/a\0b",
+            &format!("/{}", "a".repeat(LAUNCHER_LIMIT)),
+        ] {
+            bad(shell(Some(cwd), InputMode::Arg, &[]));
+        }
+
+        // A variable has a name, holds no `=` or NUL, and its bytes are
+        // bounded, counting keys and values together.
+        for env in [
+            &[("", "value")][..],
+            &[("PG=DATABASE", "srv")][..],
+            &[("PGDATA\0BASE", "srv")][..],
+            &[("PGDATABASE", "s\0rv")][..],
+        ] {
+            bad(shell(Some("/srv"), InputMode::Arg, env));
+        }
+
+        let sized = |bytes: usize| -> Shell {
+            let value = "v".repeat(bytes - 1);
+            shell(Some("/srv"), InputMode::Arg, &[("K", &value)])
+        };
+        good(sized(ENV_BYTES_LIMIT));
+        bad(sized(ENV_BYTES_LIMIT + 1));
+
+        let counted = |n: usize| -> Shell {
+            let mut shell = shell(Some("/srv"), InputMode::Arg, &[]);
+            shell.env = (0..n).map(|i| (format!("V{i}"), String::new())).collect();
+
+            shell
+        };
+        good(counted(ENV_LIMIT));
+        bad(counted(ENV_LIMIT + 1));
     }
 }

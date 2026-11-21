@@ -118,7 +118,7 @@ pub(super) fn tools(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<
         // A list of this server runs for its own deadline, as one in a turn.
         let seconds = server
             .timeout_s
-            .map_or(cfg.profile.command_timeout_s.0, |own| own.0);
+            .map_or(lh_config::settings::MCP_TIMEOUT_S, |own| own.0);
         let timeout = Duration::from_secs(seconds.into());
         let until = (clock.now() + timeout, &cancel::CANCELLED);
         let listed = running.tools(name, target, true, until);

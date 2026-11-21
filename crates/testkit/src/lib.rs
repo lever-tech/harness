@@ -321,10 +321,10 @@ pub fn write(path: &Path, value: impl std::borrow::Borrow<Value>) {
                 || [
                     "policy",
                     "shell",
+                    "shells",
                     "mounts",
                     "private_mounts",
                     "mcp_servers",
-                    "command_timeout_s",
                     "retry_budget_s",
                 ]
                 .iter()
@@ -468,19 +468,26 @@ pub fn assert_prefix_stable(wire: &str, requests: &[Captured]) {
 }
 include!("config.rs");
 
-/// A shell's line that prints `words`, a JSON array of strings, one per
-/// line: what the shell's commands run through.
+/// The name of the one shell a profile that names none has, as the
+/// configuration writes it: this crate reaches no lh crate, so it is not
+/// `lh_core::argv::SHELL_NAME`.
+const SHELL: &str = "shell";
+
+/// A fixture's shell, as the configuration writes one: its commands run
+/// through `words`, a JSON array of the program and its arguments, and what
+/// else the test adds to the record, such as a `timeout_s`.
 pub fn shell(words: &Value) -> Value {
-    let quote = |word: &Value| format!("'{}'", word.as_str().unwrap().replace('\'', r"'\''"));
-    let words: Vec<String> = words.as_array().unwrap().iter().map(quote).collect();
-    Value::String(format!("printf '%s\\n' {}", words.join(" ")))
+    json!({"command": words})
 }
 
-/// The fixtures' line for a shell: commands run in the directory lh runs
-/// in, or the one its first word names, through the POSIX shell, so a
-/// machine without bash runs them too.
+/// A fixture's shell whose commands run in the directory lh runs in,
+/// through the POSIX shell, so a machine without bash runs them too.
 pub fn sh() -> Value {
-    Value::String(r#"cd "${1:-.}" && printf '%s\n' env -C "$PWD" /bin/sh -c"#.into())
+    json!({
+        "command": ["env", "-C", "$target", "/bin/sh", "-c"],
+        "cwd": "$target",
+        "target": "$PWD",
+    })
 }
 
 /// A small seeded generator (SplitMix64): one seed, one sequence, on every

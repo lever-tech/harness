@@ -95,10 +95,14 @@ pub struct Birth {
     pub grant: Option<Arc<Grant>>,
     /// A new root's auto/attended flags; children inherit their parent grant.
     pub tree: Option<(bool, bool)>,
-    /// Where the lines of its profile's shells are run: an agent's is
-    /// where its parent's were. Empty is the home of whoever owns the
-    /// sessions, none is where the owner runs.
+    /// Where the profile's shells run: an agent's is where its parent's
+    /// were. Empty is the home of whoever owns the sessions, none is
+    /// where the owner runs.
     pub directory: Option<PathBuf>,
+    /// Where each shell runs, as the person asked with the session's
+    /// start: the target of the shell it names, or of the profile's first
+    /// shell when it names none. A child has none of its own.
+    pub shells: Vec<(Option<String>, String)>,
 }
 
 pub enum Post {
@@ -114,6 +118,8 @@ pub enum Post {
         profile: String,
         tree: Option<(bool, bool)>,
         directory: Option<PathBuf>,
+        /// Where each shell runs, as `Up::Create` carries it.
+        shells: Vec<(Option<String>, String)>,
         reply: Sink<Result<String>>,
     },
     /// Which profiles a new session can be of.
@@ -329,9 +335,10 @@ impl<H: Host> Registry<H> {
                 profile,
                 tree,
                 directory,
+                shells,
                 mut reply,
             } => {
-                let _ = reply.send(self.create(id, profile, tree, directory));
+                let _ = reply.send(self.create(id, profile, tree, directory, shells));
             }
 
             Post::Profiles(mut reply) => {
@@ -507,6 +514,7 @@ impl<H: Host> Registry<H> {
         profile: String,
         tree: Option<(bool, bool)>,
         directory: Option<PathBuf>,
+        shells: Vec<(Option<String>, String)>,
     ) -> Result<String> {
         let id = match id {
             Some(id) if id::valid_id(&id) && !id.contains('/') => id,
@@ -520,6 +528,7 @@ impl<H: Host> Registry<H> {
             grant: None,
             tree,
             directory,
+            shells,
         };
         self.wake(&id, Some(&birth))?;
         Ok(id)

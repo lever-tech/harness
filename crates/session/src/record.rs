@@ -124,9 +124,9 @@ pub struct Header {
     /// The shells, in the profile's order, until a `settings` record
     /// names others.
     pub shells: Vec<Shell>,
-    /// Where on the owner's machine the profile's lines printed them, and
-    /// print whatever comes later: a shell the person sets anew, the
-    /// shells of an agent the session starts.
+    /// Where on the owner's machine the session's shells ran when it began:
+    /// what a shell set anew, or one of an agent the session starts, reads
+    /// `$PWD` and its relative directories from.
     pub directory: PathBuf,
     pub created_ms: u64,
 }

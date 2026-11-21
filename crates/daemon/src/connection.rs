@@ -208,12 +208,14 @@ impl Connection {
                 tag,
                 profile,
                 directory,
+                shells,
                 auto,
             } => self.post(Post::Create {
                 id: None,
                 tree: Some((auto, attended)),
                 profile,
                 directory: Some(directory.into()),
+                shells,
                 reply: self.answer(tag, move |session| Down::Created { tag, session }),
             }),
             Up::Profiles { tag } => {
@@ -391,8 +393,8 @@ impl Connection {
         self.mail(session, Mail::Read { from, limit, reply });
     }
 
-    /// Changes how `session` goes on. Words no line could be run with are
-    /// refused here: no session need be opened to say so.
+    /// Changes how `session` goes on. Words no launcher could be run with
+    /// are refused here: no session need be opened to say so.
     fn set(
         &self,
         session: String,

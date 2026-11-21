@@ -1,47 +1,62 @@
 
 
-#[test]
-fn a_profiles_shells_are_lines_kept_as_written() {
-    let shells = |cfg: Config| cfg.profile.shells.clone();
-    let one = |line: &str| vec![("shell".to_owned(), line.to_owned())];
-    let default = shells(config(profile(json!({}))).unwrap());
-    assert_eq!(default, one(lh_config::layer::SHELL));
+use lh_core::argv::InputMode;
 
-    // A profile's win whole, and two profiles keep two.
-    let ssh = json!({"shells": {"box": "printf '%s\\n' ssh -T box"}});
-    let mut places = profile(ssh.clone());
+#[test]
+fn a_profiles_shells_are_records_selected_by_name_and_shown_with_their_origin() {
+    let specs = |cfg: Config| cfg.profile.shells.clone();
+    let default = specs(config(profile(json!({}))).unwrap());
+    assert_eq!(default, [lh_config::layer::ShellSpec::default_shell()]);
+
+    // A profile keeps the records it selects, and two profiles keep two.
+    let selected = json!({"shell": {"command": ["ssh", "-T", "box"], "input": "stdin"}, "name": "box"});
+    let mut places = profile(json!({"shells": [selected]}));
     places["default"] = json!("a");
-    places["profiles"]["b"] = profile(json!({"shell": "./pick"}))["profiles"]["a"].clone();
-    assert_eq!(
-        shells(config(places.clone()).unwrap()),
-        [("box".to_owned(), "printf '%s\\n' ssh -T box".to_owned())]
-    );
+    let dev = json!({"shell": {"command": ["/bin/bash", "-c"]}, "name": "dev"});
+    places["profiles"]["b"] = profile(json!({"shells": [dev]}))["profiles"]["a"].clone();
+    let boxed = specs(config(places.clone()).unwrap());
+    assert_eq!(boxed.len(), 1);
+    assert_eq!(boxed[0].name, "box");
+    assert_eq!(boxed[0].command.words(), ["ssh", "-T", "box"]);
+    assert_eq!(boxed[0].input, InputMode::Stdin);
     let there = from_source(
         Path::new("/tmp/config.yaml"),
         Some("b"),
         places.to_string().into(),
     );
-    assert_eq!(shells(there.unwrap()), one("./pick"));
+    assert_eq!(specs(there.unwrap())[0].name, "dev");
 
-    let long = "a".repeat(4097);
-    for bad in ["", " \n", "a\0b", &long] {
-        fails(
-            config(profile(json!({"shell": bad}))),
-            "InvalidConfig",
-            "field `shells`",
-        );
-    }
-    // The shown value names the writing file and line.
-    let (_tmp, path) = dir(&profile(ssh));
-    let shown = Config::show(&path, None).unwrap();
-    assert!(shown.contains("config.yaml:1"), "{shown}");
-    // The old launcher field is unknown.
-    put(&path, profile(json!({"environment": ["/bin/sh", "-c"]})));
+    // A record's command is its own: an empty one, or a name a tool cannot
+    // carry, is refused where it is written.
+    let empty = json!([{"shell": {"command": []}, "name": "sh"}]);
     fails(
-        Config::load(&path, None),
+        config(profile(json!({"shells": empty}))),
         "InvalidConfig",
-        "unknown field `environment`",
+        "InvalidArgv",
     );
+    let reserved = json!([{"shell": {"command": ["/bin/sh", "-c"]}, "name": "mcp"}]);
+    fails(
+        config(profile(json!({"shells": reserved}))),
+        "InvalidShellName",
+        "a shell's name is 1 to 64",
+    );
+    // The lines the field used to hold are gone: a shell is a record now.
+    let old = "\
+profiles:
+  a:
+    model: {id: m, provider: {endpoint: http://127.0.0.1:1/model}}
+    shells: {shell: \"printf '%s\\\\n' sh\"}
+";
+    fails(
+        from_source(Path::new("/tmp/config.yaml"), None, old.into()),
+        "InvalidConfig",
+        "a list",
+    );
+    // The shown value names the writing file.
+    let (_tmp, path) = dir(&places);
+    let shown = Config::show(&path, None).unwrap();
+    assert!(shown.contains("\"name\":\"box\""), "{shown}");
+    assert!(shown.contains("# config.yaml:"), "{shown}");
 }
 
 #[test]
@@ -298,84 +313,273 @@ fn a_bad_rule_or_missing_file_names_where() {
     );
 }
 #[test]
-fn a_shells_line_runs_in_the_requested_directory_with_its_words_and_failures_name_it() {
+fn a_shell_describes_itself_by_the_file_its_record_names() {
+    let (tmp, path) = dir(&Value::Null);
+    put(&tmp.path().join("sh.md"), "Runs the project's shell.\n");
+    let described = json!([
+        {"shell": {"command": ["/bin/sh", "-c"], "description": "sh.md"}, "name": "sh"}
+    ]);
+    put(&path, profile(json!({"shells": described})));
+    let cfg = Config::load(&path, None).unwrap();
+    assert_eq!(cfg.prompts.shells["sh"], "Runs the project's shell.\n");
+    // A shell that names no file reads as the built-in description, which a
+    // version brings anew.
+    let plain = json!([{"shell": {"command": ["/bin/sh", "-c"]}, "name": "sh"}]);
+    put(&path, profile(json!({"shells": plain})));
+    assert!(Config::load(&path, None).unwrap().prompts.shells.is_empty());
+}
+
+/// A config whose one profile `a` selects `values`'s shells, with `home` as
+/// the `HOME` its directories read a leading `~` from.
+fn with_home(home: &Path, values: Value) -> Config {
+    let mut cfg = config(profile(values)).unwrap();
+    let named = ("HOME".into(), home.as_os_str().to_owned());
+
+    cfg.variables = Arc::new(Variables::new(vec![named]));
+
+    cfg
+}
+
+/// The record of the shell `name` of `cfg`.
+fn spec_of<'a>(cfg: &'a Config, name: &str) -> &'a lh_config::layer::ShellSpec {
+    (cfg.profile.shells.iter())
+        .find(|spec| spec.name == name)
+        .expect("the profile's shell")
+}
+
+/// Whether `error` names the profile, the shell and the field a shell is
+/// written in.
+fn located(error: &Error, shell: &str) -> bool {
+    let facts = error.facts();
+
+    facts.contains(&lh_core::error::Fact::Field("shells"))
+        && facts.contains(&lh_core::error::Fact::Detail("shell", shell.into()))
+        && facts.contains(&lh_core::error::Fact::Detail("profile", "a".into()))
+}
+
+#[test]
+fn a_shell_runs_where_its_target_says_and_a_relative_directory_from_the_session() {
     let tmp = tempdir();
-    let path = tmp.path().join("config.json");
-    let write = |shells: Value| {
-        lh_testkit::write(
-            &path,
-            lh_testkit::config(json!({"profiles": {"a": {
-                "endpoint": "http://127.0.0.1:1/model", "model": "m", "shells": shells,
-                "command_timeout_s": 5
-            }}})),
-        );
-
-        Config::load(&path, None).unwrap()
+    let root = tmp.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join("work")).unwrap();
+    let cfg = with_home(
+        &root,
+        json!({"shells": [
+            {"shell": {"command": ["/bin/sh", "-c"]}, "name": "sh"},
+            {"shell": {"command": ["/bin/sh", "-c"], "cwd": "$target", "target": "$PWD"}, "name": "here"},
+            {"shell": {"command": ["/bin/sh", "-c"], "cwd": "work"}, "name": "work"},
+            {"shell": {"command": ["/bin/sh", "-c"], "cwd": "~/work"}, "name": "home"},
+        ]}),
+    );
+    let resolve = |name: &str, target: Option<&str>| {
+        resolve_shell(&cfg, spec_of(&cfg, name), target, &root, None).unwrap()
     };
-    let clock = Clock::test(None);
-    let here = tmp.path().to_str().unwrap();
-    let words = |words: &[&str]| words.iter().map(|word| (*word).to_owned()).collect::<Vec<_>>();
+    // A shell that names no directory runs where the executor puts it.
+    let plain = resolve("sh", None);
+    assert_eq!(plain.launcher.words(), ["/bin/sh", "-c"]);
+    assert_eq!(plain.cwd, None);
+    // `$PWD` is where lh itself runs, and `cwd: $target` is where the target
+    // runs: without an override the two agree.
+    assert_eq!(resolve("here", None).cwd, Some(root.clone()));
+    // A relative directory is read from where the session's shell runs, and
+    // `~` from the home the configuration's variables name.
+    assert_eq!(resolve("work", None).cwd, Some(root.join("work")));
+    assert_eq!(resolve("home", None).cwd, Some(root.join("work")));
+    // An override names the target for this session alone, and the directory
+    // of a `$target` shell follows it.
+    assert_eq!(resolve("here", Some("work")).cwd, Some(root.join("work")));
+    // A `~` no variable names is no directory of this host.
+    let mut bare = config(profile(json!({"shells": [
+        {"shell": {"command": ["/bin/sh", "-c"], "cwd": "~/work"}, "name": "home"},
+    ]})))
+    .unwrap();
+    bare.variables = Arc::new(Variables::new(Vec::new()));
+    let error = resolve_shell(&bare, spec_of(&bare, "home"), None, &root, None).unwrap_err();
+    assert_eq!(error.name(), "MissingHome");
+    // Where the session already runs is what its relative directories read.
+    let dot = json!({"shells": [{"shell": {"command": ["/bin/sh", "-c"], "cwd": "."}, "name": "dot"}]});
+    let cfg = with_home(&root, dot);
+    let later = resolve_shell(&cfg, spec_of(&cfg, "dot"), None, &root.join("work"), None);
+    assert_eq!(later.unwrap().cwd, Some(root.join("work")));
+}
 
-    let cfg = write(json!({
-        "sh": "printf '%s\n' env -C \"$PWD\" 'a b'",
-        "db": "printf '%s\n' psql \"${1:-main}\" \"$#\"",
-    }));
-    let sh = launcher(&cfg, "sh", &[], tmp.path(), &clock).unwrap();
-    assert_eq!(sh.words(), ["env", "-C", here, "a b"]);
+#[test]
+fn a_target_that_is_no_directory_here_still_names_what_the_command_runs_on() {
+    let tmp = tempdir();
+    let root = tmp.path().canonicalize().unwrap();
+    let cfg = with_home(
+        &root,
+        json!({"shells": [
+            {"shell": {"command": ["ssh", "-T", "$target"], "input": "stdin", "target": "box"}, "name": "box"},
+            {"shell": {"command": ["docker", "exec", "$target", "sh"]}, "name": "docker"},
+            {"shell": {"command": ["psql"], "cwd": "$target"}, "name": "db"},
+        ]}),
+    );
+    // A host or a container holds none of this machine's directories: a shell
+    // that names no directory resolves without the file system.
+    let boxed = resolve_shell(&cfg, spec_of(&cfg, "box"), None, &root, None).unwrap();
+    assert_eq!(boxed.launcher.words(), ["ssh", "-T", "box"]);
+    assert_eq!(boxed.cwd, None);
+    assert_eq!(boxed.input, InputMode::Stdin);
+    // The override reaches a launcher word too, whole.
+    let docker = resolve_shell(&cfg, spec_of(&cfg, "docker"), Some("app"), &root, None).unwrap();
+    assert_eq!(docker.launcher.words(), ["docker", "exec", "app", "sh"]);
+    // `cwd: $target` wants a target, and this record names none.
+    let error = resolve_shell(&cfg, spec_of(&cfg, "db"), None, &root, None).unwrap_err();
+    assert_eq!(error.name(), "MissingTarget");
+    assert!(located(&error, "db"), "{error}");
+    // A command naming the target without one is refused, not left as a word.
+    let far = json!({"shells": [{"shell": {"command": ["ssh", "-T", "$target"]}, "name": "far"}]});
+    let cfg = with_home(&root, far);
+    let error = resolve_shell(&cfg, spec_of(&cfg, "far"), None, &root, None).unwrap_err();
+    assert_eq!(error.name(), "MissingTarget");
+    assert!(located(&error, "far"), "{error}");
+}
 
-    // The words are the line's arguments, each whole.
-    let db = launcher(&cfg, "db", &[], tmp.path(), &clock).unwrap();
-    assert_eq!(db.words(), ["psql", "main", "0"]);
-    let db = launcher(&cfg, "db", &words(&["a b; c"]), tmp.path(), &clock).unwrap();
-    assert_eq!(db.words(), ["psql", "a b; c", "1"]);
+#[test]
+fn a_shell_running_where_its_target_does_gives_its_command_the_directory_resolved() {
+    let tmp = tempdir();
+    let root = tmp.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join("work")).unwrap();
+    let cfg = with_home(
+        &root,
+        json!({"shells": [
+            {"shell": {"command": ["docker", "exec", "$target", "sh"], "cwd": "$target", "target": "work"}, "name": "at"},
+        ]}),
+    );
+    // The command runs in the directory the shell resolved, so its `$target`
+    // word is that directory, not the record's text.
+    let at = resolve_shell(&cfg, spec_of(&cfg, "at"), None, &root, None).unwrap();
+    let work = root.join("work");
+    assert_eq!(at.cwd, Some(work.clone()));
+    let work = work.to_str().unwrap();
+    assert_eq!(at.launcher.words(), ["docker", "exec", work, "sh"]);
+    // A shell that names another directory runs the command there, and its
+    // `$target` word stays what the record says.
+    let elsewhere = json!({"shells": [
+        {"shell": {"command": ["docker", "exec", "$target", "sh"], "cwd": "work", "target": "box"}, "name": "box"},
+    ]});
+    let cfg = with_home(&root, elsewhere);
+    let boxed = resolve_shell(&cfg, spec_of(&cfg, "box"), None, &root, None).unwrap();
+    assert_eq!(boxed.launcher.words(), ["docker", "exec", "box", "sh"]);
+}
 
-    // A session's shells are the profile's, in its order: a line runs only
-    // for a shell the session has no launcher of.
-    let kept = [Shell {
-        name: "db".into(),
-        launcher: db.clone(),
-    }];
-    let all = shells(&cfg, &kept, tmp.path(), &clock).unwrap();
-    let pairs: Vec<_> = all.iter().map(|shell| (shell.name.as_str(), &shell.launcher)).collect();
-    assert_eq!(pairs, [("db", &db), ("sh", &sh)]);
+#[test]
+fn a_directory_a_shell_cannot_reach_names_the_shell_and_the_field() {
+    let tmp = tempdir();
+    let root = tmp.path().canonicalize().unwrap();
+    std::fs::write(root.join("file"), "text").unwrap();
+    let cfg = with_home(
+        &root,
+        json!({"shells": [
+            {"shell": {"command": ["/bin/sh", "-c"], "cwd": "absent"}, "name": "gone"},
+            {"shell": {"command": ["/bin/sh", "-c"], "cwd": "file"}, "name": "flat"},
+            {"shell": {"command": ["/bin/sh", "-c"], "cwd": "$target"}, "name": "at"},
+            {"shell": {"command": ["/bin/sh", "-c"], "cwd": "$target", "target": "-"}, "name": "back"},
+        ]}),
+    );
+    let error = resolve_shell(&cfg, spec_of(&cfg, "gone"), None, &root, None).unwrap_err();
+    assert_eq!(error.name(), "FileNotFound");
+    assert!(located(&error, "gone"), "{error}");
+    assert!(
+        error
+            .facts()
+            .contains(&lh_core::error::Fact::Path(crate::error::home(&root.join("absent"))))
+    );
+    let error = resolve_shell(&cfg, spec_of(&cfg, "flat"), None, &root, None).unwrap_err();
+    assert_eq!(error.name(), "IoError");
+    assert!(error.facts().contains(&lh_core::error::Fact::Os(libc::ENOTDIR)));
+    assert!(located(&error, "flat"), "{error}");
+    // A target of `-` is the directory the shell ran in before, and one
+    // session has none yet.
+    let error = resolve_shell(&cfg, spec_of(&cfg, "back"), None, &root, None).unwrap_err();
+    assert_eq!(error.name(), "MissingPrevious");
+    assert!(located(&error, "back"), "{error}");
+    let back = resolve_shell(&cfg, spec_of(&cfg, "back"), None, &root, Some(&root.join("file")));
+    assert_eq!(back.err().unwrap().name(), "IoError");
+    let back = resolve_shell(&cfg, spec_of(&cfg, "back"), None, &root, Some(&root));
+    assert_eq!(back.unwrap().cwd, Some(root.clone()));
+}
 
-    // The default line's first word is a directory, as `cd` reads one.
-    std::fs::create_dir(tmp.path().join("sub dir")).unwrap();
-    let cfg = write(json!({"shell": lh_config::layer::SHELL}));
-    let at = |text: &[&str]| {
-        let argv = launcher(&cfg, "shell", &words(text), tmp.path(), &clock).unwrap();
-        argv.words()[2].clone()
-    };
-    assert_eq!(at(&[]), here);
-    assert_eq!(at(&["'sub dir'"]), format!("{here}/sub dir"));
-    assert_eq!(at(&["sub\\ dir/.."]), here);
-
-    let named = |error: &Error| {
-        let facts = error.facts();
-        facts.contains(&lh_core::error::Fact::Field("shells"))
-            && facts.contains(&lh_core::error::Fact::Detail("shell", "shell".into()))
-    };
-    let error = launcher(&cfg, "shell", &words(&["absent"]), tmp.path(), &clock).unwrap_err();
-    assert!(named(&error), "{error}");
-
-    for bad in ["exit 3", "true", "printf '%s\n' ./relative -c"] {
-        let cfg = write(json!({"shell": bad}));
-        let error = launcher(&cfg, "shell", &[], tmp.path(), &clock).unwrap_err();
-        assert!(named(&error), "{bad}: {error}");
-    }
-
-    let error = launcher(&cfg, "other", &[], tmp.path(), &clock).unwrap_err();
+#[test]
+fn a_session_resolves_a_shell_by_its_name_where_it_already_runs() {
+    let tmp = tempdir();
+    let root = tmp.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join("work")).unwrap();
+    let cfg = with_home(
+        &root,
+        json!({"shells": [
+            {"shell": {"command": ["/bin/sh", "-c"], "cwd": "$target", "target": "$PWD"}, "name": "here"},
+            {"shell": {"command": ["ssh", "-T", "box"]}, "name": "box"},
+        ]}),
+    );
+    // The session's own directory is what `$PWD` means, and where it began
+    // until it has one.
+    let moved = shell_for(&cfg, "here", None, Some(&root.join("work")), None, &root).unwrap();
+    assert_eq!(moved.cwd, Some(root.join("work")));
+    let began = shell_for(&cfg, "here", None, None, None, &root).unwrap();
+    assert_eq!(began.cwd, Some(root.clone()));
+    // An override names the target, and the directory it runs in follows.
+    let over = shell_for(&cfg, "here", Some("work"), None, None, &root).unwrap();
+    assert_eq!(over.cwd, Some(root.join("work")));
+    // A name the profile has no shell of is no shell.
+    let error = shell_for(&cfg, "sh", None, None, None, &root).unwrap_err();
     assert_eq!(error.name(), "UnknownShell");
+    assert!(located(&error, "sh"), "{error}");
+}
 
-    // What a failing line wrote to stderr last is why, and nothing it
-    // wrote there matters when it did not fail.
-    let cfg = write(json!({"shell": "echo first >&2; echo ' no such place ' >&2; echo; exit 3"}));
-    let error = launcher(&cfg, "shell", &[], tmp.path(), &clock).unwrap_err();
-    let reason = lh_core::error::Fact::Reason("no such place".into());
-    assert!(error.facts().contains(&reason), "{error}");
-    assert!(error.report(false).starts_with("ShellFailed: no such place"));
-
-    let cfg = write(json!({"shell": "echo noise >&2; printf '%s\\n' /bin/sh -c"}));
-    let argv = launcher(&cfg, "shell", &[], tmp.path(), &clock).unwrap();
-    assert_eq!(argv.line(), "/bin/sh -c");
+#[test]
+fn a_sessions_shells_keep_what_it_has_and_an_override_names_one() {
+    let tmp = tempdir();
+    let root = tmp.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join("work")).unwrap();
+    std::fs::create_dir(root.join("sub")).unwrap();
+    let cfg = with_home(
+        &root,
+        json!({"shells": [
+            {"shell": {"command": ["/bin/sh", "-c"], "cwd": "$target", "target": "$PWD"}, "name": "sh"},
+            {"shell": {"command": ["ssh", "-T", "$target"], "target": "box"}, "name": "box"},
+        ]}),
+    );
+    // Each shell is the profile's, resolved where the session began.
+    let all = shells(&cfg, &[], &[], &root).unwrap();
+    assert_eq!(all[0].cwd, Some(root.clone()));
+    assert_eq!(all[1].launcher.words(), ["ssh", "-T", "box"]);
+    // A shell the session already has keeps what it had.
+    let kept = [Shell {
+        name: "sh".into(),
+        launcher: Argv::try_from(vec!["/bin/sh".to_owned(), "-c".to_owned()]).unwrap(),
+        cwd: Some(root.join("sub")),
+        input: InputMode::Arg,
+        env: BTreeMap::new(),
+    }];
+    let all = shells(&cfg, &kept, &[], &root).unwrap();
+    assert_eq!(all[0].cwd, Some(root.join("sub")));
+    assert_eq!(all[1].launcher.words(), ["ssh", "-T", "box"]);
+    // An override names a shell by the name of its tool, and the last of two
+    // says where it runs.
+    let over = [(Some("sh".to_owned()), "work".to_owned())];
+    assert_eq!(shells(&cfg, &kept, &over, &root).unwrap()[0].cwd, Some(root.join("work")));
+    let twice = [
+        (Some("sh".to_owned()), "work".to_owned()),
+        (Some("sh".to_owned()), "sub".to_owned()),
+    ];
+    assert_eq!(shells(&cfg, &kept, &twice, &root).unwrap()[0].cwd, Some(root.join("sub")));
+    // One that names none is the first shell's.
+    let first = [(None, "sub".to_owned())];
+    let all = shells(&cfg, &kept, &first, &root).unwrap();
+    assert_eq!(all[0].cwd, Some(root.join("sub")));
+    // A target an override names reaches the launcher of the shell it names.
+    let retargeted = [(Some("box".to_owned()), "work".to_owned())];
+    let all = shells(&cfg, &[], &retargeted, &root).unwrap();
+    assert_eq!(all[1].launcher.words(), ["ssh", "-T", "work"]);
+    // An override naming what the profile has no shell of is refused, and so
+    // is the default shell of a profile that has none.
+    let error = shells(&cfg, &[], &[(Some("gone".to_owned()), "work".to_owned())], &root);
+    assert_eq!(error.unwrap_err().name(), "UnknownShell");
+    let none = with_home(&root, json!({"shells": []}));
+    let error = shells(&none, &[], &[(None, "work".to_owned())], &root);
+    let error = error.unwrap_err();
+    assert_eq!(error.name(), "UnknownShell");
+    assert!(located(&error, lh_core::argv::SHELL_NAME), "{error}");
 }

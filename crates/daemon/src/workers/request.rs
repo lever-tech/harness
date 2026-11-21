@@ -9,9 +9,7 @@ use lh_host::{
     auth,
     cancel::{self, Flag},
     clock::Clock,
-    file,
-    http::{self, Client},
-    inference,
+    file, http, inference,
 };
 use lh_session::{
     machine::{Delta, Exchange, Input, Request, Sent},
@@ -175,11 +173,7 @@ fn perform(
         key,
         None,
     );
-    let client = Client::new(
-        config.profile.ca_file.as_deref(),
-        config.profile.proxy_env,
-        settings.clock.clone(),
-    )?;
+    let client = settings.client()?;
     let started = settings.clock.moment();
     let response = client.post(
         &request.frame.endpoint,

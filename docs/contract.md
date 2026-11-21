@@ -88,7 +88,7 @@ unless it is a wait that names one child: only then is it known beforehand what 
 The headline and notes, a blank line, a view of the value, then the parts. A line in square
 brackets is the harness speaking, never output.
 
-- Shell: stdout, whole if it fits the profile's `command_output_bytes`, else cut in the middle with
+- Shell: stdout, whole if it fits the shell's `output_bytes`, else cut in the middle with
   `[N lines omitted; "7" holds the whole output: read parts as stdin, e.g. …]`. When there is
   stderr: a line `[stderr]`, then stderr by the same rule and the same budget, its cut naming
   `"7/stderr"`; a partial one ends with `[stderr past 64 KiB was dropped]`. With `store`, the line

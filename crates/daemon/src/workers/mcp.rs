@@ -135,7 +135,7 @@ fn perform(
     let timeout = args
         .timeout
         .or(configured.timeout_s.map(|seconds| seconds.0))
-        .unwrap_or(config.profile.command_timeout_s.0);
+        .unwrap_or(lh_config::settings::MCP_TIMEOUT_S);
     let started = settings.clock.moment();
     let deadline = settings.clock.now() + Duration::from_secs(u64::from(timeout));
     let until = (deadline, flag);

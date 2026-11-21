@@ -77,7 +77,8 @@ fn perform(
     let mut diagnostic = objects.writer(DIAGNOSTIC_LIMIT)?;
     let mut dropped = false;
     let started = settings.clock.moment();
-    let keep = settings.config.profile.command_output_bytes.0 as usize;
+    // Bytes of its output the model reads: its shell's, as the profile said.
+    let keep = call.output_bytes;
     let mut viewed = Vec::new();
     let sink: &mut dyn std::io::Write = if call.view { &mut viewed } else { &mut output };
     let ran = match call.command {

@@ -10,7 +10,7 @@ use lh_core::{
 };
 use lh_session::{
     fold::State,
-    machine::{Config, Effect, Exchange, Input, Machine, Now, Sent},
+    machine::{Config, Effect, Exchange, Input, Machine, Now, Sent, ShellLimits},
     record::{Outcome, Record, VERSION},
     retry::Budget,
 };
@@ -54,10 +54,20 @@ pub fn grant(policy: Value, auto: bool) -> Grant {
     Grant::root(tree, own)
 }
 
+/// What the profile says of the shell `name`: how long its commands may
+/// take, and how much of their output the model reads.
+pub fn limits(name: &str, timeout_s: u32, output_bytes: usize) -> ShellLimits {
+    ShellLimits {
+        name: name.into(),
+        timeout_s,
+        output_bytes,
+    }
+}
+
 pub fn config(policy: Value) -> Config {
     Config {
         grant: grant(policy, false),
-        command_timeout_s: 60,
+        shells: vec![limits("shell", 60, 32768)],
         retry: Budget::default(),
         ..Config::default()
     }

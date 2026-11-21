@@ -55,4 +55,6 @@ mod go_on;
 
 mod set;
 
+mod shells;
+
 mod load;

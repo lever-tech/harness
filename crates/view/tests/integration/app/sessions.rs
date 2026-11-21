@@ -381,6 +381,7 @@ fn create(tag: u64, profile: &str) -> Intent {
         tag,
         profile: profile.into(),
         directory: "/work".into(),
+        shells: Vec::new(),
         auto: false,
     })
 }

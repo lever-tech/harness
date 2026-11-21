@@ -121,6 +121,10 @@ pub struct Screen {
 pub struct Origin {
     /// The directory a new session works from, on the owner's machine.
     pub directory: String,
+    /// Where each of its shells runs, as the client was told: the target of
+    /// the shell a name names, or of the profile's first shell when it names
+    /// none. Empty, every shell runs where its record says.
+    pub shells: Vec<(Option<String>, String)>,
     /// In a new session every call is allowed, and no rule is consulted.
     pub auto: bool,
     /// What the program calls itself, with its version: shown with its

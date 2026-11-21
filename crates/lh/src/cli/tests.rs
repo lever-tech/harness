@@ -28,22 +28,25 @@ fn usages_are_the_grammar() {
     assert_eq!(
         groups(SPECS[1].1),
         [
-            (false, one("config", true)),
-            (false, vec![("state-dir", true), ("host", true)]),
-            (true, one("session", true)),
+            (false, false, one("config", true)),
+            (false, false, vec![("state-dir", true), ("host", true)]),
+            (true, false, one("session", true)),
             (
                 true,
+                false,
                 vec![("prompt", true), ("prompt-file", true), ("continue", false)]
             ),
-            (false, one("profile", true)),
-            (false, one("auto", false)),
-            (false, one("name", true)),
-            (false, one("effort", true)),
-            (false, one("json", false)),
+            (false, false, one("profile", true)),
+            (false, false, one("auto", false)),
+            (false, false, one("name", true)),
+            (false, false, one("effort", true)),
+            (false, true, one("shell", true)),
+            (false, false, one("archive", false)),
+            (false, false, one("json", false)),
         ]
     );
     for line in [
-        "run --session new --prompt x --profile p --auto --json",
+        "run --session new --prompt x --profile p --auto --archive --json",
         "run --state-dir state --session parent/child --prompt-file -",
         "--name n --effort high --prompt x",
         "--session ab --profile p --prompt-file task",
@@ -106,6 +109,67 @@ fn removed_commands_and_options_are_rejected() {
 }
 
 #[test]
+fn a_shell_asked_for_names_one_only_when_a_tool_could_carry_that_name() {
+    let asked = |line: &str| {
+        let words = args(line);
+        let invocation = parse(&words).unwrap();
+
+        shells(&invocation).unwrap()
+    };
+
+    // No `=`, a name, and a left side no shell could be named: the value is
+    // the whole target, a directory with an `=` in it is not a name.
+    assert_eq!(
+        asked("run --session new --prompt x --shell /a/b --shell box=/srv --shell /a=/srv"),
+        [
+            (None, "/a/b".to_owned()),
+            (Some("box".to_owned()), "/srv".to_owned()),
+            (None, "/a=/srv".to_owned()),
+        ]
+    );
+    // A name lh has under every profile is no shell's name.
+    assert_eq!(asked("--shell mcp=/srv"), [(None, "mcp=/srv".to_owned())]);
+    // Each `--shell` repeats; a target nobody can run in is refused, as an
+    // empty one or a bare name without one.
+    assert_eq!(asked("--shell one=/a --shell two=/b").len(), 2);
+    for line in ["--shell box=", "--shell="] {
+        let words = args(line);
+        let refused = match parse(&words) {
+            Ok(invocation) => shells(&invocation).err().unwrap(),
+            Err(error) => error,
+        };
+
+        assert!(refused.report(false).contains("--shell"), "{line}");
+    }
+}
+
+#[test]
+fn sixteen_shells_asked_for_at_once_fit_one_command_line() {
+    let mut line = "run --session new --prompt x".to_owned();
+    for index in 0..lh_core::argv::SHELL_LIMIT {
+        line += &format!(" --shell s{index}=/srv/{index}");
+    }
+    let words = args(&line);
+    let invocation = parse(&words).unwrap();
+    let asked = shells(&invocation).unwrap();
+
+    assert_eq!(asked.len(), lh_core::argv::SHELL_LIMIT);
+    // The bound is a guard no person reaches, not the grammar.
+    let mut many = words.clone();
+    many.extend(vec!["x".to_owned(); 65]);
+    let error = match parse(&many) {
+        Ok(_) => panic!("a command line past the bound is refused"),
+        Err(error) => error,
+    };
+    assert!(
+        error
+            .report(false)
+            .contains("too many arguments (maximum 64)"),
+        "{error}"
+    );
+}
+
+#[test]
 fn a_word_that_begins_commands_names_what_may_follow_it() {
     let usage = |line: &str| {
         let error = parse(&args(line)).err().unwrap();
@@ -162,6 +226,14 @@ fn what_a_session_is_made_with_is_refused_for_one_that_is_made() {
 
         assert!(error.report(false).contains("--auto "), "{line}");
     }
+
+    let words = args("run --session parent/child --prompt x --archive");
+    let invocation = parse(&words).unwrap();
+    let error = (invocation.spec.3)(&invocation, &mut Vec::new())
+        .err()
+        .unwrap();
+
+    assert!(error.report(false).contains("--archive "));
 }
 
 #[test]

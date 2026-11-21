@@ -17,7 +17,7 @@ use std::{
     thread::JoinHandle,
 };
 
-/// Where the lines of a new session's shells run.
+/// Where the commands of a new session's shells run.
 fn place(directory: Option<&Path>) -> Result<PathBuf> {
     match directory {
         // Nobody said: a session made inside the owner's own process.
@@ -147,9 +147,8 @@ impl RegistryHost for Host {
                 config.set_effort(effort)?;
             }
         }
-        // A line prints what a shell runs through once: a session read
-        // back keeps what it has, and asks only the lines of shells the
-        // profile has got since.
+        // A session keeps the shells it has: one it had keeps what it had,
+        // and a shell the profile has got since runs where its record says.
         let directory = match &saved {
             Some(state) => state.directory().map(PathBuf::from),
             None => Some(place(
@@ -158,7 +157,13 @@ impl RegistryHost for Host {
         };
         let directory = directory.ok_or(Error::new("InvalidSession"))?;
         let kept = saved.as_ref().map(State::shells).unwrap_or_default();
-        let shells = lh_host::config::shells(&config, kept, &directory, &self.clock)?;
+        // Where each shell runs, as whoever started the session asked; a
+        // child has none of its own.
+        let overrides = start
+            .birth
+            .map(|birth| birth.shells.as_slice())
+            .unwrap_or_default();
+        let shells = lh_host::config::shells(&config, kept, overrides, &directory)?;
 
         let place = (shells.clone(), directory);
         let (mut opening, mut machine) = open::configured(&config, place, &self.clock);
