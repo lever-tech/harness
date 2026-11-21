@@ -182,6 +182,7 @@ mod tests {
             clock,
             directory: path.into(),
             key: String::new(),
+            client: std::sync::Mutex::new(None),
         }
     }
 
@@ -209,10 +210,14 @@ mod tests {
             tool_call_id: "file".into(),
             command: Some("fixture".into()),
             shell: lh_core::argv::Argv::read("sh\n-c").unwrap(),
+            cwd: None,
+            input: lh_core::argv::InputMode::Arg,
+            env: std::collections::BTreeMap::new(),
             timeout: 1,
             view: true,
             load: None,
             store: None,
+            output_bytes: 32768,
         };
         let bytes = vec![b'x'; 5000];
         // Exercise the same result boundary without allocating 384 MiB.

@@ -83,8 +83,8 @@ the research files and commit messages can point at it.
   A frame of 16 descriptions of 256 KiB can run launchers before failing
   the record-size check. Consider checking the sum first. Also cover an
   inherited policy rule on a shell offered only by the child (`crates/config`).
-- X125 — Slow launcher lines
-  `crates/daemon/src/sessions.rs`: keep launchers print-only; a slow line
+- X125 — Slow launchers
+  `crates/daemon/src/sessions.rs`: keep launchers print-only; a slow launcher
   stalls registry mail up to `command_timeout_s`. Async opening waits for need.
 - A3 — Protocol faults and journal loss
   A protocol-fault disconnect has no journal line. Decide how to surface it

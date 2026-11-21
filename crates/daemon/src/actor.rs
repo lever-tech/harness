@@ -29,6 +29,8 @@ use lh_session::{
 };
 use serde_json::Value;
 use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel},
@@ -66,18 +68,26 @@ pub trait Workers {
 
     /// The session is to go on as `profile`, or as the default with none
     /// named: what the profile asks of it as the configuration is now, and
-    /// its shells, each running through what the session's shell of that
-    /// name does, else what its line prints. What was read for it is kept
-    /// until `adopt` says whether the session took it. Workers that know
-    /// no profiles have none to change to.
+    /// its shells, each running where the session's shell of that name does,
+    /// else where its own launcher says. What was read for it is kept until
+    /// `adopt` says whether the session took it. Workers that know no
+    /// profiles have none to change to.
     fn remake(&mut self, _profile: &str, _state: &State) -> Result<Remade> {
         Err(Error::new("ProfileUnchangeable"))
     }
 
-    /// What the line of the profile's shell `name` prints when run with
-    /// `words`: of the profile `remake` read last, while that waits to be
-    /// adopted.
-    fn launch(&mut self, _name: &str, _words: &[String], _state: &State) -> Result<Argv> {
+    /// The profile's shell `name`, resolved for the session: `words` say
+    /// where it runs from now on, in the directory its commands run in
+    /// `current_cwd`, and `previous_cwd` is the directory it ran in before.
+    /// Of the profile `remake` read last, while that waits to be adopted.
+    fn launch(
+        &mut self,
+        _name: &str,
+        _words: &[String],
+        _current_cwd: Option<&Path>,
+        _previous_cwd: Option<&Path>,
+        _state: &State,
+    ) -> Result<Shell> {
         Err(Error::new("ShellUnchangeable"))
     }
 
@@ -341,6 +351,9 @@ pub struct Actor<W> {
     told: (Seq, Option<At>, usize, u64),
     mark: u64,
     fault: Option<String>,
+    /// The directory each shell ran in before, by name: where a target of
+    /// `-` goes back to.
+    previous_cwd: BTreeMap<String, PathBuf>,
 }
 
 impl<W: Workers> Actor<W> {
@@ -450,6 +463,7 @@ impl<W: Workers> Actor<W> {
             told: (0, None, 0, 0),
             mark: 0,
             fault: None,
+            previous_cwd: BTreeMap::new(),
         };
         (actor, mailbox)
     }
@@ -643,10 +657,10 @@ impl<W: Workers> Actor<W> {
         Ok(())
     }
 
-    /// A change that names a profile, or a shell and the words for its
-    /// line, and not what that means: the workers read that, the machine
-    /// takes it, and then the workers go on with what they read. A session
-    /// at work reads nothing: the machine refuses it.
+    /// A change that names a profile, or a shell and the words it runs with,
+    /// and not what that means: the workers read that, the machine takes it,
+    /// and then the workers go on with what they read. A session at work
+    /// reads nothing: the machine refuses it.
     fn switch(
         &mut self,
         client: String,
@@ -654,6 +668,10 @@ impl<W: Workers> Actor<W> {
         mut change: Box<SettingsChange>,
         now: Now,
     ) -> Vec<Effect> {
+        // Where each shell ran until now: one the session takes elsewhere
+        // keeps its old directory for the target `-`.
+        let before = self.cwds();
+
         if self.machine.state().turn().is_none()
             && let Err(error) = self.resolve(&mut change)
         {
@@ -670,13 +688,45 @@ impl<W: Workers> Actor<W> {
         let effects = self.machine.handle(input, now);
 
         let refused = |effect: &Effect| matches!(effect, Effect::Refused { .. });
-        self.workers.adopt(!effects.iter().any(refused));
+        let taken = !effects.iter().any(refused);
+        self.workers.adopt(taken);
+
+        if taken {
+            self.remember(before);
+        }
 
         effects
     }
 
+    /// Where each of the session's shells runs now.
+    fn cwds(&self) -> Vec<(String, Option<PathBuf>)> {
+        let cwd = |shell: &Shell| (shell.name.clone(), shell.cwd.clone());
+
+        (self.machine.state().shells().iter()).map(cwd).collect()
+    }
+
+    /// A shell that moved leaves the directory it ran in before, which is
+    /// where a target of `-` goes back to.
+    fn remember(&mut self, before: Vec<(String, Option<PathBuf>)>) {
+        for (name, was) in before {
+            let Some(was) = was else {
+                continue;
+            };
+            if self.cwd(&name).as_ref() != Some(&was) {
+                self.previous_cwd.insert(name, was);
+            }
+        }
+    }
+
+    /// The directory the shell `name` runs in now, when it has one.
+    fn cwd(&self, name: &str) -> Option<PathBuf> {
+        let shell = self.machine.state().shell(name)?;
+
+        shell.cwd.clone()
+    }
+
     /// Fills in what `change` means: the frame, rules and shells of the
-    /// profile it names, and what the shell it names runs through.
+    /// profile it names, and the shell it names, resolved where it runs.
     fn resolve(&mut self, change: &mut SettingsChange) -> Result<()> {
         let state = self.machine.state();
 
@@ -693,11 +743,14 @@ impl<W: Workers> Actor<W> {
         }
 
         if let Some((name, words)) = &change.shell {
-            let launcher = self.workers.launch(name, words, state)?;
+            let current = state.shell(name).and_then(|shell| shell.cwd.as_deref());
+            let previous = (self.previous_cwd.get(name)).map(PathBuf::as_path);
+            let resolved = self.workers.launch(name, words, current, previous, state)?;
             let shells = change.shells.get_or_insert_with(|| state.shells().to_vec());
-            let shell = shells.iter_mut().find(|shell| shell.name == *name);
+            let named = |shell: &&mut Shell| shell.name == *name;
+            let shell = shells.iter_mut().find(named);
 
-            shell.ok_or(Error::new("UnknownShell"))?.launcher = launcher;
+            *shell.ok_or(Error::new("UnknownShell"))? = resolved;
         }
 
         Ok(())

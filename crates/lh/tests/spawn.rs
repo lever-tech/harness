@@ -12,7 +12,7 @@
 use lh_core::tool::ShellCall;
 mod worker;
 
-use lh_core::argv::Argv;
+use lh_core::argv::{Argv, InputMode};
 use lh_core::{conversation::Status, conversation::ToolResult};
 use lh_host::{
     auth::command_key,
@@ -22,6 +22,7 @@ use lh_host::{
 };
 use lh_testkit::tempdir;
 use std::{
+    collections::BTreeMap,
     ffi::OsString,
     fs::{self, File},
     io::Read as _,
@@ -168,10 +169,14 @@ fn shell_call(environment: &Argv, command: &str, timeout: u32) -> ShellCall {
         name: "shell".into(),
         command: Some(command.into()),
         shell: environment.clone(),
+        cwd: None,
+        input: InputMode::Arg,
+        env: BTreeMap::new(),
         timeout,
+        view: false,
         load: None,
         store: None,
-        view: false,
+        output_bytes: 1024,
     }
 }
 fn watch(

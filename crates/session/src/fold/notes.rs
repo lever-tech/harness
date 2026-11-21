@@ -8,8 +8,24 @@
 //! edit or a rewind that drops a note leaves it to be said again.
 use super::State;
 use crate::record::Source;
-use lh_core::{argv::Argv, conversation::told};
+use lh_core::{argv::Shell, conversation::told};
 use std::collections::BTreeMap;
+
+/// What a note says of the shell `shell`: how it shows itself, and the
+/// names of the variables it adds. A value is never said, as it may hold a
+/// credential; the names are, so that a shell changed in nothing else is
+/// noticed and said too.
+fn shown(shell: &Shell) -> String {
+    let mut line = shell.display();
+
+    if !shell.env.is_empty() {
+        let names: Vec<&str> = (shell.env.keys()).map(String::as_str).collect();
+
+        line.push_str(&format!(" (env: {})", names.join(", ")));
+    }
+
+    line
+}
 
 impl State {
     /// What the conversation has of the tool `tool`, `mcp` or `agent`: the
@@ -31,8 +47,8 @@ impl State {
 
     /// What the session works with now that no description says, by the
     /// tool it is of, for each tool the frame offers: what a shell's
-    /// commands run through, and the MCP servers and the profiles for an
-    /// agent that the conversation has.
+    /// commands run through and where, and the MCP servers and the
+    /// profiles for an agent that the conversation has.
     fn standing(&self) -> Vec<(&str, String)> {
         let tools = self.frame.iter().flat_map(|frame| &frame.tools);
         let names = tools.filter_map(|tool| tool["name"].as_str());
@@ -46,7 +62,7 @@ impl State {
         for name in names {
             let now = match name {
                 "mcp" | "agent" => self.has(name).map(listed),
-                shell => self.shell(shell).map(Argv::line),
+                shell => self.shell(shell).map(shown),
             };
 
             facts.extend(now.map(|now| (name, now)));

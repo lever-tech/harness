@@ -362,13 +362,19 @@ fn invalid_configuration_and_cli_do_not_create_sessions() {
             json!(["/bin/sh", "-c"]),
             "lh: InvalidConfig: unknown field `environment`",
         ),
-        ("shell", json!(" "), "lh: InvalidConfig"),
-        // The command runs, but a session cannot start with what it prints.
-        ("shell", json!("exit 3"), "lh: ShellFailed"),
+        // A shell's command is argv: text is no launcher.
+        ("shell", json!({"command": " "}), "lh: InvalidConfig"),
+        // A shell's name is its tool's, and `mcp` is another tool's.
         (
-            "shell",
-            lh_testkit::shell(&json!(["./sh", "-c"])),
-            "lh: InvalidArgv",
+            "shells",
+            json!([{"shell": {"command": ["/bin/sh", "-c"]}, "name": "mcp"}]),
+            "lh: InvalidShellName",
+        ),
+        // The directory a shell runs in is not empty.
+        (
+            "shells",
+            json!([{"shell": {"command": ["/bin/sh", "-c"], "cwd": ""}, "name": "shell"}]),
+            "lh: InvalidConfig",
         ),
     ] {
         let mut config = json!({"endpoint":"http://127.0.0.1:1","model":"fixture"});

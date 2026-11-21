@@ -16,9 +16,12 @@ use serde_json::{Value, json};
 use std::{
     fs,
     io::Write,
-    sync::mpsc::{self, Receiver},
+    sync::mpsc::{self, Receiver, RecvTimeoutError},
     time::Duration,
 };
+
+/// How long `pump_while` waits between looks at the process, not at the clock.
+const POLL: Duration = Duration::from_millis(5);
 
 struct Session {
     actor: Actor<Host>,
@@ -106,6 +109,20 @@ impl Session {
             text: "work".into(),
             origin: InputOrigin::View,
         }));
+    }
+
+    /// Takes worker replies until `done` holds, letting the process it names act.
+    /// A started shell answers no mail until it ends, so its own work is polled.
+    fn pump_while(&mut self, done: impl Fn() -> bool) {
+        let mut waited = Duration::ZERO;
+        while !done() {
+            assert!(waited < lh_testkit::HANG, "the process never acted");
+            match self.mailbox.recv_timeout(POLL) {
+                Ok(mail) => self.deliver(mail),
+                Err(RecvTimeoutError::Timeout) => waited += POLL,
+                Err(error) => panic!("worker did not answer: {error}"),
+            }
+        }
     }
 
     /// Drives worker replies and read requests until a durable Done is published.
@@ -587,10 +604,14 @@ fn jobs_read_frozen_bytes_and_lost_objects_never_start_commands() {
             name: "shell".into(),
             command: Some(command),
             shell: Argv::read("/bin/sh\n-c").unwrap(),
+            cwd: None,
+            input: lh_core::argv::InputMode::Arg,
+            env: std::collections::BTreeMap::new(),
             timeout: 10,
             view: false,
             load: Some("same-name".into()),
             store: None,
+            output_bytes: 32768,
         }),
         ordinal: 0,
         loads: vec![Load {

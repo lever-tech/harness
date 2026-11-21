@@ -19,8 +19,8 @@ use std::{path::PathBuf, sync::Arc};
 /// An `agent` call, as far as its parent's worker could take it alone.
 pub enum Ask {
     /// Start the child `name`, or send it its next message. A new child's
-    /// shells are its own profile's, whose lines run in `directory`, where
-    /// its parent's did; it runs under `grant`.
+    /// shells are its own profile's, resolved in `directory`, where its
+    /// parent's were; it runs under `grant`.
     Send {
         name: String,
         profile: String,
@@ -116,6 +116,8 @@ impl<H: Host> Registry<H> {
                     directory: Some(directory),
                     profile,
                     grant: Some(grant.clone()),
+                    // A child starts from its own profile, where the profile says.
+                    shells: Vec::new(),
                 };
 
                 // The key is the parent's record of this send, so a send

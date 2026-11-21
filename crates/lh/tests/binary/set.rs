@@ -9,6 +9,7 @@ use lh_session::{
 };
 use lh_testkit::{Captured, Peer, body, call, chat, config, response, sh, tempdir, write};
 use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
 
 /// Sends a prompt and reads the session until its turn ends.
 fn turn(client: &mut Connection, mirror: &mut Mirror, session: &str, key: u64) -> Outcome {
@@ -89,9 +90,16 @@ fn settle(client: &Connection, mirror: &mut Mirror, ready: impl Fn(&Mirror) -> b
 }
 
 #[test]
-fn a_profile_and_a_shell_asked_for_together_run_the_new_profiles_line() {
+fn a_profile_and_a_shell_asked_for_together_run_through_the_new_profiles_shell() {
     let root = tempdir();
-    let line = r#"printf '%s\n' echo other "$1""#;
+    let mut dirs = [root.path().join("word"), root.path().join("again")].into_iter();
+    let (word, again) = (dirs.next().unwrap(), dirs.next().unwrap());
+    for dir in [&word, &again] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    // A shell that runs through a word of its own: `$target` is where it
+    // runs, and the word the person names is its target.
+    let line = lh_testkit::shell(&json!(["echo", "$target"]));
 
     write(
         &root.path().join("config.json"),
@@ -110,7 +118,7 @@ fn a_profile_and_a_shell_asked_for_together_run_the_new_profiles_line() {
     let is = |profile: &'static str| move |mirror: &Mirror| mirror.glance.profile == profile;
 
     // A session that goes on as another profile keeps what its shell runs
-    // through: no line is run.
+    // through: none of the record's own is resolved.
     client.send(&set(&session, 1, Some("other"), None)).unwrap();
     settle(&client, &mut mirror, is("other"));
     assert_eq!(through(&mirror)[..2], ["env", "-C"]);
@@ -120,15 +128,17 @@ fn a_profile_and_a_shell_asked_for_together_run_the_new_profiles_line() {
         .unwrap();
     settle(&client, &mut mirror, is("fixture"));
 
-    // Asked for with the shell, the line run is the one of the profile the
-    // session goes on as.
+    // Asked for with the shell, the target is read from the record of the
+    // profile the session goes on as.
+    let word = word.to_str().unwrap();
     client
-        .send(&set(&session, 3, Some("other"), Some("word")))
+        .send(&set(&session, 3, Some("other"), Some(word)))
         .unwrap();
     settle(&client, &mut mirror, is("other"));
-    assert_eq!(through(&mirror), ["echo", "other", "word"]);
+    assert_eq!(through(&mirror), ["echo", word]);
 
-    // A line that fails takes the profile with it: none of the change is.
+    // A target that is no directory takes the profile with it: none of the
+    // change is.
     client
         .send(&set(&session, 4, Some("fixture"), Some("nowhere")))
         .unwrap();
@@ -138,7 +148,8 @@ fn a_profile_and_a_shell_asked_for_together_run_the_new_profiles_line() {
         };
         if let Event::Refused { key, error, .. } = &event {
             assert_eq!(*key, 4);
-            assert!(error.starts_with("ShellFailed"), "{error}");
+            assert!(error.starts_with("FileNotFound"), "{error}");
+            assert!(error.contains("shell: shell"), "{error}");
             break;
         }
 
@@ -147,12 +158,13 @@ fn a_profile_and_a_shell_asked_for_together_run_the_new_profiles_line() {
     assert_eq!(mirror.glance.profile, "other");
 
     // And the owner goes on with the profile the session has: the next
-    // word is for that one's line.
-    client.send(&set(&session, 5, None, Some("again"))).unwrap();
+    // word is for that one's shell.
+    let again = again.to_str().unwrap();
+    client.send(&set(&session, 5, None, Some(again))).unwrap();
     settle(&client, &mut mirror, |mirror| {
-        through(mirror).last().is_some_and(|word| word == "again")
+        through(mirror).last().is_some_and(|word| word == again)
     });
-    assert_eq!(through(&mirror), ["echo", "other", "again"]);
+    assert_eq!(through(&mirror), ["echo", again]);
 
     drop(client);
     owner.stop(libc::SIGTERM);
@@ -272,19 +284,23 @@ fn a_session_goes_on_as_another_profile_and_through_another_shell() {
     assert_eq!(mirror.glance.profile, "other");
     assert_eq!(mirror.glance.model, "n");
 
-    // The shell's line is run again with the word: what it prints now is
-    // what the commands run through.
+    // The word is the shell's target, and where it runs is that directory:
+    // the record's launcher is what the commands run through.
     let through = ["env", "-C", elsewhere, "/bin/sh", "-c"];
-    let shells = |mirror: &Mirror| -> Vec<(String, Vec<String>)> {
+    let shells = |mirror: &Mirror| -> Vec<(String, Vec<String>, Option<PathBuf>)> {
         let shells = mirror.glance.shells.iter();
 
         shells
-            .map(|shell| (shell.name.clone(), shell.launcher.words()))
+            .map(|shell| {
+                let cwd = shell.cwd.clone();
+
+                (shell.name.clone(), shell.launcher.words(), cwd)
+            })
             .collect()
     };
 
     client
-        .send(&set(&session, 5, None, Some("elsewhere")))
+        .send(&set(&session, 5, None, Some(elsewhere)))
         .unwrap();
     assert_eq!(
         turn(&mut client, &mut mirror, &session, 6),
@@ -292,8 +308,9 @@ fn a_session_goes_on_as_another_profile_and_through_another_shell() {
     );
     assert_eq!(shells(&mirror).len(), 1);
     assert_eq!(shells(&mirror)[0].1, through);
+    assert_eq!(shells(&mirror)[0].2.as_deref(), Some(Path::new(elsewhere)));
 
-    // A line that fails leaves the shell as it was.
+    // A target that is no directory leaves the shell as it was.
     client
         .send(&set(&session, 7, None, Some("nowhere")))
         .unwrap();
@@ -304,7 +321,7 @@ fn a_session_goes_on_as_another_profile_and_through_another_shell() {
         } = daemon::next(&client)
         {
             assert_eq!(key, 7);
-            assert!(error.starts_with("ShellFailed"), "{error}");
+            assert!(error.starts_with("FileNotFound"), "{error}");
             break;
         }
     }
@@ -321,7 +338,7 @@ fn a_session_goes_on_as_another_profile_and_through_another_shell() {
             "endpoint": provider.url, "wire": "chat_completions",
             "profiles": {
                 "fixture": {"model": "m", "shell": sh()},
-                "other": {"model": "n", "shells": {"db": line, "shell": "exit 9"}},
+                "other": {"model": "n", "shells": {"db": line, "shell": sh()}},
             }
         })),
     );
@@ -334,7 +351,7 @@ fn a_session_goes_on_as_another_profile_and_through_another_shell() {
     );
 
     let now = shells(&mirror);
-    let names: Vec<_> = now.iter().map(|(name, _)| name.as_str()).collect();
+    let names: Vec<_> = now.iter().map(|(name, ..)| name.as_str()).collect();
     assert_eq!(names, ["db", "shell"]);
     assert_eq!(now[0].1, ["echo", "query:"]);
     assert_eq!(now[1].1, through);
@@ -380,12 +397,15 @@ fn a_session_goes_on_as_another_profile_and_through_another_shell() {
 
         texts
     };
-    let ends =
-        format!("and run as the last argument of `env -C {elsewhere} /bin/sh -c` from now on]");
+    // The target as it was named, the profile's own launcher around it, run
+    // in the directory it names.
+    let ends = format!(
+        "and run as the last argument of `env -C {elsewhere} /bin/sh -c (cwd: {elsewhere})` from now on]"
+    );
     let begun = noted(&requests[1]);
     assert_eq!(begun.len(), 3, "{begun:?}");
     assert!(begun[0].starts_with("[`shell`: commands run as the last argument of `env -C "));
-    assert!(begun[0].ends_with(" /bin/sh -c`]"), "{begun:?}");
+    assert!(begun[0].contains(" /bin/sh -c (cwd: "), "{begun:?}");
     assert_eq!(begun[1..], ["go", "go"]);
 
     for request in &requests[2..4] {

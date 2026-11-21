@@ -99,38 +99,37 @@ fn launched(replies: Vec<Vec<u8>>, shell: Value) -> (lh_testkit::TempDir, Peer) 
 }
 
 #[test]
-fn a_new_session_records_the_shell_its_command_printed_where_lh_runs() {
+fn a_new_session_records_the_shells_it_resolved_where_lh_runs() {
     let tmp = lh_testkit::tempdir();
     let dir = tmp.path();
-    for path in ["settings", "bin"] {
+    for path in ["settings", "settings/bin"] {
         fs::create_dir(dir.join(path)).unwrap();
     }
-    shell_launcher(&dir.join("bin/launcher"));
+    shell_launcher(&dir.join("settings/bin/launcher"));
     let calls = json!([call(0, "probe", "literal; $HOME")]);
     let peer = Peer::start(vec![response(&chat(Some(calls))), response(&chat(None))]);
     let mut shell = probe("printed");
-    // The command runs where lh runs, not where the config is: `$PWD` is
-    // `dir`, and the shell expands it.
-    let printed = lh_testkit::shell(&shell);
-    let printed = printed
-        .as_str()
-        .unwrap()
-        .replacen("'/bin/sh'", "\"$PWD/bin/launcher\"", 1);
+    // A program written with a `/` is the file of the directory the config
+    // is written in, wherever lh runs: both are kept, resolved.
+    shell[0] = json!("bin/launcher");
     configure(
         &dir.join("settings"),
         json!({"endpoint":peer.url,"model":"fixture","allow_http":true,
             "api_key_command":"printf synthetic-key","policy":{"shell":"allow"},
-            "shell":printed}),
+            "shell":lh_testkit::shell(&shell)}),
     );
     let args = turn("settings/config", "./session", "inspect the launcher");
     lh_testkit::succeeded(&crate::command::output(lh(dir).args(args)));
     let log = log(dir);
     let program = log[0]["shells"][0]["launcher"][0].as_str().unwrap();
     let program = program.to_owned();
-    assert!(Path::new(&program).ends_with("bin/launcher"), "{program}");
+    assert!(
+        Path::new(&program).ends_with("settings/bin/launcher"),
+        "{program}"
+    );
     assert_eq!(
         fs::canonicalize(&program).unwrap(),
-        fs::canonicalize(dir.join("bin/launcher")).unwrap()
+        fs::canonicalize(dir.join("settings/bin/launcher")).unwrap()
     );
     shell[0] = json!(program);
     assert_eq!(log[0]["version"], lh_session::record::VERSION);
@@ -139,7 +138,7 @@ fn a_new_session_records_the_shell_its_command_printed_where_lh_runs() {
         json!([{"name": "shell", "launcher": shell}])
     );
 
-    // Where the line ran is kept, for the lines that run later.
+    // Where lh ran is kept, for the shells that begin later.
     let ran = fs::canonicalize(log[0]["directory"].as_str().unwrap()).unwrap();
     assert_eq!(ran, fs::canonicalize(dir).unwrap());
     assert!(log[0]["created_ms"].is_u64());
@@ -169,7 +168,7 @@ fn a_saved_shell_controls_dash_validation_after_config_changes() {
         lh_testkit::succeeded(&run(dir, "create"));
         let before = read(dir, "session/conversation.jsonl");
         let mut config = config_of(dir);
-        config["profiles"]["fixture"]["shells"]["shell"] = lh_testkit::shell(&changed);
+        config["profiles"]["fixture"]["shells"][0]["shell"] = lh_testkit::shell(&changed);
         write(&dir.join("config"), config);
         lh_testkit::succeeded(&run(dir, "dash after config edit"));
         assert!(read(dir, "session/conversation.jsonl").starts_with(&before));

@@ -13,8 +13,7 @@ use lh_session::{
 use std::{collections::BTreeMap, path::PathBuf};
 
 /// Assembles the opening frame and policy without reimplementing prompt or
-/// schema assembly. `shells` are the profile's, each with what its line
-/// printed in `directory`.
+/// schema assembly. `shells` are the profile's, each resolved in `directory`.
 pub fn configured(
     config: &Config,
     (shells, directory): (Vec<Shell>, PathBuf),
@@ -46,9 +45,14 @@ pub fn configured(
 /// requests carry, and what the machine holds the session to.
 pub(crate) fn framed(config: &Config) -> (Frame, machine::Config) {
     let frame = lh_config::settings::frame(config, &[]);
+    let limits = |shell: &lh_config::layer::ShellSpec| machine::ShellLimits {
+        name: shell.name.clone(),
+        timeout_s: shell.timeout_s.0,
+        output_bytes: shell.output_bytes.0 as usize,
+    };
     let machine = machine::Config {
         grant: root(config),
-        command_timeout_s: config.profile.command_timeout_s.0,
+        shells: (config.profile.shells.iter()).map(limits).collect(),
         view: !config.profile.media.is_empty(),
         retry: Budget {
             elapsed_ms: u64::from(config.profile.retry_budget_s) * 1000,

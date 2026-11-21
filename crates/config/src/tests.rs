@@ -164,10 +164,11 @@ fn invalid_profile_fields_name_their_error() {
     let above = |fields: Value| json!({"above": merged(tier.clone(), fields)});
     ok(extra(json!({})));
     ok(extra(json!({"provider": {"only": ["x"]}, "metadata": {}})));
-    assert_eq!(ok(json!({})).profile.command_output_bytes.0, 32_768);
-    for n in [1024, 1_048_576] {
-        let cfg = ok(json!({"command_output_bytes": n}));
-        assert_eq!(cfg.profile.command_output_bytes.0, n);
+    // A shell's limits are its own record's now, not the profile's.
+    for field in ["command_output_bytes", "command_timeout_s"] {
+        let error = failure(profile(json!({field: 4096})));
+        assert_eq!(error.name(), "InvalidConfig", "{field}");
+        assert!(error.report(false).contains("unknown field"), "{error}");
     }
     let cases = json!({
         "InvalidExtraBody": [
@@ -189,7 +190,6 @@ fn invalid_profile_fields_name_their_error() {
             {"cost": {"input_usd_per_million": 1.0}},
             {"max_tokens": 0}, {"max_tokens": 4_294_967_296u64},
             {"context_tokens": 0}, {"context_tokens": 1_000_000_001u64},
-            {"command_output_bytes": 1023}, {"command_output_bytes": 1_048_577},
             {"media": ["audio/wav"]}, {"cache_ttl": "2h"},
         ],
         "InvalidConfig": [
@@ -436,5 +436,7 @@ fn effort_allowlist_bounds_the_picker_and_overrides() {
 mod border;
 #[path = "tests/closed.rs"]
 mod closed;
+#[path = "tests/shells.rs"]
+mod shells;
 #[path = "tests/theme.rs"]
 mod theme;

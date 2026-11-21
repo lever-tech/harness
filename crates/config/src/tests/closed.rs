@@ -78,7 +78,7 @@ fn records_are_closed_and_missing_and_unknown_fields_keep_their_lines() {
         (
             "tool_descriptions",
             "{other: x}",
-            "allowed fields: SHELL, mcp, agent",
+            "allowed fields: mcp, agent",
         ),
         (
             "mcp",
@@ -100,7 +100,7 @@ fn records_are_closed_and_missing_and_unknown_fields_keep_their_lines() {
 fn shells_are_tools_by_their_names_in_the_order_written() {
     let profile = |fields: &str| {
         let body = format!(
-            "profiles:\n  a:\n    model: {INLINE}\n    {fields}\n  b:\n    model: {INLINE}\n"
+            "shells:\n  zsh: {{command: [zsh, -c]}}\n  bash: {{command: [bash, -c]}}\nprofiles:\n  a:\n    model: {INLINE}\n    {fields}\n  b:\n    model: {INLINE}\n"
         );
         let tree = files(&[("/home/config.yaml", &body)]).unwrap();
 
@@ -120,26 +120,26 @@ fn shells_are_tools_by_their_names_in_the_order_written() {
     let plain = profile("effort: low").unwrap();
     assert_eq!(
         plain.profile.shells,
-        [("shell".into(), crate::layer::SHELL.into())]
+        [crate::layer::ShellSpec::default_shell()]
     );
     assert_eq!(tools(&plain), ["shell"]);
 
-    let fields = "shells: {zsh: printf zsh, bash: printf bash}\n    \
-                  tool_descriptions: {bash: bash.md}\n    \
-                  policy: {bash: allow, db: deny}\n    agents: [b]";
+    let fields = "shells: [shells/zsh, shells/bash]\n    \
+                  policy: {bash: allow, db: deny}\n    \
+                  agents: [b]";
     let cfg = profile(fields).unwrap();
     let names: Vec<_> = cfg
         .profile
         .shells
         .iter()
-        .map(|(name, _)| name.as_str())
+        .map(|shell| shell.name.as_str())
         .collect();
 
     assert_eq!(names, ["zsh", "bash"]);
     assert_eq!(tools(&cfg), ["zsh", "bash", "agent"]);
     assert_eq!(
-        cfg.profile.tool_descriptions.shells["bash"],
-        Path::new("/home/bash.md")
+        cfg.profile.shells[1].command.words(),
+        ["bash".to_owned(), "-c".to_owned()]
     );
 
     // A rule may be of a shell the profile lacks: of an agent it starts.
@@ -157,21 +157,33 @@ fn shells_are_tools_by_their_names_in_the_order_written() {
     assert!(says(0, "Mounts for `load`") && !says(1, "Mounts for `load`"));
     assert!(says(2, "as zsh's `load`"));
 
-    let many: Vec<String> = (0..17).map(|n| format!("s{n}: printf sh")).collect();
-    let many = format!("shells: {{{}}}", many.join(", "));
+    let many: Vec<String> = (0..17)
+        .map(|n| format!("{{shell: shells/zsh, name: s{n}}}"))
+        .collect();
+    let many = format!("shells: [{}]", many.join(", "));
 
     // A profile may say it has none: then no tool is a shell.
-    let none = profile("shells: {}").unwrap();
+    let none = profile("shells: []").unwrap();
     assert!(none.profile.shells.is_empty());
     assert!(crate::settings::frame(&none, &[]).tools.is_empty());
 
     for (fields, name) in [
         (many.as_str(), "InvalidConfig"),
-        ("shells: [bash]", "InvalidConfig"),
-        ("shells: {bash: ''}", "InvalidConfig"),
-        ("shells: {mcp: printf sh}", "InvalidShellName"),
-        ("shells: {agent: printf sh}", "InvalidShellName"),
-        ("shells: {'a b': printf sh}", "InvalidShellName"),
+        ("shells: [shells/zsh, shells/zsh]", "InvalidConfig"),
+        ("shells: [shells/zsh, {shell: shells/zsh}]", "InvalidConfig"),
+        ("shells: [{shell: {command: [sh]}}]", "InvalidConfig"),
+        (
+            "shells: [{shell: shells/zsh, name: mcp}]",
+            "InvalidShellName",
+        ),
+        (
+            "shells: [{shell: shells/zsh, name: agent}]",
+            "InvalidShellName",
+        ),
+        (
+            "shells: [{shell: shells/zsh, name: 'a b'}]",
+            "InvalidShellName",
+        ),
         ("tool_descriptions: {bash: bash.md}", "InvalidConfig"),
         ("shell: printf sh", "InvalidConfig"),
     ] {
@@ -183,7 +195,7 @@ fn shells_are_tools_by_their_names_in_the_order_written() {
 #[test]
 fn inline_and_named_records_resolve_to_the_same_settings() {
     let body = format!(
-        "providers: {{p: {{endpoint: https://provider.invalid/x}}}}\nmodels: {{m: {{id: m, provider: providers/p}}}}\npolicies: {{p: {{shell: allow}}}}\ntools: {{p: {{shell: text.md}}}}\nprofiles:\n  a: {{model: models/m, policy: policies/p, tool_descriptions: tools/p}}\n  b: {{model: {INLINE}, policy: {{shell: allow}}, tool_descriptions: {{shell: text.md}}}}\n"
+        "providers: {{p: {{endpoint: https://provider.invalid/x}}}}\nmodels: {{m: {{id: m, provider: providers/p}}}}\npolicy: &policy {{shell: allow}}\ntools: &tools {{mcp: mcp.md}}\nprofiles:\n  a: {{model: models/m, policy: *policy, tool_descriptions: *tools}}\n  b: {{model: {INLINE}, policy: {{shell: allow}}, tool_descriptions: {{mcp: mcp.md}}}}\n"
     );
     let tree = files(&[("/home/config.yaml", &body)]).unwrap();
     let a = parse(&tree, Some("a")).unwrap();
@@ -192,13 +204,13 @@ fn inline_and_named_records_resolve_to_the_same_settings() {
     assert_eq!(a.profile.endpoint, b.profile.endpoint);
     assert_eq!(a.profile.policy, b.profile.policy);
     assert_eq!(
-        a.profile.tool_descriptions.shells,
-        b.profile.tool_descriptions.shells
+        a.profile.tool_descriptions.mcp,
+        b.profile.tool_descriptions.mcp
     );
+    assert_eq!(a.profile.shells, b.profile.shells);
     assert_eq!(a.profile.max_running_agents.0, 32);
-    assert_eq!(a.profile.command_timeout_s.0, 60);
     assert_eq!(a.profile.retry_budget_s, 300);
-    assert_eq!(a.profile.command_output_bytes.0, 32768);
+    assert!(!a.profile.hidden);
 }
 
 #[test]
@@ -322,7 +334,7 @@ fn the_manual_uses_the_readers_complete_field_tables() {
 #[test]
 fn checking_aggregates_independent_failures_and_reads_unlisted_agents() {
     let body = format!(
-        "profiles:\n  a: {{model: {INLINE}, agents: [helper]}}\n  b: {{model: {{id: MODEL, provider: {{endpoint: https://provider.invalid/x}}}}}}\nhelper: {{model: {INLINE}, shells: {{bash: ''}}}}\n"
+        "profiles:\n  a: {{model: {INLINE}, agents: [helper]}}\n  b: {{model: {{id: MODEL, provider: {{endpoint: https://provider.invalid/x}}}}}}\nhelper: {{model: {INLINE}, shells: [{{shell: {{command: [sh]}}, name: mcp}}]}}\n"
     );
     let tree = files(&[("/home/config.yaml", &body)]).unwrap();
     let error = crate::check::check(Path::new("/home/config.yaml"), &tree, |_| {
@@ -334,7 +346,7 @@ fn checking_aggregates_independent_failures_and_reads_unlisted_agents() {
     .unwrap();
     let report = error.report(false);
     assert!(
-        report.contains("model id") && report.contains("a shell's line is a command"),
+        report.contains("model id") && report.contains("a shell's name is 1 to 64"),
         "{report}"
     );
 }
@@ -533,7 +545,7 @@ fn merged_policy_rules_precede_written_rules_so_the_later_match_wins() {
 
 #[test]
 fn show_path_values_share_origin_shortening_and_keep_outside_home_labels() {
-    let source = "profiles:\n  a:\n    model: {id: m, provider: {endpoint: https://provider.invalid, ca_file: ca.pem}}\n    rules: [rules.md, /home/outside.md, /home/project-other/rule.md]\n    compact: [compact.md]\n    tool_descriptions: {shell: shell.md, mcp: /home/other.md}\n    mounts: {data: data}\n    mcp: [{name: local, server: {command: [./bin/mcp]}}]\n    policy: {shell: [./bin/approve]}\n";
+    let source = "profiles:\n  a:\n    model: {id: m, provider: {endpoint: https://provider.invalid, ca_file: ca.pem}}\n    rules: [rules.md, /home/outside.md, /home/project-other/rule.md]\n    compact: [compact.md]\n    tool_descriptions: {mcp: /home/other.md}\n    mounts: {data: data}\n    mcp: [{name: local, server: {command: [./bin/mcp]}}]\n    shells: [{shell: {command: [./bin/sh, -c], description: shell.md}, name: shell}]\n    policy: {shell: [./bin/approve]}\n";
     let root = Path::new("/home/project/config.yaml");
     let tree = Tree::load(root, &mut |path| {
         Ok(Source {
@@ -557,12 +569,12 @@ fn show_path_values_share_origin_shortening_and_keep_outside_home_labels() {
     for expected in [
         "rules: [\"rules.md\",\"~/outside.md\",\"~/project-other/rule.md\"]  # config.yaml:4",
         "compact: [\"compact.md\"]  # config.yaml:5",
-        "\"shell\":\"shell.md\"",
         "\"mcp\":\"~/other.md\"",
         "mounts: {\"data\":\"data\"}  # config.yaml:7",
         "ca_file: \"ca.pem\"  # config.yaml:3",
         "\"command\":[\"bin/mcp\"]",
-        "policy: {\"shell\": [\"bin/approve\"]}  # config.yaml:9",
+        "policy: {\"shell\": [\"bin/approve\"]}  # config.yaml:10",
+        "shells: [{\"command\":[\"bin/sh\",\"-c\"],\"description\":\"shell.md\",\"input\":\"arg\",\"name\":\"shell\",\"output_bytes\":32768,\"timeout_s\":60}]  # config.yaml:9",
     ] {
         assert!(shown.contains(expected), "{expected}:\n{shown}");
     }

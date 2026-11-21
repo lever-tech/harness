@@ -16,7 +16,7 @@ use crate::{command::Action, menu::Menu};
 use lh_session::protocol::{Loadable, Up};
 
 /// What a mention begins with.
-pub(super) const SIGIL: char = '@';
+pub(super) const SIGIL: char = Loadable::SIGIL;
 
 /// The files of one profile, as the owner last listed them.
 #[derive(Default)]
@@ -81,8 +81,7 @@ impl App {
 
         // A name with a space in it ends where the space is: it cannot
         // be mentioned.
-        let spelled = |file: &Loadable| !file.name.contains(char::is_whitespace);
-        self.along.files = files.into_iter().filter(spelled).collect();
+        self.along.files = files.into_iter().filter(Loadable::spelled).collect();
 
         let asks = |stage: &&mut Stage| stage.text == Some(Action::Load);
 
@@ -140,24 +139,7 @@ impl App {
 
     /// The files `draft` mentions, each once, in its order.
     pub(super) fn mentioned(&self, draft: &str) -> Vec<String> {
-        let listed = |name: &&str| self.along.files.iter().any(|file| file.name == **name);
-        let mut names: Vec<String> = Vec::new();
-
-        for word in draft.split_whitespace() {
-            let Some(name) = word.strip_prefix(SIGIL) else {
-                continue;
-            };
-
-            // A sentence may end at a mention.
-            let bare = name.trim_end_matches(|ch: char| ch.is_ascii_punctuation());
-
-            if let Some(name) = [name, bare].into_iter().find(listed)
-                && !names.iter().any(|known| known == name)
-            {
-                names.push(name.into());
-            }
-        }
-        names
+        Loadable::mentioned(draft, &self.along.files)
     }
 }
 

@@ -27,7 +27,7 @@ use std::{
 
 /// The version of what goes over a connection: `Up`, `Down` and all they
 /// hold. Owner and client must agree on it.
-pub const VERSION: u32 = 18;
+pub const VERSION: u32 = 19;
 
 /// The most bytes of an encoded record, and how many records a read may ask.
 pub const RECORD_LIMIT: usize = 16 * 1024 * 1024;
@@ -88,11 +88,17 @@ pub enum Up {
         tag: u64,
         #[serde(default)]
         profile: String,
-        /// The directory on the owner's machine where the lines of the
-        /// profile's `shells` are run: what each prints is what that
-        /// shell's commands run through. Empty is the owner's home.
+        /// The directory on the owner's machine where the profile's
+        /// shells run when the session begins: what a relative directory
+        /// and the target `$PWD` are read from. Empty is the owner's home.
         #[serde(default)]
         directory: String,
+        /// Where each shell runs, as `--shell [NAME=]VALUE` gave it: the
+        /// value is the target of the shell `NAME`, or of the profile's
+        /// first shell when it names none. The last one of a name wins,
+        /// and a profile that has no shell has none to name.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        shells: Vec<(Option<String>, String)>,
         /// Every call is allowed and no rule is consulted in the whole tree.
         #[serde(default)]
         auto: bool,
@@ -182,14 +188,13 @@ pub enum Up {
     /// session goes on as the owner's configuration says of that profile
     /// now, with its model, prompts, tools, rules and effort. Only a
     /// session a person began can. A `shell` names one of the session's
-    /// shells and the words its line in the profile is run with, where
-    /// the session's lines ran when it began: what the line prints is
-    /// what the shell's commands are the last argument of from now on. It
-    /// is how a person moves a conversation to another directory, host or
-    /// container, as far as the line lets its words say: no other
-    /// conversation moves with it. A `switch` turns off for this
-    /// conversation, or on again, an MCP server or a profile for agents
-    /// that its grant holds: no grant changes, and no other conversation.
+    /// shells and the words it runs with from now on, read where the
+    /// session's shells ran when it began. It is how a person moves a
+    /// conversation to another directory, host or container, as far as the
+    /// words it is run with say: no other conversation moves with it. A
+    /// `switch` turns off for this conversation, or on again, an MCP server
+    /// or a profile for agents that its grant holds: no grant changes, and
+    /// no other conversation.
     /// `Refused` answers any of the three during a turn. A change that is
     /// not refused is answered `Taken`: no record need follow, where
     /// nothing is different or the turn has yet to end.
@@ -332,6 +337,39 @@ pub struct Loadable {
     pub about: String,
 }
 
+impl Loadable {
+    /// What a file mention in a prompt begins with.
+    pub const SIGIL: char = '@';
+
+    /// Whether a prompt can spell it as `@MOUNT/PATH`: a name with no space
+    /// ends where the space is.
+    pub fn spelled(&self) -> bool {
+        !self.name.contains(char::is_whitespace)
+    }
+
+    /// The files `draft` mentions as `@MOUNT/PATH`, each once, in its order.
+    pub fn mentioned(draft: &str, files: &[Self]) -> Vec<String> {
+        let listed = |name: &&str| files.iter().any(|file| file.name == **name);
+        let mut names: Vec<String> = Vec::new();
+
+        for word in draft.split_whitespace() {
+            let Some(name) = word.strip_prefix(Self::SIGIL) else {
+                continue;
+            };
+
+            // A sentence may end at a mention.
+            let bare = name.trim_end_matches(|ch: char| ch.is_ascii_punctuation());
+
+            if let Some(name) = [name, bare].into_iter().find(listed)
+                && !names.iter().any(|known| known == name)
+            {
+                names.push(name.into());
+            }
+        }
+        names
+    }
+}
+
 /// What a view is told.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
@@ -366,8 +404,8 @@ pub enum Event {
     Fault(String),
 }
 
-/// One of a session's shells, and the words its line in the profile is to
-/// be run with: none, for the line as it is.
+/// One of a session's shells, and the words it is to run with: none, for
+/// the words it runs with now.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Launch {

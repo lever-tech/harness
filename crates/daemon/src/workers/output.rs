@@ -12,6 +12,11 @@ use lh_host::{
 };
 use std::process::ExitStatus;
 
+/// Bytes of an MCP call's answer the model reads at most. `output_bytes`
+/// is each shell's, so no field of the profile speaks for a server: this is
+/// what a shell that names none reads.
+pub(super) const MCP_OUTPUT_BYTES: usize = lh_core::argv::SHELL_OUTPUT_BYTES as usize;
+
 /// Keeps the registry's wording verbatim and publishes only an actual child answer.
 pub(super) fn agent(
     settings: &Settings,
@@ -80,7 +85,7 @@ impl<'a> Capture<'a> {
         bytes: &[u8],
         note: Option<&str>,
     ) -> Result<Message> {
-        let keep = self.settings.config.profile.command_output_bytes.0 as usize;
+        let keep = MCP_OUTPUT_BYTES;
         let run = executor::capture(&mut self.writer, end, bytes, keep)?;
         let (result, text) = report(
             self.settings,

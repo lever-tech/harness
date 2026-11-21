@@ -61,7 +61,9 @@ crew: {include: ../crew, with: {strong: models/strong, servers/slack: servers/sl
    path without the `profiles` keys on the way: `profiles/home` is `home`, `crew/profiles/lead`
    is `crew/lead`. An entry elsewhere is a profile only agents reach, by its path. Two listed
    profiles with one name are an error. `default`, in the root file, names the profile a bare
-   `lh` starts; with one listed profile it may be left out.
+   `lh` starts; with one listed profile it may be left out. A profile that says `hidden: true` is
+   left out of every listing, and the only-listed-profile rule counts it out; by its name, short
+   or as a path, and as another profile's `agents` entry, it is reached all the same.
 7. **An absent server.** A server with neither `command` nor `url` is no server: selecting it
    grants nothing and starts nothing. It is how a receiver declines a server a crew asks for:
    `with: {servers/slack: {}}`.
@@ -83,13 +85,23 @@ crew: {include: ../crew, with: {strong: models/strong, servers/slack: servers/sl
      home: {<<: *base, model: models/strong}
      fast: {<<: *base, model: models/small, mcp: []}
    ```
-10. **Files.** A rule file, skill directory or script is a path relative to the file that names
+10. **Tools a profile offers** are what it names: `shells`, `mcp` and `agents`, each a list. A shell
+    is a record whose fields are a closed list (`command`, `cwd`, `target`, `input`, `env`,
+    `description`, `timeout_s`, `output_bytes`), and a tool of its own name. It is selected as any
+    record: `shells: [shells/bash, {shell: shells/box, name: docker, target: /srv}]`, where a record
+    written in place needs a `name`, and `target` overrides where it runs in that profile alone.
+    A profile without `shells` offers the one default, `/bin/sh -c`; `shells: []` offers none.
+    `command` is what a command runs through, as its last argument, or its stdin with
+    `input: stdin`. A session keeps the shells its profile named when it began, and an agent has the
+    shells of its own profile. `--shell [NAME=]VALUE` where a new session begins says where one runs
+    instead, that shell's or the first one's, and changes no record.
+11. **Files.** A rule file, skill directory or script is a path relative to the file that names
     it. The person's own files are those under the directory of their root file. A file included
     from outside it is foreign, and confined to its own directory: its paths and its includes
     stay inside. A link out of a foreign tree is refused. A value given through `with` or
     `replace` keeps the base and the reach of the file it was written in: the receiver may give
     its own file, the crew may not reach out.
-11. **Nothing runs early.** Loading, checking and showing a configuration run no command. A
+12. **Nothing runs early.** Loading, checking and showing a configuration run no command. A
     provider's key command runs at the first request to it; a server starts at the first list or
     call by a session that holds it.
 

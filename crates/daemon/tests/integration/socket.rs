@@ -111,6 +111,7 @@ fn a_real_socket_mirror_reconnects_and_finishes_with_the_owners_history() {
             tag: 1,
             profile: "default".into(),
             directory: String::new(),
+            shells: Vec::new(),
         })
         .unwrap();
     let Down::Created { session, .. } = client.receive().unwrap().unwrap() else {

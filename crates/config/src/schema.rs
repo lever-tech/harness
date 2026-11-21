@@ -23,18 +23,17 @@ fields!(PROFILE {
     effort: "EFFORT" => "Default effort; must be offered by the model and wire.",
     rules: "[PATH...]" => "System prompt files joined byte for byte; unset uses the built-in prompt.",
     compact: "[PATH...]" => "Compaction prompt files; unset uses the built-in prompt.",
-    tool_descriptions: "name or {SHELL, mcp, agent}" => "Files replacing the tools' descriptions.",
+    hidden: "boolean" => "Default false: leaves the profile out of the listing; by name, and as an agent, it is still reachable.",
+    tool_descriptions: "name or {mcp, agent}" => "Files replacing the tools' descriptions; a shell's is its record's `description`.",
     mcp: "[SERVER or {server, tools, name}...]" => "Selected servers and optional tool patterns; absent servers grant nothing.",
     agents: "[PROFILE...]" => "Profiles this model may start; cycles are refused.",
     policy: "POLICY name or record" => "Ordered whole-call rules per tool; default allows agent calls.",
-    shells: "{SHELL: LINE...}" => "The shells, at most 16, each a tool of its name: LINE is a command, at most 4096 bytes without NUL, that prints what the tool's commands run through, a word a line. Default: one, `shell`; `{}` for none.",
+    shells: "[SHELL or {shell, name, target}...]" => "The shells, at most 16, each a tool of its name, in the order written. Default: one, `shell`; `[]` for none.",
     mounts: "{NAME: PATH...}" => "Named host directories: the model reads them, you send their files.",
     private_mounts: "{NAME: PATH...}" => "Named host directories only you send files of; a name is in one of the two.",
     compact_threshold: "1 to 1000000000" => "Compact after a batch at this many tokens; default window less reserve.",
     compact_reserve: "1 to 1000000000" => "Tokens kept free at compaction; default 32000.",
     compaction: "{tail_tokens, keep_user_tokens, mask_outputs, summary_model}" => "Whole-atom compaction policy; summaries run no tools.",
-    command_output_bytes: "1024 to 1048576" => "Command output the model reads; default 32768 bytes.",
-    command_timeout_s: "1 to 1800" => "Default shell call time limit; default 60 seconds.",
     max_running_agents: "1 to 1024" => "Agents of one session's whole tree that run at once; default 32.",
     retry_budget_s: "0 to 1800" => "Elapsed retry budget; default 300 seconds; zero disables retries.",
 });
@@ -73,9 +72,23 @@ fields!(POLICY {
     agent: "rules or action" => "Agent whole-call regex rules in written order; last match wins.",
 });
 fields!(TOOLS {
-    SHELL: "PATH" => "Description file of the shell of this name.",
     mcp: "PATH" => "MCP tool description file.",
     agent: "PATH" => "Agent tool description file.",
+});
+fields!(SHELL {
+    command: "[PROGRAM, ARG...]" => "Required; at most 4096 bytes; a program with a `/` resolves against the file declaring it; a `{input}` word is where the command goes.",
+    cwd: "PATH or $target" => "The directory its commands run in; unset is `/`; the built-in default shell sets `$target`.",
+    target: "text or $PWD" => "What the shell runs on, or where lh itself runs; unset names none; the built-in default shell sets `$PWD`.",
+    input: "arg | stdin" => "Where the command goes: the last argument, or stdin, which then has no `load` and no `{input}`; default `arg`.",
+    env: "text map" => "Variables its commands get besides lh's own: at most 64 and 16384 bytes, no `=` or NUL in a name.",
+    description: "PATH" => "The file replacing the tool's own description.",
+    timeout_s: "1 to 1800" => "Deadline of a call that names none; default 60 seconds.",
+    output_bytes: "1024 to 1048576" => "Output the model reads at most; default 32768 bytes.",
+});
+fields!(SHELL_SELECTION {
+    shell: "SHELL name or record" => "Required shell selection.",
+    name: "NAME" => "Visible name; required for an inline shell.",
+    target: "text or $PWD" => "Overrides the shell record's target.",
 });
 fields!(SELECTION {
     server: "SERVER name or record" => "Required server selection.",
@@ -118,6 +131,8 @@ pub(crate) const RECORDS: &[(&str, &[Field])] = &[
     ("Policy", POLICY),
     ("Tool descriptions", TOOLS),
     ("MCP selection", SELECTION),
+    ("Shell", SHELL),
+    ("Shell selection", SHELL_SELECTION),
     ("Theme", THEME),
     ("Look", LOOK),
 ];

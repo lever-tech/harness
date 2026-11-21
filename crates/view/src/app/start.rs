@@ -63,7 +63,7 @@ impl App {
             said.push(format!(
                 "{} runs commands as `{}`",
                 shell.name,
-                shell.launcher.line()
+                shell.display()
             ));
         }
 

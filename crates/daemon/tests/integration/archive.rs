@@ -117,6 +117,7 @@ fn begun_with(inbox: &Sender<Post>, id: Option<&str>) -> (String, String) {
         directory: None,
         id: id.map(str::to_owned),
         profile: "default".into(),
+        shells: Vec::new(),
         reply: sender.into(),
     };
     inbox.send(create).ok().unwrap();

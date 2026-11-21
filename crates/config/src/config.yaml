@@ -5,8 +5,9 @@
 # A profile is what you start: `lh --profile NAME`, or `default` below. It
 # names a model, and a model names its provider. A name is a path in this
 # file: models/claude is the key `claude` under `models`. The keys
-# `providers`, `models` and `servers` are yours to name and arrange; only
-# `default`, `profiles`, `theme`, `border` and `inputs` belong to lh.
+# `providers`, `models`, `servers` and `shells` are yours to name and
+# arrange; only `default`, `profiles`, `theme`, `border` and `inputs` belong
+# to lh.
 default: claude
 providers:
   anthropic:
@@ -54,8 +55,10 @@ profiles:
 #   mcp: [servers/slack]          MCP servers it may use, defined under any key:
 #                                 servers: {slack: {command: [mcp-slack]}}
 #   agents: [openrouter]          profiles it may start as children
+#   hidden: true                  leaves it out of the listing; a name still reaches it
 #   policy: {shell: {'rm .*': ask}}   what needs your approval
-#   shells: {box: 'printf "%s\n" ssh -T box'}   its shell tools, each run through what its line prints
+#   shells: [shells/box]          its shell tools, each a record, under any key:
+#                                 shells: {box: {command: [ssh, -T, box], input: stdin}}
 # Share a setup between files or people with an include:
 #   crew: {include: ../crew, with: {strong: models/claude}}
 # A record holds what is written in it: nothing is inherited. To write shared

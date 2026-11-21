@@ -2,7 +2,7 @@
 //! intents and screens out.
 use super::common::*;
 use lh_core::{
-    argv::Shell,
+    argv::{InputMode, Shell},
     model::Effort,
     policy::Approval,
     status::{Phase, Status},
@@ -20,6 +20,7 @@ use lh_view::{
     command::Focus,
     page::lines::Env,
 };
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 const ME: &str = "00000000000000aa";
@@ -28,6 +29,7 @@ const DAY_MS: u64 = 86_400_000;
 fn origin() -> Origin {
     Origin {
         directory: "/work".into(),
+        shells: Vec::new(),
         auto: false,
         program: String::new(),
         border: lh_front::border::Part::all(),
@@ -61,6 +63,20 @@ fn files(tag: u64) -> Intent {
         tag,
         profile: String::new(),
     })
+}
+
+/// A shell as a profile names it: what its commands run through, and the
+/// directory and the reader the profile leaves as they are.
+fn shell(name: &str, words: &[&str]) -> Shell {
+    let words: Vec<String> = words.iter().map(|word| (*word).to_owned()).collect();
+
+    Shell {
+        name: name.into(),
+        launcher: words.try_into().unwrap(),
+        cwd: None,
+        input: InputMode::Arg,
+        env: BTreeMap::new(),
+    }
 }
 
 /// An app that follows an empty session.

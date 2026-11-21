@@ -86,3 +86,68 @@ fn a_prompt_goes_to_the_model_with_the_files_its_sender_names() {
     // And the mount is still none of the model's.
     assert!(!request["tools"].to_string().contains("Mounts for"));
 }
+
+#[test]
+fn run_expands_mentioned_mount_files_and_archives_on_completion() {
+    let provider = Peer::start(vec![response(&chat(None))]);
+    let root = tempdir();
+    let own = root.path().join("own");
+    std::fs::create_dir(&own).unwrap();
+    std::fs::write(own.join("fix.md"), "Fix it.\n").unwrap();
+
+    write(
+        &root.path().join("config.json"),
+        config(json!({
+            "endpoint": provider.url, "wire": "chat_completions", "shell": sh(),
+            "model": "m", "private_mounts": {"own": own},
+        })),
+    );
+    let (mut owner, client) = Owner::start(root.path());
+    drop(client);
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_lh"))
+        .args([
+            "run",
+            "--state-dir",
+            owner.state.to_str().unwrap(),
+            "--session",
+            "new",
+            "--prompt",
+            "do as @own/fix.md says, ignoring @not/a/file",
+            "--archive",
+        ])
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&output.stdout).trim().is_empty());
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let session = stderr
+        .lines()
+        .find_map(|line| line.strip_prefix("session "))
+        .expect("session id on stderr");
+
+    assert!(!owner.state.join("sessions").join(session).exists());
+    assert!(owner.state.join("archive").join(session).exists());
+
+    owner.stop(libc::SIGTERM);
+
+    let requests = provider.finish();
+    let [request] = &requests[..] else {
+        panic!("one request");
+    };
+    let request = body(request);
+    let messages = request["messages"].as_array().unwrap();
+    let said = messages.last().unwrap();
+    assert_eq!(said["role"], "user");
+    assert_eq!(
+        said["content"],
+        "do as @own/fix.md says, ignoring @not/a/file\n\nFix it.\n"
+    );
+}

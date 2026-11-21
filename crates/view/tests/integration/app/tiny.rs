@@ -143,10 +143,7 @@ fn a_session_nothing_happened_in_says_how_to_begin() {
     let glance = Glance {
         profile: "p".into(),
         model: "m".into(),
-        shells: vec![Shell {
-            name: "shell".into(),
-            launcher: vec!["sh".to_owned(), "-c".to_owned()].try_into().unwrap(),
-        }],
+        shells: vec![shell("shell", &["sh", "-c"])],
         ..Glance::default()
     };
     let head = Event::Head {

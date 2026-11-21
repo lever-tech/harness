@@ -291,6 +291,7 @@ impl App {
             tag: self.tag,
             profile,
             directory: self.origin.directory.clone(),
+            shells: self.origin.shells.clone(),
             auto: self.origin.auto,
         }));
     }

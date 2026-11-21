@@ -1,6 +1,6 @@
 //! Effective settings with writing-file origins and root-relative path values.
 use crate::{
-    layer::McpTransport,
+    layer::{McpTransport, ShellSpec},
     read,
     schema::{self, Record},
     settings::Config,
@@ -28,12 +28,8 @@ pub fn show(cfg: &Config, tree: &Tree, home: impl Fn(&Path) -> String) -> Result
             .collect::<BTreeMap<_, _>>()
     };
     let tools = &profile.tool_descriptions;
-    let mut described: BTreeMap<_, _> = (tools.shells.iter())
-        .map(|(name, path)| (name.as_str(), Some(path)))
-        .collect();
-    described.insert("mcp", tools.mcp.as_ref());
-    described.insert("agent", tools.agent.as_ref());
-    let described: BTreeMap<_, _> = (described.into_iter())
+    let described: BTreeMap<_, _> = [("mcp", tools.mcp.as_ref()), ("agent", tools.agent.as_ref())]
+        .into_iter()
         .map(|(name, path)| (name, path.map(|path| path_value(path))))
         .collect();
     let mut values = json!({
@@ -44,8 +40,8 @@ pub fn show(cfg: &Config, tree: &Tree, home: impl Fn(&Path) -> String) -> Result
         "policy": serde_json::from_str::<Value>(&profile.policy.json()).expect("policy JSON"),
         "mounts": mounts(false), "private_mounts": mounts(true),
         "compact_threshold": profile.compact_threshold, "compact_reserve": p.typed::<u32>("compact_reserve")?.unwrap_or(32000),
-        "compaction": profile.compaction, "command_output_bytes": profile.command_output_bytes,
-        "command_timeout_s": profile.command_timeout_s, "max_running_agents":profile.max_running_agents,
+        "compaction": profile.compaction, "hidden": profile.hidden,
+        "max_running_agents":profile.max_running_agents,
         "retry_budget_s":profile.retry_budget_s,
     });
     let selections: Vec<_> = profile.mcp_servers.iter().map(|(name, server)| {
@@ -121,14 +117,41 @@ pub fn show(cfg: &Config, tree: &Tree, home: impl Fn(&Path) -> String) -> Result
 
     // The shells and each tool's rules are in the order written, which an
     // ordinary JSON map would sort.
-    let shell = |(name, line): &(String, String)| format!("{}: {}", json!(name), json!(line));
-    let shells: Vec<_> = profile.shells.iter().map(shell).collect();
+    let shells: Vec<Value> = (profile.shells.iter())
+        .map(|shell| shell_value(shell, &path_value))
+        .collect();
     let written = origin(&p, "shells", prefix);
-    out += &format!("shells: {{{}}}  # {written}\n", shells.join(", "));
+    out += &format!("shells: {}  # {written}\n", json!(shells));
 
     let origin = origin(&p, "policy", prefix);
     out += &format!("policy: {}  # {origin}\n", policy.json());
     Ok(out)
+}
+
+/// A shell as `show` prints it: what its commands run through, and where.
+/// A field it leaves to the default is left out, and the values of `env` are
+/// redacted as a server's headers are: a variable may hold a key.
+fn shell_value(shell: &ShellSpec, path_value: &impl Fn(&Path) -> String) -> Value {
+    let mut words = shell.command.words();
+    if shell.command.program.is_absolute() {
+        words[0] = path_value(&shell.command.program);
+    }
+    let description = shell.description.as_ref().map(|path| path_value(path));
+    let mut value = json!({
+        "name": shell.name,
+        "command": words,
+        "cwd": shell.cwd,
+        "target": shell.target,
+        "input": shell.input,
+        "env": (shell.env.keys()).map(|name| (name, "<redacted>")).collect::<BTreeMap<_, _>>(),
+        "description": description,
+        "timeout_s": shell.timeout_s,
+        "output_bytes": shell.output_bytes,
+    });
+    let members = value.as_object_mut().expect("a shell record");
+    members.retain(|_, member| !member.is_null() && !empty(member));
+
+    value
 }
 
 fn short<'a>(label: &'a str, prefix: &str) -> &'a str {

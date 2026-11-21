@@ -43,6 +43,7 @@ fn every_message_up_reads_back_as_it_was() {
             tag: 1,
             profile: "default".into(),
             directory: String::new(),
+            shells: Vec::new(),
         },
         Up::Subscribe { session: session() },
         Up::Leave { session: session() },
@@ -236,6 +237,49 @@ fn every_message_up_reads_back_as_it_was() {
 
     let more = json!({"type": "stop", "session": "a", "force": true});
     assert!(from_value::<Up>(more).is_err());
+}
+
+#[test]
+fn a_new_session_says_where_each_of_its_shells_runs() {
+    let create = Up::Create {
+        auto: false,
+        tag: 1,
+        profile: "default".into(),
+        directory: "/srv".into(),
+        shells: vec![(None, "/w".into()), (Some("db".into()), "/srv/db".into())],
+    };
+
+    // Each override names a shell, or with no name the profile's first,
+    // and the target that shell runs on.
+    assert_eq!(
+        written(&create),
+        json!({"type": "create", "tag": 1, "profile": "default", "directory": "/srv",
+               "auto": false, "shells": [[null, "/w"], ["db", "/srv/db"]]})
+    );
+
+    // A session that moves none of them says nothing of them, and one that
+    // says nothing of them reads as it did.
+    let plain = Up::Create {
+        auto: false,
+        tag: 1,
+        profile: "default".into(),
+        directory: "/srv".into(),
+        shells: Vec::new(),
+    };
+    assert_eq!(
+        to_value(&plain).unwrap(),
+        json!({"type": "create", "tag": 1, "profile": "default", "directory": "/srv",
+               "auto": false})
+    );
+    let bare: Up = from_value(json!({"type": "create", "tag": 1})).unwrap();
+    let expected = Up::Create {
+        tag: 1,
+        profile: String::new(),
+        directory: String::new(),
+        shells: Vec::new(),
+        auto: false,
+    };
+    assert_eq!(bare, expected);
 }
 
 #[test]

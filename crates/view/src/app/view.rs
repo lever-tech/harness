@@ -189,9 +189,9 @@ impl View {
             (_, true) if switched => Some(format!("the profile is now {}", glance.profile)),
             (_, true) if turned.is_some() => turned,
             (Some(shell), true) => {
-                let Shell { name, launcher } = shell;
+                let Shell { name, .. } = shell;
 
-                Some(format!("{name} now runs commands as `{}`", launcher.line()))
+                Some(format!("{name} now runs commands as `{}`", shell.display()))
             }
             _ => told,
         };

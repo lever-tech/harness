@@ -351,3 +351,153 @@ fn tls_peer_checks_root_and_hostname() {
         );
     }
 }
+
+#[test]
+fn hung_tls_handshake_hits_the_connect_bound_not_the_idle_timeout() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let clock = Clock::test(None);
+    let flag = Flag::new(false);
+    let ca = Path::new(FIXTURES).join("ca.pem");
+    let client = Client::new(Some(&ca), false, clock.clone()).unwrap();
+    let tls = client.tls().unwrap();
+    let url = Url::parse(&format!("https://localhost:{}/", address.port())).unwrap();
+    let idle = Duration::from_secs(120);
+    let open_end = clock.now() + CONNECT;
+
+    thread::scope(|scope| {
+        let clock = &clock;
+        scope.spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(lh_testkit::HANG)).unwrap();
+            let mut hello = [0; 4096];
+            assert!(socket.read(&mut hello).unwrap() > 0);
+            // Advance the test clock by CONNECT (15s), well below idle (120s).
+            clock.advance(CONNECT);
+            until_closed(&mut socket, || {});
+        });
+        let error = client
+            .open_addresses(
+                &[address],
+                &url,
+                None,
+                Some(&tls),
+                (&flag, None),
+                idle,
+                open_end,
+                None,
+            )
+            .err()
+            .unwrap();
+        assert_eq!(error.name(), "RequestTimeout");
+    });
+}
+
+#[test]
+fn tls_handshake_timeout_falls_back_to_the_next_address() {
+    let silent = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let good = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addresses = [silent.local_addr().unwrap(), good.local_addr().unwrap()];
+    let clock = Clock::test(None);
+    let flag = Flag::new(false);
+    let ca = Path::new(FIXTURES).join("ca.pem");
+    let client = Client::new(Some(&ca), false, clock.clone()).unwrap();
+    let tls = client.tls().unwrap();
+    let url = Url::parse(&format!("https://localhost:{}/", addresses[1].port())).unwrap();
+    let idle = Duration::from_secs(120);
+    let open_end = clock.now() + CONNECT;
+    let acceptor = super::tls_acceptor("server.pem");
+
+    thread::scope(|scope| {
+        let clock = &clock;
+        scope.spawn(move || {
+            let (mut socket, _) = silent.accept().unwrap();
+            socket.set_read_timeout(Some(lh_testkit::HANG)).unwrap();
+            let mut hello = [0; 4096];
+            assert!(socket.read(&mut hello).unwrap() > 0);
+            // Advance once past the first address's share (7.5s) while leaving
+            // budget for the second address.
+            clock.advance(Duration::from_secs(8));
+            until_closed(&mut socket, || {});
+        });
+        scope.spawn(move || {
+            let (socket, _) = good.accept().unwrap();
+            socket.set_read_timeout(Some(lh_testkit::HANG)).unwrap();
+            socket.set_write_timeout(Some(lh_testkit::HANG)).unwrap();
+            let connection = rustls::ServerConnection::new(acceptor).unwrap();
+            let mut stream = rustls::StreamOwned::new(connection, socket);
+            stream.conn.complete_io(&mut stream.sock).unwrap();
+            let _ = read_request(&mut stream);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .unwrap();
+            stream.conn.send_close_notify();
+            let _ = stream.conn.complete_io(&mut stream.sock);
+        });
+        let mut stream = client
+            .open_addresses(
+                &addresses,
+                &url,
+                None,
+                Some(&tls),
+                (&flag, None),
+                idle,
+                open_end,
+                None,
+            )
+            .unwrap();
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nhost: localhost\r\n\r\n")
+            .unwrap();
+        stream.flush().unwrap();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).unwrap();
+        assert!(reply.ends_with("\r\n\r\nok"), "{reply}");
+    });
+}
+
+#[test]
+fn untrusted_certificate_does_not_try_another_address() {
+    let bad = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let fallback = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addresses = [bad.local_addr().unwrap(), fallback.local_addr().unwrap()];
+    fallback.set_nonblocking(true).unwrap();
+
+    let clock = Clock::test(None);
+    let flag = Flag::new(false);
+    let client = Client::new(None, false, clock.clone()).unwrap();
+    let empty_tls = config(RootCertStore::empty()).unwrap();
+    let url = Url::parse(&format!("https://localhost:{}/", addresses[0].port())).unwrap();
+    let acceptor = super::tls_acceptor("server.pem");
+    let open_end = clock.now() + CONNECT;
+
+    thread::scope(|scope| {
+        scope.spawn(move || {
+            let (socket, _) = bad.accept().unwrap();
+            socket.set_read_timeout(Some(lh_testkit::HANG)).unwrap();
+            let connection = rustls::ServerConnection::new(acceptor).unwrap();
+            let mut stream = rustls::StreamOwned::new(connection, socket);
+            let _ = stream.conn.complete_io(&mut stream.sock);
+        });
+        let error = client
+            .open_addresses(
+                &addresses,
+                &url,
+                None,
+                Some(&empty_tls),
+                (&flag, None),
+                Duration::from_secs(30),
+                open_end,
+                None,
+            )
+            .err()
+            .unwrap();
+        assert_eq!(error.name(), "UntrustedCertificate");
+    });
+
+    assert_eq!(
+        fallback.accept().err().map(|e| e.kind()),
+        Some(io::ErrorKind::WouldBlock),
+        "fallback address must not be contacted after a certificate error"
+    );
+}

@@ -177,6 +177,7 @@ pub(super) fn create(connection: &mut Connection, auto: bool) -> String {
             tag: 1,
             profile: "fixture".into(),
             directory: String::new(),
+            shells: Vec::new(),
             auto,
         })
         .unwrap();

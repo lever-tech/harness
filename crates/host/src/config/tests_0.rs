@@ -134,7 +134,7 @@ fn the_default_is_a_config_that_runs_as_written() {
     assert_eq!(cfg.prompts.instructions, INSTRUCTIONS);
     assert_eq!(
         cfg.profile.shells,
-        [("shell".into(), lh_config::layer::SHELL.into())]
+        [lh_config::layer::ShellSpec::default_shell()]
     );
     Config::load(&path, Some("openrouter")).unwrap();
     // ChatGPT ships without a model: the placeholder is refused.

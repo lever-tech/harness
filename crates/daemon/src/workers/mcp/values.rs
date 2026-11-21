@@ -53,7 +53,6 @@ pub(super) fn finish(
         .as_ref()
         .map_or(0, |value| value.bytes as usize);
     let content = render(
-        settings,
         call,
         number,
         structured.map(|raw| &**raw),
@@ -119,7 +118,6 @@ fn retain(objects: &Objects, blocks: &[Box<RawValue>], number: usize) -> Result<
 }
 
 fn render(
-    settings: &Settings,
     call: &McpCall,
     number: usize,
     structured: Option<&RawValue>,
@@ -129,7 +127,7 @@ fn render(
 ) -> String {
     let joined = texts.join("\n");
     let mut content = result.headline();
-    let keep = settings.config.profile.command_output_bytes.0 as usize;
+    let keep = output::MCP_OUTPUT_BYTES;
     let shown = if let Some(store) = call
         .arguments
         .store

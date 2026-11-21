@@ -53,11 +53,17 @@ pub fn check(
     tree: &Tree,
     prompts: impl Fn(&Profile) -> Result<Prompts>,
 ) -> Result<Check> {
+    // A hidden profile is checked as any other; only the count says how many
+    // a person is offered.
     let profiles = tree.profiles()?;
     let listed: BTreeMap<_, _> = profiles
         .iter()
         .map(|(name, found)| (found.id.clone(), name.clone()))
         .collect();
+    let shown = profiles
+        .iter()
+        .filter(|(_, found)| !read::hidden(tree, found.at))
+        .count();
 
     // What is wrong in one place is said once, however many reach it.
     let mut errors = Vec::new();
@@ -68,8 +74,8 @@ pub fn check(
         }
     };
 
-    // Each listed profile, then every agent they reach, once, in the
-    // order written.
+    // Each profile, a hidden one too, then every agent they reach, once, in
+    // the order written.
     let mut checked = BTreeSet::new();
     let mut todo = Vec::new();
     for (name, found) in profiles.iter().rev() {
@@ -120,7 +126,7 @@ pub fn check(
     Ok(Check {
         errors,
         checked: checked.len(),
-        listed: profiles.len(),
+        listed: shown,
     })
 }
 

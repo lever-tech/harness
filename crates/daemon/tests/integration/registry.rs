@@ -173,6 +173,7 @@ impl Stage {
             directory: None,
             id: None,
             profile,
+            shells: Vec::new(),
             reply: sender.into(),
         });
 
@@ -276,6 +277,7 @@ fn mail_starts_its_session_and_a_view_of_none_is_told() {
             directory: None,
             id: Some("named".into()),
             profile: "default".into(),
+            shells: Vec::new(),
             reply: sender.into(),
         });
         assert_eq!(made.recv().unwrap().unwrap(), "named");
@@ -288,6 +290,7 @@ fn mail_starts_its_session_and_a_view_of_none_is_told() {
         directory: None,
         id: Some("a/child".into()),
         profile: "default".into(),
+        shells: Vec::new(),
         reply: sender.into(),
     });
     assert!(made.recv().unwrap().is_err());
@@ -791,6 +794,7 @@ fn a_parent_sends_and_waits_while_every_idle_session_retires() {
             directory: None,
             id: None,
             profile,
+            shells: Vec::new(),
             reply: sender.into(),
         })
         .ok()

@@ -1,7 +1,7 @@
 //! Settings transitions use values, including the crash prefixes.
 use super::common::*;
 use lh_core::{
-    argv::{Argv, LAUNCHER_LIMIT, Shell},
+    argv::{Argv, InputMode, LAUNCHER_LIMIT, Shell},
     conversation::{Call, Message, PROMPT_LIMIT, Role},
     model::{Effort, Wire},
     record::{Settings, Switch},
@@ -12,7 +12,7 @@ use lh_session::{
     machine::{Effect, Input, Machine, settings::SettingsChange},
     record::Record,
 };
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 fn change(session: &mut Session, change: SettingsChange) {
     session.feed(Input::Settings {
@@ -40,12 +40,21 @@ fn shell(program: &str) -> Argv {
     Argv::try_from(vec![program.into(), "-c".into()]).unwrap()
 }
 
+/// A shell named `name`, running through `program -c` in the directory the
+/// session began in, taking the command as its last argument.
+fn named_shell(name: &str, program: &str) -> Shell {
+    Shell {
+        name: name.into(),
+        launcher: shell(program),
+        cwd: None,
+        input: InputMode::Arg,
+        env: BTreeMap::new(),
+    }
+}
+
 /// The session's one shell, running through `program -c`.
 fn shells(program: &str) -> Vec<Shell> {
-    vec![Shell {
-        name: "shell".into(),
-        launcher: shell(program),
-    }]
+    vec![named_shell("shell", program)]
 }
 
 fn settings(session: &Session) -> &Settings {
@@ -81,7 +90,10 @@ fn idle_changes_append_only_differences_then_fence_even_on_reissue() {
     };
     change(&mut session, patch.clone());
     assert_eq!(session.kinds(), ["settings", "frame"]);
-    assert_eq!(session.machine.state().shell("shell"), Some(&shell("bash")));
+    assert_eq!(
+        session.machine.state().shell("shell"),
+        Some(&named_shell("shell", "bash"))
+    );
     assert!(matches!(session.effects.pop(), Some(Effect::Sync)));
 
     let end = session.log.len();
@@ -102,7 +114,10 @@ fn idle_changes_append_only_differences_then_fence_even_on_reissue() {
     assert_eq!(settings(&session).name, None);
     assert_eq!(settings(&session).effort, None);
     assert_eq!(session.machine.state().frame().unwrap().effort, None);
-    assert_eq!(session.machine.state().shell("shell"), Some(&shell("sh")));
+    assert_eq!(
+        session.machine.state().shell("shell"),
+        Some(&named_shell("shell", "sh"))
+    );
 }
 
 #[test]
@@ -182,7 +197,10 @@ fn deferred_fields_merge_last_touched_value_and_apply_after_every_outcome() {
             session.machine.state().frame().unwrap().effort,
             Some(Effort::Low)
         );
-        assert_eq!(session.machine.state().shell("shell"), Some(&shell("bash")));
+        assert_eq!(
+            session.machine.state().shell("shell"),
+            Some(&named_shell("shell", "bash"))
+        );
         assert!(!session.machine.settings_pending());
     }
 }
@@ -577,14 +595,30 @@ fn prompts(session: &Session) -> Vec<String> {
 }
 
 /// What a conversation is told where it begins, of a session whose one
-/// shell runs through `program -c`, and whose grant holds no server and no
+/// shell shows itself as `shown`, and whose grant holds no server and no
 /// profile.
-fn begun(program: &str) -> String {
+fn begun(shown: &str) -> String {
     format!(
-        "[`shell`: commands run as the last argument of `{program} -c`]\n\
+        "[`shell`: commands run as the last argument of `{shown}`]\n\
          [`mcp` servers: none]\n\
          [`agent` profiles: none]"
     )
+}
+
+/// A shell running through `sh -c`, in `cwd`, taking its command where
+/// `input` says and with the variables `env` adds.
+fn running(cwd: Option<&str>, input: InputMode, env: &[(&str, &str)]) -> Vec<Shell> {
+    let env = (env.iter())
+        .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+        .collect::<BTreeMap<_, _>>();
+
+    vec![Shell {
+        name: "shell".into(),
+        launcher: shell("sh"),
+        cwd: cwd.map(Into::into),
+        input,
+        env,
+    }]
 }
 
 fn launched(session: &mut Session, program: &str) {
@@ -605,7 +639,7 @@ fn a_conversation_is_told_what_it_works_with_where_it_begins_and_what_changed_on
     launched(&mut session, "bash");
     session.prompt("first");
     session.reply(answer("done"));
-    assert_eq!(prompts(&session), [&begun("bash"), "first"]);
+    assert_eq!(prompts(&session), [&begun("bash -c"), "first"]);
 
     // Changed and changed back, the model is where it was.
     launched(&mut session, "sh");
@@ -655,10 +689,7 @@ fn two() -> Session {
     let Record::Session(header) = &mut log[0] else {
         panic!("the session comes first");
     };
-    header.shells.push(Shell {
-        name: "db".into(),
-        launcher: shell("psql"),
-    });
+    header.shells.push(named_shell("db", "psql"));
     let Record::Frame(frame) = &mut log[1] else {
         panic!("the frame comes second");
     };
@@ -668,12 +699,7 @@ fn two() -> Session {
 }
 
 fn both(sh: &str, db: &str) -> Vec<Shell> {
-    let db = Shell {
-        name: "db".into(),
-        launcher: shell(db),
-    };
-
-    vec![shells(sh).remove(0), db]
+    vec![named_shell("shell", sh), named_shell("db", db)]
 }
 
 #[test]
@@ -695,8 +721,8 @@ fn each_changed_shell_is_said_by_its_name_and_only_the_host_runs_a_line() {
         "[`db`: commands run as the last argument of `psql -c`]"
     );
 
-    // What a shell's line prints is the host's to find: a change that
-    // only names the shell is one nobody resolved.
+    // Where a shell runs is the host's to find: a change that only names
+    // the shell is one nobody resolved.
     let end = session.log.len();
     change(&mut session, asked(None));
     refused(&mut session, "InvalidSettings");
@@ -704,8 +730,14 @@ fn each_changed_shell_is_said_by_its_name_and_only_the_host_runs_a_line() {
 
     // The shell that did not change is not spoken of.
     change(&mut session, asked(Some(both("sh", "pgcli"))));
-    assert_eq!(session.machine.state().shell("db"), Some(&shell("pgcli")));
-    assert_eq!(session.machine.state().shell("shell"), Some(&shell("sh")));
+    assert_eq!(
+        session.machine.state().shell("db"),
+        Some(&named_shell("db", "pgcli"))
+    );
+    assert_eq!(
+        session.machine.state().shell("shell"),
+        Some(&named_shell("shell", "sh"))
+    );
     session.prompt("second");
     let one = "[the tool `db` changed: commands ran as the last argument of `psql -c` \
                until now, and run as the last argument of `pgcli -c` from now on]";
@@ -801,6 +833,68 @@ fn the_servers_and_profiles_said_are_those_the_grant_holds_and_a_change_is_said(
             "second"
         ]
     );
+}
+
+#[test]
+fn a_shell_is_said_where_and_how_it_runs_and_any_change_of_that_is_said_too() {
+    let moved = |session: &mut Session, shells: Vec<Shell>| {
+        let asked = SettingsChange {
+            shells: Some(shells),
+            ..SettingsChange::default()
+        };
+
+        change(session, asked);
+    };
+
+    // Where the shell runs and where its commands go are said where the
+    // conversation begins, as the shell shows itself.
+    let mut session = Session::new(auto());
+    moved(&mut session, running(Some("/srv"), InputMode::Stdin, &[]));
+    session.prompt("first");
+    session.reply(answer("done"));
+    assert_eq!(
+        prompts(&session),
+        [&begun("sh -c (cwd: /srv) (stdin)"), "first"]
+    );
+
+    // Moving it is a change, said from what was to what is.
+    moved(
+        &mut session,
+        running(Some("/srv/app"), InputMode::Stdin, &[]),
+    );
+    session.prompt("second");
+    let note = "[the tool `shell` changed: commands ran as the last argument of \
+                `sh -c (cwd: /srv) (stdin)` until now, and run as the last \
+                argument of `sh -c (cwd: /srv/app) (stdin)` from now on]";
+    assert_eq!(prompts(&session)[2..], [note, "second"]);
+    session.reply(answer("done"));
+
+    // What it adds to the environment is said by name and never by value,
+    // so that a shell changed in nothing else is noticed too.
+    moved(
+        &mut session,
+        running(Some("/srv/app"), InputMode::Stdin, &[("PGDATABASE", "srv")]),
+    );
+    session.prompt("third");
+    let note = "[the tool `shell` changed: commands ran as the last argument of \
+                `sh -c (cwd: /srv/app) (stdin)` until now, and run as the last \
+                argument of `sh -c (cwd: /srv/app) (stdin) (env: PGDATABASE)` \
+                from now on]";
+    assert_eq!(prompts(&session)[4..], [note, "third"]);
+
+    // A value alone is not said, as the conversation would learn what the
+    // variable holds: nothing of what it was told changes.
+    session.reply(answer("done"));
+    moved(
+        &mut session,
+        running(
+            Some("/srv/app"),
+            InputMode::Stdin,
+            &[("PGDATABASE", "other")],
+        ),
+    );
+    assert_eq!(session.machine.state().note(), None);
+    assert_eq!(State::replay(&session.log).unwrap().note(), None);
 }
 
 #[test]

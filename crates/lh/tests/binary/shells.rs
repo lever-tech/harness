@@ -1,0 +1,299 @@
+//! `--shell [NAME=]VALUE`, `hidden: true` and a shell that reads its
+//! command on stdin, through the built binary and the owner it starts.
+use super::daemon::{self, Owner};
+use lh_session::protocol::{Down, Up};
+use lh_testkit::{Captured, Peer, body, chat, config, response, sh, tempdir, write};
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+
+/// What one shell's tool runs through, as the profile writes it: the POSIX
+/// shell, whose commands go where its target says.
+fn through(target: &Path) -> String {
+    format!("env -C {target} /bin/sh -c", target = target.display())
+}
+
+/// The line a note gives one shell: what its commands are the last argument
+/// of, and the directory they run in.
+fn note(name: &str, launcher: &str, cwd: &Path) -> String {
+    let cwd = cwd.display();
+
+    format!("[`{name}`: commands run as the last argument of `{launcher} (cwd: {cwd})`]")
+}
+
+/// The messages the person wrote, in order: a note is one of them.
+fn said(request: &Captured) -> Vec<String> {
+    let messages = body(request)["messages"].clone();
+    let texts = messages.as_array().unwrap().iter();
+
+    texts
+        .filter(|message| message["role"] == "user")
+        .filter_map(|message| message["content"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// What the model reads of the last result in `request`, which must be a
+/// tool's.
+fn tool_said(request: &Captured) -> String {
+    let messages = body(request)["messages"].clone();
+    let last = messages.as_array().unwrap().last().unwrap().clone();
+    assert_eq!(last["role"], "tool", "{last}");
+
+    last["content"].as_str().unwrap().to_owned()
+}
+
+/// A shell call of the tool `name`, whose command is `command`.
+fn shell_call(name: &str, index: usize, id: &str, command: &str) -> Value {
+    let arguments = json!({"command": command}).to_string();
+
+    json!({"index": index, "id": id, "type": "function",
+        "function": {"name": name, "arguments": arguments}})
+}
+
+/// A directory beside the root, made and read whole.
+fn directory(root: &Path, name: &str) -> PathBuf {
+    let path = root.join(name);
+    std::fs::create_dir(&path).unwrap();
+
+    path.canonicalize().unwrap()
+}
+
+#[test]
+fn a_first_shell_asked_for_runs_where_its_unnamed_value_says() {
+    let provider = Peer::start(vec![response(&chat(None))]);
+    let root = tempdir();
+    let elsewhere = directory(root.path(), "elsewhere");
+    write(
+        &root.path().join("config.json"),
+        config(json!({
+            "endpoint": provider.url, "wire": "chat_completions",
+            "model": "m", "shell": sh(),
+        })),
+    );
+
+    let mut command = crate::lh(root.path());
+    command.args([
+        "run",
+        "--config",
+        "config.json",
+        "--session",
+        "new",
+        "--prompt",
+        "go",
+        "--shell",
+    ]);
+    command.arg(&elsewhere);
+    lh_testkit::succeeded(&crate::command::output(&mut command));
+
+    // The shell the profile names none of is the first, and the value with
+    // no name is its target.
+    let requests = provider.finish();
+    let launcher = through(&elsewhere);
+    assert_eq!(
+        said(&requests[0]),
+        [note("shell", &launcher, &elsewhere), "go".into()]
+    );
+}
+
+#[test]
+fn a_named_shell_asked_for_runs_where_its_value_says() {
+    let provider = Peer::start(vec![response(&chat(None))]);
+    let root = tempdir();
+    let elsewhere = directory(root.path(), "elsewhere");
+    write(
+        &root.path().join("config.json"),
+        config(json!({
+            "endpoint": provider.url, "wire": "chat_completions", "model": "m",
+            "shells": {"one": sh(), "two": sh()},
+        })),
+    );
+
+    let mut command = crate::lh(root.path());
+    command.args([
+        "run",
+        "--config",
+        "config.json",
+        "--session",
+        "new",
+        "--prompt",
+        "go",
+        "--shell",
+    ]);
+    command.arg(format!("two={}", elsewhere.display()));
+    lh_testkit::succeeded(&crate::command::output(&mut command));
+
+    // The shell it names runs where the value says, and the other where the
+    // profile and the client's directory say. One note says both.
+    let requests = provider.finish();
+    let here = root.path().canonicalize().unwrap();
+    let both = format!(
+        "{}\n{}",
+        note("one", &through(&here), &here),
+        note("two", &through(&elsewhere), &elsewhere)
+    );
+    assert_eq!(said(&requests[0]), [both, "go".into()]);
+}
+
+#[test]
+fn a_shell_asked_for_is_refused_when_the_session_is_not_new() {
+    let provider = Peer::start(vec![response(&chat(None))]);
+    let root = tempdir();
+    let elsewhere = directory(root.path(), "elsewhere");
+    write(
+        &root.path().join("config.json"),
+        config(json!({
+            "endpoint": provider.url, "wire": "chat_completions",
+            "model": "m", "shell": sh(),
+        })),
+    );
+
+    // The session first, without a shell of its own.
+    let mut command = crate::lh(root.path());
+    command.args([
+        "run",
+        "--config",
+        "config.json",
+        "--session",
+        "new",
+        "--prompt",
+        "go",
+    ]);
+    lh_testkit::succeeded(&crate::command::output(&mut command));
+
+    // Where its shells run was settled when it began.
+    let mut again = crate::lh(root.path());
+    again.args([
+        "run",
+        "--config",
+        "config.json",
+        "--session",
+        "new",
+        "--prompt",
+        "go",
+        "--shell",
+    ]);
+    again.arg(&elsewhere);
+    let refused = crate::command::output(&mut again);
+    assert_eq!(refused.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("--shell needs --session new"), "{stderr}");
+    provider.finish();
+}
+
+#[test]
+fn a_hidden_profile_is_left_out_of_the_list_and_started_by_its_name() {
+    let provider = Peer::start(vec![response(&chat(None))]);
+    let root = tempdir();
+    let mut cfg = config(json!({
+        "endpoint": provider.url, "wire": "chat_completions", "model": "m",
+        "shell": sh(),
+        "profiles": {"shown": {}, "quiet": {"model": "quiet-model"}},
+    }));
+    cfg["profiles"]["quiet"]["hidden"] = json!(true);
+    write(&root.path().join("config.json"), cfg);
+
+    // The list a person picks from is the profiles that do not say so.
+    let (mut owner, mut client) = Owner::start(root.path());
+    client.send(&Up::Profiles { tag: 3 }).unwrap();
+    let listed = loop {
+        if let Down::Profiles { tag: 3, profiles } = daemon::next(&client) {
+            break profiles;
+        }
+    };
+    assert_eq!(listed, ["shown"]);
+    drop(client);
+    owner.stop(libc::SIGTERM);
+
+    // Named, it is a profile as any other.
+    let mut command = crate::lh(root.path());
+    command.args([
+        "run",
+        "--config",
+        "config.json",
+        "--session",
+        "new",
+        "--profile",
+        "quiet",
+        "--prompt",
+        "go",
+    ]);
+    lh_testkit::succeeded(&crate::command::output(&mut command));
+
+    let requests = provider.finish();
+    assert_eq!(body(&requests[0])["model"], "quiet-model");
+}
+
+#[test]
+fn a_hidden_profile_is_reached_by_an_agent_that_names_it() {
+    let lead = Peer::start(vec![
+        response(&chat(Some(json!([
+            json!({"index": 0, "id": "send", "type": "function", "function": {
+                "name": "agent",
+                "arguments": json!({"name": "w", "profile": "quiet", "prompt": "look"}).to_string()}}),
+            json!({"index": 1, "id": "wait", "type": "function", "function": {
+                "name": "agent", "arguments": json!({"wait": ["w"]}).to_string()}}),
+        ])))),
+        response(&chat(None)),
+    ]);
+    let quiet = Peer::start(vec![response(&chat(None))]);
+    let root = tempdir();
+    let mut cfg = config(json!({
+        "endpoint": lead.url, "wire": "chat_completions", "model": "m",
+        "shell": sh(), "policy": {"agent": "allow"},
+        "profiles": {
+            "shown": {"agents": ["quiet"]},
+            "quiet": {"endpoint": quiet.url, "model": "quiet-model"},
+        },
+    }));
+    cfg["profiles"]["quiet"]["hidden"] = json!(true);
+    write(&root.path().join("config.json"), cfg);
+
+    // A hidden profile is no less startable by the agent tool.
+    let mut command = crate::lh(root.path());
+    command.args([
+        "run",
+        "--config",
+        "config.json",
+        "--session",
+        "new",
+        "--profile",
+        "shown",
+        "--prompt",
+        "go",
+    ]);
+    lh_testkit::succeeded(&crate::command::output(&mut command));
+
+    let requests = quiet.finish();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(body(&requests[0])["model"], "quiet-model");
+}
+
+#[test]
+fn a_shell_that_reads_its_command_on_stdin_runs_it() {
+    let calls = json!([shell_call("sh", 0, "one", "printf 'from stdin'")]);
+    let provider = Peer::start(vec![response(&chat(Some(calls))), response(&chat(None))]);
+    let root = tempdir();
+    write(
+        &root.path().join("config.json"),
+        config(json!({
+            "endpoint": provider.url, "wire": "chat_completions", "model": "m",
+            "shells": {"sh": {"command": ["/bin/sh"], "input": "stdin"}},
+            "policy": {"sh": "allow"},
+        })),
+    );
+
+    let mut command = crate::lh(root.path());
+    command.args([
+        "run",
+        "--config",
+        "config.json",
+        "--session",
+        "new",
+        "--prompt",
+        "go",
+    ]);
+    lh_testkit::succeeded(&crate::command::output(&mut command));
+
+    // `/bin/sh` with no argument of its own runs what its stdin holds.
+    let requests = provider.finish();
+    assert_eq!(tool_said(&requests[1]), "exit 0\n\nfrom stdin");
+}

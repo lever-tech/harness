@@ -20,11 +20,11 @@ use crate::{
     registry::Post,
 };
 use lh_core::{
-    argv::Argv,
+    argv::{Argv, Shell},
     error::{Error, Fact, Result},
     grant::Grant,
 };
-use lh_host::{cancel::Flag, clock::Clock, config::Config, mcp::Servers};
+use lh_host::{cancel::Flag, clock::Clock, config::Config, http::Client, mcp::Servers};
 use lh_session::{
     fold::State,
     machine::{Input, Job as CallJob, Outside, Request, ToolRequest},
@@ -35,7 +35,7 @@ use std::{
     path::{Path, PathBuf},
     sync::mpsc::Sender,
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
     thread::JoinHandle,
@@ -63,6 +63,24 @@ struct Settings {
     key: String,
     clock: Clock,
     servers: Servers,
+    /// Shared HTTP client so consecutive requests reuse kept-alive connections.
+    client: Mutex<Option<Arc<Client>>>,
+}
+
+impl Settings {
+    fn client(&self) -> Result<Arc<Client>> {
+        let mut slot = self.client.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(client) = slot.as_ref() {
+            return Ok(client.clone());
+        }
+        let client = Arc::new(Client::new(
+            self.config.profile.ca_file.as_deref(),
+            self.config.profile.proxy_env,
+            self.clock.clone(),
+        )?);
+        *slot = Some(client.clone());
+        Ok(client)
+    }
 }
 
 struct Job<K> {
@@ -84,6 +102,7 @@ impl Host {
                 key: request::key(born),
                 servers,
                 clock,
+                client: Mutex::new(None),
             }),
             remade: None,
             request: None,
@@ -254,7 +273,10 @@ impl Workers for Host {
         config.auto = old.config.auto;
 
         let directory = state.directory().ok_or(Error::new("InvalidSession"))?;
-        let shells = lh_host::config::shells(&config, state.shells(), directory, &old.clock)?;
+        // A profile is read again for a session at rest: only the shells
+        // the profile has got since run where its record says, and no
+        // override of the session's start is read again.
+        let shells = lh_host::config::shells(&config, state.shells(), &[], directory)?;
 
         let (frame, mut machine) = open::framed(&config);
 
@@ -275,6 +297,7 @@ impl Workers for Host {
             key: old.key.clone(),
             clock: old.clock.clone(),
             servers,
+            client: Mutex::new(None),
         }));
 
         Ok(Remade {
@@ -284,11 +307,32 @@ impl Workers for Host {
         })
     }
 
-    fn launch(&mut self, name: &str, words: &[String], state: &State) -> Result<Argv> {
+    /// The shell `name` of the profile, resolved where the session already
+    /// has it, with what the person named as its target where they named
+    /// one: the words are the target, joined.
+    fn launch(
+        &mut self,
+        name: &str,
+        words: &[String],
+        current_cwd: Option<&Path>,
+        previous_cwd: Option<&Path>,
+        state: &State,
+    ) -> Result<Shell> {
         let settings = self.remade.as_ref().unwrap_or(&self.settings);
-        let directory = state.directory().ok_or(Error::new("InvalidSession"))?;
+        let launch_dir = state.directory().ok_or(Error::new("InvalidSession"))?;
+        let target = match words.is_empty() {
+            true => None,
+            false => Some(words.join(" ")),
+        };
 
-        lh_host::config::launcher(&settings.config, name, words, directory, &settings.clock)
+        lh_host::config::shell_for(
+            &settings.config,
+            name,
+            target.as_deref(),
+            current_cwd,
+            previous_cwd,
+            launch_dir,
+        )
     }
 
     fn loaded(&mut self, prompt: &mut String, load: &[String]) -> Result<()> {

@@ -2,7 +2,7 @@
 //! and replies a model could give.
 
 use lh_core::{
-    argv::{Argv, Shell},
+    argv::{Argv, InputMode, Shell},
     conversation::{Message, Role},
     error::Result,
     model::ModelResult,
@@ -97,7 +97,6 @@ pub fn grant(auto: bool) -> lh_core::grant::Grant {
 pub fn config() -> Config {
     Config {
         grant: grant(true),
-        command_timeout_s: 60,
         retry: Budget::default(),
         ..Config::default()
     }
@@ -227,11 +226,14 @@ impl Workers for Echo {
 }
 
 /// The one shell of a session that runs its commands on this machine, and
-/// where its line printed that.
+/// where it runs them.
 pub fn here() -> (Vec<Shell>, PathBuf) {
     let shell = Shell {
         name: "shell".into(),
         launcher: Argv::read("/bin/sh\n-c").unwrap(),
+        cwd: None,
+        input: InputMode::Arg,
+        env: BTreeMap::new(),
     };
 
     (vec![shell], "/".into())

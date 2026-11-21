@@ -7,6 +7,7 @@ pub mod separate;
 use crate::{
     cancel::{self, Flag},
     clock::Clock,
+    error::PathLabel,
 };
 use lh_core::conversation::{
     self, CAPTURE_FAILED, CLEANUP_FAILED, SPAWN_FAILED, Status, ToolResult,
@@ -17,14 +18,16 @@ use std::{
     collections::VecDeque,
     ffi::{OsStr, OsString},
     fs::File,
-    io::{Read, Write},
+    io::{Read, Seek, Write},
     os::{
         fd::{AsRawFd, OwnedFd},
         unix::{
+            fs::OpenOptionsExt,
             net::UnixStream,
             process::{CommandExt, ExitStatusExt},
         },
     },
+    path::Path,
     process::{Child, Command, ExitStatus, Stdio},
     sync::{Arc, Mutex, PoisonError},
     thread,
@@ -76,8 +79,10 @@ impl Eq for Variables {}
 
 #[cfg(test)]
 use lh_core::argv::Argv;
+use lh_core::argv::{INPUT, InputMode};
 
 use lh_core::tool::ShellCall;
+
 /// What `load` names, opened for a call to read.
 #[derive(Clone)]
 pub struct Input {
@@ -86,12 +91,13 @@ pub struct Input {
     pub bytes: u64,
     pub file: Arc<File>,
 }
-/// Runs `call` through its shell, in `/`, with only `variables`: the shell
-/// alone says where. Stdout and stderr go to `sink`, and
+/// Runs `call` through its shell, in the directory the call names, with
+/// `variables` and then the shell's own. Stdout and stderr go to `sink`, and
 /// about `keep` bytes from their start and end stay in memory. With
 /// `call.view`, stdout goes to `file` instead, up to `FILE_LIMIT`. Stdin is
-/// `stdin`, the input's own file, so a command that reads none of it, or
-/// stops early, is never waited on.
+/// `stdin`, the input's own file, or the command itself when the shell reads
+/// it there, so a command that reads none of it, or stops early, is never
+/// waited on.
 pub fn execute(
     (call, stdin): (&ShellCall, Option<&File>),
     variables: &[(OsString, OsString)],
@@ -125,14 +131,24 @@ fn shell_execute(
     flag: &Flag,
     clock: &Clock,
 ) -> Result<Run> {
+    let cmd = call.command.as_deref().expect("process command");
     let mut command = Command::new(&call.shell.program);
+    let input = match call.input {
+        InputMode::Arg => {
+            with_command(&mut command, &call.shell.args, cmd);
+            stdin.map(File::try_clone).transpose()?
+        }
+        InputMode::Stdin => {
+            command.args(&call.shell.args);
+            Some(command_file(cmd)?)
+        }
+    };
     command
-        .args(&call.shell.args)
-        .arg(call.command.as_deref().expect("process command"))
-        .current_dir("/")
+        .current_dir(call.cwd.as_deref().unwrap_or(Path::new("/")))
         .env_clear()
-        .envs(variables.iter().cloned());
-    let command = (command, stdin.map(File::try_clone).transpose()?);
+        .envs(variables.iter().cloned())
+        .envs(call.env.iter());
+    let command = (command, input);
     let timeout = Duration::from_secs(call.timeout.into());
     let mut run = supervise(command, streams, sink, (limit, keep), timeout, flag, clock)?;
     // The system's reason names no program, so a shell it could not start is
@@ -148,6 +164,44 @@ fn shell_execute(
         run.spawn_error = run.spawn_error.map(shell);
     }
     Ok(run)
+}
+
+/// The launcher's words, with `cmd` where a word is `{input}`, else as its
+/// last argument: a shell reads it either way.
+fn with_command(command: &mut Command, args: &[String], cmd: &str) {
+    if !args.iter().any(|arg| arg == INPUT) {
+        command.args(args).arg(cmd);
+
+        return;
+    }
+    let words = (args.iter()).map(|arg| match arg == INPUT {
+        true => cmd,
+        false => arg.as_str(),
+    });
+    command.args(words);
+}
+
+/// A file holding `cmd`, with no name left on disk and read from its start:
+/// a shell that reads its command on stdin, and one that ignores it or stops
+/// early, never waits on a pipe, however long the command is.
+fn command_file(cmd: &str) -> Result<File> {
+    let dir = std::env::temp_dir();
+    let name = format!("lh-stdin-{}", crate::file::random()?);
+    let path = dir.join(name);
+    let mut options = std::fs::OpenOptions::new();
+    let mut file = options
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|error| Error::from(error).path(&path))?;
+    // The name goes before a byte is written: nothing is left behind.
+    std::fs::remove_file(&path).map_err(|error| Error::from(error).path(&path))?;
+    file.write_all(cmd.as_bytes())?;
+    file.seek(std::io::SeekFrom::Start(0))?;
+
+    Ok(file)
 }
 
 /// Where a supervised command's output goes.
@@ -271,55 +325,36 @@ pub fn supervise(
     Ok(run)
 }
 /// The whole stdout of `command`: at most `limit` bytes, and exit 0 within
-/// `timeout`; else `failed`, with the exit code. Its stderr is discarded,
-/// unless `said`: then the last line it wrote there is the failure's
-/// reason. A command that may hold a secret is never `said`: a shell
-/// quotes the words it could not run.
+/// `timeout`; else `failed`, with the exit code. Its stderr is discarded: a
+/// command it reads for may hold a secret, and a shell quotes the words it
+/// could not run.
 pub fn output(
     mut command: Command,
     (limit, timeout): (usize, Duration),
-    (failed, said): (&'static str, bool),
+    failed: &'static str,
     flag: &Flag,
     clock: &Clock,
 ) -> Result<Vec<u8>> {
-    let (mut errors, mut dropped) = (Vec::new(), false);
-    let streams = if said {
-        Streams::Separate(&mut errors, STDERR_KEPT, &mut dropped)
-    } else {
-        command.stderr(Stdio::null());
-        Streams::Stdout
-    };
+    command.stderr(Stdio::null());
 
     let sink = &mut std::io::sink();
     let bounds = (limit, limit);
-    let run = supervise((command, None), streams, sink, bounds, timeout, flag, clock)?;
+    let run = supervise(
+        (command, None),
+        Streams::Stdout,
+        sink,
+        bounds,
+        timeout,
+        flag,
+        clock,
+    )?;
     cancel::check(flag)?;
 
     let done = run.status == Status::Exited && run.exit.is_some_and(|exit| exit.success());
-    let failure = match run.exit {
-        _ if done => return run.whole().ok_or(Error::new(failed)),
-        exit => exit_error(failed, exit),
-    };
-
-    Err(match last_line(&errors) {
-        Some(line) => failure.with(Fact::Reason(line)),
-        None => failure,
-    })
-}
-
-/// How much of a failed command's stderr is read for its last line.
-const STDERR_KEPT: usize = 4096;
-
-/// The last line of `bytes` that says anything, cut to what a report holds.
-fn last_line(bytes: &[u8]) -> Option<String> {
-    let text = String::from_utf8_lossy(bytes);
-    let line = text
-        .lines()
-        .rev()
-        .map(str::trim)
-        .find(|line| !line.is_empty())?;
-
-    Some(line.chars().take(240).collect())
+    match run.exit {
+        _ if done => run.whole().ok_or(Error::new(failed)),
+        exit => Err(exit_error(failed, exit)),
+    }
 }
 /// `failed`, with the exit code when there is one.
 pub(crate) fn exit_error(failed: &'static str, exit: Option<ExitStatus>) -> Error {

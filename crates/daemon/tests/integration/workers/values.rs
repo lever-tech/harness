@@ -19,10 +19,14 @@ fn start(session: &mut Session, command: &str) {
                 name: "shell".into(),
                 command: Some(command.into()),
                 shell: Argv::read("/bin/sh\n-c").unwrap(),
+                cwd: None,
+                input: lh_core::argv::InputMode::Arg,
+                env: std::collections::BTreeMap::new(),
                 timeout: 1,
                 view: false,
                 load: None,
                 store: None,
+                output_bytes: 32768,
             }),
             ordinal: 7,
             loads: vec![],
@@ -212,4 +216,68 @@ fn stdout_limit_stops_the_command_and_marks_both_values_partial() {
     assert!(value.partial);
     assert!(result.parts[0].value.partial);
     assert_eq!(bytes(&session, &result.parts[0].value), b"warning");
+}
+
+#[test]
+fn a_shells_output_bytes_bound_what_the_model_reads() {
+    let wide = json!([{"index":0,"id":"wide","type":"function","function":{
+        "name":"shell",
+        "arguments":json!({"command":"head -c 5000 /dev/zero | tr '\\0' x"}).to_string(),
+    }}]);
+    let peer = Peer::start(vec![response(&chat(Some(wide))), response(&chat(None))]);
+    let mut session = Session::configured(
+        &peer.url,
+        "chat_completions",
+        json!({"shells": {"shell": {"command": ["/bin/sh", "-c"], "cwd": "$target", "target": "$PWD", "output_bytes": 1024}}}),
+    );
+    session.prompt();
+    let records = session.finish();
+    let message = tool_message(&records);
+    let text = message.content.as_deref().unwrap();
+    assert!(text.contains("omitted"), "{text}");
+    assert!(text.len() < 2048, "{}", text.len());
+    // What the model reads is cut; what is kept is whole.
+    let value = message.result.as_ref().unwrap().value.as_ref().unwrap();
+    assert_eq!(bytes(&session, value).len(), 5000);
+    peer.finish();
+}
+
+#[test]
+fn a_shells_timeout_s_is_the_deadline_of_a_call_that_names_none() {
+    let elsewhere = tempdir();
+    let marker = elsewhere.path().join("ready");
+    // A shell that says it started, then outlasts any deadline a test waits for.
+    let slow = format!("printf ready > '{}'; exec sleep 100", marker.display());
+    let ask = json!([{"index":0,"id":"slow","type":"function","function":{
+        "name":"shell",
+        "arguments":json!({"command": slow}).to_string(),
+    }}]);
+    let peer = Peer::start(vec![response(&chat(Some(ask))), response(&chat(None))]);
+    let limits = json!({"shells": {"shell": {"command": ["/bin/sh", "-c"], "cwd": "$target", "target": "$PWD", "timeout_s": 30}}});
+    let mut session = Session::configured(&peer.url, "chat_completions", limits);
+    session.prompt();
+    // The clock only moves once the call runs: a deadline before it would race a shell not started.
+    session.pump_while(|| marker.exists());
+    session.clock.advance(Duration::from_secs(31));
+    let records = session.finish();
+    let message = tool_message(&records);
+    let result = message.result.as_ref().unwrap();
+    assert_eq!(result.status, Status::Timeout);
+    // 31 seconds of the test clock passed, so a 30 second deadline ended it, not the 60 second default.
+    assert!(
+        result.elapsed_ms.unwrap() >= 30_000,
+        "{:?}",
+        result.elapsed_ms
+    );
+    peer.finish();
+}
+
+/// The one tool message the turn's reply produced.
+fn tool_message(records: &[Record]) -> lh_core::conversation::Message {
+    let found = |record: &Record| match record {
+        Record::Message { message, .. } if message.role == Role::Tool => Some(message.clone()),
+        _ => None,
+    };
+
+    *(records.iter()).find_map(found).expect("a shell ran")
 }

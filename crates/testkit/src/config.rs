@@ -1,3 +1,20 @@
+/// A fixture's `shells` as the list a profile writes: a map is one shell
+/// per name, its record named by the key, and a list is already the
+/// profile's own form.
+fn shells_of(value: Value) -> Value {
+    let Value::Object(named) = value else {
+        return value;
+    };
+    let listed = named.into_iter().map(|(name, shell)| match shell {
+        // A shell is a record of its own, and a profile names it beside.
+        Value::Object(shell) => json!({"shell": shell, "name": name}),
+        // A reference names itself, as `shells/NAME` does.
+        shell => json!({"shell": shell}),
+    });
+
+    Value::Array(listed.collect())
+}
+
 /// Translate the test fixtures' flat settings into closed profile/model/provider records.
 /// This is test-only notation, not a second production configuration format.
 pub fn config(value: Value) -> Value {
@@ -58,10 +75,15 @@ pub fn config(value: Value) -> Value {
         map.insert("model".into(), Value::Object(model));
         map.remove("hidden");
 
-        // A fixture's `shell` is the line of the one shell of that name.
-        if let Some(line) = map.remove("shell") {
-            let one = json!({"shell": line});
-            map.entry("shells").or_insert(one);
+        // A fixture's `shell` is the record of the one shell a profile that
+        // names none has, and its `shells` is the same, one name each.
+        if let Some(one) = map.remove("shell") {
+            let one = json!({"shell": one, "name": SHELL});
+
+            map.entry("shells").or_insert(json!([one]));
+        }
+        if let Some(shells) = map.remove("shells") {
+            map.insert("shells".into(), shells_of(shells));
         }
         if let Some(entries) = map.get_mut("mcp").and_then(Value::as_array_mut) {
             for entry in entries.iter_mut() {

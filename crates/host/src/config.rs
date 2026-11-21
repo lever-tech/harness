@@ -2,13 +2,13 @@
 //! its fields name, and the host's variables.
 //! What the text says is `lh-config`'s; this module reads the files, names
 //! them in its errors. It never writes one: the file is the person's.
-use crate::clock::Clock;
 use crate::{
     error::PathLabel,
     executor::Variables,
     file::{self, absolute, read},
 };
 use lh_config::{
+    layer::ShellSpec,
     prompts::{self, AGENT, INSTRUCTIONS, MCP, Prompts},
     settings::{self, LIMIT, Profile},
     tree::{Source, Tree},
@@ -135,59 +135,261 @@ impl Config {
     }
 }
 
-/// What the commands of the profile's shell `name` run through: what its
-/// line prints, one word per line, run in `directory` with the
-/// configuration's variables and with `words` as its arguments. A failure,
-/// or words a session cannot keep, names the shell; a line that failed
-/// gives the last line of its stderr as the reason.
-pub fn launcher(
+/// Where a shell runs: where lh itself runs, as the profile writes it.
+const PWD: &str = "$PWD";
+/// The directory of a shell that runs where its target does.
+const TARGET: &str = "$target";
+/// A target naming the directory the shell ran in before.
+const PREVIOUS: &str = "-";
+
+/// The shell `spec` of the profile, resolved against this host: what its
+/// commands run through, where and how, without running anything. `target`
+/// names where the shell runs, over the record's for this session alone;
+/// `base_dir` is what `$PWD` and a relative directory are read from, and
+/// `previous_cwd` the directory a target `-` goes back to.
+pub fn resolve_shell(
     cfg: &Config,
-    name: &str,
-    words: &[String],
-    directory: &Path,
-    clock: &Clock,
-) -> Result<Argv> {
-    let located = |error: Error| {
-        (error.with(lh_core::error::Fact::Detail("profile", cfg.name.clone())))
-            .with(lh_core::error::Fact::Detail("shell", name.to_owned()))
-            .field("shells")
-            .path(&cfg.path)
-    };
-    let line = (cfg.profile.shells.iter()).find(|(shell, _)| shell == name);
-    let (_, line) = line.ok_or_else(|| located(Error::new("UnknownShell")))?;
-
-    let timeout = std::time::Duration::from_secs(cfg.profile.command_timeout_s.0.into());
-    let flag = crate::cancel::Flag::new(false);
-    let bytes = crate::auth::printed(
-        (line, words),
-        directory,
-        &cfg.variables,
-        (2 * lh_core::argv::LAUNCHER_LIMIT, timeout),
-        ("ShellFailed", true),
-        (&flag, clock),
-    )
-    .map_err(located)?;
-    let text = String::from_utf8(bytes).map_err(|_| located(Error::new("ShellFailed")))?;
-
-    Argv::read(&text).map_err(located)
+    spec: &ShellSpec,
+    target: Option<&str>,
+    base_dir: &Path,
+    previous_cwd: Option<&Path>,
+) -> Result<Shell> {
+    resolved(cfg, spec, target, base_dir, previous_cwd)
+        .map_err(|error| shell_error(cfg, &spec.name, error))
 }
 
-/// The shells of a session of the profile, in the profile's order: each
-/// runs through what `kept` has under its name, else what its line prints
-/// in `directory`. So a line is run once for a session, and again only
-/// when a person asks.
-pub fn shells(cfg: &Config, kept: &[Shell], directory: &Path, clock: &Clock) -> Result<Vec<Shell>> {
-    let shell = |(name, _): &(String, String)| {
-        let launcher = match kept.iter().find(|shell| shell.name == *name) {
-            Some(kept) => kept.launcher.clone(),
-            None => launcher(cfg, name, &[], directory, clock)?,
-        };
-        let name = name.clone();
+/// The shell's record resolved: each failure names the profile and the shell.
+fn resolved(
+    cfg: &Config,
+    spec: &ShellSpec,
+    target: Option<&str>,
+    base_dir: &Path,
+    previous_cwd: Option<&Path>,
+) -> Result<Shell> {
+    let target = target_of(target.or(spec.target.as_deref()), base_dir)?;
+    let cwd = match spec.cwd.as_deref() {
+        None => None,
+        Some(TARGET) => Some(target_directory(
+            cfg,
+            target.as_deref(),
+            previous_cwd,
+            base_dir,
+        )?),
+        Some(directory) => Some(directory_of(cfg, Path::new(directory), base_dir)?),
+    };
+    // A shell that runs where its target does runs the command where that
+    // directory turned out to be: the canonical path, not the text it began as.
+    let launcher_target = match spec.cwd.as_deref() {
+        Some(TARGET) => Some(directory_text(cwd.as_deref())?),
+        _ => target.as_deref(),
+    };
+    let launcher = launcher_of(&spec.command, launcher_target)?;
 
-        Ok(Shell { name, launcher })
+    Ok(Shell {
+        name: spec.name.clone(),
+        launcher,
+        cwd,
+        input: spec.input,
+        env: spec.env.clone(),
+    })
+}
+
+/// The shell `name` of the profile, resolved: `target` overrides the record's
+/// for this session alone, and the directory the session's shell already runs
+/// in is what `$PWD` and its relative directories are read from, `launch_dir`
+/// until it has one. `previous_cwd` is the directory a target `-` goes back
+/// to.
+pub fn shell_for(
+    cfg: &Config,
+    name: &str,
+    target: Option<&str>,
+    current_cwd: Option<&Path>,
+    previous_cwd: Option<&Path>,
+    launch_dir: &Path,
+) -> Result<Shell> {
+    let named = |spec: &&ShellSpec| spec.name == name;
+    let spec = (cfg.profile.shells.iter())
+        .find(named)
+        .ok_or_else(|| shell_error(cfg, name, Error::new("UnknownShell")))?;
+    let base_dir = current_cwd.unwrap_or(launch_dir);
+
+    resolve_shell(cfg, spec, target, base_dir, previous_cwd)
+}
+
+/// The shells of a session of the profile, in the profile's order: a shell an
+/// override names runs where the override says, one the session already has
+/// keeps what it had, and a new one runs where its record says, in
+/// `directory`. An override names a shell by the name of its tool, and the
+/// one that names none is the first shell's.
+pub fn shells(
+    cfg: &Config,
+    kept: &[Shell],
+    overrides: &[(Option<String>, String)],
+    directory: &Path,
+) -> Result<Vec<Shell>> {
+    for (name, _) in overrides {
+        known(cfg, name.as_deref())?;
+    }
+
+    let mut found = Vec::new();
+    for (index, spec) in (cfg.profile.shells.iter()).enumerate() {
+        let given = override_for(overrides, index, &spec.name);
+        let shell = match (given, kept_of(kept, &spec.name)) {
+            (Some(target), _) => resolve_shell(cfg, spec, Some(target), directory, None)?,
+            (None, Some(shell)) => shell.clone(),
+            (None, None) => resolve_shell(cfg, spec, None, directory, None)?,
+        };
+        found.push(shell);
+    }
+    Ok(found)
+}
+
+/// That an override names a shell the profile has: by its name, or with no
+/// name the first shell's, which a profile with no shell does not have.
+fn known(cfg: &Config, name: Option<&str>) -> Result<()> {
+    let unknown = |shell: &str| shell_error(cfg, shell, Error::new("UnknownShell"));
+    let Some(name) = name else {
+        return match cfg.profile.shells.is_empty() {
+            true => Err(unknown(lh_core::argv::SHELL_NAME)),
+            false => Ok(()),
+        };
+    };
+    let known = |spec: &ShellSpec| spec.name == name;
+
+    match (cfg.profile.shells.iter()).any(known) {
+        true => Ok(()),
+        false => Err(unknown(name)),
+    }
+}
+
+/// What the last override of the shell at `index` says, for the shell named
+/// `name`, or the one with no name for the first shell.
+fn override_for<'a>(
+    overrides: &'a [(Option<String>, String)],
+    index: usize,
+    name: &str,
+) -> Option<&'a str> {
+    let names = |(given, _): &&(Option<String>, String)| match given {
+        Some(given) => given == name,
+        None => index == 0,
+    };
+    let last = (overrides.iter()).rev().find(names)?;
+
+    Some(last.1.as_str())
+}
+
+/// What the session keeps of the shell `name`, when it has one.
+fn kept_of<'a>(kept: &'a [Shell], name: &str) -> Option<&'a Shell> {
+    (kept.iter()).find(|shell| shell.name == name)
+}
+
+/// The target the shell runs on: the override's, else its record's, with
+/// `$PWD` read as where lh itself runs.
+fn target_of(target: Option<&str>, base_dir: &Path) -> Result<Option<String>> {
+    let Some(target) = target else {
+        return Ok(None);
+    };
+    if target != PWD {
+        return Ok(Some(target.to_owned()));
+    }
+    let here = (base_dir.to_str()).ok_or(Error::new("InvalidTarget"))?;
+
+    Ok(Some(here.to_owned()))
+}
+
+/// The directory of a shell whose `cwd` is `$target`: where its target runs,
+/// or with `-` the directory the shell ran in before.
+fn target_directory(
+    cfg: &Config,
+    target: Option<&str>,
+    previous_cwd: Option<&Path>,
+    base_dir: &Path,
+) -> Result<PathBuf> {
+    let target = target.ok_or(Error::new("MissingTarget"))?;
+    let path = match target {
+        PREVIOUS => previous_cwd.ok_or(Error::new("MissingPrevious"))?,
+        _ => Path::new(target),
     };
 
-    cfg.profile.shells.iter().map(shell).collect()
+    directory_of(cfg, path, base_dir)
+}
+
+/// The directory `path` names: a leading `~` is the host's home, a relative
+/// path is read from `base_dir`, and what it leads to must be a directory.
+fn directory_of(cfg: &Config, path: &Path, base_dir: &Path) -> Result<PathBuf> {
+    let path = home(cfg, path)?;
+    let path = match path.is_absolute() {
+        true => path,
+        false => base_dir.join(path),
+    };
+    let real = std::fs::canonicalize(&path).map_err(|error| Error::from(error).path(&path))?;
+    if !real.is_dir() {
+        let not_a_directory = std::io::Error::from_raw_os_error(libc::ENOTDIR);
+
+        return Err(Error::from(not_a_directory).path(&real));
+    }
+    Ok(real)
+}
+
+/// `path` with a leading `~` or `~/` read as the home directory the
+/// configuration's variables name.
+fn home(cfg: &Config, path: &Path) -> Result<PathBuf> {
+    let Some(text) = path.to_str() else {
+        return Ok(path.to_owned());
+    };
+    let Some(rest) = text.strip_prefix('~') else {
+        return Ok(path.to_owned());
+    };
+    // Only `~` and `~/…` are the home directory: `~user` is another one.
+    if !rest.is_empty() && !rest.starts_with('/') {
+        return Ok(path.to_owned());
+    }
+    let rest = rest.strip_prefix('/').unwrap_or(rest);
+    let named = (cfg.variables.iter()).find(|(name, _)| name == "HOME");
+    let home = named
+        .map(|(_, value)| PathBuf::from(value))
+        .ok_or(Error::new("MissingHome"))?;
+
+    Ok(match rest.is_empty() {
+        true => home,
+        false => home.join(rest),
+    })
+}
+
+/// A directory as a launcher's word, which a shell that runs in one has.
+fn directory_text(cwd: Option<&Path>) -> Result<&str> {
+    let cwd = cwd.ok_or(Error::new("MissingTarget"))?;
+
+    (cwd.to_str()).ok_or(Error::new("InvalidTarget"))
+}
+
+/// What the shell's commands run through: the record's argv, with a
+/// whole-word `$target` read as where the shell runs.
+fn launcher_of(command: &Argv, target: Option<&str>) -> Result<Argv> {
+    let substitute = |word: &str| -> Result<String> {
+        if word != TARGET {
+            return Ok(word.to_owned());
+        }
+
+        target.map(str::to_owned).ok_or(Error::new("MissingTarget"))
+    };
+    let program = (command.program.to_str()).ok_or(Error::new("InvalidArgv"))?;
+    let mut words = vec![substitute(program)?];
+    for arg in &command.args {
+        words.push(substitute(arg)?);
+    }
+    let launcher = Argv::try_from(words)?;
+    launcher.shell()?;
+
+    Ok(launcher)
+}
+
+/// `error` naming the profile and the shell it is about, and the field.
+fn shell_error(cfg: &Config, name: &str, error: Error) -> Error {
+    (error.with(lh_core::error::Fact::Detail("profile", cfg.name.clone())))
+        .with(lh_core::error::Fact::Detail("shell", name.to_owned()))
+        .field("shells")
+        .path(&cfg.path)
 }
 
 /// A located error already names its writing file, not necessarily the root.
@@ -229,16 +431,24 @@ fn read_prompts(file: &Profile) -> Result<Prompts> {
         None => Ok(built.to_owned()),
     };
     let tools = &file.tool_descriptions;
-    let described = |path: &PathBuf| prompt(std::slice::from_ref(path), "tool_descriptions");
+    let described = |path: &PathBuf| prompt(std::slice::from_ref(path), "shells");
     let tool = |path: &Option<PathBuf>, built: &str| match path {
-        Some(path) => described(path),
+        Some(path) => prompt(std::slice::from_ref(path), "tool_descriptions"),
         None => Ok(built.to_owned()),
     };
-    let shell = |(name, path): (&String, &PathBuf)| Ok((name.clone(), described(path)?));
+    // A shell describes itself by its record's `description`; the others
+    // read as the shell prompt the version brings.
+    let mut shells = BTreeMap::new();
+    for spec in &file.shells {
+        let Some(path) = &spec.description else {
+            continue;
+        };
+        shells.insert(spec.name.clone(), described(path)?);
+    }
     let prompts = Prompts {
         instructions: joined(&file.rules, "rules", INSTRUCTIONS)?,
         compact: joined(&file.compact, "compact", COMPACT)?,
-        shells: tools.shells.iter().map(shell).collect::<Result<_>>()?,
+        shells,
         mcp: tool(&tools.mcp, MCP)?,
         agent: tool(&tools.agent, AGENT)?,
         mounts: mounted(&file.mounts)?,

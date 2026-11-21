@@ -10,7 +10,7 @@ use lh_core::error::{Error, Result};
 use rustls::{ClientConfig, ClientConnection, StreamOwned, pki_types::ServerName};
 use std::{
     io::{self, ErrorKind, Read, Write},
-    net::{TcpStream, ToSocketAddrs},
+    net::{SocketAddr, TcpStream, ToSocketAddrs},
     os::fd::AsRawFd,
     sync::{
         Arc,
@@ -22,9 +22,10 @@ use std::{
 };
 
 const TICK: Duration = Duration::from_millis(20);
-/// The longest one connect waits, lookup included, whatever the idle
-/// timeout: an unreachable host fails in seconds, not minutes.
-const CONNECT: Duration = Duration::from_secs(15);
+/// The longest one open waits, lookup, connect and TLS handshake included,
+/// whatever the idle timeout: an unreachable or stalling peer fails in
+/// seconds, not minutes.
+pub(super) const CONNECT: Duration = Duration::from_secs(15);
 /// Lookup and connect threads alive at once. A lookup cannot be cancelled,
 /// so a thread outlives a request that gave up on it; past this many, a
 /// connect is refused instead of adding another.
@@ -202,16 +203,82 @@ pub(super) struct Stream<'a> {
     limits: Limits<'a>,
 }
 
+/// Runs one blocking connect or lookup step on a bounded helper thread, so
+/// neither a slow lookup nor a silent peer holds up cancellation. A thread
+/// left behind drops its result once the OS call returns.
+fn bounded<T: Send + 'static>(
+    name: &str,
+    limits: Limits<'_>,
+    end: Instant,
+    step: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    limits.check()?;
+    let (sender, receiver) = mpsc::sync_channel(1);
+    let counted = Counted::take(&CONNECTING)?;
+    thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            let _counted = counted;
+            let _ = sender.send(step());
+        })
+        .map_err(|_| Error::new("TransportSetup"))?;
+    loop {
+        limits.check()?;
+        let remaining = end.saturating_duration_since(limits.clock.now());
+        if remaining.is_zero() {
+            return Err(Error::new("RequestTimeout"));
+        }
+        match receiver.recv_timeout(TICK.min(remaining)) {
+            Ok(result) => {
+                limits.check()?;
+                if limits.clock.now() >= end {
+                    return Err(Error::new("RequestTimeout"));
+                }
+                return result;
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return Err(Error::new("TransportFailed")),
+        }
+    }
+}
+
+/// Resolves `host:port` on a bounded helper thread, within `end`.
+pub(super) fn resolve(
+    host: &str,
+    port: u16,
+    flags: (&Flag, Option<&Flag>),
+    clock: &Clock,
+    end: Instant,
+    deadline: Option<Instant>,
+) -> Result<Vec<SocketAddr>> {
+    let limits = Limits {
+        flags,
+        clock,
+        deadline,
+    };
+    let address = (host.to_owned(), port);
+    bounded("lookup", limits, end, move || {
+        (address.0.as_str(), address.1)
+            .to_socket_addrs()
+            .map(Iterator::collect)
+            .map_err(|error| {
+                let mut failed = Error::new("LookupFailed");
+                if let Some(code) = error.raw_os_error() {
+                    failed = failed.with(lh_core::error::Fact::Os(code));
+                }
+                failed
+            })
+    })
+}
+
 impl<'a> Stream<'a> {
-    /// Resolves and connects on a helper thread, so neither a slow lookup nor
-    /// a silent peer holds up cancellation. A thread left behind drops its
-    /// socket once its lookup returns and its connects reach the deadline.
-    pub(super) fn connect(
-        host: &str,
-        port: u16,
+    /// Connects one resolved `address` on a helper thread, within `end`.
+    pub(super) fn connect_address(
+        address: SocketAddr,
         flags: (&'a Flag, Option<&'a Flag>),
         idle: Duration,
         clock: &'a Clock,
+        end: Instant,
         deadline: Option<Instant>,
     ) -> Result<Self> {
         let limits = Limits {
@@ -219,38 +286,33 @@ impl<'a> Stream<'a> {
             clock,
             deadline,
         };
-        limits.check()?;
-        let bound = clock.now() + CONNECT;
-        let connect_end = deadline.map_or(bound, |end| end.min(bound));
-        let (sender, receiver) = mpsc::sync_channel(1);
-        let address = (host.to_owned(), port);
         let timer = clock.clone();
-        let counted = Counted::take(&CONNECTING)?;
-        thread::Builder::new()
-            .name("connect".into())
-            .spawn(move || {
-                let _counted = counted;
-                sender.send(open(address, connect_end, &timer))
-            })
-            .map_err(|_| Error::new("TransportSetup"))?;
-        let socket = loop {
-            limits.check()?;
-            let remaining = connect_end.saturating_duration_since(clock.now());
-            if remaining.is_zero() {
+        let socket = bounded("connect", limits, end, move || {
+            let left = end.saturating_duration_since(timer.now());
+            if left.is_zero() {
                 return Err(Error::new("RequestTimeout"));
             }
-            match receiver.recv_timeout(TICK.min(remaining)) {
-                Ok(result) => {
-                    limits.check()?;
-                    if clock.now() >= connect_end {
+            match TcpStream::connect_timeout(&address, left) {
+                Ok(socket) => {
+                    if timer.now() >= end {
                         return Err(Error::new("RequestTimeout"));
                     }
-                    break result?;
+                    Ok(socket)
                 }
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return Err(Error::new("TransportFailed")),
+                Err(error) => {
+                    let cause = error.raw_os_error();
+                    if matches!(cause, Some(libc::EMFILE | libc::ENFILE | libc::ENOMEM)) {
+                        return Err(Error::new("ResourceExhausted")
+                            .with(lh_core::error::Fact::Os(cause.unwrap())));
+                    }
+                    let failed = Error::new("ConnectFailed");
+                    Err(match cause {
+                        Some(code) => failed.with(lh_core::error::Fact::Os(code)),
+                        None => failed,
+                    })
+                }
             }
-        };
+        })?;
         let failed = |_| Error::new("TransportFailed");
         socket.set_nodelay(true).map_err(failed)?;
         probe(&socket).map_err(failed)?;
@@ -262,6 +324,69 @@ impl<'a> Stream<'a> {
             idle,
             limits,
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn connect(
+        host: &str,
+        port: u16,
+        flags: (&'a Flag, Option<&'a Flag>),
+        idle: Duration,
+        clock: &'a Clock,
+        deadline: Option<Instant>,
+    ) -> Result<Self> {
+        let bound = clock.now() + CONNECT;
+        let end = deadline.map_or(bound, |end| end.min(bound));
+        let addresses = resolve(host, port, flags, clock, end, deadline)?;
+        let mut last = None;
+        for (index, address) in addresses.iter().enumerate() {
+            let left = end.saturating_duration_since(clock.now());
+            if left.is_zero() {
+                return Err(Error::new("RequestTimeout"));
+            }
+            let share = (left / (addresses.len() - index) as u32).max(Duration::from_nanos(1));
+            match Self::connect_address(*address, flags, idle, clock, clock.now() + share, deadline)
+            {
+                Ok(stream) => return Ok(stream),
+                Err(error)
+                    if matches!(
+                        error.name(),
+                        Error::CANCELLED | "ResourceExhausted" | "ConnectLimit" | "TransportSetup"
+                    ) =>
+                {
+                    return Err(error);
+                }
+                Err(error) => last = Some(error),
+            }
+        }
+        Err(last.unwrap_or_else(|| Error::new("ConnectFailed")))
+    }
+
+    /// Replaces this stream's absolute deadline and restores socket ticks.
+    pub(super) fn set_deadline(&mut self, deadline: Option<Instant>) -> Result<()> {
+        self.limits.deadline = deadline;
+        let tick = self.limits.wait(TICK)?;
+        let failed = |_| Error::new("TransportFailed");
+        match &mut self.inner {
+            Inner::Plain(s) => {
+                s.limits.deadline = deadline;
+                s.socket.set_read_timeout(Some(tick)).map_err(failed)?;
+                s.socket.set_write_timeout(Some(tick)).map_err(failed)?;
+            }
+            Inner::Tls(tls) => {
+                tls.sock.limits.deadline = deadline;
+                tls.sock
+                    .socket
+                    .set_read_timeout(Some(tick))
+                    .map_err(failed)?;
+                tls.sock
+                    .socket
+                    .set_write_timeout(Some(tick))
+                    .map_err(failed)?;
+            }
+            Inner::Parked => return Err(Error::new("TransportFailed")),
+        }
+        Ok(())
     }
     /// A parked connection, under this request's flag, clock and deadline.
     pub(super) fn resume(
@@ -416,48 +541,6 @@ fn failure(error: &io::Error) -> Error {
         Some(rustls::Error::InvalidCertificate(_)) => Error::new("UntrustedCertificate"),
         _ => Error::new("TransportFailed"),
     }
-}
-fn open((host, port): (String, u16), deadline: Instant, clock: &Clock) -> Result<TcpStream> {
-    let addresses: Vec<_> = (host.as_str(), port)
-        .to_socket_addrs()
-        .map_err(|error| {
-            let mut failed = Error::new("LookupFailed");
-            if let Some(code) = error.raw_os_error() {
-                failed = failed.with(lh_core::error::Fact::Os(code));
-            }
-            failed
-        })?
-        .collect();
-    // Each address gets an equal share of the time left, so one that drops
-    // packets (often IPv6) cannot use it all before the next is tried.
-    let mut cause = None;
-    for (index, address) in addresses.iter().enumerate() {
-        let left = deadline.saturating_duration_since(clock.now());
-        if left.is_zero() {
-            return Err(Error::new("RequestTimeout"));
-        }
-        let share = left / (addresses.len() - index) as u32;
-        match TcpStream::connect_timeout(address, share) {
-            Ok(socket) => {
-                if clock.now() >= deadline {
-                    return Err(Error::new("RequestTimeout"));
-                }
-                return Ok(socket);
-            }
-            Err(error) => {
-                cause = error.raw_os_error();
-                if matches!(cause, Some(libc::EMFILE | libc::ENFILE | libc::ENOMEM)) {
-                    return Err(Error::new("ResourceExhausted")
-                        .with(lh_core::error::Fact::Os(cause.unwrap())));
-                }
-            }
-        }
-    }
-    let error = Error::new("ConnectFailed");
-    Err(match cause {
-        Some(code) => error.with(lh_core::error::Fact::Os(code)),
-        None => error,
-    })
 }
 
 #[cfg(test)]

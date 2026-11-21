@@ -56,6 +56,7 @@ fn stop_reaches_grandchildren() {
         directory: None,
         id: Some(other.clone()),
         profile: "default".into(),
+        shells: Vec::new(),
         reply: reply.into(),
     });
     assert_eq!(made.try_recv().unwrap().unwrap(), other);

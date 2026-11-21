@@ -1,10 +1,10 @@
 //! Consumer-facing resolved settings; no inheritance, merging, or host I/O.
 use crate::{
-    layer::{McpEntry, McpServer, ServerName, ToolDescriptions},
+    layer::{McpEntry, McpServer, ServerName, ShellSpec, ToolDescriptions},
     prompts::Prompts,
     tree::Tree,
 };
-use lh_core::{conversation::Message, record::Frame};
+use lh_core::{argv::InputMode, conversation::Message, record::Frame};
 use lh_core::{
     error::{Error, Fact, Result},
     json::{self, Int},
@@ -26,6 +26,9 @@ pub const LIMIT: usize = 1024 * 1024;
 /// The longest silence allowed while waiting for a response or its next
 /// chunk, in seconds.
 pub const IDLE_TIMEOUT_S: u32 = 120;
+/// The `mcp` tool's call limit when neither the call nor the server names
+/// one, in seconds.
+pub const MCP_TIMEOUT_S: u32 = 60;
 /// The selected profile, including its resolved model, provider and host paths.
 #[derive(Clone)]
 pub struct Profile {
@@ -43,15 +46,13 @@ pub struct Profile {
     pub context_tokens: Option<Int<1, 1_000_000_000>>,
     pub compact_threshold: Option<Int<1, 1_000_000_000>>,
     pub compaction: lh_core::compaction::Policy,
-    pub command_output_bytes: Int<1024, 1_048_576>,
     pub media: Vec<Kind>,
     pub mcp: Vec<McpEntry>,
     pub agents: Vec<String>,
     pub max_running_agents: Int<1, 1024>,
     pub extra_body: Option<Map<String, Value>>,
-    /// The shells in the order written: each one's name, and the line that
-    /// prints what its commands run through. Never empty.
-    pub shells: Vec<(String, String)>,
+    /// The shells in the order written, each a tool of its name.
+    pub shells: Vec<ShellSpec>,
     /// Each prompt's files; unset, the built-in prompt.
     pub rules: Option<Vec<PathBuf>>,
     pub compact: Option<Vec<PathBuf>>,
@@ -67,8 +68,10 @@ pub struct Profile {
     pub ca_file: Option<PathBuf>,
     pub allow_http: bool,
     pub proxy_env: bool,
-    pub command_timeout_s: Int<1, { lh_core::conversation::TIMEOUT_LIMIT }>,
     pub retry_budget_s: u32,
+    /// `hidden: true`: left out of the listing, while its name and an
+    /// `agents` entry still reach it.
+    pub hidden: bool,
 }
 
 /// CA and proxy settings for authentication, before a model is usable.
@@ -218,9 +221,13 @@ impl Config {
         crate::read::parse(path, tree, profile, prompts)
     }
 
-    /// Listed profile short names, in written order.
+    /// Listed profile short names, in written order: those that do not say
+    /// `hidden: true`.
     pub fn names(tree: &Tree) -> Result<Vec<String>> {
-        Ok(tree.profiles()?.into_iter().map(|(name, _)| name).collect())
+        Ok(crate::read::listed(tree)?
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect())
     }
 
     /// The listed names as a person is offered them: the profile taken
@@ -308,30 +315,43 @@ pub fn frame(cfg: &Config, messages: &[Message]) -> Frame {
 /// conversation into a view. Edits reset those facts in the sole History.
 pub(crate) fn frame_with_tools(cfg: &Config, used_mcp: bool, used_agent: bool) -> Frame {
     let profile = &cfg.profile;
-    let timeout = cfg.profile.command_timeout_s.0;
     // What `load` reads is said once, by the first shell.
     let mut mounted = cfg.prompts.mounts.as_str();
     let mut tools = Vec::new();
 
-    for (name, _) in &profile.shells {
-        let text = cfg.prompts.shells.get(name);
+    for shell in &profile.shells {
+        let text = cfg.prompts.shells.get(&shell.name);
         let text = text.map_or(crate::prompts::SHELL, String::as_str);
-        let shell = lh_core::conversation::shell_schema;
+        let schema = lh_core::conversation::shell_schema;
+        let mut tool = schema(
+            &shell.name,
+            text,
+            shell.timeout_s.0,
+            &profile.media,
+            mounted,
+        );
 
-        tools.push(shell(name, text, timeout, &profile.media, mounted));
+        // A shell that reads its command from stdin has no `load`: its
+        // stdin is the command itself.
+        if shell.input == InputMode::Stdin
+            && let Some(properties) = tool["parameters"]["properties"].as_object_mut()
+        {
+            properties.remove("load");
+        }
+        tools.push(tool);
         mounted = "";
     }
 
     if !profile.mcp.is_empty() || used_mcp {
         let mcp = lh_core::conversation::mcp_schema;
 
-        tools.push(mcp(&cfg.prompts.mcp, timeout));
+        tools.push(mcp(&cfg.prompts.mcp, MCP_TIMEOUT_S));
     }
     if !profile.agents.is_empty() || used_agent {
         tools.push(lh_core::conversation::agent_schema(
             &cfg.prompts.agent,
             profile.max_running_agents.0,
-            profile.shells.first().map(|(name, _)| name.as_str()),
+            profile.shells.first().map(|shell| shell.name.as_str()),
         ));
     }
     Frame {

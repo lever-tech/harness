@@ -51,7 +51,7 @@ impl Fixture {
             &path,
             config(
                 json!({"endpoint":"http://127.0.0.1:1","model":"m","mcp":offered,
-            "mcp_servers":{"fake":{"command":command}},"command_output_bytes":1024}),
+            "mcp_servers":{"fake":{"command":command}}}),
             ),
         );
         let mut config = Config::load(&path, None).unwrap();
@@ -247,16 +247,15 @@ fn frozen_load_store_and_capture_limits() {
             .unwrap_err()
             .contains("must hold the arguments as one JSON object")
     );
-    let long = "x".repeat(4096);
+    // Text past what the model reads is cut, and the whole stays stored.
+    let long = "x".repeat(40_000);
     let message = fixture.run(json!({"tool":"echo","arguments":{"text":long}}));
+    let content = message.content.as_deref().unwrap();
     assert!(
-        message
-            .content
-            .as_deref()
-            .unwrap()
-            .contains("omitted; \"2\" holds the whole output: read parts as stdin")
+        content.contains("omitted; \"2\" holds the whole output: read parts as stdin"),
+        "{content}"
     );
-    assert!(message.content.as_deref().unwrap().len() < 2048);
+    assert!(content.len() < long.len(), "{}", content.len());
     assert!(
         fs::metadata(
             lh_host::objects::Objects::open(fixture.root.path())
@@ -265,7 +264,7 @@ fn frozen_load_store_and_capture_limits() {
         )
         .unwrap()
         .len()
-            > 4096
+            > 40_000
     );
 }
 

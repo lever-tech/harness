@@ -12,8 +12,8 @@ use std::collections::BTreeMap;
 
 /// `None` leaves a field alone; `Some(None)` clears a nullable field.
 /// Profiles and whole frames are resolved by the host, never loaded here.
-/// So are the shells: `shell` names one and the words its profile's line
-/// is to be run with, and `shells` is all of them once the host ran it.
+/// So are the shells: `shell` names one and the words it is to run with, and
+/// `shells` is all of them once the host resolved them.
 /// A `switch` turns off, or on again, one thing the grant holds.
 #[derive(Clone, Default)]
 pub struct SettingsChange {

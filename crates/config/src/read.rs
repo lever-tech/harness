@@ -1,13 +1,16 @@
 //! Resolve schema records into the consumer-facing settings; no host I/O.
 use crate::{
-    layer::{self, McpEntry, McpServer, Mount, ServerName, ToolDescriptions, ToolPattern},
+    layer::{
+        McpEntry, McpServer, McpTransport, McpWire, Mount, ServerName, ShellSpec, ToolDescriptions,
+        ToolPattern,
+    },
     prompts::Prompts,
     schema::{self, Record},
     settings::{Config, Profile},
     tree::{At, Found, Tree, scalar},
 };
 use lh_core::{
-    argv::{self, Argv},
+    argv::{self, Argv, InputMode},
     error::{Error, Fact, Result},
     json::Int,
     policy::Policy,
@@ -17,15 +20,39 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Whether a profile asks to stay out of the listing. A record that does
+/// not read as one is not hidden here: `check` says what is wrong with it.
+pub(crate) fn hidden(tree: &Tree, at: At<'_>) -> bool {
+    let Ok(profile) = Record::read(tree, at, schema::PROFILE) else {
+        return false;
+    };
+    let hidden = profile.typed::<bool>("hidden");
+
+    hidden.ok().flatten().unwrap_or(false)
+}
+
+/// Every profile a person is offered: those that do not say `hidden: true`.
+pub(crate) fn listed(tree: &Tree) -> Result<Vec<(String, Found<'_>)>> {
+    let mut listed = Vec::new();
+
+    for (name, found) in tree.profiles()? {
+        if !hidden(tree, found.at) {
+            listed.push((name, found));
+        }
+    }
+
+    Ok(listed)
+}
+
 pub(crate) fn select<'a>(tree: &'a Tree, requested: Option<&str>) -> Result<(String, Found<'a>)> {
-    let listed = tree.profiles()?;
+    let profiles = tree.profiles()?;
     let default = tree
         .find("default")?
         .map(|found| tree.typed::<String>(found.at))
         .transpose()?;
     let name = requested.or(default.as_deref());
     if let Some(name) = name {
-        if let Some((name, found)) = listed.iter().find(|(short, _)| short == name) {
+        if let Some((name, found)) = profiles.iter().find(|(short, _)| short == name) {
             return Ok((
                 name.clone(),
                 Found {
@@ -35,16 +62,30 @@ pub(crate) fn select<'a>(tree: &'a Tree, requested: Option<&str>) -> Result<(Str
             ));
         }
         if let Some(found) = tree.find(name)? {
-            let name = listed
+            let name = profiles
                 .iter()
                 .find(|(_, other)| other.id == found.id)
                 .map_or_else(|| name.to_owned(), |(name, _)| name.clone());
             return Ok((name, found));
         }
-    } else if listed.len() == 1 {
-        return Ok(listed.into_iter().next().expect("one profile"));
     }
-    let names = listed
+    // Only a profile the file lists is taken when none is named.
+    let offered: Vec<_> = profiles
+        .iter()
+        .filter(|(_, found)| !hidden(tree, found.at))
+        .collect();
+    if name.is_none() && offered.len() == 1 {
+        let (name, found) = offered[0];
+
+        return Ok((
+            name.clone(),
+            Found {
+                at: found.at,
+                id: found.id.clone(),
+            },
+        ));
+    }
+    let names = offered
         .iter()
         .map(|(name, _)| name.as_str())
         .collect::<Vec<_>>()
@@ -80,8 +121,9 @@ fn agent<'a>(
     Ok((name, found))
 }
 
-/// All listed profiles plus their reachable entries. Names resolve at each edge,
-/// never relative to the selected profile. The DFS stays on the heap.
+/// Every profile the file lists, a hidden one too, plus their reachable
+/// entries. Names resolve at each edge, never relative to the selected
+/// profile. The DFS stays on the heap.
 pub(crate) fn graph<'a>(
     tree: &'a Tree,
     selected: &Found<'a>,
@@ -222,8 +264,8 @@ fn resolved(
     let reserve: Int<1, 1_000_000_000> = p.typed("compact_reserve")?.unwrap_or(Int(32000));
     let room = context_tokens.map(|window| Int(window.0.saturating_sub(reserve.0).max(1)));
     let model: String = tree.typed(m.need("id")?)?;
-    let shells = shells(p)?;
     let mut paths = Paths::default();
+    let shells = shells(p, &mut paths)?;
     let selected = servers(p, &mut paths)?;
     let agents = p
         .get("agents")
@@ -251,10 +293,10 @@ fn resolved(
         effort: p.typed("effort")?,
         compact_threshold: p.typed("compact_threshold")?.or(room),
         compaction: p.typed("compaction")?.unwrap_or_default(),
-        command_output_bytes: p.typed("command_output_bytes")?.unwrap_or(Int(32768)),
         max_running_agents: p.typed("max_running_agents")?.unwrap_or(Int(32)),
-        tool_descriptions: tools(p, &shells, &mut paths)?,
+        tool_descriptions: tools(p, &mut paths)?,
         shells,
+        hidden: p.typed("hidden")?.unwrap_or(false),
         mcp: selected.entries,
         agents,
         rules: paths.list(p, "rules")?,
@@ -264,7 +306,6 @@ fn resolved(
         ca_file: paths.optional(&provider, "ca_file")?,
         allow_http: provider.typed("allow_http")?.unwrap_or(false),
         proxy_env: provider.typed("proxy_env")?.unwrap_or(false),
-        command_timeout_s: p.typed("command_timeout_s")?.unwrap_or(Int(60)),
         retry_budget_s: p
             .typed::<Int<0, 1800>>("retry_budget_s")?
             .unwrap_or(Int(300))
@@ -320,78 +361,207 @@ pub(crate) fn authentication(
     servers(&p, &mut paths)?;
     paths.list(&p, "rules")?;
     paths.list(&p, "compact")?;
-    tools(&p, &shells(&p)?, &mut paths)?;
+    shells(&p, &mut paths)?;
+    tools(&p, &mut paths)?;
     mounts(&p, &mut paths)?;
     policy(&p, &mut paths)?;
     let ca = paths.optional(&provider, "ca_file")?;
     let _: Option<bool> = provider.typed("allow_http")?;
     let proxy = provider.typed("proxy_env")?.unwrap_or(false);
-    let _: Option<Int<1, { lh_core::conversation::TIMEOUT_LIMIT }>> =
-        p.typed("command_timeout_s")?;
     let _: Option<Int<0, 1800>> = p.typed("retry_budget_s")?;
     confined(&paths.confined)?;
     Ok((ca, proxy))
 }
 
-/// The profile's shells in the order written: each one's name and line.
-/// A profile that does not say has the one of every default; one that
-/// says `{}` has none.
-fn shells(p: &Record<'_>) -> Result<Vec<(String, String)>> {
+/// The profile's shells in the order written, each with what its commands
+/// run through and where. A profile that does not say has the one of every
+/// default; one that says `[]` has none.
+fn shells(p: &Record<'_>, paths: &mut Paths) -> Result<Vec<ShellSpec>> {
     let Some(at) = p.get("shells") else {
-        return Ok(vec![(argv::SHELL_NAME.into(), layer::SHELL.into())]);
+        return Ok(vec![ShellSpec::default_shell()]);
     };
-    let refused = |at, name, reason| p.tree.fail(at, name, reason).field("shells");
     let mut shells = Vec::new();
+    let mut names = BTreeSet::new();
 
-    for (key, at) in p.tree.members(at)? {
-        let name = scalar(key).unwrap_or_default();
-        if !lh_core::conversation::shell_named(name) {
+    for at in named_items(p.tree, at)? {
+        let selection = match scalar(at.node) {
+            Some(_) => None,
+            None => Some(Record::read(p.tree, at, schema::SHELL_SELECTION)?),
+        };
+        let shell = match &selection {
+            Some(selection) => selection.need("shell")?,
+            None => at,
+        };
+        let name = match &selection {
+            Some(selection) => selection.typed::<String>("name")?,
+            None => None,
+        };
+        let target = match &selection {
+            Some(selection) => target(p.tree, selection)?,
+            None => None,
+        };
+        let found = match scalar(shell.node) {
+            Some(_) => Some(p.tree.name(shell)?),
+            None => None,
+        };
+        let name = name
+            .or_else(|| {
+                found
+                    .as_ref()
+                    .map(|found| found.id.rsplit('/').next().unwrap_or("").into())
+            })
+            .ok_or_else(|| {
+                p.tree
+                    .fail(at, "InvalidConfig", "an inline shell requires name")
+            })?;
+
+        if !lh_core::conversation::shell_named(&name) {
             let reason = "a shell's name is 1 to 64 of A-Z a-z 0-9 _ -, and not mcp or agent";
-            return Err(refused(at.inside(key), "InvalidShellName", reason));
+            return Err(p.tree.fail(at, "InvalidShellName", reason).field("shells"));
+        }
+        if !names.insert(name.clone()) {
+            let reason = "duplicate visible shell name";
+            return Err(p.tree.fail(at, "InvalidConfig", reason).field("shells"));
         }
 
-        let line: String = p.tree.typed(at)?;
-        if line.trim().is_empty() || line.len() > 4096 || line.contains('\0') {
-            let reason = "a shell's line is a command of at most 4096 bytes, without NUL";
-            return Err(refused(at, "InvalidConfig", reason));
-        }
+        let record = Record::read(
+            p.tree,
+            found.as_ref().map_or(shell, |found| found.at),
+            schema::SHELL,
+        )?;
+        let command = launcher(p.tree, &record, paths)?;
+        let cwd_takes = "a shell's cwd is a path or `$target`";
+        let target_takes = "a shell's target is text or `$PWD`";
+        let cwd = text(p.tree, &record, "cwd", cwd_takes, true)?;
+        let target = match target {
+            Some(target) => Some(target),
+            None => text(p.tree, &record, "target", target_takes, false)?,
+        };
+        let env = env(p.tree, &record)?;
+        let description = paths.optional(&record, "description")?;
+        let timeout_s = record
+            .typed::<Int<1, { lh_core::conversation::TIMEOUT_LIMIT }>>("timeout_s")?
+            .unwrap_or(Int(argv::SHELL_TIMEOUT_S));
+        let output_bytes = record
+            .typed::<Int<1024, 1_048_576>>("output_bytes")?
+            .unwrap_or(Int(argv::SHELL_OUTPUT_BYTES));
+        let input = record.typed("input")?.unwrap_or(InputMode::Arg);
+        stdin_command(p.tree, &record, &command, input)?;
 
-        shells.push((name.to_owned(), line));
+        shells.push(ShellSpec {
+            name,
+            command,
+            cwd,
+            target,
+            input,
+            env,
+            description,
+            timeout_s,
+            output_bytes,
+        });
     }
 
     if shells.len() > argv::SHELL_LIMIT {
-        return Err(refused(
-            at,
-            "InvalidConfig",
-            "a profile has at most 16 shells",
-        ));
+        let reason = "a profile has at most 16 shells";
+        return Err(p.tree.fail(at, "InvalidConfig", reason).field("shells"));
     }
 
     Ok(shells)
 }
 
-/// The files that replace the descriptions of the profile's tools: `mcp`,
-/// `agent`, and each of `shells` by its name.
-fn tools(
-    p: &Record<'_>,
-    shells: &[(String, String)],
-    paths: &mut Paths,
-) -> Result<ToolDescriptions> {
+/// A selection's `target`, when it writes one: it overrides the record's.
+fn target(tree: &Tree, selection: &Record<'_>) -> Result<Option<String>> {
+    let Some(target) = selection.typed::<String>("target")? else {
+        return Ok(None);
+    };
+    let takes = "a shell's target is text or `$PWD`";
+    shell_text(tree, selection.need("target")?, &target, takes, false)?;
+
+    Ok(Some(target))
+}
+
+/// What a shell's commands run through: its `command`, with a program
+/// written by path resolved through the file that wrote it.
+fn launcher(tree: &Tree, record: &Record<'_>, paths: &mut Paths) -> Result<Argv> {
+    let at = record.need("command")?;
+    let mut argv: Argv = tree.typed(at)?;
+    resolve_program(tree, at, &mut argv, paths)?;
+    if argv.shell().is_err() {
+        let reason = "a shell's command is at most 4096 bytes, and a program written by path is absolute and plain";
+        return Err(tree.fail(at, "InvalidConfig", reason).field("command"));
+    }
+
+    Ok(argv)
+}
+
+/// A shell that reads its command on stdin has no word for it in the argv:
+/// a `{input}` there would never be read.
+fn stdin_command(tree: &Tree, record: &Record<'_>, command: &Argv, input: InputMode) -> Result<()> {
+    let holds = (command.args.iter()).any(|arg| arg == argv::INPUT);
+    if input.is_arg() || !holds {
+        return Ok(());
+    }
+    let reason = "a shell reading its command on stdin holds no `{input}` word";
+    let at = record.need("command")?;
+
+    Err(tree.fail(at, "InvalidConfig", reason).field("command"))
+}
+
+/// A shell's directory or target, when the record writes one: no NUL, and
+/// at most `LAUNCHER_LIMIT` bytes, since a session keeps it. `nonempty`
+/// refuses the empty text a directory cannot be.
+fn text(
+    tree: &Tree,
+    record: &Record<'_>,
+    name: &'static str,
+    takes: &str,
+    nonempty: bool,
+) -> Result<Option<String>> {
+    let Some(value) = record.typed::<String>(name)? else {
+        return Ok(None);
+    };
+    shell_text(tree, record.need(name)?, &value, takes, nonempty)?;
+
+    Ok(Some(value))
+}
+
+fn shell_text(tree: &Tree, at: At<'_>, value: &str, takes: &str, nonempty: bool) -> Result<()> {
+    let empty = nonempty && value.is_empty();
+    if empty || value.contains('\0') || value.len() > argv::LAUNCHER_LIMIT {
+        let reason = match nonempty {
+            true => format!("{takes}, 1 to 4096 bytes without NUL"),
+            false => format!("{takes}, at most 4096 bytes without NUL"),
+        };
+        return Err(tree.fail(at, "InvalidConfig", &reason));
+    }
+
+    Ok(())
+}
+
+/// The variables a shell's commands get besides lh's own.
+fn env(tree: &Tree, record: &Record<'_>) -> Result<BTreeMap<String, String>> {
+    let Some(env) = record.typed::<BTreeMap<String, String>>("env")? else {
+        return Ok(BTreeMap::new());
+    };
+    if !argv::env_kept(&env) {
+        let reason = "a shell's env is at most 64 variables and 16384 bytes, without an empty name or one with `=` or NUL";
+        return Err(tree
+            .fail(record.need("env")?, "InvalidConfig", reason)
+            .field("env"));
+    }
+
+    Ok(env)
+}
+
+/// The files that replace the descriptions of the profile's tools: `mcp`
+/// and `agent`. A shell's is its record's `description`.
+fn tools(p: &Record<'_>, paths: &mut Paths) -> Result<ToolDescriptions> {
     let Some(at) = p.get("tool_descriptions") else {
         return Ok(ToolDescriptions::default());
     };
-    let shell = |name: &str| shells.iter().any(|(shell, _)| shell == name);
-    let tools = Record::keyed(p.tree, at, schema::TOOLS, shell)?;
-    let mut described = BTreeMap::new();
-
-    for (name, _) in shells {
-        if let Some(path) = paths.optional(&tools, name)? {
-            described.insert(name.clone(), path);
-        }
-    }
+    let tools = Record::read(p.tree, at, schema::TOOLS)?;
 
     Ok(ToolDescriptions {
-        shells: described,
         mcp: paths.optional(&tools, "mcp")?,
         agent: paths.optional(&tools, "agent")?,
     })
@@ -426,7 +596,7 @@ fn mounts(p: &Record<'_>, paths: &mut Paths) -> Result<BTreeMap<String, Mount>> 
 }
 
 /// Resolve each program's first word through its own giver, not the record's.
-fn command(tree: &Tree, at: At<'_>, argv: &mut Argv, paths: &mut Paths) -> Result<()> {
+fn resolve_program(tree: &Tree, at: At<'_>, argv: &mut Argv, paths: &mut Paths) -> Result<()> {
     if argv.program.to_string_lossy().contains('/') {
         let first = tree
             .items(at)?
@@ -463,7 +633,7 @@ fn policy(p: &Record<'_>, paths: &mut Paths) -> Result<Policy> {
             _ => {}
         }
         for (argv, at) in policy.programs(tool).zip(nodes) {
-            command(p.tree, at, argv, paths)?;
+            resolve_program(p.tree, at, argv, paths)?;
         }
     }
     Ok(policy)
@@ -526,15 +696,15 @@ fn servers(p: &Record<'_>, paths: &mut Paths) -> Result<Servers> {
                 absent.push(scalar(server.node).unwrap_or(&name).to_owned());
                 continue;
             }
-            let wire: layer::McpWire = p.tree.typed(record.at)?;
+            let wire: McpWire = p.tree.typed(record.at)?;
             let mut selected = McpServer::try_from(wire).map_err(|error| record.locate(error))?;
             match &mut selected.transport {
-                layer::McpTransport::Stdio(argv) => {
-                    command(p.tree, record.need("command")?, argv, paths)?
+                McpTransport::Stdio(argv) => {
+                    resolve_program(p.tree, record.need("command")?, argv, paths)?
                 }
-                layer::McpTransport::Http(remote) => {
+                McpTransport::Http(remote) => {
                     if let Some(argv) = &mut remote.credential_command {
-                        command(p.tree, record.need("credential_command")?, argv, paths)?;
+                        resolve_program(p.tree, record.need("credential_command")?, argv, paths)?;
                     }
                 }
             }

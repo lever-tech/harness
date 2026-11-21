@@ -14,7 +14,7 @@ use crate::{
     record::{Accepted, Done, Edit, Entry, Header, Outcome, Record, Seq, Source, VERSION},
 };
 use lh_core::{
-    argv::{self, Argv, Shell},
+    argv::{self, Shell},
     conversation::{
         Call, Message, PROMPT_LIMIT, Prompt, Skip, Status, ToolResult, Transcript, child_named,
     },
@@ -177,14 +177,13 @@ impl State {
         chosen.or(began).unwrap_or_default()
     }
 
-    /// What the commands of the shell `name` run through now.
-    pub fn shell(&self, name: &str) -> Option<&Argv> {
-        let shell = self.shells().iter().find(|shell| shell.name == name)?;
-
-        Some(&shell.launcher)
+    /// The shell `name` now: what its commands run through, and where and
+    /// how they run.
+    pub fn shell(&self, name: &str) -> Option<&Shell> {
+        (self.shells().iter()).find(|shell| shell.name == name)
     }
 
-    /// Where the profile's lines print what a shell runs through.
+    /// Where the session began, which its shells' relative directories read.
     pub fn directory(&self) -> Option<&std::path::Path> {
         self.header
             .as_ref()
