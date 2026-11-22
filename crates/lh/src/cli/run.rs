@@ -3,7 +3,7 @@
 //! A client like the terminal, with nobody at it. It follows its own prompt:
 //! the turn that takes it, and that turn's end. A question in a tree a
 //! person attends is left for them, and this leaves saying so.
-use super::{Invocation, config_path, exit_code, invalid, prompt, resolve::Wanted};
+use super::{Invocation, exit_code, invalid, prompt, resolve::Wanted};
 use lh_core::{
     conversation::Role,
     error::{Error, Fact, Result},
@@ -75,19 +75,11 @@ pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8
     }
     let wanted = Wanted::read(invocation)?;
 
+    // An owner started here needs a configuration before it starts: one that
+    // is missing is said before anything is asked or made.
+    super::ensure_config(invocation)?;
+
     let _signals = Signals::install()?;
-    // An owner started here for a new session needs a configuration: one
-    // elsewhere has its own.
-    let here = !invocation.has("host");
-    let state = super::state_dir(invocation)?;
-
-    if here && named == "new" && !state.join(lh_daemon::socket::NAME).try_exists()? {
-        let path = config_path(invocation)?;
-        if !path.try_exists()? {
-            return super::missing(Err(Error::new(Error::FILE_NOT_FOUND)), &path, invocation);
-        }
-    }
-
     let mut connection = super::connect(invocation, false, None)?;
 
     let (session, profile) = match named {
