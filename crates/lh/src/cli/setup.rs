@@ -47,6 +47,30 @@ pub(super) fn config_path(invocation: &Invocation<'_>) -> Result<PathBuf> {
         None => Ok(Paths::discover()?.config),
     }
 }
+
+/// Refuses a command that would start a daemon here when the configuration it
+/// would start it with is not there: the error is the one a missing file gets,
+/// said before the daemon is asked for or a state directory is made. One that
+/// `--host` reaches has a configuration of its own, and where a daemon already
+/// listens that daemon has read one.
+pub(super) fn ensure_config(invocation: &Invocation<'_>) -> Result<()> {
+    if invocation.has("host") {
+        return Ok(());
+    }
+
+    let socket = state_dir(invocation)?.join(lh_daemon::socket::NAME);
+    if socket.try_exists()? {
+        return Ok(());
+    }
+
+    let path = config_path(invocation)?;
+    if path.exists() {
+        return Ok(());
+    }
+
+    missing(Err(Error::new(Error::FILE_NOT_FOUND)), &path, invocation)
+}
+
 /// A missing default config is a setup step, not a typo: say how to make one.
 /// Another file that is missing keeps its own error.
 pub(super) fn missing<T>(loaded: Result<T>, path: &Path, invocation: &Invocation<'_>) -> Result<T> {
