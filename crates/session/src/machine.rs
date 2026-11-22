@@ -845,9 +845,9 @@ impl Machine {
             return Ok(());
         }
 
-        // `docs/contract.md`, section 6. A call without a decision never
-        // started. A call its decision let through may have run, and there
-        // is at most one. Any other decision ends as it says.
+        // A call without a decision never started. A call its decision let
+        // through may have run, and there is at most one. Any other decision
+        // ends as it says.
         let open: Vec<(String, Option<Skip>)> = (self.state.open_calls().iter())
             .map(|call| {
                 let skip = match self.state.decision(&call.id) {

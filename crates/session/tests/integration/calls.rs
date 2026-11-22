@@ -1,5 +1,4 @@
-//! One call at a time through plan, freeze, gate, decide, run and result:
-//! `docs/contract.md`, sections 4 to 6.
+//! One call at a time through plan, freeze, gate, decide, run and result.
 use super::common::*;
 use lh_core::{
     conversation::{Call, Message, PROMPT_LIMIT, Role, Skip, Status, ToolResult},

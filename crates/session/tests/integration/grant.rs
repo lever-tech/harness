@@ -1,5 +1,5 @@
 //! A session's authority: the grant in the log, carving on a parent's
-//! prompt, and every layer's say in a decision. `docs/contract.md`, 9.
+//! prompt, and every layer's say in a decision.
 use super::common::*;
 use lh_core::{
     conversation::{Call, Message, Role, Skip, ToolResult},

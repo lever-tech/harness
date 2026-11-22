@@ -195,7 +195,7 @@ impl State {
         &self.current().slots
     }
 
-    /// What a name a call gives means now (`docs/contract.md`, section 4).
+    /// What a name a call gives means now.
     pub fn meaning(&self, name: &str) -> Option<Meaning> {
         self.names.meaning(name)
     }
