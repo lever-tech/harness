@@ -1,19 +1,25 @@
 use lh_daemon::{
+    client,
     connection::PAGE_RECORDS,
     journal::Journal,
     log,
     registry::Post,
     socket::{Client, Server},
 };
+use lh_host::clock::Clock;
 use lh_session::{
     protocol::{Down, Event, Mirror, Up, VERSION, Want},
     record::Record,
 };
+use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     fs,
-    io::Write,
-    os::unix::{fs::PermissionsExt, net::UnixStream},
+    io::{Read, Write},
+    os::{
+        fd::AsRawFd,
+        unix::{fs::PermissionsExt, net::UnixStream},
+    },
     sync::{Arc, mpsc::channel},
     thread,
 };
@@ -335,12 +341,107 @@ fn server_admission_refuses_one_over_and_drop_releases_its_slot() {
         clients.push(Client::connect(server.path(), lh_testkit::HANG).unwrap());
         peers.push(server.accept(registry.clone()).unwrap());
     }
-    let _overflow = Client::connect(server.path(), lh_testkit::HANG).unwrap();
+
+    // The one over is greeted for itself, and told why in place of a
+    // greeting.
+    let path = server.path().to_owned();
+    let refused = thread::scope(|scope| {
+        let greeting = scope.spawn(|| client::open(&path, false));
+
+        // The accept waits on readiness first, as the owner's own loop does.
+        let mut listener = libc::pollfd {
+            fd: server.fd().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one initialized pollfd over a listener this test owns.
+        let ready = unsafe { libc::poll(&mut listener, 1, lh_testkit::HANG.as_millis() as _) };
+        assert_eq!(ready, 1);
+
+        assert_eq!(
+            server.accept(registry.clone()).err().unwrap().name(),
+            "ConnectionCapacity"
+        );
+        greeting.join().unwrap().err().unwrap()
+    });
+    assert_eq!(refused.name(), "DaemonRefused");
+    assert!(refused.report(false).contains("ConnectionCapacity"));
+
+    // The same one over, read as it comes over the socket: one frame, then
+    // the close.
+    let mut overflow = Client::connect(server.path(), lh_testkit::HANG).unwrap();
     assert_eq!(
         server.accept(registry.clone()).err().unwrap().name(),
         "ConnectionCapacity"
     );
+    let Down::Failed { tag: 0, error } = overflow.receive().unwrap().unwrap() else {
+        panic!("a refusal")
+    };
+    assert_eq!(error, "ConnectionCapacity");
+
     peers.pop();
     let _replacement = Client::connect(server.path(), lh_testkit::HANG).unwrap();
     peers.push(server.accept(registry).unwrap());
+}
+
+/// A line that breaks the protocol is closed on without an answer, so the
+/// journal is the one place its reason survives.
+#[test]
+fn a_client_line_that_breaks_the_protocol_is_kept_as_a_fault() {
+    let dir = Dir::new();
+    let server = Server::bind(
+        &dir.0.path().join("socket"),
+        String::new(),
+        Journal::open(&dir.0, Clock::test(None)),
+    )
+    .unwrap();
+    let (registry, _posts) = channel();
+
+    // A line that is no message at all, from a client that never said which
+    // one it was: it is closed on, and told nothing.
+    let mut unknown = UnixStream::connect(server.path()).unwrap();
+    unknown.set_read_timeout(Some(lh_testkit::HANG)).unwrap();
+    let _unspoken = server.accept(registry.clone()).unwrap();
+    unknown.write_all(b"{\"type\":\"nonsense\"}\n").unwrap();
+    assert_eq!(unknown.read(&mut [0]).unwrap(), 0);
+
+    // A line cut off by the close of a client that did say, after the
+    // greeting it was owed, so no write of the owner's fails first.
+    let mut cut = UnixStream::connect(server.path()).unwrap();
+    cut.set_read_timeout(Some(lh_testkit::HANG)).unwrap();
+    let _greeted = server.accept(registry).unwrap();
+    let said = json!({"type": "hello", "version": VERSION, "client": CLIENT});
+    cut.write_all(format!("{said}\n").as_bytes()).unwrap();
+
+    let mut greeting = Vec::new();
+    let mut byte = [0];
+    while !greeting.ends_with(b"\n") {
+        cut.read_exact(&mut byte).unwrap();
+        greeting.push(byte[0]);
+    }
+    assert!(matches!(
+        serde_json::from_slice(&greeting),
+        Ok(Down::Hello { version: VERSION })
+    ));
+    cut.write_all(b"{\"type\":").unwrap();
+    drop(cut);
+
+    let entries = || -> Vec<Value> {
+        let kept = fs::read_to_string(dir.0.path().join("journal.jsonl")).unwrap_or_default();
+        let lines = kept.lines();
+
+        lines
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    };
+    assert!(
+        lh_testkit::until(|| entries().len() == 2),
+        "both faults kept"
+    );
+
+    let kept = entries();
+    assert_eq!(kept[0]["client"], "(unidentified)");
+    assert_eq!(kept[0]["fault"], "InvalidMessage");
+    assert_eq!(kept[1]["client"], CLIENT);
+    assert_eq!(kept[1]["fault"], "IncompleteLine");
 }
