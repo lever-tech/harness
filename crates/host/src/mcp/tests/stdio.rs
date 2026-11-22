@@ -95,6 +95,43 @@ fn a_line_past_the_limit_that_does_not_end_in_the_drain_budget_breaks_the_stream
     joined(reader);
 }
 
+/// A failed read is not an end of output: the caller hears why it stopped.
+#[test]
+fn a_read_that_fails_breaks_the_stream_instead_of_ending_it() {
+    /// One message, then reads that fail, as a pipe does when its writer dies.
+    struct Failing(Option<&'static [u8]>);
+    impl Read for Failing {
+        fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+            let Some(line) = self.0.take() else {
+                return Err(io::Error::other("the pipe broke"));
+            };
+            bytes[..line.len()].copy_from_slice(line);
+            Ok(line.len())
+        }
+    }
+
+    let (sender, receiver) = mpsc::sync_channel(QUEUE);
+    let source = Failing(Some(b"{\"a\":1}\n"));
+    let reader = thread::spawn(move || read(source, &sender));
+
+    // The message read before the failure still arrives, and then the failure
+    // itself: told "it exited before it answered", a caller would take a broken
+    // pipe for a server that stopped.
+    let said = (receiver.iter()).map(|incoming| match incoming {
+        Incoming::Messages { bytes } => String::from_utf8(bytes).unwrap(),
+        Incoming::Noise(why) => why,
+        Incoming::Oversized { .. } => "oversized".into(),
+        Incoming::Broken(why) => why,
+    });
+    let said = said.collect::<Vec<_>>();
+
+    assert_eq!(
+        said,
+        ["{\"a\":1}\n", "reading its output failed: the pipe broke"]
+    );
+    joined(reader);
+}
+
 #[test]
 fn the_reader_holds_a_few_messages_and_stops_when_lh_does() {
     /// One notification per read, without end, counted.
