@@ -1,5 +1,6 @@
 //! The owner's list, printed once or followed without taking a terminal,
-//! and the sessions put away from it, brought back, deleted, or made again.
+//! and the sessions put away from it, brought back, deleted, made again, or
+//! warmed: their present prefix sent to the provider, so that it keeps it.
 use super::{Invocation, resolve};
 use lh_core::error::{Error, Fact, Result};
 use lh_daemon::client::{self, Connection};
@@ -12,7 +13,8 @@ use lh_session::{
 use serde_json::json;
 use std::{collections::BTreeMap, io::Write, time::Duration};
 
-/// The tag of the one request `archive`, `restore`, `delete` and `fork` make.
+/// The tag of the one request `archive`, `restore`, `delete`, `fork` and
+/// `warm` make.
 const ASKED: u64 = 1;
 
 pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
@@ -50,6 +52,26 @@ pub(super) fn fork(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u
 
     writeln!(out, "{}", made.unwrap_or_default())?;
     Ok(0)
+}
+
+/// `warm`: has the owner send the session's present prefix to the provider
+/// for the least answer it takes, so that the next turn finds it cached.
+/// Nothing of the conversation changes; the answer waits for the exchange
+/// to be in the log.
+pub(super) fn warm(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u8> {
+    let mut connection = connect(invocation)?;
+    let session = resolve::session(&mut connection, invocation.values[0])?;
+    let done = asked(
+        &mut connection,
+        Up::Warm {
+            tag: ASKED,
+            session,
+        },
+        None,
+    );
+
+    done.map(|_| 0)
+        .map_err(|told| Error::new("SessionNotWarmed").with(Fact::Told(told)))
 }
 
 /// The four commands that change one session, as the owner sees them: what

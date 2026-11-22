@@ -2,6 +2,7 @@
 //! of a transient failure inside the budget.
 use super::{
     Delta, Effect, Exchange, Live, Machine, Now, Purpose, Request, Sent, Stage, compact::paused,
+    warm::cut,
 };
 use crate::{
     record::{Outcome, Record},
@@ -39,6 +40,8 @@ impl Machine {
     pub(super) fn request(&mut self, attempt: u32, retries: Retries, now: Now) -> Result<()> {
         let purpose = if self.compacting.is_some() {
             Purpose::Summary
+        } else if self.warm.is_some() {
+            Purpose::Warm
         } else {
             Purpose::Reply
         };
@@ -47,11 +50,11 @@ impl Machine {
             Purpose::Reply if !self.fits() => {
                 return self.finish(Outcome::Failed, Some(paused()), now);
             }
-            Purpose::Reply | Purpose::Summary => {}
+            Purpose::Reply | Purpose::Summary | Purpose::Warm => {}
         }
 
-        let (frame, messages) = match &self.compacting {
-            Some(compacting) => {
+        let (frame, messages) = match (&self.compacting, &self.warm) {
+            (Some(compacting), _) => {
                 let frame = compacting.frame.clone();
                 let originals = compacting.messages.iter().cloned();
                 let shared = originals.map(Arc::new);
@@ -59,7 +62,16 @@ impl Machine {
 
                 (frame, messages)
             }
-            None => {
+            // A warm sends the context as it is: the prefix the next reply
+            // would send, for the least answer the provider takes.
+            (None, Some(warm)) => {
+                let slots = self.state.context().iter();
+                let shared = slots.map(|slot| slot.message.clone());
+                let messages = shared.collect();
+
+                (warm.clone(), messages)
+            }
+            (None, None) => {
                 let current = self.state.frame().expect("a turn has a frame");
                 let frame = current.clone();
                 let slots = self.state.context().iter();
@@ -79,7 +91,7 @@ impl Machine {
 
         let phase = match purpose {
             Purpose::Summary => Phase::Compacting,
-            Purpose::Reply => Phase::Requested,
+            Purpose::Reply | Purpose::Warm => Phase::Requested,
         };
         self.phase(now, phase, None);
 
@@ -105,13 +117,14 @@ impl Machine {
         Ok(())
     }
 
-    /// Shows ordinary reply deltas; a summary stays hidden in its compacting phase.
+    /// Shows ordinary reply deltas; a summary stays hidden in its compacting
+    /// phase, and what a warm reads is never shown.
     pub(super) fn delta(&mut self, request: u64, delta: Delta, now: Now) -> Result<()> {
         if !self.awaits(request) {
             return Ok(());
         }
 
-        if self.compacting.is_some() {
+        if self.compacting.is_some() || self.warm.is_some() {
             return Ok(());
         }
 
@@ -175,7 +188,7 @@ impl Machine {
 
                 Ok(reply)
             }),
-            Purpose::Summary => result,
+            Purpose::Summary | Purpose::Warm => result,
         };
         let result = match self.stopping {
             true => Err(Error::new(Error::CANCELLED)),
@@ -187,8 +200,11 @@ impl Machine {
         };
 
         let cancelled = matches!(&result, Err(error) if error.name() == Error::CANCELLED);
+        // A warm asks once: what did not reach the provider is no reason to
+        // spend the prompt again.
+        let warm = requesting.purpose == Purpose::Warm;
         let wait = match &result {
-            Err(error) if !cancelled && retry::transient(error, status) => {
+            Err(error) if !cancelled && !warm && retry::transient(error, status) => {
                 retries.next(&self.config.retry, now.at, retry_after_ms)
             }
             _ => None,
@@ -199,7 +215,7 @@ impl Machine {
         let speed = reply.map(|reply| reply.speed);
         let timings = speed.filter(|speed| *speed != Speed::default());
         let summary = match requesting.purpose {
-            Purpose::Reply => false,
+            Purpose::Reply | Purpose::Warm => false,
             Purpose::Summary => true,
         };
 
@@ -229,6 +245,9 @@ impl Machine {
                 return match requesting.purpose {
                     Purpose::Reply => self.reply(reply, sent, now),
                     Purpose::Summary => self.summarized(reply.message, now),
+                    // What a warm reads of the answer is nothing: only the
+                    // prefix mattered, and it reached the provider.
+                    Purpose::Warm => self.warmed(None, now),
                 };
             }
             Err(error) => error,
@@ -247,7 +266,7 @@ impl Machine {
                     self.effects.push(Effect::Live(Live::Dropped));
                 }
             }
-            Purpose::Summary => {}
+            Purpose::Summary | Purpose::Warm => {}
         }
 
         match wait {
@@ -270,8 +289,12 @@ impl Machine {
 
                 Ok(())
             }
-            None if cancelled => self.finish(Outcome::Cancelled, None, now),
             None => match requesting.purpose {
+                // A reply the budget cut is what a warm asked for: the
+                // provider kept the prompt either way.
+                Purpose::Warm if cut(&error) => self.warmed(None, now),
+                Purpose::Warm => self.warmed(Some(error), now),
+                _ if cancelled => self.finish(Outcome::Cancelled, None, now),
                 Purpose::Reply => self.finish(Outcome::Failed, Some(error), now),
                 Purpose::Summary => self.compact_failed(error, now),
             },

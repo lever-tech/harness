@@ -27,7 +27,7 @@ use std::{
 
 /// The version of what goes over a connection: `Up`, `Down` and all they
 /// hold. Owner and client must agree on it.
-pub const VERSION: u32 = 19;
+pub const VERSION: u32 = 20;
 
 /// The most bytes of an encoded record, and how many records a read may ask.
 pub const RECORD_LIMIT: usize = 16 * 1024 * 1024;
@@ -212,6 +212,16 @@ pub enum Up {
         session: String,
         key: u64,
         focus: Option<String>,
+    },
+    /// Send the prefix the next turn would send to the provider, for the
+    /// least answer it takes, so that it keeps the prefix: what it metered
+    /// is one `attempt` in the log, and no message joins the conversation.
+    /// `Done` answers once the exchange is written, and `Failed` a session
+    /// at work, one whose conversation has not begun, or a request that did
+    /// not reach the provider.
+    Warm {
+        tag: u64,
+        session: String,
     },
     /// The end of a turn, the `done` record `seq`, was looked at.
     Seen {
