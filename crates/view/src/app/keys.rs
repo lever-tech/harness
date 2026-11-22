@@ -190,6 +190,12 @@ impl App {
                 self.page_review(way);
             }
 
+            // The draft's own line scroll moves what it shows, leaving the
+            // caret where it is; the history's line scroll is below.
+            Action::Scroll(Scroll::Line(way)) if self.focus() == Focus::Composer => {
+                self.view.composer.scroll(way == Way::On);
+            }
+
             Action::Scroll(scroll) => {
                 let (lines, way) = match scroll {
                     Scroll::Line(way) => (1, way),

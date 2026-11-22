@@ -80,11 +80,45 @@ fn the_bottom_takes_a_third_of_the_screen_at_most() {
     assert_eq!(words(&frame), ["────────────────────", "one", "two"]);
 
     // A third of six rows is two: the rest of the draft scrolls, and the
-    // caret comes with it.
+    // caret comes with it. What stays out of sight above is counted.
     editor.set("one\ntwo\nthree\nfour\nfive".into()).unwrap();
     let frame = bottom(&mut editor, 20, 6, &empty, &empty);
-    assert_eq!(words(&frame), ["────────────────────", "four", "five"]);
+    assert_eq!(words(&frame), ["─────── ↑ 3 ────────", "four", "five"]);
     assert_eq!(frame.cursor, Some((2, 4)));
+}
+
+/// A tall draft counts the rows it hides above and below, the count follows
+/// a scroll by itself, and it goes when every row fits.
+#[test]
+fn a_clipped_draft_counts_what_it_hides_and_what_fits_says_nothing() {
+    let empty = Line::default();
+    let mut editor = Composer::new();
+    editor.set("one\ntwo\nthree\nfour\nfive".into()).unwrap();
+
+    // The caret is at the end: three rows stand above what shows.
+    let frame = bottom(&mut editor, 20, 6, &empty, &empty);
+    assert_eq!(words(&frame), ["─────── ↑ 3 ────────", "four", "five"]);
+
+    // One row back, and the row below is counted too.
+    assert!(editor.scroll(false));
+    let frame = bottom(&mut editor, 20, 6, &empty, &empty);
+    assert_eq!(words(&frame), ["───── ↑ 2 ↓ 1 ──────", "three", "four"]);
+
+    // The caret stays where it was: the window moved, not the draft.
+    assert_eq!(frame.cursor, None);
+
+    // Two rows back, the whole draft is below.
+    assert!(editor.scroll(false));
+    let frame = bottom(&mut editor, 20, 6, &empty, &empty);
+    assert_eq!(words(&frame), ["───── ↑ 1 ↓ 2 ──────", "two", "three"]);
+    assert!(editor.scroll(false));
+    let frame = bottom(&mut editor, 20, 6, &empty, &empty);
+    assert_eq!(words(&frame), ["─────── ↓ 3 ────────", "one", "two"]);
+
+    // What fits whole has nothing to count.
+    editor.set("one\ntwo".into()).unwrap();
+    let frame = bottom(&mut editor, 20, 6, &empty, &empty);
+    assert_eq!(words(&frame), ["────────────────────", "one", "two"]);
 }
 
 /// Empty badges are a plain border; zero rows or zero columns have no drawable caret.

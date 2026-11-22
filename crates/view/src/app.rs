@@ -182,6 +182,8 @@ pub struct App {
     deleting: Option<(u64, String)>,
     /// The person can see the surface.
     focused: bool,
+    /// Whether a session that begins to need them may ring.
+    notify: bool,
     /// The first draft row on the last screen, below the border if any.
     editor_top: usize,
     /// The rows above history on the last screen.
@@ -243,6 +245,7 @@ impl App {
             creating: None,
             deleting: None,
             focused: true,
+            notify: true,
             editor_top: 0,
             top_rows: 0,
             badge: 0,
@@ -261,6 +264,17 @@ impl App {
     /// The session on screen.
     pub fn session(&self) -> &str {
         &self.view.session
+    }
+
+    /// Take the keys of another command table, as the client was configured.
+    pub fn set_keymap(&mut self, keymap: Keymap) {
+        self.keymap = keymap;
+        self.pending.clear();
+    }
+
+    /// Say whether a session that begins to need the person may ring.
+    pub fn set_notify(&mut self, enabled: bool) {
+        self.notify = enabled;
     }
 
     /// What to ask of the owner first.
@@ -760,7 +774,7 @@ impl App {
                         matches!(old.attention(), Attention::Running | Attention::Idle)
                     });
 
-                    if !self.focused && began && needs {
+                    if self.notify && !self.focused && began && needs {
                         let brief = &self.briefs[&id];
                         intents.push(Intent::Notify(format!(
                             "{}: {}",
