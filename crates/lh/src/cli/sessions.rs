@@ -26,76 +26,108 @@ pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8
 
 /// `archive`: puts a session away, named as anywhere else.
 pub(super) fn archive(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u8> {
-    let mut connection = connect(invocation)?;
-    let session = resolve::session(&mut connection, invocation.values[0])?;
-
-    let up = Up::Archive {
-        tag: ASKED,
-        session,
-    };
-    let done = asked(&mut connection, up, Some(client::WAIT));
-
-    done.map_err(|told| Error::new("SessionNotArchived").with(Fact::Told(told)))?;
+    change(invocation, Change::Archive, invocation.values[0])?;
     Ok(0)
 }
 
 /// `delete`: removes a session and its agents, files and all.
 pub(super) fn delete(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u8> {
-    let mut connection = connect(invocation)?;
-    let text = invocation.values[0];
-    let session = match resolve::session(&mut connection, text) {
-        Ok(session) => session,
-        // A whole root id that is not in the list may be archived, or not
-        // yet read. The daemon decides: SessionArchived or UnknownSession.
-        Err(error)
-            if error.name() == "SessionNotOpened" && id::valid_id(text) && !text.contains('/') =>
-        {
-            text.to_owned()
-        }
-        Err(error) => return Err(error),
-    };
-
-    let up = Up::Delete {
-        tag: ASKED,
-        session,
-    };
-    let done = asked(&mut connection, up, None);
-
-    done.map_err(|told| Error::new("SessionNotDeleted").with(Fact::Told(told)))?;
+    change(invocation, Change::Delete, invocation.values[0])?;
     Ok(0)
 }
 
 /// `restore`: brings back a session that was put away. No list holds it,
 /// so only its whole id names it.
 pub(super) fn restore(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u8> {
-    let mut connection = connect(invocation)?;
-    let session = invocation.values[0].to_owned();
-
-    let up = Up::Restore {
-        tag: ASKED,
-        session,
-    };
-    let done = asked(&mut connection, up, Some(client::WAIT));
-
-    done.map_err(|told| Error::new("SessionNotRestored").with(Fact::Told(told)))?;
+    change(invocation, Change::Restore, invocation.values[0])?;
     Ok(0)
 }
 
 /// `fork`: makes a session again beside itself, and prints the copy's id:
 /// what `--session` takes. A copy takes as long as the session is large.
 pub(super) fn fork(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
-    let mut connection = connect(invocation)?;
-    let session = resolve::session(&mut connection, invocation.values[0])?;
-
-    let up = Up::Fork {
-        tag: ASKED,
-        session,
-    };
-    let made = asked(&mut connection, up, None);
-    let made = made.map_err(|told| Error::new("SessionNotForked").with(Fact::Told(told)))?;
+    let made = change(invocation, Change::Fork, invocation.values[0])?;
 
     writeln!(out, "{}", made.unwrap_or_default())?;
     Ok(0)
+}
+
+/// The four commands that change one session, as the owner sees them: what
+/// each asks, how long its answer may take, and what a refusal is called.
+#[derive(Clone, Copy)]
+enum Change {
+    Archive,
+    Delete,
+    Restore,
+    Fork,
+}
+
+impl Change {
+    /// What the owner is asked to do with `session`.
+    fn up(self, session: String) -> Up {
+        let tag = ASKED;
+
+        match self {
+            Self::Archive => Up::Archive { tag, session },
+            Self::Delete => Up::Delete { tag, session },
+            Self::Restore => Up::Restore { tag, session },
+            Self::Fork => Up::Fork { tag, session },
+        }
+    }
+
+    /// How long the owner has to answer: a copy and a delete take as long as
+    /// the session's files do, and putting one away or bringing it back is a
+    /// move the owner answers within `client::WAIT`.
+    fn wait(self) -> Option<Duration> {
+        match self {
+            Self::Archive | Self::Restore => Some(client::WAIT),
+            Self::Delete | Self::Fork => None,
+        }
+    }
+
+    /// What a refusal is called, as the error this command reports.
+    fn refused(self) -> &'static str {
+        match self {
+            Self::Archive => "SessionNotArchived",
+            Self::Delete => "SessionNotDeleted",
+            Self::Restore => "SessionNotRestored",
+            Self::Fork => "SessionNotForked",
+        }
+    }
+}
+
+/// Asks the owner to `change` the session `text` names, and reads its answer:
+/// the session a `fork` made, when one was.
+fn change(invocation: &Invocation<'_>, how: Change, text: &str) -> Result<Option<String>> {
+    let mut connection = connect(invocation)?;
+    let session = named(&mut connection, how, text)?;
+    let done = asked(&mut connection, how.up(session), how.wait());
+
+    done.map_err(|told| Error::new(how.refused()).with(Fact::Told(told)))
+}
+
+/// The id the owner knows `text` by. `restore` names a session no list holds
+/// and takes the word as written. `delete` also takes a whole root id the list
+/// does not hold: the owner decides whether it is archived or unknown. The
+/// others resolve what the list holds.
+fn named(connection: &mut Connection, how: Change, text: &str) -> Result<String> {
+    match how {
+        Change::Restore => Ok(text.to_owned()),
+        Change::Delete => match resolve::session(connection, text) {
+            Ok(session) => Ok(session),
+            // A whole root id that is not in the list may be archived, or not
+            // yet read. The daemon decides: SessionArchived or UnknownSession.
+            Err(error)
+                if error.name() == "SessionNotOpened"
+                    && id::valid_id(text)
+                    && !text.contains('/') =>
+            {
+                Ok(text.to_owned())
+            }
+            Err(error) => Err(error),
+        },
+        Change::Archive | Change::Fork => resolve::session(connection, text),
+    }
 }
 
 /// Asks for `up`, and waits until the owner says it is done, or why not,
