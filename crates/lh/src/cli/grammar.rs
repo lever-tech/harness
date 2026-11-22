@@ -1,0 +1,275 @@
+//! The command line's grammar: a usage line is also the parser's input, so
+//! help and validation read one text.
+use super::SPECS;
+use lh_core::error::{Error, Fact, Result};
+use std::{collections::BTreeMap, io::Write};
+
+pub(super) type Spec = (&'static str, &'static str, &'static str, Handler);
+pub(super) type Handler = fn(&Invocation<'_>, &mut dyn Write) -> Result<u8>;
+
+/// One group of a usage line: whether it is required, whether its option may
+/// be given again, then each option's name and whether it takes a value.
+pub(super) type Group<'a> = (bool, bool, Vec<(&'a str, bool)>);
+
+/// A usage line's groups, in the order written.
+pub(super) fn groups(usage: &str) -> Vec<Group<'_>> {
+    let (mut groups, mut inside) = (Vec::new(), false);
+    let mut tokens = usage.split(' ').peekable();
+    while let Some(token) = tokens.next() {
+        // `...` after a group: its option may be written once per value.
+        let (token, repeated) = match token.strip_suffix("...") {
+            Some(token) => (token, true),
+            None => (token, false),
+        };
+        let word = token.trim_start_matches(['[', '(']);
+        let bare = word.trim_end_matches([']', ')']);
+        let (opened, closed) = (word.len() < token.len(), bare.len() < word.len());
+        if !inside && (opened || bare.starts_with("--")) {
+            groups.push((!token.starts_with('['), false, Vec::new()));
+        }
+        if repeated && let Some((_, repeats, _)) = groups.last_mut() {
+            *repeats = true;
+        }
+        if let (Some(name), Some((_, _, options))) = (bare.strip_prefix("--"), groups.last_mut()) {
+            let valued = !closed && tokens.peek().is_some_and(|next| metavar(next));
+            options.push((name, valued));
+        }
+        inside = (inside || opened) && !closed;
+    }
+    groups
+}
+
+/// Whether an option's next word is the value it takes: capitals, `A|B`, or
+/// a value written with its own brackets, as `[NAME=]VALUE`, before any `...`.
+fn metavar(next: &str) -> bool {
+    let next = next.strip_suffix("...").unwrap_or(next);
+    let next = next.trim_end_matches([']', ')']);
+    // Bracketed, and not another option: what stands in the brackets is a
+    // value's own form.
+    if let Some(inner) = next.strip_prefix('[') {
+        return !inner.starts_with("--");
+    }
+    next == "ID|new"
+        || (!next.is_empty() && next.bytes().all(|b| b.is_ascii_uppercase() || b == b'|'))
+}
+
+/// The options a usage writes with a `TEXT` value: their value is free text,
+/// and the next word is it even when that word begins with `--`.
+fn free_text(usage: &str) -> Vec<&str> {
+    let tokens: Vec<&str> = usage.split(' ').collect();
+
+    (tokens.iter().enumerate())
+        .filter_map(|(at, token)| {
+            let name = token
+                .trim_start_matches(['[', '('])
+                .trim_end_matches([']', ')'])
+                .strip_prefix("--")?;
+            let next = tokens.get(at + 1)?.trim_end_matches([']', ')']);
+
+            (next == "TEXT").then_some(name)
+        })
+        .collect()
+}
+
+/// A usage line's values that follow no option, and whether each is required.
+fn positionals(usage: &str) -> Vec<(&str, bool)> {
+    let tokens: Vec<&str> = usage.split(' ').collect();
+    let option = |token: &str| token.trim_start_matches(['[', '(']).starts_with("--");
+    (tokens.iter().enumerate())
+        .filter_map(|(at, token)| {
+            let bare = token.trim_matches(['[', ']', '(', ')']);
+            let capitals = !bare.is_empty() && bare.bytes().all(|b| b.is_ascii_uppercase());
+            let value = at > 0 && option(tokens[at - 1]);
+            (capitals && !value).then_some((bare, !token.starts_with('[')))
+        })
+        .collect()
+}
+
+pub(super) struct Invocation<'a> {
+    pub(super) spec: &'static Spec,
+    /// Each option's values, in the order written: one, unless the grammar
+    /// lets it repeat.
+    options: BTreeMap<&'a str, Vec<&'a str>>,
+    pub(super) values: Vec<&'a str>,
+}
+
+impl<'a> Invocation<'a> {
+    pub(super) fn get(&self, key: &str) -> Option<&'a str> {
+        self.all(key).first().copied()
+    }
+    /// Every value of `key`, in the order written, for one that repeats.
+    pub(super) fn all(&self, key: &str) -> &[&'a str] {
+        self.options.get(key).map_or(&[], Vec::as_slice)
+    }
+    pub(super) fn has(&self, key: &str) -> bool {
+        self.options.contains_key(key)
+    }
+    /// Reject the exact option/group that failed, with its command's usage.
+    fn validate(&self, groups: &[Group]) -> Result<()> {
+        for (required, _, options) in groups {
+            let count = options.iter().filter(|option| self.has(option.0)).count();
+            if count > 1 || (*required && count == 0) {
+                let names = options
+                    .iter()
+                    .map(|(name, _)| format!("--{name}"))
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                return Err(invalid(&names, Some(self.spec)));
+            }
+        }
+        if let Some(id) = self.get("session")
+            && (!lh_host::session::id::valid_id(id) || id.starts_with("~/"))
+        {
+            return Err(invalid(&format!("--session {id}"), Some(self.spec)));
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn invalid(argument: &str, spec: Option<&Spec>) -> Error {
+    let usage = spec.map_or_else(
+        || "lh [COMMAND] [OPTIONS]; lh --help".to_owned(),
+        |(words, usage, ..)| written(words, usage),
+    );
+    Error::new(Error::INVALID_INVOCATION)
+        .with(Fact::Detail("argument", argument.into()))
+        .with(Fact::Detail("usage", usage))
+}
+
+/// How a command is written: its words, where it has any, then what may
+/// follow them.
+fn written(words: &str, usage: &str) -> String {
+    let parts = ["lh", words, usage];
+    let said: Vec<&str> = parts.into_iter().filter(|part| !part.is_empty()).collect();
+
+    said.join(" ")
+}
+
+/// No command begins as `args` do. Where their first word begins some, the
+/// usage names what may follow it.
+fn unknown(args: &[String]) -> Error {
+    let first = args.first().map_or("", String::as_str);
+    let follows = |(words, ..): &Spec| words.strip_prefix(first)?.strip_prefix(' ');
+    let family: Vec<&Spec> = SPECS.iter().filter_map(follows).collect();
+
+    if first.is_empty() || family.is_empty() {
+        return invalid(first, None);
+    }
+
+    let said: Vec<&str> = args.iter().take(2).map(String::as_str).collect();
+
+    Error::new(Error::INVALID_INVOCATION)
+        .with(Fact::Detail("argument", said.join(" ")))
+        .with(Fact::Detail(
+            "usage",
+            format!("lh {first} {}", family.join(" | ")),
+        ))
+}
+
+/// A command met after options, where the options alone open the UI: it
+/// is told that it comes first, with what may follow it.
+fn late(arg: &str) -> Option<Error> {
+    let begins = |(words, ..): &&Spec| !arg.is_empty() && words.split(' ').next() == Some(arg);
+    let family: Vec<&Spec> = SPECS.iter().filter(begins).collect();
+
+    let usage = match family[..] {
+        [] => return None,
+        [(words, usage, ..)] => written(words, usage),
+        _ => {
+            let follows = |(words, ..): &&Spec| words.strip_prefix(arg)?.strip_prefix(' ');
+            let follow: Vec<&str> = family.iter().filter_map(follows).collect();
+
+            format!("lh {arg} {}", follow.join(" | "))
+        }
+    };
+    let error = Error::new(Error::INVALID_INVOCATION)
+        .with(Fact::Detail("argument", arg.into()))
+        .with(Fact::Reason("a command comes before its options".into()))
+        .with(Fact::Detail("usage", usage));
+
+    Some(error)
+}
+
+/// The command whose words start `args`. Bare options open the UI.
+fn spec(args: &[String]) -> Option<&'static Spec> {
+    let given = |words: &str| {
+        let count = words.split(' ').count();
+        !words.is_empty()
+            && words
+                .split(' ')
+                .eq(args.iter().take(count).map(String::as_str))
+    };
+    let bare = args.first().is_none_or(|arg| arg.starts_with("--"));
+    (SPECS.iter().find(|(words, ..)| given(words))).or(bare.then_some(&SPECS[0]))
+}
+
+pub(super) fn parse(args: &[String]) -> Result<Invocation<'_>> {
+    // Sixteen `--shell NAME TARGET` pairs, the command, and what names it.
+    if args.len() > 64 {
+        return Err(invalid("too many arguments (maximum 64)", spec(args)));
+    }
+    let spec = spec(args).ok_or_else(|| unknown(args))?;
+    let mut rest = &args[spec.0.split_whitespace().count()..];
+    let mut invocation = Invocation {
+        spec,
+        options: BTreeMap::new(),
+        values: Vec::new(),
+    };
+    let groups = groups(spec.1);
+    let free = free_text(spec.1);
+    let options = groups.iter().flat_map(|(_, _, options)| options);
+    let mut repeated: Vec<&str> = Vec::new();
+    for (_, repeats, of) in &groups {
+        if *repeats {
+            repeated.extend(of.iter().map(|(name, _)| *name));
+        }
+    }
+    let positionals = positionals(spec.1);
+    let mut ended = false;
+    while let Some((arg, tail)) = rest.split_first() {
+        // `--` ends the options: a value after it may start with `--`.
+        if arg == "--" && !ended && !positionals.is_empty() {
+            ended = true;
+            rest = tail;
+            continue;
+        }
+        if ended || !arg.starts_with("--") {
+            if invocation.values.len() == positionals.len() {
+                let late = spec.0.is_empty().then(|| late(arg)).flatten();
+
+                return Err(late.unwrap_or_else(|| invalid(arg, Some(spec))));
+            }
+            invocation.values.push(arg);
+            rest = tail;
+            continue;
+        }
+        let &(name, valued) = (arg.strip_prefix("--"))
+            .and_then(|name| options.clone().find(|option| option.0 == name))
+            .ok_or_else(|| invalid(arg, Some(spec)))?;
+        let (value, tail) = match (valued, tail.split_first()) {
+            // An option taking no value takes none.
+            (false, _) => ("", tail),
+            // A free-text option takes the next word as it is, even one that
+            // begins with `--`: `--prompt "-- continue"` is a prompt.
+            (true, Some((value, tail))) if free.contains(&name) => (value.as_str(), tail),
+            // Every other value is a word: not an option written after it,
+            // and not nothing.
+            (true, Some((value, tail))) if !value.is_empty() && !value.starts_with("--") => {
+                (value.as_str(), tail)
+            }
+            (true, _) => return Err(invalid(arg, Some(spec))),
+        };
+        let values = invocation.options.entry(name).or_default();
+        if !values.is_empty() && !repeated.contains(&name) {
+            return Err(invalid(arg, Some(spec)));
+        }
+        values.push(value);
+        rest = tail;
+    }
+    let required = positionals.iter().filter(|(_, required)| *required).count();
+    invocation.validate(&groups)?;
+    if invocation.values.len() < required {
+        return Err(invalid(positionals[invocation.values.len()].0, Some(spec)));
+    }
+    Ok(invocation)
+}

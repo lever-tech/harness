@@ -94,3 +94,42 @@ fn a_run_without_a_configuration_says_how_to_make_one_and_makes_nothing() {
     // session that would have been empty.
     assert!(!dir.join("state/lh").exists());
 }
+
+#[test]
+fn a_prompt_is_free_text_even_when_it_begins_with_two_dashes() {
+    let root = lh_testkit::tempdir();
+    let dir = root.path();
+    // The word after --prompt is its text: the command goes on to the
+    // configuration it would start a daemon with, not back to the grammar
+    // for an option it does not know.
+    let refused = run(dir, &["run", "--session", "new", "--prompt", "-- continue"]);
+
+    assert_eq!(refused.status.code(), Some(1));
+    assert_eq!(text(&refused), "");
+    assert_eq!(
+        error(&refused),
+        "lh: MissingConfiguration: no configuration at ~/config/lh/config.yaml: \"lh config default\" prints one to start from\n"
+    );
+    assert!(!dir.join("state/lh").exists());
+}
+
+#[test]
+fn a_blank_prompt_is_a_wrong_command_line_and_names_the_option() {
+    for prompt in ["", "   "] {
+        let root = lh_testkit::tempdir();
+        let dir = root.path();
+        let refused = run(dir, &["run", "--session", "new", "--prompt", prompt]);
+
+        // A prompt with nothing to send is usage (2), not a failure (1), and
+        // the reason says which part of the command line is wrong.
+        assert_eq!(refused.status.code(), Some(2), "{prompt:?}");
+        assert_eq!(text(&refused), "", "{prompt:?}");
+        let said = error(&refused);
+        assert!(
+            said.starts_with("lh: InvalidInvocation: --prompt is blank\n"),
+            "{said}"
+        );
+        assert!(said.contains("usage: lh run "), "{said}");
+        assert!(!dir.join("state/lh").exists(), "{prompt:?}");
+    }
+}

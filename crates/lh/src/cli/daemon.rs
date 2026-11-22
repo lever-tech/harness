@@ -63,7 +63,7 @@ pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u
     let clock = Clock::from_env();
     let directory = Directory::open(&state)?;
     let journal = Journal::open(&directory, clock.clone());
-    let mut server = Server::bind(&state, build, journal).map_err(|error| {
+    let mut server = Server::bind(&state, build.clone(), journal).map_err(|error| {
         if error.name() == "SocketInUse" {
             Error::new("DaemonAlreadyRunning").with(lh_core::error::Fact::Reason(
                 "a daemon is already running for this state directory".into(),
@@ -102,7 +102,7 @@ pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u
             cancel::CANCELLED.store(true, Ordering::SeqCst);
         })?;
     let stopped = cancel::CANCELLED.wake_fd()?;
-    writeln!(std::io::stderr(), "daemon ready")?;
+    writeln!(std::io::stderr(), "daemon ready build={build}")?;
     let mut peers = Vec::new();
     let mut alone = false;
     let result = loop {
@@ -172,6 +172,9 @@ pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u
     server.stop_accepting();
     drop(peers);
     let _ = inbox.send(Post::Shutdown);
+    // The registry stops each turn it holds and ends when the last one has
+    // stopped: this join waits that long, and any bound on it belongs to the
+    // registry's own shutdown, not to this thread.
     let joined = registry.join().map_err(|_| Error::new("RegistryPanicked"));
     drop(server);
     joined?;
