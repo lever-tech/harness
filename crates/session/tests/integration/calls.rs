@@ -263,6 +263,44 @@ fn a_name_whose_call_produced_no_value_is_refused_for_the_rest_of_the_reply() {
 }
 
 #[test]
+fn a_listing_of_the_reply_names_no_value_under_a_name_it_refused() {
+    let mut session = Session::new(auto());
+    session.prompt("go");
+    reply(
+        &mut session,
+        vec![call("old", json!({"command": "old", "store": "x"}))],
+    );
+    exited(&mut session, "old", Some(value(1)));
+
+    reply(
+        &mut session,
+        vec![
+            call("fails", json!({"command": "new", "store": "x"})),
+            call("list", json!({"load": "/"})),
+            call("reads", json!({"command": "use", "load": "x"})),
+        ],
+    );
+    exited(&mut session, "fails", None);
+
+    // x holds nothing in this reply, so the list does not offer the value the
+    // log has under it: what a load would be refused is not advertised.
+    let list = "0  1 byte, not text  shell {\"command\":\"old\",\"store\":\"x\"}\nROOT/\n";
+    assert_eq!(sources(&session), [Outside::Listing(list.into())]);
+
+    session.feed(Input::Frozen {
+        call: "list".into(),
+        frozen: Ok(vec![value(9)]),
+    });
+    job(&mut session);
+    exited(&mut session, "list", None);
+
+    // The refusal is the reply's, not the log's: the load is still refused,
+    // and the binding the list left out is still there.
+    assert_eq!(result(&session, "reads").reason, Some(Skip::Invalid));
+    assert!(State::replay(&session.log).unwrap().meaning("x").is_some());
+}
+
+#[test]
 fn a_name_that_means_nothing_is_answered_without_a_decision_or_a_target() {
     let mut session = Session::new(auto());
     session.prompt("go");
