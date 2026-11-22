@@ -32,7 +32,7 @@ LH_WEB_WASM="$PWD/target/wasm32-unknown-unknown/release/lh_web.wasm" cargo insta
 mkdir -p "${XDG_CONFIG_HOME:-$HOME/.config}/lh"
 lh config default > "${XDG_CONFIG_HOME:-$HOME/.config}/lh/config.yaml"
 lh config check
-export ANTHROPIC_API_KEY=...   # or: lh auth login
+export ANTHROPIC_API_KEY=...   # default claude profile (or OPENROUTER_API_KEY with --profile openrouter)
 lh                             # or: lh run --session new --prompt "..."
 ```
 

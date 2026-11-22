@@ -39,9 +39,9 @@ models:
     extra_body: {cache_control: {type: ephemeral, ttl: 1h}}
     cache_ttl: 1h
     cost: *claude_cost
-  # ChatGPT by OAuth stays commented until its model id is known: run
+  # ChatGPT by OAuth stays commented until its model id is set: run
   # `lh auth login`, then uncomment this model and `chatgpt` below, and
-  # replace MODEL with the id the login reports.
+  # replace MODEL with the provider's model id.
   # chatgpt:
   #   provider: providers/chatgpt
   #   id: MODEL
