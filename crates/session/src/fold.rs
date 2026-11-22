@@ -444,15 +444,20 @@ impl State {
             }
 
             Record::Attempt(attempt) => {
-                require(self.turn.is_some() && attempt.valid())?;
+                // A warm request is no turn's: it measured the prefix that
+                // was already there, and what it failed with is no reply of
+                // this conversation's.
+                require(attempt.valid())?;
 
-                // A summary request measures its own input, not the context.
-                let measures = attempt.error.is_none() && !attempt.summary;
-                if measures && attempt.usage.is_some() {
-                    self.measured_len = self.context().len();
-                }
-                if !attempt.summary {
-                    self.after_failure = attempt.error.is_some();
+                if self.turn.is_some() {
+                    // A summary request measures its own input, not the context.
+                    let measures = attempt.error.is_none() && !attempt.summary;
+                    if measures && attempt.usage.is_some() {
+                        self.measured_len = self.context().len();
+                    }
+                    if !attempt.summary {
+                        self.after_failure = attempt.error.is_some();
+                    }
                 }
             }
 

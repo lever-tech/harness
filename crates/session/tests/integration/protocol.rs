@@ -154,6 +154,10 @@ fn every_message_up_reads_back_as_it_was() {
             tag: 19,
             session: "abcd1234".into(),
         },
+        Up::Warm {
+            tag: 20,
+            session: session(),
+        },
     ];
 
     for up in &ups {
@@ -197,6 +201,10 @@ fn every_message_up_reads_back_as_it_was() {
     assert_eq!(
         to_value(&ups[25]).unwrap(),
         json!({"type": "delete", "tag": 19, "session": "abcd1234"})
+    );
+    assert_eq!(
+        to_value(&ups[26]).unwrap(),
+        json!({"type": "warm", "tag": 20, "session": "abcd1234/review"})
     );
     assert_eq!(
         to_value(&ups[20]).unwrap(),

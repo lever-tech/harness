@@ -263,6 +263,9 @@ fn refuse(mail: Mail, error: &Error) {
         Mail::Submit { mut taken, .. } => {
             taken.send(Err(error.report(false)));
         }
+        Mail::Warm { mut done, .. } => {
+            done.send(Err(error.report(false)));
+        }
         // Unkeyed internal inputs have no remote sender.
         _ => {}
     }
@@ -615,7 +618,10 @@ impl<H: Host> Registry<H> {
             };
             entry.used = used;
 
-            let input = matches!(mail, Mail::Input(_) | Mail::Submit { .. });
+            let input = matches!(
+                mail,
+                Mail::Input(_) | Mail::Submit { .. } | Mail::Warm { .. }
+            );
 
             if let Some(held) = &mut entry.held {
                 held.push(mail);
