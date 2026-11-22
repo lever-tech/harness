@@ -117,6 +117,12 @@ const SPECS: &[Spec] = &[
         sessions::fork,
     ),
     (
+        "warm",
+        "[--state-dir DIR | --host COMMAND] [--config FILE] SESSION",
+        "send a session's present prefix to the provider for the least answer it takes, to warm its cache",
+        sessions::warm,
+    ),
+    (
         "paths",
         "[--config FILE] [--state-dir DIR]",
         "print where the configuration, the state, the socket and the login are",

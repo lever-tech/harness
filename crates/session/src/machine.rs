@@ -21,6 +21,7 @@ mod request;
 mod rewind;
 pub mod settings;
 mod tools;
+mod warm;
 
 use crate::{
     fold::State,
@@ -128,6 +129,11 @@ pub enum Input {
         key: u64,
         focus: Option<String>,
     },
+    /// Send the prefix the next turn would send to the provider, for the
+    /// least answer it takes, so that it keeps the prefix. It is no turn:
+    /// nothing joins the conversation, and only the exchange is written
+    /// down.
+    Warm { client: String, key: u64 },
     /// A client or a parent sends a prompt. `key` is the sender's own number
     /// for it: the same one twice is taken once.
     Prompt {
@@ -202,6 +208,7 @@ impl Input {
         match self {
             Self::Settings { client, key, .. }
             | Self::Compact { client, key, .. }
+            | Self::Warm { client, key }
             | Self::Prompt { client, key, .. }
             | Self::Continue { client, key, .. }
             | Self::Rewind { client, key, .. } => Some((client, *key)),
@@ -285,6 +292,9 @@ pub enum Effect {
     Rest { key: u64 },
     /// Tell the views something no record holds.
     Live(Live),
+    /// A warm request ended: the provider took the prefix, or said why
+    /// not. The attempt is in the log either way.
+    Warmed { error: Option<Error> },
     /// A sender's input was not taken.
     Refused {
         client: String,
@@ -296,11 +306,13 @@ pub enum Effect {
     Fault(Error),
 }
 
-/// Whether a request answers the user or prepares a context checkpoint.
+/// Whether a request answers the user, prepares a context checkpoint, or
+/// keeps the prefix a provider caches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Purpose {
     Reply,
     Summary,
+    Warm,
 }
 
 pub struct Request {
@@ -408,6 +420,9 @@ pub struct Machine {
     stopping: bool,
     requests: u64,
     compacting: Option<compact::Compacting>,
+    /// The frame a warm request sends, while it is out: the session's own,
+    /// with the least output its provider takes.
+    warm: Option<Frame>,
     summary_failed: bool,
     pending_settings: settings::SettingsChange,
     effects: Vec<Effect>,
@@ -430,6 +445,7 @@ impl Machine {
             stopping: false,
             requests: 0,
             compacting: None,
+            warm: None,
             summary_failed: false,
             pending_settings: settings::SettingsChange::default(),
             effects: Vec::new(),
@@ -541,6 +557,7 @@ impl Machine {
                 change,
             } => self.settings(client, key, *change),
             Input::Compact { client, key, focus } => self.manual_compact(client, key, focus, now),
+            Input::Warm { client, key } => self.manual_warm(client, key, now),
             Input::Prompt {
                 attended,
                 client,

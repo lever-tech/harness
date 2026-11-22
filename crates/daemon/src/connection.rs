@@ -266,6 +266,7 @@ impl Connection {
                 key,
                 focus,
             } => self.input(session, Input::Compact { client, key, focus }),
+            Up::Warm { tag, session } => self.warm(tag, client, session),
             Up::Withdraw { session, inputs } => self.input(session, Input::Withdraw { inputs }),
             Up::Stop { session } => self.input(session, Input::Stop),
             Up::Answer {
@@ -491,6 +492,20 @@ impl Connection {
         });
 
         self.mail(id, Mail::Submit { input, load, taken });
+    }
+
+    /// Has the session `id` send the prefix the next turn would send, for
+    /// the least answer a provider takes, and answers `Done` once the
+    /// exchange is in its log. Nothing of the conversation changes: a
+    /// session at work, and one whose conversation has not begun, are
+    /// answered `Failed` with why.
+    fn warm(&self, tag: u64, client: String, id: String) {
+        // A warm is a request of this connection and no prompt: its tag
+        // names it to the session too.
+        let input = Input::Warm { client, key: tag };
+        let done = self.answer(tag, move |()| Down::Done { tag });
+
+        self.mail(id, Mail::Warm { input, done });
     }
 
     /// Asks for the session `id` to be put away, or brought `back`.
