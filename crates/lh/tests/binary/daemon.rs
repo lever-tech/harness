@@ -635,6 +635,39 @@ fn an_owner_left_alone_leaves_after_a_rest_and_not_while_somebody_is_here() {
 }
 
 #[test]
+fn an_owner_leaves_when_its_socket_is_replaced_and_spares_the_replacement() {
+    let root = tempdir();
+    let provider = Peer::start(vec![]);
+    settings(root.path(), &provider);
+    let (mut owner, mut connection) = Owner::start(root.path());
+
+    // It answers once: the watch was registered before the loop accepted.
+    connection.send(&Up::Watch).unwrap();
+    assert!(matches!(next(&connection), Down::Briefs { .. }));
+    drop(connection);
+
+    // Another listener takes the name in one step, so it cannot be the
+    // socket this owner made: no inode is reused while it is live. What
+    // stands there now is not the owner's to unlink when it leaves.
+    let socket = owner.state.join("daemon.sock");
+    let incoming = owner.state.join("incoming.sock");
+    let replacement = std::os::unix::net::UnixListener::bind(&incoming).unwrap();
+    fs::rename(&incoming, &socket).unwrap();
+    let meta = fs::symlink_metadata(&socket).unwrap();
+    let made = (meta.dev(), meta.ino());
+
+    owner.left();
+    let meta = fs::symlink_metadata(&socket).unwrap();
+    assert_eq!(
+        (meta.dev(), meta.ino()),
+        made,
+        "the owner unlinked a socket that is not its own"
+    );
+    drop(replacement);
+    assert_eq!(provider.finish().len(), 0);
+}
+
+#[test]
 fn simultaneous_autostart_has_one_owner_and_two_live_connections() {
     let root = tempdir();
     let provider = Peer::start(vec![]);

@@ -112,6 +112,13 @@ impl Server {
             .as_fd()
     }
 
+    /// Native path-change notifications for the bound socket and the
+    /// directories above it: a name that is renamed, unlinked or replaced is
+    /// seen here rather than served under another.
+    pub fn watch(&self) -> Result<host::Watch> {
+        self.bound.as_ref().expect("bound listener").watch()
+    }
+
     /// Stops accepting while retaining the directory lock through actor shutdown.
     pub fn stop_accepting(&mut self) {
         drop(self.bound.take());

@@ -72,6 +72,9 @@ pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u
             error
         }
     })?;
+    // The names this owner holds, watched so that one taken away or
+    // replaced ends the owner instead of leaving it under another's name.
+    let watch = server.watch()?;
     let log = directory.file("daemon.log", Open::Either)?;
     // SAFETY: only live owned descriptors; subsequent stdout/stderr, including
     // main's error path, go to this private append-only diagnostic file.
@@ -120,8 +123,13 @@ pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u
                 events: libc::POLLIN,
                 revents: 0,
             },
+            libc::pollfd {
+                fd: watch.fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
         ];
-        // SAFETY: both poll descriptors outlive this blocking call.
+        // SAFETY: every poll descriptor outlives this blocking call.
         let status = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, rest) };
         if status < 0 {
             let error = std::io::Error::last_os_error();
@@ -131,6 +139,12 @@ pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u
             break Err(error.into());
         }
         if cancel::CANCELLED.load(Ordering::Acquire) {
+            break Ok(());
+        }
+        // The socket or the directory above it was renamed, unlinked or
+        // replaced: this owner's name no longer reaches it, and whatever
+        // holds the name now is not this one's to remove.
+        if fds[2].revents & libc::POLLIN != 0 && !watch.valid() {
             break Ok(());
         }
         peers.retain(|peer: &lh_daemon::socket::Peer| !peer.is_closed());
