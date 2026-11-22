@@ -403,7 +403,8 @@ pub(super) enum Incoming {
     /// A line past the output limit: its first `OUTPUT_LIMIT` bytes, the
     /// rest of the line skipped; RPC correlates the prefix's id above the seam.
     Oversized { bytes: Vec<u8> },
-    /// The server broke the protocol; in words. Nothing follows.
+    /// The server broke the protocol, or its output stopped being readable;
+    /// in words. Nothing follows.
     Broken(String),
 }
 
@@ -411,8 +412,15 @@ pub(super) fn read(stdout: impl Read, sender: &SyncSender<Incoming>) {
     let mut reader = BufReader::new(stdout);
     let mut noise = 0usize;
     loop {
-        let Ok(line) = file::line(&mut reader, OUTPUT_LIMIT + 1) else {
-            return;
+        let line = match file::line(&mut reader, OUTPUT_LIMIT + 1) {
+            Ok(line) => line,
+            // A failed read is not an exit: the caller must report what went
+            // wrong, not "it exited before it answered".
+            Err(error) => {
+                let why = format!("reading its output failed: {error}");
+                let _ = sender.send(Incoming::Broken(why));
+                return;
+            }
         };
         if line.is_empty() {
             return;
