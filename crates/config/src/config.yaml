@@ -39,17 +39,19 @@ models:
     extra_body: {cache_control: {type: ephemeral, ttl: 1h}}
     cache_ttl: 1h
     cost: *claude_cost
-  chatgpt:
-    provider: providers/chatgpt
-    # Run lh auth login, then replace MODEL with the provider's model id.
-    id: MODEL
-    # How long the provider keeps a prompt: it says when a session is cold.
-    cache_ttl: 1h
-    media: [image/png, image/jpeg, image/webp, image/gif, application/pdf]
+  # ChatGPT by OAuth stays commented until its model id is known: run
+  # `lh auth login`, then uncomment this model and `chatgpt` below, and
+  # replace MODEL with the id the login reports.
+  # chatgpt:
+  #   provider: providers/chatgpt
+  #   id: MODEL
+  #   # How long the provider keeps a prompt: it says when a session is cold.
+  #   cache_ttl: 1h
+  #   media: [image/png, image/jpeg, image/webp, image/gif, application/pdf]
 profiles:
   claude: {model: models/claude}
   openrouter: {model: models/openrouter}
-  chatgpt: {model: models/chatgpt}
+  # chatgpt: {model: models/chatgpt}
 # More that a profile may set; `lh config help` has the rest:
 #   rules: [instructions.md]      the system prompt, in place of the built-in
 #   mcp: [servers/slack]          MCP servers it may use, defined under any key:

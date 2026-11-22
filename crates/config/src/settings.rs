@@ -311,11 +311,21 @@ pub fn frame(cfg: &Config, messages: &[Message]) -> Frame {
         lh_core::conversation::used(messages, "agent"),
     )
 }
+/// `text`, a tool's description, with what `load` reads after it, as
+/// `shell_schema` carries it: the schemas of `mcp` and of `agent` say nothing
+/// of the mounts, and a profile with no shell has no other tool to say them.
+fn with_mounts(text: &str, mounted: &str) -> String {
+    match mounted.trim_end() {
+        "" => text.trim_end().to_owned(),
+        mounted => format!("{}\n\n{mounted}", text.trim_end()),
+    }
+}
 /// Build the same frame from authoritative tool-usage facts without copying the
 /// conversation into a view. Edits reset those facts in the sole History.
 pub(crate) fn frame_with_tools(cfg: &Config, used_mcp: bool, used_agent: bool) -> Frame {
     let profile = &cfg.profile;
-    // What `load` reads is said once, by the first shell.
+    // What `load` reads is said once, by the first tool that reads it: the
+    // first shell, else `mcp`, else `agent`.
     let mut mounted = cfg.prompts.mounts.as_str();
     let mut tools = Vec::new();
 
@@ -328,7 +338,7 @@ pub(crate) fn frame_with_tools(cfg: &Config, used_mcp: bool, used_agent: bool) -
             text,
             shell.timeout_s.0,
             &profile.media,
-            mounted,
+            std::mem::take(&mut mounted),
         );
 
         // A shell that reads its command from stdin has no `load`: its
@@ -339,17 +349,20 @@ pub(crate) fn frame_with_tools(cfg: &Config, used_mcp: bool, used_agent: bool) -
             properties.remove("load");
         }
         tools.push(tool);
-        mounted = "";
     }
 
     if !profile.mcp.is_empty() || used_mcp {
         let mcp = lh_core::conversation::mcp_schema;
 
-        tools.push(mcp(&cfg.prompts.mcp, MCP_TIMEOUT_S));
+        let text = with_mounts(&cfg.prompts.mcp, std::mem::take(&mut mounted));
+        tools.push(mcp(&text, MCP_TIMEOUT_S));
     }
     if !profile.agents.is_empty() || used_agent {
-        tools.push(lh_core::conversation::agent_schema(
-            &cfg.prompts.agent,
+        let agent = lh_core::conversation::agent_schema;
+
+        let text = with_mounts(&cfg.prompts.agent, std::mem::take(&mut mounted));
+        tools.push(agent(
+            &text,
             profile.max_running_agents.0,
             profile.shells.first().map(|shell| shell.name.as_str()),
         ));

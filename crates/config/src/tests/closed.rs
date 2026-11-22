@@ -193,6 +193,49 @@ fn shells_are_tools_by_their_names_in_the_order_written() {
 }
 
 #[test]
+fn a_profile_without_a_shell_says_what_load_reads_on_the_tool_that_has_it() {
+    // `mcp` and `agent` read the mounts too, so a profile that offers no
+    // shell says them on the first tool it does offer, and once.
+    let body = format!(
+        "servers: {{on: {{command: [cat]}}}}\nprofiles:\n  a:\n    model: {INLINE}\n    shells: []\n    mcp: [servers/on]\n    agents: [b]\n  b:\n    model: {INLINE}\n"
+    );
+    let tree = files(&[("/home/config.yaml", &body)]).unwrap();
+    let mut cfg = parse(&tree, Some("a")).unwrap();
+
+    cfg.prompts.mounts = "Mounts for `load` as MOUNT/PATH: docs.".into();
+
+    let frame = crate::settings::frame(&cfg, &[]);
+    let names: Vec<_> = (frame.tools.iter())
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    let says = |at: usize| frame.tools[at].to_string().contains("Mounts for `load`");
+
+    assert_eq!(names, ["mcp", "agent"]);
+    assert!(says(0) && !says(1), "{}", frame.tools[0]);
+
+    // Without `mcp` it is `agent`'s to say.
+    let body = format!(
+        "profiles:\n  a:\n    model: {INLINE}\n    shells: []\n    agents: [b]\n  b:\n    model: {INLINE}\n"
+    );
+    let tree = files(&[("/home/config.yaml", &body)]).unwrap();
+    let mut cfg = parse(&tree, Some("a")).unwrap();
+
+    cfg.prompts.mounts = "Mounts for `load` as MOUNT/PATH: docs.".into();
+
+    let frame = crate::settings::frame(&cfg, &[]);
+
+    assert_eq!(frame.tools.len(), 1);
+    assert!(frame.tools[0].to_string().contains("Mounts for `load`"));
+
+    // A profile with no tool at all has nothing to say them on.
+    let body = format!("profiles:\n  a:\n    model: {INLINE}\n    shells: []\n");
+    let tree = files(&[("/home/config.yaml", &body)]).unwrap();
+    let none = parse(&tree, Some("a")).unwrap();
+
+    assert!(crate::settings::frame(&none, &[]).tools.is_empty());
+}
+
+#[test]
 fn inline_and_named_records_resolve_to_the_same_settings() {
     let body = format!(
         "providers: {{p: {{endpoint: https://provider.invalid/x}}}}\nmodels: {{m: {{id: m, provider: providers/p}}}}\npolicy: &policy {{shell: allow}}\ntools: &tools {{mcp: mcp.md}}\nprofiles:\n  a: {{model: models/m, policy: *policy, tool_descriptions: *tools}}\n  b: {{model: {INLINE}, policy: {{shell: allow}}, tool_descriptions: {{mcp: mcp.md}}}}\n"
@@ -541,6 +584,61 @@ fn merged_policy_rules_precede_written_rules_so_the_later_match_wins() {
         Rules::verdict(rules.decide("pwd")),
         &Verdict::Action(Action::Deny)
     );
+}
+
+#[test]
+fn a_parent_rule_of_a_shell_only_the_child_offers_resolves_for_the_child() {
+    use lh_core::policy::{Action, Rules, Verdict};
+    // A profile's rule may name a shell it lacks: it binds the agents it
+    // starts, whose own profiles have that shell. The last rule wins.
+    let body = format!(
+        "shells:\n  db: {{command: [psql, -c]}}\nprofiles:\n  parent:\n    model: {INLINE}\n    agents: [child]\n    policy: {{db: {{'.*': [./bin/approve], 'select .*': allow}}}}\n  child:\n    model: {INLINE}\n    shells: [shells/db]\n"
+    );
+    let tree = files(&[("/home/config.yaml", &body)]).unwrap();
+    let parent = parse(&tree, Some("parent")).unwrap();
+    let child = parse(&tree, Some("child")).unwrap();
+
+    // The parent offers the child, and the shell of every default, not the
+    // shell the rule is of.
+    let names: Vec<_> = (crate::settings::frame(&parent, &[]).tools.iter())
+        .map(|tool| tool["name"].as_str().unwrap().to_owned())
+        .collect();
+
+    assert_eq!(names, ["shell", "agent"]);
+
+    let rules = parent.profile.policy.rules("db");
+    assert_eq!(
+        Rules::verdict(rules.decide("select 1")),
+        &Verdict::Action(Action::Allow)
+    );
+
+    // A program rule of that shell resolves against the file that wrote it.
+    let mut policy = parent.profile.policy.clone();
+    let programs: Vec<_> = (policy.programs("db"))
+        .map(|argv| argv.program.to_string_lossy().into_owned())
+        .collect();
+
+    assert_eq!(programs, ["/home/bin/approve"]);
+
+    // The child offers the shell, and the file is one `lh config check` reads.
+    let shells: Vec<_> = (child.profile.shells.iter())
+        .map(|shell| shell.name.as_str())
+        .collect();
+
+    assert_eq!(shells, ["db"]);
+
+    let prompts = Prompts {
+        instructions: INSTRUCTIONS.to_owned(),
+        compact: "Summarize.".to_owned(),
+        shells: Default::default(),
+        mcp: MCP.to_owned(),
+        agent: AGENT.to_owned(),
+        mounts: String::new(),
+    };
+    let prompts_of = |_: &crate::settings::Profile| Ok(prompts.clone());
+    let checked = crate::check::check(Path::new("/home/config.yaml"), &tree, prompts_of).unwrap();
+
+    assert!(checked.errors.is_empty(), "{}", checked.report(false));
 }
 
 #[test]
