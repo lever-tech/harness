@@ -17,9 +17,10 @@ use std::{collections::BTreeMap, path::PathBuf};
 pub fn configured(
     config: &Config,
     (shells, directory): (Vec<Shell>, PathBuf),
+    id: &str,
     clock: &Clock,
 ) -> (Vec<Record>, machine::Config) {
-    let (frame, machine) = framed(config);
+    let (frame, machine) = framed(config, id);
 
     let opening = vec![
         Record::Session(Header {
@@ -41,9 +42,9 @@ pub fn configured(
     (opening, machine)
 }
 
-/// What a profile asks of a session, whenever it is read: the frame its
-/// requests carry, and what the machine holds the session to.
-pub(crate) fn framed(config: &Config) -> (Frame, machine::Config) {
+/// What a profile asks of the session `id`, whenever it is read: the frame
+/// its requests carry, and what the machine holds the session to.
+pub(crate) fn framed(config: &Config, id: &str) -> (Frame, machine::Config) {
     let frame = lh_config::settings::frame(config, &[]);
     let limits = |shell: &lh_config::layer::ShellSpec| machine::ShellLimits {
         name: shell.name.clone(),
@@ -56,6 +57,7 @@ pub(crate) fn framed(config: &Config) -> (Frame, machine::Config) {
         view: !config.profile.media.is_empty(),
         retry: Budget {
             elapsed_ms: u64::from(config.profile.retry_budget_s) * 1000,
+            seed: seed(id),
             ..Budget::default()
         },
         compact_threshold: config
@@ -72,6 +74,22 @@ pub(crate) fn framed(config: &Config) -> (Frame, machine::Config) {
     };
 
     (frame, machine)
+}
+
+/// The spread of the session `id`'s retries: a seed of its own, the same on
+/// every start, and never zero, which would spread nothing.
+fn seed(id: &str) -> u64 {
+    // FNV-1a over the id's bytes: short ids still mix every bit.
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+
+    let mut hash = OFFSET;
+    for byte in id.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(PRIME);
+    }
+
+    hash.max(1)
 }
 
 /// The profile's own request, with policy-program paths already resolved by config.
@@ -113,4 +131,21 @@ fn root(config: &Config) -> Grant {
         },
         layer(config),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::seed;
+
+    #[test]
+    fn each_session_seeds_a_retry_spread_of_its_own() {
+        let root = seed("root");
+        let child = seed("root/review");
+
+        assert_ne!(root, 0);
+        assert_ne!(child, 0);
+        assert_ne!(root, child);
+        // A session that starts again waits as it did: the seed is its id's.
+        assert_eq!(root, seed("root"));
+    }
 }

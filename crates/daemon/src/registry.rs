@@ -59,6 +59,10 @@ pub const PARENT: &str = "0000000000000000";
 /// Who tells a parent, in its log, that agents it started ended a turn.
 pub const CHILDREN: &str = "0000000000000001";
 
+/// How long a shutdown waits for the sessions to stop before closing what
+/// is left where it is.
+pub const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
+
 /// What starts a session's actor.
 pub trait Host {
     /// Starts a session on a thread of its own.
@@ -187,7 +191,8 @@ pub enum Post {
     /// else is here. With no turn running the owner leaves for it, as on
     /// `Close`. The reply is whether it leaves.
     Yield(Sink<bool>),
-    /// Stops turns, waits for their synced completion, then closes all actors.
+    /// Stops turns, then closes all actors: when every turn has stopped,
+    /// or when `SHUTDOWN_WAIT` is up.
     Shutdown,
     Close,
 }
@@ -237,7 +242,9 @@ pub struct Registry<H> {
     watchers: Vec<Sink<Down>>,
     lives: u64,
     used: u64,
-    closing: bool,
+    /// When the registry stops taking turns and closes what is left: a
+    /// shutdown's deadline, and `None` until one begins.
+    shutdown_at: Option<Moment>,
 }
 
 fn unknown(id: &str) -> Error {
@@ -281,7 +288,7 @@ impl<H: Host> Registry<H> {
             watchers: Vec::new(),
             lives: 0,
             used: 0,
-            closing: false,
+            shutdown_at: None,
         };
         (registry, mailbox)
     }
@@ -296,7 +303,20 @@ impl<H: Host> Registry<H> {
 
     /// When the registry wants `Post::Tick` unless other mail comes first.
     pub fn deadline(&self) -> Option<Moment> {
-        self.waits.iter().filter_map(|wait| wait.until).min()
+        let waits = self.waits.iter().filter_map(|wait| wait.until).min();
+
+        // A shutdown is due when its wait is up, whatever else is waited
+        // for.
+        [self.shutdown_at, waits].into_iter().flatten().min()
+    }
+
+    /// Begins a shutdown: no more turns are taken, and the sessions have
+    /// until `SHUTDOWN_WAIT` has passed to stop before they are closed as
+    /// they are.
+    fn close_by(&mut self, now: Moment) {
+        let wait = SHUTDOWN_WAIT.as_millis() as u64;
+
+        self.shutdown_at.get_or_insert(now.after(wait));
     }
 
     /// The thread's body: mail until `Close`, a tick when one is due.
@@ -394,14 +414,16 @@ impl<H: Host> Registry<H> {
             Post::Tick => {}
 
             Post::Yield(mut reply) => {
-                let rests = self.live.keys().all(|id| !self.busy(id));
+                let idle = self.live.keys().all(|id| !self.busy(id));
 
-                let _ = reply.send(rests);
-                self.closing |= rests;
+                let _ = reply.send(idle);
+                if idle {
+                    self.close_by(now);
+                }
             }
 
             Post::Shutdown => {
-                self.closing = true;
+                self.close_by(now);
                 let ids: Vec<_> = self.live.keys().cloned().collect();
                 for id in ids {
                     let _ =
@@ -417,11 +439,17 @@ impl<H: Host> Registry<H> {
             }
         }
 
-        if self.closing && self.live.keys().all(|id| !self.busy(id)) {
-            for entry in self.live.values() {
-                let _ = entry.handle.mail(Mail::Close);
+        // A shutdown ends when every turn has stopped, or when waiting for
+        // one that will not stop has taken `SHUTDOWN_WAIT`.
+        if let Some(deadline) = self.shutdown_at {
+            let stopped = self.live.keys().all(|id| !self.busy(id));
+
+            if deadline <= now || stopped {
+                for entry in self.live.values() {
+                    let _ = entry.handle.mail(Mail::Close);
+                }
+                return false;
             }
-            return false;
         }
 
         self.settle(now);
