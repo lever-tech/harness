@@ -575,3 +575,41 @@ fn a_chat_call_id_goes_to_claude_hashed_and_a_hash_lookalike_is_hashed_again() {
     assert_eq!(uses, ["lh_0e09fe379e5a69a5", "lh_c5136db9eb11ec73"]);
     assert_eq!(results, uses);
 }
+
+#[test]
+fn usage_counts_never_fall_and_cache_creation_merges_field_by_field() {
+    let mut values = vec![json!({"type":"message_start","message":{"id":"msg","type":"message",
+        "role":"assistant","content":[],"stop_reason":null,
+        "usage":{"input_tokens":10,"output_tokens":1,"cache_read_input_tokens":200,
+            "cache_creation_input_tokens":30,
+            "cache_creation":{"ephemeral_5m_input_tokens":10,"ephemeral_1h_input_tokens":20}}}})];
+    values.extend(block(0, json!({"type":"text","text":"hi"}), &[]));
+    values.push(json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},
+        "usage":{"input_tokens":5,"output_tokens":7,"cache_read_input_tokens":100,
+            "cache_creation":{"ephemeral_5m_input_tokens":30}}}));
+    values.push(json!({"type":"message_stop"}));
+
+    let usage = decoded(&values).unwrap().usage.unwrap();
+    // A count that fell is the older total: the start's counts stand.
+    assert_eq!((usage.prompt_tokens, usage.completion_tokens), (240, 7));
+    assert_eq!(
+        (usage.cached_tokens, usage.cache_write_tokens),
+        (Some(200), Some(30))
+    );
+    // The delta fills the cache split field by field, not the whole object.
+    assert_eq!(usage.cache_write_1h_tokens, Some(20));
+}
+
+#[test]
+fn an_odd_usage_object_leaves_the_counts_unknown_not_the_reply_failed() {
+    for usage in [json!({"output_tokens": 1}), json!(7)] {
+        let mut values = vec![json!({"type":"message_start","message":{"id":"msg","type":"message",
+            "role":"assistant","content":[],"stop_reason":null,"usage":usage.clone()}})];
+        values.extend(block(0, json!({"type":"text","text":"hi"}), &[]));
+        values.extend(end("end_turn"));
+
+        let reply = decoded(&values).unwrap();
+        assert_eq!(reply.message.content.as_deref(), Some("hi"), "{usage}");
+        assert!(reply.usage.is_none(), "{usage}");
+    }
+}

@@ -86,7 +86,7 @@ pub struct PolicyRecord {
     pub why: Option<String>,
     pub approval: Option<Approval>,
     /// Every input the call was given, frozen before the decision: the
-    /// name it gave and the value that name meant (`docs/contract.md`, 5).
+    /// name it gave and the value that name meant.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub loads: Vec<crate::value::Load>,
 }

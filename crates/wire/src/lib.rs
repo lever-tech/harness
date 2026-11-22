@@ -64,8 +64,25 @@ impl Reasoning {
 const REPLAY_LIMIT: usize = 2 * 1024 * 1024;
 /// Items of one reply's provider state.
 const ITEM_LIMIT: usize = 64;
+/// The bytes the items of a reply's state take, each encoded alone: the one
+/// measure a streamed item adds to and the provider's final array is held to,
+/// so what a decoder accepts a frame at a time it also accepts whole. `None`
+/// past `ITEM_LIMIT` items or `REPLAY_LIMIT` bytes.
+fn state_bytes(items: &[Value]) -> Option<usize> {
+    if items.len() > ITEM_LIMIT {
+        return None;
+    }
+    let mut bytes = 0;
+    for item in items {
+        bytes += crate::json::encode(item, REPLAY_LIMIT).ok()?.len();
+        if bytes > REPLAY_LIMIT {
+            return None;
+        }
+    }
+    Some(bytes)
+}
 fn bounded(items: &[Value]) -> bool {
-    items.len() <= ITEM_LIMIT && crate::json::encode(&items, REPLAY_LIMIT).is_ok()
+    state_bytes(items).is_some()
 }
 fn append(out: &mut String, text: &str, limit: usize) -> Result<()> {
     if text.len() > limit.saturating_sub(out.len()) {

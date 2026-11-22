@@ -286,3 +286,24 @@ fn a_cut_refusal_and_empty_reply_each_carry_their_own_name() {
         assert_eq!(reply.unwrap_err().name(), name);
     }
 }
+
+#[test]
+fn a_partial_usage_object_leaves_the_counts_unknown_not_the_reply_failed() {
+    let message = json!({"id":"m","type":"message","role":"assistant","status":"completed",
+            "content":[{"type":"output_text","text":"answer"}]});
+    for usage in [
+        json!({"output_tokens": 1}),
+        json!({"prompt_tokens": 3, "output_tokens": 1}),
+        json!(7),
+    ] {
+        let values = [
+            json!({"type":"response.created","response":{"id":"resp"}}),
+            json!({"type":"response.completed","response":{"id":"resp",
+                "output":[message.clone()],"usage":usage.clone()}}),
+        ];
+        let decoder = decoder(&events(&values)).unwrap();
+        assert!(decoder.usage().unwrap().is_none(), "{usage}");
+        let reply = decoder.result().unwrap();
+        assert_eq!(reply.message.content.as_deref(), Some("answer"));
+    }
+}
