@@ -1,5 +1,6 @@
 //! The draft goes to the person's editor and comes back from it.
 use super::*;
+use lh_view::keys::Keymap;
 
 #[test]
 fn the_draft_goes_to_the_editor_and_what_it_left_is_the_draft() {
@@ -103,4 +104,76 @@ fn ctrl_underscore_takes_back_the_last_edit_of_the_draft() {
     press(&mut app, control('_'));
     let back = text(&mut app);
     assert!(back.contains("a draft"), "{back}");
+}
+
+/// A tall draft's border counts the rows it hides, and alt+up/down moves
+/// what shows a row without moving the caret; what fits whole says nothing.
+#[test]
+fn alt_up_and_down_scroll_a_tall_draft_and_its_hidden_rows_are_counted() {
+    let alt = |code| Key {
+        alt: true,
+        ..Key::new(code)
+    };
+    let mut app = following();
+    app.handle(
+        Occurrence::Resize {
+            width: 20,
+            height: 6,
+        },
+        0,
+    );
+    app.handle(Occurrence::Paste("one\ntwo\nthree\nfour\nfive".into()), 0);
+
+    // A third of six rows shows two: three stand above the window.
+    let screen = text(&mut app);
+    let rows: Vec<&str> = screen.lines().collect();
+    let border = rows.iter().rposition(|row| row.starts_with('─')).unwrap();
+    assert!(rows[border].contains("↑ 3"), "{}", rows[border]);
+    assert_eq!(&rows[border + 1..], ["four", "five"]);
+
+    // One row back: the row under the window is counted too, and the
+    // caret stays where the paste left it, out of sight.
+    assert!(press(&mut app, alt(Code::Up)).is_empty());
+    let screen = text(&mut app);
+    let rows: Vec<&str> = screen.lines().collect();
+    assert!(rows[border].contains("↑ 2 ↓ 1"), "{}", rows[border]);
+    assert_eq!(&rows[border + 1..], ["three", "four"]);
+
+    // Down again is the end of the draft.
+    assert!(press(&mut app, alt(Code::Down)).is_empty());
+    let screen = text(&mut app);
+    let rows: Vec<&str> = screen.lines().collect();
+    assert!(rows[border].contains("↑ 3"), "{}", rows[border]);
+    assert_eq!(&rows[border + 1..], ["four", "five"]);
+
+    // Every row in sight: the border has nothing to count.
+    app.handle(
+        Occurrence::Resize {
+            width: 20,
+            height: 21,
+        },
+        0,
+    );
+    let screen = text(&mut app);
+    let rows: Vec<&str> = screen.lines().collect();
+    let border = rows.iter().rposition(|row| row.starts_with('─')).unwrap();
+    assert!(!rows[border].contains('↑') && !rows[border].contains('↓'));
+    assert!(screen.contains("one") && screen.contains("five"));
+}
+
+#[test]
+fn a_keymap_set_on_the_app_binds_a_key_that_was_not_bound() {
+    let mut app = following();
+    let overrides = BTreeMap::from([("alt+x".to_owned(), "zoom".to_owned())]);
+
+    app.set_keymap(Keymap::with_overrides(&overrides).unwrap());
+    press(
+        &mut app,
+        Key {
+            alt: true,
+            ..char('x')
+        },
+    );
+
+    assert!(text(&mut app).contains("every output and thought"));
 }

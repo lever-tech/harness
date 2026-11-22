@@ -38,8 +38,13 @@ pub struct Composer {
     killing: bool,
     width: Option<u16>,
     scroll: usize,
-    /// The last layout showed fewer rows than the draft has.
-    hidden: bool,
+    /// The rows the last layout had, and those it showed: what is out of
+    /// sight on either side is the border's to count.
+    rows: usize,
+    height: usize,
+    /// What shows was moved apart from the caret: the caret stays where
+    /// it is, in sight or not, until it or the draft moves.
+    free: bool,
     goal: Option<usize>,
     refused: Option<Refused>,
 }
@@ -230,7 +235,8 @@ impl Composer {
         true
     }
 
-    /// Lay out with the same wrapped rows used by vertical motion, keeping the caret visible.
+    /// Lay out with the same wrapped rows used by vertical motion, keeping
+    /// the caret visible unless the viewport itself was moved.
     pub fn lay(&mut self, width: u16, rows: u16) -> Laid {
         if self.width != Some(width) {
             self.goal = None;
@@ -248,20 +254,30 @@ impl Composer {
             };
         }
         let height = usize::from(rows);
-        self.hidden = total_rows > height;
-        self.scroll = self.scroll.min(position.0);
-        self.scroll = self.scroll.max((position.0 + 1).saturating_sub(height));
-        self.scroll = self.scroll.min(total_rows.saturating_sub(height));
+        self.rows = total_rows;
+        self.height = height;
+        if self.free {
+            self.scroll = self.scroll.min(total_rows.saturating_sub(height));
+        } else {
+            self.scroll = self.scroll.min(position.0);
+            self.scroll = self.scroll.max((position.0 + 1).saturating_sub(height));
+            self.scroll = self.scroll.min(total_rows.saturating_sub(height));
+        }
         let lines = wrapped
             .into_iter()
             .skip(self.scroll)
             .take(height)
             .map(|row| row.line)
             .collect();
+        let cursor = position
+            .0
+            .checked_sub(self.scroll)
+            .filter(|row| *row < height)
+            .map(|row| (row as u16, position.1 as u16));
 
         Laid {
             lines,
-            cursor: Some(((position.0 - self.scroll) as u16, position.1 as u16)),
+            cursor,
             scroll: self.scroll,
             total_rows,
         }
@@ -279,6 +295,7 @@ impl Composer {
         if text.is_empty() {
             return Ok(());
         }
+        self.free = false;
         self.undo.record(&self.text, self.cursor, typing);
         self.text.insert_str(self.cursor, text);
         self.cursor = motion::ceil(&self.text, self.cursor + text.len());
@@ -291,6 +308,7 @@ impl Composer {
         if start == end {
             return;
         }
+        self.free = false;
         self.undo.record(&self.text, self.cursor, false);
         self.text.replace_range(start..end, "");
         self.cursor = motion::ceil(&self.text, start);
@@ -335,6 +353,7 @@ impl Composer {
     /// Move without editing; every target is a cluster boundary.
     fn focus(&mut self, at: usize) {
         self.stop();
+        self.free = false;
         self.cursor = at;
     }
 
@@ -364,6 +383,7 @@ impl Composer {
     /// Undo or redo a whole edit while restoring its exact cluster caret.
     fn restore(&mut self, redo: bool) {
         self.stop();
+        self.free = false;
         if let Some(state) = self.undo.restore(&self.text, self.cursor, redo) {
             self.text = state.text;
             self.cursor = state.cursor;
@@ -375,6 +395,7 @@ impl Composer {
         self.stop();
         self.undo = Undo::default();
         self.scroll = 0;
+        self.free = false;
         self.refused = None;
     }
 
@@ -404,11 +425,28 @@ impl Composer {
         }
     }
 
+    /// Move what the draft shows a row without moving its caret: back
+    /// towards the first row, or on towards the last. Says whether it
+    /// moved. The caret may leave sight until it or the draft moves.
+    pub fn scroll(&mut self, down: bool) -> bool {
+        let most = self.rows.saturating_sub(self.height);
+        let next = match down {
+            true => self.scroll.saturating_add(1).min(most),
+            false => self.scroll.saturating_sub(1),
+        };
+        if next == self.scroll {
+            return false;
+        }
+        self.scroll = next;
+        self.free = true;
+        true
+    }
+
     /// The wheel over a draft that shows only a part of itself: the caret
     /// goes `rows` up or down, and what shows follows it. False where the
     /// draft shows whole, and the wheel is for something else.
     pub fn wheel(&mut self, down: bool, rows: usize) -> bool {
-        if !self.hidden {
+        if self.rows <= self.height {
             return false;
         }
 
