@@ -28,11 +28,13 @@ use std::{
 /// which a field may replace: the engine's, not the configuration's.
 pub const COMPACT: &str = include_str!("prompts/compact.md");
 
-/// What a file says of a client: how it looks, and what the border of the
-/// draft says of a session.
+/// What a file says of a client: how it looks, whether it notifies, the
+/// keys it binds, and what the border of the draft says of a session.
 pub struct Looks {
     pub theme: lh_front::theme::Theme,
     pub border: Vec<lh_front::border::Part>,
+    pub notify: bool,
+    pub keys: BTreeMap<String, String>,
 }
 
 /// One selected profile and the shared settings, as `lh-config` resolved them
@@ -92,15 +94,22 @@ impl Config {
         settings::Config::offered(&tree(&path)?)
     }
 
-    /// How the file at `path` says a client looks, and what the border of
-    /// the draft says of a session.
+    /// How the file at `path` says a client looks and notifies, the keys it
+    /// binds, and what the border of the draft says of a session.
     pub fn looks(path: &Path) -> Result<Looks> {
         let path = absolute(path)?;
         let looks = tree(&path).and_then(|tree| {
             let theme = lh_config::theme::theme(&tree)?;
             let border = lh_config::border::border(&tree)?;
+            let notify = lh_config::notify::notify(&tree)?;
+            let keys = lh_config::keys::keys(&tree)?;
 
-            Ok(Looks { theme, border })
+            Ok(Looks {
+                theme,
+                border,
+                notify,
+                keys,
+            })
         });
 
         looks.map_err(|error| root_place(error, &path))

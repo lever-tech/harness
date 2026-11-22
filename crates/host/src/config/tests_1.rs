@@ -583,3 +583,20 @@ fn a_sessions_shells_keep_what_it_has_and_an_override_names_one() {
     assert_eq!(error.name(), "UnknownShell");
     assert!(located(&error, lh_core::argv::SHELL_NAME), "{error}");
 }
+
+#[test]
+fn a_files_notify_and_keys_are_read_with_their_defaults() {
+    let (_tmp, path) = dir(&json!({"notify": false, "keys": {"ctrl+n": "new"}}));
+    let looks = Config::looks(&path).unwrap();
+    assert!(!looks.notify);
+    assert_eq!(
+        looks.keys,
+        BTreeMap::from([("ctrl+n".to_owned(), "new".to_owned())])
+    );
+
+    // A file that says nothing notifies and binds none.
+    put(&path, json!({}));
+    let looks = Config::looks(&path).unwrap();
+    assert!(looks.notify);
+    assert!(looks.keys.is_empty());
+}

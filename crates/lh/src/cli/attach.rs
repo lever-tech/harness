@@ -6,7 +6,7 @@
 //! session.
 use super::{Invocation, config_path, resolve::Wanted, setup};
 use lh_core::error::{Error, Fact, Result};
-use lh_daemon::client::{self, Connection, Launch};
+use lh_daemon::client::{self, Connection};
 use lh_host::{
     clock::Clock,
     config::{Config, Looks},
@@ -18,10 +18,9 @@ use lh_view::{
     page::lines::Env,
 };
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     io::{IsTerminal, Write},
     os::fd::AsRawFd,
-    path::PathBuf,
     sync::mpsc::{self, Receiver, TryRecvError},
     thread,
     time::{Duration, Instant},
@@ -153,6 +152,8 @@ pub(super) fn looks(invocation: &Invocation<'_>) -> Result<Looks> {
         Err(error) if error.name() == Error::FILE_NOT_FOUND => Ok(Looks {
             theme: Default::default(),
             border: lh_front::border::Part::unsaid(),
+            notify: true,
+            keys: BTreeMap::new(),
         }),
         read => read,
     }
@@ -167,40 +168,6 @@ fn connect(invocation: &Invocation<'_>) -> Result<Connection> {
 /// new name without one.
 fn connect_as(invocation: &Invocation<'_>, client: Option<String>) -> Result<Connection> {
     super::connect(invocation, true, client)
-}
-
-/// How to reach the owner again, read from the invocation and owned: a
-/// reconnect is made on a thread of its own, which outlives the invocation
-/// this client was asked with. It connects the way every terminal entry does.
-struct Reconnect {
-    host: Option<String>,
-    state: PathBuf,
-    launch: Launch,
-}
-
-impl Reconnect {
-    /// Reads what a connection needs, or says what kept it from being read.
-    fn read(invocation: &Invocation<'_>) -> Result<Self> {
-        Ok(Self {
-            host: invocation.get("host").map(str::to_owned),
-            state: setup::state_dir(invocation)?,
-            launch: setup::launch(invocation)?,
-        })
-    }
-
-    /// Connects under `client`: through the command `--host` names, which
-    /// nothing is started for, or to the owner of the state here.
-    fn connect(self, client: String) -> Result<Connection> {
-        if let Some(command) = self.host {
-            return client::through(&command, true, Some(client));
-        }
-
-        let mut launch = self.launch;
-        launch.attended = true;
-        launch.client = Some(client);
-
-        client::connect_or_start_with(&self.state, &launch)
-    }
 }
 
 fn require_tty() -> Result<()> {
@@ -219,6 +186,16 @@ fn open(
     prompt: Option<String>,
 ) -> Result<u8> {
     require_tty()?;
+
+    // A binding that does not read is said while the screen is still the
+    // shell's: a typo in the file is a message, not a client in raw mode.
+    let keymap = if looks.keys.is_empty() {
+        None
+    } else {
+        Some(lh_view::keys::Keymap::with_overrides(&looks.keys)?)
+    };
+    let notify = looks.notify;
+
     let mut terminal = Terminal::enter()?;
     terminal.dress(&looks.theme);
     let (width, height) = terminal.size();
@@ -241,6 +218,12 @@ fn open(
     let client: String = connection.identity().into();
     let mut app = App::new(session, client.clone(), origin, env, width, height)
         .map_err(|fault| Error::new("Keymap").with(Fact::Reason(format!("{fault:?}"))))?;
+    app.set_notify(notify);
+
+    if let Some(keymap) = keymap {
+        app.set_keymap(keymap);
+    }
+
     let mut now = || lived.millis(&clock);
 
     let mut connection = Some(connection);
@@ -302,7 +285,7 @@ fn open(
                     // An owner that takes its time to answer is no reason to
                     // freeze the screen: the attempt is made away from here,
                     // and the loop hears of it on a tick.
-                    Intent::Connect if pending.is_none() => match Reconnect::read(invocation) {
+                    Intent::Connect if pending.is_none() => match setup::Target::read(invocation) {
                         Ok(how) => {
                             let (says, back) = mpsc::channel();
                             let client = client.clone();
@@ -311,7 +294,7 @@ fn open(
                                 .name("attach-reconnect".into())
                                 .spawn(move || {
                                     // A client that left wants no answer.
-                                    let _ = says.send(how.connect(client));
+                                    let _ = says.send(how.connect(true, Some(client)));
                                 })?;
                             pending = Some(back);
                         }
