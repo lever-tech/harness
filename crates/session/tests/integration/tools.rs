@@ -1043,7 +1043,7 @@ fn invalid_sends_and_unknown_child_actions_never_schedule_a_worker() {
 }
 
 #[test]
-fn auto_bypasses_denies_for_both_tools_and_view_is_an_offered_fact() {
+fn auto_keeps_denies_and_promotes_asks_for_all_tools_with_view_offered() {
     for (tool, args) in [
         (
             "mcp",
@@ -1055,19 +1055,48 @@ fn auto_bypasses_denies_for_both_tools_and_view_is_an_offered_fact() {
         ),
         ("shell", json!({"command": "true", "view": true})),
     ] {
-        let cfg = Config {
+        // Explicit deny rules stay denied even under `--auto`.
+        let denied = Config {
             view: true,
             ..unasked(offered(
                 json!({"mcp": {".*": "deny"}, "agent": {".*": "deny"}, "shell": {".*": "deny"}}),
             ))
         };
-        let mut session = Session::new(cfg);
+        let mut session = Session::new(denied);
+        session.prompt("go");
+        batch(&mut session, vec![call("one", tool, args.clone())]);
+        assert!(!session.runs("one"));
+        let policy = session
+            .log
+            .iter()
+            .find_map(|record| match record {
+                Record::Policy(policy) if policy.tool_call_id == "one" => Some(policy),
+                _ => None,
+            })
+            .expect("policy record for denied call");
+        assert_eq!(policy.decision, Some(Action::Deny));
+        assert_eq!(policy.rule, Some(1));
+
+        // Explicit ask rules are promoted to allow under `--auto`.
+        let asked = Config {
+            view: true,
+            ..unasked(offered(
+                json!({"mcp": {".*": "ask"}, "agent": {".*": "ask"}, "shell": {".*": "ask"}}),
+            ))
+        };
+        let mut session = Session::new(asked);
         session.prompt("go");
         batch(&mut session, vec![call("one", tool, args)]);
         assert!(session.runs("one"));
         let policy = session.machine.state().decision("one").unwrap();
         assert_eq!(policy.decision, Some(Action::Allow));
-        assert!(policy.rule.is_none());
+        assert_eq!(policy.rule, Some(1));
+        assert!(
+            policy
+                .why
+                .as_deref()
+                .is_some_and(|why| why.contains("allowed by --auto"))
+        );
     }
 }
 

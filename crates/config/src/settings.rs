@@ -204,9 +204,10 @@ pub struct Config {
     pub prompts: Prompts,
     /// The configuration file, which an error names.
     pub path: PathBuf,
-    /// `--auto`: every call is allowed without consulting `policy`. A
-    /// process flag, never a field of the configuration file, and it follows
-    /// this process's turns, including the children they start.
+    /// `--auto`: calls that `policy` would ask about are allowed while
+    /// `deny` rules stay enforced. A process flag, never a field of the
+    /// configuration file, and it follows this process's turns, including
+    /// the children they start.
     pub auto: bool,
 }
 impl Config {
