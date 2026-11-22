@@ -16,12 +16,12 @@
 use lh_view::command::Action;
 
 /// One command, what a page does for it, and when.
-pub struct Entry {
-    pub action: Action,
+struct Entry {
+    action: Action,
     /// What a person does in the page for it.
-    pub mapping: &'static str,
+    mapping: &'static str,
     /// The milestone it is reachable in: `A`, `B` or `C`.
-    pub milestone: char,
+    milestone: char,
 }
 
 const fn done(action: Action, mapping: &'static str, milestone: char) -> Entry {
@@ -45,7 +45,7 @@ use lh_view::{
 };
 
 /// What a page does for every command there is.
-pub static WEB_PARITY: &[Entry] = &[
+static WEB_PARITY: &[Entry] = &[
     // The conversation.
     done(Send, "the composer's send: one prompt, one keyed line", 'A'),
     done(
@@ -71,7 +71,7 @@ pub static WEB_PARITY: &[Entry] = &[
     done(
         Continue,
         "continue the turn that failed or was stopped",
-        'B',
+        'A',
     ),
     done(Compact, "compact the context, with a focus", 'C'),
     done(Rewind, "rewind to a point of the history", 'C'),
@@ -182,7 +182,7 @@ pub static WEB_PARITY: &[Entry] = &[
     ),
     done(
         Step(outline::Step::First),
-        "the beginning of the transcript: scroll to it",
+        "the top of the transcript: scrolling there reads older records",
         'A',
     ),
     done(

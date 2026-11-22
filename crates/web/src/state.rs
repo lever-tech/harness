@@ -61,6 +61,10 @@ pub struct State {
     pub phase: Option<String>,
     /// What a stop must say to be about this turn and no other.
     pub stop_token: Option<String>,
+    /// What a Continue must say to be about the turn the log ended last and
+    /// no other, where that turn failed or was stopped, nothing runs, and no
+    /// prompt of this page's is in flight.
+    pub continue_token: Option<String>,
     /// The call waiting for the person, with everything it would run, or
     /// nothing where the call is not on screen whole.
     pub question: Option<QuestionOut>,
