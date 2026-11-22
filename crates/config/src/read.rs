@@ -99,11 +99,12 @@ pub(crate) fn select<'a>(tree: &'a Tree, requested: Option<&str>) -> Result<(Str
 }
 
 /// Record names must be resolved before input substitution erases the name
-/// of an absent server or a supplied profile record.
-fn named_items<'a>(tree: &'a Tree, at: At<'a>) -> Result<Vec<At<'a>>> {
+/// of an absent server or a supplied profile record. A value that is not a
+/// list names the field it was written under.
+fn named_items<'a>(tree: &'a Tree, at: At<'a>, field: &'static str) -> Result<Vec<At<'a>>> {
     let at = tree.input(at)?;
     let lh_yaml::Value::List(items) = &at.node.value else {
-        return Err(tree.fail(at, "InvalidConfig", "a list"));
+        return Err(tree.fail(at, "InvalidConfig", "a list").field(field));
     };
     Ok(items.iter().map(|node| at.inside(node)).collect())
 }
@@ -147,7 +148,7 @@ pub(crate) fn graph<'a>(
         let profile = Record::read(tree, found.at, schema::PROFILE)?;
         let mut children = Vec::new();
         if let Some(at) = profile.get("agents") {
-            for at in named_items(tree, at)? {
+            for at in named_items(tree, at, "agents")? {
                 let (_, child) = agent(tree, at, listed)?;
                 children.push(child.id.clone());
                 todo.push(child);
@@ -213,7 +214,7 @@ pub(crate) fn parse(
         }
         let profile = Record::read(tree, found.at, schema::PROFILE)?;
         if let Some(at) = profile.get("agents") {
-            for at in named_items(tree, at)? {
+            for at in named_items(tree, at, "agents")? {
                 let (_, child) = agent(tree, at, &listed)?;
                 todo.push(Found {
                     at: nodes[&child.id].at,
@@ -270,7 +271,7 @@ fn resolved(
     let agents = p
         .get("agents")
         .map(|at| {
-            named_items(tree, at)?
+            named_items(tree, at, "agents")?
                 .into_iter()
                 .map(|at| agent(tree, at, listed).map(|(name, _)| name))
                 .collect()
@@ -383,7 +384,7 @@ fn shells(p: &Record<'_>, paths: &mut Paths) -> Result<Vec<ShellSpec>> {
     let mut shells = Vec::new();
     let mut names = BTreeSet::new();
 
-    for at in named_items(p.tree, at)? {
+    for at in named_items(p.tree, at, "shells")? {
         let selection = match scalar(at.node) {
             Some(_) => None,
             None => Some(Record::read(p.tree, at, schema::SHELL_SELECTION)?),
@@ -575,7 +576,8 @@ fn mounts(p: &Record<'_>, paths: &mut Paths) -> Result<BTreeMap<String, Mount>> 
             continue;
         };
 
-        for (key, at) in p.tree.members(at)? {
+        let members = p.tree.members(at).map_err(|error| error.field(field))?;
+        for (key, at) in members {
             let name = scalar(key).unwrap_or_default();
             let refused = |name, reason| p.tree.fail(at.inside(key), name, reason).field(field);
 
@@ -584,7 +586,7 @@ fn mounts(p: &Record<'_>, paths: &mut Paths) -> Result<BTreeMap<String, Mount>> 
                 return Err(refused("InvalidMountName", reason));
             }
 
-            let dir = paths.at(p.tree, at)?;
+            let dir = paths.at(p.tree, at).map_err(|error| error.field(field))?;
             if mounts.insert(name.into(), Mount { dir, private }).is_some() {
                 let reason = "a mount is one of `mounts` or of `private_mounts`, not of both";
                 return Err(refused("DuplicateMount", reason));
@@ -651,7 +653,7 @@ fn servers(p: &Record<'_>, paths: &mut Paths) -> Result<Servers> {
     let mut names = BTreeSet::new();
     let mut absent = Vec::new();
     if let Some(at) = p.get("mcp") {
-        for at in named_items(p.tree, at)? {
+        for at in named_items(p.tree, at, "mcp")? {
             let (server, tools, name) = if scalar(at.node).is_some() {
                 (at, None, None)
             } else {
@@ -741,24 +743,30 @@ impl Paths {
         Ok(path)
     }
 
-    fn optional(&mut self, record: &Record<'_>, name: &str) -> Result<Option<PathBuf>> {
-        record
-            .get(name)
-            .map(|at| self.at(record.tree, at))
-            .transpose()
+    fn optional(&mut self, record: &Record<'_>, name: &'static str) -> Result<Option<PathBuf>> {
+        let Some(at) = record.get(name) else {
+            return Ok(None);
+        };
+        let path = self
+            .at(record.tree, at)
+            .map_err(|error| error.field(name))?;
+
+        Ok(Some(path))
     }
 
-    fn list(&mut self, record: &Record<'_>, name: &str) -> Result<Option<Vec<PathBuf>>> {
-        record
-            .get(name)
-            .map(|at| {
-                record
-                    .tree
-                    .items(at)?
-                    .into_iter()
-                    .map(|at| self.at(record.tree, at))
-                    .collect()
-            })
-            .transpose()
+    fn list(&mut self, record: &Record<'_>, name: &'static str) -> Result<Option<Vec<PathBuf>>> {
+        let Some(at) = record.get(name) else {
+            return Ok(None);
+        };
+        let items = record.tree.items(at).map_err(|error| error.field(name))?;
+        let mut paths = Vec::new();
+        for at in items {
+            let path = self
+                .at(record.tree, at)
+                .map_err(|error| error.field(name))?;
+            paths.push(path);
+        }
+
+        Ok(Some(paths))
     }
 }

@@ -6,8 +6,8 @@
 # names a model, and a model names its provider. A name is a path in this
 # file: models/claude is the key `claude` under `models`. The keys
 # `providers`, `models`, `servers` and `shells` are yours to name and
-# arrange; only `default`, `profiles`, `theme`, `border` and `inputs` belong
-# to lh.
+# arrange; only `default`, `profiles`, `theme`, `border`, `notify`, `keys`
+# and `inputs` belong to lh.
 default: claude
 providers:
   anthropic:

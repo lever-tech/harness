@@ -112,6 +112,31 @@ fn entries_do_not_nest_and_a_key_on_the_way_is_a_plain_name() {
 }
 
 #[test]
+fn a_root_include_key_names_the_old_configuration_format() {
+    for body in ["include: old.yaml\n", "include: [a.yaml, b.yaml]\n"] {
+        let (name, report) = failure(load(&[(HOME, body)]));
+        assert_eq!(name, "InvalidKey", "{body}");
+        assert!(
+            report.contains("old configuration format")
+                && report.contains("lh config default")
+                && report.contains("lh config help"),
+            "{report}"
+        );
+        assert!(report.contains("line: 1"), "{report}");
+    }
+
+    // In a file the new format includes, the key is told how to include now.
+    let root = "crew: {include: crew.yaml}\n";
+    let crew = "include: deeper.yaml\n";
+    let (name, report) = failure(load(&[(HOME, root), (CREW, crew)]));
+    assert_eq!(name, "InvalidKey");
+    assert!(
+        report.contains("a value includes a file, as NAME: {include: PATH}"),
+        "{report}"
+    );
+}
+
+#[test]
 fn profiles_are_listed_by_their_path_without_the_profiles_keys() {
     let tree = load(&[
         (
