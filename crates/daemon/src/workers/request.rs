@@ -4,6 +4,8 @@ use crate::actor::Handle;
 use lh_core::{
     conversation::Message,
     error::{Error, Fact, Result},
+    model::{CacheTtl, Wire},
+    usage::{Cost, Usage},
 };
 use lh_host::{
     auth,
@@ -232,7 +234,7 @@ fn perform(
 
     // Only Claude is asked to keep a prompt, and charges for keeping it.
     let frame = &request.frame;
-    let claude = frame.wire == lh_core::Wire::AnthropicMessages;
+    let claude = frame.wire == Wire::AnthropicMessages;
     let written = claude.then(|| frame.cache_ttl.unwrap_or_default());
     let rates = config.profile.rates(&frame.model);
     let priced = decoded.usage.zip(rates);
@@ -241,17 +243,32 @@ fn perform(
         .filter(|(usage, _)| !usage.reports_cost())
         .and_then(|(usage, rates)| usage.estimate(&rates, written));
 
-    // Cold, the whole prompt is written where the provider counts what it
-    // keeps: Claude, by whatever road.
-    let keeps = |usage: &lh_core::usage::Usage| {
-        claude || usage.cache_write_tokens.is_some_and(|kept| kept > 0)
-    };
+    // Cold, the prompt is a write only where the provider counts one.
     evidence.cold_usd_estimate = priced.and_then(|(usage, rates)| {
-        let written = keeps(&usage).then(|| frame.cache_ttl.unwrap_or_default());
-
-        usage.cold(&rates, written)
+        cold_estimate(frame.wire, frame.cache_ttl, &usage, &rates)
     });
     Ok(())
+}
+
+/// What the prompt alone would cost with none of it cached: about the price of
+/// the next request once the provider's cache has let go of this one. The
+/// whole prompt is a write where the provider counts what it keeps: Claude, by
+/// whatever road, and elsewhere only a provider that says it kept what it
+/// wrote. How long it is asked to keep it is the TTL the wire states, never an
+/// invented one: a provider asked for nothing prices the prompt at input
+/// rates, as an uncached request is.
+fn cold_estimate(
+    wire: Wire,
+    cache_ttl: Option<CacheTtl>,
+    usage: &Usage,
+    rates: &Cost,
+) -> Option<f64> {
+    let claude = wire == Wire::AnthropicMessages;
+    let keeps = claude || usage.cache_write_tokens.is_some_and(|kept| kept > 0);
+
+    let written = cache_ttl.filter(|_| keeps);
+
+    usage.cold(rates, written)
 }
 
 struct Response<'a, 'http> {
@@ -372,5 +389,50 @@ mod tests {
 
         assert_eq!(key(&read), key(&first));
         assert_ne!(key(&born(2)), key(&first));
+    }
+
+    /// Rates whose write price is stated or left out: a prompt counted as a
+    /// write has no estimate at all without one.
+    fn rates(write: Option<f64>) -> Cost {
+        serde_json::from_value(json!({
+            "input_usd_per_million": 1.0,
+            "output_usd_per_million": 2.0,
+            "cache_write_usd_per_million": write,
+        }))
+        .unwrap()
+    }
+
+    /// A prompt of `tokens` the provider wrote to its cache, as either wire
+    /// reports one.
+    fn written(tokens: u64) -> Usage {
+        serde_json::from_value(json!({
+            "prompt_tokens": tokens,
+            "completion_tokens": 0,
+            "cache_write_tokens": tokens,
+            "cache_write_1h_tokens": tokens,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_wire_stating_no_ttl_estimates_the_prompt_at_input_rates() {
+        // Chat states no TTL, and neither does the profile: nothing is asked
+        // to be kept, so the next request costs what a fresh prompt does.
+        let prompt = written(1_000);
+        let estimate = cold_estimate(Wire::ChatCompletions, None, &prompt, &rates(None));
+
+        assert_eq!(estimate, Some(1_000.0 / 1_000_000.0));
+    }
+
+    #[test]
+    fn claude_keeps_the_prompt_and_pays_the_write_rate() {
+        let estimate = cold_estimate(
+            Wire::AnthropicMessages,
+            Some(CacheTtl::OneHour),
+            &written(1_000),
+            &rates(Some(3.0)),
+        );
+
+        assert_eq!(estimate, Some(1_000.0 * 3.0 / 1_000_000.0));
     }
 }
