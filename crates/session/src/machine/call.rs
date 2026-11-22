@@ -1,5 +1,4 @@
-//! A reply's calls, taken one at a time and in order: `docs/contract.md`,
-//! sections 5 and 6.
+//! A reply's calls, taken one at a time and in order.
 //!
 //! A call is planned, its loads are frozen, the gate decides, the decision
 //! is written and synced, the target runs, the result is written. Only then

@@ -1,5 +1,5 @@
 //! What a name means at every point of the log: ordinals, bindings and
-//! attachments, through results, edits and rewinds (`docs/contract.md`, 4).
+//! attachments, through results, edits and rewinds.
 use lh_core::{
     conversation::{Message, Role},
     media::{Kind as MediaKind, Media},
