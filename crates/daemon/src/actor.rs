@@ -145,6 +145,13 @@ pub enum Mail {
         load: Vec<String>,
         taken: Sink<Taken>,
     },
+    /// A warm request: the session sends its present prefix for the least
+    /// answer a provider takes. `done` hears once the exchange is in the
+    /// log, or why the session never sent it.
+    Warm {
+        input: Input,
+        done: Sink<Taken>,
+    },
     /// A view wants what happens from now on. It first gets `Head`, and
     /// what there is of a reply or a question. A view that falls behind is
     /// dropped, and subscribes again.
@@ -346,6 +353,8 @@ pub struct Actor<W> {
     written: Vec<Event>,
     shown: Shown,
     standing: Standing,
+    /// Whoever asked for the warm request that is out, until it ends.
+    warming: Option<Sink<Taken>>,
     watcher: Option<Watcher>,
     /// What the last report was about: records, phase, views, mark.
     told: (Seq, Option<At>, usize, u64),
@@ -459,6 +468,7 @@ impl<W: Workers> Actor<W> {
             written: Vec::new(),
             shown: Shown::of(&None),
             standing,
+            warming: None,
             watcher: None,
             told: (0, None, 0, 0),
             mark: 0,
@@ -536,6 +546,8 @@ impl<W: Workers> Actor<W> {
 
                 taken.send(came);
             }
+
+            Mail::Warm { input, done } => self.warm(input, done, now),
 
             Mail::Subscribe(mut view) => {
                 let mut events = vec![Event::Head {
@@ -621,8 +633,33 @@ impl<W: Workers> Actor<W> {
                 self.publish(Event::Fault(fault.clone()));
                 self.fault = Some(fault.clone());
 
+                // Nobody will finish a warm of a session that faulted.
+                if let Some(mut done) = self.warming.take() {
+                    done.send(Err(fault.clone()));
+                }
+
                 Err(fault)
             }
+        }
+    }
+
+    /// Takes a warm request and keeps its sender's answer until the session
+    /// is back from the provider. One warm at a time: while one is out the
+    /// session is busy, as the machine says of any input that comes then.
+    fn warm(&mut self, input: Input, mut done: Sink<Taken>, now: Now) {
+        if self.warming.is_some() {
+            done.send(Err(Error::new("SessionBusy").report(false)));
+            return;
+        }
+
+        self.warming = Some(done);
+
+        // A refusal, or a log that cannot be written: no request is out, so
+        // nothing else will answer.
+        if let Err(error) = self.take(input, &[], now)
+            && let Some(mut done) = self.warming.take()
+        {
+            done.send(Err(error));
         }
     }
 
@@ -814,6 +851,16 @@ impl<W: Workers> Actor<W> {
                 Effect::Live(live) => {
                     self.stream.live(&live);
                     self.publish(Event::Live(live));
+                }
+
+                // The attempt is on disk: whoever asked for the warm hears
+                // whether the prefix reached the provider.
+                Effect::Warmed { error } => {
+                    let said = error.map_or(Ok(()), |error| Err(error.report(false)));
+
+                    if let Some(mut done) = self.warming.take() {
+                        done.send(said);
+                    }
                 }
 
                 Effect::Refused { error, .. } => refusal = Some(error.report(false)),

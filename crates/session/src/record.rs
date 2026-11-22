@@ -88,6 +88,7 @@ pub enum Record {
         input: Option<u64>,
     },
     /// One exchange with the model, as facts: never content or a credential.
+    /// A warm request writes one in no turn: it changed nothing.
     Attempt(Attempt),
     /// The decision for one call, written before the call has any effect.
     Policy(PolicyRecord),
