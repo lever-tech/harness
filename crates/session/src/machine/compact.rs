@@ -193,10 +193,11 @@ impl Machine {
         original.extend(messages);
 
         let selected = policy.kept(&original)?;
-        let entries = selected.into_iter().map(|index| {
-            let source = context[index - 1].source;
-
-            Entry::Keep(source)
+        let entries = selected.into_iter().filter_map(|index| {
+            index
+                .checked_sub(1)
+                .and_then(|at| context.get(at))
+                .map(|slot| Entry::Keep(slot.source))
         });
         let kept = entries.collect();
 

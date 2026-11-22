@@ -1,5 +1,4 @@
-//! What a name means, at every point of the log. `docs/contract.md`,
-//! section 4.
+//! What a name means, at every point of the log.
 //!
 //! Four kinds of name resolve here. A number is the call with that ordinal:
 //! ordinals count every call the session ever made and are never reused. A
