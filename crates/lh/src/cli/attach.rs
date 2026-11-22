@@ -4,9 +4,9 @@
 //! `lh_view::app`, the same for every surface. This carries what happened
 //! to it and does what it asks, so leaving ends the client, never the
 //! session.
-use super::{Invocation, config_path, resolve::Wanted};
+use super::{Invocation, config_path, resolve::Wanted, setup};
 use lh_core::error::{Error, Fact, Result};
-use lh_daemon::client::{self, Connection};
+use lh_daemon::client::{self, Connection, Launch};
 use lh_host::{
     clock::Clock,
     config::{Config, Looks},
@@ -21,12 +21,19 @@ use std::{
     collections::VecDeque,
     io::{IsTerminal, Write},
     os::fd::AsRawFd,
-    sync::mpsc::TryRecvError,
-    time::Duration,
+    path::PathBuf,
+    sync::mpsc::{self, Receiver, TryRecvError},
+    thread,
+    time::{Duration, Instant},
 };
 
 /// The tag of the one request made before the view makes its own.
 const CREATE: u64 = 0;
+
+/// How long the loop waits while a reconnect is away before hearing
+/// whether it came: short enough that a key is answered without a delay
+/// worth noticing, long enough that an idle client stays idle.
+const RECONNECT_MS: u64 = 80;
 
 /// The time a person lived through since a client began. A machine that
 /// sleeps does not count the time, and its wall does: what the wall has
@@ -34,7 +41,7 @@ const CREATE: u64 = 0;
 /// added. So an age shown is true after a night with the lid closed, and
 /// the time never goes back, whatever the wall is set to.
 struct Lived {
-    started: std::time::Instant,
+    started: Instant,
     /// The count and the wall when last read.
     read: (u64, u64),
     slept: u64,
@@ -95,6 +102,17 @@ pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u
     // Refuse before starting a daemon or making a session for nobody.
     require_tty()?;
     let looks = looks(invocation)?;
+
+    // A client that reaches inside this machine starts an owner for what it
+    // reads here: a configuration that is missing is a setup step, said
+    // while a session directory is still the only thing it could make.
+    if !invocation.has("host") && !invocation.has("config") {
+        let path = setup::config_path(invocation)?;
+
+        if !path.exists() {
+            return setup::missing(Err(Error::new(Error::FILE_NOT_FOUND)), &path, invocation);
+        }
+    }
 
     let mut connection = connect(invocation)?;
     let (session, made) = match invocation.get("session") {
@@ -157,6 +175,40 @@ fn connect_as(invocation: &Invocation<'_>, client: Option<String>) -> Result<Con
     super::connect(invocation, true, client)
 }
 
+/// How to reach the owner again, read from the invocation and owned: a
+/// reconnect is made on a thread of its own, which outlives the invocation
+/// this client was asked with. It connects the way every terminal entry does.
+struct Reconnect {
+    host: Option<String>,
+    state: PathBuf,
+    launch: Launch,
+}
+
+impl Reconnect {
+    /// Reads what a connection needs, or says what kept it from being read.
+    fn read(invocation: &Invocation<'_>) -> Result<Self> {
+        Ok(Self {
+            host: invocation.get("host").map(str::to_owned),
+            state: setup::state_dir(invocation)?,
+            launch: setup::launch(invocation)?,
+        })
+    }
+
+    /// Connects under `client`: through the command `--host` names, which
+    /// nothing is started for, or to the owner of the state here.
+    fn connect(self, client: String) -> Result<Connection> {
+        if let Some(command) = self.host {
+            return client::through(&command, true, Some(client));
+        }
+
+        let mut launch = self.launch;
+        launch.attended = true;
+        launch.client = Some(client);
+
+        client::connect_or_start_with(&self.state, &launch)
+    }
+}
+
 fn require_tty() -> Result<()> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         return Err(Error::new("TerminalRequiresTty"));
@@ -202,8 +254,39 @@ fn open(
     // What the person wrote on the way in goes as if written here first.
     intents.extend(prompt.into_iter().flat_map(|prompt| app.begin(prompt)));
     let mut happened = VecDeque::new();
+    // The answer of a reconnect that is away, heard on a tick.
+    let mut pending: Option<Receiver<Result<Connection>>> = None;
 
     loop {
+        // A reconnect away is done when it says so: what it found is the
+        // connection from here on, and the view hears it as it always did.
+        let heard = pending.as_ref().map(Receiver::try_recv);
+
+        match heard {
+            Some(Ok(Ok(found))) => {
+                connection = Some(found);
+                happened.push_back(Occurrence::Found);
+                pending = None;
+            }
+
+            Some(Ok(Err(error))) => {
+                let why = error.name().to_owned();
+
+                happened.push_back(Occurrence::Lost(Some(why)));
+                pending = None;
+            }
+
+            // The attempt ended without an answer: nothing was gained, and
+            // the view asks again as it does for any lost one.
+            Some(Err(TryRecvError::Disconnected)) => {
+                happened.push_back(Occurrence::Lost(None));
+                pending = None;
+            }
+
+            // Still away, or none away at all: nothing to hear yet.
+            Some(Err(TryRecvError::Empty)) | None => {}
+        }
+
         // Everything asked for is done before the next screen is shown.
         while !intents.is_empty() || !happened.is_empty() {
             while let Some(intent) = intents.pop_front() {
@@ -218,17 +301,33 @@ fn open(
                         }
                     }
 
-                    Intent::Connect => match connect_as(invocation, Some(client.clone())) {
-                        Ok(found) => {
-                            connection = Some(found);
-                            happened.push_back(Occurrence::Found);
+                    // An owner that takes its time to answer is no reason to
+                    // freeze the screen: the attempt is made away from here,
+                    // and the loop hears of it on a tick.
+                    Intent::Connect if pending.is_none() => match Reconnect::read(invocation) {
+                        Ok(how) => {
+                            let (says, back) = mpsc::channel();
+                            let client = client.clone();
+
+                            thread::Builder::new()
+                                .name("attach-reconnect".into())
+                                .spawn(move || {
+                                    // A client that left wants no answer.
+                                    let _ = says.send(how.connect(client));
+                                })?;
+                            pending = Some(back);
                         }
 
                         Err(error) => {
                             let why = error.name().to_owned();
+
                             happened.push_back(Occurrence::Lost(Some(why)));
                         }
                     },
+
+                    // One attempt at a time: an ask made while one is away
+                    // is answered by that one.
+                    Intent::Connect => {}
 
                     Intent::DiscardInput => terminal.discard_input()?,
 
@@ -269,17 +368,26 @@ fn open(
 
         // On a clock that stands, a time due never comes: waiting for it
         // would return at once, for ever.
-        let deadline = app
+        let named = app
             .due(at)
             .filter(|_| clock.runs())
             .map(|due| Duration::from_millis(due.saturating_sub(at)))
             .and_then(|wait| clock.now().checked_add(wait));
+        // A reconnect away is heard on the tick of the clock the terminal
+        // waits on, which runs even where the view's stands: a key, a redraw
+        // and a quit are never held up by an owner slow to answer.
+        let tick = pending
+            .is_some()
+            .then(|| Instant::now().checked_add(Duration::from_millis(RECONNECT_MS)))
+            .flatten();
+        let deadline = named.into_iter().chain(tick).min();
         let wake = connection.as_ref().map(Connection::wake_fd);
 
         let inputs = terminal.wait(wake, deadline)?;
 
-        // Nothing came: the time the view named did.
-        if inputs.is_empty() {
+        // Nothing came: the time the view named did, unless the loop came
+        // back sooner only to hear a reconnect.
+        if inputs.is_empty() && deadline == named {
             happened.push_back(Occurrence::Due);
         }
 
