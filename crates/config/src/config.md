@@ -324,7 +324,9 @@ A mount names a host directory, wherever the session's shells run. A relative
 path is the config's. Its name is 1 to 64 of `A-Z a-z 0-9 _ -`, and is in
 one of the two maps. Nothing writes to a mount. Only those of `mounts` are
 named in the description of the first tool that `load`s (the first shell, else
-`mcp`, else `agent`) or reachable by the model.
+`mcp`, else `agent`), and only they are reachable by the model. A session's
+grant can be narrower than its profile's mounts, so the description also says
+that `load` with `/` lists what this session may read.
 
 A shell that reads its command from stdin, `input: stdin`, has no `load`:
 its stdin is the command.
@@ -483,6 +485,21 @@ model is what the profile names; `border: []` says nothing at its right. Like
 `theme`, the client reads it from its own file when it starts. Where the
 columns run short, the right's parts are kept before the left's cost and
 context.
+
+## Notifications and keys
+
+At the root of the file, `notify` says whether the terminal client tells you
+when a session you are not looking at needs you. It is true unless the file
+says `notify: false`.
+
+`keys` binds a key sequence to a command of the terminal client, both text:
+
+```yaml
+keys:
+  ctrl+n: new
+```
+
+A file with no `keys` binds none.
 
 ## Checking a file
 

@@ -140,6 +140,21 @@ pub fn mounted(names: &[&str], skills: &[(String, String)]) -> Result<String> {
     Ok(text)
 }
 
+/// What `load` with `/` lists: the names this session may read, which can be
+/// fewer than the mounts its profile names.
+pub(crate) const READABLE: &str = "`load` with `/` lists what this session may read.";
+
+/// The mounts a tool's description names, then the note that `load` with `/`
+/// lists what this session may read: a session's grant can be narrower than
+/// its profile's mounts, so the names are not a promise that this one may
+/// read them all.
+pub(crate) fn readable(mounted: &str) -> String {
+    match mounted.trim_end() {
+        "" => String::new(),
+        text => format!("{text}\n\n{READABLE}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -168,6 +183,15 @@ mod tests {
             );
         }
         assert!(description(b"---\ndescription: []\n---\n").is_err());
+    }
+
+    #[test]
+    fn readable_names_the_session_list_after_the_mounts() {
+        assert_eq!(readable(""), "");
+        assert_eq!(
+            readable("Mounts for `load` as MOUNT/PATH: docs.\n"),
+            format!("Mounts for `load` as MOUNT/PATH: docs.\n\n{READABLE}")
+        );
     }
 
     #[test]
