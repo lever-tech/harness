@@ -116,7 +116,7 @@ impl Connection {
 
     /// Takes one line as it came. A first line that is a `Hello` of
     /// another version is answered with this one; any other line that is
-    /// not a message closes the connection.
+    /// not a message closes the connection, and `fault` keeps why.
     pub fn read(&mut self, line: &[u8]) {
         if let Ok(up) = serde_json::from_slice(line) {
             if let Some(client) = self.output.client.get() {
@@ -129,8 +129,16 @@ impl Connection {
             Some(other) if self.output.client.get().is_none() && other.version != VERSION => {
                 self.greet(&other.build, false);
             }
-            _ => self.output.close(),
+            _ => self.fault(Error::new("InvalidMessage")),
         }
+    }
+
+    /// Closes on a line the protocol does not allow, and keeps why: nothing
+    /// is sent back, so the journal is the only place the reason survives.
+    pub fn fault(&mut self, error: Error) {
+        let client = self.output.client.get().map(String::as_str);
+        self.house.journal.fault(client, &error);
+        self.output.close();
     }
 
     /// Answers a first message, and closes after the answer when this
@@ -179,7 +187,7 @@ impl Connection {
         let attended = self.attended;
 
         match up {
-            Up::Hello { .. } => self.output.close(),
+            Up::Hello { .. } => self.fault(Error::new("UnexpectedHello")),
             Up::Watch => self.watch(),
             Up::Subscribe { session } => self.subscribe(session),
             Up::Leave { session } => {
@@ -318,7 +326,7 @@ impl Connection {
             build,
         } = up
         else {
-            return self.output.close();
+            return self.fault(Error::new("MissingHello"));
         };
 
         let hex = |byte: u8| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte);

@@ -278,6 +278,11 @@ fn greet(
     })
     .map_err(closed)?
     .ok_or(Error::new("DaemonClosed"))?;
+
+    // An owner with no room for this client says so in place of a greeting.
+    if let Some(refused) = refusal(&greeting) {
+        return Err(refused);
+    }
     match Greeting::read(&greeting) {
         Some(owner) if owner.version == VERSION => {}
         Some(_) => return Err(Error::new("ProtocolVersion").with(Fact::Reason(OTHER.into()))),
@@ -313,6 +318,16 @@ fn greet(
         client: client.into(),
         through: None,
     })
+}
+
+/// What the owner answered instead of a greeting, when it had no room for
+/// this client: its own words, as they came.
+fn refusal(greeting: &[u8]) -> Option<Error> {
+    let Down::Failed { error, .. } = serde_json::from_slice::<Down>(greeting).ok()? else {
+        return None;
+    };
+
+    Some(Error::new("DaemonRefused").with(Fact::Told(error)))
 }
 
 /// The far side went before it answered: a command that ends with our hello
