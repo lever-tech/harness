@@ -1,7 +1,6 @@
 //! A session-independent tty: bytes to keys, lines to rows, scoped restoration.
 #![deny(unreachable_pub, clippy::pub_use)]
 
-mod base64;
 mod decoder;
 mod painter;
 mod palette;
@@ -138,17 +137,20 @@ impl Terminal {
         self.size
     }
 
-    /// Waits for input, a readable wake descriptor if one is given, or an absolute deadline.
+    /// Waits for input, a readable wake descriptor if one is given, or until `timeout` passes.
     /// Returns at most 256 occurrences, feeding bounded 4 KiB chunks to the decoder.
     /// The caller owns and drains the wake descriptor.
     pub fn wait(
         &mut self,
         wake: Option<BorrowedFd<'_>>,
-        deadline: Option<Instant>,
+        timeout: Option<Duration>,
     ) -> Result<Vec<Input>> {
         if !self.active {
             return Err(Error::new("TerminalClosed"));
         }
+        // A timeout is relative so a caller never mixes its own clock with the real one.
+        let deadline = timeout.map(|timeout| Instant::now() + timeout);
+
         let mut batch = Vec::new();
         loop {
             if let Some(flags) = self.signals.as_ref().map(Signals::take) {
@@ -261,7 +263,7 @@ impl Terminal {
         if !self.active {
             return Err(Error::new("TerminalClosed"));
         }
-        let encoded = base64::encode(text.as_bytes());
+        let encoded = lh_core::base64::standard(text.as_bytes());
 
         self.write(format!("\x1b]52;c;{encoded}\x1b\\").as_bytes())
     }
