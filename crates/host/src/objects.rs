@@ -1,5 +1,5 @@
 //! A session's values on disk: immutable files named by the SHA-256 of their
-//! bytes. `docs/contract.md` is the contract.
+//! bytes.
 //!
 //! An object is written under a temporary name, synced, renamed to its
 //! digest, and the directory synced: a name that exists holds all its bytes.
