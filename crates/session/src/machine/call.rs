@@ -230,7 +230,11 @@ impl Machine {
                     None
                 }
                 Some(Meaning::Listing) => {
-                    outside.push(Outside::Listing(self.state.listing(&grant.mounts())));
+                    // The names this reply refused hold nothing, so the list
+                    // does not offer them with a value from before it.
+                    let list = self.state.listing_without(&grant.mounts(), &reply.refused);
+
+                    outside.push(Outside::Listing(list));
                     None
                 }
                 Some(Meaning::Mounted) => {
