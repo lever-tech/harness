@@ -46,7 +46,8 @@ pub fn bottom(
 /// The right badge has priority; shorten the left with an ellipsis before clipping the right.
 pub fn paint(laid: &Laid, width: u16, rows: u16, left: &Line, right: &Line) -> Painted {
     let mut lines = Vec::with_capacity(usize::from(rows) + 1);
-    let (border, badge) = border(usize::from(width), left, right);
+    let counts = counts(laid, rows);
+    let (border, badge) = border(usize::from(width), left, right, counts.as_ref());
     lines.push(border);
     lines.extend(
         laid.lines
@@ -79,8 +80,25 @@ pub(crate) fn left_room(width: usize, right: &Line) -> usize {
     width.saturating_sub(right_width + usize::from(right_width > 0))
 }
 
+/// What the draft's border says of the rows it keeps out of sight, above
+/// and below: what was lost, and nothing where all of them show.
+fn counts(laid: &Laid, rows: u16) -> Option<Line> {
+    let shown = laid.lines.len().min(usize::from(rows));
+    let above = laid.scroll;
+    let below = laid.total_rows.saturating_sub(laid.scroll + shown);
+
+    let text = match (above, below) {
+        (0, 0) => return None,
+        (0, below) => format!("↓ {below}"),
+        (above, 0) => format!("↑ {above}"),
+        (above, below) => format!("↑ {above} ↓ {below}"),
+    };
+
+    Some(Line::new(Style::Muted, &text))
+}
+
 /// Fill the border between styled badges, never splitting a badge's display cluster.
-fn border(width: usize, left: &Line, right: &Line) -> (Line, usize) {
+fn border(width: usize, left: &Line, right: &Line, counts: Option<&Line>) -> (Line, usize) {
     let right = right.clone().clip(width);
     let right_width = columns(&right.text());
     let room = left_room(width, &right);
@@ -102,7 +120,23 @@ fn border(width: usize, left: &Line, right: &Line) -> (Line, usize) {
 
     let badge = columns(&left.text());
     let gap = width.saturating_sub(badge + right_width);
-    left = left.and(Style::Chrome, "─".repeat(gap));
+    // A count the row cannot hold whole is not drawn, and neither is one
+    // that would leave no rule around it: a rule on each side is two cells
+    // beside the spaces and the count itself.
+    let counts = counts.filter(|counts| columns(&counts.text()) + 4 <= gap);
+    let taken = counts
+        .as_ref()
+        .map_or(0, |counts| columns(&counts.text()) + 2);
+    let before = gap.saturating_sub(taken) / 2;
+    let after = gap.saturating_sub(taken) - before;
+
+    left = left.and(Style::Chrome, "─".repeat(before));
+    if let Some(counts) = counts {
+        left = left.and(Style::Chrome, " ".into());
+        left.spans.extend(counts.spans.iter().cloned());
+        left = left.and(Style::Chrome, " ".into());
+    }
+    left = left.and(Style::Chrome, "─".repeat(after));
     left.spans.extend(right.spans);
     (left, badge)
 }

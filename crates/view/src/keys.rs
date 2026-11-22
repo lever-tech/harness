@@ -1,12 +1,13 @@
 //! From keys to commands.
 //!
 //! A binding is a sequence of keys in one focus: `ctrl+p`, `g g`, `z M`.
-//! The keymap is built from the command table. A surface sends every key
-//! here and acts on the answer.
+//! The keymap is built from the command table and what a file bound
+//! differently. A surface sends every key here and acts on the answer.
 //!
 //! In the history a count may come first (`5 j`). In the draft a key that
 //! is no binding is text, so only chords and named keys are bound there.
 use crate::command::{COMMANDS, Command, Focus};
+use lh_core::error::{Error, Fact};
 use lh_front::keys::{Code, Key};
 use std::collections::BTreeMap;
 
@@ -72,11 +73,36 @@ pub struct Keymap {
 pub enum Fault {
     /// The binding does not read as keys.
     Unreadable(String),
+    /// The command named is not in the table.
+    Unknown(String),
     /// One sequence would begin or be another in the same focus, so the
     /// second could never run.
     Shadows(String, String),
     /// A bare character bound in the draft could not be typed any more.
     Untypable(String),
+}
+
+impl From<Fault> for Error {
+    fn from(fault: Fault) -> Self {
+        match fault {
+            Fault::Unreadable(binding) => {
+                Error::new("InvalidKey").with(Fact::Detail("binding", binding))
+            }
+            Fault::Unknown(command) => {
+                Error::new("UnknownCommand").with(Fact::Detail("command", command))
+            }
+            Fault::Shadows(before, after) => Error::new("ShadowedKey")
+                .with(Fact::Detail("binding", format!("{before} then {after}"))),
+            Fault::Untypable(binding) => {
+                Error::new("UntypableKey").with(Fact::Detail("binding", binding))
+            }
+        }
+    }
+}
+
+/// Whether a key is a bare character, which the draft must keep for typing.
+fn typed(key: &Key) -> bool {
+    matches!(key.code, Code::Char(_)) && !key.control && !key.alt
 }
 
 impl Keymap {
@@ -88,8 +114,6 @@ impl Keymap {
             for (focus, binding) in command.keys {
                 let keys = parse(binding).ok_or_else(|| Fault::Unreadable((*binding).into()))?;
 
-                let typed =
-                    |key: &Key| matches!(key.code, Code::Char(_)) && !key.control && !key.alt;
                 if *focus == Focus::Composer && keys.first().is_some_and(typed) {
                     return Err(Fault::Untypable((*binding).into()));
                 }
@@ -101,6 +125,37 @@ impl Keymap {
         }
 
         let map = Self { bound };
+        map.check()?;
+        Ok(map)
+    }
+
+    /// The command table's keys, with `overrides` naming a key sequence for
+    /// a command. A sequence is bound in every focus, replacing what it
+    /// reached there: a bare character would leave the draft untypable, and
+    /// is refused. The whole map is checked as the table's is.
+    pub fn with_overrides(overrides: &BTreeMap<String, String>) -> lh_core::error::Result<Self> {
+        let mut map = Self::new()?;
+
+        for (binding, name) in overrides {
+            let command = (COMMANDS.iter())
+                .find(|command| !command.name.is_empty() && command.name == name.as_str())
+                .ok_or_else(|| Fault::Unknown(name.clone()))?;
+            let keys = parse(binding).ok_or_else(|| Fault::Unreadable(binding.clone()))?;
+
+            if keys.first().is_some_and(typed) {
+                return Err(Fault::Untypable(binding.clone()).into());
+            }
+
+            for focus in [
+                Focus::Composer,
+                Focus::History,
+                Focus::Menu,
+                Focus::Question,
+            ] {
+                map.bound.insert((focus, keys.clone()), command);
+            }
+        }
+
         map.check()?;
         Ok(map)
     }
@@ -172,5 +227,100 @@ impl Keymap {
             .filter(|((at, _), bound)| *at == focus && std::ptr::eq(**bound, command))
             .map(|((_, keys), _)| name(keys))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::command::Action;
+
+    fn overrides(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        (pairs.iter())
+            .map(|(binding, command)| ((*binding).into(), (*command).into()))
+            .collect()
+    }
+
+    fn alt(ch: char) -> Key {
+        Key {
+            alt: true,
+            ..Key::new(Code::Char(ch))
+        }
+    }
+
+    fn ran(map: &Keymap, focus: Focus, key: Key) -> Option<Action> {
+        let mut pending = Pending::default();
+
+        match map.press(&mut pending, focus, key) {
+            Press::Run { command, .. } => Some(command.action),
+            Press::More | Press::Miss => None,
+        }
+    }
+
+    #[test]
+    fn an_override_reaches_the_command_and_keeps_its_other_keys() {
+        let map = Keymap::with_overrides(&overrides(&[("alt+x", "stop")])).unwrap();
+
+        assert_eq!(ran(&map, Focus::Composer, alt('x')), Some(Action::Stop));
+        assert_eq!(
+            ran(&map, Focus::Composer, Key::control('c')),
+            Some(Action::Stop)
+        );
+
+        let stop = (COMMANDS.iter())
+            .find(|command| command.name == "stop")
+            .unwrap();
+        assert!(
+            map.keys(stop, Focus::Composer)
+                .contains(&"alt+x".to_owned())
+        );
+    }
+
+    #[test]
+    fn an_unknown_command_is_refused() {
+        let error = match Keymap::with_overrides(&overrides(&[("alt+x", "no such command")])) {
+            Ok(_) => panic!("an unknown command was taken"),
+            Err(error) => error,
+        };
+
+        assert_eq!(error.name(), "UnknownCommand");
+    }
+
+    #[test]
+    fn an_unreadable_sequence_is_refused() {
+        let error = match Keymap::with_overrides(&overrides(&[("hyper+x", "stop")])) {
+            Ok(_) => panic!("an unreadable sequence was taken"),
+            Err(error) => error,
+        };
+
+        assert_eq!(error.name(), "InvalidKey");
+    }
+
+    #[test]
+    fn a_sequence_that_shadows_another_is_refused() {
+        let error = match Keymap::with_overrides(&overrides(&[
+            ("alt+g", "rewind"),
+            ("alt+g alt+g", "stop"),
+        ])) {
+            Ok(_) => panic!("a shadowed sequence was taken"),
+            Err(error) => error,
+        };
+
+        assert_eq!(error.name(), "ShadowedKey");
+        assert!(
+            error.report(false).contains("alt+g then alt+g alt+g"),
+            "{}",
+            error.report(false)
+        );
+    }
+
+    #[test]
+    fn a_bare_character_in_the_draft_is_refused() {
+        let error = match Keymap::with_overrides(&overrides(&[("x", "stop")])) {
+            Ok(_) => panic!("a bare character was taken"),
+            Err(error) => error,
+        };
+
+        assert_eq!(error.name(), "UntypableKey");
     }
 }

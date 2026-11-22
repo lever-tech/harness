@@ -422,12 +422,12 @@ pub static COMMANDS: &[Command] = &[
     key(
         "scroll a line",
         Action::Scroll(Scroll::Line(Way::On)),
-        &[(H, "ctrl+e")],
+        &[(H, "ctrl+e"), (C, "alt+down")],
     ),
     key(
         "scroll a line back",
         Action::Scroll(Scroll::Line(Way::Back)),
-        &[(H, "ctrl+y")],
+        &[(H, "ctrl+y"), (C, "alt+up")],
     ),
     key(
         "scroll half a screen",
