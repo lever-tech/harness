@@ -116,6 +116,12 @@ pub fn check(
     if let Err(error) = crate::border::border(tree) {
         record(error);
     }
+    if let Err(error) = crate::notify::notify(tree) {
+        record(error);
+    }
+    if let Err(error) = crate::keys::keys(tree) {
+        record(error);
+    }
 
     if tree.find("default")?.is_some()
         && let Err(error) = read::select(tree, None)

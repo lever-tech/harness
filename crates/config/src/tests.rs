@@ -385,14 +385,7 @@ fn retry_budget_defaults_to_five_minutes_and_has_explicit_bounds() {
 #[test]
 fn unsupported_fields_are_refused_and_never_advertised() {
     let manual = manual();
-    for name in [
-        "prompt_cache",
-        "notify",
-        "tracing",
-        "colors",
-        "keys",
-        "commands",
-    ] {
+    for name in ["prompt_cache", "tracing", "colors", "commands"] {
         let mut fields = serde_json::Map::new();
         fields.insert(name.into(), json!(null));
         assert_eq!(
@@ -409,6 +402,77 @@ fn unsupported_fields_are_refused_and_never_advertised() {
         );
     }
 }
+
+#[test]
+fn notify_and_keys_are_root_fields_and_are_checked() {
+    let file = |extra: &str| {
+        format!(
+            "profiles:\n  a: {{model: {{id: m, provider: {{endpoint: https://provider.invalid/x}}}}}}\n{extra}"
+        )
+    };
+    let checked = |extra: &str| {
+        let tree = closed::files(&[("/home/config.yaml", &file(extra))]).unwrap();
+
+        crate::check::check(Path::new("/home/config.yaml"), &tree, |_| {
+            Ok(Prompts {
+                compact: "Summarize.".into(),
+                ..Default::default()
+            })
+        })
+    };
+
+    let clean = checked("notify: false\nkeys: {ctrl+n: new}\n").unwrap();
+    assert_eq!(clean.errors.len(), 0, "{}", clean.report(false));
+
+    // They are the file's root keys, not fields of a profile.
+    for name in ["notify", "keys"] {
+        let mut fields = serde_json::Map::new();
+        fields.insert(name.into(), json!(null));
+        refused(profile(Value::Object(fields)), "InvalidConfig", name);
+    }
+
+    // A value of the wrong type names the root field it was written under.
+    for (extra, field, reason) in [
+        ("notify: yes\n", "notify", "expected a boolean"),
+        ("notify: [true]\n", "notify", "expected a boolean"),
+        ("keys: [ctrl+n]\n", "keys", "expected a map"),
+        ("keys: {ctrl+n: [next]}\n", "keys", "expected a string"),
+    ] {
+        let check = checked(extra).unwrap();
+        let report = check.report(false);
+
+        assert_eq!(check.errors.len(), 1, "{extra}");
+        assert!(
+            report.contains("InvalidConfig")
+                && report.contains(reason)
+                && report.contains(&format!("field `{field}`")),
+            "{report}"
+        );
+    }
+}
+
+#[test]
+fn a_value_of_the_wrong_shape_names_the_field_it_was_written_under() {
+    for (fields, field) in [
+        (json!({"agents": "b"}), "agents"),
+        (json!({"shells": "sh"}), "shells"),
+        (json!({"mcp": "on"}), "mcp"),
+        (json!({"mounts": ["skills"]}), "mounts"),
+        (json!({"private_mounts": "mine"}), "private_mounts"),
+        (json!({"rules": "rules.md"}), "rules"),
+    ] {
+        let error = failure(profile(fields));
+        let report = error.report(false);
+
+        assert_eq!(error.name(), "InvalidConfig", "{field}");
+        assert!(
+            (report.contains("a list") || report.contains("a map of keys"))
+                && report.contains(&format!("field `{field}`")),
+            "{report}"
+        );
+    }
+}
+
 #[test]
 fn effort_allowlist_bounds_the_picker_and_overrides() {
     let mut cfg = ok(json!({
@@ -436,6 +500,10 @@ fn effort_allowlist_bounds_the_picker_and_overrides() {
 mod border;
 #[path = "tests/closed.rs"]
 mod closed;
+#[path = "tests/keys.rs"]
+mod keys;
+#[path = "tests/notify.rs"]
+mod notify;
 #[path = "tests/shells.rs"]
 mod shells;
 #[path = "tests/theme.rs"]

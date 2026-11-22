@@ -177,8 +177,12 @@ impl Tree {
                 continue;
             }
             if name == "include" {
-                let reason =
-                    "include is not a key: a value includes a file, as NAME: {include: PATH}";
+                let reason = if index == 0 {
+                    "`include` is a key of the old configuration format, which this version does not read: start from `lh config default`, and `lh config help` shows how a file includes another now"
+                } else {
+                    "include is not a key: a value includes a file, as NAME: {include: PATH}"
+                };
+
                 return Err(fail(key.mark, "InvalidKey", reason));
             }
             if !component(&name) {

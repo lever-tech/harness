@@ -4,8 +4,10 @@
 #![deny(unreachable_pub, clippy::pub_use)]
 pub mod border;
 pub mod check;
+pub mod keys;
 pub mod layer;
 pub mod manual;
+pub mod notify;
 pub mod path;
 pub mod prompts;
 mod read;

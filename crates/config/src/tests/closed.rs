@@ -236,6 +236,31 @@ fn a_profile_without_a_shell_says_what_load_reads_on_the_tool_that_has_it() {
 }
 
 #[test]
+fn the_mounts_a_description_names_are_followed_by_what_this_session_may_read() {
+    let body = format!("profiles:\n  a: {{model: {INLINE}}}\n");
+    let tree = files(&[("/home/config.yaml", &body)]).unwrap();
+    let mut cfg = parse(&tree, None).unwrap();
+
+    // A profile that mounts nothing has nothing to qualify.
+    let plain = crate::settings::frame(&cfg, &[]);
+    assert!(
+        !plain.tools[0]
+            .to_string()
+            .contains(crate::prompts::READABLE)
+    );
+
+    cfg.prompts.mounts = "Mounts for `load` as MOUNT/PATH: docs.".into();
+    let frame = crate::settings::frame(&cfg, &[]);
+    let text = frame.tools[0]["description"].as_str().unwrap();
+
+    assert!(
+        text.contains("Mounts for `load` as MOUNT/PATH: docs."),
+        "{text}"
+    );
+    assert!(text.contains(crate::prompts::READABLE), "{text}");
+}
+
+#[test]
 fn inline_and_named_records_resolve_to_the_same_settings() {
     let body = format!(
         "providers: {{p: {{endpoint: https://provider.invalid/x}}}}\nmodels: {{m: {{id: m, provider: providers/p}}}}\npolicy: &policy {{shell: allow}}\ntools: &tools {{mcp: mcp.md}}\nprofiles:\n  a: {{model: models/m, policy: *policy, tool_descriptions: *tools}}\n  b: {{model: {INLINE}, policy: {{shell: allow}}, tool_descriptions: {{mcp: mcp.md}}}}\n"
