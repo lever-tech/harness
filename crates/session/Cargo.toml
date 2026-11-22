@@ -1,6 +1,9 @@
 [package]
 name = "lh-session"
-version = "0.0.0"
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 edition = "2024"
 publish = false
 description = "A session as a value: its records, their fold, and the machine that turns inputs into effects"

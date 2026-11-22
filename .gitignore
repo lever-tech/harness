@@ -10,3 +10,7 @@
 /.lh-chatgpt/
 /.harness-chatgpt/
 /plan/
+
+# local development notes
+/docs/
+/.opencode/

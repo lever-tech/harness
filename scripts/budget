@@ -7,6 +7,7 @@
 # builds. The gate that decides a merge runs unscaled.
 set -u
 window=${1:?usage: budget SECONDS COMMAND...}
+raw=$window
 shift
 window=$(( window * ${LH_BUDGET_SCALE:-1} ))
 said=$(mktemp)
@@ -15,6 +16,9 @@ start=$(date +%s%N)
 timeout "$window" "$@" > "$said" 2>&1
 status=$?
 elapsed=$(( ($(date +%s%N) - start) / 1000000 ))
+if [ "$elapsed" -gt $(( raw * 600 )) ]; then
+  printf 'budget: warning: %s took %s ms, over 60%% of its %s s window\n' "$*" "$elapsed" "$raw" >&2
+fi
 cat "$said"
 printf 'budget: %s ms of %s s -- %s\n' "$elapsed" "$window" "$*" >&2
 if [ "$status" -eq 124 ]; then
