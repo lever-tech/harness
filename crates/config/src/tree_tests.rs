@@ -48,7 +48,7 @@ fn failure<T>(result: Result<T>) -> (&'static str, String) {
     (error.name(), error.report(false))
 }
 
-const HOME: &str = "/home/max/.config/lh/config.yaml";
+const HOME: &str = "/home/user/.config/lh/config.yaml";
 
 #[test]
 fn a_name_is_a_path_from_the_root_of_the_file_it_is_written_in() {
@@ -82,7 +82,7 @@ fn a_name_that_is_an_included_file_is_told_to_name_an_entry_of_it() {
             HOME,
             "m: {include: m.yaml}\nprofiles:\n  bare: {model: m}\n  whole: {model: m/one}\n",
         ),
-        ("/home/max/.config/lh/m.yaml", "one: {id: big}\n"),
+        ("/home/user/.config/lh/m.yaml", "one: {id: big}\n"),
     ])
     .unwrap();
 
@@ -119,7 +119,7 @@ fn profiles_are_listed_by_their_path_without_the_profiles_keys() {
             "profiles: {home: {}}\nchild: {}\ncrew: {include: crew.yaml}\n",
         ),
         (
-            "/home/max/.config/lh/crew.yaml",
+            "/home/user/.config/lh/crew.yaml",
             "profiles: {lead: {}}\nhelper: {}\n",
         ),
     ])
@@ -145,10 +145,10 @@ fn profiles_are_listed_by_their_path_without_the_profiles_keys() {
     let clash = load(&[
         (HOME, "profiles: {include: p.yaml}\na: {include: q.yaml}\n"),
         (
-            "/home/max/.config/lh/p.yaml",
+            "/home/user/.config/lh/p.yaml",
             "x: {}\nprofiles: {}\na: {include: q.yaml}\n",
         ),
-        ("/home/max/.config/lh/q.yaml", "profiles: {x: {}}\n"),
+        ("/home/user/.config/lh/q.yaml", "profiles: {x: {}}\n"),
     ])
     .unwrap();
     let (name, report) = failure(clash.profiles());
@@ -159,7 +159,7 @@ fn profiles_are_listed_by_their_path_without_the_profiles_keys() {
     );
 }
 
-const CREW: &str = "/home/max/.config/lh/crew.yaml";
+const CREW: &str = "/home/user/.config/lh/crew.yaml";
 
 #[test]
 fn an_included_file_is_closed_and_takes_what_it_declares() {
@@ -257,8 +257,8 @@ fn an_input_is_handed_on_at_each_edge() {
     let c = "inputs: [m]\nprofiles: {r: {model: m}}\n";
     let files = [
         (HOME, root),
-        ("/home/max/.config/lh/b.yaml", b),
-        ("/home/max/.config/lh/c.yaml", c),
+        ("/home/user/.config/lh/b.yaml", b),
+        ("/home/user/.config/lh/c.yaml", c),
     ];
     let tree = load(&files).unwrap();
 
@@ -271,7 +271,7 @@ fn an_input_is_handed_on_at_each_edge() {
     // Two files that hand each other's inputs around name nothing.
     let root = "a: {include: b.yaml, with: {m: c/m}}\nc: {include: b.yaml, with: {m: a/m}}\n";
     let b = "inputs: [m]\nprofiles: {r: {model: m}}\n";
-    let tree = load(&[(HOME, root), ("/home/max/.config/lh/b.yaml", b)]).unwrap();
+    let tree = load(&[(HOME, root), ("/home/user/.config/lh/b.yaml", b)]).unwrap();
     assert_eq!(failure(named(&tree, "a/profiles/r/model")).0, "NameCycle");
 }
 
@@ -317,7 +317,7 @@ fn replace_gives_a_whole_entry_from_the_including_side() {
         let files = [
             (HOME, root.as_str()),
             (CREW, crew.as_str()),
-            ("/home/max/.config/lh/c.yaml", "profiles: {r: {}}\n"),
+            ("/home/user/.config/lh/c.yaml", "profiles: {r: {}}\n"),
         ];
         assert_eq!(failure(load(&files)).0, "InvalidReplace", "{path}");
     }
@@ -347,7 +347,7 @@ fn a_file_that_includes_itself_is_refused_with_the_line() {
     let files = [
         (HOME, "a: {include: a.yaml}\n"),
         (
-            "/home/max/.config/lh/a.yaml",
+            "/home/user/.config/lh/a.yaml",
             "x: {}\nb: {include: config.yaml}\n",
         ),
     ];
@@ -370,7 +370,7 @@ fn a_path_is_relative_to_the_file_it_was_written_in() {
         (HOME, root),
         ("/home/crew/config.yaml", crew),
         (
-            "/home/max/.config/lh/sub/own.yaml",
+            "/home/user/.config/lh/sub/own.yaml",
             "profiles: {p: {rules: [../shared.md]}}\n",
         ),
     ];
@@ -398,14 +398,14 @@ fn a_path_is_relative_to_the_file_it_was_written_in() {
     let rules = path(&tree, "crew/profiles/lead/rules").unwrap();
     let expected = [
         "/home/crew/prompts/lead.md",
-        "/home/max/.config/lh/rules/mine.md",
+        "/home/user/.config/lh/rules/mine.md",
     ];
     assert_eq!(rules, expected.map(PathBuf::from));
     let out = tree.find("crew/profiles/lead/out").unwrap().unwrap();
     assert_eq!(failure(tree.path(out.at)).0, "PathEscapes");
     // The person's own files are one tree: a subdirectory reaches its parent.
     let own = path(&tree, "own/profiles/p/rules").unwrap();
-    assert_eq!(own, [PathBuf::from("/home/max/.config/lh/shared.md")]);
+    assert_eq!(own, [PathBuf::from("/home/user/.config/lh/shared.md")]);
 }
 
 #[test]

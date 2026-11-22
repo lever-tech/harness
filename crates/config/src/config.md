@@ -6,7 +6,8 @@ writes it: the file is yours, to keep with your other dotfiles. `lh config
 default` prints a commented one that runs as written, to start from:
 
 ```text
-mkdir -p ~/.config/lh && lh config default > ~/.config/lh/config.yaml
+mkdir -p ${XDG_CONFIG_HOME:-$HOME/.config}/lh
+lh config default > ${XDG_CONFIG_HOME:-$HOME/.config}/lh/config.yaml
 ```
 
 `#` starts a comment.
@@ -322,7 +323,8 @@ profiles:
 A mount names a host directory, wherever the session's shells run. A relative
 path is the config's. Its name is 1 to 64 of `A-Z a-z 0-9 _ -`, and is in
 one of the two maps. Nothing writes to a mount. Only those of `mounts` are
-named in the first shell's description or reachable by the model.
+named in the description of the first tool that `load`s (the first shell, else
+`mcp`, else `agent`) or reachable by the model.
 
 A shell that reads its command from stdin, `input: stdin`, has no `load`:
 its stdin is the command.
@@ -348,7 +350,7 @@ YAML front matter has a `description`. A plain file without one is not a
 skill. A directory's `SKILL.md` must describe itself; a present description
 must be valid in either layout. Unknown front-matter keys are ignored.
 The description is shown on one line of at most 1024 characters, after the
-skill's path in the first shell's description. Paths inside a skill are
+skill's path in the description that names the mounts. Paths inside a skill are
 relative to its directory. Discovery reads only the first 8 KiB; fences are
 whole `---` lines, optionally after one UTF-8 BOM. A flat file without a
 closed header or a description is not a skill. Each mount scans at most
