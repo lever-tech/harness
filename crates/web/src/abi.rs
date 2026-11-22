@@ -91,11 +91,6 @@ impl Engine {
 
         Some(&self.answer)
     }
-
-    /// The coordinator a native test drives, without the framing.
-    pub fn coordinator(&mut self) -> &mut Coordinator {
-        &mut self.coordinator
-    }
 }
 
 thread_local! {

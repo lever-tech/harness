@@ -76,6 +76,7 @@ const el = {
   back: byId('back'),
   name: byId('conversation-heading'),
   stop: byId('stop'),
+  continue: byId('continue'),
   empty: byId('empty'),
   transcript: byId('transcript'),
   dock: byId('dock'),
@@ -121,6 +122,8 @@ let frame = 0;
 let answerToken = null;
 let answering = null;
 let stopSent = null;
+let continueSent = null;
+let earlierPageKey = null;
 let pendingRestore = null;
 let renderedFirst = null;
 let markupCount = 0;
@@ -457,6 +460,8 @@ function restoreVisit(id) {
   el.blocks.replaceChildren();
   answerToken = null;
   answering = null;
+  continueSent = null;
+  earlierPageKey = null;
   sightKey = NO_SIGHT;
   clearSight();
 }
@@ -843,10 +848,14 @@ function drawConversation(s) {
   el.empty.hidden = Boolean(s?.selected);
   el.transcript.hidden = !s?.selected;
   el.dock.hidden = !s?.selected;
+  const continueToken = s?.continue_token ?? null;
+
+  el.continue.hidden = !(continueToken && live);
+  el.continue.disabled = !live || continueToken === continueSent;
   el.stop.hidden = !(s?.stop_token && live);
   el.stop.disabled = !live || (s?.stop_token ?? null) === stopSent;
   // The dock holds the turn's own state, and nothing of an idle one.
-  el.turnState.hidden = el.phase.hidden && el.stop.hidden;
+  el.turnState.hidden = el.phase.hidden && el.stop.hidden && el.continue.hidden;
   el.older.hidden = !s?.older;
   el.older.disabled = !live || !s?.earlier_ready;
 
@@ -1493,7 +1502,37 @@ function earlierPage() {
 
   if (blocked() || !s || s.connection !== 'online' || !s.selected || !s.earlier_ready) return;
 
+  earlierPageKey = earlierKey(s);
+
   dispatch({ type: 'earlier', session: s.selected });
+  schedule();
+}
+
+/** The window an early ask belongs to: another page, another ask. */
+function earlierKey(s) {
+  return `${s?.selected ?? ''}:${renderedFirst?.dataset.blockId ?? ''}`;
+}
+
+/** Reads the page before the window when the transcript is at its top. One
+    ask for each window: a scroll that asked again for what is already
+    coming would empty the bound in one flick. The button stays for the
+    pages a bound keeps from loading. */
+function autoEarlier() {
+  const s = state;
+
+  if (el.transcript.scrollTop !== 0 || !online(s) || !s?.selected || !s.earlier_ready) return;
+  if (earlierKey(s) === earlierPageKey) return;
+
+  earlierPage();
+}
+
+function continueTurn() {
+  const s = state;
+
+  if (blocked() || !s || s.connection !== 'online' || !s.selected || !s.continue_token) return;
+
+  continueSent = s.continue_token;
+  dispatch({ type: 'continue', session: s.selected, token: s.continue_token });
   schedule();
 }
 
@@ -1704,6 +1743,7 @@ function readOpenProfiles() {
 el.createPanel.addEventListener('toggle', readOpenProfiles);
 
 el.stop.addEventListener('click', stopRun);
+el.continue.addEventListener('click', continueTurn);
 el.older.addEventListener('click', earlierPage);
 el.latest.addEventListener('click', () => {
   pendingRestore = null;
@@ -1746,6 +1786,7 @@ el.transcript.addEventListener(
       visit.followTail = atEnd;
     }
 
+    autoEarlier();
     schedule();
   },
   { passive: true },
