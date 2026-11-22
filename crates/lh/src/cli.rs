@@ -4,6 +4,7 @@ mod daemon;
 mod editor;
 mod help;
 mod mcp;
+mod paths;
 mod pipe;
 mod resolve;
 mod run;
@@ -114,6 +115,12 @@ const SPECS: &[Spec] = &[
         "[--state-dir DIR | --host COMMAND] [--config FILE] SESSION",
         "copy a session and its agents as a new session, and print its id",
         sessions::fork,
+    ),
+    (
+        "paths",
+        "[--config FILE] [--state-dir DIR]",
+        "print where the configuration, the state, the socket and the login are",
+        paths::run,
     ),
     (
         "policy check",
