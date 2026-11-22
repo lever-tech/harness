@@ -196,14 +196,14 @@ fn named_outputs_feed_later_calls_and_outlive_the_run() {
     );
     assert_eq!(result(3, "resumed"), "exit 0\n\nkept");
 
-    // Everything a load can name, as it was when the list was asked for.
+    // Everything a load can name, as it was when the list was asked for:
+    // "list" was refused by the invalid call above, so it is omitted.
     let listed = [
         r#"0  4 bytes, 2 lines  shell {"command":"sh -c 'echo b; echo a'","store":"list"}"#,
         r#"1  4 bytes, 2 lines  shell {"command":"cat","load":"list"}"#,
         r#"5  4 bytes, 2 lines  shell {"command":"cat","load":"0"}"#,
         r#"7  4 bytes, 0 lines  shell {"command":"printf kept","store":"kept"}"#,
         "kept  4 bytes, 0 lines",
-        "list  4 bytes, 2 lines",
     ];
     assert_eq!(
         result(1, "listed"),

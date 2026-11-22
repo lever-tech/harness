@@ -130,14 +130,14 @@ fn the_default_is_a_config_that_runs_as_written() {
     std::fs::write(&path, DEFAULT).unwrap();
     let cfg = Config::load(&path, None).unwrap();
     assert_eq!(cfg.name, "claude");
-    assert_eq!(cfg.profiles, ["claude", "openrouter", "chatgpt"]);
+    assert_eq!(cfg.profiles, ["claude", "openrouter"]);
     assert_eq!(cfg.prompts.instructions, INSTRUCTIONS);
     assert_eq!(
         cfg.profile.shells,
         [lh_config::layer::ShellSpec::default_shell()]
     );
     Config::load(&path, Some("openrouter")).unwrap();
-    // ChatGPT ships without a model: the placeholder is refused.
-    let error = Config::load(&path, Some("chatgpt")).err().unwrap();
-    assert!(error.report(false).contains("model id"), "{error}");
+    // The starter passes `lh config check` as it is printed.
+    let checked = Config::check(&path).unwrap();
+    assert!(checked.errors.is_empty(), "{}", checked.report(false));
 }
