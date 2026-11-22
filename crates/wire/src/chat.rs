@@ -107,9 +107,8 @@ impl Decoder {
             return Ok(());
         }
         let chunk = json::value(bytes)?;
-        if let Some(error) = present(&chunk, "error") {
+        if present(&chunk, "error").is_some() {
             // OpenAI nests the words; some servers send them alone (TRN05).
-            let _ = error;
             self.out.failure = Some(crate::diagnostic::Provider::parse(&chunk));
             return Err(Error::new("ProviderError"));
         }
@@ -142,7 +141,11 @@ impl Decoder {
         let Some(usage) = present(chunk, "usage") else {
             return Ok(());
         };
-        let usage = Usage::parse(usage)?;
+        // A partial or mixed usage object is not a failed reply: the counts
+        // it would have said stay as they were, and the output stands.
+        let Ok(usage) = Usage::parse(usage) else {
+            return Ok(());
+        };
         self.usage = Some(match self.usage {
             // Some providers account twice: on the frame that ends the reply
             // and again after it (OpenCode Go). The repeat may fill in a

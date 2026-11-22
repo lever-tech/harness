@@ -188,6 +188,27 @@ fn usage_cache_details_and_repeated_accounting_frames_are_kept() {
     assert_eq!(repeat(11, json!({})).unwrap_err().name(), "InvalidStream");
 }
 #[test]
+fn a_partial_usage_object_leaves_the_counts_unknown_not_the_reply_failed() {
+    // A frame that reports half its accounting is not a failed reply.
+    let stream = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"completion_tokens\":1}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let result = decode(stream).unwrap();
+    assert_eq!(result.message.content.as_deref(), Some("hi"));
+    assert!(result.usage.is_none());
+
+    // A usage that parsed is kept rather than replaced by a partial one.
+    let stream = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2}}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"completion_tokens\":3}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let usage = decode(stream).unwrap().usage.unwrap();
+    assert_eq!((usage.prompt_tokens, usage.completion_tokens), (10, 2));
+}
+#[test]
 fn terminal_and_every_split() {
     let stream=b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
     for width in 1..=stream.len() {
