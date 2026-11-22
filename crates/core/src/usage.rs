@@ -32,26 +32,56 @@ pub struct Usage {
     #[serde(default, rename = "cost", skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<f64>,
 }
+/// The keys of one wire's usage object, by role: the prompt count, the
+/// completion count, and the objects that break each one down.
+const CHAT_KEYS: [&str; 4] = [
+    "prompt_tokens",
+    "completion_tokens",
+    "prompt_tokens_details",
+    "completion_tokens_details",
+];
+const RESPONSES_KEYS: [&str; 4] = [
+    "input_tokens",
+    "output_tokens",
+    "input_tokens_details",
+    "output_tokens_details",
+];
 impl Usage {
     /// Usage as either wire reports it: chat's `prompt_tokens` or Responses'
-    /// `input_tokens`, with cache counts as a breakdown of the prompt.
+    /// `input_tokens`, with cache counts as a breakdown of the prompt. One
+    /// object is one wire's shape: a chat count beside a Responses count is
+    /// no usage at all. DeepSeek's `prompt_cache_hit_tokens`, and a top-level
+    /// `cached_tokens`, are cached input where a details object gives none.
     pub fn parse(usage: &Value) -> Result<Self> {
-        let get = |chat, responses| usage.get(chat).or(usage.get(responses));
-        let count = |chat, responses| {
-            let count = get(chat, responses).and_then(Value::as_u64);
-            count.ok_or(Error::new("InvalidUsage"))
+        let named = |keys: &[&str; 4]| keys.iter().any(|key| usage.get(*key).is_some());
+        let (chat, responses) = (named(&CHAT_KEYS), named(&RESPONSES_KEYS));
+        if chat && responses {
+            return Err(Error::new("InvalidUsage"));
+        }
+        let [prompt, completion, split, output] = if chat { CHAT_KEYS } else { RESPONSES_KEYS };
+        let count = |name: &str| {
+            usage
+                .get(name)
+                .and_then(Value::as_u64)
+                .ok_or(Error::new("InvalidUsage"))
         };
-        let details = get("prompt_tokens_details", "input_tokens_details");
-        let detail = |name| details.and_then(|d| d.get(name)).and_then(Value::as_u64);
-        let output = get("completion_tokens_details", "output_tokens_details");
+        let split = usage.get(split);
+        let detail = |name: &str| {
+            let details = split?;
+            details.get(name).and_then(Value::as_u64)
+        };
+        let cached = detail("cached_tokens")
+            .or_else(|| usage.get("prompt_cache_hit_tokens").and_then(Value::as_u64))
+            .or_else(|| usage.get("cached_tokens").and_then(Value::as_u64));
         let usage = Self {
-            prompt_tokens: count("prompt_tokens", "input_tokens")?,
-            completion_tokens: count("completion_tokens", "output_tokens")?,
-            cached_tokens: detail("cached_tokens"),
+            prompt_tokens: count(prompt)?,
+            completion_tokens: count(completion)?,
+            cached_tokens: cached,
             cache_write_tokens: detail("cache_write_tokens"),
             cache_write_1h_tokens: None,
-            reasoning_tokens: output
-                .and_then(|d| d.get("reasoning_tokens"))
+            reasoning_tokens: usage
+                .get(output)
+                .and_then(|details| details.get("reasoning_tokens"))
                 .and_then(Value::as_u64),
             cost_usd: usage.get("cost").and_then(Value::as_f64),
         };
@@ -682,6 +712,55 @@ mod tests {
         let responses = json!({"input_tokens": 5, "output_tokens": 9,
             "output_tokens_details": {"reasoning_tokens": 10}});
         assert_eq!(Usage::parse(&responses).unwrap().reasoning_tokens, None);
+    }
+
+    #[test]
+    fn deepseek_and_top_level_cache_counts_are_cached_input() {
+        // DeepSeek reports its cache hit beside the prompt, not inside a
+        // details object.
+        let deepseek = json!({"prompt_tokens": 100, "completion_tokens": 5,
+            "prompt_cache_hit_tokens": 60, "prompt_cache_miss_tokens": 40});
+        let usage = Usage::parse(&deepseek).unwrap();
+        assert_eq!((usage.prompt_tokens, usage.cached_tokens), (100, Some(60)));
+
+        // A top-level `cached_tokens` counts where no details object gives
+        // one, and the details object wins where it does.
+        let top = json!({"prompt_tokens": 100, "completion_tokens": 5, "cached_tokens": 25});
+        assert_eq!(Usage::parse(&top).unwrap().cached_tokens, Some(25));
+        let both = json!({"prompt_tokens": 100, "completion_tokens": 5, "cached_tokens": 25,
+            "prompt_tokens_details": {"cached_tokens": 40}});
+        assert_eq!(Usage::parse(&both).unwrap().cached_tokens, Some(40));
+
+        // Responses' shape reads its own details object, and the top-level
+        // count as well.
+        let details = json!({"input_tokens": 100, "output_tokens": 5,
+            "input_tokens_details": {"cached_tokens": 70}});
+        assert_eq!(Usage::parse(&details).unwrap().cached_tokens, Some(70));
+        let top = json!({"input_tokens": 100, "output_tokens": 5, "cached_tokens": 20});
+        assert_eq!(Usage::parse(&top).unwrap().cached_tokens, Some(20));
+    }
+
+    #[test]
+    fn an_usage_object_is_one_wires_shape() {
+        // A chat count beside a Responses count is no accounting at all.
+        for mixed in [
+            json!({"prompt_tokens": 10, "output_tokens": 2}),
+            json!({"input_tokens": 10, "completion_tokens": 2}),
+            json!({"input_tokens": 10, "output_tokens": 2,
+                "prompt_tokens_details": {"cached_tokens": 4}}),
+        ] {
+            let refused = Usage::parse(&mixed).unwrap_err();
+            assert_eq!(refused.name(), "InvalidUsage", "{mixed}");
+        }
+        // A chat-shaped object is missing its completion count, and a shape
+        // with neither key is missing both.
+        for incomplete in [
+            json!({"prompt_tokens": 10, "prompt_tokens_details": {"cached_tokens": 4}}),
+            json!({"cost": 0.5}),
+        ] {
+            let refused = Usage::parse(&incomplete).unwrap_err();
+            assert_eq!(refused.name(), "InvalidUsage", "{incomplete}");
+        }
     }
 
     #[test]
