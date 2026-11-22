@@ -366,7 +366,7 @@ class Audit:
         self.stray_dones = 0
         self.outcomes = Counter()
         self.attempts = 0
-        self.orphan_attempts = 0
+        self.warm_attempts = 0
         self.turn_attempts = 0
         self.turn_attempts_max = 0
         self.retried_turns = 0
@@ -429,7 +429,7 @@ class Audit:
                 "outcomes": self.outcomes.render(),
                 "attempts": {
                     "total": self.attempts,
-                    "orphan": self.orphan_attempts,
+                    "warm": self.warm_attempts,
                     "mean": round(self.turn_attempts / self.turns_started, 3)
                     if self.turns_started
                     else 0.0,
@@ -519,7 +519,8 @@ def folded(audit, session_id, path, cap):
         if kind == "attempt":
             audit.attempts += 1
             if open_turn is None:
-                audit.orphan_attempts += 1
+                # `lh warm` writes an attempt outside any turn.
+                audit.warm_attempts += 1
             else:
                 open_turn += 1
             took(audit, record, model, profile)
@@ -739,9 +740,9 @@ def text(report):
     outcomes = ", ".join("{} {:,}".format(key, count) for key, count in turns["outcomes"].items())
     if outcomes:
         lines.append("  outcomes: " + outcomes)
-    lines.append("  attempts: total {:,}, orphan {:,}, per turn {}, at most {:,}, "
+    lines.append("  attempts: total {:,}, warm {:,}, per turn {}, at most {:,}, "
                  "retried turns {:,}, recorded retries {:,}".format(
-                     attempts["total"], attempts["orphan"], attempts["mean"],
+                     attempts["total"], attempts["warm"], attempts["mean"],
                      attempts["max"], attempts["retried"], attempts["with_retry"]))
     faults = ", ".join("{} {:,}".format(key, count) for key, count in turns["transient"].items())
     if faults:
