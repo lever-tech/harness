@@ -132,6 +132,7 @@ pub(super) fn answer(
 pub(super) fn asset(out: &mut impl Write, kind: &str, body: &[u8]) -> io::Result<()> {
     let policy = concat!(
         "content-security-policy: default-src 'none'; ",
+        "img-src data:; ",
         "script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; ",
         "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n",
     );
