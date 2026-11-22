@@ -200,9 +200,11 @@ impl State {
         self.names.meaning(name)
     }
 
-    /// Everything `load` can name now, with `mounts`, a line each.
-    pub fn listing(&self, mounts: &[&str]) -> String {
-        self.names.listing(mounts)
+    /// Everything `load` can name now, with `mounts`, a line each, left out
+    /// the names `refused` holds: a call of the reply that was to store one
+    /// produced no value, so it holds nothing rather than its older value.
+    pub fn listing_without(&self, mounts: &[&str], refused: &BTreeSet<String>) -> String {
+        self.names.listing(mounts, refused)
     }
 
     /// The ordinal of a call of the current context: its place among every

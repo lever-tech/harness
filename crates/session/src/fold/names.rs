@@ -15,7 +15,10 @@ use lh_core::{
     text,
     value::{Load, Part, Ref},
 };
-use std::{collections::BTreeMap, fmt::Write};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write,
+};
 
 /// The most lines a list of what `load` can name has: the oldest numbers
 /// are left out past it.
@@ -195,7 +198,10 @@ impl Names {
     /// numbers, the oldest first, then the stored names, the attachments
     /// and `mounts`. A value's line says what a reader needs to choose how
     /// to read it: its size, its lines if it is text, and the call it is of.
-    pub(super) fn listing(&self, mounts: &[&str]) -> String {
+    ///
+    /// A name in `refused` holds nothing: a call of the reply was to store it
+    /// and did not, so the log's older value under it is not offered.
+    pub(super) fn listing(&self, mounts: &[&str], refused: &BTreeSet<String>) -> String {
         let mut rows = Vec::new();
 
         for (ordinal, produced) in &self.produced {
@@ -211,6 +217,10 @@ impl Names {
         }
 
         for (name, value) in &self.bound {
+            if refused.contains(name) {
+                continue;
+            }
+
             rows.push(format!("{name}  {}", size(value)));
         }
 
