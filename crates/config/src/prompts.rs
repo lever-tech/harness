@@ -30,9 +30,9 @@ pub struct Prompts {
     pub shells: BTreeMap<String, String>,
     pub mcp: String,
     pub agent: String,
-    /// What the first shell's description adds of the mounts: their names and
-    /// each skill's file and description, read with the rest; empty without
-    /// mounts.
+    /// What the description of the first tool that `load`s adds of the mounts:
+    /// their names and each skill's file and description, read with the rest;
+    /// empty without mounts.
     pub mounts: String,
 }
 impl Prompts {
@@ -64,8 +64,8 @@ impl Prompts {
 pub const SKILL_HEAD: usize = 8 * 1024;
 /// Characters of a skill's description, as Agent Skills bounds it.
 const DESCRIPTION_LIMIT: usize = 1024;
-/// Bytes of what the mounts add to the first shell's description: past it,
-/// the configuration is refused rather than any skill left out.
+/// Bytes of what the mounts add to a tool's description: past it, the
+/// configuration is refused rather than any skill left out.
 pub const MOUNTED_LIMIT: usize = 64 * 1024;
 
 /// The `description` of the YAML front matter that `head`, a `SKILL.md`'s
@@ -118,8 +118,8 @@ pub fn description(head: &[u8]) -> Result<Option<String>> {
     Ok(Some(line))
 }
 
-/// What the mounts add to the first shell's description: their names, then
-/// each skill's `SKILL.md`, as `load` spells it, and its description. Empty
+/// What the mounts add to a tool's description: their names, then each
+/// skill's `SKILL.md`, as `load` spells it, and its description. Empty
 /// without mounts.
 pub fn mounted(names: &[&str], skills: &[(String, String)]) -> Result<String> {
     if names.is_empty() {

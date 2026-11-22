@@ -2,7 +2,8 @@
 //! files its includes bring in, and the names that point through them. A
 //! file sees only its own root and its declared inputs; `include` is the one
 //! operation, and nothing merges two maps. No schema lives here: `read`
-//! types what a name finds. The rules are `docs/config.md`.
+//! types what a name finds. The rules are in `crates/config/src/config.md`,
+//! the manual `lh config help` prints.
 use crate::path::resolve;
 use lh_core::error::{Error, Fact, Result};
 use lh_yaml::{Limits, Mark, Node, Value};
