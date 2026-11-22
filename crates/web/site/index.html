@@ -97,7 +97,10 @@
         <div class="dock-main">
           <div id="turn-state" hidden>
             <p id="phase" aria-live="polite" hidden></p>
-            <button id="stop" type="button" hidden>Stop</button>
+            <div class="controls turn-controls">
+              <button id="continue" type="button" hidden>Continue</button>
+              <button id="stop" type="button" hidden>Stop</button>
+            </div>
           </div>
           <form id="composer">
             <label for="draft" class="sr-only">Message</label>
