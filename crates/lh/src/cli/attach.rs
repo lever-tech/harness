@@ -285,12 +285,16 @@ fn open(
         while !intents.is_empty() || !happened.is_empty() {
             while let Some(intent) = intents.pop_front() {
                 match intent {
+                    // What cannot be sent is lost, and said so even when no
+                    // connection was left to send it on: a prompt is never
+                    // dropped in silence.
                     Intent::Send(up) => {
                         let sent = connection
                             .as_mut()
                             .is_some_and(|connection| connection.send(&up).is_ok());
 
-                        if !sent && connection.take().is_some() {
+                        if !sent {
+                            connection = None;
                             happened.push_back(Occurrence::Lost(None));
                         }
                     }
@@ -361,27 +365,27 @@ fn open(
         terminal.paint(&screen.lines, screen.caret)?;
 
         // On a clock that stands, a time due never comes: waiting for it
-        // would return at once, for ever.
-        let named = app
+        // would return at once, for ever. A time the view names is how long
+        // from now it falls, on the view's clock, and the wait is real: the
+        // terminal is given the distance, never an instant of that clock.
+        let named: Option<Duration> = app
             .due(at)
             .filter(|_| clock.runs())
-            .map(|due| Duration::from_millis(due.saturating_sub(at)))
-            .and_then(|wait| clock.now().checked_add(wait));
-        // A reconnect away is heard on the tick of the clock the terminal
-        // waits on, which runs even where the view's stands: a key, a redraw
-        // and a quit are never held up by an owner slow to answer.
-        let tick = pending
+            .map(|due| Duration::from_millis(due.saturating_sub(at)));
+        // A reconnect away is heard on a tick that runs even where the view's
+        // clock stands: a key, a redraw and a quit are never held up by an
+        // owner slow to answer.
+        let tick: Option<Duration> = pending
             .is_some()
-            .then(|| clock.now().checked_add(Duration::from_millis(RECONNECT_MS)))
-            .flatten();
-        let deadline = named.into_iter().chain(tick).min();
+            .then_some(Duration::from_millis(RECONNECT_MS));
+        let wait = named.into_iter().chain(tick).min();
         let wake = connection.as_ref().map(Connection::wake_fd);
 
-        let inputs = terminal.wait(wake, deadline)?;
+        let inputs = terminal.wait(wake, wait)?;
 
         // Nothing came: the time the view named did, unless the loop came
         // back sooner only to hear a reconnect.
-        if inputs.is_empty() && deadline == named {
+        if inputs.is_empty() && wait == named {
             happened.push_back(Occurrence::Due);
         }
 
