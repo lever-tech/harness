@@ -77,7 +77,7 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
 name = "lh"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "lh-config",
  "lh-core",
@@ -95,7 +95,7 @@ dependencies = [
 
 [[package]]
 name = "lh-config"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "lh-core",
  "lh-front",
@@ -107,7 +107,7 @@ dependencies = [
 
 [[package]]
 name = "lh-core"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "lh-testkit",
  "regex-lite",
@@ -117,7 +117,7 @@ dependencies = [
 
 [[package]]
 name = "lh-daemon"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "lh-config",
  "lh-core",
@@ -132,7 +132,7 @@ dependencies = [
 
 [[package]]
 name = "lh-front"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "lh-core",
  "lh-testkit",
@@ -142,7 +142,7 @@ dependencies = [
 
 [[package]]
 name = "lh-host"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "httparse",
  "lh-config",
@@ -160,7 +160,7 @@ dependencies = [
 
 [[package]]
 name = "lh-session"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "lh-core",
  "serde",
@@ -169,7 +169,7 @@ dependencies = [
 
 [[package]]
 name = "lh-terminal"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "lh-core",
  "lh-front",
@@ -179,7 +179,7 @@ dependencies = [
 
 [[package]]
 name = "lh-testkit"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "libc",
  "serde_json",
@@ -187,7 +187,7 @@ dependencies = [
 
 [[package]]
 name = "lh-view"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "lh-core",
  "lh-front",
@@ -197,7 +197,7 @@ dependencies = [
 
 [[package]]
 name = "lh-web"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "lh-core",
  "lh-front",
@@ -210,7 +210,7 @@ dependencies = [
 
 [[package]]
 name = "lh-wire"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "lh-core",
  "lh-testkit",
@@ -220,7 +220,7 @@ dependencies = [
 
 [[package]]
 name = "lh-yaml"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "saphyr-parser",
 ]

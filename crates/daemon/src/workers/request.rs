@@ -244,9 +244,8 @@ fn perform(
         .and_then(|(usage, rates)| usage.estimate(&rates, written));
 
     // Cold, the prompt is a write only where the provider counts one.
-    evidence.cold_usd_estimate = priced.and_then(|(usage, rates)| {
-        cold_estimate(frame.wire, frame.cache_ttl, &usage, &rates)
-    });
+    evidence.cold_usd_estimate = priced
+        .and_then(|(usage, rates)| cold_estimate(frame.wire, frame.cache_ttl, &usage, &rates));
     Ok(())
 }
 

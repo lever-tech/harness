@@ -106,13 +106,7 @@ pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u
     // A client that reaches inside this machine starts an owner for what it
     // reads here: a configuration that is missing is a setup step, said
     // while a session directory is still the only thing it could make.
-    if !invocation.has("host") && !invocation.has("config") {
-        let path = setup::config_path(invocation)?;
-
-        if !path.exists() {
-            return setup::missing(Err(Error::new(Error::FILE_NOT_FOUND)), &path, invocation);
-        }
-    }
+    setup::ensure_config(invocation)?;
 
     let mut connection = connect(invocation)?;
     let (session, made) = match invocation.get("session") {
@@ -378,7 +372,7 @@ fn open(
         // and a quit are never held up by an owner slow to answer.
         let tick = pending
             .is_some()
-            .then(|| Instant::now().checked_add(Duration::from_millis(RECONNECT_MS)))
+            .then(|| clock.now().checked_add(Duration::from_millis(RECONNECT_MS)))
             .flatten();
         let deadline = named.into_iter().chain(tick).min();
         let wake = connection.as_ref().map(Connection::wake_fd);

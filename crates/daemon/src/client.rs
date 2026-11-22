@@ -248,9 +248,14 @@ fn greet(
         },
         RECORD_LIMIT,
     )?;
-    writer
-        .write_all(&hello)
-        .map_err(|error| closed(error.into()))?;
+    if let Err(error) = writer.write_all(&hello) {
+        // An owner at capacity may have sent a refusal frame and closed
+        // before our hello was written.
+        if let Some(refused) = read_refusal(&mut input, remaining) {
+            return Err(refused);
+        }
+        return Err(closed(error.into()));
+    }
     let greeting = read_line_checked(&mut input, 1024, |reader| {
         let stream = reader.get_ref().stream();
         stream.set_read_timeout(Some(remaining()?))?;
@@ -328,6 +333,17 @@ fn refusal(greeting: &[u8]) -> Option<Error> {
     };
 
     Some(Error::new("DaemonRefused").with(Fact::Told(error)))
+}
+
+/// Reads a refusal frame that arrived before `Hello` could be written.
+fn read_refusal(
+    input: &mut BufReader<Reader>,
+    remaining: impl Fn() -> Result<Duration>,
+) -> Option<Error> {
+    let wait = remaining().ok()?;
+    let _ = input.get_ref().stream().set_read_timeout(Some(wait));
+    let line = read_line(input, 1024).ok()??;
+    refusal(&line)
 }
 
 /// The far side went before it answered: a command that ends with our hello
