@@ -17,6 +17,12 @@ members = [
 default-members = ["crates/lh"]
 resolver = "3"
 
+[workspace.package]
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/lever-tech/harness"
+homepage = "https://github.com/lever-tech/harness"
+
 [workspace.dependencies]
 regex-lite = "0.1.9"
 serde = { version = "1", features = ["derive"] }

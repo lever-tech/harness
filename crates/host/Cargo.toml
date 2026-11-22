@@ -1,6 +1,9 @@
 [package]
 name = "lh-host"
-version = "0.0.0"
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 edition = "2024"
 publish = false
 description = "lh's native host: files, clock, cancellation, processes, MCP, HTTPS, credentials, the session log on disk, the config loader, private sockets and the runtime client"

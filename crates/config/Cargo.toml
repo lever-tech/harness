@@ -1,6 +1,9 @@
 [package]
 name = "lh-config"
-version = "0.0.0"
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 edition = "2024"
 publish = false
 description = "lh's settings parsed from text: closed files, resolved profiles and the generated manual"

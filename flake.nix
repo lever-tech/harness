@@ -8,6 +8,8 @@
       systems = [ "aarch64-darwin" "x86_64-darwin" "aarch64-linux" "x86_64-linux" ];
       forAll = nixpkgs.lib.genAttrs systems;
       pkgsFor = system: nixpkgs.legacyPackages.${system};
+      version =
+        (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
       # The build artifact, built hermetically with vendored-by-lockfile deps.
       # `meta.mainProgram` is what `nix run` execs. Tests are off unless a
       # build asks for them: they spawn the binary and bind loopback, which
@@ -19,7 +21,7 @@
         in
         pkgs.rustPlatform.buildRustPackage {
           pname = "lh";
-          version = "0.0.0";
+          inherit version;
           src = ./.;
           cargoLock.lockFile = ./Cargo.lock;
           inherit doCheck;
@@ -43,7 +45,12 @@
               test -s lh.1
               installManPage lh.1
             '';
-          meta.mainProgram = "lh";
+          meta = {
+            description = "Lever Harness — lean, fast, customizable agent harness";
+            homepage = "https://github.com/lever-tech/harness";
+            license = with lib.licenses; [ mit asl20 ];
+            mainProgram = "lh";
+          };
           __darwinAllowLocalNetworking = true;
         };
 
@@ -55,7 +62,7 @@
         let pkgs = pkgsFor system; in
           pkgs.rustPlatform.buildRustPackage {
             pname = "lh-${name}-check";
-            version = "0.0.0";
+            inherit version;
             src = ./.;
             cargoLock.lockFile = ./Cargo.lock;
             nativeBuildInputs = [ pkgs.rustfmt pkgs.clippy ] ++ extraInputs;

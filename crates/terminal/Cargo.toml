@@ -1,6 +1,9 @@
 [package]
 name = "lh-terminal"
-version = "0.0.0"
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 edition = "2024"
 publish = false
 description = "TTY lifecycle, bounded key decoding and row-diff painting"

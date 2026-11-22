@@ -1,6 +1,9 @@
 [package]
 name = "lh-daemon"
-version = "0.0.0"
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 edition = "2024"
 publish = false
 description = "The owner of live sessions: one actor per session around its machine, its log on disk, and the workers that perform its effects"

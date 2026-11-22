@@ -1,6 +1,9 @@
 [package]
 name = "lh-web"
-version = "0.0.0"
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 edition = "2024"
 publish = false
 description = "What a browser page makes of the owner's sessions: one coordinator and one bounded projection, a native library and a Wasm module"

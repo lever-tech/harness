@@ -16,7 +16,6 @@
 - A thing is advertised when it describes itself, as a skill does with its front matter's `description`. What is advertised sits in the fixed prefix and a session keeps it.
 - The far side of a shell may be remote and not UNIX, and holds none of the host's files. What lh already holds reaches the model without a process.
 - Before adding a mechanism, name the measured gain it buys (data kept out of context, definitions on demand, fewer round trips) and its cost. Deferred until a need is measured: writable mounts, a directory as tar, calls as data.
-- Other harnesses' sources, when present: `~/.cache/harness-refs/{pi,opencode,codex,deepseek-harness}`.
 
 ## Interface
 
