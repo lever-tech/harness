@@ -636,7 +636,11 @@ fn a_shutdown_stops_at_its_deadline_when_a_session_never_does() {
     assert_eq!(stage.mailed(&root), ["stop", "mark 1"]);
 
     // Before the deadline the registry still waits for it.
-    assert!(stage.registry.deliver(Post::Tick, at(deadline.millis() - 1)));
+    assert!(
+        stage
+            .registry
+            .deliver(Post::Tick, at(deadline.millis() - 1))
+    );
     assert!(stage.mailed(&root).is_empty());
 
     // At the deadline it closes what is left, busy or not.

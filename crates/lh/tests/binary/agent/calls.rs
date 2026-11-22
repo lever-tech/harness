@@ -490,20 +490,41 @@ exit 0
         "{denied}"
     );
 }
-/// `--auto` allows what the configured policy denies, and its record names no
-/// rule, so a log tells the bypass from a rule that decided.
+/// `--auto` promotes what policy asks about to allow, while keeping explicit
+/// `deny` rules enforced.
 #[test]
-fn auto_allows_what_policy_denies_and_its_record_names_no_rule() {
-    let calls = json!([call(0, "ran", "touch made")]);
+fn auto_keeps_policy_deny_and_promotes_ask() {
+    let calls = json!([call(0, "blocked", "touch denied")]);
     let replies = vec![response(&chat(Some(calls))), response(&chat(None))];
     let (tmp, peer) = fixture(replies, json!({"policy":{"shell":{"touch .*":"deny"}}}));
+    lh_testkit::succeeded(&run_with(tmp.path(), "go", &["--auto"]));
+    let denied = tool_result(&peer.finish()[1], "blocked");
+    assert!(
+        denied.starts_with("not run: denied by policy"),
+        "deny rule must stay enforced under --auto: {denied}"
+    );
+    assert!(!tmp.path().join("denied").exists());
+    let last = log(tmp.path()).into_iter().rfind(|r| r["type"] == "policy");
+    let last = last.unwrap();
+    assert_eq!(last["decision"], json!("deny"), "{last}");
+    assert_eq!(last["rule"], json!(1), "{last}");
+
+    let calls = json!([call(0, "ran", "touch made")]);
+    let replies = vec![response(&chat(Some(calls))), response(&chat(None))];
+    let (tmp, peer) = fixture(replies, json!({"policy":{"shell":{"touch .*":"ask"}}}));
     lh_testkit::succeeded(&run_with(tmp.path(), "go", &["--auto"]));
     assert_eq!(tool_result(&peer.finish()[1], "ran"), "exit 0");
     assert!(tmp.path().join("made").exists());
     let last = log(tmp.path()).into_iter().rfind(|r| r["type"] == "policy");
     let last = last.unwrap();
     assert_eq!(last["decision"], json!("allow"), "{last}");
-    assert!(last.get("rule").is_none(), "{last}");
+    assert_eq!(last["rule"], json!(1), "{last}");
+    assert!(
+        last["why"]
+            .as_str()
+            .is_some_and(|why| why.contains("allowed by --auto")),
+        "{last}"
+    );
 }
 
 #[test]

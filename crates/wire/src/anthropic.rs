@@ -270,7 +270,10 @@ impl Decoder {
             return;
         };
         for (key, value) in usage.iter().filter(|(_, value)| !value.is_null()) {
-            let kept = self.usage.entry(key.clone()).or_insert_with(|| value.clone());
+            let kept = self
+                .usage
+                .entry(key.clone())
+                .or_insert_with(|| value.clone());
             absorb(kept, value);
         }
     }

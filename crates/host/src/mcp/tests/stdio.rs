@@ -127,7 +127,7 @@ fn a_read_that_fails_breaks_the_stream_instead_of_ending_it() {
 
     assert_eq!(
         said,
-        ["{\"a\":1}\n", "reading its output failed: the pipe broke"]
+        ["{\"a\":1}", "reading its output failed: the pipe broke"]
     );
     joined(reader);
 }

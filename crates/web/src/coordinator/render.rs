@@ -333,4 +333,3 @@ fn token(parts: &[&str]) -> String {
 
     format!("{hash:016x}")
 }
-

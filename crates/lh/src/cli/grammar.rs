@@ -150,7 +150,7 @@ fn written(words: &str, usage: &str) -> String {
 fn unknown(args: &[String]) -> Error {
     let first = args.first().map_or("", String::as_str);
     let follows = |(words, ..): &Spec| words.strip_prefix(first)?.strip_prefix(' ');
-    let family: Vec<&Spec> = SPECS.iter().filter_map(follows).collect();
+    let family: Vec<&str> = SPECS.iter().filter_map(follows).collect();
 
     if first.is_empty() || family.is_empty() {
         return invalid(first, None);

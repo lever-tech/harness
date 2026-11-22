@@ -41,8 +41,9 @@ lh                             # or: lh run --session new --prompt "..."
 Commands inherit the daemon's environment, and a shell's `env` map overrides
 it. A command that prints a key (`api_key_command`) gets the same variables but
 no `BASH_ENV` or `ENV`, so no startup file prints into the key. `--auto` allows
-every call in a new session tree without consulting policy, though
-`policy check` still reports the configured policy: rules are not a sandbox.
+calls that `policy` would ask about in a new session tree while keeping `deny`
+rules enforced; `policy check` still reports the configured policy, and rules
+are not a sandbox.
 
 ## Documentation
 
