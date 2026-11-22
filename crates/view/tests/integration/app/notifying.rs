@@ -168,3 +168,24 @@ fn a_list_that_answers_a_watch_is_not_news_but_a_change_after_it_is() {
         [Intent::Notify("other: asks you".into())]
     );
 }
+
+/// A client asked not to notify says nothing, and says it again once told
+/// to: the need is still shown by the border.
+#[test]
+fn notification_can_be_turned_off_and_on() {
+    let mut app = following();
+    app.set_notify(false);
+    app.handle(Occurrence::Focused(false), 0);
+    known(&mut app, vec![brief("other", 1)], 0);
+
+    let asking = at(brief("other", 1), Phase::Approval);
+    assert!(known(&mut app, vec![asking.clone()], 1).is_empty());
+
+    // The need is not news once said, so let it work again before it asks.
+    known(&mut app, vec![at(brief("other", 1), Phase::Tool)], 2);
+    app.set_notify(true);
+    assert_eq!(
+        known(&mut app, vec![asking], 3),
+        [Intent::Notify("other: asks you".into())]
+    );
+}
