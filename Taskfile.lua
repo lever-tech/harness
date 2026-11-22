@@ -42,9 +42,6 @@ task("fmt", cargo("fmt", "--all"))
 task("fmt-check", step(1, "cargo", "fmt", "--all", "--", "--check"))
 task("clean", cargo("clean"))
 
--- Offline source-size comparison; explicit revisions/cached harnesses only.
-task("loc", bin("python3")("scripts/loc-table.py", args()))
-
 -- Stage C warm, unscaled measurements: fmt 495 ms, clippy 148 ms, wasm-core 68 ms.
 -- Changed suites: host 1120 ms, config 96 ms, front 127 ms.
 -- Core split warm, unscaled: core 85 ms, wire 175 ms; each gets the minimum 1 s window.
@@ -52,7 +49,7 @@ task("loc", bin("python3")("scripts/loc-table.py", args()))
 -- The fast gate, `mk check`: offline, lockfile-pinned, every workspace crate.
 task("clippy", warmed(1, "clippy", "--offline", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"))
 -- One step per target, or per crate when its suite fits one window. Windows
--- sum to 32 s. `crates/lh/tests/worker.rs` is the spawn tests' child program, a module of
+-- sum to 34 s. `crates/lh/tests/worker.rs` is the spawn tests' child program, a module of
 -- their binary. `lh-testkit` has no test target: the tests that use it are its tests.
 task("test", seq(
   tests(2, "-p", "lh-session"),
@@ -61,7 +58,7 @@ task("test", seq(
   tests(1, "-p", "lh-web"),
   tests(2, "-p", "lh-terminal"),
   tests(1, "-p", "lh", "--bin", "lh"),
-  -- Cut ports, unscaled: binary 9.32 s (96 passed, 4 ignored).
+  -- The binary suite is the long one: 151 tests, none ignored.
   -- Stage A: bin <0.01 s; spawn 1.31 s. Keep bin/spawn windows.
   tests(12, "-p", "lh", "--test", "binary"),
   tests(4, "-p", "lh", "--test", "spawn"),
@@ -78,6 +75,9 @@ task("wasm-core", warmed(1, "check", "--offline", "--locked", "-p", "lh-core", "
 task("check", needs("fmt-check", "clippy", "test", "wasm-core"))
 
 -- Slow checks, outside the fast gate.
+-- Browser transport tests, in plain Node: Node is not in the devshell, so this
+-- stays out of `check`; run it where `node` is installed.
+task("test-js", bin("node")("--test", "crates/web/tests/transport.test.mjs"))
 task("test-release", cargo("test", "--offline", "--locked", "--release", "--workspace"))
 -- The seeded tests with 20 times their cases, on new seeds; a failure prints
 -- the `LH_SEED` that replays it.

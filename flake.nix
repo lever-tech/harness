@@ -57,15 +57,16 @@
       # A lint pass. `buildRustPackage` already vendors the lockfile's crates
       # and points cargo at them, so the pass runs offline with the very
       # sources the build uses. Its buildPhase is the check, and it installs
-      # nothing: the derivation itself is the result.
-      lint = system: name: extraInputs: command:
+      # nothing: the derivation itself is the result. `inputs` are the tools
+      # the command needs beyond the builder's own cargo and rustc.
+      lint = system: name: inputs: command:
         let pkgs = pkgsFor system; in
           pkgs.rustPlatform.buildRustPackage {
             pname = "lh-${name}-check";
             inherit version;
             src = ./.;
             cargoLock.lockFile = ./Cargo.lock;
-            nativeBuildInputs = [ pkgs.rustfmt pkgs.clippy ] ++ extraInputs;
+            nativeBuildInputs = inputs;
             doCheck = false;
             buildPhase = command;
             installPhase = "touch $out";
@@ -73,16 +74,13 @@
     in {
       devShells = forAll (system:
         let pkgs = pkgsFor system; in {
-          web = pkgs.mkShell {
-            inputsFrom = [ self.devShells.${system}.default ];
-            packages = [ pkgs.lld ];
-          };
           default = pkgs.mkShell {
             # Each worktree builds in its own `target/`, cargo's default, so
-            # one worktree's tests never run another's `lh`.
+            # one worktree's tests never run another's `lh`. `lld` brings
+            # `wasm-ld`, which `mk build-web` needs.
             packages = [
-              pkgs.rustc pkgs.cargo pkgs.rustfmt pkgs.clippy pkgs.gitMinimal
-              pkgs.cacert pkgs.coreutils
+              pkgs.rustc pkgs.cargo pkgs.rustfmt pkgs.clippy pkgs.lld
+              pkgs.gitMinimal pkgs.cacert pkgs.coreutils
             ];
           };
         });
@@ -111,9 +109,10 @@
             cargo fmt --all -- --check
             touch $out
           '';
-          clippy = lint system "clippy" [] "cargo clippy --offline --locked --workspace --all-targets -- -D warnings";
+          clippy = lint system "clippy" [ pkgs.clippy ] "cargo clippy --offline --locked --workspace --all-targets -- -D warnings";
           # The portable crates must build for the browser target, as
-          # `mk wasm-core` runs it.
+          # `mk wasm-core` runs it. `cargo check` links nothing, so it needs
+          # neither clippy nor rustfmt.
           wasm-core = lint system "wasm-core" [] "cargo check --offline --locked -p lh-core -p lh-wire -p lh-yaml -p lh-config -p lh-front -p lh-session -p lh-view -p lh-web --target wasm32-unknown-unknown";
         });
     };

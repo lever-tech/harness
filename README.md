@@ -36,6 +36,14 @@ export ANTHROPIC_API_KEY=...   # default claude profile (or OPENROUTER_API_KEY w
 lh                             # or: lh run --session new --prompt "..."
 ```
 
+## Environment
+
+Commands inherit the daemon's environment, and a shell's `env` map overrides
+it. A command that prints a key (`api_key_command`) gets the same variables but
+no `BASH_ENV` or `ENV`, so no startup file prints into the key. `--auto` allows
+every call in a new session tree without consulting policy, though
+`policy check` still reports the configured policy: rules are not a sandbox.
+
 ## Documentation
 
 - `lh --help` — commands and options
