@@ -432,11 +432,6 @@ fn pipe() -> Result<(OwnedFd, std::fs::File)> {
     Ok((read, write.into()))
 }
 
-/// Starts the current lh executable when the state directory has no daemon.
-pub fn connect_or_start(state_dir: &Path) -> Result<Connection> {
-    connect_or_start_with(state_dir, &Launch::current()?)
-}
-
 /// A detached launch, with an injectable executable, config and readiness bound.
 pub struct Launch {
     pub program: std::path::PathBuf,
@@ -469,7 +464,8 @@ impl Launch {
     }
 }
 
-/// Like connect_or_start, with explicit process configuration for embedders/tests.
+/// Connects to the owner, starting one when there is none, with explicit
+/// process configuration for embedders and tests.
 pub fn connect_or_start_with(state_dir: &Path, launch: &Launch) -> Result<Connection> {
     start::connect(state_dir, launch)
 }

@@ -278,7 +278,14 @@ impl Workers for Host {
         // override of the session's start is read again.
         let shells = lh_host::config::shells(&config, state.shells(), &[], directory)?;
 
-        let (frame, mut machine) = open::framed(&config);
+        // A profile change is not a new session: its retries keep the
+        // spread of its own id.
+        let id = self
+            .registry
+            .as_ref()
+            .map(|registry| registry.parent.as_str())
+            .unwrap_or_default();
+        let (frame, mut machine) = open::framed(&config, id);
 
         // The tree and whatever binds the session from above stay: only
         // its own layer is the profile's.

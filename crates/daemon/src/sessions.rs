@@ -113,7 +113,7 @@ impl RegistryHost for Host {
             .as_ref()
             .map(|(_, records)| State::replay(records))
             .transpose()?;
-        let settings = saved.as_ref().and_then(State::settings);
+        let saved_settings = saved.as_ref().and_then(State::settings);
         let options = self
             .root
             .as_ref()
@@ -121,12 +121,12 @@ impl RegistryHost for Host {
             .map(|(_, options)| options);
         let profile = options
             .and_then(|options| options.profile.as_deref())
-            .or_else(|| settings.map(|settings| settings.profile.as_str()))
+            .or_else(|| saved_settings.map(|settings| settings.profile.as_str()))
             .or_else(|| start.birth.map(|birth| birth.profile.as_str()))
             // A client that names none means the configuration's default.
             .filter(|profile| !profile.is_empty());
         let mut config = Config::load(&self.path, profile)?;
-        if let Some(settings) = settings {
+        if let Some(settings) = saved_settings {
             if settings.profile != config.name {
                 return Err(Error::new("SettingsChanged"));
             }
@@ -166,7 +166,7 @@ impl RegistryHost for Host {
         let shells = lh_host::config::shells(&config, kept, overrides, &directory)?;
 
         let place = (shells.clone(), directory);
-        let (mut opening, mut machine) = open::configured(&config, place, &self.clock);
+        let (mut opening, mut machine) = open::configured(&config, place, start.id, &self.clock);
         if let Some((auto, attended)) = start.birth.and_then(|birth| birth.tree) {
             machine.grant.tree.auto = auto;
             machine.grant.tree.attended = attended;
@@ -190,14 +190,18 @@ impl RegistryHost for Host {
             },
         };
 
-        if let Record::Settings(opened) = &mut opening[2] {
-            opened.name = settings
+        let [session, _, settings] = &mut opening[..] else {
+            return Err(Error::new("InvalidSession"));
+        };
+
+        if let Record::Settings(opened) = settings {
+            opened.name = saved_settings
                 .and_then(|settings| settings.name.clone())
                 .or_else(|| options.and_then(|options| options.name.clone()));
         }
         let born = match &existing {
             Some((_, records)) => records.first().ok_or(Error::new("InvalidSession"))?,
-            None => &opening[0],
+            None => &*session,
         };
         let workers = workers::Host::new(config, start.dir.path(), born, self.clock.clone())
             .with_registry(start.id.into(), start.registry);
