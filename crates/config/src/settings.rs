@@ -333,19 +333,23 @@ pub(crate) fn frame_with_tools(cfg: &Config, used_mcp: bool, used_agent: bool) -
         let text = cfg.prompts.shells.get(&shell.name);
         let text = text.map_or(crate::prompts::SHELL, String::as_str);
         let schema = lh_core::conversation::shell_schema;
+        let stdin = shell.input == InputMode::Stdin;
+        let shell_mounted = if stdin {
+            ""
+        } else {
+            std::mem::take(&mut mounted)
+        };
         let mut tool = schema(
             &shell.name,
             text,
             shell.timeout_s.0,
             &profile.media,
-            std::mem::take(&mut mounted),
+            shell_mounted,
         );
 
         // A shell that reads its command from stdin has no `load`: its
         // stdin is the command itself.
-        if shell.input == InputMode::Stdin
-            && let Some(properties) = tool["parameters"]["properties"].as_object_mut()
-        {
+        if stdin && let Some(properties) = tool["parameters"]["properties"].as_object_mut() {
             properties.remove("load");
         }
         tools.push(tool);
