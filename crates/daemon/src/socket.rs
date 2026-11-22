@@ -46,6 +46,9 @@ const BACKLOG: usize = LINE_LIMIT;
 /// threads that sleep.
 pub const CONNECTIONS: usize = 256;
 const WRITE_WAIT: Duration = Duration::from_secs(5);
+/// How long a peer that is not admitted has to read why. A client that is
+/// not reading must not hold the loop that accepts the others.
+const REFUSAL_WAIT: Duration = Duration::from_millis(250);
 
 pub struct Server {
     bound: Option<host::PrivateSocket>,
@@ -119,6 +122,9 @@ impl Server {
     ///
     /// It does not wait: with nobody to accept it fails with the system's
     /// `EAGAIN`. Wait on `fd` first.
+    ///
+    /// A peer over `CONNECTIONS` is told so: one bounded `Failed` frame
+    /// within `REFUSAL_WAIT`, and `ConnectionCapacity` as before.
     pub fn accept(&self, registry: std::sync::mpsc::Sender<Post>) -> Result<Peer> {
         let listener = &self.bound.as_ref().expect("bound listener").listener;
         let (stream, _) = listener.accept()?;
@@ -127,10 +133,38 @@ impl Server {
         // either.
         stream.set_nonblocking(false)?;
         host::peer(&stream)?;
-        let permit =
-            reserve(self.active.clone()).ok_or_else(|| Error::new("ConnectionCapacity"))?;
+        let Some(permit) = reserve(self.active.clone()) else {
+            return Err(refuse(stream));
+        };
         Peer::start(stream, registry, self.house.clone(), permit)
     }
+}
+
+/// Tells a peer that there is no room for it, and why, then lets it go.
+/// The write is bounded, so a peer that never reads costs this one wait.
+fn refuse(mut stream: UnixStream) -> Error {
+    let error = Error::new("ConnectionCapacity");
+    let down = Down::Failed {
+        tag: 0,
+        error: error.report(false),
+    };
+
+    // A peer that is gone, or that will not read, is refused either way:
+    // it is not admitted, and the reason is a courtesy.
+    let _ = stream.set_write_timeout(Some(REFUSAL_WAIT));
+    if let Ok(line) = encode(&down, LINE_LIMIT) {
+        let _ = stream.write_all(&line);
+    }
+    let _ = stream.shutdown(Shutdown::Both);
+
+    error
+}
+
+/// Whether `error` is a line refused for its bounds: one that is too long
+/// to be a line, or one the client left unfinished. A socket that broke
+/// says nothing of the protocol, and a client that dies is common.
+fn broken_line(error: &Error) -> bool {
+    matches!(error.name(), "LineLimit" | "IncompleteLine")
 }
 
 impl Drop for Server {
@@ -230,10 +264,25 @@ impl Peer {
                 .name("connection-read".into())
                 .spawn(move || {
                     let mut connection = Connection::new(registry, house, down);
-                    while let Ok(Some(line)) = read_line(&mut reader, RECORD_LIMIT) {
-                        connection.read(&line);
-                        if connection.is_closed() {
-                            break;
+                    loop {
+                        match read_line(&mut reader, RECORD_LIMIT) {
+                            Ok(Some(line)) => {
+                                connection.read(&line);
+                                if connection.is_closed() {
+                                    break;
+                                }
+                            }
+                            // The client closed as a line ended.
+                            Ok(None) => break,
+
+                            // A line that never arrived whole: longer than
+                            // a line may be, or left unfinished by a close.
+                            Err(error) => {
+                                if broken_line(&error) {
+                                    connection.fault(error);
+                                }
+                                break;
+                            }
                         }
                     }
                     drop(connection);

@@ -9,10 +9,13 @@
 //! and that is kept the same way. A session's log is what the session
 //! went through; this is what the person did, across all of them, and
 //! what came of it that no log holds. The prompts written before are recalled from it,
-//! and how a person works can be read from it.
+//! and how a person works can be read from it. A connection that breaks
+//! the protocol is closed without an answer, and that reason is kept too,
+//! as `fault`.
 //!
 //! Nothing waits on it or fails for it: a line that cannot be written is
 //! not, and one that no longer reads as a message is passed over.
+use lh_core::error::Error;
 use lh_host::{
     clock::Clock,
     file::{Directory, Open},
@@ -34,6 +37,9 @@ const TAIL: u64 = 8 * 1024 * 1024;
 /// The most prompts recalled, and the most bytes of them.
 pub const PROMPTS: usize = 512;
 const BYTES: usize = 256 * 1024;
+/// Who a fault is kept for when the connection broke before it said which
+/// client it was.
+const UNIDENTIFIED: &str = "(unidentified)";
 
 /// One line, as far as recall reads it.
 #[derive(Deserialize)]
@@ -83,6 +89,24 @@ impl Journal {
 
         if let Ok(line) = serde_json::to_vec(down) {
             keep(file, clock, client, "down", &line);
+        }
+    }
+
+    /// Keeps a fault of the protocol itself: a line that was no message, or
+    /// one that could not be read whole. `client` is the one that sent it,
+    /// where the connection was greeted first.
+    pub fn fault(&self, client: Option<&str>, error: &Error) {
+        let Some((file, clock)) = &self.kept else {
+            return;
+        };
+        if let Ok(reason) = serde_json::to_vec(&error.report(false)) {
+            keep(
+                file,
+                clock,
+                client.unwrap_or(UNIDENTIFIED),
+                "fault",
+                &reason,
+            );
         }
     }
 
