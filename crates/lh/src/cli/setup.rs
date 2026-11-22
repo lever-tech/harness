@@ -1,6 +1,11 @@
 //! Shared configuration lookup, the way to the owner, and error presentation.
 use super::*;
 use lh_daemon::client::{self, Connection, Launch};
+use std::time::Duration;
+
+/// How long a liveness probe waits on a listening socket whose backlog is
+/// full: the owner is there, and only the look needs a bound.
+const PROBE: Duration = Duration::from_millis(100);
 
 /// The state directory `--state-dir` names, or lh's own.
 pub(super) fn state_dir(invocation: &Invocation<'_>) -> Result<PathBuf> {
@@ -21,6 +26,41 @@ pub(super) fn launch(invocation: &Invocation<'_>) -> Result<Launch> {
     Ok(launch)
 }
 
+/// How to reach the owner again, read from an invocation and owned: a
+/// reconnect is made on a thread of its own, which outlives the invocation
+/// this client was asked with.
+pub(super) struct Target {
+    host: Option<String>,
+    state: PathBuf,
+    launch: Launch,
+}
+
+impl Target {
+    /// Reads what a connection needs, or says what kept it from being read.
+    pub(super) fn read(invocation: &Invocation<'_>) -> Result<Self> {
+        Ok(Self {
+            host: invocation.get("host").map(str::to_owned),
+            state: state_dir(invocation)?,
+            launch: launch(invocation)?,
+        })
+    }
+
+    /// Connects under `client`: through the command `--host` names, which
+    /// nothing is started for, or to the owner of the state here, started if
+    /// there is none. `attended` says a person is at the other end.
+    pub(super) fn connect(self, attended: bool, client: Option<String>) -> Result<Connection> {
+        if let Some(command) = self.host {
+            return client::through(&command, attended, client);
+        }
+
+        let mut launch = self.launch;
+        launch.attended = attended;
+        launch.client = client;
+
+        client::connect_or_start_with(&self.state, &launch)
+    }
+}
+
 /// The connection of every client command: to the owner the command of
 /// `--host` reaches, with nothing started and no state read here, or to
 /// the one that holds the state here, started if there is none. `client`
@@ -30,15 +70,7 @@ pub(super) fn connect(
     attended: bool,
     client: Option<String>,
 ) -> Result<Connection> {
-    if let Some(command) = invocation.get("host") {
-        return client::through(command, attended, client);
-    }
-
-    let mut launch = launch(invocation)?;
-    launch.attended = attended;
-    launch.client = client;
-
-    client::connect_or_start_with(&state_dir(invocation)?, &launch)
+    Target::read(invocation)?.connect(attended, client)
 }
 
 pub(super) fn config_path(invocation: &Invocation<'_>) -> Result<PathBuf> {
@@ -51,15 +83,16 @@ pub(super) fn config_path(invocation: &Invocation<'_>) -> Result<PathBuf> {
 /// Refuses a command that would start a daemon here when the configuration it
 /// would start it with is not there: the error is the one a missing file gets,
 /// said before the daemon is asked for or a state directory is made. One that
-/// `--host` reaches has a configuration of its own, and where a daemon already
-/// listens that daemon has read one.
+/// `--host` reaches has a configuration of its own, and where a daemon answers
+/// on the socket that daemon has read one. A socket name that no owner answers
+/// on is no daemon, whatever left it behind.
 pub(super) fn ensure_config(invocation: &Invocation<'_>) -> Result<()> {
     if invocation.has("host") {
         return Ok(());
     }
 
     let socket = state_dir(invocation)?.join(lh_daemon::socket::NAME);
-    if socket.try_exists()? {
+    if listening(&socket) {
         return Ok(());
     }
 
@@ -69,6 +102,17 @@ pub(super) fn ensure_config(invocation: &Invocation<'_>) -> Result<()> {
     }
 
     missing(Err(Error::new(Error::FILE_NOT_FOUND)), &path, invocation)
+}
+
+/// Whether an owner listens at `socket`. The name alone proves nothing: an
+/// owner that was killed outright leaves it behind, and a connect to it is
+/// refused. A listener with no room is an owner too, though a connect is then
+/// refused with `EAGAIN` or runs out this probe's wait.
+fn listening(socket: &Path) -> bool {
+    match lh_host::socket::connect(socket, PROBE) {
+        Ok(_) => true,
+        Err(error) => error.name() == "Timeout" || error.facts().contains(&Fact::Os(libc::EAGAIN)),
+    }
 }
 
 /// A missing default config is a setup step, not a typo: say how to make one.
