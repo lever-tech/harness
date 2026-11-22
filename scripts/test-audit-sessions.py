@@ -267,7 +267,7 @@ class AuditTest(unittest.TestCase):
             # No `done`: the turn is open, and every attempt is its.
             self.assertEqual(report["turns"]["open"], 1)
             self.assertEqual(report["turns"]["attempts"], {
-                "total": 4, "orphan": 0, "mean": 4.0, "max": 4, "retried": 1,
+                "total": 4, "warm": 0, "mean": 4.0, "max": 4, "retried": 1,
                 "with_retry": 3,
             })
 

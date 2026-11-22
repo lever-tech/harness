@@ -1,10 +1,9 @@
 //! One page's view of the owner's sessions, as values.
 //!
-//! This is the browser's half of the contract in
-//! `docs/research/web-client-plan.md` and nothing more: it holds the state a
-//! page cannot work out for itself (the roster, the window of one session,
-//! what a prompt in flight may have done) and answers every action with the
-//! lines to send and the state to render. It reads no clock, touches no
+//! This is the browser's half of the web client and nothing more: it holds the
+//! state a page cannot work out for itself (the roster, the window of one
+//! session, what a prompt in flight may have done) and answers every action with
+//! the lines to send and the state to render. It reads no clock, touches no
 //! socket and parses no protocol in the page: time arrives with what the page
 //! says is in sight, and the owner's lines arrive as they came.
 //!
