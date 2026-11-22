@@ -268,7 +268,7 @@ fn reopened_child_keeps_tree() {
     let clock = Clock::test(None);
     let mut config = Config::load(&path, Some("parent")).unwrap();
     config.auto = true;
-    let (_, machine) = open::configured(&config, common::here(), &clock);
+    let (_, machine) = open::configured(&config, common::here(), "parent", &clock);
     let tree = machine.grant.tree;
     let birth = Birth {
         tree: None,
@@ -338,7 +338,7 @@ fn unreadable_mount_never_freezes() {
     );
     let mut config = Config::load(&path, Some("parent")).unwrap();
     config.auto = true;
-    let (opening, config) = open::configured(&config, common::here(), &Clock::test(None));
+    let (opening, config) = open::configured(&config, common::here(), "parent", &Clock::test(None));
     assert!(config.grant.own().mounts.contains("readable"));
     assert!(!config.grant.own().mounts.contains("hidden"));
 

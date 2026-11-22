@@ -9,7 +9,7 @@ use lh_core::{
 use lh_daemon::{
     actor::{Handle, Mail, Report},
     registry::{
-        Host, PARENT, Post, Registry, SEEN, Start,
+        Host, PARENT, Post, Registry, SEEN, SHUTDOWN_WAIT, Start,
         agents::{Ask, Reply},
     },
 };
@@ -623,6 +623,28 @@ fn a_wait_ends_when_its_time_is_up_or_its_parent_stops_waiting() {
 }
 
 #[test]
+fn a_shutdown_stops_at_its_deadline_when_a_session_never_does() {
+    let mut stage = Stage::new(8);
+    let root = stage.root.clone();
+    let deadline = at(SHUTDOWN_WAIT.as_millis() as u64);
+
+    // The session keeps a turn running, and never says it is idle.
+    stage.says(&root, running(0));
+
+    assert!(stage.registry.deliver(Post::Shutdown, at(0)));
+    assert_eq!(stage.registry.deadline(), Some(deadline));
+    assert_eq!(stage.mailed(&root), ["stop", "mark 1"]);
+
+    // Before the deadline the registry still waits for it.
+    assert!(stage.registry.deliver(Post::Tick, at(deadline.millis() - 1)));
+    assert!(stage.mailed(&root).is_empty());
+
+    // At the deadline it closes what is left, busy or not.
+    assert!(!stage.registry.deliver(Post::Tick, deadline));
+    assert_eq!(stage.mailed(&root), ["close"]);
+}
+
+#[test]
 fn past_the_budget_the_idle_retire_and_their_mail_waits_for_the_answer() {
     let mut stage = Stage::new(1);
     let (root, review) = (stage.root.clone(), stage.child("review"));
@@ -767,7 +789,10 @@ fn a_session_stays_where_it_is_while_anything_runs_in_it() {
     let (told, _said) = reply();
     stage.post(send(&root, "review", "look", 7, 4, told));
 
-    assert_eq!(away(&mut stage, &root), "SessionRuns: stop it first");
+    assert_eq!(
+        away(&mut stage, &root),
+        format!("SessionRuns: {review} is running; stop it first")
+    );
     assert_eq!(
         away(&mut stage, &review),
         "NotARootSession: an agent goes with the session that began it"

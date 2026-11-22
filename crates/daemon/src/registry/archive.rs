@@ -78,8 +78,8 @@ impl<H: Host> Registry<H> {
             .ok_or_else(|| unknown(id))?;
         let tree = self.tree(name);
 
-        if tree.iter().any(|id| self.busy(id)) {
-            return Err(Error::new("SessionRuns").with(Fact::Reason("stop it first".into())));
+        if let Some(error) = self.still_running(&tree) {
+            return Err(error);
         }
 
         let shelf = self.shelf();
@@ -132,8 +132,8 @@ impl<H: Host> Registry<H> {
             .ok_or_else(|| unknown(id))?;
         let tree = self.tree(name);
 
-        if tree.iter().any(|id| self.busy(id)) {
-            return Err(Error::new("SessionRuns").with(Fact::Reason("stop it first".into())));
+        if let Some(error) = self.still_running(&tree) {
+            return Err(error);
         }
 
         let trash = beside::delete(&self.root)?;
@@ -144,6 +144,15 @@ impl<H: Host> Registry<H> {
             sessions: tree.clone(),
         });
         Ok((trash, tree))
+    }
+
+    /// What keeps `tree` where it is: its first session in which something
+    /// runs, named, so a person knows which one to stop.
+    fn still_running(&self, tree: &[String]) -> Option<Error> {
+        let running = tree.iter().find(|id| self.busy(id))?;
+        let why = format!("{running} is running; stop it first");
+
+        Some(Error::new("SessionRuns").with(Fact::Reason(why)))
     }
 
     /// Whether `id` is a session put away or deleted since this start, or
