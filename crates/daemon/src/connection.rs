@@ -503,7 +503,13 @@ impl Connection {
         // A warm is a request of this connection and no prompt: its tag
         // names it to the session too.
         let input = Input::Warm { client, key: tag };
-        let done = self.answer(tag, move |()| Down::Done { tag });
+        let output = self.output.clone();
+        let done = Sink::new(move |result: std::result::Result<(), String>| {
+            output.send(match result {
+                Ok(()) => Down::Done { tag },
+                Err(error) => Down::Failed { tag, error },
+            })
+        });
 
         self.mail(id, Mail::Warm { input, done });
     }

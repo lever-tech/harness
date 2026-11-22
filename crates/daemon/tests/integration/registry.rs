@@ -222,6 +222,7 @@ impl Stage {
             Mail::Input(Input::Stop) => "stop".into(),
             Mail::Input(Input::Rested { key }) => format!("rested {key}"),
             Mail::Input(_) | Mail::Submit { .. } => "input".into(),
+            Mail::Warm { .. } => "warm".into(),
             Mail::Subscribe(_) => "subscribe".into(),
             Mail::Read { .. } => "read".into(),
             Mail::Mark(mark) => format!("mark {mark}"),
