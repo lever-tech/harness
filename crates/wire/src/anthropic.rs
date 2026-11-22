@@ -32,7 +32,8 @@ pub struct Decoder {
     /// Bytes of block content kept.
     retained: usize,
     /// Each usage field as last reported: `message_delta` counts are
-    /// cumulative and replace those of `message_start`.
+    /// cumulative, so one that fell is ignored and an object such as
+    /// `cache_creation` merges field by field.
     usage: Map<String, Value>,
     stop: Option<String>,
     done: bool,
@@ -62,7 +63,9 @@ impl Decode for Decoder {
         if self.usage.is_empty() {
             return Ok(None);
         }
-        Usage::anthropic(&Value::Object(self.usage.clone())).map(Some)
+        // Accounting is not the reply: a usage that never named its counts
+        // leaves them unknown rather than failing a stream that answered.
+        Ok(Usage::anthropic(&Value::Object(self.usage.clone())).ok())
     }
     fn out(&self) -> &Streamed {
         &self.out
@@ -106,7 +109,7 @@ impl Decoder {
             }
             "message_start" if !self.started => {
                 self.started = true;
-                self.count(field(value, "message")?.get("usage"))?;
+                self.count(field(value, "message")?.get("usage"));
             }
             "message_start" => return Err(Error::new("InvalidStream")),
             // `ping`, and the event types the API may add.
@@ -142,7 +145,7 @@ impl Decoder {
                 if self.open.is_some() {
                     return Err(Error::new("InvalidStream"));
                 }
-                self.count(value.get("usage"))?;
+                self.count(value.get("usage"));
                 let reason = text(field(value, "delta")?, "stop_reason")?;
                 // lh sets no stop sequence; preserve this protocol failure.
                 if reason == "stop_sequence" {
@@ -257,15 +260,45 @@ impl Decoder {
             json::strict(arguments.as_bytes()).map_err(|_| Error::new("InvalidToolCall"))?;
         Ok(())
     }
-    fn count(&mut self, usage: Option<&Value>) -> Result<()> {
+    /// Takes the usage a frame reports. An object that is not usage at all
+    /// is ignored, as accounting never fails a reply.
+    fn count(&mut self, usage: Option<&Value>) {
         let Some(usage) = usage.filter(|usage| !usage.is_null()) else {
-            return Ok(());
+            return;
         };
-        let usage = usage.as_object().ok_or(Error::new("InvalidUsage"))?;
+        let Some(usage) = usage.as_object() else {
+            return;
+        };
         for (key, value) in usage.iter().filter(|(_, value)| !value.is_null()) {
-            self.usage.insert(key.clone(), value.clone());
+            let kept = self.usage.entry(key.clone()).or_insert_with(|| value.clone());
+            absorb(kept, value);
         }
-        Ok(())
+    }
+}
+/// Takes what `fresh` reports into `kept`: two objects merge field by field,
+/// so a frame that names half of `cache_creation` keeps the other half, and a
+/// count that fell stays, being the older total. Anything else replaces.
+fn absorb(kept: &mut Value, fresh: &Value) {
+    match (kept, fresh) {
+        (Value::Object(kept), Value::Object(fresh)) => {
+            for (key, value) in fresh.iter().filter(|(_, value)| !value.is_null()) {
+                let slot = kept.entry(key.clone()).or_insert_with(|| value.clone());
+                absorb(slot, value);
+            }
+        }
+        (kept, fresh) => {
+            if grows(kept, fresh) {
+                *kept = fresh.clone();
+            }
+        }
+    }
+}
+/// Whether `fresh` may replace `kept`: a token count is cumulative within a
+/// reply, so one that fell is not newer. Anything that is no count replaces.
+fn grows(kept: &Value, fresh: &Value) -> bool {
+    match (kept.as_u64(), fresh.as_u64()) {
+        (Some(kept), Some(fresh)) => fresh > kept,
+        _ => true,
     }
 }
 fn index(value: &Value) -> Result<usize> {

@@ -38,7 +38,8 @@ pub struct Grant {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Tree {
-    /// The person allows every call: no rule of any layer is consulted.
+    /// The person allows every call: what a layer would ask is allowed, and
+    /// what one denies stays denied.
     #[serde(default, skip_serializing_if = "is_false")]
     pub auto: bool,
     /// How many sessions beneath the root may be in a turn at once.
@@ -229,18 +230,14 @@ impl Grant {
 
     /// Asks every layer's rules of `tool` about a call whose text is
     /// `text`. A `discovery` call, which only lists or describes, is allowed
-    /// by a layer none of whose rules match it.
+    /// by a layer none of whose rules match it. Under the person's `auto`,
+    /// what would ask is allowed, and what is denied stays denied.
     pub fn gate(&self, tool: &str, text: &str, discovery: bool) -> Gate {
         let mut gate = Gate {
             found: Vec::new(),
             programs: Vec::new(),
+            auto: self.tree.auto,
         };
-
-        // The record says so by naming no rule.
-        if self.tree.auto {
-            gate.found.push(Finding::allowed(0));
-            return gate;
-        }
 
         for (index, layer) in self.layers.iter().enumerate() {
             let matched = layer.policy.rules(tool).decide(text);
@@ -290,7 +287,8 @@ pub struct Finding {
     /// The number from 1 of its rule that decided, if one did.
     pub rule: Option<u32>,
     pub action: Action,
-    /// Which rule decided and how, with a program's reason for an ask.
+    /// Which rule decided and how, with a program's reason for an ask, and
+    /// the person's `auto` where it allowed what asked.
     pub why: Option<String>,
     /// A program's reason for a deny, which the model reads.
     pub reason: Option<String>,
@@ -317,6 +315,8 @@ pub struct Gate {
     found: Vec<Finding>,
     /// The programs still to ask, the next one last.
     programs: Vec<(Finding, Argv)>,
+    /// The person's `auto`: what would ask is allowed, a deny stands.
+    auto: bool,
 }
 
 impl Gate {
@@ -355,7 +355,9 @@ impl Gate {
     }
 
     /// What the layers say together: the strictest answer, and of several
-    /// as strict the one nearest the session.
+    /// as strict the one nearest the session. Under the person's `auto` an
+    /// ask is allowed, whether a rule, a program or no rule at all asked it;
+    /// a deny is never lifted.
     pub fn decision(&self) -> Finding {
         let strictness = |finding: &&Finding| {
             let rank = match finding.action {
@@ -367,7 +369,17 @@ impl Gate {
         };
         let strictest = self.found.iter().max_by_key(strictness);
 
-        strictest.expect("a grant has a layer").clone()
+        let mut finding = strictest.expect("a grant has a layer").clone();
+        if self.auto && finding.action == Action::Ask {
+            finding.action = Action::Allow;
+
+            let why = match finding.why.take() {
+                Some(why) => format!("{why}; allowed by --auto"),
+                None => "allowed by --auto".into(),
+            };
+            finding.why = Some(text::prefix(&why, WHY_LIMIT).into());
+        }
+        finding
     }
 }
 
@@ -598,20 +610,88 @@ mod tests {
     }
 
     #[test]
-    fn auto_consults_no_rule_of_any_layer() {
+    fn auto_promotes_an_ask_and_never_lifts_a_deny_of_any_layer() {
+        let mut opened = lead();
+        opened.tree.auto = true;
+        let child = opened.carve(dev()).unwrap();
+
+        // The child's own rule allows everything; the lead's denies a push,
+        // and no tree value lifts a deny.
+        let push = child.gate("shell", "git push", false).decision();
+        assert_eq!(
+            (push.layer, push.rule, push.action),
+            (1, Some(2), Action::Deny)
+        );
+
+        // No rule of the lead matches: it asks, and what asked is allowed.
+        let make = child.gate("shell", "make", false).decision();
+        assert_eq!(
+            (make.layer, make.rule, make.action),
+            (1, None, Action::Allow)
+        );
+        assert_eq!(
+            make.why.as_deref(),
+            Some("lead: no shell rule matches: ask; allowed by --auto")
+        );
+
+        // A rule that asks is promoted the same way, and the record keeps
+        // the rule that asked.
+        let mut asked = opened.clone();
+        asked.layers[0].policy =
+            serde_json::from_value(json!({"shell": {"make .*": "ask"}})).unwrap();
+
+        let child = asked.carve(dev()).unwrap();
+        let make = child.gate("shell", "make all", false).decision();
+        assert_eq!(
+            (make.layer, make.rule, make.action),
+            (1, Some(1), Action::Allow)
+        );
+        assert_eq!(
+            make.why.as_deref(),
+            Some("lead: shell rule 1 \"make .*\": ask; allowed by --auto")
+        );
+
+        // One layer says it as before, with no profile before the rule.
+        let alone = asked.gate("shell", "make all", false).decision();
+        assert_eq!(
+            alone.why.as_deref(),
+            Some("shell rule 1 \"make .*\": ask; allowed by --auto")
+        );
+
+        // It is the tree's: a child has it from its parent, layers or none.
+        assert!(!lead().carve(dev()).unwrap().tree.auto);
+        assert!(opened.carve(dev()).unwrap().tree.auto);
+    }
+
+    #[test]
+    fn auto_asks_every_program_and_lifts_only_its_ask() {
         let mut grant = programs();
         grant.tree.auto = true;
 
-        let gate = grant.gate("shell", "rm -rf /", false);
+        // Every program is asked, as it is without auto: an ask is allowed.
+        let mut gate = grant.gate("shell", "ls", false);
+        assert_eq!(gate.program().unwrap().words(), ["/bin/own"]);
+        gate.ruled(Action::Ask, None);
+        assert_eq!(gate.program().unwrap().words(), ["/bin/lead"]);
+        gate.ruled(Action::Ask, Some("look at it".into()));
         assert!(gate.program().is_none());
-        assert_eq!(gate.decision(), Finding::allowed(0));
 
-        // It is the tree's: a child has it from its parent, layers or none.
-        let child = lead().carve(dev()).unwrap();
-        assert!(!child.tree.auto);
-        let mut lead = lead();
-        lead.tree.auto = true;
-        assert!(lead.carve(dev()).unwrap().tree.auto);
+        let decision = gate.decision();
+        assert_eq!((decision.layer, decision.action), (0, Action::Allow));
+        assert_eq!(
+            decision.why.as_deref(),
+            Some("dev: shell rule 1 \".*\": program [\"/bin/own\"]; allowed by --auto")
+        );
+
+        // A program's deny is never lifted, and the asking ends there.
+        let mut gate = grant.gate("shell", "ls", false);
+        gate.ruled(Action::Ask, None);
+        gate.ruled(Action::Deny, Some("not here".into()));
+        assert!(gate.program().is_none());
+
+        let decision = gate.decision();
+        assert_eq!((decision.layer, decision.action), (1, Action::Deny));
+        assert_eq!(decision.reason.as_deref(), Some("not here"));
     }
 
     #[test]

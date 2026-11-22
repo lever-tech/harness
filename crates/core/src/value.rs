@@ -1,5 +1,5 @@
 //! Values: immutable bytes named by their SHA-256, and the references that
-//! records carry. `docs/contract.md` is the contract.
+//! records carry.
 //!
 //! A reference says which bytes, how many, and how its holder reads them. It
 //! is small, so a record can hold it, and checkable, so a copy of a session

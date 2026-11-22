@@ -175,7 +175,7 @@ pub struct ToolResult {
     /// When the call began, on the wall clock.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_ms: Option<u64>,
-    /// The call's primary value, when it produced one (`docs/contract.md`).
+    /// The call's primary value, when it produced one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<crate::value::Ref>,
     /// Its other values by name: `stderr`, a content block.

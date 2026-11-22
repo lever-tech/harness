@@ -1,5 +1,8 @@
 //! Responses owns its opaque continuation; it is never converted to another wire.
-use super::{Decode, Effort, ModelResult, REPLAY_LIMIT, Replaced, Streamed, Wire, append, bounded};
+use super::{
+    Decode, Effort, ModelResult, REPLAY_LIMIT, Replaced, Streamed, Wire, append, bounded,
+    state_bytes,
+};
 use crate::{
     conversation::{self, Call, CallKind, Function, Message, Replay, Role},
     json::{self, field, present, text},
@@ -133,12 +136,12 @@ impl Decoder {
         }
     }
     /// Shared terminal identity/status validation for ordinary incomplete
-    /// replies. Malformed usage is rejected.
+    /// replies. Usage that does not parse is dropped, not a failed reply.
     fn end(&mut self, response: &Value, name: &str) -> Result<()> {
         if self.id.as_deref() != Some(text(response, "id")?) {
             return Err(Error::new("ConflictingResponse"));
         }
-        self.count(response)?;
+        self.count(response);
         if name == "response.failed" || present(response, "error").is_some() {
             self.out.failure = Some(crate::diagnostic::Provider::parse(response));
             return Err(Error::new("ProviderError"));
@@ -170,6 +173,8 @@ impl Decoder {
     }
     fn finished(&mut self, value: &Value) -> Result<()> {
         let item = field(value, "item")?;
+        // `retained` sums the items' encodings, the measure `state_bytes`
+        // holds the provider's final array to.
         let bytes = json::encode(item, REPLAY_LIMIT)?.len();
         if bytes > REPLAY_LIMIT - self.retained {
             return Err(Error::new("ResponseLimit"));
@@ -196,7 +201,7 @@ impl Decoder {
         if self.id.as_deref() != Some(text(response, "id")?) {
             return Err(Error::new("ConflictingResponse"));
         }
-        self.count(response)?;
+        self.count(response);
         if json::optional(response, "status")?.is_some_and(|s| s != "completed")
             || present(response, "error").is_some()
             || present(response, "incomplete_details").is_some()
@@ -219,9 +224,7 @@ impl Decoder {
             return Ok(());
         };
         let output = output.as_array().ok_or(Error::new("InvalidResponse"))?;
-        if !bounded(output) {
-            return Err(Error::new("ResponseLimit"));
-        }
+        let bytes = state_bytes(output).ok_or(Error::new("ResponseLimit"))?;
         if output.len() < self.slots.len() {
             return Err(Error::new("ConflictingResponse"));
         }
@@ -256,15 +259,20 @@ impl Decoder {
                 });
             }
         }
-        self.retained = json::encode(output, REPLAY_LIMIT)?.len();
+        // The output array, by the same measure a streamed item added.
+        self.retained = bytes;
         Ok(())
     }
 
-    fn count(&mut self, response: &Value) -> Result<()> {
-        if let Some(value) = present(response, "usage") {
-            self.usage = Some(Usage::parse(value)?);
+    /// Usage is accounting, not the reply: a partial or mixed usage object
+    /// leaves the counts as they were rather than failing a reply.
+    fn count(&mut self, response: &Value) {
+        let Some(value) = present(response, "usage") else {
+            return;
+        };
+        if let Ok(usage) = Usage::parse(value) {
+            self.usage = Some(usage);
         }
-        Ok(())
     }
     fn streaming(&mut self, value: &Value, id: &str) -> Result<&mut Slot> {
         let slot = self
