@@ -602,6 +602,15 @@ input, select, textarea {
   padding-inline: var(--gutter);
 }
 
+#fault {
+  padding: 0.45rem 0.65rem;
+  border-inline-start: 2px solid var(--ink);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 0.875rem;
+  overflow-wrap: anywhere;
+}
+
 #turn-state {
   display: flex;
   align-items: center;

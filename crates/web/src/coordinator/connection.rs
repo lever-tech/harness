@@ -4,12 +4,14 @@
 //! greeting the owner, taking the roster, and the way a session that leaves
 //! strands a prompt whose fate nothing can settle.
 
-use super::{Connection, Coordinator, Hello, Pending};
-use crate::{action::valid_client, state::Recovered};
+use super::{Connection, Coordinator, Hello};
+use crate::state::Recovered;
 use lh_session::{
-    protocol::{Up, VERSION, WireError},
+    client::Pending,
+    protocol::{Up, VERSION, WireError, valid_client},
     roster::Brief,
 };
+use lh_view::error_words;
 use std::collections::BTreeMap;
 
 impl Coordinator {
@@ -28,25 +30,19 @@ impl Coordinator {
         self.hello = Hello::Unknown;
         self.watched = false;
         self.snapshot = true;
-        self.subscribing = false;
-        self.head = false;
-        self.head_next = 0;
-        self.reading = None;
-        self.pages = 0;
-        self.further = false;
-        self.capped = false;
-        self.trimmed = false;
-        self.oversize_at = None;
-        self.visible_end = None;
-        self.answered = None;
         self.stopping = false;
-        self.dwell.forget();
-        self.mirror.lose();
+
+        for hot in self.mirrors.values_mut() {
+            hot.tracked.lose();
+            hot.further = false;
+            hot.visible_end = None;
+        }
 
         if fresh {
             // Another document: it replays nothing, and what it sent under
             // its own name is not this page's.
-            self.pending = None;
+            self.mirrors.clear();
+            self.stranded = None;
             self.recovered = None;
             self.key = 0;
             self.briefs.clear();
@@ -70,15 +66,20 @@ impl Coordinator {
         self.hello = Hello::Unknown;
         self.watched = false;
         self.snapshot = true;
-        self.subscribing = false;
-        self.head = false;
-        self.head_next = 0;
-        self.reading = None;
-        self.pages = 0;
-        self.further = false;
-        self.mirror.lose();
-        self.dwell.forget();
-        if self.answered.take().is_some() {
+
+        let had_answered = self
+            .current()
+            .is_some_and(|hot| hot.tracked.answered().is_some());
+
+        for hot in self.mirrors.values_mut() {
+            hot.tracked.lose();
+            hot.further = false;
+        }
+        if let Some((_, pending)) = self.stranded.as_mut() {
+            pending.uncertain = true;
+        }
+
+        if had_answered {
             self.notice =
                 Some("the connection went while the answer was sent: it may have arrived".into());
         }
@@ -94,9 +95,6 @@ impl Coordinator {
                 "the connection went while a session was being made: the draft may not have opened"
                     .into(),
             );
-        }
-        if let Some(pending) = self.pending.as_mut() {
-            pending.uncertain = true;
         }
     }
 
@@ -165,16 +163,22 @@ impl Coordinator {
     fn departed(&mut self, id: &str, how: &str) {
         self.briefs.remove(id);
 
-        if self.selected.as_deref() == Some(id) {
-            self.show(None);
+        let was_selected = self.selected.as_deref() == Some(id);
+        let removed = self.mirrors.remove(id);
+
+        if removed.is_some() || was_selected {
+            self.send(Up::Leave {
+                session: id.to_owned(),
+            });
+        }
+        if was_selected {
+            self.selected = None;
+            self.stopping = false;
             self.notice = Some(format!("the session on screen {how}"));
         }
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|pending| pending.session == id)
-        {
-            self.strand(how);
+
+        if let Some(pending) = removed.and_then(|mut hot| hot.tracked.take_pending()) {
+            self.strand_pending(id.to_owned(), pending, how);
         }
     }
 
@@ -182,27 +186,25 @@ impl Coordinator {
     /// lists: no record of it, its queue or its refusal can come, so the
     /// prompt stops holding the page's one slot. Its text is kept whole,
     /// uncertain, where the person can take it.
-    fn strand(&mut self, how: &str) {
+    fn strand_pending(&mut self, session: String, mut pending: Pending, how: &str) {
         if self.recovered.is_some() {
             // One kept prompt is what the state carries: until the person
             // clears it, the second one stays in the air, uncertain.
-            if let Some(pending) = self.pending.as_mut() {
-                pending.uncertain = true;
-                self.notice = Some(format!(
-                    "the prompt to {} cannot be confirmed: clear the held prompt to send another",
-                    pending.session
-                ));
-            }
+            pending.uncertain = true;
+            self.notice = Some(format!(
+                "the prompt to {session} cannot be confirmed: clear the held prompt to send another"
+            ));
+            self.stranded = Some((session, pending));
             return;
         }
 
-        let Some(Pending { session, text, .. }) = self.pending.take() else {
-            return;
-        };
         self.notice = Some(format!(
             "the prompt to {session} may have arrived: the session {how}"
         ));
-        self.recovered = Some(Recovered { session, text });
+        self.recovered = Some(Recovered {
+            session,
+            text: pending.text,
+        });
     }
 
     /// Puts the kept prompt away: the person has its text, and the slot it
@@ -212,12 +214,8 @@ impl Coordinator {
 
         // A prompt that waited for that slot takes it now: its own session
         // left the list too, and no page holds words nothing can settle.
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|pending| !self.briefs.contains_key(&pending.session))
-        {
-            self.strand("left the list");
+        if let Some((session, pending)) = self.stranded.take() {
+            self.strand_pending(session, pending, "left the list");
         }
     }
 
@@ -233,13 +231,8 @@ impl Coordinator {
     }
 
     pub(super) fn on_replied(&mut self, tag: u64, error: Option<WireError>) {
-        if self
-            .reading
-            .as_ref()
-            .is_some_and(|reading| reading.tag == tag)
-        {
-            self.reading = None;
-            self.capped = true;
+        for hot in self.mirrors.values_mut() {
+            hot.tracked.settle_read_failed(tag);
         }
         let making = self.creating == Some(tag);
         if making {
@@ -249,16 +242,20 @@ impl Coordinator {
             self.profiles_tag = None;
         }
         let Some(error) = error else {
-            self.pending.take_if(|pending| pending.tag == tag);
+            for hot in self.mirrors.values_mut() {
+                hot.tracked.settle_done(tag);
+            }
+            self.stranded.take_if(|(_, pending)| pending.tag == tag);
             return;
         };
         if self.refused_prompt(tag, &error) {
             return;
         }
 
+        let why = error_words(&error);
         self.notice = Some(match making {
-            true => format!("the session was not made: {}", error.summary),
-            false => format!("not done: {}", error.summary),
+            true => format!("the session was not made: {why}"),
+            false => format!("not done: {why}"),
         });
     }
 

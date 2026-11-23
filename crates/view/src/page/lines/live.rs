@@ -192,13 +192,9 @@ impl<'a> Live<'a> {
             return Some(format!("retry {attempt} in {}s", left.div_ceil(1000)));
         }
 
-        let word = match status.phase {
-            Phase::Requested => "request",
-            Phase::Generating => "writing",
-            phase => phase.label(),
-        };
+        let word = phase_label(status.phase);
 
-        Some(if animates(status.phase) {
+        Some(if phase_active(status.phase) {
             format!("{} {word}", spinner::frame(now_ms))
         } else {
             word.into()
@@ -211,7 +207,7 @@ impl<'a> Live<'a> {
         if self.mirror.question.is_some() {
             return None;
         }
-        if animates(status.phase) {
+        if phase_active(status.phase) {
             return spinner::due(now_ms);
         }
 
@@ -224,18 +220,15 @@ impl<'a> Live<'a> {
     }
 }
 
-/// One input a call would be given, frozen: the slot it fills, the name it
-/// was given by, how much it is, and what the holder makes of it.
-fn given(load: &Load) -> String {
+/// Formats one frozen input a call would be given: slot, source name, size,
+/// kind, and optional media/line/partial facts.
+pub fn format_load(load: &Load) -> String {
     let value = &load.value;
     let kind = match value.kind {
         Shape::Bytes => "bytes",
         Shape::Json => "json",
     };
-    let mut says = format!(
-        "given · {} ← {} · {} {kind}",
-        load.slot, load.name, value.bytes
-    );
+    let mut says = format!("{} ← {} · {} {kind}", load.slot, load.name, value.bytes);
 
     if let Some(media) = &value.media {
         says.push_str(&format!(" · {media}"));
@@ -250,11 +243,25 @@ fn given(load: &Load) -> String {
     says
 }
 
-fn animates(phase: Phase) -> bool {
+/// Human-facing label for a running turn phase.
+pub fn phase_label(phase: Phase) -> &'static str {
+    match phase {
+        Phase::Requested => "request",
+        Phase::Generating => "writing",
+        phase => phase.label(),
+    }
+}
+
+/// Whether `phase` represents active ongoing work (animates a spinner).
+pub fn phase_active(phase: Phase) -> bool {
     !matches!(
         phase,
         Phase::Approval | Phase::Retrying | Phase::Offline | Phase::Queued
     )
+}
+
+fn given(load: &Load) -> String {
+    format!("given · {}", format_load(load))
 }
 
 fn retry_time(status: &Status, delta: u64) -> Option<(u32, u64)> {

@@ -3,7 +3,7 @@
 use crate::{
     actor::{Broadcast, Mail, Sink, Taken},
     journal::Journal,
-    registry::{PARENT, Post},
+    registry::Post,
 };
 use lh_core::{
     argv::LAUNCHER_LIMIT,
@@ -12,7 +12,7 @@ use lh_core::{
 };
 use lh_session::{
     machine::{Input, settings::SettingsChange},
-    protocol::{Down, Event, Greeting, Launch, Up, VERSION, WireError},
+    protocol::{Down, Event, Greeting, Launch, Up, VERSION, WireError, valid_client},
     record::{Record, Seq},
 };
 use std::{
@@ -506,9 +506,7 @@ impl Connection {
             return self.fault(Error::new("MissingHello"));
         };
 
-        let hex = |byte: u8| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte);
-        let valid = client.len() == 16 && client.bytes().all(hex) && client != PARENT;
-        let serve = version == VERSION && valid;
+        let serve = version == VERSION && valid_client(&client);
 
         if serve {
             let _ = self.output.client.set(client);
