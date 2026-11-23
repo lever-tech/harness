@@ -194,7 +194,7 @@ impl Usage {
     /// A nonsensical reported cost is discarded, not propagated or guessed.
     /// Cache counts that exceed the prompt total are dropped as inconsistent,
     /// and so is a reasoning count that exceeds the output.
-    pub(crate) fn sanitize(mut self) -> Self {
+    pub fn sanitize(mut self) -> Self {
         let output = self.completion_tokens;
         self.reasoning_tokens = self.reasoning_tokens.filter(|&n| n <= output);
         let sane = |cost: &f64| cost.is_finite() && (0.0..=1_000_000.0).contains(cost);

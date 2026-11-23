@@ -66,6 +66,13 @@ fn issuer_urls(issuer: &str) -> Result<Vec<String>> {
     }
     Ok(urls)
 }
+/// Extracts UTF-8 `www-authenticate` header values in wire order.
+pub(crate) fn www_authenticate<'a>(values: impl Iterator<Item = &'a [u8]>) -> Vec<String> {
+    values
+        .filter_map(|v| std::str::from_utf8(v).ok().map(str::to_owned))
+        .collect()
+}
+
 /// Parse bounded HTTP auth challenges, including quoted commas and escapes.
 /// Ambiguous duplicate Bearer parameters fail closed; other schemes are ignored.
 fn challenge(headers: &[String]) -> Result<BTreeMap<String, String>> {

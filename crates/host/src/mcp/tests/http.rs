@@ -27,19 +27,10 @@ impl Http {
             .pop_front()
             .ok_or_else(|| protocol("disconnected after dispatch; remote outcome unknown"))?;
         let reader = BufReader::with_capacity(7, Pieces::new(&bytes, &mut Rng::new(29)));
-        let (status, media, challenges, session, mut body) = crate::http::mcp_fixture(reader)
+        let mut fixture = crate::http::fixture(reader)
             .map_err(|_| protocol("invalid HTTP response; remote outcome unknown"))?;
-        self.accept(
-            message,
-            Reply {
-                status,
-                media,
-                challenges,
-                session,
-            },
-            &mut body,
-            until,
-        )
+        let reply = reply_from_headers(fixture.status, |name| fixture.headers(name))?;
+        self.accept(message, reply, &mut fixture, until)
     }
 }
 
@@ -879,5 +870,50 @@ fn rpc_error_message_is_sanitized_and_withheld_when_echoing_bearer_secret() {
     assert_eq!(
         reason,
         "MCP: call failed after dispatch; remote outcome unknown; not replayed"
+    );
+}
+
+#[test]
+fn mcp_session_id_and_media_type_validate_bounds_without_leaking_values() {
+    let maximum = "s".repeat(crate::http::LINE_LIMIT);
+    assert_eq!(
+        mcp_session_id(std::iter::once(maximum.as_bytes())).unwrap(),
+        Some(maximum)
+    );
+    assert_eq!(mcp_session_id(std::iter::empty()).unwrap(), None);
+
+    let over = format!("secret-{}", "x".repeat(crate::http::LINE_LIMIT));
+    for bad in [
+        vec![b"".as_slice()],
+        vec![b"secret with space".as_slice()],
+        vec![over.as_bytes()],
+        vec![b"secret-1".as_slice(), b"secret-1".as_slice()],
+        vec![b"secret-1".as_slice(), b"secret-2".as_slice()],
+    ] {
+        let error = mcp_session_id(bad.into_iter()).unwrap_err();
+        assert_eq!(error.name(), "InvalidResponse");
+        assert!(!error.to_string().contains("secret"));
+    }
+
+    assert_eq!(
+        media_type(std::iter::once(
+            b"Application/JSON; charset=utf-8".as_slice()
+        ))
+        .as_deref(),
+        Some("application/json")
+    );
+    assert_eq!(
+        media_type([b"application/json".as_slice(), b"text/plain".as_slice()].into_iter()),
+        None
+    );
+    assert_eq!(
+        super::oauth::discovery::www_authenticate(
+            [
+                b"Bearer realm=\"a\"".as_slice(),
+                b"Basic realm=\"b\"".as_slice()
+            ]
+            .into_iter()
+        ),
+        vec!["Bearer realm=\"a\"", "Basic realm=\"b\""]
     );
 }

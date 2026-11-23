@@ -91,6 +91,94 @@ fn append(out: &mut String, text: &str, limit: usize) -> Result<()> {
     out.push_str(text);
     Ok(())
 }
+
+/// Parses an SSE event whose JSON payload names its own `type` and verifies
+/// that any explicit SSE `event:` header matches that `type`.
+pub(crate) fn typed_event(event: &Event) -> Result<(Value, String)> {
+    let value = crate::json::value(&event.data)?;
+    let name = crate::json::text(&value, "type")?.to_owned();
+    if !matches!(event.name.as_str(), "" | "message") && event.name != name {
+        return Err(Error::new("InvalidStream"));
+    }
+    Ok((value, name))
+}
+
+/// Rejects a completed reply that carries neither non-whitespace text nor any
+/// tool call.
+pub(crate) fn ensure_non_empty(message: &Message) -> Result<()> {
+    let blank = message
+        .content
+        .as_deref()
+        .is_none_or(|text| text.trim().is_empty());
+    if blank && message.tool_calls.is_empty() {
+        return Err(Error::new(Error::EMPTY_RESPONSE));
+    }
+    Ok(())
+}
+
+/// Renders an optional leading text part followed by each file attachment
+/// (preceded by an optional label prefix) using the wire's text type and
+/// file-part encoder.
+pub(crate) fn media_parts<'a>(
+    text_type: &str,
+    text: Option<&str>,
+    files: impl IntoIterator<Item = (Option<String>, &'a media::Media)>,
+    urls: &mut Urls,
+    render: impl Fn(&media::Media, &str) -> Value,
+) -> Vec<Value> {
+    let part = |text: &str| json!({"type": text_type, "text": text});
+    let mut parts: Vec<Value> = text.map(part).into_iter().collect();
+    for (prefix, file) in files {
+        if let Some(prefix) = prefix {
+            parts.push(part(&(prefix + &file.label())));
+        }
+        let url = urls.url(&file.sha256);
+        parts.push(render(file, &url));
+    }
+    parts
+}
+
+/// Accumulates files (and optional result blocks) across consecutive
+/// `Role::Tool` messages, flushing them into one trailing user message when the
+/// batch ends.
+#[derive(Default)]
+pub(crate) struct ToolBatch<'a> {
+    blocks: Vec<Value>,
+    files: Vec<(String, &'a media::Media)>,
+}
+
+impl<'a> ToolBatch<'a> {
+    pub(crate) fn push_block(&mut self, block: Value) {
+        self.blocks.push(block);
+    }
+
+    pub(crate) fn push_files(&mut self, id: &str, files: &'a [media::Media]) {
+        self.files
+            .extend(files.iter().map(|file| (format!("call {id}: "), file)));
+    }
+
+    /// Flushes into `prefix` and `wired` when `messages[index]` ends a
+    /// `Role::Tool` run and there is anything to emit.
+    pub(crate) fn flush_if_end(
+        &mut self,
+        messages: &[Message],
+        index: usize,
+        prefix: &mut Prefix,
+        wired: &mut Vec<Value>,
+        render: impl FnOnce(std::vec::Drain<'_, (String, &'a media::Media)>) -> Vec<Value>,
+    ) {
+        let end = messages[index].role == Role::Tool
+            && messages.get(index + 1).is_none_or(|m| m.role != Role::Tool);
+        if !end || (self.blocks.is_empty() && self.files.is_empty()) {
+            return;
+        }
+        let mut content = std::mem::take(&mut self.blocks);
+        content.extend(render(self.files.drain(..)));
+        let value = json!({"role": "user", "content": content});
+        prefix.add(&value);
+        wired.push(value);
+    }
+}
 fn index(value: &Value, key: &str) -> Result<usize> {
     crate::json::field(value, key)?
         .as_u64()
@@ -273,27 +361,51 @@ pub(crate) fn request(
 
     Ok(request)
 }
+const CHAT_RESERVED: &[&str] = &[
+    "max_tokens",
+    "messages",
+    "model",
+    "reasoning_effort",
+    "stream",
+    "stream_options",
+    "tools",
+];
+const RESPONSES_RESERVED: &[&str] = &[
+    "include",
+    "input",
+    "instructions",
+    "max_output_tokens",
+    "model",
+    "parallel_tool_calls",
+    "prompt_cache_key",
+    "reasoning",
+    "store",
+    "stream",
+    "tools",
+];
+const ANTHROPIC_RESERVED: &[&str] = &[
+    "cache_control",
+    "max_tokens",
+    "messages",
+    "model",
+    "output_config",
+    "stream",
+    "system",
+    "tools",
+];
+
+fn reserved_keys(wire: Wire) -> &'static [&'static str] {
+    match wire {
+        Wire::ChatCompletions => CHAT_RESERVED,
+        Wire::OpenaiResponses => RESPONSES_RESERVED,
+        Wire::AnthropicMessages => ANTHROPIC_RESERVED,
+    }
+}
+
 /// Body fields the harness writes itself: those of a request with every
 /// option set. `extra_body` may not replace them.
 pub fn reserved(wire: Wire, key: &str) -> bool {
-    let effort = Some(Effort::High);
-    let system = Message::text(Role::System, "-".into());
-    let to = Target {
-        max_tokens: Some(1),
-        effort,
-        ..Target::default()
-    };
-    // Only the keys matter here, not what the prefix hashes to.
-    let digest: Digest = |_| [0; 32];
-    let body = request(
-        wire,
-        &to,
-        vec![json!({})],
-        &[system],
-        &mut Urls::default(),
-        digest,
-    );
-    body.is_ok_and(|request| request.body.get(key).is_some())
+    reserved_keys(wire).contains(&key)
 }
 
 /// Whether `message`'s seal, the provider's own copy, goes in a request to
@@ -414,6 +526,52 @@ mod tests {
         assert_eq!(Reasoning::default(), Reasoning::Text);
         assert_eq!(Reasoning::Text.field(), "reasoning");
         assert_eq!(Reasoning::Content.field(), "reasoning_content");
+    }
+
+    #[test]
+    fn reserved_lists_match_full_request_top_level_keys_for_every_wire() {
+        let system = Message::text(Role::System, "-".into());
+        let to = Target {
+            max_tokens: Some(1),
+            effort: Some(Effort::High),
+            ..Target::default()
+        };
+        let digest: Digest = |_| [0; 32];
+
+        for wire in [
+            Wire::ChatCompletions,
+            Wire::OpenaiResponses,
+            Wire::AnthropicMessages,
+        ] {
+            let built = request(
+                wire,
+                &to,
+                vec![json!({})],
+                std::slice::from_ref(&system),
+                &mut Urls::default(),
+                digest,
+            )
+            .unwrap();
+
+            let mut actual: Vec<&str> = built
+                .body
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            actual.sort_unstable();
+
+            assert_eq!(actual, reserved_keys(wire), "wire {wire:?}");
+            for key in &actual {
+                assert!(
+                    reserved(wire, key),
+                    "missing reserved key {key} on {wire:?}"
+                );
+            }
+            assert!(!reserved(wire, "temperature"));
+            assert!(!reserved(wire, "unknown_extra_field"));
+        }
     }
 }
 
