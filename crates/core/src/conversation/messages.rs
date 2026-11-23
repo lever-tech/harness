@@ -609,8 +609,10 @@ pub fn shell_schema(
 fn shell_how(shown: &str) -> (&'static str, String) {
     if let Some(clean) = shown.strip_suffix(" (stdin)") {
         ("on stdin of", clean.to_owned())
-    } else if let Some((before, after)) = shown.split_once(" (stdin) ") {
-        ("on stdin of", format!("{before} {after}"))
+    } else if let Some((before, after)) = shown.rsplit_once(" (stdin) (env: ")
+        && after.ends_with(')')
+    {
+        ("on stdin of", format!("{before} (env: {after}"))
     } else {
         ("as the last argument of", shown.to_owned())
     }

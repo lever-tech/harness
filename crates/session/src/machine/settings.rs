@@ -225,6 +225,23 @@ impl Machine {
         })
     }
 
+    /// Makes `agent_descriptions` the ones in force, as a line of the log,
+    /// unless they are.
+    pub fn redescribe(&mut self, agent_descriptions: BTreeMap<String, String>) -> Result<()> {
+        if self
+            .state
+            .settings()
+            .is_some_and(|settings| settings.agent_descriptions == agent_descriptions)
+        {
+            return Ok(());
+        }
+
+        self.write_settings(SettingsChange {
+            agent_descriptions: Some(agent_descriptions),
+            ..SettingsChange::default()
+        })
+    }
+
     pub(super) fn settle_settings(&mut self) -> Result<()> {
         if self.pending_settings.empty() {
             return Ok(());

@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 /// left them alone. The compaction prompts are the engine's, not these.
 pub const INSTRUCTIONS: &str = include_str!("prompts/instructions.md");
 pub const SHELL: &str = include_str!("prompts/shell.md");
+pub const SHELL_STDIN: &str = include_str!("prompts/shell_stdin.md");
 pub const MCP: &str = include_str!("prompts/mcp.md");
 pub const AGENT: &str = include_str!("prompts/agent.md");
 
@@ -66,6 +67,22 @@ pub const SKILL_HEAD: usize = 8 * 1024;
 /// configuration is refused rather than any skill left out.
 pub const MOUNTED_LIMIT: usize = 64 * 1024;
 
+/// Parse and normalize a one-line YAML string description (skill or profile),
+/// rejecting plain non-string scalars (`null`, `~`, booleans, numbers), empty
+/// text, over-long text, or control/bidi characters.
+pub(crate) fn parse_description(value: &Value) -> Option<String> {
+    let Value::Scalar { text, plain } = value else {
+        return None;
+    };
+    if *plain
+        && (matches!(text.as_str(), "null" | "~" | "true" | "false") || text.parse::<f64>().is_ok())
+    {
+        return None;
+    }
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    text::valid_description(&line).then_some(line)
+}
+
 /// The `description` of the YAML front matter that `head`, a `SKILL.md`'s
 /// start, opens with, on one line: what the model reads to choose the skill.
 pub fn description(head: &[u8]) -> Result<Option<String>> {
@@ -102,17 +119,9 @@ pub fn description(head: &[u8]) -> Result<Option<String>> {
     else {
         return Ok(None);
     };
-    if let Value::Scalar { text, plain: true } = &description.value
-        && (matches!(text.as_str(), "null" | "~" | "true" | "false") || text.parse::<f64>().is_ok())
-    {
-        return Err(invalid());
-    }
-    let description = crate::tree::scalar(description).ok_or_else(invalid)?;
-    let line = description.split_whitespace().collect::<Vec<_>>().join(" ");
-    if !text::valid_description(&line) {
-        return Err(invalid());
-    }
-    Ok(Some(line))
+    parse_description(&description.value)
+        .map(Some)
+        .ok_or_else(invalid)
 }
 
 /// What the mounts add to a tool's description: their names, then each

@@ -419,6 +419,16 @@ fn a_conversation_is_told_what_it_works_with_and_no_description_says_it() {
         told("sh", Some("sh -c"), "sh (stdin)"),
         "[the tool `sh` changed: commands ran as the last argument of `sh -c` until now, and run on stdin of `sh` from now on]"
     );
+    // An Arg shell whose cwd contains `" (stdin) "` is not misclassified as stdin.
+    assert_eq!(
+        told("sh", None, "sh -c (cwd: /tmp/a (stdin) b)"),
+        "[`sh`: commands run as the last argument of `sh -c (cwd: /tmp/a (stdin) b)`]"
+    );
+    // A Stdin shell whose cwd also contains `" (stdin) "` strips only the trailing marker.
+    assert_eq!(
+        told("sh", None, "sh (cwd: /tmp/a (stdin) b) (stdin) (env: FOO)"),
+        "[`sh`: commands run on stdin of `sh (cwd: /tmp/a (stdin) b) (env: FOO)`]"
+    );
     let stdin = shell_schema("db", "Run.", 60, &[], "", crate::argv::InputMode::Stdin);
     let load = stdin["parameters"]["properties"]["load"]["description"]
         .as_str()

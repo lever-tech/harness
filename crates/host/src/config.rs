@@ -480,13 +480,16 @@ fn read_prompts(file: &Profile) -> Result<Prompts> {
         shells,
         mcp: tool(&tools.mcp, MCP)?,
         agent: tool(&tools.agent, AGENT)?,
-        mounts: mounted(&file.mounts)?,
+        mounts: mounted(&file.mounts, !file.shells.is_empty())?,
     };
     prompts.check()?;
     Ok(prompts)
 }
 /// The model-readable mounts and the entries that describe themselves.
-fn mounted(mounts: &BTreeMap<String, lh_config::layer::Mount>) -> Result<String> {
+fn mounted(
+    mounts: &BTreeMap<String, lh_config::layer::Mount>,
+    scan_skills: bool,
+) -> Result<String> {
     let mut skills = Vec::new();
     let mut names = Vec::new();
     // Bound retained discovery data before rendering, across mounts too.
@@ -506,6 +509,9 @@ fn mounted(mounts: &BTreeMap<String, lh_config::layer::Mount>) -> Result<String>
         bytes += name.len() + 2;
         size(bytes)?;
         names.push(name.as_str());
+        if !scan_skills {
+            continue;
+        }
         let root = &mount.dir;
         let scan = || -> Result<Vec<PathBuf>> {
             let mut found = Vec::new();
