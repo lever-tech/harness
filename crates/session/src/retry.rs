@@ -13,6 +13,7 @@ pub fn transient(error: &Error, status: u16) -> bool {
     match error.name() {
         "LookupFailed"
         | "ConnectFailed"
+        | "ConnectLimit"
         | "TransportFailed"
         | "RequestTimeout"
         | "IncompleteStream"
@@ -151,6 +152,7 @@ mod tests {
 
     #[test]
     fn only_faults_a_repeat_may_cure_are_transient() {
+        assert!(transient(&Error::new("ConnectLimit"), 0));
         assert!(transient(&Error::new("IncompleteStream"), 200));
         assert!(transient(&Error::new("HttpStatus"), 503));
         assert!(!transient(&Error::new("HttpStatus"), 400));

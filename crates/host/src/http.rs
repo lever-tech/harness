@@ -181,11 +181,16 @@ impl Client {
         }
         pool.push((key, idle));
     }
-    pub(crate) fn close(&self) {
+    /// Drops all idle keep-alive connections held in the pool.
+    pub fn clear_pool(&self) {
         self.pool
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
+    }
+
+    pub(crate) fn close(&self) {
+        self.clear_pool();
     }
 
     pub fn clock(&self) -> &Clock {

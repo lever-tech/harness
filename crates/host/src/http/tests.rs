@@ -505,3 +505,45 @@ fn untrusted_certificate_does_not_try_another_address() {
         "fallback address must not be contacted after a certificate error"
     );
 }
+
+#[test]
+fn clear_pool_drops_idle_connections() {
+    let (listener, url) = listen("127.0.0.1");
+    let server = thread::spawn(move || {
+        let (mut first, _) = listener.accept().unwrap();
+        first.set_read_timeout(Some(lh_testkit::HANG)).unwrap();
+        read_request(&mut first);
+        first.write_all(KEPT).unwrap();
+
+        let (mut second, _) = listener.accept().unwrap();
+        second.set_read_timeout(Some(lh_testkit::HANG)).unwrap();
+        let request = read_request(&mut second);
+        second.write_all(KEPT).unwrap();
+
+        let mut late = Vec::new();
+        first.read_to_end(&mut late).unwrap();
+        (request.body, late)
+    });
+
+    let (client, flag) = (client(), Flag::new(false));
+    let post = |body: &'static [u8]| {
+        let request = Request {
+            body,
+            ..timed(3000)
+        };
+        client.post(&url, request, &flag).unwrap().body().unwrap()
+    };
+
+    assert_eq!(post(b"one"), b"ok");
+    assert_eq!(client.pool.lock().unwrap().len(), 1);
+
+    client.clear_pool();
+    assert!(client.pool.lock().unwrap().is_empty());
+
+    assert_eq!(post(b"two"), b"ok");
+    drop(client);
+
+    let (body, late) = server.join().unwrap();
+    assert_eq!(body, b"two");
+    assert!(late.is_empty(), "bytes on the cleared pooled connection");
+}

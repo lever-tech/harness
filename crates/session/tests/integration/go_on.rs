@@ -204,3 +204,51 @@ fn nothing_goes_on_after_an_answer_or_during_a_turn_and_nothing_is_written() {
     assert_eq!(refusal(&mut session), Some("NothingToContinue"));
     assert_eq!(session.log.len(), records);
 }
+
+#[test]
+fn continuing_during_non_retry_after_backoff_wakes_immediately() {
+    let mut session = Session::new(auto());
+
+    session.prompt("p");
+    session.reply(failed("ConnectLimit", 0));
+    assert!(session.machine.deadline().is_some());
+
+    go_on(&mut session);
+
+    assert!(session.machine.deadline().is_none());
+    assert_eq!(refusal(&mut session), None);
+    let (id, request) = session.request_body();
+    assert_eq!(request.attempt, 2);
+    assert_eq!(
+        texts(request.messages.iter().map(|message| &**message)),
+        ["p"]
+    );
+
+    // A late tick after waking does not send a duplicate request.
+    session.feed(Input::Tick);
+    assert!(!session.has(|effect| matches!(effect, Effect::Request { .. })));
+
+    session.feed(Input::Replied {
+        request: id,
+        exchange: Box::new(answer("a")),
+    });
+    assert_eq!(outcome(&session), Outcome::Completed);
+    assert!(State::replay(&session.log).is_ok());
+}
+
+#[test]
+fn continuing_during_retry_after_backoff_still_refuses_with_session_busy() {
+    let mut session = Session::new(auto());
+
+    session.prompt("p");
+    let mut exchange = failed("HttpStatus", 429);
+    exchange.retry_after_ms = Some(15_000);
+    session.reply(exchange);
+    assert!(session.machine.deadline().is_some());
+
+    go_on(&mut session);
+
+    assert_eq!(refusal(&mut session), Some("SessionBusy"));
+    assert!(session.machine.deadline().is_some());
+    assert!(!session.has(|effect| matches!(effect, Effect::Request { .. })));
+}
