@@ -686,8 +686,9 @@ impl App {
 
                 // Nothing more can be said to a question that is gone.
                 if shown && self.view.mirror.question.is_none() {
-                    self.menus
-                        .retain(|stage| stage.text != Some(Action::Explain));
+                    self.menus.retain(|stage| {
+                        !matches!(stage.kind, menus::StageKind::Text(Action::Explain))
+                    });
                 }
 
                 match told {

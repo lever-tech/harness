@@ -6,9 +6,9 @@
 //! the `recall` command lists to put one in the draft.
 use super::{
     App,
-    menus::{self, Choice, Stage},
+    menus::{self, Choice},
 };
-use crate::{composer::RECALL_BYTES, menu::Menu, page};
+use crate::{composer::RECALL_BYTES, page};
 use std::{collections::VecDeque, sync::Arc};
 
 /// How many distinct prompts the recall menu holds.
@@ -56,16 +56,10 @@ impl App {
             menus::item(text, "", aside, Choice::Text(text.clone()))
         };
 
-        self.menus.push(Stage {
-            menu: Menu::new(
-                "recall · a prompt written before",
-                self.written.iter().rev().map(item).collect(),
-            ),
-            text: None,
-            held: None,
-            sessions: false,
-            search: None,
-        });
+        self.menus.push(menus::listed(
+            "recall · a prompt written before",
+            self.written.iter().rev().map(item).collect(),
+        ));
     }
 }
 

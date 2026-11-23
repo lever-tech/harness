@@ -11,12 +11,31 @@ use lh_core::error::{Error, Fact};
 use lh_front::keys::{Code, Key};
 use std::collections::BTreeMap;
 
+/// Legacy terminals send Ctrl-I, Ctrl-M, Ctrl-H and Ctrl-[ as Tab, Enter,
+/// Backspace and Esc, and cannot distinguish Ctrl on Esc, Enter, Tab or
+/// Backspace.
+fn legacy_control_alias(key: &Key) -> bool {
+    key.control
+        && matches!(
+            key.code,
+            Code::Char('i' | 'I' | 'm' | 'M' | 'h' | 'H' | '[')
+                | Code::Esc
+                | Code::Enter
+                | Code::Tab
+                | Code::Backspace
+        )
+}
+
 /// The keys of a binding written as `ctrl+p`, `g g` or `shift+enter`: keys
 /// apart by spaces, modifiers joined by `+`, a character as itself.
 pub fn parse(binding: &str) -> Option<Vec<Key>> {
     binding
         .split(' ')
-        .map(|text| Key::read(text).map(Key::for_binding))
+        .map(|text| {
+            Key::read(text)
+                .filter(|key| !legacy_control_alias(key))
+                .map(Key::for_binding)
+        })
         .collect()
 }
 
@@ -322,5 +341,78 @@ mod tests {
         };
 
         assert_eq!(error.name(), "UntypableKey");
+    }
+
+    #[test]
+    fn valid_chord_and_modifier_overrides_are_accepted() {
+        assert_eq!(
+            parse("ctrl+x s"),
+            Some(vec![Key::control('x'), Key::new(Code::Char('s'))])
+        );
+
+        let map = Keymap::with_overrides(&overrides(&[
+            ("ctrl+b s", "stop"),
+            ("alt+g g", "rewind"),
+            ("alt+space", "help"),
+            ("alt+S", "sessions"),
+        ]))
+        .unwrap();
+
+        let mut pending = Pending::default();
+        assert!(matches!(
+            map.press(&mut pending, Focus::Composer, Key::control('b')),
+            Press::More
+        ));
+        assert!(matches!(
+            map.press(&mut pending, Focus::Composer, Key::new(Code::Char('s'))),
+            Press::Run { command, .. } if command.action == Action::Stop
+        ));
+        assert!(matches!(
+            map.press(&mut pending, Focus::Composer, alt('g')),
+            Press::More
+        ));
+        assert!(matches!(
+            map.press(&mut pending, Focus::Composer, Key::new(Code::Char('g'))),
+            Press::Run { command, .. } if command.action == Action::Rewind
+        ));
+        assert_eq!(ran(&map, Focus::Composer, alt(' ')), Some(Action::Help));
+        assert_eq!(ran(&map, Focus::Composer, alt('S')), Some(Action::Sessions));
+    }
+
+    #[test]
+    fn untypable_legacy_control_aliases_are_refused() {
+        let refused = [
+            "ctrl+i",
+            "ctrl+m",
+            "ctrl+h",
+            "ctrl+[",
+            "ctrl+esc",
+            "ctrl+enter",
+            "ctrl+tab",
+            "ctrl+backspace",
+            "ctrl+x ctrl+i",
+            "ctrl+I",
+            "ctrl+M",
+            "ctrl+H",
+            "ctrl+alt+i",
+            "ctrl+shift+i",
+        ];
+
+        for binding in refused {
+            assert_eq!(parse(binding), None, "{binding:?}");
+            let error = match Keymap::with_overrides(&overrides(&[(binding, "stop")])) {
+                Ok(_) => panic!("{binding:?} was accepted"),
+                Err(error) => error,
+            };
+
+            assert_eq!(error.name(), "InvalidKey", "{binding:?}");
+        }
+
+        // Ctrl-J is distinct from Enter in the decoder and remains bindable.
+        let map = Keymap::with_overrides(&overrides(&[("ctrl+j", "stop")])).unwrap();
+        assert_eq!(
+            ran(&map, Focus::Composer, Key::control('j')),
+            Some(Action::Stop)
+        );
     }
 }

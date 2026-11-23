@@ -1,5 +1,9 @@
 //! Keys and commands change the app, never the terminal directly.
-use super::{App, Intent, REPEAT, along, menus, view::Sent};
+use super::{
+    App, Intent, REPEAT, along,
+    menus::{self, StageKind},
+    view::Sent,
+};
 use crate::{
     command::{Action, Command, Focus, Scroll, Way, Zooming},
     keys::Press,
@@ -22,28 +26,7 @@ impl App {
         }
 
         match self.keymap.press(&mut self.pending, focus, key) {
-            Press::Run { command, count } => {
-                self.did(command, intents);
-
-                // What a command needs first, the menu asks for.
-                if let Some(stage) = self.argument(command) {
-                    return self.menus.push(stage);
-                }
-
-                let moves = matches!(
-                    command.action,
-                    Action::Step(_) | Action::Scroll(_) | Action::Prompt(_) | Action::Again(_)
-                );
-                let times = if moves {
-                    count.unwrap_or(1).min(REPEAT)
-                } else {
-                    1
-                };
-
-                for _ in 0..times {
-                    self.act(command.action, intents);
-                }
-            }
+            Press::Run { command, count } => self.invoke(command, count, intents),
 
             Press::More => {}
 
@@ -68,9 +51,47 @@ impl App {
         }
     }
 
+    /// Runs a command from a key or the palette, asking for its argument first
+    /// when it needs one.
+    pub(super) fn invoke(
+        &mut self,
+        command: &'static Command,
+        count: Option<u32>,
+        intents: &mut Vec<Intent>,
+    ) {
+        self.did(command, intents);
+
+        // What a command needs first, the menu asks for.
+        if let Some(stage) = self.argument(command) {
+            self.menus.push(stage);
+
+            // The owner knows which profiles there are. Until it has said, and
+            // for one it does not list, the profile is what is typed.
+            if matches!(command.action, Action::New | Action::Profile) {
+                self.tag += 1;
+                intents.push(Intent::Send(Up::Profiles { tag: self.tag }));
+            }
+            return;
+        }
+
+        let moves = matches!(
+            command.action,
+            Action::Step(_) | Action::Scroll(_) | Action::Prompt(_) | Action::Again(_)
+        );
+        let times = if moves {
+            count.unwrap_or(1).min(REPEAT)
+        } else {
+            1
+        };
+
+        for _ in 0..times {
+            self.act(command.action, intents);
+        }
+    }
+
     /// Tells the owner that the person ran `command` here: it keeps how
     /// they work, to look back on. How they read and type is not told.
-    pub(super) fn did(&self, command: &Command, intents: &mut Vec<Intent>) {
+    fn did(&self, command: &Command, intents: &mut Vec<Intent>) {
         if command.action.passes() {
             return;
         }
@@ -163,7 +184,7 @@ impl App {
             Action::Back => {
                 let left = self.menus.pop();
 
-                if left.is_some_and(|stage| stage.held.is_some()) {
+                if left.is_some_and(|stage| matches!(stage.kind, StageKind::Held(_))) {
                     self.menus.clear();
                 }
             }
@@ -265,13 +286,13 @@ impl App {
             Action::Rewind => self.tell("there is no prompt to go back to yet".into()),
             Action::Switch("mcp") => self.tell("this session has no MCP server".into()),
             Action::Switch(_) => self.tell("this session has no profile for agents".into()),
+            Action::Explain => {}
             Action::Compact
             | Action::Name
             | Action::Effort
             | Action::Profile
             | Action::Shell
-            | Action::Explain
-            | Action::New => {}
+            | Action::New => debug_assert!(false, "handled by argument(): {action:?}"),
 
             Action::Load => self.load(intents),
             Action::Recall => self.recall(),

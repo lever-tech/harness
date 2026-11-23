@@ -406,7 +406,13 @@ fn check(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
 }
 fn config_check(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     let path = config_path(invocation)?;
-    let checked = missing(Config::check(&path), &path, invocation)?;
+    let checked = missing(
+        Config::check_with(&path, |keys| {
+            lh_view::keys::Keymap::with_overrides(keys).map(|_| ())
+        }),
+        &path,
+        invocation,
+    )?;
     output::text(out, &checked.report(std::env::var_os("LH_DEBUG").is_some()))?;
     out.flush()?;
     Ok(u8::from(!checked.errors.is_empty()))
