@@ -9,6 +9,7 @@ mod connection;
 mod credential_grants;
 mod journal;
 mod mcp;
+mod network;
 mod registry;
 mod reports;
 mod scan;

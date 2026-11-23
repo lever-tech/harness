@@ -8,6 +8,7 @@ mod go_on;
 mod grant;
 mod history;
 mod names;
+mod network;
 mod protocol;
 mod rest;
 mod rewind;

@@ -37,6 +37,15 @@ impl Servers {
         Ok(client)
     }
 
+    /// Drops all idle keep-alive connections held by this server set's HTTP
+    /// client, if one has been created.
+    pub fn clear_pool(&self) {
+        let slot = self.client.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(client) = slot.as_ref() {
+            client.clear_pool();
+        }
+    }
+
     pub fn tools<'a>(
         &self,
         name: &str,

@@ -1632,3 +1632,15 @@ fn done_settles_replayed_prompt_pending_state() {
     let answer = page.act(json!({"type": "send", "session": SESSION, "text": "next"}));
     assert_eq!(sent(&answer, "prompt").len(), 1);
 }
+
+#[test]
+fn offline_phase_renders_distinct_from_retrying() {
+    let mut page = Page::new();
+    reach_selected(&mut page);
+
+    let offline = page.down(&status(Phase::Offline));
+    assert_eq!(offline["state"]["phase"], "offline");
+
+    let retrying = page.down(&status(Phase::Retrying));
+    assert_eq!(retrying["state"]["phase"], "retrying");
+}

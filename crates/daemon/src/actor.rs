@@ -104,6 +104,9 @@ pub trait Workers {
     /// The session goes on as the last `remake` said, or as it was.
     fn adopt(&mut self, _taken: bool) {}
 
+    /// Drops idle keep-alive connections after a network route or interface change.
+    fn clear_http_pool(&mut self) {}
+
     /// Ends `prompt` with the text of each file of `load`, which a person
     /// sends along: `MOUNT/PATH` of any mount of the session's profile.
     /// Nothing is added unless all of it is. Workers that know no mounts
@@ -421,11 +424,12 @@ fn at(status: Status) -> At {
 struct Shown {
     status: Option<(u64, lh_core::status::Phase, u32, Option<String>)>,
     retry: Option<u32>,
+    deadline: Option<Moment>,
     runtime: Runtime,
 }
 
 impl Shown {
-    fn of(status: &Option<Status>, runtime: Runtime) -> Self {
+    fn of(status: &Option<Status>, deadline: Option<Moment>, runtime: Runtime) -> Self {
         Self {
             status: status
                 .as_ref()
@@ -434,6 +438,7 @@ impl Shown {
                 .as_ref()
                 .and_then(|s| s.retry.as_ref())
                 .map(|r| r.attempt),
+            deadline,
             runtime,
         }
     }
@@ -505,7 +510,7 @@ impl<W: Workers> Actor<W> {
         let (machine, first) = Machine::new(config, state)?;
         let (mut actor, mailbox) = Self::around(machine, log, workers);
         actor.perform(first)?;
-        actor.shown = Shown::of(&None, actor.machine.runtime());
+        actor.shown = Shown::of(&None, actor.machine.deadline(), actor.machine.runtime());
 
         Ok((actor, mailbox))
     }
@@ -547,14 +552,18 @@ impl<W: Workers> Actor<W> {
 
         let effects = actor.machine.recover(now);
         actor.perform(effects)?;
-        actor.shown = Shown::of(&actor.machine.status(now.at), actor.machine.runtime());
+        actor.shown = Shown::of(
+            &actor.machine.status(now.at),
+            actor.machine.deadline(),
+            actor.machine.runtime(),
+        );
 
         Ok((actor, mailbox))
     }
 
     fn around(machine: Machine, log: Log, workers: W) -> (Self, Receiver<Mail>) {
         let (inbox, mailbox) = mailbox();
-        let shown = Shown::of(&None, machine.runtime());
+        let shown = Shown::of(&None, machine.deadline(), machine.runtime());
 
         let actor = Self {
             machine,
@@ -625,6 +634,9 @@ impl<W: Workers> Actor<W> {
 
         match mail {
             Mail::Input(input) => {
+                if matches!(input, Input::Network { .. }) {
+                    self.workers.clear_http_pool();
+                }
                 // What nobody keyed has nobody to hear of it.
                 let _ = self.take(input, &[], now);
             }
@@ -1068,7 +1080,7 @@ impl<W: Workers> Actor<W> {
     fn show_status(&mut self, now: Now) -> Option<At> {
         let status = self.machine.status(now.at);
         let runtime = self.machine.runtime();
-        let shown = Shown::of(&status, runtime.clone());
+        let shown = Shown::of(&status, self.machine.deadline(), runtime.clone());
 
         if shown != self.shown {
             self.shown = shown;
