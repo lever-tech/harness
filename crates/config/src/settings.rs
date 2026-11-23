@@ -50,7 +50,7 @@ pub const MODEL_ID_LIMIT: usize = 256;
 /// Longest encoded `extra_body` allowed, in bytes.
 pub const EXTRA_BODY_LIMIT: usize = 4096;
 /// The selected profile, including its resolved model, provider and host paths.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct Profile {
     pub endpoint: String,
     pub id: String,
@@ -260,7 +260,7 @@ impl Config {
         path: &Path,
         tree: &Tree,
         profile: Option<&str>,
-        prompts: impl Fn(&Profile) -> Result<Prompts>,
+        prompts: impl FnMut(&Profile) -> Result<Prompts>,
     ) -> Result<Self> {
         crate::read::parse(path, tree, profile, prompts)
     }

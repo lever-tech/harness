@@ -78,6 +78,14 @@ pub trait Workers {
         Err(Error::new("ProfileUnchangeable"))
     }
 
+    /// Reloads the session's current profile if any loaded configuration file
+    /// changed on disk and the session's effective configuration actually
+    /// changed. Returns `Ok(None)` when nothing changed or the session is a
+    /// child session.
+    fn refresh(&mut self, _state: &State) -> Result<Option<Remade>> {
+        Ok(None)
+    }
+
     /// The profile's shell `name`, resolved for the session: `words` say
     /// where it runs from now on, in the directory its commands run in
     /// `current_cwd`, and `previous_cwd` is the directory it ran in before.
@@ -744,6 +752,8 @@ impl<W: Workers> Actor<W> {
     /// Takes one input, with the files it is sent with, and says what
     /// came of it.
     fn take(&mut self, mut input: Input, load: &[String], now: Now) -> Taken {
+        self.refresh(&input, now)?;
+
         self.opening = self.log.is_draft();
 
         let effects = match self.along(&mut input, load) {
@@ -767,6 +777,74 @@ impl<W: Workers> Actor<W> {
         let came = self.perform(effects);
         self.opening = false;
 
+        self.finish(came)
+    }
+
+    /// Before an idle session starts a new turn, reloads its profile if any
+    /// configuration file changed on disk and the effective configuration
+    /// changed. Invalid edited configuration refuses the turn cleanly without
+    /// faulting the actor.
+    fn refresh(&mut self, input: &Input, now: Now) -> Taken {
+        if !self.machine.will_start(input) {
+            return Ok(());
+        }
+
+        let Some((client, key)) = input.sender() else {
+            return Ok(());
+        };
+        let client = client.to_owned();
+
+        let remade = match self.workers.refresh(self.machine.state()) {
+            Ok(Some(remade)) => remade,
+            Ok(None) => return Ok(()),
+            Err(error) => {
+                self.workers.adopt(false);
+
+                let came = self.perform(vec![Effect::Refused { client, key, error }]);
+                return self.finish(came);
+            }
+        };
+
+        let state = self.machine.state();
+        let effort = state
+            .settings()
+            .and_then(|settings| settings.effort)
+            .is_some_and(|effort| Some(effort) != remade.frame.effort)
+            .then_some(remade.frame.effort);
+        let shells = (state.shells() != remade.shells).then_some(remade.shells);
+        let change = SettingsChange {
+            profile: Some(remade.config.grant.own().profile.clone()),
+            effort,
+            frame: Some(remade.frame),
+            config: Some(remade.config),
+            shells,
+            ..SettingsChange::default()
+        };
+
+        let before = self.cwds();
+        let effects = self.machine.handle(
+            Input::Settings {
+                client,
+                key,
+                change: Box::new(change),
+            },
+            now,
+        );
+
+        let rejected =
+            |effect: &Effect| matches!(effect, Effect::Refused { .. } | Effect::Fault(_));
+        let taken = !effects.iter().any(rejected);
+        self.workers.adopt(taken);
+
+        if taken {
+            self.remember(before);
+        }
+
+        let came = self.perform(effects);
+        self.finish(came)
+    }
+
+    fn finish(&mut self, came: Result<Option<String>>) -> Taken {
         match came {
             Ok(None) => Ok(()),
             Ok(Some(refusal)) => Err(refusal),

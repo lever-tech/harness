@@ -187,7 +187,7 @@ mod tests {
         let config = Config::load(&config_path, None).unwrap();
         let clock = Clock::test(None);
         Settings {
-            servers: Servers::configured(clock.clone(), &config),
+            servers: std::sync::Arc::new(Servers::configured(clock.clone(), &config)),
             config,
             clock,
             directory: path.into(),
