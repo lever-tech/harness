@@ -80,7 +80,7 @@ impl App {
         if self.view.question().is_some() {
             let mut waiting = vec!["approval deferred".into()];
 
-            if let Some(key) = chord(Action::Review, Focus::Question) {
+            if let Some(key) = chord(Action::Review, self.focus()) {
                 waiting.push(format!("{key} review"));
             }
 

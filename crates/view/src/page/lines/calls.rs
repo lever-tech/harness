@@ -376,3 +376,84 @@ pub(super) fn body(called: &Called, width: usize) -> Vec<Line> {
 pub(super) fn detail(called: &Called) -> String {
     pieces(called).join("\n")
 }
+
+/// The whole request formatted for approval review: real shell newlines,
+/// pretty JSON for MCP arguments, the full prompt for an agent send, and raw
+/// arguments as a fallback when parsing fails.
+pub(super) fn review(called: &Called) -> String {
+    let call = called.call();
+
+    match call.tool(true) {
+        Ok(Tool::Shell(args)) => {
+            let (what, asks) = shell(&args);
+
+            if asks.is_empty() {
+                what
+            } else if what.contains('\n') {
+                format!("{what}\n{}", asks.trim())
+            } else {
+                what + &asks
+            }
+        }
+
+        Ok(Tool::Mcp(args)) => {
+            let mut head = args.server;
+
+            if let Some(tool) = args.tool {
+                head = head + " " + &tool;
+            }
+            if let Some(load) = args.load {
+                head += &format!(" < {load:?}");
+            }
+            head += &output(args.store.as_deref(), false, args.timeout);
+
+            match args.arguments {
+                Some(arguments) => {
+                    let value = serde_json::Value::Object(arguments);
+                    let pretty =
+                        serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
+
+                    format!("{head}\n{pretty}")
+                }
+                None => head,
+            }
+        }
+
+        Ok(Tool::Agent(args)) => match args.action {
+            AgentAction::Send {
+                name,
+                profile,
+                prompt,
+                load,
+            } => {
+                let mut head = match profile {
+                    Some(profile) => format!("{name} ({profile})"),
+                    None => name,
+                };
+
+                if let Some(load) = load {
+                    head += &format!(" < {load:?}");
+                }
+                head += &output(args.store.as_deref(), false, None);
+
+                format!("{head}\n{prompt}")
+            }
+            AgentAction::Wait { names, timeout } => {
+                let what = conversation::agent_text(&AgentAction::Wait { names, timeout });
+                let asks = output(args.store.as_deref(), false, timeout);
+
+                what + &asks
+            }
+            action @ AgentAction::Stop { .. } => {
+                let (what, asks) = agent(&AgentArguments {
+                    action,
+                    store: args.store,
+                });
+
+                what + &asks
+            }
+        },
+
+        Err(_) => call.function.arguments.clone(),
+    }
+}

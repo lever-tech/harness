@@ -2,13 +2,14 @@
 use super::{
     App, Intent, REPEAT, along,
     menus::{self, StageKind},
-    view::Sent,
+    review::Review,
+    view::{Fetch, Sent},
 };
 use crate::{
     command::{Action, Command, Focus, Scroll, Way, Zooming},
     keys::Press,
     outline::{Glyph, Part, Step},
-    page,
+    page::{self, lines::live::Live},
 };
 use lh_core::policy::Approval;
 use lh_front::keys::{Code, Key};
@@ -36,6 +37,7 @@ impl App {
                 Focus::Composer
                     if key == Key::new(Code::Char('/')) && self.view.composer.is_empty() =>
                 {
+                    self.view.fetch = Fetch::None;
                     self.menus.push(self.palette());
                 }
                 // And a file to send along as `@name`, where a word begins.
@@ -63,6 +65,7 @@ impl App {
 
         // What a command needs first, the menu asks for.
         if let Some(stage) = self.argument(command) {
+            self.view.fetch = Fetch::None;
             self.menus.push(stage);
 
             // The owner knows which profiles there are. Until it has said, and
@@ -106,14 +109,24 @@ impl App {
         }));
     }
 
-    /// Scrolls history without changing focus, asking for an earlier page at the top.
+    /// Scrolls history without changing focus, prefetching an earlier page
+    /// within one screen of the top.
     pub(super) fn scroll(&mut self, lines: usize, way: Way) {
         let lines = isize::try_from(lines).unwrap_or(isize::MAX);
         match way {
-            Way::On => self.view.outline.scroll(lines),
+            Way::On => {
+                self.view.fetch = Fetch::None;
+                self.view.outline.scroll(lines);
+            }
             Way::Back => {
-                self.view.further |= self.view.outline.top() == 0;
                 self.view.outline.scroll(-lines);
+                self.view.fetch = if self.view.outline.top() <= self.view.rows
+                    && self.view.mirror.history().first() > 0
+                {
+                    Fetch::Page
+                } else {
+                    Fetch::None
+                };
             }
         }
     }
@@ -148,10 +161,19 @@ impl App {
 
             Action::Quit => intents.push(Intent::Quit),
 
-            Action::Focus(focus) => self.view.base = focus,
+            Action::Focus(focus) => {
+                self.view.fetch = Fetch::None;
+                self.view.base = focus;
+            }
 
-            Action::Palette => self.menus.push(self.palette()),
-            Action::Help => self.menus.push(self.help()),
+            Action::Palette => {
+                self.view.fetch = Fetch::None;
+                self.menus.push(self.palette());
+            }
+            Action::Help => {
+                self.view.fetch = Fetch::None;
+                self.menus.push(self.help());
+            }
 
             Action::Move(way) => {
                 if let Some(stage) = self.menus.last_mut() {
@@ -190,14 +212,18 @@ impl App {
             }
 
             Action::Step(step) => {
-                // Stepping back at the top asks for what is before it.
-                self.view.further |=
-                    matches!(step, Step::Up | Step::First) && self.view.outline.top() == 0;
-
                 self.view.outline.step(step);
-                if step == Step::Last {
-                    self.view.outline.follow();
-                }
+                let more = self.view.mirror.history().first() > 0;
+
+                self.view.fetch = match step {
+                    Step::First if more => Fetch::First,
+                    Step::Up if more && self.view.outline.top() <= self.view.rows => Fetch::Page,
+                    Step::Last => {
+                        self.view.outline.follow();
+                        Fetch::None
+                    }
+                    _ => Fetch::None,
+                };
             }
 
             Action::Scroll(Scroll::Page(way)) if !self.menus.is_empty() => {
@@ -206,10 +232,27 @@ impl App {
                 }
             }
 
-            // A request read whole is what a page scrolls, while it is read.
-            Action::Scroll(Scroll::Page(way)) if self.review.is_some() => {
-                self.page_review(way);
+            // A request read whole is what scrolling moves, while it is read.
+            Action::Scroll(scroll) if self.review.is_some() && self.menus.is_empty() => {
+                let rows = self.review.as_ref().map_or(1, Review::rows);
+                let (lines, way) = match scroll {
+                    Scroll::Line(way) => (1, way),
+                    Scroll::Half(way) => ((rows / 2).max(1), way),
+                    Scroll::Page(way) => (rows, way),
+                };
+                let delta = isize::try_from(lines).unwrap_or(isize::MAX);
+                let signed = match way {
+                    Way::On => delta,
+                    Way::Back => -delta,
+                };
+
+                self.scroll_review(signed);
             }
+
+            // Without an open review, only PageUp/PageDown scroll history
+            // behind a question; line and half-page keys belong to review.
+            Action::Scroll(Scroll::Line(_) | Scroll::Half(_))
+                if self.focus() == Focus::Question || !self.menus.is_empty() => {}
 
             // The draft's own line scroll moves what it shows, leaving the
             // caret where it is; the history's line scroll is below.
@@ -231,7 +274,13 @@ impl App {
             Action::Copy => self.copy(intents),
 
             Action::Read => {
-                if let Some(text) = self.selected() {
+                let text = if self.review.is_some() || self.focus() == Focus::Question {
+                    Live::review_text(&self.view.mirror)
+                } else {
+                    self.selected()
+                };
+
+                if let Some(text) = text {
                     intents.push(Intent::Read(text));
                 }
             }
@@ -241,9 +290,13 @@ impl App {
                 self.menus.push(stage);
             }
 
-            Action::Again(way) => self.again(way),
+            Action::Again(way) => {
+                self.view.fetch = Fetch::None;
+                self.again(way);
+            }
 
             Action::Toggle => {
+                self.view.fetch = Fetch::None;
                 self.fold(None);
             }
 
@@ -252,10 +305,12 @@ impl App {
             // menu has no open of its own: the row is its choice.
             Action::Open => {
                 if self.menus.is_empty() {
+                    self.view.fetch = Fetch::None;
                     self.fold(Some(Glyph::Closed));
                 }
             }
             Action::Close => {
+                self.view.fetch = Fetch::None;
                 if !self.fold(Some(Glyph::Open)) {
                     self.view.outline.step(Step::Out);
                     self.lay();
@@ -277,7 +332,10 @@ impl App {
             Action::Warm => self.warm(intents),
             Action::Withdraw => self.withdraw(intents),
 
-            Action::Sessions => self.menus.push(self.sessions()),
+            Action::Sessions => {
+                self.view.fetch = Fetch::None;
+                self.menus.push(self.sessions());
+            }
             Action::Fork => self.fork(intents),
             Action::Before => self.before(),
             Action::Archive { listed } => self.archive(listed, intents),
@@ -391,8 +449,20 @@ impl App {
     }
 
     /// Goes to the prompt after the selected block, or the one before
-    /// it, asking for an earlier page when there is none before.
+    /// it, asking for earlier pages until one arrives when there is none before.
     fn prompt(&mut self, way: Way) {
+        if self.prompt_in(way) {
+            self.view.fetch = Fetch::None;
+        } else if way == Way::Back && self.view.mirror.history().first() > 0 {
+            self.view.fetch = Fetch::PrevPrompt;
+        } else {
+            self.view.fetch = Fetch::None;
+        }
+    }
+
+    /// Moves to the next or previous prompt in the loaded history. Returns
+    /// whether one was found.
+    pub(super) fn prompt_in(&mut self, way: Way) -> bool {
         let outline = &self.view.outline;
         let heads = outline
             .rows()
@@ -422,8 +492,9 @@ impl App {
 
         if let Some(key) = to {
             self.view.outline.go(*key);
-        } else if way == Way::Back {
-            self.view.further = true;
+            true
+        } else {
+            false
         }
     }
 
