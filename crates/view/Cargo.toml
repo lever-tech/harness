@@ -15,8 +15,6 @@ doctest = false
 lh-core = { path = "../core" }
 lh-session = { path = "../session" }
 lh-front = { path = "../front" }
-
-[dev-dependencies]
 serde_json = { workspace = true }
 
 [lints]

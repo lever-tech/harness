@@ -57,11 +57,11 @@ impl App {
             view.composer.recalls(self.written.iter().cloned());
             view
         });
-        let last = std::mem::replace(&mut self.view, next);
+        let mut last = std::mem::replace(&mut self.view, next);
+        last.fetch = super::view::Fetch::None;
 
         // A session that was put away is not one to come back to.
         if !std::mem::take(&mut self.orphan) {
-            let mut last = last;
             self.leavings += 1;
             last.left = self.leavings;
 

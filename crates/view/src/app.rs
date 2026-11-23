@@ -18,11 +18,11 @@ mod start;
 mod view;
 
 use crate::{
-    command::{Action, COMMANDS, Focus},
+    command::{Action, COMMANDS, Focus, Way},
     composer_paint,
     dwell::Dwell,
     keys::{Fault, Keymap, Pending},
-    outline::{Glyph, Shape},
+    outline::{Glyph, Shape, Step},
     page::{
         Zoom,
         lines::{
@@ -188,6 +188,8 @@ pub struct App {
     editor_top: usize,
     /// The rows above history on the last screen.
     top_rows: usize,
+    /// The rows of an open review on the last screen.
+    review_rows: usize,
     /// The left badge's visible display columns on the last screen.
     badge: usize,
     /// The end of a turn in sight, and for how long it has been: what
@@ -248,6 +250,7 @@ impl App {
             notify: true,
             editor_top: 0,
             top_rows: 0,
+            review_rows: 0,
             badge: 0,
             seen_dwell: Dwell::default(),
             notice: None,
@@ -323,6 +326,7 @@ impl App {
                     (Focus::Question, _) => {}
                     (_, Some(stage)) => stage.menu.paste(&text),
                     _ => {
+                        self.view.fetch = view::Fetch::None;
                         self.view.base = Focus::Composer;
 
                         if self.view.composer.paste(&text).is_err() {
@@ -477,6 +481,7 @@ impl App {
             .as_mut()
             .map(|review| review.region(&self.view.mirror, width, most));
         let read = reading.as_ref().map_or(0, |lines| lines.len());
+        self.review_rows = read;
 
         let mut lines = live::fit(facts, width, most.saturating_sub(read), height / 3);
         if let Some(reading) = reading {
@@ -705,11 +710,13 @@ impl App {
                 records,
             } => {
                 let shown = session == self.view.session;
+                let arrived = self
+                    .views()
+                    .find(|view| view.session == session)
+                    .is_some_and(|view| view.page(tag, from, records));
 
-                if let Some(view) = self.views().find(|view| view.session == session) {
-                    view.page(tag, from, records);
-                }
-                if shown {
+                if arrived && shown {
+                    self.paged();
                     self.searched();
                 }
             }
@@ -816,6 +823,32 @@ impl App {
             }
 
             _ => {}
+        }
+    }
+
+    /// Continues a multi-page jump (`g g` or `[ [`) after an earlier page arrives.
+    fn paged(&mut self) {
+        let first = self.view.mirror.history().first();
+
+        match self.view.fetch {
+            view::Fetch::None | view::Fetch::Page => {}
+
+            view::Fetch::First => {
+                self.lay();
+                self.view.outline.step(Step::First);
+
+                if first == 0 {
+                    self.view.fetch = view::Fetch::None;
+                }
+            }
+
+            view::Fetch::PrevPrompt => {
+                self.lay();
+
+                if self.prompt_in(Way::Back) || first == 0 {
+                    self.view.fetch = view::Fetch::None;
+                }
+            }
         }
     }
 

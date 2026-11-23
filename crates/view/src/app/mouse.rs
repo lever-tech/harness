@@ -1,5 +1,5 @@
 //! Pointer presses use the history height and draft border of the last screen.
-use super::{App, Intent};
+use super::{App, Intent, view::Fetch};
 use crate::{
     command::{Action, Focus, Way},
     menu::Hit as MenuHit,
@@ -43,10 +43,20 @@ impl App {
             return;
         }
 
-        // The wheel goes three rows, without changing focus: over a draft
-        // that shows only a part of itself in the draft, anywhere else in
-        // the history.
+        // The wheel goes three rows, without changing focus: over an open
+        // review in the review, over a draft that shows only a part of itself
+        // in the draft, anywhere else in the history.
         if let Some(way) = way {
+            if self.review.is_some() && row < self.review_rows {
+                let delta = match way {
+                    Way::On => 3,
+                    Way::Back => -3,
+                };
+
+                self.scroll_review(delta);
+                return;
+            }
+
             let over = row >= self.editor_top && self.focus() != Focus::Question;
 
             if !over || !self.view.composer.wheel(way == Way::On, 3) {
@@ -61,17 +71,20 @@ impl App {
         if let Some(row) = history {
             match self.view.outline.hit(column, row) {
                 Some(Hit::Fold(key)) => {
+                    self.view.fetch = Fetch::None;
                     self.view.outline.go(key);
                     self.view.base = Focus::History;
                     self.fold(None);
                 }
                 Some(Hit::Block { key, .. }) => {
+                    self.view.fetch = Fetch::None;
                     self.view.outline.go(key);
                     self.view.base = Focus::History;
                 }
                 None => {}
             }
         } else if row >= self.editor_top {
+            self.view.fetch = Fetch::None;
             self.view.base = Focus::Composer;
             self.view.composer.click(row - self.editor_top, column);
         } else if row + 1 == self.editor_top && column < self.badge {
