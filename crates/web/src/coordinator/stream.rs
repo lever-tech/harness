@@ -13,7 +13,7 @@ use lh_session::{
     protocol::{Down, Event},
     record::{Record, Seq},
 };
-use lh_view::{page, withdrawn_own};
+use lh_view::{page, roster::label, withdrawn_own};
 use std::{collections::BTreeSet, sync::Arc};
 
 impl Coordinator {
@@ -83,8 +83,10 @@ impl Coordinator {
 
         // Recover queued prompts of this client withdrawn by the owner or
         // another client before `apply_event` removes them from `glance.queue`.
+        let mut withdrawn = None;
         let mut withdrawn_notice = None;
-        if let Event::Record { record, .. } = &event
+        if let Event::Record { seq, record } = &event
+            && *seq == hot.tracked.mirror().history().next()
             && let Record::Withdrawn { inputs } = &**record
             && let Some(client) = client
             && let Some(text) = withdrawn_own(
@@ -95,14 +97,14 @@ impl Coordinator {
             )
         {
             let manual = hot.tracked.mirror().status.is_some();
-            self.withdrawn = Some(Withdrawn {
+            withdrawn = Some(Withdrawn {
                 session: session.clone(),
                 text,
             });
             withdrawn_notice = Some(if manual {
-                "withdrawn: back in the draft".into()
+                "withdrawn: back in the draft"
             } else {
-                "not sent, the turn did not end well: back in the draft".into()
+                "not sent, the turn did not end well: back in the draft"
             });
         }
 
@@ -125,8 +127,15 @@ impl Coordinator {
             }
         }
 
+        if let Some(withdrawn) = withdrawn {
+            self.withdrawn = Some(withdrawn);
+        }
         if let Some(notice) = withdrawn_notice {
-            self.notice = Some(notice);
+            self.notice = Some(if is_selected {
+                notice.into()
+            } else {
+                format!("{}: {notice}", label(&self.briefs, &session))
+            });
         }
 
         self.enforce_pool_budget();

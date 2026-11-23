@@ -838,7 +838,7 @@ fn a_parent_hears_that_its_message_was_not_taken() {
     let input = Input::Prompt {
         own: None,
         attended: false,
-        client: lh_daemon::registry::PARENT.into(),
+        client: lh_session::protocol::PARENT_CLIENT.into(),
         key: 7,
         text,
         files: Vec::new(),

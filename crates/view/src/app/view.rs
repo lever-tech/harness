@@ -112,10 +112,17 @@ impl View {
             }
         }
 
+        let in_order_record = matches!(
+            &event,
+            Event::Record { seq, .. }
+                if self.tracked.has_head() && *seq == self.mirror().history().next()
+        );
+
         // The session went back: the prompt that stood there is the
         // person's to send again, unless they have begun another.
-        let rewound = matches!(&event, Event::Record { record, .. }
-            if matches!(**record, Record::Rewind { .. }));
+        let rewound = in_order_record
+            && matches!(&event, Event::Record { record, .. }
+                if matches!(**record, Record::Rewind { .. }));
         if rewound && let Some((_, draft)) = self.rewinding.take() {
             self.restore(draft);
         }
@@ -123,7 +130,7 @@ impl View {
         // Prompts that waited were given back: this client's, or any this
         // client asked to withdraw, are the person's to send again.
         let told = match &event {
-            Event::Record { record, .. } => match &**record {
+            Event::Record { record, .. } if in_order_record => match &**record {
                 Record::Withdrawn { inputs } => {
                     let mut asked = BTreeSet::new();
                     for id in inputs {
@@ -167,12 +174,15 @@ impl View {
         let live_reply = !self.mirror().stream.is_empty();
         let recorded = page::recorded(self.mirror(), &event);
 
-        if matches!(
-            self.tracked.apply_event(event, Some(client), now_ms, None),
-            EventOutcome::Gap
-        ) && live_reply
-        {
-            self.finish_reply(&[]);
+        match self.tracked.apply_event(event, Some(client), now_ms, None) {
+            EventOutcome::Ignored => return None,
+            EventOutcome::Gap => {
+                if live_reply {
+                    self.finish_reply(&[]);
+                }
+                return None;
+            }
+            EventOutcome::Applied { .. } => {}
         }
 
         let queue = &self.tracked.mirror().glance.queue;
@@ -369,4 +379,102 @@ fn turned(was: &Off, now: &Off) -> Option<String> {
     let (tool, name) = was.difference(&now).next()?;
 
     Some(format!("{tool}: {name} is on again"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::View;
+    use lh_core::record::InputOrigin;
+    use lh_session::{
+        protocol::{Event, Glance, Runtime},
+        record::{Accepted, Record},
+    };
+    use std::sync::Arc;
+
+    const CLIENT: &str = "0123456789abcdef";
+
+    fn head(next: u64) -> Event {
+        Event::Head {
+            next,
+            glance: Box::new(Glance::default()),
+            status: None,
+            runtime: Runtime::default(),
+            catchup: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn ignored_and_gap_records_do_not_mutate_rewinding_withdrawing_or_draft() {
+        let mut view = View::new("s1".into());
+        view.rewinding = Some((1, "keep rewind draft".into()));
+        view.withdrawing.insert(7);
+
+        // Before Head: Event::Record is Ignored and must not touch rewinding/withdrawing/draft.
+        assert_eq!(
+            view.event(
+                Event::Record {
+                    seq: 0,
+                    record: Arc::new(Record::Rewind { to: 0 }),
+                },
+                CLIENT,
+                0,
+            ),
+            None
+        );
+        assert!(view.rewinding.is_some());
+        assert!(view.composer.is_empty());
+
+        // Receive Head at seq=1 with a queued prompt.
+        let mut glance = Glance::default();
+        glance.queue.push(Accepted {
+            id: 7,
+            client: CLIENT.into(),
+            key: 1,
+            text: "queued".into(),
+            own: None,
+            files: Vec::new(),
+            at_ms: 0,
+            origin: InputOrigin::View,
+        });
+        view.event(
+            Event::Head {
+                next: 1,
+                glance: Box::new(glance),
+                status: None,
+                runtime: Runtime::default(),
+                catchup: Vec::new(),
+            },
+            CLIENT,
+            10,
+        );
+
+        // Out-of-order Record::Withdrawn (Gap) must not remove from withdrawing or restore draft.
+        assert_eq!(
+            view.event(
+                Event::Record {
+                    seq: 99,
+                    record: Arc::new(Record::Withdrawn { inputs: vec![7] }),
+                },
+                CLIENT,
+                20,
+            ),
+            None
+        );
+        assert!(view.withdrawing.contains(&7));
+        assert!(view.rewinding.is_some());
+        assert!(view.composer.is_empty());
+
+        // Re-subscribe cleanly and verify in-order Rewind still works.
+        view.event(head(1), CLIENT, 30);
+        view.event(
+            Event::Record {
+                seq: 1,
+                record: Arc::new(Record::Rewind { to: 0 }),
+            },
+            CLIENT,
+            40,
+        );
+        assert!(view.rewinding.is_none());
+        assert_eq!(view.composer.text(), "keep rewind draft");
+    }
 }

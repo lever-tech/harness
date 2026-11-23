@@ -74,8 +74,6 @@ pub struct State {
     /// The call waiting for the person, with everything it would run, or
     /// nothing where the call is not on screen whole.
     pub question: Option<QuestionOut>,
-    /// The owner waits for approval, even if this exchange cannot show the full request.
-    pub approval_waiting: bool,
     /// There are records before the window shown.
     pub older: bool,
     /// Load Earlier can make another request within this window's limits.

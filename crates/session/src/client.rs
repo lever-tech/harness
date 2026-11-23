@@ -494,6 +494,7 @@ impl TrackedMirror {
                     }
                 } else {
                     self.window_bytes.clear();
+                    self.trimmed = false;
                 }
 
                 self.subscribing = false;
@@ -1064,5 +1065,150 @@ mod tests {
             })
         );
         assert_eq!(tm.seen(), Some(4));
+    }
+
+    #[test]
+    fn non_joining_head_resets_trimmed_and_window_bytes() {
+        let limits = WindowLimits {
+            page: 4,
+            max_records: Some(10),
+            max_bytes: 100,
+            max_pages: Some(4),
+        };
+        let mut tm = TrackedMirror::new("s1".into(), limits);
+        tm.apply_event(head(0), Some(CLIENT), 0, Some(0));
+        tm.apply_event(
+            Event::Record {
+                seq: 0,
+                record: message_record("r0"),
+            },
+            Some(CLIENT),
+            1,
+            Some(60),
+        );
+        assert!(tm.trim_to_bytes(0));
+        assert!(tm.trimmed());
+        assert_eq!(tm.window_bytes(), 0);
+
+        // A non-joining Head (e.g. after reconnect with gap) replaces the window
+        // and must clear trimmed so the new whole window is not marked partial.
+        tm.lose();
+        assert_eq!(
+            tm.apply_event(head(5), Some(CLIENT), 10, Some(0)),
+            EventOutcome::Applied {
+                joined: Some(false)
+            }
+        );
+        assert!(!tm.trimmed());
+        assert_eq!(tm.window_bytes(), 0);
+    }
+
+    #[test]
+    fn pending_reconciles_across_non_joining_head_via_page_replay_and_queue() {
+        // Case A: non-joining Head advances past pending.at -> needs_reconcile()
+        // drives backward read, and Record::Input in the page settles pending.
+        let mut tm = TrackedMirror::new("s1".into(), WindowLimits::default());
+        tm.apply_event(head(1), Some(CLIENT), 0, Some(0));
+        tm.send_prompt(10, 1, "hello".into(), Vec::new(), 1);
+        tm.lose();
+
+        tm.apply_event(head(3), Some(CLIENT), 10, Some(0));
+        assert!(tm.pending().unwrap().uncertain);
+        assert!(tm.needs_reconcile());
+        let mut tag = 20;
+        assert_eq!(
+            tm.replay_pending(&mut tag, 2),
+            None,
+            "must reconcile before replay"
+        );
+
+        let WantStep::Send(Up::Read {
+            tag: read_tag,
+            before,
+            limit,
+            ..
+        }) = tm.next_request(&mut tag, false)
+        else {
+            panic!("expected reconciliation read");
+        };
+        assert_eq!((before, limit), (3, 3));
+
+        assert_eq!(
+            tm.apply_page(
+                read_tag,
+                0,
+                vec![
+                    message_record("r0"),
+                    input_record(CLIENT, 1, "hello"),
+                    message_record("r2"),
+                ],
+                Some(CLIENT),
+                Some(120),
+            ),
+            PageOutcome::Applied { advanced: true }
+        );
+        assert!(
+            tm.pending().is_none(),
+            "Record::Input in page settled pending"
+        );
+
+        // Case B: reconciliation page reaches pending.at without finding Input ->
+        // replay_pending replays once for generation 2.
+        let mut tm = TrackedMirror::new("s1".into(), WindowLimits::default());
+        tm.apply_event(head(1), Some(CLIENT), 0, Some(0));
+        tm.send_prompt(10, 2, "missing".into(), Vec::new(), 1);
+        tm.lose();
+
+        tm.apply_event(head(2), Some(CLIENT), 10, Some(0));
+        assert!(tm.needs_reconcile());
+        let mut tag = 30;
+        let WantStep::Send(Up::Read { tag: read_tag, .. }) = tm.next_request(&mut tag, false)
+        else {
+            panic!("expected read");
+        };
+        tm.apply_page(
+            read_tag,
+            0,
+            vec![message_record("r0"), message_record("r1")],
+            Some(CLIENT),
+            Some(80),
+        );
+        assert!(!tm.needs_reconcile());
+        let replayed = tm.replay_pending(&mut tag, 2);
+        assert!(matches!(replayed, Some(Up::Prompt { key: 2, .. })));
+
+        // Case C: Head's glance.queue already contains the pending prompt -> settled.
+        let mut tm = TrackedMirror::new("s1".into(), WindowLimits::default());
+        tm.apply_event(head(1), Some(CLIENT), 0, Some(0));
+        tm.send_prompt(10, 3, "queued".into(), Vec::new(), 1);
+        tm.lose();
+
+        let mut glance = Glance::default();
+        glance.queue.push(Accepted {
+            id: 3,
+            client: CLIENT.into(),
+            key: 3,
+            text: "queued".into(),
+            own: None,
+            files: Vec::new(),
+            at_ms: 10,
+            origin: InputOrigin::View,
+        });
+        tm.apply_event(
+            Event::Head {
+                next: 2,
+                glance: Box::new(glance),
+                status: None,
+                runtime: Runtime::default(),
+                catchup: Vec::new(),
+            },
+            Some(CLIENT),
+            20,
+            Some(0),
+        );
+        assert!(
+            tm.pending().is_none(),
+            "glance.queue on Head settled pending"
+        );
     }
 }

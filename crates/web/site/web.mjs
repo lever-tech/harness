@@ -294,7 +294,7 @@ function apply(answer, sent = null) {
   if (answer.submitted === true && sent !== null) settleSubmitted(sent);
   if (answer.refused) settleRefused(sent, answer.refused);
   if (answer.state.withdrawn) settleRefused(null, answer.state.withdrawn);
-  syncRetry(answer.state.retry ?? null);
+  syncRetry(answer.state.selected ?? null, answer.state.retry ?? null);
 
   if (Array.isArray(answer.up) && answer.up.length > 0) transport?.sendUp(answer.up);
 
@@ -404,6 +404,7 @@ function fail(error) {
   fatal = `The client adapter failed: ${error?.message ?? error}. Reload the page; a prompt already sent may have arrived.`;
 
   clearSight();
+  syncRetry(null, null);
   transport?.close();
   transport = null;
   schedule();
@@ -413,6 +414,7 @@ function stopFatal(said) {
   if (fatal !== '') return;
 
   fatal = `${said} Reload after updating one of them.`;
+  syncRetry(null, null);
   transport?.close();
   transport = null;
   schedule();
@@ -1532,8 +1534,8 @@ function scheduleSeen() {
   }, delay);
 }
 
-function syncRetry(retry) {
-  if (!retry || typeof retry.attempt !== 'number' || typeof retry.in_ms !== 'number') {
+function syncRetry(session, retry) {
+  if (!session || !retry || typeof retry.attempt !== 'number' || typeof retry.in_ms !== 'number') {
     retryAnchor = null;
     if (retryTimer !== 0) {
       clearTimeout(retryTimer);
@@ -1544,11 +1546,12 @@ function syncRetry(retry) {
 
   const unchanged =
     retryAnchor !== null &&
+    retryAnchor.session === session &&
     retryAnchor.attempt === retry.attempt &&
     retryAnchor.inMs === retry.in_ms;
 
   if (!unchanged) {
-    retryAnchor = { attempt: retry.attempt, inMs: retry.in_ms, atMs: performance.now() };
+    retryAnchor = { session, attempt: retry.attempt, inMs: retry.in_ms, atMs: performance.now() };
   }
   scheduleRetryTick();
 }
