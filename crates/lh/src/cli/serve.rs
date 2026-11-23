@@ -17,7 +17,7 @@ mod http;
 
 use super::{Invocation, launch, state_dir};
 use lh_core::error::{Error, Fact, Result};
-use lh_daemon::client::{self, Launch};
+use lh_daemon::client::Launch;
 use lh_host::file;
 use std::{
     collections::BTreeMap,
@@ -172,7 +172,7 @@ pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8
 
     // There is an owner, or one is started: one that cannot be says so
     // now.
-    drop(client::socket(&state, &launch)?);
+    drop(super::setup::socket(&state, &launch)?);
 
     let (listener, prefix, address) = listen(invocation.get("listen").unwrap_or(LISTEN), &state)?;
 
@@ -392,7 +392,7 @@ impl Served {
     /// The stream `name`: a connection to the owner, each of its lines an
     /// event, until either end is gone.
     fn stream(&self, name: &str, mut writer: Box<dyn Write + Send>) {
-        let owner = client::socket(&self.state, &self.launch).and_then(|owner| {
+        let owner = super::setup::socket(&self.state, &self.launch).and_then(|owner| {
             owner.set_read_timeout(Some(QUIET))?;
 
             let up = owner.try_clone()?;

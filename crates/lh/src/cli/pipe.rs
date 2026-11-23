@@ -5,9 +5,8 @@
 //! through the socket. Nothing that passes is read here, so whoever may run
 //! this is whoever may use the socket, and reaching the machine and being
 //! let in are the carrier's: `ssh`, or anything else that joins two ends.
-use super::{Invocation, launch, state_dir};
+use super::{Invocation, launch, setup, state_dir};
 use lh_core::error::Result;
-use lh_daemon::client;
 use std::{
     io::{self, Read, Write},
     net::Shutdown,
@@ -15,7 +14,7 @@ use std::{
 };
 
 pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
-    let mut down = client::socket(&state_dir(invocation)?, &launch(invocation)?)?;
+    let mut down = setup::socket(&state_dir(invocation)?, &launch(invocation)?)?;
     let mut up = down.try_clone()?;
 
     // What the client sends, until it leaves: then the owner is told.
