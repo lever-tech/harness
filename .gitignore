@@ -11,7 +11,5 @@
 /.harness-chatgpt/
 /plan/
 
-# local development notes
-/docs/
 /.opencode/
 __pycache__/
