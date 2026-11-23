@@ -50,6 +50,9 @@ pub(super) struct Backoff {
     pub(super) retries: Retries,
     pub(super) until: Moment,
     pub(super) retry_after: bool,
+    pub(super) network_fault: bool,
+    pub(super) offline_since: Option<Moment>,
+    pub(super) error: Option<Error>,
 }
 
 impl Machine {
@@ -160,6 +163,8 @@ impl Machine {
     }
 
     /// Sends a retry only when the shared backoff deadline has arrived.
+    /// If the deadline is an expired offline wait cap, fails cleanly without
+    /// firing a doomed connect attempt.
     pub(super) fn tick(&mut self, now: Now) -> Result<()> {
         let backoff = match std::mem::replace(&mut self.stage, Stage::Idle) {
             Stage::Backoff(backoff) if now.at >= backoff.until => backoff,
@@ -169,7 +174,86 @@ impl Machine {
             }
         };
 
+        if backoff.offline_since.is_some() {
+            let error = backoff.error.unwrap_or_else(|| Error::new("Offline"));
+            return self.backoff_failed(backoff.mode, error, now);
+        }
+
         self.request(backoff.mode, backoff.attempt, backoff.retries, now)
+    }
+
+    /// Updates connectivity state and adjusts any active network-fault backoff.
+    pub(super) fn network(&mut self, online: bool, now: Now) -> Result<()> {
+        self.online = online;
+
+        let Stage::Backoff(mut backoff) = std::mem::replace(&mut self.stage, Stage::Idle) else {
+            return Ok(());
+        };
+
+        // Never override provider faults, warm requests, or an explicit Retry-After.
+        if !backoff.network_fault
+            || backoff.retry_after
+            || matches!(backoff.mode, RequestMode::Warm)
+        {
+            self.stage = Stage::Backoff(backoff);
+            return Ok(());
+        }
+
+        if !online {
+            if backoff.offline_since.is_none() {
+                let remaining = backoff.retries.remaining_offline_ms(&self.config.retry);
+                if remaining == 0 {
+                    let error = backoff.error.unwrap_or_else(|| Error::new("Offline"));
+                    return self.backoff_failed(backoff.mode, error, now);
+                }
+
+                backoff.offline_since = Some(now.at);
+                backoff.until = now.at.after(remaining);
+                self.phase(now, Phase::Offline, None);
+            }
+
+            self.stage = Stage::Backoff(backoff);
+            return Ok(());
+        }
+
+        let was_offline = if let Some(since) = backoff.offline_since.take() {
+            backoff.retries.add_paused(now.at.since(since));
+            true
+        } else {
+            false
+        };
+
+        let delay = self.config.retry.reconnect_delay_ms(backoff.attempt);
+        let target = now.at.after(delay);
+
+        if !was_offline && target >= backoff.until {
+            self.stage = Stage::Backoff(backoff);
+            return Ok(());
+        }
+
+        if delay == 0 {
+            return self.request(backoff.mode, backoff.attempt, backoff.retries, now);
+        }
+
+        backoff.until = target;
+        if let Some(ledger) = &mut self.ledger {
+            let retry = Retry {
+                in_ms: delay,
+                attempt: backoff.attempt,
+            };
+            ledger.retrying(now.at, retry);
+        }
+
+        self.stage = Stage::Backoff(backoff);
+        Ok(())
+    }
+
+    fn backoff_failed(&mut self, mode: RequestMode, error: Error, now: Now) -> Result<()> {
+        match mode {
+            RequestMode::Reply => self.finish(Outcome::Failed, Some(error), now),
+            RequestMode::Summary(compacting) => self.compact_failed(compacting, error, now),
+            RequestMode::Warm => self.warmed(Some(error), now),
+        }
     }
 
     /// Records the exchange once, then routes it to its purpose or the shared
@@ -225,11 +309,25 @@ impl Machine {
         // A warm asks once: what did not reach the provider is no reason to
         // spend the prompt again.
         let warm = purpose == Purpose::Warm;
+        let is_network = matches!(&result, Err(error) if retry::network_fault(error));
+        let has_retry_after = retry_after_ms.is_some_and(|ms| ms > 0);
+        let mut offline_pause = false;
         let wait = match &result {
             Err(error)
                 if !cancelled && !warm && !overflow(error) && retry::transient(error, status) =>
             {
-                retries.next(&self.config.retry, now.at, retry_after_ms)
+                if !self.online && is_network && !has_retry_after {
+                    let remaining = retries.remaining_offline_ms(&self.config.retry);
+                    if remaining > 0 && retries.budget_remaining(&self.config.retry, now.at) {
+                        retries.mark_started(now.at);
+                        offline_pause = true;
+                        Some(remaining)
+                    } else {
+                        None
+                    }
+                } else {
+                    retries.next(&self.config.retry, now.at, retry_after_ms)
+                }
             }
             _ => None,
         };
@@ -301,7 +399,9 @@ impl Machine {
             Some(wait) => {
                 let attempt = requesting.attempt + 1;
 
-                if let Some(ledger) = &mut self.ledger {
+                if offline_pause {
+                    self.phase(now, Phase::Offline, None);
+                } else if let Some(ledger) = &mut self.ledger {
                     let retry = Retry {
                         in_ms: wait,
                         attempt,
@@ -314,7 +414,10 @@ impl Machine {
                     attempt,
                     retries,
                     until: now.at.after(wait),
-                    retry_after: retry_after_ms.is_some_and(|ms| ms > 0),
+                    retry_after: has_retry_after,
+                    network_fault: is_network,
+                    offline_since: offline_pause.then_some(now.at),
+                    error: Some(error),
                 });
 
                 Ok(())

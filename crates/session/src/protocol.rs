@@ -27,7 +27,7 @@ use std::{
 
 /// The version of what goes over a connection: `Up`, `Down` and all they
 /// hold. Owner and client must agree on it.
-pub const VERSION: u32 = 20;
+pub const VERSION: u32 = 21;
 
 /// The most bytes of an encoded record, and how many records a read may ask.
 pub const RECORD_LIMIT: usize = 16 * 1024 * 1024;

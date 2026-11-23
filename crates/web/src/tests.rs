@@ -1588,3 +1588,15 @@ fn web_blocks_include_attached_media_labels() {
         "{user_block}"
     );
 }
+
+#[test]
+fn offline_phase_renders_distinct_from_retrying() {
+    let mut page = Page::new();
+    reach_selected(&mut page);
+
+    let offline = page.down(&status(Phase::Offline));
+    assert_eq!(offline["state"]["phase"], "offline");
+
+    let retrying = page.down(&status(Phase::Retrying));
+    assert_eq!(retrying["state"]["phase"], "retrying");
+}

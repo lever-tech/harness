@@ -9,6 +9,10 @@ use lh_core::{error::Error, time::Moment};
 /// HTTP statuses, and tool calls that cannot be answered. Malformed data,
 /// authorization, and a reply the provider ended itself are final: the same
 /// request gets the same answer.
+/// Maximum deterministic jitter applied when waking a network-fault backoff
+/// on connectivity return or route change, so live sessions do not herd.
+pub const RECONNECT_JITTER_MS: u64 = 250;
+
 pub fn transient(error: &Error, status: u16) -> bool {
     match error.name() {
         "LookupFailed"
@@ -29,13 +33,29 @@ pub fn transient(error: &Error, status: u16) -> bool {
     }
 }
 
+/// Transient faults caused by network/transport reachability rather than the
+/// provider rejecting or failing the request.
+pub fn network_fault(error: &Error) -> bool {
+    matches!(
+        error.name(),
+        "LookupFailed"
+            | "ConnectFailed"
+            | "ConnectLimit"
+            | "TransportFailed"
+            | "RequestTimeout"
+            | "IncompleteStream"
+    )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Budget {
     /// From the first failure of a request to the last moment a retry may
-    /// start.
+    /// start, excluding time paused while offline.
     pub elapsed_ms: u64,
     pub base_ms: u64,
     pub ceiling_ms: u64,
+    /// Maximum cumulative time spent paused while offline before failing.
+    pub offline_ms: u64,
     /// Spreads the waits of sessions that failed together. Zero adds none,
     /// which keeps a test's times exact.
     pub seed: u64,
@@ -47,8 +67,21 @@ impl Default for Budget {
             elapsed_ms: 10 * 60 * 1000,
             base_ms: 500,
             ceiling_ms: 30 * 1000,
+            offline_ms: 30 * 60 * 1000,
             seed: 0,
         }
+    }
+}
+
+impl Budget {
+    /// Small deterministic delay for waking a network-fault backoff when
+    /// connectivity returns. Zero when `seed == 0`, keeping tests exact.
+    pub fn reconnect_delay_ms(&self, attempt: u32) -> u64 {
+        if self.seed == 0 {
+            return 0;
+        }
+
+        jitter(self.seed, attempt) % (RECONNECT_JITTER_MS + 1)
     }
 }
 
@@ -58,11 +91,37 @@ pub struct Retries {
     /// When the call first failed.
     since: Option<Moment>,
     count: u32,
+    /// Cumulative milliseconds paused while offline, excluded from `elapsed_ms`
+    /// and bounded by `Budget::offline_ms`.
+    paused_ms: u64,
 }
 
 impl Retries {
     pub fn count(&self) -> u32 {
         self.count
+    }
+
+    pub fn paused_ms(&self) -> u64 {
+        self.paused_ms
+    }
+
+    pub fn remaining_offline_ms(&self, budget: &Budget) -> u64 {
+        budget.offline_ms.saturating_sub(self.paused_ms)
+    }
+
+    pub fn add_paused(&mut self, ms: u64) {
+        self.paused_ms = self.paused_ms.saturating_add(ms);
+    }
+
+    pub fn mark_started(&mut self, now: Moment) {
+        self.since.get_or_insert(now);
+    }
+
+    pub fn budget_remaining(&self, budget: &Budget, now: Moment) -> bool {
+        match self.since {
+            None => true,
+            Some(since) => now.since(since).saturating_sub(self.paused_ms) <= budget.elapsed_ms,
+        }
     }
 
     /// How long to wait before the next attempt, or `None` when the budget
@@ -76,7 +135,7 @@ impl Retries {
         let spread = jitter(budget.seed, self.count) % (backoff / 4 + 1);
         let wait = (backoff + spread).max(asked_ms.unwrap_or(0));
 
-        let spent = now.since(since);
+        let spent = now.since(since).saturating_sub(self.paused_ms);
         if spent.saturating_add(wait) > budget.elapsed_ms {
             return None;
         }
@@ -112,7 +171,7 @@ mod tests {
             elapsed_ms: 10_000,
             base_ms: 500,
             ceiling_ms: 2_000,
-            seed: 0,
+            ..Budget::default()
         };
         let mut retries = Retries::default();
         let mut now = 0;
