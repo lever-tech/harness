@@ -745,15 +745,43 @@ impl App {
             Down::Done { tag } => {
                 if let Some((_, label)) = self.deleting.take_if(|asked| asked.0 == tag) {
                     self.tell(format!("{label} deleted: its files are gone"));
+                } else {
+                    let warmed = self
+                        .views()
+                        .find_map(|view| view.warmed(tag).then(|| view.session.clone()));
+
+                    if let Some(session) = warmed {
+                        if session == self.view.session {
+                            self.tell("cache warmed".into());
+                        } else {
+                            self.tell(format!("{}: cache warmed", self.label(&session)));
+                        }
+                    }
                 }
             }
 
             Down::Failed { tag, error } => {
+                let mut warmed = None;
                 for view in self.views() {
                     view.settle(tag);
+                    if view.warmed(tag) {
+                        warmed = Some(view.session.clone());
+                    }
                 }
                 self.deleting.take_if(|asked| asked.0 == tag);
-                self.tell(error);
+
+                let message = match warmed {
+                    Some(session) => {
+                        let why = view::worded(&error);
+                        if session == self.view.session {
+                            why
+                        } else {
+                            format!("{}: {why}", self.label(&session))
+                        }
+                    }
+                    None => error,
+                };
+                self.tell(message);
             }
 
             Down::Briefs { briefs } => {

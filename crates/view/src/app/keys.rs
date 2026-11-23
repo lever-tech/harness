@@ -274,6 +274,9 @@ impl App {
                 self.keyed(|session, key| Up::Continue { session, key }, intents);
             }
 
+            Action::Warm => self.warm(intents),
+            Action::Withdraw => self.withdraw(intents),
+
             Action::Sessions => self.menus.push(self.sessions()),
             Action::Fork => self.fork(intents),
             Action::Before => self.before(),
@@ -338,6 +341,53 @@ impl App {
                 session: self.view.session.clone(),
             }));
         }
+    }
+
+    /// Asks the owner to send the session's prefix so the provider keeps it cached.
+    fn warm(&mut self, intents: &mut Vec<Intent>) {
+        if self.lost.is_some() {
+            self.tell("not warmed: there is no connection to lh yet".into());
+            return;
+        }
+        if self.view.warming.is_some() {
+            self.tell("already warming".into());
+            return;
+        }
+
+        self.tag += 1;
+        self.view.warming = Some(self.tag);
+        intents.push(Intent::Send(Up::Warm {
+            tag: self.tag,
+            session: self.view.session.clone(),
+        }));
+    }
+
+    /// Takes back the queued prompt under the history cursor, or the latest
+    /// queued prompt if none is selected.
+    fn withdraw(&mut self, intents: &mut Vec<Intent>) {
+        if self.lost.is_some() {
+            self.tell("not withdrawn: there is no connection to lh yet".into());
+            return;
+        }
+
+        let queue = &self.view.mirror.glance.queue;
+        let selected = (self.view.base == Focus::History)
+            .then(|| self.view.outline.cursor())
+            .flatten()
+            .and_then(|key| match key {
+                page::Key::Queued(id) => queue.iter().any(|input| input.id == id).then_some(id),
+                _ => None,
+            });
+        let Some(id) = selected.or_else(|| queue.last().map(|input| input.id)) else {
+            self.tell("there is no queued prompt to withdraw".into());
+            return;
+        };
+
+        self.view.withdrawing.insert(id);
+        intents.push(Intent::Send(Up::Withdraw {
+            session: self.view.session.clone(),
+            inputs: vec![id],
+        }));
     }
 
     /// Goes to the prompt after the selected block, or the one before
