@@ -24,25 +24,33 @@ fn bare_and_attach_have_the_same_surface_and_handler() {
 
 #[test]
 fn usages_are_the_grammar() {
-    let one = |name, valued| vec![(name, valued)];
+    let one = |name, meta| vec![(name, meta)];
     assert_eq!(
         groups(SPECS[1].1),
         [
-            (false, false, one("config", true)),
-            (false, false, vec![("state-dir", true), ("host", true)]),
-            (true, false, one("session", true)),
+            (false, false, one("config", Some("FILE"))),
+            (
+                false,
+                false,
+                vec![("state-dir", Some("DIR")), ("host", Some("COMMAND"))]
+            ),
+            (true, false, one("session", Some("ID|new"))),
             (
                 true,
                 false,
-                vec![("prompt", true), ("prompt-file", true), ("continue", false)]
+                vec![
+                    ("prompt", Some("TEXT")),
+                    ("prompt-file", Some("FILE")),
+                    ("continue", None)
+                ]
             ),
-            (false, false, one("profile", true)),
-            (false, false, one("auto", false)),
-            (false, false, one("name", true)),
-            (false, false, one("effort", true)),
-            (false, true, one("shell", true)),
-            (false, false, one("archive", false)),
-            (false, false, one("json", false)),
+            (false, false, one("profile", Some("NAME"))),
+            (false, false, one("auto", None)),
+            (false, false, one("name", Some("NAME"))),
+            (false, false, one("effort", Some("EFFORT"))),
+            (false, true, one("shell", Some("[NAME=]VALUE"))),
+            (false, false, one("archive", None)),
+            (false, false, one("json", None)),
         ]
     );
     for line in [
@@ -58,6 +66,7 @@ fn usages_are_the_grammar() {
         "delete --host reach ab",
         "fork ab",
         "fork --host reach ab",
+        "fork --profile p --name n --effort high ab",
         "sessions --host reach --watch",
         "--host reach --session ab",
         "next --host reach",
@@ -68,6 +77,10 @@ fn usages_are_the_grammar() {
         "daemon --state-dir state --config c",
         "policy check --profile p shell ls",
         "mcp tools files",
+        "mcp tools --profile p --json files",
+        "mcp tools --json",
+        "paths --auth-dir a --json log",
+        "paths socket",
         "mcp login files",
         "mcp login --config c --profile p files",
         "mcp logout --config c --profile p files",
@@ -103,6 +116,11 @@ fn removed_commands_and_options_are_rejected() {
         "--session ~/path",
         "--session .",
         "--session ..",
+        "archive ./path",
+        "delete ../x",
+        "restore ~/path",
+        "fork .",
+        "warm ..",
     ] {
         assert!(parse(&args(line)).is_err(), "{line}");
     }

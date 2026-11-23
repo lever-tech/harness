@@ -2,6 +2,7 @@
 //! what a run says before there is a configuration. Both are answered without
 //! a daemon or a provider.
 use lh_testkit::output;
+use serde_json::{Value, json};
 use std::{path::Path, process::Output};
 
 fn run(root: &Path, args: &[&str]) -> Output {
@@ -17,7 +18,7 @@ fn error(output: &Output) -> String {
 }
 
 #[test]
-fn paths_prints_the_configuration_state_socket_and_login() {
+fn paths_prints_the_configuration_state_socket_log_and_login() {
     let root = lh_testkit::tempdir();
     let dir = root.path();
 
@@ -27,10 +28,11 @@ fn paths_prints_the_configuration_state_socket_and_login() {
     assert_eq!(
         text(&printed),
         format!(
-            "config: {}\nstate: {}\nsocket: {}\nauth: {}\n",
+            "config: {}\nstate: {}\nsocket: {}\nlog: {}\nauth: {}\n",
             dir.join("config/lh/config.yaml").display(),
             dir.join("state/lh").display(),
             dir.join("state/lh/daemon.sock").display(),
+            dir.join("state/lh/daemon.log").display(),
             dir.join("state/lh/chatgpt").display(),
         )
     );
@@ -46,36 +48,78 @@ fn paths_prints_the_configuration_state_socket_and_login() {
     assert_eq!(
         text(&printed),
         format!(
-            "config: {}\nstate: {}\nsocket: {}\nauth: {}\n",
+            "config: {}\nstate: {}\nsocket: {}\nlog: {}\nauth: {}\n",
             dir.join("xdg/config/lh/config.yaml").display(),
             dir.join("xdg/state/lh").display(),
             dir.join("xdg/state/lh/daemon.sock").display(),
+            dir.join("xdg/state/lh/daemon.log").display(),
             dir.join("xdg/state/lh/chatgpt").display(),
         )
     );
 
-    // --state-dir moves the daemon and its sessions, and --config the file it
-    // reads; the login keeps the XDG state it is looked up in.
+    // --state-dir moves the daemon and its sessions, --config the file it
+    // reads, and --auth-dir the login directory.
     let state = dir.join("elsewhere/state");
     let config = dir.join("elsewhere/config.yaml");
+    let auth = dir.join("elsewhere/auth");
     let mut named = lh_testkit::lh(env!("CARGO_BIN_EXE_lh"), dir);
     named
         .args(["paths", "--state-dir"])
         .arg(&state)
         .arg("--config")
-        .arg(&config);
+        .arg(&config)
+        .arg("--auth-dir")
+        .arg(&auth);
     let printed = output(&mut named);
     lh_testkit::succeeded(&printed);
     assert_eq!(
         text(&printed),
         format!(
-            "config: {}\nstate: {}\nsocket: {}\nauth: {}\n",
+            "config: {}\nstate: {}\nsocket: {}\nlog: {}\nauth: {}\n",
             config.display(),
             state.display(),
             state.join("daemon.sock").display(),
-            dir.join("state/lh/chatgpt").display(),
+            state.join("daemon.log").display(),
+            auth.display(),
         )
     );
+
+    // A single [NAME] prints just that raw path.
+    let single = run(dir, &["paths", "log"]);
+    lh_testkit::succeeded(&single);
+    assert_eq!(
+        text(&single),
+        format!("{}\n", dir.join("state/lh/daemon.log").display())
+    );
+
+    // --json prints an object of all paths, or the named one.
+    let all_json = run(dir, &["paths", "--json"]);
+    lh_testkit::succeeded(&all_json);
+    let parsed: Value = serde_json::from_str(&text(&all_json)).unwrap();
+    assert_eq!(
+        parsed,
+        json!({
+            "config": dir.join("config/lh/config.yaml").to_string_lossy(),
+            "state": dir.join("state/lh").to_string_lossy(),
+            "socket": dir.join("state/lh/daemon.sock").to_string_lossy(),
+            "log": dir.join("state/lh/daemon.log").to_string_lossy(),
+            "auth": dir.join("state/lh/chatgpt").to_string_lossy(),
+        })
+    );
+
+    let one_json = run(dir, &["paths", "--json", "socket"]);
+    lh_testkit::succeeded(&one_json);
+    let parsed: Value = serde_json::from_str(&text(&one_json)).unwrap();
+    assert_eq!(
+        parsed,
+        json!({
+            "socket": dir.join("state/lh/daemon.sock").to_string_lossy(),
+        })
+    );
+
+    // An unknown path name is a usage error (exit 2).
+    let unknown = run(dir, &["paths", "nope"]);
+    assert_eq!(unknown.status.code(), Some(2));
 }
 
 #[test]
@@ -93,6 +137,29 @@ fn a_run_without_a_configuration_says_how_to_make_one_and_makes_nothing() {
     // No daemon was started, so no state directory was made to hold a
     // session that would have been empty.
     assert!(!dir.join("state/lh").exists());
+}
+
+#[test]
+fn client_commands_without_a_configuration_refuse_without_starting_a_daemon() {
+    for argv in [
+        &["sessions"][..],
+        &["next"][..],
+        &["fork", "ab"][..],
+        &["archive", "ab"][..],
+    ] {
+        let root = lh_testkit::tempdir();
+        let dir = root.path();
+        let refused = run(dir, argv);
+
+        assert_eq!(refused.status.code(), Some(1), "{argv:?}");
+        assert_eq!(text(&refused), "", "{argv:?}");
+        assert!(
+            error(&refused).contains("MissingConfiguration"),
+            "{argv:?}: {}",
+            error(&refused)
+        );
+        assert!(!dir.join("state/lh").exists(), "{argv:?}");
+    }
 }
 
 #[test]

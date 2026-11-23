@@ -337,3 +337,47 @@ fn mcp_tools_starts_stdio_in_the_configs_directory() {
     );
     assert!(!dir.join("server-dir").exists());
 }
+
+#[test]
+fn mcp_tools_supports_profile_including_hidden_and_json() {
+    let tmp = lh_testkit::tempdir();
+    let dir = tmp.path();
+    let (_, fake) = fake_mcp(dir);
+    let profile = |mcp| json!({"endpoint":"http://127.0.0.1:9","model":"fixture","mcp":mcp});
+    let mut secret = profile(json!(["fake echo", "fake fail"]));
+    secret["hidden"] = json!(true);
+    secret["policy"] = json!({"mcp": {"fake echo": "allow", "fake fail": "deny"}});
+    let servers = json!({"fake":{"command":fake}});
+    let config = json!({
+        "default": "shown",
+        "allow_http": true,
+        "mcp_servers": servers,
+        "profiles": {
+            "shown": profile(json!([])),
+            "secret": secret,
+        },
+    });
+    write(&dir.join("config"), config);
+
+    let mut cmd = lh(dir);
+    let out = crate::command::output(cmd.args([
+        "mcp",
+        "tools",
+        "--config",
+        "config",
+        "--profile",
+        "secret",
+        "--json",
+    ]));
+    lh_testkit::succeeded(&out);
+    let lines: Vec<serde_json::Value> = stdout(&out)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let echo = lines.iter().find(|v| v["tool"] == "echo").unwrap();
+    assert_eq!(echo, &json!({"server": "fake", "tool": "echo", "profiles": {"secret": "allow"}}));
+    let fail = lines.iter().find(|v| v["tool"] == "fail").unwrap();
+    assert_eq!(fail, &json!({"server": "fake", "tool": "fail", "profiles": {"secret": "deny"}}));
+    let env = lines.iter().find(|v| v["tool"] == "env").unwrap();
+    assert_eq!(env, &json!({"server": "fake", "tool": "env", "profiles": {"secret": "hidden"}}));
+}
