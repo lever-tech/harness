@@ -10,6 +10,7 @@
 use super::{
     App,
     menus::{Choice, Stage, StageKind, item},
+    view::Fetch,
 };
 use crate::{
     command::{Focus, Way},
@@ -24,7 +25,7 @@ impl App {
     /// The lines of the session on screen, as a stage of the menu.
     pub(super) fn search(&mut self) -> Stage {
         let first = self.view.mirror.history().first();
-        self.view.further = first > 0;
+        self.view.fetch = if first > 0 { Fetch::Page } else { Fetch::None };
 
         Stage {
             menu: Menu::new(&title(first), self.lines()),
@@ -48,7 +49,7 @@ impl App {
             return;
         };
         let first = self.view.mirror.history().first();
-        self.view.further = first > 0;
+        self.view.fetch = if first > 0 { Fetch::Page } else { Fetch::None };
         if listed == 0 || first > listed / 2 {
             return;
         }

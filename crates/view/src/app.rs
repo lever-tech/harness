@@ -18,11 +18,11 @@ mod start;
 mod view;
 
 use crate::{
-    command::{Action, COMMANDS, Focus},
+    command::{Action, COMMANDS, Focus, Way},
     composer_paint,
     dwell::Dwell,
     keys::{Fault, Keymap, Pending},
-    outline::{Glyph, Shape},
+    outline::{Glyph, Shape, Step},
     page::{
         Zoom,
         lines::{
@@ -705,12 +705,16 @@ impl App {
                 records,
             } => {
                 let shown = session == self.view.session;
+                let arrived = self
+                    .views()
+                    .find(|view| view.session == session)
+                    .is_some_and(|view| view.page(tag, from, records));
 
-                if let Some(view) = self.views().find(|view| view.session == session) {
-                    view.page(tag, from, records);
-                }
-                if shown {
+                if arrived && shown {
+                    self.paged();
                     self.searched();
+                } else if arrived && let Some(view) = self.hidden.get_mut(&session) {
+                    view.fetch = view::Fetch::None;
                 }
             }
 
@@ -816,6 +820,32 @@ impl App {
             }
 
             _ => {}
+        }
+    }
+
+    /// Continues a multi-page jump (`g g` or `[ [`) after an earlier page arrives.
+    fn paged(&mut self) {
+        let first = self.view.mirror.history().first();
+
+        match self.view.fetch {
+            view::Fetch::None | view::Fetch::Page => {}
+
+            view::Fetch::First => {
+                self.lay();
+                self.view.outline.step(Step::First);
+
+                if first == 0 {
+                    self.view.fetch = view::Fetch::None;
+                }
+            }
+
+            view::Fetch::PrevPrompt => {
+                self.lay();
+
+                if self.prompt_in(Way::Back) || first == 0 {
+                    self.view.fetch = view::Fetch::None;
+                }
+            }
         }
     }
 

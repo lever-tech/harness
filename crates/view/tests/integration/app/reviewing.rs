@@ -94,7 +94,7 @@ fn reading_the_whole_request_answers_nothing() {
         "{screen}"
     );
     assert!(screen.contains("tool · shell"), "{screen}");
-    assert!(screen.contains(r#""command":"rm -rf build""#), "{screen}");
+    assert!(screen.contains(r#"rm -rf build → "out""#), "{screen}");
 
     // The keys are still the question's: a letter is its answer.
     let answered = press(&mut app, char('y'));
@@ -299,10 +299,10 @@ fn a_request_being_read_outlasts_a_menu_over_it() {
     assert!(border(&mut app).contains("approval deferred"));
 }
 
-/// Reading it again, while it is read, starts it at its first rows, and
-/// answers nothing: reading is no consent however often it is asked for.
+/// Pressing the review key again while reading toggles the review off without
+/// answering or deferring the question; opening it a third time starts at row 0.
 #[test]
-fn reading_it_again_starts_the_whole_request_again() {
+fn reading_it_again_toggles_the_review_off() {
     let mut app = wide();
     let fields: Vec<String> = (1..=40).map(|n| format!("  \"note{n}\": \"x\",")).collect();
     let arguments = format!("{{\n{}\n  \"command\": \"ls\"\n}}", fields.join("\n"));
@@ -314,10 +314,17 @@ fn reading_it_again_starts_the_whole_request_again() {
     press(&mut app, Key::new(Code::PageDown));
     assert!(!text(&mut app).contains(r#""note1":"#));
 
-    let again = press(&mut app, reading());
-    assert!(again.is_empty(), "{again:?}");
+    // Repeated alt+a closes the review while keeping the question focused.
+    let closed = press(&mut app, reading());
+    assert!(closed.is_empty(), "{closed:?}");
     assert_eq!(app.focus(), Focus::Question);
 
+    let screen = text(&mut app);
+    assert!(!screen.contains("tool · shell"), "{screen}");
+    assert!(screen.contains("allow? shell"), "{screen}");
+
+    // Opening it again starts from its first rows.
+    assert!(press(&mut app, reading()).is_empty());
     let screen = text(&mut app);
     assert!(screen.contains(r#""note1":"#), "{screen}");
     assert!(
@@ -511,4 +518,156 @@ fn reading_with_nothing_asked_says_so() {
 
     assert!(press(&mut app, reading()).is_empty());
     assert!(text(&mut app).contains("no approval waits"));
+}
+
+/// Helper to ask about any named tool call with raw arguments.
+fn ask_tool(app: &mut App, id: &str, name: &str, arguments: &str, why: &str) {
+    let call = serde_json::json!({
+        "role": "assistant",
+        "tool_calls": [{
+            "id": id,
+            "type": "function",
+            "function": {"name": name, "arguments": arguments},
+        }],
+    });
+
+    app.handle(recorded(0, started(1)), 0);
+    app.handle(recorded(1, message(call)), 0);
+    app.handle(
+        event(Event::Live(Live::Asked {
+            call: id.into(),
+            why: why.into(),
+            loads: Vec::new(),
+        })),
+        0,
+    );
+}
+
+/// Review formats shell commands with real newlines, MCP arguments as pretty
+/// JSON, and falls back to raw arguments on parse failure.
+#[test]
+fn review_formats_shell_newlines_pretty_mcp_json_and_raw_fallback() {
+    // Multi-line shell command renders real line breaks, not escaped \n.
+    let mut app = wide();
+    let args = serde_json::json!({
+        "command": "set -e\necho hello\nrm -rf build",
+        "store": "out",
+    })
+    .to_string();
+    ask_tool(&mut app, "c1", "shell", &args, "runs a script");
+    press(&mut app, reading());
+
+    let screen = text(&mut app);
+    assert!(
+        screen.contains("set -e\necho hello\nrm -rf build\n→ \"out\""),
+        "{screen}"
+    );
+    assert!(!screen.contains(r#"\n"#), "{screen}");
+
+    // MCP call renders pretty-printed JSON arguments across multiple lines.
+    let mut app = wide();
+    let args = serde_json::json!({
+        "server": "github",
+        "tool": "create_issue",
+        "arguments": {"title": "bug", "body": "details"},
+    })
+    .to_string();
+    ask_tool(&mut app, "c2", "mcp", &args, "calls github");
+    press(&mut app, reading());
+
+    let screen = text(&mut app);
+    assert!(screen.contains("tool · mcp"), "{screen}");
+    assert!(screen.contains("github create_issue"), "{screen}");
+    assert!(screen.contains("  \"body\": \"details\""), "{screen}");
+    assert!(screen.contains("  \"title\": \"bug\""), "{screen}");
+
+    // Unparseable arguments fall back to the raw string.
+    let mut app = wide();
+    ask_tool(&mut app, "c3", "shell", "{not valid json", "bad json");
+    press(&mut app, reading());
+
+    let screen = text(&mut app);
+    assert!(screen.contains("{not valid json"), "{screen}");
+}
+
+/// Review scrolls by line (`j`/`k`/`down`/`up`), half-page (`ctrl+d`/`ctrl+u`),
+/// full page (`pagedown`/`pageup`), and mouse wheel over the review header,
+/// while keeping `y`/`n`/`e`/`esc` untouched.
+#[test]
+fn review_scrolls_by_line_half_page_and_mouse_wheel() {
+    use lh_front::keys::MouseKind;
+
+    let mut app = wide();
+    let script: Vec<String> = (1..=30).map(|n| format!("echo line-{n}")).collect();
+    let args = serde_json::json!({ "command": script.join("\n") }).to_string();
+    ask_tool(&mut app, "c1", "shell", &args, "long script");
+
+    press(&mut app, reading());
+    let initial = text(&mut app);
+    assert!(initial.contains("tool · shell"), "{initial}");
+    assert!(initial.contains("echo line-1\n"), "{initial}");
+
+    // `j` and `down` scroll down one line each.
+    press(&mut app, char('j'));
+    let after_j = text(&mut app);
+    assert!(after_j.starts_with("↑ 1\n"), "{after_j}");
+
+    press(&mut app, Key::new(Code::Down));
+    let after_down = text(&mut app);
+    assert!(after_down.starts_with("↑ 2\n"), "{after_down}");
+
+    // `k` and `up` scroll back up one line each.
+    press(&mut app, char('k'));
+    assert!(text(&mut app).starts_with("↑ 1\n"));
+
+    press(&mut app, Key::new(Code::Up));
+    assert!(text(&mut app).starts_with("tool · shell\n"));
+
+    // `ctrl+d` scrolls half a review screen down, `ctrl+u` back up.
+    press(&mut app, control('d'));
+    let half = text(&mut app);
+    assert!(half.starts_with("↑ "), "{half}");
+    assert!(!half.contains("tool · shell"), "{half}");
+
+    press(&mut app, control('u'));
+    press(&mut app, control('u'));
+    assert!(text(&mut app).starts_with("tool · shell\n"));
+
+    // Mouse wheel over the review region (`row < top_rows`) scrolls the review.
+    app.handle(
+        Occurrence::Mouse {
+            kind: MouseKind::WheelDown,
+            column: 5,
+            row: 1,
+        },
+        0,
+    );
+    let wheeled = text(&mut app);
+    assert!(wheeled.starts_with("↑ 3\n"), "{wheeled}");
+
+    app.handle(
+        Occurrence::Mouse {
+            kind: MouseKind::WheelUp,
+            column: 5,
+            row: 1,
+        },
+        0,
+    );
+    assert!(text(&mut app).starts_with("tool · shell\n"));
+
+    // `ctrl+g` sends the formatted review text to `$EDITOR` via `Intent::Read`.
+    let read_intents = press(&mut app, control('g'));
+    assert!(
+        matches!(
+            read_intents.as_slice(),
+            [Intent::Read(body)] if body.contains("tool · shell") && body.contains("echo line-30")
+        ),
+        "{read_intents:?}"
+    );
+
+    // `e` still opens the deny-with-explanation prompt (consent muscle memory).
+    press(&mut app, char('e'));
+    assert_eq!(app.focus(), Focus::Menu);
+    press(&mut app, Key::new(Code::Esc));
+    assert_eq!(app.focus(), Focus::Question);
 }
