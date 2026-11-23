@@ -17,12 +17,17 @@ pub struct Provider {
 }
 impl Provider {
     pub fn parse(value: &Value) -> Self {
-        let error = value.get("error").filter(|v| !v.is_null()).unwrap_or(value);
+        // Google's OpenAI-compatible surface wraps an error object in an array.
+        let root = value
+            .as_array()
+            .and_then(|items| items.first())
+            .unwrap_or(value);
+        let error = root.get("error").filter(|v| !v.is_null()).unwrap_or(root);
         let string = |name| error.get(name).and_then(Value::as_str).map(str::to_owned);
         Self {
-            error_type: string("type"),
+            error_type: string("type").or_else(|| string("status")),
             code: string("code"),
-            request_id: value
+            request_id: root
                 .get("request_id")
                 .and_then(Value::as_str)
                 .map(str::to_owned),
@@ -92,5 +97,23 @@ mod tests {
         }
         .sanitized(&[]);
         assert!(provider.message.unwrap().len() <= MESSAGE_LIMIT);
+    }
+
+    #[test]
+    fn array_wrapped_provider_errors_keep_their_status_and_message() {
+        let google = json!([{
+            "error": {
+                "code": 400,
+                "message": "Function call is missing a thought_signature.",
+                "status": "INVALID_ARGUMENT"
+            }
+        }]);
+        let provider = Provider::parse(&google);
+        assert_eq!(provider.error_type.as_deref(), Some("INVALID_ARGUMENT"));
+        assert_eq!(provider.code, None);
+        assert_eq!(
+            provider.message.as_deref(),
+            Some("Function call is missing a thought_signature.")
+        );
     }
 }

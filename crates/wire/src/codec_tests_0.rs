@@ -221,6 +221,42 @@ fn a_seal_stays_with_its_wire_and_model() {
     assert_eq!(sent.unsent, 1);
     let body = send(Wire::AnthropicMessages, "m", &claude).body;
     assert!(body.to_string().contains("sig-synthetic"));
+    // Gemini's call `extra_content` rides in `provider_state` and stays with
+    // the endpoint, wire, and model that wrote it.
+    let user = Message::text(Role::User, "hi".into());
+    let first = send(Wire::ChatCompletions, "m", std::slice::from_ref(&user));
+    let sig = json!({"google":{"thought_signature":"gemini-sig"}});
+    let mut call_reply = sealed_reply(
+        Wire::ChatCompletions,
+        json!([{"type":"tool_call","id":"c1","extra_content":sig}]),
+    );
+    call_reply.tool_calls = vec![Call::shell("c1".into(), "{}".into())];
+    record(&mut call_reply, &first);
+    let result = Message::tool("c1".into(), ToolResult::new(Status::Exited), "ok".into());
+    let gemini = vec![user, call_reply, result];
+    let same = send(Wire::ChatCompletions, "m", &gemini);
+    assert_eq!(same.body["messages"][1]["tool_calls"][0]["extra_content"], sig);
+    assert_eq!(same.unsent, 0);
+    for (label, sent) in [
+        ("other model", send(Wire::ChatCompletions, "other", &gemini)),
+        (
+            "other endpoint",
+            super::request(
+                Wire::ChatCompletions,
+                &target("https://b", "m"),
+                Vec::new(),
+                &gemini,
+                &mut Urls::default(),
+                lh_testkit::sha256,
+            )
+            .unwrap(),
+        ),
+        ("responses", send(Wire::OpenaiResponses, "m", &gemini)),
+        ("anthropic", send(Wire::AnthropicMessages, "m", &gemini)),
+    ] {
+        assert!(!sent.body.to_string().contains("gemini-sig"), "{label}");
+        assert_eq!(sent.unsent, 1, "{label}");
+    }
 }
 
 #[test]
