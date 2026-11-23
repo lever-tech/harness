@@ -1,0 +1,21 @@
+providers:
+  chatgpt: {endpoint: https://chatgpt.com/backend-api/codex/responses, wire: openai_responses, api_key_command: lh auth token}
+  anthropic: {endpoint: https://api.anthropic.com/v1/messages, wire: anthropic_messages, api_key_command: security find-generic-password -s anthropic -w}
+models:
+  gpt: &gpt
+    provider: providers/chatgpt
+    context_tokens: 272000
+    media: &media [image/png, image/jpeg, image/webp, image/gif, application/pdf]
+  sol: {<<: *gpt, id: gpt-6.1-sol, cost: {input_usd_per_million: 2.0, output_usd_per_million: 10.0, cache_read_usd_per_million: 0.10, cache_write_usd_per_million: 2.50}, cache_ttl: 1h}
+  luna: {<<: *gpt, id: gpt-6-luna, cost: {input_usd_per_million: 0.10, output_usd_per_million: 0.50, cache_read_usd_per_million: 0.01, cache_write_usd_per_million: 0.125}, cache_ttl: 1h}
+  claude: &claude
+    provider: providers/anthropic
+    max_tokens: 128000
+    context_tokens: 1000000
+    media: *media
+    extra_body: {thinking: {type: adaptive, display: summarized}}
+  haiku: {<<: *claude, id: claude-haiku-5-5, cost: {input_usd_per_million: 0.10, output_usd_per_million: 0.50, cache_read_usd_per_million: 0.01, cache_write_usd_per_million: 0.20}}
+profiles:
+  sol: {model: models/sol, effort: medium, policy: {shell: allow, mcp: allow, agent: allow}}
+  luna: {model: models/luna, effort: medium, policy: {shell: allow, mcp: allow, agent: allow}}
+  haiku: {model: models/haiku, effort: medium, policy: {shell: allow, mcp: allow, agent: allow}}
