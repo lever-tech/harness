@@ -621,6 +621,7 @@ fn attach_pre_question_key_cannot_grant_approval() {
     connection
         .send(&Up::Subscribe {
             session: session.clone(),
+            after: None,
         })
         .unwrap();
     let mut asked = false;

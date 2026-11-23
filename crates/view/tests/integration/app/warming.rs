@@ -55,7 +55,7 @@ fn a_warm_that_fails_or_is_lost_with_the_connection_is_not_called_done() {
     app.handle(
         Occurrence::Down(Down::Failed {
             tag,
-            error: "NothingToWarm".into(),
+            error: lh_session::protocol::WireError::from(&lh_core::Error::new("NothingToWarm")),
         }),
         0,
     );
@@ -74,7 +74,7 @@ fn a_warm_that_fails_or_is_lost_with_the_connection_is_not_called_done() {
     app.handle(
         Occurrence::Down(Down::Failed {
             tag,
-            error: "SessionBusy".into(),
+            error: lh_session::protocol::WireError::from(&lh_core::Error::new("SessionBusy")),
         }),
         0,
     );
@@ -124,6 +124,8 @@ fn warm_on_a_background_session_names_that_session_on_done_and_failure() {
                 next: 0,
                 glance: Box::new(Glance::default()),
                 status: None,
+                runtime: Default::default(),
+                catchup: Vec::new(),
             },
         }),
         0,
@@ -141,7 +143,7 @@ fn warm_on_a_background_session_names_that_session_on_done_and_failure() {
     app.handle(
         Occurrence::Down(Down::Failed {
             tag: other_tag,
-            error: "SessionBusy".into(),
+            error: lh_session::protocol::WireError::from(&lh_core::Error::new("SessionBusy")),
         }),
         0,
     );

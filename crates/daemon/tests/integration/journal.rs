@@ -29,14 +29,14 @@ fn connected(dir: &Dir) -> (Connection, Receiver<Down>, impl Sized) {
 }
 
 fn prompt(key: u64, text: &str) -> Value {
-    json!({"type": "prompt", "session": "abcd1234", "key": key, "text": text})
+    json!({"type": "prompt", "tag": key, "session": "abcd1234", "key": key, "text": text})
 }
 
 fn recalled(connection: &mut Connection, down: &Receiver<Down>) -> Vec<String> {
-    connection.read(br#"{"type":"recall"}"#);
+    connection.read(br#"{"type":"recall","tag":1}"#);
 
     match down.try_iter().last() {
-        Some(Down::Recall { prompts }) => prompts,
+        Some(Down::Recall { prompts, .. }) => prompts,
         _ => panic!("recall"),
     }
 }
@@ -52,7 +52,7 @@ fn what_was_asked_is_kept_as_it_came_and_the_prompts_come_back() {
         prompt(2, "go on"),
         json!({"type": "stop", "session": "abcd1234"}),
         prompt(3, "fix the login"),
-        json!({"type": "read", "tag": 1, "session": "abcd1234", "from": 0, "limit": 1}),
+        json!({"type": "read", "tag": 1, "session": "abcd1234", "before": 1, "limit": 1}),
         json!({"type": "did", "session": "abcd1234", "what": "zoom"}),
     ];
     for line in &came {
@@ -86,11 +86,11 @@ fn what_a_client_is_told_could_not_be_done_is_kept_beside_what_it_asked() {
 
     // Words no line could be run with are refused before any session is asked.
     let shell = json!({"name": "shell", "words": ["a\u{0}b"]});
-    let set = json!({"type": "set", "session": "abcd1234", "key": 7, "shell": shell});
+    let set = json!({"type": "set", "tag": 7, "session": "abcd1234", "shell": shell});
     connection.read(set.to_string().as_bytes());
 
     let told = serde_json::to_value(down.try_recv().unwrap()).unwrap();
-    assert_eq!(told["event"]["type"], "refused");
+    assert_eq!(told["type"], "failed");
 
     let kept = std::fs::read_to_string(dir.0.path().join("journal.jsonl")).unwrap();
     let kept: Vec<Value> = (kept.lines())
@@ -114,7 +114,7 @@ fn a_line_that_is_no_message_now_is_passed_over() {
         r#"{"at":1,"client":"00000000000000aa","up":{"type":"prompt","words":"of another version"}}"#,
         "\n",
         "not a line of it at all\n",
-        r#"{"at":2,"client":"00000000000000aa","up":{"type":"prompt","session":"s","key":1,"text":"kept"}}"#,
+        r#"{"at":2,"client":"00000000000000aa","up":{"type":"prompt","tag":1,"session":"s","key":1,"text":"kept"}}"#,
         "\n",
     );
     let mut file = dir.0.file("journal.jsonl", Open::Either).unwrap();

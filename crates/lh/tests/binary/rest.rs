@@ -124,7 +124,10 @@ fn resting_run(stopped: bool) {
     let id = session.file_name().unwrap().to_str().unwrap();
     let child = session.join("agents/w");
     connection
-        .send(&Up::Subscribe { session: id.into() })
+        .send(&Up::Subscribe {
+            session: id.into(),
+            after: None,
+        })
         .unwrap();
     assert!(matches!(
         daemon::next(&connection),

@@ -134,6 +134,8 @@ fn head_of(session: &str, next: Seq) -> Down {
             next,
             glance,
             status: None,
+            runtime: Default::default(),
+            catchup: Vec::new(),
         },
     }
 }
@@ -171,7 +173,10 @@ fn status(phase: Phase) -> Down {
 
     Down::Event {
         session: SESSION.into(),
-        event: Event::Status(Some(status)),
+        event: Event::Status {
+            status: Some(status),
+            runtime: Default::default(),
+        },
     }
 }
 
@@ -312,7 +317,9 @@ fn reach_selected_among(page: &mut Page, others: &[&str]) {
     let answer = page.down(&head_of(SESSION, 1));
     let read = sent(&answer, "read").pop().expect("a page of the log");
     let tag = read["tag"].as_u64().expect("a tag");
-    let from = read["from"].as_u64().expect("a from");
+    let before = read["before"].as_u64().expect("a before");
+    let limit = read["limit"].as_u64().expect("a limit");
+    let from = before.saturating_sub(limit);
 
     let answer = page.down(&page_of(SESSION, tag, from, vec![session_header()]));
     assert_eq!(sent(&answer, "read").len(), 0, "the window begins the log");
@@ -583,6 +590,8 @@ fn a_head_whose_queue_holds_the_prompt_settles_it() {
             next: 4,
             glance,
             status: None,
+            runtime: Default::default(),
+            catchup: Vec::new(),
         },
     });
 
@@ -597,32 +606,21 @@ fn a_head_whose_queue_holds_the_prompt_settles_it() {
 fn a_refused_prompt_comes_back_with_its_text_and_is_no_longer_in_the_air() {
     let mut page = Page::new();
     reach_selected(&mut page);
-    page.act(json!({"type": "send", "session": SESSION, "text": "all of it"}));
+    let sent_answer = page.act(json!({"type": "send", "session": SESSION, "text": "all of it"}));
+    let prompt_tag = sent(&sent_answer, "prompt")[0]["tag"].as_u64().unwrap();
 
-    for (session, client, key) in [
-        ("other", CLIENT, 1),
-        (SESSION, "other", 1),
-        (SESSION, CLIENT, 2),
-    ] {
-        let answer = page.down(&Down::Event {
-            session: session.into(),
-            event: Event::Refused {
-                client: client.into(),
-                key,
-                error: "Not ours".into(),
-            },
+    for wrong_tag in [prompt_tag + 1, 999] {
+        let answer = page.down(&Down::Failed {
+            tag: wrong_tag,
+            error: lh_session::protocol::WireError::from(&lh_core::Error::new("NotOurs")),
         });
         assert_eq!(answer["refused"], Value::Null);
         assert_eq!(answer["state"]["pending"]["session"], SESSION);
     }
 
-    let answer = page.down(&Down::Event {
-        session: SESSION.into(),
-        event: Event::Refused {
-            client: CLIENT.into(),
-            key: 1,
-            error: "PromptTooLong".into(),
-        },
+    let answer = page.down(&Down::Failed {
+        tag: prompt_tag,
+        error: lh_session::protocol::WireError::from(&lh_core::Error::new("PromptTooLong")),
     });
 
     assert_eq!(answer["refused"]["session"], SESSION);
@@ -742,7 +740,17 @@ fn continue_is_about_the_turn_the_log_ended_last() {
     let answer = page.down(&record(1, started(1)));
     assert_eq!(answer["state"]["continue_token"], json!(null));
 
-    let answer = page.down(&record(2, ended(1, "cancelled")));
+    page.down(&record(2, ended(1, "cancelled")));
+    let answer = page.down(&Down::Event {
+        session: SESSION.into(),
+        event: Event::Status {
+            status: None,
+            runtime: lh_session::protocol::Runtime {
+                can_continue: true,
+                ..Default::default()
+            },
+        },
+    });
     let token = answer["state"]["continue_token"]
         .as_str()
         .expect("a token")
@@ -784,8 +792,10 @@ fn a_page_for_a_session_no_longer_shown_changes_nothing() {
     let answer = page.down(&head_of(SESSION, 5));
     let read = sent(&answer, "read").pop().expect("a page is asked for");
     let tag = read["tag"].as_u64().expect("a tag");
-    let from = read["from"].as_u64().expect("a from");
-    assert_eq!(from, 1, "the page ends where the window begins");
+    let before = read["before"].as_u64().expect("a before");
+    let limit = read["limit"].as_u64().expect("a limit");
+    let from = before.saturating_sub(limit);
+    assert_eq!(before, 5, "the page ends where the window begins");
 
     // Another session is chosen before the page comes.
     let answer = page.act(json!({"type": "select", "session": "other"}));
@@ -1097,7 +1107,7 @@ fn an_earlier_page_can_progress_without_adding_a_complete_turn_yet() {
     let earlier = json!({"type": "earlier", "session": SESSION});
     let answer = page.act(earlier.clone());
     let read = sent(&answer, "read").pop().unwrap();
-    assert_eq!(read["from"], 5);
+    assert_eq!(read["before"], 9);
     assert_eq!(
         answer["state"]["earlier_ready"], false,
         "the page is in flight"
@@ -1124,7 +1134,7 @@ fn an_earlier_page_can_progress_without_adding_a_complete_turn_yet() {
     );
     let answer = page.act(earlier);
     let read = sent(&answer, "read").pop().unwrap();
-    assert_eq!(read["from"], 1);
+    assert_eq!(read["before"], 5);
 }
 
 #[test]
@@ -1587,4 +1597,38 @@ fn web_blocks_include_attached_media_labels() {
             .contains("attached · chart.png, image/png 1600x900, 4 KiB"),
         "{user_block}"
     );
+}
+
+#[test]
+fn done_settles_replayed_prompt_pending_state() {
+    let mut page = Page::new();
+    reach_selected(&mut page);
+    page.act(json!({"type": "send", "session": SESSION, "text": "idempotent"}));
+
+    // Lose the connection before Event::Record arrives, then reconnect to a
+    // head with empty catchup so the prompt is replayed under a new tag.
+    page.act(json!({"type": "lost"}));
+    page.act(json!({"type": "connect", "client": CLIENT}));
+    page.down(&hello());
+    page.down(&briefs(vec![brief(SESSION)]));
+
+    let answer = page.down(&head_of(SESSION, 5));
+    assert_eq!(answer["state"]["pending"]["uncertain"], json!(true));
+    let answer = page.act(json!({"type": "retry_prompt"}));
+    let prompts = sent(&answer, "prompt");
+    assert_eq!(prompts.len(), 1);
+    let replay_tag = prompts[0]["tag"].as_u64().expect("replay tag");
+    assert!(answer["state"]["pending"].is_object());
+
+    // Daemon deduplicates the replay and replies Down::Done { tag }.
+    let answer = page.down(&Down::Done { tag: replay_tag });
+    assert_eq!(
+        answer["state"]["pending"],
+        Value::Null,
+        "Down::Done must clear pending on deduplicated replay"
+    );
+
+    // Sending a new prompt is no longer blocked.
+    let answer = page.act(json!({"type": "send", "session": SESSION, "text": "next"}));
+    assert_eq!(sent(&answer, "prompt").len(), 1);
 }

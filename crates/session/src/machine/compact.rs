@@ -109,13 +109,7 @@ impl Machine {
 
     /// Starts an idle, compaction-only turn. A busy or empty session echoes
     /// the sender's identity without taking a prompt or writing a record.
-    pub(super) fn manual_compact(
-        &mut self,
-        client: String,
-        key: u64,
-        focus: Option<String>,
-        now: Now,
-    ) -> Result<()> {
+    pub(super) fn manual_compact(&mut self, focus: Option<String>, now: Now) -> Result<()> {
         let error = if !self.is_idle() {
             Some(Error::new("SessionBusy"))
         } else if self.state.frame().is_none() || !self.has_new_work() {
@@ -125,7 +119,7 @@ impl Machine {
         };
 
         if let Some(error) = error {
-            self.effects.push(Effect::Refused { client, key, error });
+            self.effects.push(Effect::Refused(error));
             return Ok(());
         }
 

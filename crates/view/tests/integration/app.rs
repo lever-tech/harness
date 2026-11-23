@@ -53,6 +53,8 @@ fn head(next: u64) -> Occurrence {
         next,
         glance: Box::new(Glance::default()),
         status: None,
+        runtime: Default::default(),
+        catchup: Vec::new(),
     })
 }
 
@@ -219,7 +221,10 @@ fn asking(call: &str) -> [Occurrence; 2] {
     };
 
     [
-        event(Event::Status(Some(status))),
+        event(Event::Status {
+            status: Some(status),
+            runtime: Default::default(),
+        }),
         event(Event::Live(asked)),
     ]
 }
@@ -246,7 +251,13 @@ fn status(app: &mut App, phase: Phase, call: Option<&str>) {
         call: call.map(str::to_owned),
     };
 
-    app.handle(event(Event::Status(Some(status))), 0);
+    app.handle(
+        event(Event::Status {
+            status: Some(status),
+            runtime: Default::default(),
+        }),
+        0,
+    );
 }
 
 /// The owner asks whether `command` may run.
@@ -266,8 +277,11 @@ fn it_opens_by_watching_and_following_once() {
         app.open(),
         [
             Intent::Send(Up::Watch),
-            Intent::Send(Up::Recall),
-            Intent::Send(Up::Subscribe { session: session() })
+            Intent::Send(Up::Recall { tag: 1 }),
+            Intent::Send(Up::Subscribe {
+                session: session(),
+                after: None
+            })
         ]
     );
 
@@ -286,6 +300,7 @@ fn a_prompt_of_the_way_in_is_sent_as_if_from_here() {
     assert_eq!(
         asked,
         [Intent::Send(Up::Prompt {
+            tag: 2,
             session,
             key: 1,
             text,
@@ -301,19 +316,20 @@ fn enter_sends_the_draft_under_a_key_that_only_grows() {
     assert!(press(&mut app, Key::new(Code::Enter)).is_empty());
 
     kind(&mut app, "one");
-    let prompt = |key, text: &str| {
+    let prompt = |tag, key, text: &str| {
         vec![Intent::Send(Up::Prompt {
+            tag,
             session: "root".into(),
             key,
             text: text.into(),
             load: Vec::new(),
         })]
     };
-    assert_eq!(press(&mut app, Key::new(Code::Enter)), prompt(1, "one"));
+    assert_eq!(press(&mut app, Key::new(Code::Enter)), prompt(3, 1, "one"));
     assert!(!text(&mut app).contains("one"));
 
     kind(&mut app, "two");
-    assert_eq!(press(&mut app, Key::new(Code::Enter)), prompt(2, "two"));
+    assert_eq!(press(&mut app, Key::new(Code::Enter)), prompt(4, 2, "two"));
 }
 
 #[test]
@@ -329,11 +345,10 @@ fn a_paste_is_text_and_never_sends() {
 
 #[test]
 fn a_refused_prompt_comes_back_unless_another_was_begun() {
-    let refused = |client: &str, key| {
-        event(Event::Refused {
-            client: client.into(),
-            key,
-            error: "QueueFull".into(),
+    let refused = |tag| {
+        Occurrence::Down(Down::Failed {
+            tag,
+            error: lh_session::protocol::WireError::from(&lh_core::Error::new("QueueFull")),
         })
     };
 
@@ -341,11 +356,11 @@ fn a_refused_prompt_comes_back_unless_another_was_begun() {
     kind(&mut app, "first");
     press(&mut app, Key::new(Code::Enter));
 
-    // Somebody else's refusal is not ours.
-    app.handle(refused("00000000000000bb", 1), 0);
+    // A refusal for another tag is not ours.
+    app.handle(refused(99), 0);
     assert!(!text(&mut app).contains("first"));
 
-    app.handle(refused(ME, 1), 0);
+    app.handle(refused(3), 0);
     let shown = text(&mut app);
     assert!(shown.contains("first"));
     assert!(shown.contains("not sent: QueueFull"));
@@ -355,7 +370,7 @@ fn a_refused_prompt_comes_back_unless_another_was_begun() {
     kind(&mut app, "first");
     press(&mut app, Key::new(Code::Enter));
     kind(&mut app, "next");
-    app.handle(refused(ME, 1), 0);
+    app.handle(refused(3), 0);
     let shown = text(&mut app);
     assert!(shown.contains("next") && !shown.contains("first"));
     assert!(shown.contains("not sent: QueueFull"));
@@ -491,7 +506,13 @@ fn a_question_that_goes_away_gives_the_keys_back() {
     ask(&mut app, "c1");
     assert_eq!(app.focus(), Focus::Question);
 
-    app.handle(event(Event::Status(None)), 0);
+    app.handle(
+        event(Event::Status {
+            status: None,
+            runtime: Default::default(),
+        }),
+        0,
+    );
     assert_eq!(app.focus(), Focus::History);
 }
 
@@ -552,15 +573,16 @@ fn a_lost_connection_is_asked_for_again_ever_later_and_the_draft_stays() {
 fn a_connection_found_again_follows_anew_and_sends_the_unanswered_prompt_again() {
     let mut app = following();
     kind(&mut app, "did it arrive");
-    let prompt = || {
+    let prompt = |tag| {
         Intent::Send(Up::Prompt {
+            tag,
             session: "root".into(),
             key: 1,
             text: "did it arrive".into(),
             load: Vec::new(),
         })
     };
-    assert_eq!(enter(&mut app), [prompt()]);
+    assert_eq!(enter(&mut app), [prompt(3)]);
 
     app.handle(Occurrence::Lost(None), 0);
     let found = app.handle(Occurrence::Found, 10);
@@ -568,11 +590,12 @@ fn a_connection_found_again_follows_anew_and_sends_the_unanswered_prompt_again()
         found,
         [
             Intent::Send(Up::Watch),
-            Intent::Send(Up::Recall),
+            Intent::Send(Up::Recall { tag: 4 }),
             Intent::Send(Up::Subscribe {
-                session: "root".into()
+                session: "root".into(),
+                after: Some(0)
             }),
-            prompt(),
+            prompt(5),
         ]
     );
     assert!(!text(&mut app).contains("connection"));
@@ -586,9 +609,10 @@ fn a_connection_found_again_follows_anew_and_sends_the_unanswered_prompt_again()
         app.handle(Occurrence::Found, 30),
         [
             Intent::Send(Up::Watch),
-            Intent::Send(Up::Recall),
+            Intent::Send(Up::Recall { tag: 7 }),
             Intent::Send(Up::Subscribe {
-                session: "root".into()
+                session: "root".into(),
+                after: Some(1)
             }),
         ]
     );
@@ -601,7 +625,7 @@ fn what_is_before_the_window_is_read_one_page_at_a_time() {
         vec![Intent::Send(Up::Read {
             tag,
             session: "root".into(),
-            from: 0,
+            before: 4,
             limit: 4,
         })]
     };
@@ -623,8 +647,8 @@ fn what_is_before_the_window_is_read_one_page_at_a_time() {
     app.open();
 
     // The window begins at 4 and shows no turn: the page before it is asked for.
-    let mut asked = read(1);
-    asked.push(files(2));
+    let mut asked = read(2);
+    asked.push(files(3));
     assert_eq!(app.handle(head(4), 0), asked);
     assert!(press(&mut app, char('x')).is_empty());
 
@@ -632,7 +656,7 @@ fn what_is_before_the_window_is_read_one_page_at_a_time() {
     assert!(app.handle(page(7), 0).is_empty());
     assert!(!text(&mut app).contains("general kenobi"));
 
-    assert!(app.handle(page(1), 0).is_empty());
+    assert!(app.handle(page(2), 0).is_empty());
     assert!(text(&mut app).contains("general kenobi"));
 }
 
@@ -686,6 +710,44 @@ fn the_border_counts_the_agents_at_work_and_the_history_names_none_of_them() {
     assert!(!shown.contains("agents:"));
     assert!(!shown.contains("dev"));
     assert!(!shown.contains("other"));
+}
+
+#[test]
+fn done_settles_replayed_prompt_so_it_is_not_sent_again() {
+    let mut app = following();
+    kind(&mut app, "replay me");
+    let first = enter(&mut app);
+    assert!(
+        first
+            .iter()
+            .any(|intent| matches!(intent, Intent::Send(Up::Prompt { key: 1, .. })))
+    );
+
+    // Lose the connection before the input record arrives, then reconnect to a
+    // session whose head has no catchup (e.g. turn finished while offline).
+    app.handle(Occurrence::Lost(None), 1);
+    let replayed = asked(app.handle(Occurrence::Found, 2));
+    app.handle(head(5), 3);
+    let replay_tag = replayed
+        .iter()
+        .find_map(|intent| match intent {
+            Intent::Send(Up::Prompt { tag, key: 1, .. }) => Some(*tag),
+            _ => None,
+        })
+        .expect("replayed prompt after reconnect");
+
+    // Daemon deduplicates the replay and replies Down::Done { tag }.
+    app.handle(Occurrence::Down(Down::Done { tag: replay_tag }), 4);
+
+    // A subsequent disconnect + reconnect must not replay the settled prompt.
+    app.handle(Occurrence::Lost(None), 5);
+    let second = asked(app.handle(Occurrence::Found, 6));
+    assert!(
+        !second
+            .iter()
+            .any(|intent| matches!(intent, Intent::Send(Up::Prompt { .. }))),
+        "settled prompt must not be re-sent: {second:?}"
+    );
 }
 
 /// An app that follows a session of two turns: records 0 to 7.

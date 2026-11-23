@@ -86,17 +86,18 @@ impl Running {
             "parent"
         );
         let (view, events) = mpsc::sync_channel(256);
-        self.mail(Mail::Subscribe(view.into()));
+        self.mail(Mail::Subscribe {
+            after: None,
+            view: view.into(),
+        });
 
         events
     }
 
     /// Takes one change of the parent's settings, and says what came of it.
-    fn change(&self, key: u64, change: SettingsChange) -> lh_daemon::actor::Taken {
+    fn change(&self, _key: u64, change: SettingsChange) -> lh_daemon::actor::Taken {
         let (sender, taken) = mpsc::channel();
         let input = Input::Settings {
-            client: "0123456789abcdef".into(),
-            key,
             change: Box::new(change),
         };
         self.mail(Mail::Submit {
@@ -501,7 +502,10 @@ fn shells_only(config: &Path, shells: Value) {
 /// Where the parent's shells run, by name, as a new view's head says.
 fn shell_dirs(running: &Running) -> BTreeMap<String, Option<PathBuf>> {
     let (view, events) = mpsc::sync_channel(8);
-    running.mail(Mail::Subscribe(view.into()));
+    running.mail(Mail::Subscribe {
+        after: None,
+        view: view.into(),
+    });
     let Event::Head { glance, .. } = events.recv_timeout(lh_testkit::HANG).unwrap() else {
         panic!("a head")
     };
@@ -1236,11 +1240,11 @@ impl Running {
     fn submit_prompt(&self, key: u64, text: &str) -> lh_daemon::actor::Taken {
         let (sender, taken) = mpsc::channel();
         let input = Input::Prompt {
+            client: "0123456789abcdef".into(),
+            key,
             own: None,
             attended: false,
             grant: None,
-            client: "0123456789abcdef".into(),
-            key,
             text: text.into(),
             files: Vec::new(),
             origin: InputOrigin::View,
@@ -1538,12 +1542,9 @@ impl Running {
         }
     }
 
-    fn warm(&self, key: u64) -> lh_daemon::actor::Taken {
+    fn warm(&self, _key: u64) -> lh_daemon::actor::Taken {
         let (sender, done) = mpsc::channel();
-        let input = Input::Warm {
-            client: "0123456789abcdef".into(),
-            key,
-        };
+        let input = Input::Warm {};
         self.mail(Mail::Warm {
             input,
             done: sender.into(),

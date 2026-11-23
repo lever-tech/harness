@@ -12,6 +12,7 @@ use std::{io::Write, sync::mpsc};
 fn turn(connection: &mut Connection, session: &str, key: u64, text: &str) -> Seq {
     connection
         .send(&Up::Prompt {
+            tag: key,
             session: session.into(),
             key,
             text: text.into(),
@@ -31,7 +32,7 @@ fn completed(connection: &Connection, session: &str) -> Seq {
                         return seq;
                     }
                 }
-                Event::Fault(error) | Event::Refused { error, .. } => panic!("{error}"),
+                Event::Fault(error) => panic!("{error}"),
                 _ => {}
             },
             Down::Failed { error, .. } => panic!("{error}"),
@@ -63,8 +64,8 @@ fn socket_rewind_restores_context_and_a_busy_rewind_is_refused_only_to_its_sende
 
     first
         .send(&Up::Rewind {
+            tag: 3,
             session: session.clone(),
-            key: 3,
             to: before_second,
         })
         .unwrap();
@@ -75,7 +76,7 @@ fn socket_rewind_restores_context_and_a_busy_rewind_is_refused_only_to_its_sende
                 ..
             } if matches!(record.as_ref(), Record::Rewind { to } if *to == before_second) => break,
             Down::Event {
-                event: Event::Refused { error, .. } | Event::Fault(error),
+                event: Event::Fault(error),
                 ..
             } => panic!("{error}"),
             Down::Failed { error, .. } => panic!("{error}"),
@@ -87,6 +88,7 @@ fn socket_rewind_restores_context_and_a_busy_rewind_is_refused_only_to_its_sende
     second
         .send(&Up::Subscribe {
             session: session.clone(),
+            after: None,
         })
         .unwrap();
     assert!(matches!(
@@ -98,6 +100,7 @@ fn socket_rewind_restores_context_and_a_busy_rewind_is_refused_only_to_its_sende
     ));
     first
         .send(&Up::Prompt {
+            tag: 4,
             session: session.clone(),
             key: 4,
             text: "third-prompt".into(),
@@ -108,28 +111,22 @@ fn socket_rewind_restores_context_and_a_busy_rewind_is_refused_only_to_its_sende
 
     second
         .send(&Up::Rewind {
+            tag: 7,
             session: session.clone(),
-            key: 7,
             to: before_second,
         })
         .unwrap();
     loop {
         match daemon::next(&second) {
-            Down::Event {
-                session: of,
-                event: Event::Refused { client, key, error },
-            } => {
-                assert_eq!(of, session);
-                assert_eq!(client, second.identity());
-                assert_eq!(key, 7);
-                assert_eq!(error, "SessionBusy");
+            Down::Failed { tag, error } => {
+                assert_eq!(tag, 7);
+                assert_eq!(error.code, "SessionBusy");
                 break;
             }
             Down::Event {
                 event: Event::Fault(error),
                 ..
             } => panic!("{error}"),
-            Down::Failed { error, .. } => panic!("{error}"),
             _ => {}
         }
     }
@@ -139,17 +136,14 @@ fn socket_rewind_restores_context_and_a_busy_rewind_is_refused_only_to_its_sende
         .send(&Up::Read {
             session: session.clone(),
             tag: 9,
-            from: 0,
+            before: 1,
             limit: 1,
         })
         .unwrap();
     loop {
         match daemon::next(&first) {
             Down::Page { tag: 9, .. } => break,
-            Down::Event {
-                event: Event::Refused { .. },
-                ..
-            } => panic!("another client's refusal leaked"),
+
             Down::Failed { error, .. } => panic!("{error}"),
             _ => {}
         }

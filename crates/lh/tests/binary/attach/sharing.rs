@@ -6,6 +6,7 @@ fn subscribe(connection: &mut lh_daemon::client::Connection, session: &str) {
     connection
         .send(&Up::Subscribe {
             session: session.into(),
+            after: None,
         })
         .unwrap();
     assert!(matches!(

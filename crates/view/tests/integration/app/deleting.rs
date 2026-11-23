@@ -63,7 +63,8 @@ fn the_session_on_screen_is_deleted_after_a_confirmation() {
         [
             leave("root"),
             Intent::Send(Up::Subscribe {
-                session: "other".into()
+                session: "other".into(),
+                after: None
             })
         ]
     );
@@ -128,7 +129,11 @@ fn a_delete_that_fails_and_one_lost_with_the_connection_are_not_called_done() {
     app.handle(
         Occurrence::Down(Down::Failed {
             tag,
-            error: "SessionRuns: stop it first".into(),
+            error: lh_session::protocol::WireError {
+                code: "SessionRuns".into(),
+                summary: "SessionRuns: stop it first".into(),
+                detail: None,
+            },
         }),
         0,
     );
@@ -245,7 +250,17 @@ fn a_refusal_of_the_delete_reaches_the_status_line() {
     };
 
     let error = "SessionRuns: stop it first".to_owned();
-    app.handle(Occurrence::Down(Down::Failed { tag, error }), 0);
+    app.handle(
+        Occurrence::Down(Down::Failed {
+            tag,
+            error: lh_session::protocol::WireError {
+                code: error.clone(),
+                summary: error,
+                detail: None,
+            },
+        }),
+        0,
+    );
 
     assert!(
         text(&mut app).contains("SessionRuns: stop it first"),

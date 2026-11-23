@@ -99,18 +99,18 @@ fn the_previous_jump_at_the_first_loaded_prompt_reads_earlier_history() {
         app.handle(head(8), 0),
         [
             Intent::Send(Up::Read {
-                tag: 1,
+                tag: 2,
                 session: "root".into(),
-                from: 4,
-                limit: 4,
+                before: 8,
+                limit: 8,
             }),
-            files(2)
+            files(3)
         ]
     );
     let records = [started(2), user("loaded"), answer("reply"), done(2)];
     app.handle(
         Occurrence::Down(Down::Page {
-            tag: 1,
+            tag: 2,
             session: "root".into(),
             from: 4,
             records: records
@@ -129,9 +129,9 @@ fn the_previous_jump_at_the_first_loaded_prompt_reads_earlier_history() {
     assert_eq!(
         press(&mut app, char('[')),
         [Intent::Send(Up::Read {
-            tag: 3,
+            tag: 4,
             session: "root".into(),
-            from: 0,
+            before: 4,
             limit: 4,
         })]
     );
@@ -141,7 +141,7 @@ fn the_previous_jump_at_the_first_loaded_prompt_reads_earlier_history() {
     let records = [started(1), user("earlier"), answer("old reply"), done(1)];
     app.handle(
         Occurrence::Down(Down::Page {
-            tag: 3,
+            tag: 4,
             session: "root".into(),
             from: 0,
             records: records
@@ -188,7 +188,7 @@ fn tool_only_page(turn: u64, call_id: &str) -> Vec<Arc<Record>> {
 /// Extract the `(tag, from)` of any `Up::Read` intent.
 fn read_intent(intents: &[Intent]) -> Option<(u64, u64)> {
     intents.iter().find_map(|intent| match intent {
-        Intent::Send(Up::Read { tag, from, .. }) => Some((*tag, *from)),
+        Intent::Send(Up::Read { tag, before, .. }) => Some((*tag, *before)),
         _ => None,
     })
 }
@@ -198,8 +198,8 @@ fn read_intent(intents: &[Intent]) -> Option<(u64, u64)> {
 fn gg_pages_continuously_to_record_zero_and_cancels_on_other_navigation() {
     let mut app = app();
     app.open();
-    let (tag, from) = read_intent(&app.handle(head(16), 0)).expect("initial page");
-    assert_eq!(from, 12);
+    let (tag, before) = read_intent(&app.handle(head(16), 0)).expect("initial page");
+    assert_eq!(before, 16);
 
     // Deliver the newest page (records 12..16).
     let intents = app.handle(
@@ -219,7 +219,7 @@ fn gg_pages_continuously_to_record_zero_and_cancels_on_other_navigation() {
     // Single `g g` starts continuous fetching back to record 0.
     assert!(press(&mut app, char('g')).is_empty());
     let (tag, from) = read_intent(&press(&mut app, char('g'))).expect("page 8..12");
-    assert_eq!(from, 8);
+    assert_eq!(from, 12);
 
     // Page 8..12 arrives -> immediately requests 4..8 without another keypress.
     let (tag, from) = read_intent(&app.handle(
@@ -232,7 +232,7 @@ fn gg_pages_continuously_to_record_zero_and_cancels_on_other_navigation() {
         0,
     ))
     .expect("page 4..8");
-    assert_eq!(from, 4);
+    assert_eq!(from, 8);
 
     // Page 4..8 arrives -> immediately requests 0..4.
     let (tag, from) = read_intent(&app.handle(
@@ -245,7 +245,7 @@ fn gg_pages_continuously_to_record_zero_and_cancels_on_other_navigation() {
         0,
     ))
     .expect("page 0..4");
-    assert_eq!(from, 0);
+    assert_eq!(from, 4);
 
     // Page 0..4 arrives -> reaches record 0, stops fetching, and selects prompt 1.
     let intents = app.handle(
@@ -278,7 +278,7 @@ fn gg_pages_continuously_to_record_zero_and_cancels_on_other_navigation() {
 
     assert!(press(&mut app, char('g')).is_empty());
     let (tag, from) = read_intent(&press(&mut app, char('g'))).expect("page 8..12");
-    assert_eq!(from, 8);
+    assert_eq!(from, 12);
 
     // Pressing `j` cancels `Fetch::First`.
     press(&mut app, char('j'));
@@ -303,7 +303,7 @@ fn prev_prompt_pages_across_tool_only_pages_until_target_arrives() {
     let mut app = app();
     app.open();
     let (tag, from) = read_intent(&app.handle(head(12), 0)).expect("initial page");
-    assert_eq!(from, 8);
+    assert_eq!(from, 12);
 
     app.handle(
         Occurrence::Down(Down::Page {
@@ -322,7 +322,7 @@ fn prev_prompt_pages_across_tool_only_pages_until_target_arrives() {
     // Single `[[` asks for page 4..8.
     assert!(press(&mut app, char('[')).is_empty());
     let (tag, from) = read_intent(&press(&mut app, char('['))).expect("page 4..8");
-    assert_eq!(from, 4);
+    assert_eq!(from, 8);
 
     // Page 4..8 has no user prompt -> continues paging to 0..4 automatically.
     let (tag, from) = read_intent(&app.handle(
@@ -335,7 +335,7 @@ fn prev_prompt_pages_across_tool_only_pages_until_target_arrives() {
         0,
     ))
     .expect("page 0..4");
-    assert_eq!(from, 0);
+    assert_eq!(from, 4);
 
     // Page 0..4 contains the previous user prompt -> selects it and stops.
     let intents = app.handle(
@@ -358,7 +358,7 @@ fn scroll_up_prefetches_one_screen_before_row_zero() {
     let mut app = app();
     app.open();
     let (tag, from) = read_intent(&app.handle(head(8), 0)).expect("initial page");
-    assert_eq!(from, 4);
+    assert_eq!(from, 8);
 
     // A tall reply (~35 rows) so row 0 is more than one screen above the bottom.
     let tall: Vec<String> = (1..=35).map(|n| format!("line {n}")).collect();
@@ -388,7 +388,7 @@ fn scroll_up_prefetches_one_screen_before_row_zero() {
         }
     }
     let (_, from) = fetched.expect("prefetch triggered before row 0");
-    assert_eq!(from, 0);
+    assert_eq!(from, 4);
 }
 
 /// `g g` when `first == 0` issues no read; `[[` stops cleanly at `first == 0`
@@ -421,7 +421,7 @@ fn fetch_edge_cases_stop_cleanly_without_looping() {
 
     assert!(press(&mut app, char('[')).is_empty());
     let (tag, from) = read_intent(&press(&mut app, char('['))).expect("page 0..4");
-    assert_eq!(from, 0);
+    assert_eq!(from, 4);
 
     let intents = app.handle(
         Occurrence::Down(Down::Page {
@@ -452,7 +452,7 @@ fn fetch_edge_cases_stop_cleanly_without_looping() {
 
     assert!(press(&mut app, char('g')).is_empty());
     let (tag, from) = read_intent(&press(&mut app, char('g'))).expect("page 4..8");
-    assert_eq!(from, 4);
+    assert_eq!(from, 8);
 
     let intents = app.handle(
         Occurrence::Down(Down::Page {
@@ -523,7 +523,7 @@ fn disconnect_session_switch_and_search_cancel_multi_page_fetch() {
 
     assert!(press(&mut app, char('g')).is_empty());
     let (tag, from) = read_intent(&press(&mut app, char('g'))).expect("page 8..12");
-    assert_eq!(from, 8);
+    assert_eq!(from, 12);
 
     // Switch root -> other -> root before page arrives.
     sessions::choose(&mut app, "other");
@@ -578,7 +578,7 @@ fn disconnect_session_switch_and_search_cancel_multi_page_fetch() {
         0,
     ))
     .expect("search reads next page");
-    assert_eq!(from, 4);
+    assert_eq!(from, 8);
 
     // Close search menu: `Down::Page` settles `Fetch::Page` and stops.
     press(&mut app, Key::new(Code::Esc));

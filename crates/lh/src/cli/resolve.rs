@@ -8,7 +8,7 @@ use lh_core::{
 use lh_daemon::client::{self, Connection};
 use lh_host::clock::Clock;
 use lh_session::{
-    protocol::{Down, Event, Launch, Up},
+    protocol::{Down, Launch, Up},
     roster::{self, Brief},
 };
 use std::{
@@ -107,7 +107,8 @@ pub(super) fn create(
             } => Some(Ok(session)),
 
             Down::Failed { tag: CREATE, error } => {
-                Some(Err(Error::new("SessionNotCreated").with(Fact::Told(error))))
+                Some(Err(Error::new("SessionNotCreated")
+                    .with(Fact::Told(error.display_detail().to_owned()))))
             }
 
             _ => None,
@@ -172,8 +173,8 @@ impl Wanted {
         }
 
         let up = Up::Set {
+            tag: SETTLE,
             session: session.into(),
-            key: SETTLE,
             name: self.name,
             effort: self.effort,
             profile: self.profile,
@@ -181,23 +182,22 @@ impl Wanted {
             switch: None,
         };
 
-        ask(connection, &up, Some(client::WAIT), seen, |down| {
-            let Down::Event { session: of, event } = down else {
-                return None;
-            };
+        ask(
+            connection,
+            &up,
+            Some(client::WAIT),
+            seen,
+            |down| match down {
+                Down::Done { tag: SETTLE } => Some(Ok(())),
 
-            match event {
-                Event::Taken { key: SETTLE, .. } if of == session => Some(Ok(())),
-
-                Event::Refused {
-                    key: SETTLE, error, ..
-                } if of == session => {
-                    Some(Err(Error::new("SessionNotSet").with(Fact::Told(error))))
+                Down::Failed { tag: SETTLE, error } => {
+                    Some(Err(Error::new("SessionNotSet")
+                        .with(Fact::Told(error.display_detail().to_owned()))))
                 }
 
                 _ => None,
-            }
-        })
+            },
+        )
     }
 }
 

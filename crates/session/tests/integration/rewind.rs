@@ -7,14 +7,8 @@ use lh_session::{
     record::{Record, Seq},
 };
 
-const KEY: u64 = 90;
-
 fn rewind(session: &mut Session, to: Seq) {
-    session.feed(Input::Rewind {
-        client: CLIENT.into(),
-        key: KEY,
-        to,
-    });
+    session.feed(Input::Rewind { to });
 }
 
 /// The number of the record that holds this text, or this call's result.
@@ -41,14 +35,14 @@ fn refused(session: &mut Session, name: &str, records: usize) {
     let mut refusals = Vec::new();
 
     session.effects.retain(|effect| match effect {
-        Effect::Refused { client, key, error } => {
-            refusals.push((client.clone(), *key, error.name()));
+        Effect::Refused(error) => {
+            refusals.push(error.name());
             false
         }
         _ => true,
     });
 
-    assert_eq!(refusals, [(CLIENT.to_owned(), KEY, name)]);
+    assert_eq!(refusals, [name]);
     assert_eq!(session.log.len(), records);
 }
 

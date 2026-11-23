@@ -15,7 +15,7 @@ fn file(name: &str, about: &str) -> Loadable {
 fn offered() -> App {
     let mut app = following();
     let listed = Down::Loadable {
-        tag: 1,
+        tag: 2,
         files: vec![
             file("prompts/fix.md", ""),
             file("skill/review/SKILL.md", "How a change is reviewed."),
@@ -26,8 +26,9 @@ fn offered() -> App {
     app
 }
 
-fn sent(key: u64, text: &str, load: &[&str]) -> Vec<Intent> {
+fn sent(tag: u64, key: u64, text: &str, load: &[&str]) -> Vec<Intent> {
     vec![Intent::Send(Up::Prompt {
+        tag,
         session: "root".into(),
         key,
         text: text.into(),
@@ -42,15 +43,15 @@ fn a_prompt_of_the_way_in_that_names_a_file_waits_for_the_list() {
 
     let asked = app.begin("as @prompts/fix.md says".into());
     assert!(asked.is_empty());
-    assert_eq!(app.handle(head(0), 0), [files(1)]);
+    assert_eq!(app.handle(head(0), 0), [files(2)]);
 
     let listed = Down::Loadable {
-        tag: 1,
+        tag: 2,
         files: vec![file("prompts/fix.md", "")],
     };
     assert_eq!(
         app.handle(Occurrence::Down(listed), 0),
-        sent(1, "as @prompts/fix.md says", &["prompts/fix.md"])
+        sent(3, 1, "as @prompts/fix.md says", &["prompts/fix.md"])
     );
 
     // Where the files cannot be listed, it goes as it was written.
@@ -59,11 +60,11 @@ fn a_prompt_of_the_way_in_that_names_a_file_waits_for_the_list() {
     other.begin("mail @max about it".into());
     other.handle(head(0), 0);
 
-    let error = "UnknownProfile".into();
-    let failed = Down::Failed { tag: 1, error };
+    let error = lh_session::protocol::WireError::from(&lh_core::Error::new("UnknownProfile"));
+    let failed = Down::Failed { tag: 2, error };
     assert_eq!(
         other.handle(Occurrence::Down(failed), 0),
-        sent(1, "mail @max about it", &[])
+        sent(3, 1, "mail @max about it", &[])
     );
 }
 
@@ -73,7 +74,7 @@ fn an_at_where_a_word_begins_names_a_file_and_the_prompt_goes_with_it() {
 
     // The list is as the owner last gave it, and is asked for again.
     kind(&mut app, "as ");
-    assert_eq!(press(&mut app, char('@')), [files(2)]);
+    assert_eq!(press(&mut app, char('@')), [files(3)]);
     assert_eq!(app.focus(), Focus::Menu);
 
     assert!(border(&mut app).starts_with("─ send along · a file of a mount ─"));
@@ -93,7 +94,10 @@ fn an_at_where_a_word_begins_names_a_file_and_the_prompt_goes_with_it() {
     assert!(screen.contains(" sends 1 file along ─"));
 
     let text = "as @skill/review/SKILL.md says";
-    assert_eq!(enter(&mut app), sent(1, text, &["skill/review/SKILL.md"]));
+    assert_eq!(
+        enter(&mut app),
+        sent(4, 1, text, &["skill/review/SKILL.md"])
+    );
 
     // The command does the same from anywhere in a draft.
     kind(&mut app, "do");
@@ -104,7 +108,7 @@ fn an_at_where_a_word_begins_names_a_file_and_the_prompt_goes_with_it() {
     enter(&mut app);
     assert_eq!(
         enter(&mut app),
-        sent(2, "do @prompts/fix.md ", &["prompts/fix.md"])
+        sent(5, 2, "do @prompts/fix.md ", &["prompts/fix.md"])
     );
 }
 
@@ -133,7 +137,7 @@ fn what_names_no_file_stays_the_text_it_was_typed_as() {
     );
 
     let text = "a@b @max @ @nosuch/file @prompts/fix.md, @prompts/fix.md.";
-    assert_eq!(enter(&mut app), sent(1, text, &["prompts/fix.md"]));
+    assert_eq!(enter(&mut app), sent(4, 1, text, &["prompts/fix.md"]));
 
     // Leaving the list leaves the draft as it was.
     press(&mut app, char('@'));
@@ -145,7 +149,7 @@ fn what_names_no_file_stays_the_text_it_was_typed_as() {
     // Where no mount gives a file, the sign is text.
     let mut bare = following();
     kind(&mut bare, "@prompts/fix.md");
-    assert_eq!(enter(&mut bare), sent(1, "@prompts/fix.md", &[]));
+    assert_eq!(enter(&mut bare), sent(3, 1, "@prompts/fix.md", &[]));
 
     kind(&mut bare, "/load");
     enter(&mut bare);
@@ -157,15 +161,15 @@ fn a_prompt_sent_again_goes_with_its_files_again() {
     let mut app = offered();
 
     app.handle(Occurrence::Paste("@prompts/fix.md".into()), 0);
-    let prompt = sent(1, "@prompts/fix.md", &["prompts/fix.md"]);
+    let prompt = sent(3, 1, "@prompts/fix.md", &["prompts/fix.md"]);
     assert_eq!(enter(&mut app), prompt);
 
     app.handle(Occurrence::Lost(None), 0);
     let again = app.handle(Occurrence::Found, 10);
-    assert!(again.contains(&prompt[0]));
+    assert!(again.contains(&sent(5, 1, "@prompts/fix.md", &["prompts/fix.md"])[0]));
 
     // And the files are asked for again: the owner may be another.
-    assert_eq!(app.handle(head(0), 20), [files(2)]);
+    assert_eq!(app.handle(head(0), 20), [files(6)]);
 }
 
 #[test]
@@ -213,12 +217,12 @@ fn what_went_along_is_the_detail_of_a_prompt_and_only_the_person_s_part_comes_ba
     assert_eq!(app.focus(), Focus::Composer);
 
     let listed = Down::Loadable {
-        tag: 1,
+        tag: 2,
         files: vec![file("prompts/fix.md", "")],
     };
     app.handle(Occurrence::Down(listed), 0);
     assert_eq!(
         enter(&mut app),
-        sent(2, "as @prompts/fix.md says", &["prompts/fix.md"])
+        sent(4, 1, "as @prompts/fix.md says", &["prompts/fix.md"])
     );
 }

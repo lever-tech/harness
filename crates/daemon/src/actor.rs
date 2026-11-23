@@ -10,12 +10,10 @@
 use crate::log::{self, Log};
 use lh_core::{
     argv::{Argv, Shell},
-    conversation::{Message, Role},
     error::{Error, Fact, Result},
     model::Effort,
     record::Frame,
     status::{Phase, Status},
-    text,
     time::Moment,
 };
 use lh_host::file::{self, Directory, Open};
@@ -24,9 +22,9 @@ use lh_session::{
     machine::{
         Config, Effect, Input, Job, Machine, Now, Outside, Request, settings::SettingsChange,
     },
-    protocol::{Event, Glance, Stream},
+    protocol::{Event, Glance, Runtime, Stream, WireError},
     record::{Record, Seq, VERSION},
-    roster::{Ended, SAID},
+    roster::Ended,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -187,13 +185,13 @@ impl<T: Clone + Send + 'static> From<Sink<T>> for Broadcast<T> {
     }
 }
 
-/// What came of a keyed input: the session took it, or why it did not, or
-/// could not be opened to.
-pub type Taken = std::result::Result<(), String>;
+/// What came of a submitted input: the session took it, or why it did not,
+/// or could not be opened to.
+pub type Taken = std::result::Result<(), WireError>;
 
 pub enum Mail {
     Input(Input),
-    /// A keyed input whose sender hears what came of it, and the files a
+    /// A submitted input whose sender hears what came of it, and the files a
     /// prompt among them is sent with.
     Submit {
         input: Input,
@@ -207,15 +205,19 @@ pub enum Mail {
         input: Input,
         done: Sink<Taken>,
     },
-    /// A view wants what happens from now on. It first gets `Head`, and
-    /// what there is of a reply or a question. A view that falls behind is
-    /// dropped, and subscribes again.
-    Subscribe(Broadcast<Event>),
-    /// Up to `limit` records from `from` on: how a view pages the history.
+    /// A view wants what happens from now on. It first gets `Head` (with
+    /// bounded `catchup` when `after` is within budget), and what there is
+    /// of a reply or a question. A view that falls behind is dropped, and
+    /// subscribes again.
+    Subscribe {
+        after: Option<Seq>,
+        view: Broadcast<Event>,
+    },
+    /// Up to `limit` records ending at `before`, bounded by `PAGE_BYTES`.
     Read {
-        from: Seq,
+        before: Seq,
         limit: usize,
-        reply: Sink<Result<Vec<Record>>>,
+        reply: Sink<Result<(Seq, Vec<Record>)>>,
     },
     /// A point in the mail: the next report names it, and so says that it
     /// holds everything mailed before.
@@ -374,10 +376,8 @@ impl Report {
         }
 
         let mut state = State::default();
-        let mut standing = Standing::default();
-        log::scan(dir, |seq, record| {
+        log::scan(dir, |_, record| {
             state.apply(&record)?;
-            standing.record(seq, &record, &state);
             Ok(())
         })?;
 
@@ -387,8 +387,8 @@ impl Report {
             context_used: None,
             phase: None,
             call: None,
-            ended: standing.ended,
-            answer: standing.answer,
+            ended: state.ended().cloned(),
+            answer: state.last_answer().cloned(),
             views: 0,
             mark: 0,
             gone: true,
@@ -409,65 +409,6 @@ impl Report {
 /// Where an actor sends its reports.
 pub type Watcher = Box<dyn Fn(Report) + Send>;
 
-/// The last turn's end, kept as the records pass.
-#[derive(Default)]
-pub struct Standing {
-    /// The `started` record of the running or the last turn.
-    from: Seq,
-    ended: Option<Ended>,
-    answer: Option<Arc<str>>,
-}
-
-impl Standing {
-    /// Replays records in order, retaining the answer as it was at each Done.
-    pub fn replay(records: &[Record]) -> Result<(State, Self)> {
-        let mut state = State::default();
-        let mut standing = Self::default();
-        for (seq, record) in records.iter().enumerate() {
-            state.apply(record)?;
-            standing.record(seq as Seq, record, &state);
-        }
-        Ok((state, standing))
-    }
-
-    /// Takes a record that `state` already holds.
-    fn record(&mut self, seq: Seq, record: &Record, state: &State) {
-        match record {
-            Record::Started { .. } => {
-                *self = Self {
-                    from: seq,
-                    ended: None,
-                    answer: None,
-                };
-            }
-
-            Record::Done(done) => {
-                let said = |message: &Message| {
-                    let text = message.content.as_deref()?;
-                    let says = message.role == Role::Assistant && !text.is_empty();
-                    says.then(|| Arc::from(text))
-                };
-                let turn = state.context().iter().rev();
-                self.answer = turn
-                    .take_while(|slot| slot.source.seq > self.from)
-                    .find_map(|slot| said(&slot.message));
-
-                let failure = done.failure.as_ref();
-                let begins = |answer: &Arc<str>| text::prefix(answer.trim_start(), SAID).to_owned();
-
-                self.ended = Some(Ended {
-                    seq,
-                    outcome: done.outcome,
-                    error: failure.and_then(|failure| failure.error.clone()),
-                    said: self.answer.as_ref().map(begins),
-                });
-            }
-
-            _ => {}
-        }
-    }
-}
-
 /// Where a running turn is: its phase, and the call it is at.
 type At = (Phase, Option<String>);
 
@@ -475,15 +416,16 @@ fn at(status: Status) -> At {
     (status.phase, status.call)
 }
 
-/// What of a status a view cannot count by itself.
+/// What of a status or runtime affordances a view cannot count by itself.
 #[derive(PartialEq, Eq)]
 struct Shown {
     status: Option<(u64, lh_core::status::Phase, u32, Option<String>)>,
     retry: Option<u32>,
+    runtime: Runtime,
 }
 
 impl Shown {
-    fn of(status: &Option<Status>) -> Self {
+    fn of(status: &Option<Status>, runtime: Runtime) -> Self {
         Self {
             status: status
                 .as_ref()
@@ -492,6 +434,7 @@ impl Shown {
                 .as_ref()
                 .and_then(|s| s.retry.as_ref())
                 .map(|r| r.attempt),
+            runtime,
         }
     }
 }
@@ -510,7 +453,6 @@ pub struct Actor<W> {
     /// Records written but not synced yet, so not shown yet.
     written: Vec<Event>,
     shown: Shown,
-    standing: Standing,
     /// Whoever asked for the warm request that is out, until it ends.
     warming: Option<Sink<Taken>>,
     watcher: Option<Watcher>,
@@ -552,7 +494,7 @@ impl<W: Workers> Actor<W> {
         config: Config,
         workers: W,
     ) -> Result<(Self, Receiver<Mail>)> {
-        let (state, standing) = Standing::replay(opening)?;
+        let state = State::replay(opening)?;
         let mut log = log()?;
 
         for record in opening {
@@ -561,8 +503,9 @@ impl<W: Workers> Actor<W> {
         log.sync()?;
 
         let (machine, first) = Machine::new(config, state)?;
-        let (mut actor, mailbox) = Self::around(machine, log, workers, standing);
+        let (mut actor, mailbox) = Self::around(machine, log, workers);
         actor.perform(first)?;
+        actor.shown = Shown::of(&None, actor.machine.runtime());
 
         Ok((actor, mailbox))
     }
@@ -575,15 +518,15 @@ impl<W: Workers> Actor<W> {
         now: Now,
     ) -> Result<(Self, Receiver<Mail>)> {
         let (log, records) = Log::open(dir)?;
-        let replayed = Standing::replay(&records)?;
-        Self::resume(log, replayed, config, None, workers, now)
+        let state = State::replay(&records)?;
+        Self::resume(log, state, config, None, workers, now)
     }
 
     /// Continues an already locked and replayed log without opening or
     /// replaying it a second time.
     pub fn resume(
         log: Log,
-        (state, standing): (State, Standing),
+        state: State,
         config: Config,
         profile: Option<(Frame, Vec<Shell>, BTreeMap<String, String>)>,
         workers: W,
@@ -598,23 +541,20 @@ impl<W: Workers> Actor<W> {
             machine.redescribe(agent_descriptions)?;
         }
 
-        let (mut actor, mailbox) = Self::around(machine, log, workers, standing);
+        let (mut actor, mailbox) = Self::around(machine, log, workers);
 
         actor.perform(first)?;
 
         let effects = actor.machine.recover(now);
         actor.perform(effects)?;
+        actor.shown = Shown::of(&actor.machine.status(now.at), actor.machine.runtime());
 
         Ok((actor, mailbox))
     }
 
-    fn around(
-        machine: Machine,
-        log: Log,
-        workers: W,
-        standing: Standing,
-    ) -> (Self, Receiver<Mail>) {
+    fn around(machine: Machine, log: Log, workers: W) -> (Self, Receiver<Mail>) {
         let (inbox, mailbox) = mailbox();
+        let shown = Shown::of(&None, machine.runtime());
 
         let actor = Self {
             machine,
@@ -626,8 +566,7 @@ impl<W: Workers> Actor<W> {
             subscribers: Vec::new(),
             stream: Stream::default(),
             written: Vec::new(),
-            shown: Shown::of(&None),
-            standing,
+            shown,
             warming: None,
             watcher: None,
             told: (0, None, 0, 0),
@@ -702,12 +641,39 @@ impl<W: Workers> Actor<W> {
 
             Mail::Warm { input, done } => self.warm(input, done, now),
 
-            Mail::Subscribe(mut view) => {
-                let mut events = vec![Event::Head {
+            Mail::Subscribe { after, mut view } => {
+                let catchup = match after {
+                    Some(after) => self
+                        .log
+                        .read_after(
+                            after,
+                            crate::transport::PAGE_RECORDS,
+                            crate::transport::PAGE_BYTES,
+                        )
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(Arc::new)
+                        .collect(),
+                    None => Vec::new(),
+                };
+                let mut head = Event::Head {
                     next: self.log.len(),
                     glance: Box::new(self.machine.state().glance().clone()),
                     status: self.machine.status(now.at),
-                }];
+                    runtime: self.machine.runtime(),
+                    catchup,
+                };
+                if let Event::Head { catchup, .. } = &head
+                    && !catchup.is_empty()
+                    && Self::encode_event(self.session.as_deref().unwrap_or(""), &head).is_none()
+                    && let Event::Head { catchup, .. } = &mut head
+                {
+                    catchup.clear();
+                }
+
+                let mut events = vec![head];
 
                 events.extend(self.stream.events().into_iter().map(Event::Live));
 
@@ -721,11 +687,14 @@ impl<W: Workers> Actor<W> {
             }
 
             Mail::Read {
-                from,
+                before,
                 limit,
                 mut reply,
             } => {
-                reply.send(self.log.read(from, limit));
+                reply.send(
+                    self.log
+                        .read_before(before, limit, crate::transport::PAGE_BYTES),
+                );
             }
 
             Mail::Mark(mark) => self.mark = mark,
@@ -736,7 +705,10 @@ impl<W: Workers> Actor<W> {
                 // A view that is gone is found by writing to it.
                 let status = self.machine.status(now.at);
                 let idle = status.is_none();
-                self.publish(Event::Status(status));
+                self.publish(Event::Status {
+                    status,
+                    runtime: self.machine.runtime(),
+                });
 
                 leaves = idle && self.subscribers.is_empty();
             }
@@ -762,14 +734,11 @@ impl<W: Workers> Actor<W> {
             Err(refused) => vec![refused],
 
             Ok(()) => match input {
-                Input::Settings {
-                    client,
-                    key,
-                    change,
-                } if change.profile.is_some() && change.frame.is_none()
-                    || change.shell.is_some() && change.shells.is_none() =>
+                Input::Settings { change }
+                    if change.profile.is_some() && change.frame.is_none()
+                        || change.shell.is_some() && change.shells.is_none() =>
                 {
-                    self.switch(client, key, change, now)
+                    self.switch(change, now)
                 }
 
                 input => self.machine.handle(input, now),
@@ -779,7 +748,14 @@ impl<W: Workers> Actor<W> {
         let came = self.perform(effects);
         self.opening = false;
 
-        self.finish(came)
+        let result = self.finish(came);
+        if self.warming.is_some()
+            && !self.machine.is_warming()
+            && let Some(mut done) = self.warming.take()
+        {
+            done.send(result.clone());
+        }
+        result
     }
 
     /// Before an idle session starts a new turn, reloads its profile if any
@@ -791,18 +767,13 @@ impl<W: Workers> Actor<W> {
             return Ok(());
         }
 
-        let Some((client, key)) = input.sender() else {
-            return Ok(());
-        };
-        let client = client.to_owned();
-
         let remade = match self.workers.refresh(self.machine.state()) {
             Ok(Some(remade)) => remade,
             Ok(None) => return Ok(()),
             Err(error) => {
                 self.workers.adopt(false);
 
-                let came = self.perform(vec![Effect::Refused { client, key, error }]);
+                let came = self.perform(vec![Effect::Refused(error)]);
                 return self.finish(came);
             }
         };
@@ -829,15 +800,12 @@ impl<W: Workers> Actor<W> {
         let before = self.cwds();
         let effects = self.machine.handle(
             Input::Settings {
-                client,
-                key,
                 change: Box::new(change),
             },
             now,
         );
 
-        let rejected =
-            |effect: &Effect| matches!(effect, Effect::Refused { .. } | Effect::Fault(_));
+        let rejected = |effect: &Effect| matches!(effect, Effect::Refused(_) | Effect::Fault(_));
         let taken = !effects.iter().any(rejected);
         self.workers.adopt(taken);
 
@@ -849,15 +817,15 @@ impl<W: Workers> Actor<W> {
         self.finish(came)
     }
 
-    fn finish(&mut self, came: Result<Option<String>>) -> Taken {
+    fn finish(&mut self, came: Result<Option<WireError>>) -> Taken {
         match came {
             Ok(None) => Ok(()),
             Ok(Some(refusal)) => Err(refusal),
 
             Err(error) => {
-                let fault = error.report(false);
+                let fault = WireError::from(&error);
                 self.publish(Event::Fault(fault.clone()));
-                self.fault = Some(fault.clone());
+                self.fault = Some(fault.summary.clone());
 
                 // Nobody will finish a warm of a session that faulted.
                 if let Some(mut done) = self.warming.take() {
@@ -874,18 +842,17 @@ impl<W: Workers> Actor<W> {
     /// session is busy, as the machine says of any input that comes then.
     fn warm(&mut self, input: Input, mut done: Sink<Taken>, now: Now) {
         if self.warming.is_some() {
-            done.send(Err(Error::new("SessionBusy").report(false)));
+            done.send(Err(WireError::from(&Error::new("SessionBusy"))));
             return;
         }
 
         self.warming = Some(done);
-
-        // A refusal, or a log that cannot be written: no request is out, so
-        // nothing else will answer.
-        if let Err(error) = self.take(input, &[], now)
+        let result = self.take(input, &[], now);
+        if self.warming.is_some()
+            && !self.machine.is_warming()
             && let Some(mut done) = self.warming.take()
         {
-            done.send(Err(error));
+            done.send(result);
         }
     }
 
@@ -894,12 +861,7 @@ impl<W: Workers> Actor<W> {
     /// read refuses the prompt.
     fn along(&mut self, input: &mut Input, load: &[String]) -> std::result::Result<(), Effect> {
         let Input::Prompt {
-            client,
-            key,
-            text,
-            own,
-            files,
-            ..
+            text, own, files, ..
         } = input
         else {
             return Ok(());
@@ -909,13 +871,9 @@ impl<W: Workers> Actor<W> {
         }
 
         let written = text.len();
-        let refused = |error| Effect::Refused {
-            client: client.clone(),
-            key: *key,
-            error,
-        };
-
-        self.workers.loaded(text, files, load).map_err(refused)?;
+        self.workers
+            .loaded(text, files, load)
+            .map_err(Effect::Refused)?;
         if text.len() > written {
             *own = Some(written);
         }
@@ -927,13 +885,7 @@ impl<W: Workers> Actor<W> {
     /// and not what that means: the workers read that, the machine takes it,
     /// and then the workers go on with what they read. A session at work
     /// reads nothing: the machine refuses it.
-    fn switch(
-        &mut self,
-        client: String,
-        key: u64,
-        mut change: Box<SettingsChange>,
-        now: Now,
-    ) -> Vec<Effect> {
+    fn switch(&mut self, mut change: Box<SettingsChange>, now: Now) -> Vec<Effect> {
         // Where each shell ran until now: one the session takes elsewhere
         // keeps its old directory for the target `-`.
         let before = self.cwds();
@@ -943,17 +895,13 @@ impl<W: Workers> Actor<W> {
         {
             self.workers.adopt(false);
 
-            return vec![Effect::Refused { client, key, error }];
+            return vec![Effect::Refused(error)];
         }
 
-        let input = Input::Settings {
-            client,
-            key,
-            change,
-        };
+        let input = Input::Settings { change };
         let effects = self.machine.handle(input, now);
 
-        let refused = |effect: &Effect| matches!(effect, Effect::Refused { .. });
+        let refused = |effect: &Effect| matches!(effect, Effect::Refused(_));
         let taken = !effects.iter().any(refused);
         self.workers.adopt(taken);
 
@@ -1038,7 +986,7 @@ impl<W: Workers> Actor<W> {
 
     /// Does what the machine asks. A refusal is not done but given back,
     /// for whoever sent what was refused: nobody else hears of it.
-    fn perform(&mut self, effects: Vec<Effect>) -> Result<Option<String>> {
+    fn perform(&mut self, effects: Vec<Effect>) -> Result<Option<WireError>> {
         let mut refusal = None;
 
         for effect in effects {
@@ -1055,7 +1003,6 @@ impl<W: Workers> Actor<W> {
 
                     let seq = self.log.append(&record)?;
                     self.stream.record(&record);
-                    self.standing.record(seq, &record, self.machine.state());
 
                     let record = Arc::from(record);
                     self.written.push(Event::Record { seq, record });
@@ -1096,17 +1043,7 @@ impl<W: Workers> Actor<W> {
                     self.publish(Event::Live(live));
                 }
 
-                // The attempt is on disk: whoever asked for the warm hears
-                // whether the prefix reached the provider.
-                Effect::Warmed { error } => {
-                    let said = error.map_or(Ok(()), |error| Err(error.report(false)));
-
-                    if let Some(mut done) = self.warming.take() {
-                        done.send(said);
-                    }
-                }
-
-                Effect::Refused { error, .. } => refusal = Some(error.report(false)),
+                Effect::Refused(error) => refusal = Some(WireError::from(&error)),
 
                 Effect::Fault(error) => return Err(error),
             }
@@ -1130,11 +1067,15 @@ impl<W: Workers> Actor<W> {
     /// it says the turn is.
     fn show_status(&mut self, now: Now) -> Option<At> {
         let status = self.machine.status(now.at);
-        let shown = Shown::of(&status);
+        let runtime = self.machine.runtime();
+        let shown = Shown::of(&status, runtime.clone());
 
         if shown != self.shown {
             self.shown = shown;
-            self.publish(Event::Status(status.clone()));
+            self.publish(Event::Status {
+                status: status.clone(),
+                runtime,
+            });
         }
         status.map(at)
     }
@@ -1152,15 +1093,16 @@ impl<W: Workers> Actor<W> {
         self.told = about.clone();
 
         let (phase, call) = about.1.unzip();
+        let state = self.machine.state();
 
         watcher(Report {
-            glance: self.machine.state().glance().clone(),
+            glance: state.glance().clone(),
             context_tokens: self.machine.compaction_threshold(),
             context_used: self.machine.compaction_context(),
             phase,
             call: call.flatten(),
-            ended: self.standing.ended.clone(),
-            answer: self.standing.answer.clone(),
+            ended: state.ended().cloned(),
+            answer: state.last_answer().cloned(),
             views: self.subscribers.len(),
             mark: self.mark,
             gone,
@@ -1169,28 +1111,30 @@ impl<W: Workers> Actor<W> {
         });
     }
 
+    fn encode_event(session: &str, event: &Event) -> Option<Arc<[u8]>> {
+        #[derive(Serialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum Wire<'a> {
+            Event { session: &'a str, event: &'a Event },
+        }
+
+        crate::transport::encode(
+            &Wire::Event { session, event },
+            crate::transport::LINE_LIMIT,
+        )
+        .ok()
+        .map(Arc::from)
+    }
+
     fn publish(&mut self, event: Event) {
         if self.subscribers.is_empty() {
             return;
         }
 
-        let bytes = self.session.as_deref().and_then(|session| {
-            #[derive(Serialize)]
-            #[serde(tag = "type", rename_all = "snake_case")]
-            enum Wire<'a> {
-                Event { session: &'a str, event: &'a Event },
-            }
-
-            crate::transport::encode(
-                &Wire::Event {
-                    session,
-                    event: &event,
-                },
-                crate::transport::LINE_LIMIT,
-            )
-            .ok()
-            .map(Arc::from)
-        });
+        let bytes = self
+            .session
+            .as_deref()
+            .and_then(|session| Self::encode_event(session, &event));
 
         self.subscribers
             .retain_mut(|view| view.send_encoded(&event, bytes.as_ref()));
@@ -1258,7 +1202,10 @@ mod tests {
             tx2.send(bytes.cloned()).is_ok()
         }));
 
-        let event = Event::Status(None);
+        let event = Event::Status {
+            status: None,
+            runtime: Runtime::default(),
+        };
         actor.publish(event.clone());
 
         let first = rx1.recv().unwrap().expect("pre-encoded bytes");

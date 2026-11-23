@@ -52,6 +52,7 @@ const REPEAT: u32 = 10_000;
 const NOTICE_MS: u64 = 6_000;
 
 /// What happened, as a surface saw it.
+#[allow(clippy::large_enum_variant)]
 pub enum Occurrence {
     Key(Key),
     /// Text put in at once: never a command, never a send.
@@ -242,7 +243,7 @@ impl App {
             width,
             height,
             key: 0,
-            tag: 0,
+            tag: 1,
             now_ms: 0,
             creating: None,
             deleting: None,
@@ -284,7 +285,7 @@ impl App {
     pub fn open(&mut self) -> Vec<Intent> {
         self.watching = true;
 
-        let mut intents = vec![Intent::Send(Up::Watch), Intent::Send(Up::Recall)];
+        let mut intents = vec![Intent::Send(Up::Watch), Intent::Send(Up::Recall { tag: 1 })];
 
         self.want(&mut intents);
         intents
@@ -728,7 +729,7 @@ impl App {
 
             Down::Failed { tag, error } if self.creating == Some(tag) => {
                 self.creating = None;
-                self.tell(format!("no new session: {error}"));
+                self.tell(format!("no new session: {}", error.summary));
             }
 
             Down::Profiles { profiles, .. } => self.offer(profiles),
@@ -741,7 +742,7 @@ impl App {
             // sending one says why.
             Down::Failed { tag, .. } if self.listed(tag, Vec::new(), intents) => {}
 
-            Down::Recall { prompts } => self.recalled(prompts),
+            Down::Recall { prompts, .. } => self.recalled(prompts),
 
             Down::Gone { sessions } => self.departed(&sessions, false, intents),
             Down::Deleted { sessions } => self.departed(&sessions, true, intents),
@@ -750,6 +751,10 @@ impl App {
             // known to be finished. Another client's delete is not this
             // client's to call done.
             Down::Done { tag } => {
+                for view in self.views() {
+                    view.sent_done(tag);
+                }
+
                 if let Some((_, label)) = self.deleting.take_if(|asked| asked.0 == tag) {
                     self.tell(format!("{label} deleted: its files are gone"));
                 } else {
@@ -768,25 +773,24 @@ impl App {
             }
 
             Down::Failed { tag, error } => {
-                let mut warmed = None;
+                let mut claimed = None;
                 for view in self.views() {
                     view.settle(tag);
-                    if view.warmed(tag) {
-                        warmed = Some(view.session.clone());
+                    if let Some(message) = view.refused(tag, &error) {
+                        claimed = Some((view.session.clone(), message));
                     }
                 }
                 self.deleting.take_if(|asked| asked.0 == tag);
 
-                let message = match warmed {
-                    Some(session) => {
-                        let why = view::worded(&error);
+                let message = match claimed {
+                    Some((session, message)) => {
                         if session == self.view.session {
-                            why
+                            message
                         } else {
-                            format!("{}: {why}", self.label(&session))
+                            format!("{}: {message}", self.label(&session))
                         }
                     }
-                    None => error,
+                    None => view::worded(&error),
                 };
                 self.tell(message);
             }

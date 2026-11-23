@@ -51,6 +51,12 @@ fn spending(app: &mut App) {
         next: 0,
         glance: Box::new(glance),
         status: None,
+        runtime: lh_session::protocol::Runtime {
+            context_used: Some(42_400),
+            context_tokens: Some(1_000_000),
+            ..Default::default()
+        },
+        catchup: Vec::new(),
     };
 
     app.open();
@@ -100,6 +106,21 @@ fn the_border_gives_way_in_the_order_it_says_things() {
     // The answers take the whole width: the left keeps what their room
     // holds whole.
     ask_to_run(&mut app, "ls");
+    app.handle(
+        event(Event::Status {
+            status: Some(lh_core::status::Status {
+                phase: Phase::Approval,
+                call: Some("ls".into()),
+                ..working()
+            }),
+            runtime: lh_session::protocol::Runtime {
+                context_used: Some(42_400),
+                context_tokens: Some(1_000_000),
+                ..Default::default()
+            },
+        }),
+        0,
+    );
     assert_eq!(
         border(&mut app, 80),
         "─ root · $1.50 · 42k/1M · 1 agent at work ─────── y allow · n deny · esc later ─"
@@ -185,6 +206,21 @@ fn a_question_put_off_keeps_the_cost_and_the_context() {
     let mut app = app();
     spending(&mut app);
     ask_to_run(&mut app, "ls");
+    app.handle(
+        event(Event::Status {
+            status: Some(lh_core::status::Status {
+                phase: Phase::Approval,
+                call: Some("ls".into()),
+                ..working()
+            }),
+            runtime: lh_session::protocol::Runtime {
+                context_used: Some(42_400),
+                context_tokens: Some(1_000_000),
+                ..Default::default()
+            },
+        }),
+        0,
+    );
 
     // Esc puts the question off without replacing the session facts.
     press(&mut app, Key::new(Code::Esc));
@@ -228,6 +264,12 @@ fn a_profile_switch_clears_the_context_until_the_next_count() {
             next: 0,
             glance: Box::new(glance),
             status: None,
+            runtime: lh_session::protocol::Runtime {
+                context_used: Some(42_400),
+                context_tokens: Some(200_000),
+                ..Default::default()
+            },
+            catchup: Vec::new(),
         }),
         0,
     );
@@ -239,6 +281,17 @@ fn a_profile_switch_clears_the_context_until_the_next_count() {
     // A profile switch writes a frame: what the old model was asked is no
     // longer what this one is.
     app.handle(recorded(0, frame), 0);
+    app.handle(
+        event(Event::Status {
+            status: None,
+            runtime: lh_session::protocol::Runtime {
+                context_used: None,
+                context_tokens: Some(200_000),
+                ..Default::default()
+            },
+        }),
+        0,
+    );
     known(&mut app, vec![paid("root", 1.2)], 0);
 
     let line = border(&mut app, 100);
@@ -248,7 +301,17 @@ fn a_profile_switch_clears_the_context_until_the_next_count() {
     // current input and the threshold on the new model.
     app.handle(recorded(1, recounted), 0);
     assert!(border(&mut app, 100).contains("· 41k "));
-    known(&mut app, vec![gauge(paid("root", 1.2), 41_300, 200_000)], 0);
+    app.handle(
+        event(Event::Status {
+            status: None,
+            runtime: lh_session::protocol::Runtime {
+                context_used: Some(41_300),
+                context_tokens: Some(200_000),
+                ..Default::default()
+            },
+        }),
+        0,
+    );
 
     let line = border(&mut app, 100);
     assert!(line.contains("· 41k/200k "), "{line}");
@@ -273,6 +336,8 @@ fn the_cost_before_the_brief_comes_is_what_the_view_holds() {
             next: 0,
             glance: Box::new(glance),
             status: None,
+            runtime: Default::default(),
+            catchup: Vec::new(),
         }),
         0,
     );
@@ -307,6 +372,8 @@ fn the_compaction_gauge_uses_both_numbers_from_the_brief() {
             next: 0,
             glance: Box::new(glance),
             status: None,
+            runtime: Default::default(),
+            catchup: Vec::new(),
         }),
         0,
     );
@@ -319,7 +386,17 @@ fn the_compaction_gauge_uses_both_numbers_from_the_brief() {
     assert!(line.contains("· 42k "), "{line}");
 
     // The owner counts additions made after the last provider measurement.
-    known(&mut app, vec![gauge(paid("root", 1.2), 80_000, 160_000)], 0);
+    app.handle(
+        event(Event::Status {
+            status: None,
+            runtime: lh_session::protocol::Runtime {
+                context_used: Some(80_000),
+                context_tokens: Some(160_000),
+                ..Default::default()
+            },
+        }),
+        0,
+    );
 
     let line = border(&mut app, 100);
     assert!(line.contains("· 80k/160k "), "{line}");

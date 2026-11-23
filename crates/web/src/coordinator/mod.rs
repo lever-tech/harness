@@ -79,6 +79,7 @@ enum Hello {
 
 /// A prompt this page sent that nothing has settled.
 struct Pending {
+    tag: u64,
     session: String,
     key: u64,
     text: String,
@@ -94,6 +95,7 @@ struct Pending {
 impl Pending {
     fn prompt(&self) -> Up {
         Up::Prompt {
+            tag: self.tag,
             session: self.session.clone(),
             key: self.key,
             text: self.text.clone(),
@@ -106,7 +108,7 @@ impl Pending {
 struct Reading {
     tag: u64,
     session: String,
-    from: Seq,
+    before: Seq,
     limit: usize,
 }
 
@@ -376,17 +378,9 @@ impl Coordinator {
 
     fn earlier_fits(&self) -> bool {
         let first = self.mirror.history().first();
-        let limit = first.min(PAGE as Seq) as usize;
 
-        self.oversize_at != Some(first) && self.held().saturating_add(limit) <= RECORDS_MOST
+        self.oversize_at != Some(first) && self.held() < RECORDS_MOST
     }
-}
-
-/// What a refusal or a failure says, in one line a person reads.
-fn one_line(error: &str) -> String {
-    let words: Vec<&str> = error.lines().map(str::trim).collect();
-
-    words.join(" · ")
 }
 
 /// A line of the owner's without the line feeds its framing may have left.

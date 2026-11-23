@@ -104,6 +104,8 @@ fn the_mark_stands_beside_how_to_begin_only_where_all_of_it_shows() {
         next: 0,
         glance: Box::new(glance),
         status: None,
+        runtime: Default::default(),
+        catchup: Vec::new(),
     };
 
     app.open();
@@ -150,6 +152,8 @@ fn a_session_nothing_happened_in_says_how_to_begin() {
         next: 0,
         glance: Box::new(glance),
         status: None,
+        runtime: Default::default(),
+        catchup: Vec::new(),
     };
 
     app.open();
@@ -196,6 +200,8 @@ fn a_session_nothing_happened_in_says_the_servers_it_holds_and_not_the_profiles_
         next: 0,
         glance: Box::new(glance),
         status: None,
+        runtime: Default::default(),
+        catchup: Vec::new(),
     };
 
     app.open();
@@ -210,7 +216,11 @@ fn a_session_nothing_happened_in_says_the_servers_it_holds_and_not_the_profiles_
 #[test]
 fn feedback_wraps_above_the_phase_on_the_border() {
     let mut app = following();
-    let error = "cannot do that here, it is too far".into();
+    let error = lh_session::protocol::WireError {
+        code: "Error".into(),
+        summary: "cannot do that here, it is too far".into(),
+        detail: None,
+    };
 
     status(&mut app, Phase::Thinking, None);
     app.handle(Occurrence::Down(Down::Failed { tag: 99, error }), 0);
@@ -238,6 +248,8 @@ fn the_border_says_a_part_whole_or_not_at_all() {
             next: 0,
             glance: Box::new(glance),
             status: None,
+            runtime: Default::default(),
+            catchup: Vec::new(),
         }),
         0,
     );
@@ -282,6 +294,8 @@ fn the_border_says_what_a_person_weighs_before_the_next_prompt() {
             next: 0,
             glance: Box::new(glance.clone()),
             status: None,
+            runtime: Default::default(),
+            catchup: Vec::new(),
         })
     };
 
@@ -404,6 +418,8 @@ fn the_default_border_says_the_effort_the_profile_chose() {
             next: 0,
             glance: Box::new(glance),
             status: None,
+            runtime: Default::default(),
+            catchup: Vec::new(),
         })
     };
 
@@ -457,6 +473,8 @@ fn the_mark_at_the_top_is_no_row_of_the_history() {
             next: 0,
             glance: Box::new(glance),
             status: None,
+            runtime: Default::default(),
+            catchup: Vec::new(),
         }),
         0,
     );
@@ -614,6 +632,8 @@ fn the_caret_stays_at_the_bottom_under_the_mark() {
             next: 0,
             glance: Box::new(glance),
             status: None,
+            runtime: Default::default(),
+            catchup: Vec::new(),
         }),
         0,
     );
