@@ -17,7 +17,14 @@ impl OwnedChild {
         let mut grace = CleanupBudget::new(capture.clock, Duration::from_millis(200));
         let until = grace.until;
         let clock = capture.clock;
-        while !(capture.eof() && exited(self.pid()).unwrap_or(false)) {
+        loop {
+            let leader_exited = exited(self.pid()).unwrap_or(false);
+            if leader_exited {
+                capture.exit = ExitWatch::Disarmed;
+            }
+            if capture.eof() && leader_exited {
+                break;
+            }
             let Some(polled) = grace.poll(clock, || capture.poll(until, None)) else {
                 break;
             };
@@ -36,6 +43,7 @@ impl OwnedChild {
         let _ = child.kill();
         let exit = child.wait()?;
         self.0.take();
+        capture.exit = ExitWatch::Disarmed;
         Ok(exit)
     }
 }
@@ -138,9 +146,11 @@ fn exit_watch_kqueue(pid: libc::pid_t) -> ExitWatch {
 
 #[cfg(target_os = "linux")]
 fn exit_watch_pidfd(pid: libc::pid_t) -> ExitWatch {
+    // Pass flags = 0 (Linux 5.3+) rather than `PIDFD_NONBLOCK` (Linux 5.10+):
+    // we only `poll()` and `close()` the descriptor, never `waitid(P_PIDFD)`.
     // SAFETY: `SYS_pidfd_open` accepts `(pid_t, unsigned int)` and returns a
     // new close-on-exec descriptor on success or -1 with errno set.
-    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, libc::PIDFD_NONBLOCK) };
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0 as libc::c_uint) };
     if fd >= 0 {
         // SAFETY: `pidfd_open` just returned this live descriptor; `OwnedFd` takes sole ownership.
         return ExitWatch::Fd(unsafe { OwnedFd::from_raw_fd(fd as RawFd) });
