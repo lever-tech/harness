@@ -15,6 +15,7 @@ use crate::{
 };
 use lh_core::{
     argv::{self, Shell},
+    compaction,
     conversation::{
         Call, Message, PROMPT_LIMIT, Prompt, Skip, Status, ToolResult, Transcript, child_named,
     },
@@ -27,6 +28,7 @@ use lh_core::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
+    slice,
     sync::Arc,
 };
 
@@ -41,6 +43,8 @@ pub struct Slot {
     /// rewind that carried it over.
     pub placed: Seq,
     pub message: Arc<Message>,
+    /// Cached `compaction::estimate` for `message`.
+    pub tokens: u64,
 }
 
 /// A context the session had, from the record that began it. Within one,
@@ -61,15 +65,16 @@ pub struct State {
     next: Seq,
     header: Option<Header>,
     frame: Option<Frame>,
+    frame_overhead: u64,
     settings: Option<Settings>,
     grant: Option<Arc<Grant>>,
 
     /// Every context so far; the last is the one requests send. The earlier
     /// ones are what a rewind restores.
     contexts: Vec<Context>,
-    /// Every message that was ever in a context, by its source: what an
-    /// edit's `Keep` names.
-    messages: BTreeMap<Source, Arc<Message>>,
+    /// Every message that was ever in a context, by its source, with its
+    /// cached token estimate: what an edit's `Keep` names.
+    messages: BTreeMap<Source, (Arc<Message>, u64)>,
     /// The current context's calls and results, checked as they come.
     transcript: Transcript,
 
@@ -102,6 +107,7 @@ impl Default for State {
             next: 0,
             header: None,
             frame: None,
+            frame_overhead: 0,
             settings: None,
             grant: None,
             contexts: vec![Context {
@@ -158,6 +164,11 @@ impl State {
 
     pub fn frame(&self) -> Option<&Frame> {
         self.frame.as_ref()
+    }
+
+    /// Cached system-message and tool-definition token estimate for the active frame.
+    pub fn frame_overhead(&self) -> u64 {
+        self.frame_overhead
     }
 
     /// The grant in force: the last the log holds.
@@ -357,7 +368,7 @@ impl State {
 
             Record::Frame(frame) => {
                 require(frame.valid())?;
-                self.frame = Some(frame.clone());
+                self.set_frame(frame);
                 self.measured_len = 0;
             }
 
@@ -512,15 +523,23 @@ impl State {
         self.contexts.last().expect("a state always has a context")
     }
 
+    fn set_frame(&mut self, frame: &Frame) {
+        let system = compaction::estimate(&[frame.system()]);
+        self.frame_overhead = system.saturating_add(compaction::overhead(frame));
+        self.frame = Some(frame.clone());
+    }
+
     fn place(&mut self, source: Source, placed: Seq, message: Arc<Message>) {
+        let tokens = compaction::estimate(slice::from_ref(message.as_ref()));
         self.names.message(source, &message);
-        self.messages.insert(source, message.clone());
+        self.messages.insert(source, (message.clone(), tokens));
 
         let context = self.contexts.last_mut().expect("a context");
         context.slots.push(Slot {
             source,
             placed,
             message,
+            tokens,
         });
     }
 
@@ -547,17 +566,18 @@ impl State {
         let mut slots = Vec::with_capacity(edit.entries.len());
 
         for (index, entry) in edit.entries.iter().enumerate() {
-            let (source, message) = match entry {
+            let (source, message, tokens) = match entry {
                 Entry::Keep(source) => {
-                    let kept = self.messages.get(source).ok_or_else(invalid)?;
-                    (*source, kept.clone())
+                    let (kept, tokens) = self.messages.get(source).ok_or_else(invalid)?;
+                    (*source, kept.clone(), *tokens)
                 }
                 Entry::New(message) => {
                     let source = Source {
                         seq,
                         entry: index as u32 + 1,
                     };
-                    (source, Arc::new((**message).clone()))
+                    let tokens = compaction::estimate(slice::from_ref(message));
+                    (source, Arc::new((**message).clone()), tokens)
                 }
             };
 
@@ -565,16 +585,18 @@ impl State {
                 source,
                 placed: seq,
                 message,
+                tokens,
             });
         }
 
         Transcript::sendable(slots.iter().map(|slot| &*slot.message))?;
 
         for slot in &slots {
-            self.messages.insert(slot.source, slot.message.clone());
+            self.messages
+                .insert(slot.source, (slot.message.clone(), slot.tokens));
         }
         if let Some(frame) = &edit.frame {
-            self.frame = Some(frame.clone());
+            self.set_frame(frame);
         }
         self.names.edited(&slots);
 
@@ -773,5 +795,97 @@ mod tests {
         state.apply(&turn[1]).unwrap();
 
         assert!(state.queue().is_empty());
+    }
+
+    #[test]
+    fn cached_token_estimates_match_compaction_estimate_across_inserts_edits_and_rewinds() {
+        let assert_cached = |state: &State| {
+            let frame = state.frame().expect("frame present");
+            let expected_overhead =
+                compaction::estimate(&[frame.system()]).saturating_add(compaction::overhead(frame));
+            assert_eq!(state.frame_overhead(), expected_overhead);
+
+            let messages: Vec<Message> = state
+                .context()
+                .iter()
+                .map(|slot| (*slot.message).clone())
+                .collect();
+            let cached_sum = state
+                .context()
+                .iter()
+                .fold(0_u64, |sum, slot| sum.saturating_add(slot.tokens));
+
+            for slot in state.context() {
+                let expected = compaction::estimate(slice::from_ref(slot.message.as_ref()));
+                assert_eq!(slot.tokens, expected);
+            }
+            assert_eq!(cached_sum, compaction::estimate(&messages));
+        };
+
+        let mut state = State::replay(&two_turns()).unwrap();
+        assert_cached(&state);
+
+        // Record 10: a new frame with tool definitions updates frame_overhead.
+        let new_frame = records(json!([{
+            "type": "frame",
+            "endpoint": "https://example.test/v1",
+            "wire": "chat_completions",
+            "model": "m",
+            "effort": null,
+            "max_tokens": null,
+            "instructions": "be thorough and cite sources",
+            "tools": [{
+                "name": "shell",
+                "description": "run a command",
+                "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}
+            }],
+            "extra_body": null,
+            "cache_ttl": null
+        }]));
+        state.apply(&new_frame[0]).unwrap();
+        assert_cached(&state);
+
+        // Record 11: an edit with a new checkpoint, a kept slot, and a replacement frame.
+        let edit = records(json!([{
+            "type": "edit",
+            "kind": "compaction",
+            "entries": [
+                {"role": "assistant", "content": "summary of turn one", "prompt": "checkpoint"},
+                7,
+                8
+            ],
+            "frame": {
+                "endpoint": "https://example.test/v1",
+                "wire": "chat_completions",
+                "model": "m2",
+                "effort": null,
+                "max_tokens": null,
+                "instructions": "short",
+                "tools": [],
+                "extra_body": null,
+                "cache_ttl": null
+            }
+        }]));
+        state.apply(&edit[0]).unwrap();
+        assert_cached(&state);
+
+        // Record 12: another edit keeping the checkpoint and an older slot not in current context.
+        let edit2 = records(json!([{
+            "type": "edit",
+            "kind": "manual",
+            "entries": [[11, 1], 3]
+        }]));
+        state.apply(&edit2[0]).unwrap();
+        assert_cached(&state);
+
+        // Record 13: rewind back to turn 1.
+        let rewind_back = records(json!([{"type": "rewind", "to": 5}]));
+        state.apply(&rewind_back[0]).unwrap();
+        assert_cached(&state);
+
+        // Record 14: rewind forward to the first edit.
+        let rewind_forward = records(json!([{"type": "rewind", "to": 11}]));
+        state.apply(&rewind_forward[0]).unwrap();
+        assert_cached(&state);
     }
 }
