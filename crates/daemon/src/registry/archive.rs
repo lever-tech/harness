@@ -7,12 +7,16 @@
 //! removes it. Nothing of a session is changed on the way out, and lh keeps
 //! no other record of it: a person may move the directories themselves, and
 //! an lh that starts later finds what they left.
-use super::{Host, Registry, beside, scan, unknown};
+use super::{
+    Host, Registry, beside,
+    fs::{FsJob, FsWorker},
+    unknown,
+};
 use crate::actor::{Mail, Sink};
 use lh_core::error::{Error, Fact, Result};
 use lh_host::{file, session::id};
 use lh_session::protocol::Down;
-use std::{ffi::OsStr, path::PathBuf, thread};
+use std::{ffi::OsStr, path::PathBuf};
 
 /// The directory beside the sessions that holds those put away.
 const ARCHIVE: &str = "archive";
@@ -93,11 +97,14 @@ impl<H: Host> Registry<H> {
 
     /// Deletes the session `id`, with all beneath it. One in which anything
     /// runs stays: it is stopped first. The directory leaves the list by a
-    /// rename; a thread removes it and answers `reply`.
+    /// rename; the tracked FS worker removes it and answers `reply`.
     pub(super) fn delete(&mut self, id: &str, mut reply: Sink<Result<()>>) {
-        let taken = self.take_out(id);
+        if !self.fs.has_room() {
+            let _ = reply.send(Err(FsWorker::busy_error()));
+            return;
+        }
 
-        let (trash, _) = match taken {
+        let (trash, _) = match self.take_out(id) {
             Ok(taken) => taken,
             Err(error) => {
                 let _ = reply.send(Err(error));
@@ -105,13 +112,7 @@ impl<H: Host> Registry<H> {
             }
         };
 
-        thread::spawn(move || {
-            let done = beside::remove(&trash).map_err(|error| {
-                error.with(Fact::Reason("the rest is removed at the next start".into()))
-            });
-
-            let _ = reply.send(done);
-        });
+        self.fs.submit(FsJob::Delete { trash, reply });
     }
 
     /// Moves the session `id` out of the list, then tells every list.
@@ -163,23 +164,46 @@ impl<H: Host> Registry<H> {
         self.away.contains(root)
     }
 
-    /// Brings back the session `id` that was put away. The lists hear of
-    /// it as of any session found: by its brief.
-    pub(super) fn restore(&mut self, id: &str) -> Result<()> {
-        root(id)?;
-        if !id::valid_id(id) {
-            return Err(unknown(id));
+    /// Brings back the session `id` that was put away. The rename runs here;
+    /// scanning the restored session runs on the tracked FS worker so it never
+    /// blocks the registry thread.
+    pub(super) fn restore(&mut self, id: &str, mut reply: Sink<Result<()>>) {
+        if !self.fs.has_room() {
+            let _ = reply.send(Err(FsWorker::busy_error()));
+            return;
         }
-        let path = id::find(&self.shelf(), id).ok_or_else(|| unknown(id))?;
-        let name = path
-            .file_name()
-            .and_then(OsStr::to_str)
-            .ok_or_else(|| unknown(id))?;
 
-        file::move_dir(&path, &self.root.join(name))?;
-        self.away.remove(name);
+        let moved = (|| -> Result<String> {
+            root(id)?;
+            if !id::valid_id(id) {
+                return Err(unknown(id));
+            }
+            let path = id::find(&self.shelf(), id).ok_or_else(|| unknown(id))?;
+            let name = path
+                .file_name()
+                .and_then(OsStr::to_str)
+                .ok_or_else(|| unknown(id))?
+                .to_owned();
 
-        // It is home, and as unreadable there as it was when put away.
-        scan::session(&self.root, name, &self.inbox).readable()
+            file::move_dir(&path, &self.root.join(&name))?;
+            self.away.remove(&name);
+            Ok(name)
+        })();
+
+        let name = match moved {
+            Ok(name) => name,
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
+
+        let job = FsJob::Restore {
+            root: self.root.clone(),
+            name,
+            inbox: self.inbox.clone(),
+            reply,
+        };
+        self.fs.submit(job);
     }
 }

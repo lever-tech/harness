@@ -229,6 +229,7 @@ impl RegistryHost for Host {
             }
             None => Actor::draft(start.dir, &opening, machine, workers)?,
         };
+        actor.session(start.id);
         actor.watch(start.watcher, now);
         let handle = actor.handle();
         let clock = self.clock.clone();

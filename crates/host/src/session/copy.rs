@@ -8,27 +8,47 @@
 //! session as its owner would have left it by dying at that moment, and
 //! it opens as such a one does.
 use crate::{
+    cancel::Flag,
     error::PathLabel,
     file::{self, Directory, Open},
 };
 use lh_core::error::{Error, Result};
-use std::{fs, io, path::Path};
+use std::{
+    fs,
+    io::{self, Read, Write},
+    path::Path,
+    sync::atomic::Ordering,
+};
+
+const CHUNK: usize = 64 * 1024;
+
+fn cancelled(cancel: &Flag) -> Result<()> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(Error::new("Cancelled"));
+    }
+    Ok(())
+}
 
 /// Copies the directory `from` as `to`, which is not there: its files
 /// first, then the directories in it, each the same way. Nothing is
 /// followed out of it: what is neither a file nor a directory is left out,
 /// and so is a file that left while this looked, an unfinished write's.
-pub fn copy(from: &Path, to: &Path) -> Result<()> {
+///
+/// Checks `cancel` between entries and chunks so a shutdown does not wait
+/// for a large copy to finish.
+pub fn copy(from: &Path, to: &Path, cancel: &Flag) -> Result<()> {
+    cancelled(cancel)?;
     let source = Directory::open(from)?;
     let made = Directory::create(to)?;
     let mut below = Vec::new();
 
     for name in source.entries()? {
+        cancelled(cancel)?;
         let path = from.join(&name);
 
         match fs::symlink_metadata(&path) {
             Ok(found) if found.is_dir() => below.push(name),
-            Ok(found) if found.is_file() => one(&source, &made, &name)?,
+            Ok(found) if found.is_file() => one(&source, &made, &name, cancel)?,
             Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(Error::from(error).path(&path)),
@@ -36,17 +56,19 @@ pub fn copy(from: &Path, to: &Path) -> Result<()> {
     }
 
     for name in below {
-        copy(&from.join(&name), &to.join(&name))?;
+        copy(&from.join(&name), &to.join(&name), cancel)?;
     }
 
+    cancelled(cancel)?;
     made.sync()
 }
 
 /// Copies the file `name` of `from` into `to`, as private as it was.
 ///
 /// Uses copy-on-write cloning (`fclonefileat` on macOS, `FICLONE` on Linux)
-/// when the filesystem supports it, falling back to `io::copy` with `fsync`.
-fn one(from: &Directory, to: &Directory, name: &str) -> Result<()> {
+/// when the filesystem supports it, falling back to chunked copying with `fsync`.
+fn one(from: &Directory, to: &Directory, name: &str, cancel: &Flag) -> Result<()> {
+    cancelled(cancel)?;
     let Some(mut source) = file::missing(from.file(name, Open::Read))? else {
         return Ok(());
     };
@@ -64,11 +86,23 @@ fn one(from: &Directory, to: &Directory, name: &str) -> Result<()> {
     let cloned = false;
 
     if !cloned {
-        io::copy(&mut source, &mut copy)?;
+        copy_chunks(&mut source, &mut copy, cancel)?;
     }
     file::sync(&copy)?;
 
     Ok(())
+}
+
+fn copy_chunks(source: &mut impl Read, dest: &mut impl Write, cancel: &Flag) -> Result<()> {
+    let mut buffer = [0u8; CHUNK];
+    loop {
+        cancelled(cancel)?;
+        let read = source.read(&mut buffer)?;
+        if read == 0 {
+            return Ok(());
+        }
+        dest.write_all(&buffer[..read])?;
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -89,6 +123,7 @@ mod tests {
     fn a_directory_is_copied_whole_and_private_and_no_link_is_followed() {
         let dir = lh_testkit::tempdir();
         let (from, to) = (dir.path().join("from"), dir.path().join("to"));
+        let cancel = Flag::new(false);
 
         file::create_dir(&from.join("agents/review/objects")).unwrap();
         file::create_dir(&from.join("objects")).unwrap();
@@ -99,7 +134,7 @@ mod tests {
         symlink(dir.path().join("secret"), from.join("link")).unwrap();
         symlink(dir.path(), from.join("out")).unwrap();
 
-        copy(&from, &to).unwrap();
+        copy(&from, &to, &cancel).unwrap();
 
         let read = |path: &str| fs::read(to.join(path)).unwrap();
         assert_eq!(read("log.jsonl"), b"{}\n");
@@ -117,6 +152,19 @@ mod tests {
         assert_eq!(fs::metadata(&to).unwrap().mode() & 0o7777, 0o700);
 
         // Nothing is copied over what is there.
-        assert!(copy(&from, &to).is_err());
+        assert!(copy(&from, &to, &cancel).is_err());
+    }
+
+    #[test]
+    fn copy_stops_when_cancelled() {
+        let dir = lh_testkit::tempdir();
+        let (from, to) = (dir.path().join("from"), dir.path().join("to"));
+        file::create_dir(&from).unwrap();
+        file::create_file(&from.join("log.jsonl"), b"{}\n").unwrap();
+
+        let cancel = Flag::new(true);
+        let error = copy(&from, &to, &cancel).unwrap_err();
+        assert_eq!(error.name(), "Cancelled");
+        assert!(!to.exists());
     }
 }

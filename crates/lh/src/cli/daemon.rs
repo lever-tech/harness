@@ -11,7 +11,7 @@ use lh_host::{
     cancel::{self, Signals},
     clock::Clock,
     config,
-    file::{self, Directory, Open},
+    file::{self, Directory},
 };
 use std::{
     io::Write,
@@ -61,9 +61,11 @@ pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u
         None => lh_daemon::client::build(&std::env::current_exe()?)?,
     };
     let clock = Clock::from_env();
-    let directory = Directory::open(&state)?;
-    let journal = Journal::open(&directory, clock.clone());
-    let mut server = Server::bind(&state, build.clone(), journal).map_err(|error| {
+    let mut server = Server::bind_with(&state, build.clone(), |dir| {
+        Journal::cap(dir);
+        Journal::open(dir, clock.clone())
+    })
+    .map_err(|error| {
         if error.name() == "SocketInUse" {
             Error::new("DaemonAlreadyRunning").with(lh_core::error::Fact::Reason(
                 "a daemon is already running for this state directory".into(),
@@ -75,7 +77,8 @@ pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u
     // The names this owner holds, watched so that one taken away or
     // replaced ends the owner instead of leaving it under another's name.
     let watch = server.watch()?;
-    let log = directory.file(lh_daemon::socket::LOG, Open::Either)?;
+    let directory = Directory::open(&state)?;
+    let log = lh_daemon::socket::open_log(&directory)?;
     // SAFETY: only live owned descriptors; subsequent stdout/stderr, including
     // main's error path, go to this private append-only diagnostic file.
     unsafe {
