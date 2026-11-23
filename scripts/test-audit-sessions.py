@@ -348,6 +348,17 @@ class AuditTest(unittest.TestCase):
             self.assertEqual(alone["roots"], ["sessions"])
             self.assertEqual(alone["sessions"]["total"], 1)
 
+    def test_a_warm_attempt_is_counted_and_measured(self):
+        lines = opening() + [
+            attempt(purpose="warm", usage=usage(prompt=100, completion=1, cost=0.02)),
+        ]
+        with tempfile.TemporaryDirectory() as place:
+            State(place).write(SESSION, lines)
+            report = self.report(place)
+            self.assertEqual(report["turns"]["attempts"]["total"], 1)
+            self.assertEqual(report["turns"]["attempts"]["warm"], 1)
+            self.assertEqual(report["cost"]["unmeasured_attempts"], 0)
+
     def test_an_older_log_is_not_v30(self):
         with tempfile.TemporaryDirectory() as place:
             state = State(place)

@@ -116,7 +116,7 @@ impl Machine {
         let mut settings = self.state.settings().cloned().unwrap_or_else(|| Settings {
             name: None,
             profile: self.config.grant.own().profile.clone(),
-            effort: None,
+            effort: self.config.default_effort,
             shells: None,
             off: BTreeMap::new(),
         });

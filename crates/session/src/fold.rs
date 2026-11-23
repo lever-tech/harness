@@ -837,7 +837,6 @@ mod tests {
             "endpoint": "https://example.test/v1",
             "wire": "chat_completions",
             "model": "m",
-
             "max_tokens": 0,
             "instructions": "should not take effect",
             "tools": [],
@@ -857,7 +856,6 @@ mod tests {
                 "endpoint": "https://example.test/v1",
                 "wire": "chat_completions",
                 "model": "m-refused",
-
                 "max_tokens": null,
                 "instructions": "should also not take effect",
                 "tools": [{"name": "shell"}],
@@ -875,7 +873,6 @@ mod tests {
             "endpoint": "https://example.test/v1",
             "wire": "chat_completions",
             "model": "m",
-
             "max_tokens": null,
             "instructions": "be thorough and cite sources",
             "tools": [{
@@ -902,7 +899,6 @@ mod tests {
                 "endpoint": "https://example.test/v1",
                 "wire": "chat_completions",
                 "model": "m2",
-
                 "max_tokens": null,
                 "instructions": "short",
                 "tools": [],

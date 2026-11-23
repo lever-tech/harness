@@ -137,10 +137,15 @@ impl RegistryHost for Host {
             if settings.profile != config.name {
                 return Err(Error::new("SettingsChanged"));
             }
-            config.effort = settings.effort;
             if options
                 .and_then(|options| options.name.as_deref())
                 .is_some_and(|name| settings.name.as_deref() != Some(name))
+            {
+                return Err(Error::new("SettingsChanged"));
+            }
+            if options
+                .and_then(|options| options.effort)
+                .is_some_and(|effort| settings.effort != Some(effort))
             {
                 return Err(Error::new("SettingsChanged"));
             }
