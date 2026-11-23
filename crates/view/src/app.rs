@@ -633,7 +633,7 @@ impl App {
         let set = edited.map(|text| {
             let text = text.trim_end_matches(['\n', '\r']);
 
-            self.view.composer.set(text.into())
+            self.view.composer.replace(text.into())
         });
 
         match set {

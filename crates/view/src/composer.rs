@@ -47,12 +47,22 @@ pub struct Composer {
     free: bool,
     goal: Option<usize>,
     refused: Option<Refused>,
+    single_line: bool,
 }
 
 impl Composer {
     /// Start an empty editor; before the first layout, arrows use explicit lines only.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Start an empty single-line editor: newline chords are ignored and
+    /// pasted line breaks become spaces.
+    pub fn single_line() -> Self {
+        Self {
+            single_line: true,
+            ..Self::default()
+        }
     }
 
     /// The source text, not its escaped or wrapped presentation.
@@ -85,6 +95,23 @@ impl Composer {
         self.history.end();
         self.draft.clear();
         self.reset();
+        Ok(())
+    }
+
+    /// Replace the whole prompt as one undo step, placing its caret at the end
+    /// and ending recall. An unchanged text leaves undo and the caret alone.
+    pub fn replace(&mut self, text: String) -> Result<(), Refused> {
+        self.check(text.len())?;
+        if text == self.text {
+            return Ok(());
+        }
+        self.stop();
+        self.free = false;
+        self.undo.record(&self.text, self.cursor, false);
+        self.text = text;
+        self.cursor = self.text.len();
+        self.history.end();
+        self.draft.clear();
         Ok(())
     }
 
@@ -139,6 +166,13 @@ impl Composer {
         let clean: String = text
             .chars()
             .filter(|ch| !ch.is_control() || *ch == '\n')
+            .map(|ch| {
+                if self.single_line && ch == '\n' {
+                    ' '
+                } else {
+                    ch
+                }
+            })
             .collect();
         self.stop();
         self.insert(&clean, false)
@@ -179,7 +213,7 @@ impl Composer {
                 // A terminal keeps Ctrl+Z to suspend: the byte above the
                 // letters, Ctrl+_, is the undo it sends instead.
                 'z' | '_' => self.restore(false),
-                'j' | 'm' => {
+                'j' | 'm' if !self.single_line => {
                     self.stop();
                     let _ = self.insert("\n", false);
                 }
@@ -214,7 +248,7 @@ impl Composer {
                 self.goal = None;
                 let _ = self.insert(ch.encode_utf8(&mut [0; 4]), true);
             }
-            Code::Enter => {
+            Code::Enter if !self.single_line => {
                 self.stop();
                 let _ = self.insert("\n", false);
             }
@@ -423,6 +457,21 @@ impl Composer {
             }
             None => false,
         }
+    }
+
+    /// Place the caret at the viewport-relative `(row, column)` of the last layout.
+    pub fn click(&mut self, row: usize, column: usize) {
+        let width = self
+            .width
+            .map_or(usize::MAX, |width| usize::from(width).max(1));
+        let rows = layout::rows(&self.text, width);
+        let target = self.scroll.saturating_add(row);
+        let at = match target < rows.len() {
+            true => layout::offset(&rows, target, column, width),
+            false => self.text.len(),
+        };
+
+        self.focus(at);
     }
 
     /// Move what the draft shows a row without moving its caret: back

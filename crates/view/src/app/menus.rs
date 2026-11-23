@@ -152,7 +152,15 @@ impl App {
             (_, Action::Explain) if self.view.question().is_none() => return None,
 
             (Argument::Text, Action::Name) => typed("name", glance.name.as_deref().unwrap_or("")),
-            (Argument::Text, Action::Explain) => typed("deny · what to do instead", ""),
+            (Argument::Text, Action::Explain) => Stage {
+                menu: Menu::new("deny · what to do instead", Vec::new()).multiline(),
+                ..typed("", "")
+            },
+            (Argument::Text, Action::Compact) => Stage {
+                menu: Menu::new(&format!("{} · {}", command.name, command.about), Vec::new())
+                    .multiline(),
+                ..typed("", "")
+            },
 
             // The words typed say where the shell runs: the session's
             // shells are listed, each with what it runs commands through now.

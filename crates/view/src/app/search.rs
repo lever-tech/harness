@@ -19,7 +19,6 @@ use crate::{
 };
 use lh_front::Line;
 use lh_session::record::Seq;
-use std::collections::BTreeSet;
 
 impl App {
     /// The lines of the session on screen, as a stage of the menu.
@@ -105,27 +104,47 @@ impl App {
         let query = self.sought.to_lowercase();
         let words: Vec<&str> = query.split_whitespace().collect();
 
-        let holding: BTreeSet<page::Key> = (self.lines().into_iter())
-            .filter(|item| item.holds(&words))
-            .filter_map(|item| match item.value {
-                Choice::Line { key, .. } => Some(key),
-                _ => None,
-            })
-            .collect();
-
         let blocks = self.blocks();
+        let content = self.content();
         let cursor = self.view.outline.cursor();
         let at = blocks.iter().position(|block| Some(block.key) == cursor);
-        let holds = |block: &&crate::outline::Block<page::Key>| holding.contains(&block.key);
+        let holds = |block: &&crate::outline::Block<page::Key>| {
+            if matches!(block.shape, Shape::Group { .. })
+                || matches!(block.key, page::Key::Footer(_))
+            {
+                return false;
+            }
+            let kind = content.kind(&block.key).to_lowercase();
+            let needed: Vec<&str> = words
+                .iter()
+                .copied()
+                .filter(|word| !kind.contains(*word))
+                .collect();
+
+            content
+                .source(&block.key)
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .any(|line| {
+                    if needed.is_empty() {
+                        return true;
+                    }
+                    let lower = line.to_lowercase();
+
+                    needed.iter().all(|word| lower.contains(*word))
+                })
+        };
 
         let next = match (way, at) {
             (Way::On, Some(at)) => blocks[at + 1..].iter().find(holds),
             (Way::Back, Some(at)) => blocks[..at].iter().rev().find(holds),
             (_, None) => blocks.iter().rev().find(holds),
         };
+        let next = next.map(|block| block.key);
 
         match (next, way) {
-            (Some(block), _) => self.reveal(block.key, None),
+            (Some(key), _) => self.reveal(key, None),
             (None, Way::On) => self.tell("no more below".into()),
             (None, Way::Back) => self.tell("no more above".into()),
         }
