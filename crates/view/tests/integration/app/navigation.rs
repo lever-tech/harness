@@ -390,3 +390,206 @@ fn scroll_up_prefetches_one_screen_before_row_zero() {
     let (_, from) = fetched.expect("prefetch triggered before row 0");
     assert_eq!(from, 0);
 }
+
+/// `g g` when `first == 0` issues no read; `[[` stops cleanly at `first == 0`
+/// when no earlier prompt exists; empty/non-joining `Down::Page` stops paging.
+#[test]
+fn fetch_edge_cases_stop_cleanly_without_looping() {
+    // 1. `g g` when `first == 0` already issues no `Up::Read`.
+    let mut app = many_prompts();
+    assert!(press(&mut app, char('g')).is_empty());
+    assert_eq!(read_intent(&press(&mut app, char('g'))), None);
+    assert_eq!(selected(&mut app), ["prompt 1"]);
+
+    // 2. `[[` reaching `first == 0` with no earlier prompt stops cleanly.
+    let mut app = super::app();
+    app.open();
+    let (tag, _) = read_intent(&app.handle(head(8), 0)).expect("initial page");
+    app.handle(
+        Occurrence::Down(Down::Page {
+            tag,
+            session: "root".into(),
+            from: 4,
+            records: turn_page(2, "only prompt", "reply"),
+        }),
+        0,
+    );
+    text(&mut app);
+    press(&mut app, Key::new(Code::Esc));
+    kind(&mut app, "]]");
+    assert_eq!(selected(&mut app), ["only prompt"]);
+
+    assert!(press(&mut app, char('[')).is_empty());
+    let (tag, from) = read_intent(&press(&mut app, char('['))).expect("page 0..4");
+    assert_eq!(from, 0);
+
+    let intents = app.handle(
+        Occurrence::Down(Down::Page {
+            tag,
+            session: "root".into(),
+            from: 0,
+            records: tool_only_page(1, "c1"),
+        }),
+        0,
+    );
+    assert_eq!(read_intent(&intents), None);
+
+    // 3. Empty `Down::Page` stops `Fetch::First` instead of infinite-looping.
+    let mut app = super::app();
+    app.open();
+    let (tag, _) = read_intent(&app.handle(head(12), 0)).expect("initial page");
+    app.handle(
+        Occurrence::Down(Down::Page {
+            tag,
+            session: "root".into(),
+            from: 8,
+            records: turn_page(3, "prompt 3", "reply 3"),
+        }),
+        0,
+    );
+    text(&mut app);
+    press(&mut app, Key::new(Code::Esc));
+
+    assert!(press(&mut app, char('g')).is_empty());
+    let (tag, from) = read_intent(&press(&mut app, char('g'))).expect("page 4..8");
+    assert_eq!(from, 4);
+
+    let intents = app.handle(
+        Occurrence::Down(Down::Page {
+            tag,
+            session: "root".into(),
+            from: 4,
+            records: Vec::new(),
+        }),
+        0,
+    );
+    assert_eq!(read_intent(&intents), None);
+}
+
+/// Disconnect, session switch (A -> B -> A), and opening Search cancel an
+/// in-flight `Fetch::First` cleanly.
+#[test]
+fn disconnect_session_switch_and_search_cancel_multi_page_fetch() {
+    // 1. `Occurrence::Lost` cancels in-flight `Fetch::First`.
+    let mut app = super::app();
+    app.open();
+    let (tag, _) = read_intent(&app.handle(head(12), 0)).expect("initial page");
+    app.handle(
+        Occurrence::Down(Down::Page {
+            tag,
+            session: "root".into(),
+            from: 8,
+            records: turn_page(3, "prompt 3", "reply 3"),
+        }),
+        0,
+    );
+    text(&mut app);
+    press(&mut app, Key::new(Code::Esc));
+    assert!(press(&mut app, char('g')).is_empty());
+    let (tag, _) = read_intent(&press(&mut app, char('g'))).expect("page 4..8");
+
+    app.handle(Occurrence::Lost(None), 10);
+    let intents = app.handle(
+        Occurrence::Down(Down::Page {
+            tag,
+            session: "root".into(),
+            from: 4,
+            records: turn_page(2, "prompt 2", "reply 2"),
+        }),
+        20,
+    );
+    assert_eq!(read_intent(&intents), None);
+
+    // 2. Session switch A -> B -> A cancels `Fetch::First` on A.
+    let mut app = super::app();
+    app.open();
+    let (tag, _) = read_intent(&app.handle(head(16), 0)).expect("initial page");
+    app.handle(
+        Occurrence::Down(Down::Page {
+            tag,
+            session: "root".into(),
+            from: 12,
+            records: turn_page(4, "prompt 4", "reply 4"),
+        }),
+        0,
+    );
+    sessions::known(
+        &mut app,
+        vec![sessions::brief("root", 4), sessions::brief("other", 1)],
+        0,
+    );
+    text(&mut app);
+    press(&mut app, Key::new(Code::Esc));
+
+    assert!(press(&mut app, char('g')).is_empty());
+    let (tag, from) = read_intent(&press(&mut app, char('g'))).expect("page 8..12");
+    assert_eq!(from, 8);
+
+    // Switch root -> other -> root before page arrives.
+    sessions::choose(&mut app, "other");
+    sessions::choose(&mut app, "root");
+    assert_eq!(app.session(), "root");
+
+    // In-flight page arrives for root: does NOT continue fetching 4..8.
+    let intents = app.handle(
+        Occurrence::Down(Down::Page {
+            tag,
+            session: "root".into(),
+            from: 8,
+            records: turn_page(3, "prompt 3", "reply 3"),
+        }),
+        0,
+    );
+    assert_eq!(read_intent(&intents), None);
+
+    // 3. Opening Search during an in-flight `Fetch::First` hands paging to
+    // Search without jumping the history cursor.
+    let mut app = super::app();
+    app.open();
+    let (tag, _) = read_intent(&app.handle(head(16), 0)).expect("initial page");
+    app.handle(
+        Occurrence::Down(Down::Page {
+            tag,
+            session: "root".into(),
+            from: 12,
+            records: turn_page(4, "prompt 4", "reply 4"),
+        }),
+        0,
+    );
+    text(&mut app);
+    press(&mut app, Key::new(Code::Esc));
+
+    assert!(press(&mut app, char('g')).is_empty());
+    let (tag, _) = read_intent(&press(&mut app, char('g'))).expect("page 8..12");
+
+    // Open search with `/`: `Fetch::First` is replaced by search's `Fetch::Page`.
+    press(&mut app, char('/'));
+    assert_eq!(app.focus(), Focus::Menu);
+
+    // Page arrives: search continues reading back, and closing search does not
+    // have `Fetch::First` active.
+    let (next_tag, from) = read_intent(&app.handle(
+        Occurrence::Down(Down::Page {
+            tag,
+            session: "root".into(),
+            from: 8,
+            records: turn_page(3, "prompt 3", "reply 3"),
+        }),
+        0,
+    ))
+    .expect("search reads next page");
+    assert_eq!(from, 4);
+
+    // Close search menu: `Down::Page` settles `Fetch::Page` and stops.
+    press(&mut app, Key::new(Code::Esc));
+    let intents = app.handle(
+        Occurrence::Down(Down::Page {
+            tag: next_tag,
+            session: "root".into(),
+            from: 4,
+            records: turn_page(2, "prompt 2", "reply 2"),
+        }),
+        0,
+    );
+    assert_eq!(read_intent(&intents), None);
+}

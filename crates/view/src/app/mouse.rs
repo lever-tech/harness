@@ -47,7 +47,7 @@ impl App {
         // review in the review, over a draft that shows only a part of itself
         // in the draft, anywhere else in the history.
         if let Some(way) = way {
-            if self.review.is_some() && row < self.top_rows {
+            if self.review.is_some() && row < self.review_rows {
                 let delta = match way {
                     Way::On => 3,
                     Way::Back => -3,
@@ -84,6 +84,7 @@ impl App {
                 None => {}
             }
         } else if row >= self.editor_top {
+            self.view.fetch = Fetch::None;
             self.view.base = Focus::Composer;
             self.view.composer.click(row - self.editor_top, column);
         } else if row + 1 == self.editor_top && column < self.badge {

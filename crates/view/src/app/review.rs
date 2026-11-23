@@ -47,8 +47,13 @@ impl Review {
             return Vec::new();
         }
 
-        // Never past its end, and never at a row that is gone.
-        self.top = self.top.min(lines.len().saturating_sub(1));
+        // Never past the last full page, and never scrolled when everything fits.
+        let max_top = if lines.len() <= room {
+            0
+        } else {
+            lines.len().saturating_sub(room.saturating_sub(1).max(1))
+        };
+        self.top = self.top.min(max_top);
 
         // A mark takes a row of its own, and only where there is one to
         // spare: a region of one row says nothing of what is beyond it.
