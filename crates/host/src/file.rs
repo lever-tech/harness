@@ -78,7 +78,7 @@ pub fn replace(dir: &Directory, name: &str, bytes: &[u8]) -> Result<()> {
 }
 /// Replace `name` inside `dir` with `parts`, atomically: a temporary file is
 /// written and synced, then renamed over the old one.
-pub(crate) fn replace_with(dir: &Directory, name: &str, parts: &[&[u8]]) -> Result<()> {
+pub fn replace_with(dir: &Directory, name: &str, parts: &[&[u8]]) -> Result<()> {
     let temporary = format!("{name}-{}.tmp", random()?);
     let mut file = dir.file(&temporary, Open::New)?;
     let result: Result<()> = (|| {
@@ -324,6 +324,16 @@ impl Directory {
     }
     pub fn path(&self) -> &Path {
         &self.path
+    }
+    pub fn try_clone(&self) -> Result<Self> {
+        let file = self
+            .file
+            .try_clone()
+            .map_err(|error| Error::from(error).path(&self.path))?;
+        Ok(Self {
+            file,
+            path: self.path.clone(),
+        })
     }
     fn named(&self, name: &str, error: Error) -> Error {
         error.path(self.path.join(name))
