@@ -228,7 +228,7 @@ fn a_shells_output_bytes_bound_what_the_model_reads() {
     let mut session = Session::configured(
         &peer.url,
         "chat_completions",
-        json!({"shells": [{"name": "shell", "shell": {"command": ["/bin/sh", "-c"], "cwd": "$target", "target": "$PWD", "output_bytes": 1024}}]}),
+        json!({"shells": lh_testkit::default_shell(json!({"command": ["/bin/sh", "-c"], "cwd": "$target", "target": "$PWD", "output_bytes": 1024}))}),
     );
     session.prompt();
     let records = session.finish();
@@ -253,7 +253,7 @@ fn a_shells_timeout_s_is_the_deadline_of_a_call_that_names_none() {
         "arguments":json!({"command": slow}).to_string(),
     }}]);
     let peer = Peer::start(vec![response(&chat(Some(ask))), response(&chat(None))]);
-    let limits = json!({"shells": [{"name": "shell", "shell": {"command": ["/bin/sh", "-c"], "cwd": "$target", "target": "$PWD", "timeout_s": 30}}]});
+    let limits = json!({"shells": lh_testkit::default_shell(json!({"command": ["/bin/sh", "-c"], "cwd": "$target", "target": "$PWD", "timeout_s": 30}))});
     let mut session = Session::configured(&peer.url, "chat_completions", limits);
     session.prompt();
     // The clock only moves once the call runs: a deadline before it would race a shell not started.

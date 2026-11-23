@@ -91,7 +91,15 @@ fn config_of(dir: &Path) -> Value {
 /// Claude needs a reply limit, so fixtures that set none get one. Commands run
 /// through the POSIX shell, so these tests run on a machine without bash: the
 /// shipped default, bash, is one test's subject, not every fixture's.
-fn configure(dir: &Path, mut profile: Value) {
+fn configure(dir: &Path, profile: Value) {
+    configure_with(dir, profile, None);
+}
+
+fn configure_servers(dir: &Path, profile: Value, servers: Value) {
+    configure_with(dir, profile, Some(servers));
+}
+
+fn configure_with(dir: &Path, mut profile: Value, servers: Option<Value>) {
     if profile.get("retry_budget_s").is_none() {
         profile["retry_budget_s"] = 1.into();
     }
@@ -105,38 +113,11 @@ fn configure(dir: &Path, mut profile: Value) {
         .unwrap()
         .entry("shells")
         .or_insert_with(|| lh_testkit::default_shell(lh_testkit::sh()));
-    write(&dir.join("config"), lh_testkit::single(profile));
-}
-
-fn configure_servers(dir: &Path, mut profile: Value, servers: Value) {
-    if profile.get("retry_budget_s").is_none() {
-        profile["retry_budget_s"] = 1.into();
+    let mut config = lh_testkit::single(profile);
+    if let Some(servers) = servers {
+        config["servers"] = servers;
     }
-    profile
-        .as_object_mut()
-        .unwrap()
-        .entry("shells")
-        .or_insert_with(|| lh_testkit::default_shell(lh_testkit::sh()));
-    write(
-        &dir.join("config"),
-        json!({
-            "default": "fixture",
-            "servers": servers,
-            "profiles": {"fixture": profile},
-        }),
-    );
-}
-
-fn merge(target: &mut Value, patch: Value) {
-    for (key, value) in patch.as_object().unwrap() {
-        if value.is_null() {
-            target.as_object_mut().unwrap().remove(key);
-        } else if key == "model" || key == "provider" {
-            merge(&mut target[key], value.clone());
-        } else {
-            target[key] = value.clone();
-        }
-    }
+    write(&dir.join("config"), config);
 }
 const COMPACT: &str = include_str!("../../../host/src/prompts/compact.md");
 /// A policy that lets the fixtures' commands run: one `sh -c` script in quotes,

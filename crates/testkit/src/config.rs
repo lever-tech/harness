@@ -10,17 +10,21 @@ pub fn profile(model_id: &str, endpoint: &str) -> Value {
     })
 }
 
-/// A closed `Profile` record with `model.provider.wire` set.
-pub fn profile_wire(model_id: &str, endpoint: &str, wire: &str) -> Value {
-    json!({
-        "model": {
-            "id": model_id,
-            "provider": {
-                "endpoint": endpoint,
-                "wire": wire,
-            },
-        },
-    })
+/// Applies `patch` fields onto a closed `Profile` record, recursively merging
+/// `model` and `model.provider` objects and removing keys set to `null`.
+pub fn merge_profile(target: &mut Value, patch: Value) {
+    for (key, value) in patch.as_object().unwrap() {
+        if value.is_null() {
+            target.as_object_mut().unwrap().remove(key);
+        } else if (key == "model" || key == "provider")
+            && target.get(key).is_some_and(Value::is_object)
+            && value.is_object()
+        {
+            merge_profile(&mut target[key], value.clone());
+        } else {
+            target[key] = value.clone();
+        }
+    }
 }
 
 /// A single-profile configuration (`default: "fixture"`, `profiles.fixture`).

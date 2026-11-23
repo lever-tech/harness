@@ -18,8 +18,8 @@ fn team(dir: &Path, (lead, worker): (&Peer, &Peer), (more, extra): (Value, Value
     worker_p["model"]["provider"]["allow_http"] = json!(true);
     worker_p["shells"] = shells;
     worker_p["policy"] = policy;
-    merge(&mut lead_p, more);
-    merge(&mut worker_p, extra);
+    lh_testkit::merge_profile(&mut lead_p, more);
+    lh_testkit::merge_profile(&mut worker_p, extra);
     write(
         &dir.join("config"),
         json!({

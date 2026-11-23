@@ -7,9 +7,7 @@ use lh_session::{
     protocol::{Down, Up},
     record::Outcome,
 };
-use lh_testkit::{
-    Peer, body, chat, default_shell, profile_wire, response, sh, single, tempdir, write,
-};
+use lh_testkit::{Peer, body, chat, default_shell, profile, response, sh, single, tempdir, write};
 use serde_json::json;
 
 #[test]
@@ -21,7 +19,7 @@ fn a_prompt_goes_to_the_model_with_the_files_its_sender_names() {
     std::fs::write(own.join("fix.md"), "Fix it.\n").unwrap();
 
     // The model is not shown the mount: the person reads it all the same.
-    let mut profile = profile_wire("m", &provider.url, "chat_completions");
+    let mut profile = profile("m", &provider.url);
     profile["shells"] = default_shell(sh());
     profile["private_mounts"] = json!({"own": own});
     write(&root.path().join("config.json"), single(profile));
@@ -93,7 +91,7 @@ fn run_expands_mentioned_mount_files_and_archives_on_completion() {
     std::fs::create_dir(&own).unwrap();
     std::fs::write(own.join("fix.md"), "Fix it.\n").unwrap();
 
-    let mut profile = profile_wire("m", &provider.url, "chat_completions");
+    let mut profile = profile("m", &provider.url);
     profile["shells"] = default_shell(sh());
     profile["private_mounts"] = json!({"own": own});
     write(&root.path().join("config.json"), single(profile));
@@ -173,7 +171,7 @@ fn a_prompt_attaches_non_utf8_media_from_mounts_into_objects() {
     std::fs::create_dir(&own).unwrap();
     std::fs::write(own.join("shot.png"), &png).unwrap();
 
-    let mut profile = profile_wire("m", &provider.url, "chat_completions");
+    let mut profile = profile("m", &provider.url);
     profile["model"]["media"] = json!(["image/png"]);
     profile["shells"] = default_shell(sh());
     profile["private_mounts"] = json!({"own": own});

@@ -18,7 +18,7 @@ use lh_session::{
     record::Record,
 };
 use lh_testkit::{
-    Peer, TempDir, body, chat, events, profile_wire, response, single, tempdir, write,
+    Peer, TempDir, body, chat, events, merge_profile, profile, response, single, tempdir, write,
 };
 use serde_json::{Value, json};
 use std::{
@@ -53,18 +53,10 @@ impl Session {
     fn configured(endpoint: &str, wire: &str, extra: Value) -> Self {
         let root = tempdir();
         let path = root.path().join("config.json");
-        let mut p = profile_wire("m", endpoint, wire);
+        let mut p = profile("m", endpoint);
+        p["model"]["provider"]["wire"] = json!(wire);
         p["model"]["max_tokens"] = json!(1024);
-        for (key, value) in extra.as_object().unwrap() {
-            if key == "model" {
-                p["model"]
-                    .as_object_mut()
-                    .unwrap()
-                    .extend(value.as_object().unwrap().clone());
-            } else {
-                p[key] = value.clone();
-            }
-        }
+        merge_profile(&mut p, extra);
         write(&path, single(p));
         let mut config = Config::load(&path, None).unwrap();
         config.auto = true;

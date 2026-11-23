@@ -58,7 +58,7 @@ fn fixture(replies: Vec<Vec<u8>>, extra: Value) -> (lh_testkit::TempDir, Peer) {
     let mut profile = lh_testkit::profile("fixture", &peer.url);
     profile["model"]["provider"]["allow_http"] = json!(true);
     profile["policy"] = allow();
-    merge(&mut profile, extra);
+    lh_testkit::merge_profile(&mut profile, extra);
     configure(tmp.path(), profile);
     (tmp, peer)
 }
