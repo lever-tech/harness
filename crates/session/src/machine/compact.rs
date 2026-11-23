@@ -2,13 +2,12 @@
 use super::{Effect, Machine, Now, Stage};
 use crate::record::{Edit, EditKind, Entry, Outcome, Record};
 use lh_core::{
-    compaction::{Policy, estimate, overhead},
+    compaction::{Policy, estimate},
     conversation::{Message, PROMPT_LIMIT, Prompt, Role, TEXT_LIMIT},
     error::{Error, Fact, Result},
     record::Frame,
     text,
 };
-use std::slice;
 
 const INSTRUCTION: &str = concat!(
     "Summarize the conversation for continuation. Preserve the user's goal, ",
@@ -44,21 +43,13 @@ impl Machine {
         let start = measured.map_or(0, |_| self.state.measured_len());
         let unmeasured = &self.state.context()[start..];
 
-        let additions = unmeasured.iter().fold(0_u64, |tokens, slot| {
-            let message = slice::from_ref(slot.message.as_ref());
-            let estimate = estimate(message);
-
-            tokens.saturating_add(estimate)
-        });
+        let additions = unmeasured
+            .iter()
+            .fold(0_u64, |tokens, slot| tokens.saturating_add(slot.tokens));
 
         let base = match measured {
             Some(usage) => usage.prompt_tokens,
-            None => {
-                let frame = self.state.frame().expect("a turn has a frame");
-                let system = estimate(&[frame.system()]);
-
-                system.saturating_add(overhead(frame))
-            }
+            None => self.state.frame_overhead(),
         };
 
         base.saturating_add(additions)
