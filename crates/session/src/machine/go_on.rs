@@ -74,7 +74,7 @@ impl Machine {
     /// to first. A prompt or a call's result waits for it. So does text a
     /// reply broke off at: most wires go on from it, and the one that would
     /// take it for words put in the model's mouth has it taken out.
-    fn resumable(&self) -> Option<Option<Seq>> {
+    pub(super) fn resumable(&self) -> Option<Option<Seq>> {
         let frame = self.state.frame()?;
         let tail = self.state.context().last()?;
 

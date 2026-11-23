@@ -1230,3 +1230,696 @@ fn multi_child_wait_with_preface_exposes_only_finished_child_part() {
     assert_eq!(alpha_peer.finish().len(), 1);
     let _ = beta_peer.finish();
 }
+
+impl Running {
+    /// Submits a prompt to the parent session and waits for the actor's verdict.
+    fn submit_prompt(&self, key: u64, text: &str) -> lh_daemon::actor::Taken {
+        let (sender, taken) = mpsc::channel();
+        let input = Input::Prompt {
+            own: None,
+            attended: false,
+            grant: None,
+            client: "0123456789abcdef".into(),
+            key,
+            text: text.into(),
+            origin: InputOrigin::View,
+        };
+        self.mail(Mail::Submit {
+            input,
+            load: Vec::new(),
+            taken: sender.into(),
+        });
+
+        taken.recv_timeout(lh_testkit::HANG).unwrap()
+    }
+}
+
+fn wait_completed(events: &Receiver<Event>) {
+    loop {
+        match events
+            .recv_timeout(lh_testkit::HANG)
+            .expect("session did not finish")
+        {
+            Event::Record { record, .. } => {
+                if let Record::Done(done) = record.as_ref() {
+                    assert_eq!(done.outcome, Outcome::Completed);
+                    return;
+                }
+            }
+            Event::Fault(error) => panic!("{error}"),
+            _ => {}
+        }
+    }
+}
+
+/// Editing the live root session's profile (including via a referenced rules
+/// file) takes effect on the next turn without restarting the daemon.
+#[test]
+fn editing_session_profile_takes_effect_on_next_turn() {
+    let root = tempdir();
+    let peer = Peer::start(vec![response(&chat(None)), response(&chat(None))]);
+    let rules = root.path().join("rules.md");
+    let config = root.path().join("config.yaml");
+    fs::write(&rules, "rule one").unwrap();
+    write(
+        &config,
+        json!({"profiles": {
+            "parent": {
+                "endpoint": peer.url,
+                "wire": "chat_completions",
+                "model": "model-v1",
+                "rules": [rules.to_str().unwrap()],
+            }
+        }}),
+    );
+
+    let running = Running::new(root.path(), &config);
+    let events = running.begin(Vec::new(), None);
+    assert_eq!(running.submit_prompt(1, "hello"), Ok(()));
+    wait_completed(&events);
+
+    // Edit both the model in config.yaml and the referenced rules file while
+    // the root actor sits idle.
+    fs::write(&rules, "rule two updated").unwrap();
+    write(
+        &config,
+        json!({"profiles": {
+            "parent": {
+                "endpoint": peer.url,
+                "wire": "chat_completions",
+                "model": "model-v2-updated",
+                "rules": [rules.to_str().unwrap()],
+            }
+        }}),
+    );
+
+    assert_eq!(running.submit_prompt(2, "again"), Ok(()));
+    wait_completed(&events);
+    drop(running);
+
+    let requests = peer.finish();
+    assert_eq!(requests.len(), 2);
+    let first = body(&requests[0]);
+    let second = body(&requests[1]);
+    assert_eq!(first["model"], "model-v1");
+    assert_eq!(first["messages"][0]["content"], "rule one");
+    assert_eq!(second["model"], "model-v2-updated");
+    assert_eq!(second["messages"][0]["content"], "rule two updated");
+
+    let records = lh_testkit::records(&root.path().join("parent/log.jsonl"));
+    let frames = records.iter().filter(|r| r["type"] == "frame").count();
+    assert_eq!(frames, 2);
+}
+
+/// Editing theme, keys, or an unrelated profile is a no-op for a live idle
+/// session, writing zero duplicate `Record::Frame` entries.
+#[test]
+fn editing_unrelated_profile_or_theme_is_a_noop_without_frame_churn() {
+    let root = tempdir();
+    let peer = Peer::start(vec![response(&chat(None)), response(&chat(None))]);
+    let config = root.path().join("config.yaml");
+    let yaml = |theme: &str, keys: &str, other_model: &str| {
+        format!(
+            "theme: {theme}
+{keys}provider:
+  endpoint: {}
+  wire: chat_completions
+  allow_http: true
+parent_model:
+  provider: provider
+  id: model-stable
+other_model:
+  provider: provider
+  id: {other_model}
+profiles:
+  parent:
+    model: parent_model
+  other:
+    model: other_model
+",
+            peer.url
+        )
+    };
+    fs::write(&config, yaml("dark", "", "other-v1")).unwrap();
+
+    let running = Running::new(root.path(), &config);
+    let events = running.begin(Vec::new(), None);
+    assert_eq!(running.submit_prompt(1, "hello"), Ok(()));
+    wait_completed(&events);
+
+    // Edit theme, keys, and the unrelated profile without changing `parent`.
+    fs::write(
+        &config,
+        yaml(
+            "light",
+            "keys:
+  ctrl+n: new
+",
+            "other-v2-changed",
+        ),
+    )
+    .unwrap();
+
+    assert_eq!(running.submit_prompt(2, "still stable"), Ok(()));
+    wait_completed(&events);
+    drop(running);
+
+    let requests = peer.finish();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(body(&requests[0])["model"], "model-stable");
+    assert_eq!(body(&requests[1])["model"], "model-stable");
+
+    let records = lh_testkit::records(&root.path().join("parent/log.jsonl"));
+    let frames = records.iter().filter(|r| r["type"] == "frame").count();
+    let settings = records.iter().filter(|r| r["type"] == "settings").count();
+    assert_eq!(frames, 1);
+    assert_eq!(settings, 1);
+}
+
+/// Child sessions are carved out of their parent and skip config-freshness
+/// reloads even when their profile is edited on disk.
+#[test]
+fn editing_config_does_not_affect_child_sessions() {
+    let root = tempdir();
+    let parent_peer = Peer::start(vec![
+        agent(
+            "send_1",
+            json!({"name": "review", "profile": "reviewer", "prompt": "first review"}),
+        ),
+        agent("wait_1", json!({"wait": ["review"]})),
+        response(&chat(None)),
+        agent(
+            "send_2",
+            json!({"name": "review", "prompt": "second review"}),
+        ),
+        agent("wait_2", json!({"wait": ["review"]})),
+        response(&chat(None)),
+    ]);
+    let child_peer = Peer::start(vec![response(&chat(None)), response(&chat(None))]);
+    let config = root.path().join("config.yaml");
+    write(
+        &config,
+        json!({"profiles": {
+            "parent": {
+                "endpoint": parent_peer.url,
+                "wire": "chat_completions",
+                "model": "parent-model",
+                "agents": ["reviewer"],
+            },
+            "reviewer": {
+                "endpoint": child_peer.url,
+                "wire": "chat_completions",
+                "model": "child-v1",
+            }
+        }}),
+    );
+
+    let running = Running::new(root.path(), &config);
+    let events = running.begin(Vec::new(), None);
+    assert_eq!(running.submit_prompt(1, "delegate 1"), Ok(()));
+    wait_completed(&events);
+
+    // Edit the child's profile on disk while both parent and child are idle.
+    write(
+        &config,
+        json!({"profiles": {
+            "parent": {
+                "endpoint": parent_peer.url,
+                "wire": "chat_completions",
+                "model": "parent-model",
+                "agents": ["reviewer"],
+            },
+            "reviewer": {
+                "endpoint": child_peer.url,
+                "wire": "chat_completions",
+                "model": "child-v2-edited",
+            }
+        }}),
+    );
+
+    assert_eq!(running.submit_prompt(2, "delegate 2"), Ok(()));
+    wait_completed(&events);
+    drop(running);
+
+    let _ = parent_peer.finish();
+    let child_requests = child_peer.finish();
+    assert_eq!(child_requests.len(), 2);
+    assert_eq!(body(&child_requests[0])["model"], "child-v1");
+    assert_eq!(body(&child_requests[1])["model"], "child-v1");
+
+    let child_records = lh_testkit::records(&root.path().join("parent/agents/review/log.jsonl"));
+    let child_frames = child_records
+        .iter()
+        .filter(|r| r["type"] == "frame")
+        .count();
+    assert_eq!(child_frames, 1);
+}
+
+/// Invalid edited configuration refuses the next turn cleanly without crashing
+/// the actor or daemon, and fixing the file lets subsequent turns proceed.
+#[test]
+fn invalid_edited_config_refuses_turn_cleanly_and_recovers_after_fix() {
+    let root = tempdir();
+    let peer = Peer::start(vec![response(&chat(None)), response(&chat(None))]);
+    let config = root.path().join("config.yaml");
+    write(
+        &config,
+        json!({"profiles": {
+            "parent": {
+                "endpoint": peer.url,
+                "wire": "chat_completions",
+                "model": "model-v1",
+            }
+        }}),
+    );
+
+    let running = Running::new(root.path(), &config);
+    let events = running.begin(Vec::new(), None);
+    assert_eq!(running.submit_prompt(1, "hello"), Ok(()));
+    wait_completed(&events);
+
+    // Break config.yaml with invalid syntax.
+    fs::write(&config, "profiles:\n  parent:\n    - [unclosed\n").unwrap();
+    let refused = running.submit_prompt(2, "while broken");
+    assert!(refused.is_err(), "broken config should refuse the turn");
+
+    // Fix config.yaml with an updated model and retry on the same live actor.
+    write(
+        &config,
+        json!({"profiles": {
+            "parent": {
+                "endpoint": peer.url,
+                "wire": "chat_completions",
+                "model": "model-recovered",
+            }
+        }}),
+    );
+    assert_eq!(running.submit_prompt(3, "after fix"), Ok(()));
+    wait_completed(&events);
+    drop(running);
+
+    let requests = peer.finish();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(body(&requests[0])["model"], "model-v1");
+    assert_eq!(body(&requests[1])["model"], "model-recovered");
+}
+
+impl Running {
+    fn with_options(root: &Path, config: &Path, options: Options) -> Self {
+        let clock = Clock::test(None);
+        let host = Host::new(config, clock.clone()).with_root("parent".into(), options);
+        let (registry, mailbox) = Registry::new(root.into(), host, LIVE_BUDGET);
+        let inbox = registry.inbox();
+        let thread = std::thread::spawn(move || registry.run(mailbox, || clock.moment()));
+        Self {
+            inbox,
+            thread: Some(thread),
+        }
+    }
+
+    fn warm(&self, key: u64) -> lh_daemon::actor::Taken {
+        let (sender, done) = mpsc::channel();
+        let input = Input::Warm {
+            client: "0123456789abcdef".into(),
+            key,
+        };
+        self.mail(Mail::Warm {
+            input,
+            done: sender.into(),
+        });
+
+        done.recv_timeout(lh_testkit::HANG).unwrap()
+    }
+}
+
+/// Launch-time `--effort` and `--model` overrides survive both unrelated edits
+/// (with zero frame churn) and repeated consecutive profile edits.
+#[test]
+fn effort_and_model_overrides_survive_repeated_config_refreshes() {
+    let root = tempdir();
+    let peer = Peer::start(vec![
+        response(&chat(None)),
+        response(&chat(None)),
+        response(&chat(None)),
+        response(&chat(None)),
+    ]);
+    let rules = root.path().join("rules.md");
+    let config = root.path().join("config.yaml");
+    fs::write(&rules, "rules v1").unwrap();
+    let yaml = |theme: &str| {
+        format!(
+            "theme: {theme}
+provider:
+  endpoint: {}
+  wire: chat_completions
+  allow_http: true
+model:
+  provider: provider
+  id: default-model
+profiles:
+  parent:
+    model: model
+    effort: low
+    rules: [{}]
+",
+            peer.url,
+            rules.display()
+        )
+    };
+    fs::write(&config, yaml("dark")).unwrap();
+
+    let running = Running::with_options(
+        root.path(),
+        &config,
+        Options {
+            model: Some("override-model".into()),
+            effort: Some(lh_core::model::Effort::High),
+            auto: true,
+            ..Options::default()
+        },
+    );
+    let events = running.begin(Vec::new(), None);
+    assert_eq!(running.submit_prompt(1, "turn 1"), Ok(()));
+    wait_completed(&events);
+
+    // Edit 1: unrelated theme change must be a no-op with zero extra frames.
+    fs::write(&config, yaml("light")).unwrap();
+    assert_eq!(running.submit_prompt(2, "turn 2"), Ok(()));
+    wait_completed(&events);
+
+    // Edit 2: rules change takes effect while preserving `--model` and `--effort`.
+    fs::write(&rules, "rules v2").unwrap();
+    assert_eq!(running.submit_prompt(3, "turn 3"), Ok(()));
+    wait_completed(&events);
+
+    // Edit 3: second consecutive rules change must still preserve `--effort` and `--model`.
+    fs::write(&rules, "rules v3").unwrap();
+    assert_eq!(running.submit_prompt(4, "turn 4"), Ok(()));
+    wait_completed(&events);
+    drop(running);
+
+    let requests = peer.finish();
+    assert_eq!(requests.len(), 4);
+    for req in &requests {
+        let b = body(req);
+        assert_eq!(b["model"], "override-model");
+        assert_eq!(b["reasoning_effort"], "high");
+    }
+    assert_eq!(body(&requests[0])["messages"][0]["content"], "rules v1");
+    assert_eq!(body(&requests[1])["messages"][0]["content"], "rules v1");
+    assert_eq!(body(&requests[2])["messages"][0]["content"], "rules v2");
+    assert_eq!(body(&requests[3])["messages"][0]["content"], "rules v3");
+
+    let records = lh_testkit::records(&root.path().join("parent/log.jsonl"));
+    let frames = records.iter().filter(|r| r["type"] == "frame").count();
+    // Initial frame + rules v2 + rules v3 (no frame written for theme edit).
+    assert_eq!(frames, 3);
+}
+
+/// In-session `/effort` and `--shell` overrides survive two consecutive config
+/// refreshes without being clobbered.
+#[test]
+fn in_session_effort_and_shell_overrides_survive_repeated_config_refreshes() {
+    let root = tempdir();
+    let work = root.path().join("work");
+    fs::create_dir(&work).unwrap();
+    let work_real = fs::canonicalize(&work).unwrap();
+    let peer = Peer::start(vec![
+        response(&chat(None)),
+        response(&chat(None)),
+        response(&chat(None)),
+    ]);
+    let rules = root.path().join("rules.md");
+    let config = root.path().join("config.yaml");
+    fs::write(&rules, "rules v1").unwrap();
+    write(
+        &config,
+        json!({"profiles": {
+            "parent": {
+                "endpoint": peer.url,
+                "wire": "chat_completions",
+                "model": "model-v1",
+                "effort": "low",
+                "shell": sh(),
+                "rules": [rules.to_str().unwrap()],
+            }
+        }}),
+    );
+
+    let running = Running::new(root.path(), &config);
+    let events = running.begin(
+        vec![(None, work.to_str().unwrap().into())],
+        Some(root.path().into()),
+    );
+    assert_eq!(
+        running.change(
+            1,
+            SettingsChange {
+                effort: Some(Some(lh_core::model::Effort::High)),
+                ..SettingsChange::default()
+            }
+        ),
+        Ok(())
+    );
+    assert_eq!(running.submit_prompt(2, "turn 1"), Ok(()));
+    wait_completed(&events);
+
+    // Edit 1
+    fs::write(&rules, "rules v2").unwrap();
+    assert_eq!(running.submit_prompt(3, "turn 2"), Ok(()));
+    wait_completed(&events);
+
+    // Edit 2
+    fs::write(&rules, "rules v3").unwrap();
+    assert_eq!(running.submit_prompt(4, "turn 3"), Ok(()));
+    wait_completed(&events);
+    drop(running);
+
+    let requests = peer.finish();
+    assert_eq!(requests.len(), 3);
+    for req in &requests {
+        assert_eq!(body(req)["reasoning_effort"], "high");
+    }
+
+    let records = lh_testkit::records(&root.path().join("parent/log.jsonl"));
+    // Shell override from session start stayed intact (no settings record overwrote it).
+    let header_cwd = records[0]["shells"][0]["cwd"].as_str().unwrap();
+    assert_eq!(Path::new(header_cwd), work_real);
+    let shell_rewrites = records
+        .iter()
+        .filter(|r| r["type"] == "settings" && !r["shells"].is_null())
+        .count();
+    assert_eq!(shell_rewrites, 0);
+}
+
+/// `Warm` skips refresh when nothing is warmable (empty draft), refuses cleanly
+/// on broken config without hanging `done`, and picks up fixed config.
+#[test]
+fn warm_skips_refresh_on_draft_and_handles_broken_and_fixed_config() {
+    let root = tempdir();
+    let peer = Peer::start(vec![response(&chat(None)), response(&chat(None))]);
+    let config = root.path().join("config.yaml");
+    write(
+        &config,
+        json!({"profiles": {
+            "parent": {
+                "endpoint": peer.url,
+                "wire": "chat_completions",
+                "model": "model-v1",
+            }
+        }}),
+    );
+
+    let running = Running::new(root.path(), &config);
+    let events = running.begin(Vec::new(), None);
+
+    // Edit config while session is still an empty draft, then attempt Warm.
+    write(
+        &config,
+        json!({"profiles": {
+            "parent": {
+                "endpoint": peer.url,
+                "wire": "chat_completions",
+                "model": "model-v2",
+            }
+        }}),
+    );
+    let refused = running.warm(1);
+    assert!(refused.is_err(), "empty draft cannot warm");
+    // Draft must remain unpromoted with no extra frame written.
+    assert!(!root.path().join("parent/log.jsonl").exists());
+
+    // Now start turn 1 so the session has context (picks up model-v2).
+    assert_eq!(running.submit_prompt(2, "turn 1"), Ok(()));
+    wait_completed(&events);
+
+    // Break config.yaml and send Warm: `done` must receive Err cleanly.
+    fs::write(
+        &config,
+        "profiles:
+  parent:
+    - [broken
+",
+    )
+    .unwrap();
+    let broken = running.warm(3);
+    assert!(broken.is_err(), "broken config must fail Warm cleanly");
+
+    // Fix config.yaml with a new model and Warm again.
+    write(
+        &config,
+        json!({"profiles": {
+            "parent": {
+                "endpoint": peer.url,
+                "wire": "chat_completions",
+                "model": "model-warmed",
+            }
+        }}),
+    );
+    assert_eq!(running.warm(4), Ok(()));
+    drop(running);
+
+    let requests = peer.finish();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(body(&requests[0])["model"], "model-v2");
+    assert_eq!(body(&requests[1])["model"], "model-warmed");
+}
+
+/// Editing a non-frame profile field (such as `policy`) takes effect on the
+/// next turn with zero extra `Record::Frame` entries.
+#[test]
+fn non_frame_profile_edit_takes_effect_without_frame_churn() {
+    let root = tempdir();
+    let peer = Peer::start(vec![
+        response(&chat(None)),
+        response(&chat(Some(json!([{
+            "index": 0,
+            "id": "call_1",
+            "type": "function",
+            "function": {
+                "name": "shell",
+                "arguments": json!({"command": "echo hi"}).to_string()
+            }
+        }])))),
+        response(&chat(None)),
+    ]);
+    let config = root.path().join("config.yaml");
+    write(
+        &config,
+        json!({"profiles": {
+            "parent": {
+                "endpoint": peer.url,
+                "wire": "chat_completions",
+                "model": "model-v1",
+                "shell": sh(),
+            }
+        }}),
+    );
+
+    let running = Running::new(root.path(), &config);
+    let events = running.begin(Vec::new(), None);
+    assert_eq!(running.submit_prompt(1, "turn 1"), Ok(()));
+    wait_completed(&events);
+
+    // Add a deny policy rule without changing model, instructions, or tools.
+    write(
+        &config,
+        json!({"profiles": {
+            "parent": {
+                "endpoint": peer.url,
+                "wire": "chat_completions",
+                "model": "model-v1",
+                "shell": sh(),
+                "policy": {"shell": "deny"},
+            }
+        }}),
+    );
+    assert_eq!(running.submit_prompt(2, "turn 2"), Ok(()));
+    wait_completed(&events);
+    drop(running);
+
+    let requests = peer.finish();
+    assert_eq!(requests.len(), 3);
+    // The tool call in turn 2 must have been denied by the refreshed policy.
+    let last_messages = body(&requests[2])["messages"].as_array().unwrap().clone();
+    let tool_msg = last_messages
+        .iter()
+        .find(|m| m["tool_call_id"] == "call_1")
+        .unwrap();
+    assert!(
+        tool_msg["content"].as_str().unwrap().contains("denied"),
+        "expected denied tool result, got: {tool_msg}"
+    );
+
+    let records = lh_testkit::records(&root.path().join("parent/log.jsonl"));
+    let frames = records.iter().filter(|r| r["type"] == "frame").count();
+    let grants = records.iter().filter(|r| r["type"] == "grant").count();
+    assert_eq!(frames, 1, "non-frame edit must not write a duplicate frame");
+    assert_eq!(grants, 2, "updated policy must write a new grant record");
+}
+
+/// Editing `config.yaml` while a turn is in flight does not reload mid-turn
+/// (even if a prompt is queued); the edit takes effect on the next idle turn.
+#[test]
+fn editing_config_while_busy_defers_refresh_until_next_idle_turn() {
+    use std::io::Write;
+
+    let root = tempdir();
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let reply = response(&chat(None));
+    let call_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = call_count.clone();
+    let peer = Peer::serve(3, move |_, stream| {
+        let n = seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if n == 0 {
+            started_tx.send(()).unwrap();
+            release_rx.recv_timeout(lh_testkit::HANG).unwrap();
+        }
+        let _ = stream.write_all(&reply);
+    });
+    let config = root.path().join("config.yaml");
+    write(
+        &config,
+        json!({"profiles": {
+            "parent": {
+                "endpoint": peer.url,
+                "wire": "chat_completions",
+                "model": "model-v1",
+            }
+        }}),
+    );
+
+    let running = Running::new(root.path(), &config);
+    let events = running.begin(Vec::new(), None);
+    assert_eq!(running.submit_prompt(1, "in-flight"), Ok(()));
+    started_rx.recv_timeout(lh_testkit::HANG).unwrap();
+
+    // Edit config while turn 1 is in flight and queue turn 2 while still busy.
+    write(
+        &config,
+        json!({"profiles": {
+            "parent": {
+                "endpoint": peer.url,
+                "wire": "chat_completions",
+                "model": "model-v2-after-busy",
+            }
+        }}),
+    );
+    assert_eq!(running.submit_prompt(2, "queued while busy"), Ok(()));
+
+    // Release turn 1; the queued prompt continues inside the same turn without mid-turn reload.
+    release_tx.send(()).unwrap();
+    wait_completed(&events);
+
+    // Now the actor is idle: turn 3 picks up model-v2-after-busy.
+    assert_eq!(running.submit_prompt(3, "idle after busy"), Ok(()));
+    wait_completed(&events);
+    drop(running);
+
+    let requests = peer.finish();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(body(&requests[0])["model"], "model-v1");
+    assert_eq!(body(&requests[1])["model"], "model-v1");
+    assert_eq!(body(&requests[2])["model"], "model-v2-after-busy");
+}

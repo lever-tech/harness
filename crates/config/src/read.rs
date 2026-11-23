@@ -198,7 +198,7 @@ pub(crate) fn parse(
     path: &Path,
     tree: &Tree,
     requested: Option<&str>,
-    prompts: impl Fn(&Profile) -> Result<Prompts>,
+    mut prompts: impl FnMut(&Profile) -> Result<Prompts>,
 ) -> Result<Config> {
     let (name, selected) = select(tree, requested)?;
     let names = Config::names(tree)?;
@@ -225,7 +225,7 @@ pub(crate) fn parse(
                 });
             }
         }
-        let mut cfg = resolved(path, tree, &name, &profile, &listed, &prompts)?;
+        let mut cfg = resolved(path, tree, &name, &profile, &listed, &mut prompts)?;
         if result.is_none() {
             cfg.profiles = names.clone();
             result = Some(cfg);
@@ -243,7 +243,8 @@ pub(crate) fn inspect(
     prompts: &impl Fn(&Profile) -> Result<Prompts>,
 ) -> Result<Config> {
     let profile = Record::read(tree, at, schema::PROFILE)?;
-    resolved(path, tree, name, &profile, listed, prompts)
+    let mut prompts = |file: &Profile| prompts(file);
+    resolved(path, tree, name, &profile, listed, &mut prompts)
 }
 
 fn profile_description(p: &Record<'_>) -> Result<Option<String>> {
@@ -276,7 +277,7 @@ fn resolved(
     name: &str,
     p: &Record<'_>,
     listed: &BTreeMap<String, String>,
-    prompts: &impl Fn(&Profile) -> Result<Prompts>,
+    prompts: &mut impl FnMut(&Profile) -> Result<Prompts>,
 ) -> Result<Config> {
     let m = Record::read(tree, p.need("model")?, schema::MODEL).map_err(model_name)?;
     let provider = Record::read(tree, m.need("provider")?, schema::PROVIDER)?;
