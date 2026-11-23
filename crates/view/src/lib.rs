@@ -21,8 +21,11 @@ pub mod page;
 pub mod paint;
 pub mod roster;
 
-use lh_core::conversation::Message;
-use lh_session::{protocol::WireError, record::Accepted};
+use lh_core::{conversation::Message, usage::dollars};
+use lh_session::{
+    protocol::{Mirror, WireError},
+    record::Accepted,
+};
 use std::collections::BTreeSet;
 
 /// A refusal a person meets in the course of work, in words; any other by
@@ -55,6 +58,39 @@ pub fn withdrawn_own(
     (!texts.is_empty()).then(|| texts.join("\n\n"))
 }
 
+/// For how long the provider still has the context: nothing once it has let
+/// go. `None` where nothing says: the model's record states no lifetime, no
+/// request was counted, or a turn is at work, whose requests keep the context
+/// there.
+pub fn cache_held_ms(mirror: &Mirror, wall_ms: u64) -> Option<u64> {
+    let glance = &mirror.glance;
+
+    let counted = glance.measured.is_some() && glance.measured_ms > 0;
+    if !counted || mirror.status.is_some() {
+        return None;
+    }
+
+    let lifetime = glance.cache_ttl?.millis();
+    let age = wall_ms.saturating_sub(glance.measured_ms);
+
+    Some(lifetime.saturating_sub(age))
+}
+
+/// For how long the provider still has the context, to the minute, or that it
+/// has let go and what the next request costs for it.
+pub fn cache_warmth(mirror: &Mirror, wall_ms: u64) -> Option<String> {
+    let held = cache_held_ms(mirror, wall_ms)?;
+
+    if held > 0 {
+        return Some(format!("warm {}m", held.div_ceil(60_000)));
+    }
+
+    Some(match mirror.glance.cold_usd {
+        Some(cost) => format!("cold {}", dollars(cost)),
+        None => "cold".into(),
+    })
+}
+
 // A paint-only clock; it never changes the owner's phase or history.
 mod spinner {
     pub(crate) const FRAME_MS: u64 = 125;
@@ -71,8 +107,10 @@ mod spinner {
 
 #[cfg(test)]
 mod tests {
-    use super::{error_words, withdrawn_own};
+    use super::{cache_held_ms, cache_warmth, error_words, withdrawn_own};
     use lh_core::record::InputOrigin;
+    use lh_core::{model::CacheTtl, usage::Usage};
+    use lh_session::protocol::Mirror;
     use lh_session::{protocol::WireError, record::Accepted};
     use std::collections::BTreeSet;
 
@@ -136,5 +174,24 @@ mod tests {
             withdrawn_own(&queue, &[2], "aaaaaaaaaaaaaaaa", &BTreeSet::new()),
             None
         );
+    }
+
+    #[test]
+    fn cache_warmth_formats_warm_cold_and_unmeasured() {
+        let mut mirror = Mirror::new(0);
+        assert_eq!(cache_warmth(&mirror, 100_000), None);
+
+        mirror.glance.measured = Usage::from_anthropic(1, 0, None, None, None);
+        mirror.glance.measured_ms = 10_000;
+        mirror.glance.cache_ttl = Some(CacheTtl::FiveMinutes);
+
+        assert_eq!(cache_held_ms(&mirror, 70_000), Some(240_000));
+        assert_eq!(cache_warmth(&mirror, 70_000), Some("warm 4m".into()));
+
+        assert_eq!(cache_held_ms(&mirror, 400_000), Some(0));
+        assert_eq!(cache_warmth(&mirror, 400_000), Some("cold".into()));
+
+        mirror.glance.cold_usd = Some(0.34);
+        assert_eq!(cache_warmth(&mirror, 400_000), Some("cold $0.34".into()));
     }
 }

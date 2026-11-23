@@ -311,10 +311,6 @@ impl TrackedMirror {
         self.reading
     }
 
-    pub fn is_subscribing(&self) -> bool {
-        self.subscribing
-    }
-
     pub fn capped(&self) -> bool {
         self.capped
     }
@@ -346,10 +342,6 @@ impl TrackedMirror {
 
     pub fn seen(&self) -> Option<Seq> {
         self.seen
-    }
-
-    pub fn dwell(&self) -> &Dwell {
-        &self.dwell
     }
 
     pub fn forget_dwell(&mut self) {

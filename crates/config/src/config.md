@@ -74,11 +74,13 @@ agents, including prompts and skills, and reports independent failures
 together. Neither command runs a key command, a shell's command, policy program
 or server.
 
-A session at work keeps the profile as it was read. When a session that
-rested is opened again (after the daemon started anew, or after a long rest)
-its profile is read again, and the session goes on with the model, prompts,
-tools and rules the file names now: the change is a line of its log. Each
-of its shells goes on with the command it had (see Shells).
+A session at work keeps the profile as it was read. An idle root session
+reads its profile again before its next turn whenever a tracked
+configuration file changes on disk, and any session does so when opened
+again after resting or after the daemon started anew. It goes on with the
+model, prompts, tools and rules the file names now: the change is a line of
+its log, and an invalid edit refuses the turn cleanly. Each of its shells
+goes on with the command it had (see Shells).
 
 A command's `--session` accepts an id or any unique beginning with the same
 number of `/` parts. An exact id wins over longer ids that begin alike.
@@ -325,11 +327,14 @@ path is the config's. Its name is 1 to 64 of `A-Z a-z 0-9 _ -`, and is in
 one of the two maps. Nothing writes to a mount. Only those of `mounts` are
 named in the description of the first tool that `load`s (the first shell, else
 `mcp`, else `agent`), and only they are reachable by the model. A session's
-grant can be narrower than its profile's mounts, so the description also says
-that `load` with `/` lists what this session may read.
+grant can be narrower than its profile's mounts, so with a shell the
+description also says that `load` with `/` lists what this session may read;
+without a shell, only the mount names are listed, without the skills catalog
+or the `/` listing note.
 
-A shell that reads its command from stdin, `input: stdin`, has no `load`:
-its stdin is the command.
+A shell that reads its command from stdin, `input: stdin`, still supports a
+bare `load` without `command`, and refuses combining `command` with `load`
+because its stdin is the command.
 
 `load`, on a shell, `mcp` and `agent`, reads `MOUNT/PATH`: plain names of
 files and directories, none `.` or `..`, at most 1024 bytes in all. Links
@@ -361,14 +366,16 @@ the configuration is refused. A session keeps what its configuration listed.
 
 You send a file of any mount along with a prompt, also of one the model
 does not read: in the terminal, `@` where a word begins lists them, and a
-prompt that names one as `@MOUNT/PATH` ends with what the file holds when it
-is sent, an empty line before it. The name stays in the prompt, so the model
-knows what it was given and where a skill's own files are. A text you write
-again and again is a file in a mount; a skill only you hand out is one in a
-private mount. The list holds each mount's plain files and each
+prompt that names one as `@MOUNT/PATH` appends UTF-8 text (an empty line
+before it, up to 256 KiB for the prompt) or attaches a permitted media file
+(allowed by `model.media`, up to 16 files and 384 MiB per file). At most 64
+files may be loaded with one prompt. The name stays in the prompt, so the
+model knows what it was given and where a skill's own files are. A text you
+write again and again is a file in a mount; a skill only you hand out is one
+in a private mount. The list holds each mount's plain files and each
 directory's `SKILL.md`, none whose name begins with a dot. A file that
-cannot be read, or that makes the prompt longer than 256 KiB, refuses the
-prompt, and the draft comes back.
+cannot be read or exceeds a limit refuses the prompt, and the draft comes
+back.
 
 Every process lh starts (commands, servers, policy programs) gets
 the variables of the `lh` that starts it.
