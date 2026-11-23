@@ -419,10 +419,6 @@ pub struct Machine {
     /// The user stopped the turn: it ends at the first point it can.
     stopping: bool,
     requests: u64,
-    compacting: Option<compact::Compacting>,
-    /// The frame a warm request sends, while it is out: the session's own,
-    /// with the least output its provider takes.
-    warm: Option<Frame>,
     summary_failed: bool,
     pending_settings: settings::SettingsChange,
     effects: Vec<Effect>,
@@ -444,8 +440,6 @@ impl Machine {
             ledger: None,
             stopping: false,
             requests: 0,
-            compacting: None,
-            warm: None,
             summary_failed: false,
             pending_settings: settings::SettingsChange::default(),
             effects: Vec::new(),
@@ -476,6 +470,10 @@ impl Machine {
 
     pub fn state(&self) -> &State {
         &self.state
+    }
+
+    pub fn is_idle(&self) -> bool {
+        matches!(self.stage, Stage::Idle)
     }
 
     /// The running turn's phase and times, as every view shows them.
@@ -763,7 +761,7 @@ impl Machine {
             return self.start_compact(None, compact::CompactMode::Auto, now);
         }
 
-        self.request(1, Default::default(), now)
+        self.request(request::RequestMode::Reply, 1, Default::default(), now)
     }
 
     /// Moves every queued prompt into the context. True if there was one.
@@ -802,7 +800,6 @@ impl Machine {
             timing,
         }))?;
         self.stage = Stage::Idle;
-        self.compacting = None;
         self.stopping = false;
         self.settle_settings()?;
 
@@ -819,7 +816,7 @@ impl Machine {
     }
 
     fn stop(&mut self, now: Now) -> Result<()> {
-        if self.state.turn().is_none() || self.stopping {
+        if self.is_idle() || self.stopping {
             return Ok(());
         }
         self.stopping = true;
@@ -828,13 +825,28 @@ impl Machine {
             Stage::Idle => Ok(()),
 
             Stage::Request(requesting) => {
-                self.phase(now, Phase::Stopping, None);
                 self.effects.push(Effect::Abort { id: requesting.id });
-                self.stage = Stage::Request(requesting);
-                Ok(())
+
+                match requesting.mode {
+                    request::RequestMode::Warm => {
+                        self.warmed(Some(Error::new(Error::CANCELLED)), now)
+                    }
+                    request::RequestMode::Reply | request::RequestMode::Summary(_) => {
+                        self.phase(now, Phase::Stopping, None);
+                        self.stage = Stage::Request(requesting);
+                        Ok(())
+                    }
+                }
             }
 
-            Stage::Backoff(_) | Stage::Rest(_) => self.finish(Outcome::Cancelled, None, now),
+            Stage::Backoff(backoff) => match backoff.mode {
+                request::RequestMode::Warm => self.warmed(Some(Error::new(Error::CANCELLED)), now),
+                request::RequestMode::Reply | request::RequestMode::Summary(_) => {
+                    self.finish(Outcome::Cancelled, None, now)
+                }
+            },
+
+            Stage::Rest(_) => self.finish(Outcome::Cancelled, None, now),
 
             // What was asked for still comes; the reply ends there, its
             // call undecided.

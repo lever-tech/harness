@@ -2,8 +2,8 @@
 //! of a transient failure inside the budget.
 use super::{
     Delta, Effect, Exchange, Live, Machine, Now, Purpose, Request, Sent, Stage,
-    compact::{CompactMode, overflow, paused},
-    warm::cut,
+    compact::{CompactMode, Compacting, overflow, paused},
+    warm::{self, cut},
 };
 use crate::{
     record::{Outcome, Record},
@@ -20,17 +20,32 @@ use lh_core::{
 };
 use std::sync::Arc;
 
-#[derive(Clone, Copy)]
+pub(super) enum RequestMode {
+    Reply,
+    Summary(Box<Compacting>),
+    Warm,
+}
+
+impl RequestMode {
+    fn purpose(&self) -> Purpose {
+        match self {
+            Self::Reply => Purpose::Reply,
+            Self::Summary(_) => Purpose::Summary,
+            Self::Warm => Purpose::Warm,
+        }
+    }
+}
+
 pub(super) struct Requesting {
     pub(super) id: u64,
-    purpose: Purpose,
+    pub(super) mode: RequestMode,
     attempt: u32,
     retries: Retries,
     started: Moment,
 }
 
-#[derive(Clone, Copy)]
 pub(super) struct Backoff {
+    pub(super) mode: RequestMode,
     attempt: u32,
     retries: Retries,
     pub(super) until: Moment,
@@ -38,24 +53,21 @@ pub(super) struct Backoff {
 
 impl Machine {
     /// Sends the context as it is now.
-    pub(super) fn request(&mut self, attempt: u32, retries: Retries, now: Now) -> Result<()> {
-        let purpose = if self.compacting.is_some() {
-            Purpose::Summary
-        } else if self.warm.is_some() {
-            Purpose::Warm
-        } else {
-            Purpose::Reply
-        };
+    pub(super) fn request(
+        &mut self,
+        mode: RequestMode,
+        attempt: u32,
+        retries: Retries,
+        now: Now,
+    ) -> Result<()> {
+        let purpose = mode.purpose();
 
-        match purpose {
-            Purpose::Reply if !self.fits() => {
-                return self.finish(Outcome::Failed, Some(paused()), now);
-            }
-            Purpose::Reply | Purpose::Summary | Purpose::Warm => {}
+        if purpose == Purpose::Reply && !self.fits() {
+            return self.finish(Outcome::Failed, Some(paused()), now);
         }
 
-        let (frame, messages) = match (&self.compacting, &self.warm) {
-            (Some(compacting), _) => {
+        let (frame, messages) = match &mode {
+            RequestMode::Summary(compacting) => {
                 let frame = compacting.frame.clone();
                 let originals = compacting.messages.iter().cloned();
                 let shared = originals.map(Arc::new);
@@ -65,14 +77,16 @@ impl Machine {
             }
             // A warm sends the context as it is: the prefix the next reply
             // would send, for the least answer the provider takes.
-            (None, Some(warm)) => {
+            RequestMode::Warm => {
+                let current = self.state.frame().expect("a warmable session has a frame");
+                let frame = warm::frame(current);
                 let slots = self.state.context().iter();
                 let shared = slots.map(|slot| slot.message.clone());
                 let messages = shared.collect();
 
-                (warm.clone(), messages)
+                (frame, messages)
             }
-            (None, None) => {
+            RequestMode::Reply => {
                 let current = self.state.frame().expect("a turn has a frame");
                 let frame = current.clone();
                 let slots = self.state.context().iter();
@@ -98,7 +112,7 @@ impl Machine {
 
         self.stage = Stage::Request(Requesting {
             id,
-            purpose,
+            mode,
             attempt,
             retries,
             started: now.at,
@@ -121,11 +135,11 @@ impl Machine {
     /// Shows ordinary reply deltas; a summary stays hidden in its compacting
     /// phase, and what a warm reads is never shown.
     pub(super) fn delta(&mut self, request: u64, delta: Delta, now: Now) -> Result<()> {
-        if !self.awaits(request) {
+        let Stage::Request(requesting) = &self.stage else {
             return Ok(());
-        }
+        };
 
-        if self.compacting.is_some() || self.warm.is_some() {
+        if requesting.id != request || !matches!(requesting.mode, RequestMode::Reply) {
             return Ok(());
         }
 
@@ -141,28 +155,29 @@ impl Machine {
 
     /// Sends a retry only when the shared backoff deadline has arrived.
     pub(super) fn tick(&mut self, now: Now) -> Result<()> {
-        let Stage::Backoff(backoff) = self.stage else {
-            return Ok(());
+        let backoff = match std::mem::replace(&mut self.stage, Stage::Idle) {
+            Stage::Backoff(backoff) if now.at >= backoff.until => backoff,
+            other => {
+                self.stage = other;
+                return Ok(());
+            }
         };
 
-        if now.at < backoff.until {
-            return Ok(());
-        }
-
-        self.request(backoff.attempt, backoff.retries, now)
+        self.request(backoff.mode, backoff.attempt, backoff.retries, now)
     }
 
     /// Records the exchange once, then routes it to its purpose or the shared
     /// retry path. A stop wins over any content that arrived meanwhile.
     pub(super) fn replied(&mut self, request: u64, exchange: Exchange, now: Now) -> Result<()> {
-        if !self.awaits(request) {
-            return Ok(());
-        }
-
-        let Stage::Request(requesting) = self.stage else {
-            return Ok(());
+        let requesting = match std::mem::replace(&mut self.stage, Stage::Idle) {
+            Stage::Request(requesting) if requesting.id == request => requesting,
+            other => {
+                self.stage = other;
+                return Ok(());
+            }
         };
 
+        let purpose = requesting.mode.purpose();
         let mut retries = requesting.retries;
 
         let Exchange {
@@ -183,7 +198,7 @@ impl Machine {
 
         // A reply the context cannot take is a failed one, and a stop that
         // came while it streamed wins over whatever it brought.
-        let result = match requesting.purpose {
+        let result = match purpose {
             Purpose::Reply => result.and_then(|reply| {
                 self.state.check_reply(&reply.message)?;
 
@@ -203,7 +218,7 @@ impl Machine {
         let cancelled = matches!(&result, Err(error) if error.name() == Error::CANCELLED);
         // A warm asks once: what did not reach the provider is no reason to
         // spend the prompt again.
-        let warm = requesting.purpose == Purpose::Warm;
+        let warm = purpose == Purpose::Warm;
         let wait = match &result {
             Err(error)
                 if !cancelled && !warm && !overflow(error) && retry::transient(error, status) =>
@@ -217,7 +232,7 @@ impl Machine {
         let reply = result.as_ref().ok();
         let speed = reply.map(|reply| reply.speed);
         let timings = speed.filter(|speed| *speed != Speed::default());
-        let summary = match requesting.purpose {
+        let summary = match purpose {
             Purpose::Reply | Purpose::Warm => false,
             Purpose::Summary => true,
         };
@@ -245,12 +260,14 @@ impl Machine {
 
         let error = match result {
             Ok(reply) => {
-                return match requesting.purpose {
-                    Purpose::Reply => self.reply(reply, sent, now),
-                    Purpose::Summary => self.summarized(reply.message, now),
+                return match requesting.mode {
+                    RequestMode::Reply => self.reply(reply, sent, now),
+                    RequestMode::Summary(compacting) => {
+                        self.summarized(compacting, reply.message, now)
+                    }
                     // What a warm reads of the answer is nothing: only the
                     // prefix mattered, and it reached the provider.
-                    Purpose::Warm => self.warmed(None, now),
+                    RequestMode::Warm => self.warmed(None, now),
                 };
             }
             Err(error) => error,
@@ -258,7 +275,7 @@ impl Machine {
 
         // What a broken stream showed stays, so the next attempt continues
         // from what the user saw. An empty reply showed nothing worth it.
-        match requesting.purpose {
+        match purpose {
             Purpose::Reply => {
                 let continues = wait.is_some() || cancelled;
                 let empty = error.name() == Error::EMPTY_RESPONSE;
@@ -285,6 +302,7 @@ impl Machine {
                 }
 
                 self.stage = Stage::Backoff(Backoff {
+                    mode: requesting.mode,
                     attempt,
                     retries,
                     until: now.at.after(wait),
@@ -292,13 +310,13 @@ impl Machine {
 
                 Ok(())
             }
-            None => match requesting.purpose {
+            None => match requesting.mode {
                 // A reply the budget cut is what a warm asked for: the
                 // provider kept the prompt either way.
-                Purpose::Warm if cut(&error) => self.warmed(None, now),
-                Purpose::Warm => self.warmed(Some(error), now),
+                RequestMode::Warm if cut(&error) => self.warmed(None, now),
+                RequestMode::Warm => self.warmed(Some(error), now),
                 _ if cancelled => self.finish(Outcome::Cancelled, None, now),
-                Purpose::Reply
+                RequestMode::Reply
                     if overflow(&error)
                         && !self.summary_failed
                         && self.has_new_work()
@@ -306,15 +324,10 @@ impl Machine {
                 {
                     self.start_compact(None, CompactMode::Forced, now)
                 }
-                Purpose::Reply => self.finish(Outcome::Failed, Some(error), now),
-                Purpose::Summary => self.compact_failed(error, now),
+                RequestMode::Reply => self.finish(Outcome::Failed, Some(error), now),
+                RequestMode::Summary(compacting) => self.compact_failed(compacting, error, now),
             },
         }
-    }
-
-    /// Ignores late or unrelated events without disturbing the current request.
-    fn awaits(&self, request: u64) -> bool {
-        matches!(&self.stage, Stage::Request(requesting) if requesting.id == request)
     }
 
     /// Records a normal answer and runs its calls, or continues with queued input.
