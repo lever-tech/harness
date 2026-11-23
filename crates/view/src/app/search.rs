@@ -71,10 +71,7 @@ impl App {
         let mut items = Vec::new();
 
         for block in blocks.iter().rev() {
-            // A list is what is in it, and a turn's end holds no words.
-            let holds = !matches!(block.shape, Shape::Group { .. })
-                && !matches!(block.key, page::Key::Footer(_));
-            if !holds {
+            if !searchable(block) {
                 continue;
             }
 
@@ -109,12 +106,10 @@ impl App {
         let cursor = self.view.outline.cursor();
         let at = blocks.iter().position(|block| Some(block.key) == cursor);
         let holds = |block: &&crate::outline::Block<page::Key>| {
-            if matches!(block.shape, Shape::Group { .. })
-                || matches!(block.key, page::Key::Footer(_))
-            {
+            if !searchable(block) {
                 return false;
             }
-            let kind = content.kind(&block.key).to_lowercase();
+            let kind = content.kind(&block.key);
             let needed: Vec<&str> = words
                 .iter()
                 .copied()
@@ -276,6 +271,12 @@ fn words(text: &str) -> Vec<String> {
         .filter(|word| !word.is_empty())
         .map(str::to_lowercase)
         .collect()
+}
+
+/// Whether `block` holds searchable words: a list is what is in it, and a
+/// turn's end holds no words.
+fn searchable(block: &crate::outline::Block<page::Key>) -> bool {
+    !matches!(block.shape, Shape::Group { .. }) && !matches!(block.key, page::Key::Footer(_))
 }
 
 /// What the menu is called: while the history is read back, from where.

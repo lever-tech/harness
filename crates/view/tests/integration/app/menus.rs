@@ -621,4 +621,24 @@ fn name_menu_is_single_line_while_compact_and_explain_allow_newlines() {
         matches!(&sent[..], [Intent::Send(Up::Compact { focus: Some(focus), .. })] if focus == "keep\ntests"),
         "{sent:?}"
     );
+
+    // Explain menu opts out of single-line and preserves pasted and typed newlines.
+    ask(&mut app, "c1");
+    press(&mut app, char('e'));
+    app.handle(Occurrence::Paste("first\rsecond".into()), 0);
+    press(&mut app, control('j'));
+    kind(&mut app, "third");
+    let sent = enter(&mut app);
+    assert!(
+        matches!(
+            &sent[..],
+            [Intent::Send(Up::Answer {
+                call,
+                approval: Approval::Deny,
+                note: Some(note),
+                ..
+            })] if call == "c1" && note == "first\nsecond\nthird"
+        ),
+        "{sent:?}"
+    );
 }

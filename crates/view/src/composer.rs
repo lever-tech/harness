@@ -65,6 +65,11 @@ impl Composer {
         }
     }
 
+    /// Allow multiple lines without discarding any text or caret state.
+    pub(crate) fn set_multiline(&mut self) {
+        self.single_line = false;
+    }
+
     /// The source text, not its escaped or wrapped presentation.
     pub fn text(&self) -> &str {
         &self.text
@@ -155,25 +160,35 @@ impl Composer {
         self.erase(0, self.text.len());
     }
 
-    /// Insert a bracketed paste as one undo step, keeping LF and dropping other controls.
+    /// Insert a bracketed paste as one undo step, normalizing CR/CRLF line breaks
+    /// (to LF, or to space in single-line mode) and dropping other controls.
     pub fn paste(&mut self, text: &str) -> Result<(), Refused> {
-        let bytes = text
-            .chars()
-            .filter(|ch| !ch.is_control() || *ch == '\n')
+        fn clean_chars(text: &str, newline: char) -> impl Iterator<Item = char> + '_ {
+            let mut chars = text.chars().peekable();
+
+            std::iter::from_fn(move || {
+                while let Some(ch) = chars.next() {
+                    if ch == '\r' {
+                        let _ = chars.next_if_eq(&'\n');
+                        return Some(newline);
+                    }
+                    if ch == '\n' {
+                        return Some(newline);
+                    }
+                    if !ch.is_control() {
+                        return Some(ch);
+                    }
+                }
+                None
+            })
+        }
+
+        let newline = if self.single_line { ' ' } else { '\n' };
+        let bytes = clean_chars(text, newline)
             .map(char::len_utf8)
             .sum::<usize>();
         self.check(self.text.len().saturating_add(bytes))?;
-        let clean: String = text
-            .chars()
-            .filter(|ch| !ch.is_control() || *ch == '\n')
-            .map(|ch| {
-                if self.single_line && ch == '\n' {
-                    ' '
-                } else {
-                    ch
-                }
-            })
-            .collect();
+        let clean: String = clean_chars(text, newline).collect();
         self.stop();
         self.insert(&clean, false)
     }
