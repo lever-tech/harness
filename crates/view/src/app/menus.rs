@@ -21,19 +21,30 @@ use lh_session::{
 
 pub(super) struct Stage {
     pub(super) menu: Menu<Choice>,
+    pub(super) kind: StageKind,
+}
+
+pub(super) enum StageKind {
+    List,
     /// The command that what is typed is for, when the text is the choice.
-    pub(super) text: Option<Action>,
+    Text(Action),
+    /// It lists files of a mount to send along with the prompt.
+    Load,
     /// It lists the sessions, and is kept up to what is known of them.
-    pub(super) sessions: bool,
-    /// It lists the session's lines, from this record on: see `search`.
-    pub(super) search: Option<Seq>,
+    Sessions,
+    /// It lists the session's lines, from `listed` on: see `search`.
+    Search {
+        listed: Seq,
+    },
     /// It lists what the session holds of this tool, each as it is now,
     /// and stays open for the next one to turn.
-    pub(super) held: Option<&'static str>,
+    Held(&'static str),
 }
 
 #[derive(Clone)]
 pub(super) enum Choice {
+    /// A row that only informs, such as in help: pressing Enter does nothing.
+    None,
     Run(&'static Command),
     Effort(Effort),
     Session(String),
@@ -79,13 +90,10 @@ pub(super) fn item(name: &str, about: &str, aside: String, value: Choice) -> Ite
     }
 }
 
-fn listed(title: &str, items: Vec<Item<Choice>>) -> Stage {
+pub(super) fn listed(title: &str, items: Vec<Item<Choice>>) -> Stage {
     Stage {
         menu: Menu::new(title, items),
-        text: None,
-        sessions: false,
-        search: None,
-        held: None,
+        kind: StageKind::List,
     }
 }
 
@@ -121,12 +129,7 @@ impl App {
 
                 if !keys.is_empty() {
                     let keys = keys.join(" · ");
-                    items.push(item(
-                        &keys,
-                        command.about,
-                        place.into(),
-                        Choice::Run(command),
-                    ));
+                    items.push(item(&keys, command.about, place.into(), Choice::None));
                 }
             }
         }
@@ -138,10 +141,7 @@ impl App {
     pub(super) fn argument(&self, command: &Command) -> Option<Stage> {
         let typed = |title: &str, text: &str| Stage {
             menu: Menu::new(title, Vec::new()).typed(text),
-            text: Some(command.action),
-            sessions: false,
-            search: None,
-            held: None,
+            kind: StageKind::Text(command.action),
         };
         let glance = &self.view.mirror.glance;
 
@@ -167,7 +167,7 @@ impl App {
 
                 Stage {
                     menu: Menu::new(asks, items).typed(""),
-                    ..typed("", "")
+                    kind: StageKind::Text(command.action),
                 }
             }
             (Argument::Text, _) => typed(&format!("{} · {}", command.name, command.about), ""),
@@ -189,8 +189,8 @@ impl App {
                 let asks = format!("{tool} · off for this conversation, or on again");
 
                 Stage {
-                    held: Some(tool),
-                    ..listed(&asks, self.held(tool)?)
+                    menu: Menu::new(&asks, self.held(tool)?),
+                    kind: StageKind::Held(tool),
                 }
             }
             (Argument::Held, _) => return None,
@@ -236,7 +236,10 @@ impl App {
     /// The session said something: an open list of what it holds says how
     /// each is now. The cursor stays on the one it was on.
     pub(super) fn reheld(&mut self) {
-        let tool = self.menus.last().and_then(|stage| stage.held);
+        let tool = self.menus.last().and_then(|stage| match stage.kind {
+            StageKind::Held(tool) => Some(tool),
+            _ => None,
+        });
         let items = tool.and_then(|tool| self.held(tool));
 
         let (Some(stage), Some(items)) = (self.menus.last_mut(), items) else {
@@ -297,7 +300,7 @@ impl App {
         // name: it is the draft's, as it was typed.
         let ended = key == Key::new(Code::Char(' ')) || stage.menu.chosen().is_none();
 
-        if stage.text == Some(Action::Load) && ended {
+        if matches!(stage.kind, StageKind::Load) && ended {
             let typed = format!("{}{}", along::SIGIL, stage.menu.query());
 
             self.menus.clear();
@@ -333,9 +336,18 @@ impl App {
         // A shell runs where any text says, a word of what is listed too: a
         // shell is chosen from the list only while nothing is typed.
         let typed = !stage.menu.query().trim().is_empty();
-        let chosen = chosen.filter(|_| !(typed && stage.text == Some(Action::Shell)));
+        let chosen =
+            chosen.filter(|_| !(typed && matches!(stage.kind, StageKind::Text(Action::Shell))));
 
-        if let (Some(action), None) = (stage.text, &chosen) {
+        let text_action = match stage.kind {
+            StageKind::Text(action) => Some(action),
+            StageKind::Load => Some(Action::Load),
+            StageKind::List
+            | StageKind::Sessions
+            | StageKind::Search { .. }
+            | StageKind::Held(_) => None,
+        };
+        if let (Some(action), None) = (text_action, &chosen) {
             let text = stage.menu.query().trim().to_owned();
 
             self.menus.clear();
@@ -343,7 +355,15 @@ impl App {
         }
 
         match chosen {
-            Some(Choice::Run(command)) => self.run(command, intents),
+            Some(Choice::Run(command)) => {
+                let open = self.menus.len();
+
+                self.invoke(command, None, intents);
+
+                if self.menus.len() <= open {
+                    self.menus.clear();
+                }
+            }
 
             Some(Choice::Effort(effort)) => {
                 self.menus.clear();
@@ -372,7 +392,10 @@ impl App {
             }
 
             Some(Choice::Profile(profile)) => {
-                let action = stage.text.unwrap_or(Action::New);
+                let action = match stage.kind {
+                    StageKind::Text(action) => action,
+                    _ => Action::New,
+                };
 
                 self.menus.clear();
                 self.say(action, profile, intents);
@@ -448,32 +471,8 @@ impl App {
                 }));
             }
 
-            // The query leaves nothing to choose.
-            None => {}
-        }
-    }
-
-    /// Runs a command chosen in the menu. One that opens no further stage
-    /// closes the menu.
-    fn run(&mut self, command: &'static Command, intents: &mut Vec<Intent>) {
-        let open = self.menus.len();
-
-        self.did(command, intents);
-
-        match self.argument(command) {
-            Some(stage) => self.menus.push(stage),
-            None => self.act(command.action, intents),
-        }
-
-        // The owner knows which profiles there are. Until it has said, and
-        // for one it does not list, the profile is what is typed.
-        if matches!(command.action, Action::New | Action::Profile) {
-            self.tag += 1;
-            intents.push(Intent::Send(Up::Profiles { tag: self.tag }));
-        }
-
-        if self.menus.len() <= open {
-            self.menus.clear();
+            // The query leaves nothing to choose, or the row only informs.
+            Some(Choice::None) | None => {}
         }
     }
 
@@ -481,9 +480,7 @@ impl App {
     /// them, under what was typed meanwhile.
     pub(super) fn offer(&mut self, profiles: Vec<String>) {
         let asks = |stage: &&mut Stage| {
-            let action = stage.text;
-
-            matches!(action, Some(Action::New | Action::Profile))
+            matches!(stage.kind, StageKind::Text(Action::New | Action::Profile))
         };
         let Some(stage) = self.menus.iter_mut().find(asks) else {
             return;
@@ -491,8 +488,8 @@ impl App {
 
         // Where the session's own profile is asked for, the one it has
         // is said.
-        let now = match stage.text {
-            Some(Action::Profile) => self.view.mirror.glance.profile.as_str(),
+        let now = match stage.kind {
+            StageKind::Text(Action::Profile) => self.view.mirror.glance.profile.as_str(),
             _ => "",
         };
 

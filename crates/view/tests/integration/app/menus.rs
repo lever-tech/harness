@@ -316,9 +316,66 @@ fn help_lists_every_key_by_where_it_is_one() {
     assert!(left[0].starts_with("n  deny") && left[0].ends_with("at a question"));
     assert!(left[1].starts_with("e  deny"));
 
-    // What is chosen there runs, when it can: nothing is asked now.
+    // Help only informs: pressing Enter does nothing and leaves Help open.
     assert!(enter(&mut app).is_empty());
-    assert_eq!(app.focus(), Focus::History);
+    assert_eq!(app.focus(), Focus::Menu);
+    assert!(border(&mut app).starts_with("─ keys ─"));
+}
+
+#[test]
+fn pressing_enter_in_help_never_answers_a_waiting_approval() {
+    let mut app = following();
+    ask(&mut app, "c1");
+    assert_eq!(app.focus(), Focus::Question);
+
+    // Open Help via the palette while a question waits behind it.
+    press(&mut app, control('p'));
+    kind(&mut app, "help");
+    enter(&mut app);
+    assert_eq!(app.focus(), Focus::Menu);
+    assert!(border(&mut app).starts_with("─ keys ─"));
+
+    // Filter to the approval key and press Enter: nothing is sent.
+    kind(&mut app, "allow once");
+    assert!(listed(&mut app)[0].starts_with("y  allow once"));
+    assert!(enter(&mut app).is_empty());
+    assert_eq!(app.focus(), Focus::Menu);
+    assert!(border(&mut app).starts_with("─ keys ─"));
+}
+
+#[test]
+fn keybound_new_and_profile_request_profiles_from_the_owner() {
+    let overrides: std::collections::BTreeMap<String, String> = [
+        ("alt+n".into(), "new".into()),
+        ("alt+p".into(), "profile".into()),
+    ]
+    .into();
+    let keymap = lh_view::keys::Keymap::with_overrides(&overrides).unwrap();
+
+    let mut app = following();
+    app.set_keymap(keymap);
+
+    let alt = |ch| Key {
+        alt: true,
+        ..Key::new(Code::Char(ch))
+    };
+
+    assert_eq!(
+        press(&mut app, alt('n')),
+        [Intent::Send(Up::Profiles { tag: 2 })]
+    );
+    assert_eq!(app.focus(), Focus::Menu);
+    assert!(border(&mut app).starts_with("─ new ·"));
+
+    press(&mut app, Key::new(Code::Esc));
+    assert_eq!(app.focus(), Focus::Composer);
+
+    assert_eq!(
+        press(&mut app, alt('p')),
+        [Intent::Send(Up::Profiles { tag: 3 })]
+    );
+    assert_eq!(app.focus(), Focus::Menu);
+    assert!(border(&mut app).starts_with("─ profile ·"));
 }
 
 fn settled(glance: Glance) -> App {

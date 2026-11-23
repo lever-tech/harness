@@ -101,6 +101,7 @@ pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u
     // Refuse before starting a daemon or making a session for nobody.
     require_tty()?;
     let looks = looks(invocation)?;
+    let keymap = keymap(&looks)?;
 
     // A client that reaches inside this machine starts an owner for what it
     // reads here: a configuration that is missing is a setup step, said
@@ -117,12 +118,13 @@ pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u
     // screen is still the shell's.
     wanted.settle(&mut connection, &session, made, &mut |_| Ok(()))?;
 
-    open(invocation, connection, session, looks, prompt)
+    open(invocation, connection, session, looks, keymap, prompt)
 }
 
 /// Opens the first session that needs the person, without creating one.
 pub(super) fn next(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     let looks = looks(invocation)?;
+    let keymap = keymap(&looks)?;
     let mut connection = connect(invocation)?;
     let briefs = super::resolve::watch(&mut connection)?;
     let chosen = lh_session::roster::list(&briefs, None)
@@ -133,7 +135,7 @@ pub(super) fn next(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u
         Some((_, brief)) => {
             let session = brief.id.clone();
 
-            open(invocation, connection, session, looks, None)
+            open(invocation, connection, session, looks, keymap, None)
         }
         None => {
             writeln!(out, "no session needs you")?;
@@ -177,23 +179,26 @@ fn require_tty() -> Result<()> {
     Ok(())
 }
 
+/// Validates configured key overrides before connecting to the daemon or
+/// entering raw mode.
+fn keymap(looks: &Looks) -> Result<Option<lh_view::keys::Keymap>> {
+    if looks.keys.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(lh_view::keys::Keymap::with_overrides(&looks.keys)?))
+    }
+}
+
 /// Opens one chosen session using the shared terminal loop.
 fn open(
     invocation: &Invocation<'_>,
     connection: Connection,
     session: String,
     looks: Looks,
+    keymap: Option<lh_view::keys::Keymap>,
     prompt: Option<String>,
 ) -> Result<u8> {
     require_tty()?;
-
-    // A binding that does not read is said while the screen is still the
-    // shell's: a typo in the file is a message, not a client in raw mode.
-    let keymap = if looks.keys.is_empty() {
-        None
-    } else {
-        Some(lh_view::keys::Keymap::with_overrides(&looks.keys)?)
-    };
     let notify = looks.notify;
 
     let mut terminal = Terminal::enter()?;
