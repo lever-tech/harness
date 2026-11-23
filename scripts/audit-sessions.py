@@ -85,6 +85,7 @@ MAX_LISTED = 20
 TRANSIENT = frozenset({
     "LookupFailed",
     "ConnectFailed",
+    "ConnectLimit",
     "TransportFailed",
     "RequestTimeout",
     "IncompleteStream",
