@@ -775,3 +775,9 @@ mod cost;
 
 /// The prompts of every session, recalled in a draft.
 mod recalling;
+
+/// Warming the provider's cache from the palette.
+mod warming;
+
+/// Taking queued prompts back into the draft.
+mod withdrawing;
