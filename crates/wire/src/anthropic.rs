@@ -41,8 +41,7 @@ pub struct Decoder {
 impl Decode for Decoder {
     const LIMIT: usize = REPLAY_LIMIT;
     fn event(&mut self, event: sse::Event) -> Result<bool> {
-        let (value, name) = typed_event(&event)?;
-        self.event_inner(&value, &name)
+        typed_event(&event, |value, name| self.event_inner(value, name))
     }
     fn terminal(&self) -> bool {
         self.done
@@ -289,21 +288,13 @@ impl AnthropicCounts {
     }
 
     fn to_usage(&self) -> Option<Usage> {
-        let input = self.input?;
-        let output = self.output?;
-        let prompt_tokens = input
-            .checked_add(self.cache_read.unwrap_or(0))?
-            .checked_add(self.cache_write.unwrap_or(0))?;
-        let usage = Usage {
-            prompt_tokens,
-            completion_tokens: output,
-            cached_tokens: self.cache_read,
-            cache_write_tokens: self.cache_write,
-            cache_write_1h_tokens: self.cache_write_1h,
-            reasoning_tokens: None,
-            cost_usd: None,
-        };
-        Some(usage.sanitize())
+        Usage::from_anthropic(
+            self.input?,
+            self.output?,
+            self.cache_read,
+            self.cache_write,
+            self.cache_write_1h,
+        )
     }
 }
 
@@ -621,6 +612,42 @@ mod tests {
         let usage = inconsistent.to_usage().unwrap();
         assert_eq!(usage.prompt_tokens, 15);
         assert_eq!(usage.cache_write_tokens, Some(5));
+        assert_eq!(usage.cache_write_1h_tokens, None);
+
+        // Later non-u64 values do not clobber earlier valid counts.
+        counts.absorb(Some(&json!({
+            "input_tokens": -5,
+            "output_tokens": "bad",
+            "cache_read_input_tokens": true,
+            "cache_creation_input_tokens": null,
+            "cache_creation": {"ephemeral_1h_input_tokens": "nope"}
+        })));
+        let usage = counts.to_usage().unwrap();
+        assert_eq!(usage.prompt_tokens, 240);
+        assert_eq!(usage.completion_tokens, 12);
+        assert_eq!(usage.cached_tokens, Some(200));
+        assert_eq!(usage.cache_write_tokens, Some(30));
+        assert_eq!(usage.cache_write_1h_tokens, Some(20));
+
+        // Explicit zero cache counts are preserved as Some(0), distinct from absent None.
+        let mut zeros = AnthropicCounts::default();
+        zeros.absorb(Some(&json!({
+            "input_tokens": 10,
+            "output_tokens": 3,
+            "cache_read_input_tokens": 0,
+            "cache_creation_input_tokens": 0,
+            "cache_creation": {"ephemeral_1h_input_tokens": 0}
+        })));
+        let usage = zeros.to_usage().unwrap();
+        assert_eq!(usage.cached_tokens, Some(0));
+        assert_eq!(usage.cache_write_tokens, Some(0));
+        assert_eq!(usage.cache_write_1h_tokens, Some(0));
+
+        let mut absent = AnthropicCounts::default();
+        absent.absorb(Some(&json!({"input_tokens": 10, "output_tokens": 3})));
+        let usage = absent.to_usage().unwrap();
+        assert_eq!(usage.cached_tokens, None);
+        assert_eq!(usage.cache_write_tokens, None);
         assert_eq!(usage.cache_write_1h_tokens, None);
 
         // Overflowing prompt total returns None instead of panicking.

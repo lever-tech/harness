@@ -40,9 +40,10 @@ pub struct Decoder {
 impl Decode for Decoder {
     const LIMIT: usize = REPLAY_LIMIT;
     fn event(&mut self, event: sse::Event) -> Result<bool> {
-        let (value, name) = typed_event(&event)?;
-        self.data(&value, &name)?;
-        Ok(self.terminal())
+        typed_event(&event, |value, name| {
+            self.data(value, name)?;
+            Ok(self.terminal())
+        })
     }
     fn terminal(&self) -> bool {
         self.reply.is_some() || self.incomplete

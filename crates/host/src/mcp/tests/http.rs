@@ -27,6 +27,7 @@ impl Http {
             .pop_front()
             .ok_or_else(|| protocol("disconnected after dispatch; remote outcome unknown"))?;
         let reader = BufReader::with_capacity(7, Pieces::new(&bytes, &mut Rng::new(29)));
+        use crate::http::Headers as _;
         let mut fixture = crate::http::fixture(reader)
             .map_err(|_| protocol("invalid HTTP response; remote outcome unknown"))?;
         let reply = reply_from_headers(fixture.status, |name| fixture.headers(name))?;
@@ -886,6 +887,9 @@ fn mcp_session_id_and_media_type_validate_bounds_without_leaking_values() {
     for bad in [
         vec![b"".as_slice()],
         vec![b"secret with space".as_slice()],
+        vec![b"secret\tvalue".as_slice()],
+        vec![b"secret\x80value".as_slice()],
+        vec![b"secret\xff".as_slice()],
         vec![over.as_bytes()],
         vec![b"secret-1".as_slice(), b"secret-1".as_slice()],
         vec![b"secret-1".as_slice(), b"secret-2".as_slice()],
@@ -902,6 +906,11 @@ fn mcp_session_id_and_media_type_validate_bounds_without_leaking_values() {
         .as_deref(),
         Some("application/json")
     );
+    assert_eq!(media_type(std::iter::empty()), None);
+    assert_eq!(
+        media_type(std::iter::once(b"application/\xff".as_slice())),
+        None
+    );
     assert_eq!(
         media_type([b"application/json".as_slice(), b"text/plain".as_slice()].into_iter()),
         None
@@ -910,6 +919,7 @@ fn mcp_session_id_and_media_type_validate_bounds_without_leaking_values() {
         super::oauth::discovery::www_authenticate(
             [
                 b"Bearer realm=\"a\"".as_slice(),
+                b"Bearer \xff".as_slice(),
                 b"Basic realm=\"b\"".as_slice()
             ]
             .into_iter()

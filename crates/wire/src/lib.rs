@@ -92,15 +92,19 @@ fn append(out: &mut String, text: &str, limit: usize) -> Result<()> {
     Ok(())
 }
 
-/// Parses an SSE event whose JSON payload names its own `type` and verifies
-/// that any explicit SSE `event:` header matches that `type`.
-pub(crate) fn typed_event(event: &Event) -> Result<(Value, String)> {
+/// Parses an SSE event whose JSON payload names its own `type`, verifies
+/// that any explicit SSE `event:` header matches that `type`, and passes the
+/// parsed value and borrowed `type` name to `handle`.
+pub(crate) fn typed_event<T>(
+    event: &Event,
+    handle: impl FnOnce(&Value, &str) -> Result<T>,
+) -> Result<T> {
     let value = crate::json::value(&event.data)?;
-    let name = crate::json::text(&value, "type")?.to_owned();
+    let name = crate::json::text(&value, "type")?;
     if !matches!(event.name.as_str(), "" | "message") && event.name != name {
         return Err(Error::new("InvalidStream"));
     }
-    Ok((value, name))
+    handle(&value, name)
 }
 
 /// Rejects a completed reply that carries neither non-whitespace text nor any

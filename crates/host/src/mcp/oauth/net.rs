@@ -87,6 +87,7 @@ impl Network {
 #[cfg(test)]
 impl Response {
     pub(super) fn fixture(bytes: &[u8]) -> Result<Self> {
+        use crate::http::Headers as _;
         let fixture = crate::http::fixture(std::io::BufReader::new(bytes))?;
         let status = fixture.status;
         let media = crate::mcp::http::media_type(fixture.headers("content-type"));
