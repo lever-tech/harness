@@ -310,34 +310,7 @@ pub fn advance(dir: &Path, by: Duration) {
     fs::rename(next, file).unwrap();
 }
 pub fn write(path: &Path, value: impl std::borrow::Borrow<Value>) {
-    let value = value.borrow();
-    let flat = value
-        .get("profiles")
-        .and_then(Value::as_object)
-        .is_some_and(|profiles| {
-            profiles
-                .values()
-                .any(|profile| profile.get("endpoint").is_some())
-                || [
-                    "policy",
-                    "shell",
-                    "shells",
-                    "mounts",
-                    "private_mounts",
-                    "mcp_servers",
-                    "retry_budget_s",
-                ]
-                .iter()
-                .any(|key| value.get(key).is_some())
-        });
-    let translated;
-    let value = if flat {
-        translated = config(value.clone());
-        &translated
-    } else {
-        value
-    };
-    fs::write(path, serde_json::to_vec(value).unwrap()).unwrap();
+    fs::write(path, serde_json::to_vec(value.borrow()).unwrap()).unwrap();
 }
 pub fn records(path: &Path) -> Vec<Value> {
     (fs::read_to_string(path).unwrap().lines())

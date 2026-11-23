@@ -12,7 +12,7 @@ fn the_log_numbers_turns_and_carries_the_facts() {
         response(&chat(Some(calls))),
         response(&chat(None)),
     ];
-    let (tmp, peer) = fixture(replies, json!({"reasoning_effort":"low"}));
+    let (tmp, peer) = fixture(replies, json!({"effort":"low"}));
     let output = run(tmp.path(), "fixture");
     lh_testkit::succeeded(&output);
     let url = peer.url.clone();
@@ -117,7 +117,7 @@ fn slow_steady_stream_is_not_an_idle_timeout_but_a_stall_is() {
     for stall in [false, true] {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
-        let (tmp, _) = fixture(Vec::new(), json!({"endpoint":endpoint}));
+        let (tmp, _) = fixture(Vec::new(), json!({"model":{"provider":{"endpoint":endpoint}}}));
         let mut command = turned(tmp.path(), "next message");
         let mut child = command
             .stdout(Stdio::piped())
@@ -233,7 +233,7 @@ fn cancelled_text_is_kept_and_sent_with_the_next_prompt() {
         sender.send(lh_testkit::read_request(&mut socket)).unwrap();
         let _ = socket.write_all(&response(&chat(None)));
     });
-    let (tmp, _) = fixture(Vec::new(), json!({"endpoint":endpoint}));
+    let (tmp, _) = fixture(Vec::new(), json!({"model":{"provider":{"endpoint":endpoint}}}));
     let mut command = turned(tmp.path(), "first");
     let mut child = command
         .stdout(Stdio::piped())

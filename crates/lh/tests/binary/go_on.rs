@@ -85,17 +85,13 @@ fn a_failed_turn_goes_on_over_the_socket_and_an_answer_has_nothing_to_go_on_with
 #[test]
 fn run_goes_on_with_a_failed_turn_and_prints_its_answer() {
     use crate::command::output;
-    use lh_testkit::{config, sh, succeeded, write};
-    use serde_json::json;
+    use lh_testkit::{default_shell, profile, sh, single, succeeded, write};
 
     let root = tempdir();
     let peer = Peer::start(vec![REFUSAL.to_vec(), response(&chat(None))]);
-    write(
-        &root.path().join("config.json"),
-        config(json!({
-            "endpoint": peer.url, "model": "m", "wire": "chat_completions", "shell": sh()
-        })),
-    );
+    let mut profile = profile("m", &peer.url);
+    profile["shells"] = default_shell(sh());
+    write(&root.path().join("config.json"), single(profile));
     let (owner, _connection) = Owner::start(root.path());
     let run = |words: &[&str]| {
         let mut command = crate::lh(root.path());

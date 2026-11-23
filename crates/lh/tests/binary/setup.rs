@@ -7,12 +7,7 @@ use std::{fs, os::unix::fs::PermissionsExt, path::Path};
 const KEY: &str = "sk-or-synthetic-secret";
 
 fn configure(dir: &Path, file: Value) {
-    let mut config = json!({"allow_http":true});
-    config
-        .as_object_mut()
-        .unwrap()
-        .extend(file.as_object().unwrap().clone());
-    write(&dir.join("config.yaml"), config);
+    write(&dir.join("config.yaml"), file);
 }
 fn run(dir: &Path) -> Command {
     let mut command = lh(dir);
@@ -114,12 +109,9 @@ fn auth_finds_its_login_and_config_without_paths() {
     // before the device request.
     let config = tmp.path().join("config/lh");
     fs::create_dir_all(&config).unwrap();
-    write(
-        &config.join("config.yaml"),
-        lh_testkit::config(
-            json!({"endpoint":"https://provider.invalid/x","model":"fixture","ca_file":"ca.pem"}),
-        ),
-    );
+    let mut profile = lh_testkit::profile("fixture", "https://provider.invalid/x");
+    profile["model"]["provider"]["ca_file"] = json!("ca.pem");
+    write(&config.join("config.yaml"), lh_testkit::single(profile));
     fs::write(config.join("ca.pem"), "not a certificate").unwrap();
     let ca = config.join("ca.pem");
     let login = output(
@@ -136,9 +128,11 @@ fn run_sends_the_key_the_command_prints_and_merges_extra_body() {
     let tmp = lh_testkit::tempdir();
     let peer = Peer::start(finished());
     let extra = json!({"provider":{"only":["inference-net"],"allow_fallbacks":false},"metadata":{"trace":"t"}});
-    let profile = json!({"endpoint":peer.url,"model":"test-model",
-        "api_key_command":"printenv SYNTHETIC_KEY","extra_body":extra});
-    configure(tmp.path(), json!({"profiles":{"fixture":profile}}));
+    let mut profile = lh_testkit::profile("test-model", &peer.url);
+    profile["model"]["provider"]["allow_http"] = json!(true);
+    profile["model"]["provider"]["api_key_command"] = json!("printenv SYNTHETIC_KEY");
+    profile["model"]["extra_body"] = extra;
+    configure(tmp.path(), lh_testkit::single(profile));
     let mut command = run(tmp.path());
     command
         .args(["--prompt", "Say finished.", "--json"])
@@ -187,8 +181,10 @@ fn only_the_login_key_command_asks_for_a_new_login() {
         ("exit 1", "ApiKeyCommandFailed", false),
     ] {
         let tmp = lh_testkit::tempdir();
-        let profile = json!({"endpoint":"http://127.0.0.1:9/chat/completions","model":"test-model","api_key_command":command});
-        configure(tmp.path(), json!({"profiles":{"fixture":profile}}));
+        let mut profile = lh_testkit::profile("test-model", "http://127.0.0.1:9/chat/completions");
+        profile["model"]["provider"]["allow_http"] = json!(true);
+        profile["model"]["provider"]["api_key_command"] = json!(command);
+        configure(tmp.path(), lh_testkit::single(profile));
         let output = output(run(tmp.path()).args(["--prompt", "Hello."]));
         assert_eq!(output.status.code(), Some(1), "{command}");
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -214,10 +210,10 @@ fn only_the_login_key_command_asks_for_a_new_login() {
 fn profile_selection_is_explicit_and_unknown_profiles_fail() {
     let tmp = lh_testkit::tempdir();
     let peer = Peer::start(finished());
-    let (first, second) = (
-        json!({"endpoint":peer.url,"model":"model-first"}),
-        json!({"endpoint":peer.url,"model":"model-second"}),
-    );
+    let mut first = lh_testkit::profile("model-first", &peer.url);
+    first["model"]["provider"]["allow_http"] = json!(true);
+    let mut second = lh_testkit::profile("model-second", &peer.url);
+    second["model"]["provider"]["allow_http"] = json!(true);
     configure(
         tmp.path(),
         json!({"default":"first","profiles":{"first":first,"second":second}}),

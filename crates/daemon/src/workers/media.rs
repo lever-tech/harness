@@ -178,12 +178,9 @@ mod tests {
 
     fn settings(path: &std::path::Path) -> Settings {
         let config_path = path.join("config");
-        lh_testkit::write(
-            &config_path,
-            lh_testkit::config(json!({
-                "endpoint":"https://fixture.invalid/model", "model":"fixture", "media":["application/pdf"]
-            })),
-        );
+        let mut profile = lh_testkit::profile("fixture", "https://fixture.invalid/model");
+        profile["model"]["media"] = json!(["application/pdf"]);
+        lh_testkit::write(&config_path, lh_testkit::single(profile));
         let config = Config::load(&config_path, None).unwrap();
         let clock = Clock::test(None);
         Settings {

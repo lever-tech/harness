@@ -54,10 +54,9 @@ fn unread_stdout_pipe_does_not_prevent_cancellation() {
         socket.write_all(body.as_bytes()).unwrap();
         flooded.send(socket.try_clone().unwrap()).unwrap();
     });
-    configure(
-        tmp.path(),
-        json!({"endpoint":peer.url,"model":"fixture","allow_http":true}),
-    );
+    let mut profile = lh_testkit::profile("fixture", &peer.url);
+    profile["model"]["provider"]["allow_http"] = json!(true);
+    configure(tmp.path(), profile);
     let mut fds = [-1; 2];
     // SAFETY: pipe initializes two descriptor slots on success.
     assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);

@@ -168,23 +168,22 @@ pub(crate) fn play(name: &str, table: &Value) -> Played {
         "n=$(cat '{0}' 2>/dev/null || echo 0); echo $((n + 1)) > '{0}'; echo {KEY}-$n",
         counter.display()
     );
-    let mut config = json!({"endpoint":peer.url,"model":"fixture","wire":wire,
-        "allow_http":true,"api_key_command":key_command});
+    let mut base = lh_testkit::profile("fixture", &peer.url);
+    base["model"]["provider"]["wire"] = json!(wire);
+    base["model"]["provider"]["allow_http"] = json!(true);
+    base["model"]["provider"]["api_key_command"] = json!(key_command);
     if wire == "anthropic_messages" {
-        config["max_tokens"] = 1024.into();
+        base["model"]["max_tokens"] = 1024.into();
     }
-    for (field, value) in table["config"].as_object().into_iter().flatten() {
-        config[field] = value.clone();
+    for key in ["config", "profile"] {
+        if table[key].is_object() {
+            lh_testkit::merge_profile(&mut base, table[key].clone());
+        }
     }
-    let mut config = json!({"profiles":{"fixture":config}});
-    for (field, value) in table["profile"].as_object().into_iter().flatten() {
-        config["profiles"]["fixture"][field] = value.clone();
-    }
+    let mut config = json!({"default": "fixture", "profiles": {"fixture": base}});
     for (name, overrides) in table["profiles"].as_object().into_iter().flatten() {
         let mut profile = config["profiles"]["fixture"].clone();
-        for (field, value) in overrides.as_object().unwrap() {
-            profile[field] = value.clone();
-        }
+        lh_testkit::merge_profile(&mut profile, overrides.clone());
         config["profiles"][name] = profile;
     }
     if table["mcp"].as_bool() == Some(true) {
@@ -194,10 +193,11 @@ pub(crate) fn play(name: &str, table: &Value) -> Played {
             &lh_testkit::clock(&dir),
             "2025-06-18",
         );
-        config["mcp_servers"] = json!({"fake":{"command":command}});
-        config["profiles"]["fixture"]["mcp"] = json!(["fake echo"]);
+        config["servers"] = json!({"fake": {"command": command}});
+        config["profiles"]["fixture"]["mcp"] =
+            json!([{"server": "servers/fake", "tools": ["echo"]}]);
     }
-    lh_testkit::write(&dir.join("config"), lh_testkit::config(config));
+    lh_testkit::write(&dir.join("config"), config);
 
     let mut seen = 0;
     let mut outputs = Vec::new();

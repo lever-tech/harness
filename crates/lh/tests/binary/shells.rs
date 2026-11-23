@@ -2,7 +2,10 @@
 //! command on stdin, through the built binary and the owner it starts.
 use super::daemon::{self, Owner};
 use lh_session::protocol::{Down, Up};
-use lh_testkit::{Captured, Peer, body, chat, config, response, sh, tempdir, write};
+use lh_testkit::{
+    Captured, Peer, body, chat, default_shell, profile, response, sh, shell_entry, single, tempdir,
+    write,
+};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
@@ -62,13 +65,9 @@ fn a_first_shell_asked_for_runs_where_its_unnamed_value_says() {
     let provider = Peer::start(vec![response(&chat(None))]);
     let root = tempdir();
     let elsewhere = directory(root.path(), "elsewhere");
-    write(
-        &root.path().join("config.json"),
-        config(json!({
-            "endpoint": provider.url, "wire": "chat_completions",
-            "model": "m", "shell": sh(),
-        })),
-    );
+    let mut p = profile("m", &provider.url);
+    p["shells"] = default_shell(sh());
+    write(&root.path().join("config.json"), single(p));
 
     let mut command = crate::lh(root.path());
     command.args([
@@ -99,13 +98,9 @@ fn a_named_shell_asked_for_runs_where_its_value_says() {
     let provider = Peer::start(vec![response(&chat(None))]);
     let root = tempdir();
     let elsewhere = directory(root.path(), "elsewhere");
-    write(
-        &root.path().join("config.json"),
-        config(json!({
-            "endpoint": provider.url, "wire": "chat_completions", "model": "m",
-            "shells": {"one": sh(), "two": sh()},
-        })),
-    );
+    let mut p = profile("m", &provider.url);
+    p["shells"] = json!([shell_entry("one", sh()), shell_entry("two", sh())]);
+    write(&root.path().join("config.json"), single(p));
 
     let mut command = crate::lh(root.path());
     command.args([
@@ -138,13 +133,9 @@ fn a_shell_asked_for_updates_an_existing_session() {
     let provider = Peer::start(vec![response(&chat(None)), response(&chat(None))]);
     let root = tempdir();
     let elsewhere = directory(root.path(), "elsewhere");
-    write(
-        &root.path().join("config.json"),
-        config(json!({
-            "endpoint": provider.url, "wire": "chat_completions",
-            "model": "m", "shell": sh(),
-        })),
-    );
+    let mut p = profile("m", &provider.url);
+    p["shells"] = default_shell(sh());
+    write(&root.path().join("config.json"), single(p));
 
     // The session first, without a shell override.
     let mut command = crate::lh(root.path());
@@ -190,13 +181,15 @@ fn a_shell_asked_for_updates_an_existing_session() {
 fn a_hidden_profile_is_left_out_of_the_list_and_started_by_its_name() {
     let provider = Peer::start(vec![response(&chat(None))]);
     let root = tempdir();
-    let mut cfg = config(json!({
-        "endpoint": provider.url, "wire": "chat_completions", "model": "m",
-        "shell": sh(),
-        "profiles": {"shown": {}, "quiet": {"model": "quiet-model"}},
-    }));
-    cfg["profiles"]["quiet"]["hidden"] = json!(true);
-    write(&root.path().join("config.json"), cfg);
+    let mut shown = profile("m", &provider.url);
+    shown["shells"] = default_shell(sh());
+    let mut quiet = profile("quiet-model", &provider.url);
+    quiet["shells"] = default_shell(sh());
+    quiet["hidden"] = json!(true);
+    write(
+        &root.path().join("config.json"),
+        json!({"profiles": {"shown": shown, "quiet": quiet}}),
+    );
 
     // The list a person picks from is the profiles that do not say so.
     let (mut owner, mut client) = Owner::start(root.path());
@@ -243,16 +236,18 @@ fn a_hidden_profile_is_reached_by_an_agent_that_names_it() {
     ]);
     let quiet = Peer::start(vec![response(&chat(None))]);
     let root = tempdir();
-    let mut cfg = config(json!({
-        "endpoint": lead.url, "wire": "chat_completions", "model": "m",
-        "shell": sh(), "policy": {"agent": "allow"},
-        "profiles": {
-            "shown": {"agents": ["quiet"]},
-            "quiet": {"endpoint": quiet.url, "model": "quiet-model"},
-        },
-    }));
-    cfg["profiles"]["quiet"]["hidden"] = json!(true);
-    write(&root.path().join("config.json"), cfg);
+    let mut shown = profile("m", &lead.url);
+    shown["shells"] = default_shell(sh());
+    shown["policy"] = json!({"agent": "allow"});
+    shown["agents"] = json!(["quiet"]);
+    let mut quiet_profile = profile("quiet-model", &quiet.url);
+    quiet_profile["shells"] = default_shell(sh());
+    quiet_profile["policy"] = json!({"agent": "allow"});
+    quiet_profile["hidden"] = json!(true);
+    write(
+        &root.path().join("config.json"),
+        json!({"profiles": {"shown": shown, "quiet": quiet_profile}}),
+    );
 
     // A hidden profile is no less startable by the agent tool.
     let mut command = crate::lh(root.path());
@@ -279,14 +274,13 @@ fn a_shell_that_reads_its_command_on_stdin_runs_it() {
     let calls = json!([shell_call("sh", 0, "one", "printf 'from stdin'")]);
     let provider = Peer::start(vec![response(&chat(Some(calls))), response(&chat(None))]);
     let root = tempdir();
-    write(
-        &root.path().join("config.json"),
-        config(json!({
-            "endpoint": provider.url, "wire": "chat_completions", "model": "m",
-            "shells": {"sh": {"command": ["/bin/sh"], "input": "stdin"}},
-            "policy": {"sh": "allow"},
-        })),
-    );
+    let mut p = profile("m", &provider.url);
+    p["shells"] = json!([shell_entry(
+        "sh",
+        json!({"command": ["/bin/sh"], "input": "stdin"})
+    )]);
+    p["policy"] = json!({"sh": "allow"});
+    write(&root.path().join("config.json"), single(p));
 
     let mut command = crate::lh(root.path());
     command.args([
@@ -310,13 +304,9 @@ fn unnamed_shell_on_existing_session_updates_profiles_first_shell_and_rejects_mu
     let provider = Peer::start(vec![response(&chat(None)), response(&chat(None))]);
     let root = tempdir();
     let elsewhere = directory(root.path(), "elsewhere");
-    write(
-        &root.path().join("config.json"),
-        config(json!({
-            "endpoint": provider.url, "wire": "chat_completions", "model": "m",
-            "shells": {"one": sh(), "two": sh()},
-        })),
-    );
+    let mut p = profile("m", &provider.url);
+    p["shells"] = json!([shell_entry("one", sh()), shell_entry("two", sh())]);
+    write(&root.path().join("config.json"), single(p));
 
     let mut command = crate::lh(root.path());
     command.args([
@@ -390,15 +380,14 @@ fn a_stdin_shell_reads_bare_load_directly_without_spawning() {
     let root = tempdir();
     let docs = directory(root.path(), "docs");
     std::fs::write(docs.join("note.txt"), "hello from mount\n").unwrap();
-    write(
-        &root.path().join("config.json"),
-        config(json!({
-            "endpoint": provider.url, "wire": "chat_completions", "model": "m",
-            "shells": {"sh": {"command": ["/bin/sh"], "input": "stdin"}},
-            "mounts": {"docs": docs},
-            "policy": {"sh": "allow"},
-        })),
-    );
+    let mut p = profile("m", &provider.url);
+    p["shells"] = json!([shell_entry(
+        "sh",
+        json!({"command": ["/bin/sh"], "input": "stdin"})
+    )]);
+    p["mounts"] = json!({"docs": docs});
+    p["policy"] = json!({"sh": "allow"});
+    write(&root.path().join("config.json"), single(p));
 
     let mut command = crate::lh(root.path());
     command.args([

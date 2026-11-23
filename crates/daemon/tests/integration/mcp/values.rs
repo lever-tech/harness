@@ -4,7 +4,11 @@ use lh_core::value::{Kind, Ref};
 use lh_host::objects::Objects;
 
 fn fixture(raw: &str) -> Fixture {
-    Fixture::new(&["fake echo"], &[("LH_TEST_MCP_RESULT", raw)], false)
+    Fixture::new(
+        json!([{"server": "servers/fake", "tools": ["echo"]}]),
+        &[("LH_TEST_MCP_RESULT", raw)],
+        false,
+    )
 }
 
 fn bytes(fixture: &Fixture, value: &Ref) -> Vec<u8> {
@@ -266,7 +270,7 @@ fn mcp_image_and_resource_blocks_attach_directly_when_store_is_unset() {
 
     // Shell-less profile with PNG and PDF enabled: both attach directly when `store` is unset.
     let mut fixture = Fixture::with_media(
-        &["fake echo"],
+        json!([{"server": "servers/fake", "tools": ["echo"]}]),
         &[("LH_TEST_MCP_RESULT", &raw)],
         &["image/png", "application/pdf"],
         false,
@@ -318,7 +322,7 @@ fn mcp_attachment_respects_media_allowlist_files_limit_and_fills_missing_mime() 
     let one_png = json!({"content": [{"type": "image", "data": png_b64, "mimeType": "image/png"}]})
         .to_string();
     let mut pdf_only = Fixture::with_media(
-        &["fake echo"],
+        json!([{"server": "servers/fake", "tools": ["echo"]}]),
         &[("LH_TEST_MCP_RESULT", &one_png)],
         &["application/pdf"],
         false,
@@ -331,7 +335,7 @@ fn mcp_attachment_respects_media_allowlist_files_limit_and_fills_missing_mime() 
     );
 
     let mut no_media = Fixture::with_media(
-        &["fake echo"],
+        json!([{"server": "servers/fake", "tools": ["echo"]}]),
         &[("LH_TEST_MCP_RESULT", &one_png)],
         &[],
         false,
@@ -353,7 +357,7 @@ fn mcp_attachment_respects_media_allowlist_files_limit_and_fills_missing_mime() 
     })
     .to_string();
     let mut fixture = Fixture::with_media(
-        &["fake echo"],
+        json!([{"server": "servers/fake", "tools": ["echo"]}]),
         &[("LH_TEST_MCP_RESULT", &mixed)],
         &["image/png"],
         false,
@@ -370,7 +374,7 @@ fn mcp_attachment_respects_media_allowlist_files_limit_and_fills_missing_mime() 
         .collect();
     let many = json!({"content": seventeen}).to_string();
     let mut capped = Fixture::with_media(
-        &["fake echo"],
+        json!([{"server": "servers/fake", "tools": ["echo"]}]),
         &[("LH_TEST_MCP_RESULT", &many)],
         &["image/png"],
         false,

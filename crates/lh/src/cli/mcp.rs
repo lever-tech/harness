@@ -195,7 +195,7 @@ pub(super) fn tools(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lh_testkit::{config, tempdir, write};
+    use lh_testkit::{profile, tempdir, write};
     use serde_json::json;
 
     #[test]
@@ -225,9 +225,16 @@ mod tests {
         let path = root.path().join("config.json");
         write(
             &path,
-            config(
-                json!({"endpoint":"https://provider.invalid","model":"m", "mcp_servers":{"private":{"url":"https://resource.invalid", "oauth":{"issuer":"https://issuer.invalid","client_id":"registered"}}}}),
-            ),
+            json!({
+                "default": "fixture",
+                "servers": {
+                    "private": {
+                        "url": "https://resource.invalid",
+                        "oauth": {"issuer": "https://issuer.invalid", "client_id": "registered"},
+                    }
+                },
+                "profiles": {"fixture": profile("m", "https://provider.invalid")},
+            }),
         );
         for action in ["login", "logout"] {
             let argv = vec![
