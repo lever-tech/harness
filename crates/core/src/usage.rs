@@ -112,26 +112,26 @@ impl Usage {
     }
     /// Claude's usage, whose `input_tokens` leaves out the cached part: the
     /// prompt is it plus the reads and writes.
-    pub fn anthropic(usage: &Value) -> Result<Self> {
-        let count = |name| usage.get(name).and_then(Value::as_u64);
-        let input = count("input_tokens").ok_or(Error::new("InvalidUsage"))?;
-        let read = count("cache_read_input_tokens");
-        let write = count("cache_creation_input_tokens");
+    pub fn from_anthropic(
+        input: u64,
+        output: u64,
+        cache_read: Option<u64>,
+        cache_write: Option<u64>,
+        cache_write_1h: Option<u64>,
+    ) -> Option<Self> {
+        let prompt_tokens = input
+            .checked_add(cache_read.unwrap_or(0))?
+            .checked_add(cache_write.unwrap_or(0))?;
         let usage = Self {
-            prompt_tokens: input
-                .checked_add(read.unwrap_or(0))
-                .and_then(|n| n.checked_add(write.unwrap_or(0)))
-                .ok_or(Error::new("InvalidUsage"))?,
-            completion_tokens: count("output_tokens").ok_or(Error::new("InvalidUsage"))?,
-            cached_tokens: read,
-            cache_write_tokens: write,
-            cache_write_1h_tokens: (usage.get("cache_creation"))
-                .and_then(|split| split.get("ephemeral_1h_input_tokens"))
-                .and_then(Value::as_u64),
+            prompt_tokens,
+            completion_tokens: output,
+            cached_tokens: cache_read,
+            cache_write_tokens: cache_write,
+            cache_write_1h_tokens: cache_write_1h,
             reasoning_tokens: None,
             cost_usd: None,
         };
-        Ok(usage.sanitize())
+        Some(usage.sanitize())
     }
     /// This response's cost at local rates, those of its prompt's size. `None`
     /// when a reported cache component has no rate, so a missing price is never
@@ -879,16 +879,15 @@ mod tests {
 
     #[test]
     fn claude_usage_adds_the_cache_to_the_prompt_and_prices_its_ttl() {
-        let usage = json!({"input_tokens": 10, "output_tokens": 5,
-            "cache_read_input_tokens": 900, "cache_creation_input_tokens": 90,
-            "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 90}});
-        let mut usage = Usage::anthropic(&usage).unwrap();
+        let mut usage = Usage::from_anthropic(10, 5, Some(900), Some(90), Some(90)).unwrap();
         assert_eq!(usage.prompt_tokens, 1000);
         let parts = (usage.cached_tokens, usage.cache_write_tokens);
         let split = (parts, usage.cache_write_1h_tokens);
         assert_eq!(split, ((Some(900), Some(90)), Some(90)));
-        let missing = Usage::anthropic(&json!({"output_tokens": 5}));
-        assert_eq!(missing.unwrap_err().name(), "InvalidUsage");
+        assert_eq!(
+            Usage::from_anthropic(u64::MAX, 5, Some(1), None, None),
+            None
+        );
         let cost: Cost = log(
             json!({"input_usd_per_million":1.0,"output_usd_per_million":2.0,
             "cache_read_usd_per_million":0.1,"cache_write_usd_per_million":2.0}),

@@ -89,7 +89,7 @@ fn chunked_bodies_header_checks_and_no_routing_metadata_from_interim_heads_or_tr
     let mut bytes = Vec::new();
     response.read_to_end(&mut bytes).unwrap();
     assert_eq!(bytes, b"hello");
-    assert!(response.codex_turn_state.is_none());
+    assert!(response.header("x-codex-turn-state").is_none());
     peer.finish();
     let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
     let peer = Peer::start(vec![chunked.to_vec()]);
@@ -546,4 +546,30 @@ fn clear_pool_drops_idle_connections() {
     let (body, late) = server.join().unwrap();
     assert_eq!(body, b"two");
     assert!(late.is_empty(), "bytes on the cleared pooled connection");
+}
+
+#[test]
+fn response_header_lookup_is_case_insensitive_and_preserves_wire_order() {
+    let raw = concat!(
+        "HTTP/1.1 200 OK\r\n",
+        "X-Custom: first\r\n",
+        "x-custom: second\r\n",
+        "Content-Type: text/plain\r\n",
+        "Content-Length: 2\r\n\r\n",
+        "ok"
+    );
+    let peer = Peer::start(vec![raw.as_bytes().to_vec()]);
+    let (client, flag) = (client(), Flag::new(false));
+    let response = client.post(&peer.url, Request::default(), &flag).unwrap();
+
+    assert_eq!(response.header("X-CUSTOM"), Some(&b"first"[..]));
+    assert_eq!(response.header("x-custom"), Some(&b"first"[..]));
+    assert_eq!(response.header("content-type"), Some(&b"text/plain"[..]));
+    assert_eq!(response.header("missing"), None);
+
+    let all: Vec<&[u8]> = response.headers("X-Custom").collect();
+    assert_eq!(all, vec![&b"first"[..], &b"second"[..]]);
+
+    assert_eq!(response.body().unwrap(), b"ok");
+    peer.finish();
 }

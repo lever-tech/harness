@@ -570,21 +570,57 @@ impl Http {
         let mut response = unsent
             .send()
             .map_err(|_| protocol("disconnected after dispatch; remote outcome unknown"))?;
-        let reply = Reply {
-            status: response.status,
-            media: response.content_type.clone(),
-            challenges: std::mem::take(&mut response.www_authenticate),
-            session: if response.status == 401 {
-                None
-            } else {
-                response
-                    .take_mcp_session_id()
-                    .map_err(|_| protocol("invalid session header"))?
-            },
-        };
+        let reply = reply_from_headers(response.status, |name| response.headers(name))?;
         self.accept(message, reply, &mut response, until)
             .map_err(|error| after_dispatch(error, message))
     }
+}
+
+/// Normalized `content-type` media type (without parameters), rejecting
+/// duplicate `content-type` headers.
+pub(super) fn media_type<'a>(mut values: impl Iterator<Item = &'a [u8]>) -> Option<String> {
+    let first = std::str::from_utf8(values.next()?).ok()?;
+    if values.next().is_some() {
+        return None;
+    }
+    Some(first.split(';').next()?.trim().to_ascii_lowercase())
+}
+
+/// Private routing state for an external MCP adapter: one nonempty,
+/// visible-ASCII value within the line budget. Reject even identical
+/// duplicates; never include the value in an error.
+fn mcp_session_id<'a>(
+    mut values: impl Iterator<Item = &'a [u8]>,
+) -> lh_core::error::Result<Option<String>> {
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some()
+        || value.is_empty()
+        || value.len() > crate::http::LINE_LIMIT
+        || !value.iter().all(u8::is_ascii_graphic)
+    {
+        return Err(lh_core::error::Error::new("InvalidResponse"));
+    }
+    Ok(Some(String::from_utf8_lossy(value).into_owned()))
+}
+
+fn reply_from_headers<'a, F, I>(status: u16, headers: F) -> Result<Reply, Failure>
+where
+    F: Fn(&'static str) -> I,
+    I: Iterator<Item = &'a [u8]>,
+{
+    Ok(Reply {
+        status,
+        media: media_type(headers("content-type")),
+        challenges: super::oauth::discovery::www_authenticate(headers("www-authenticate")),
+        session: if status == 401 {
+            None
+        } else {
+            mcp_session_id(headers("mcp-session-id"))
+                .map_err(|_| protocol("invalid session header"))?
+        },
+    })
 }
 
 fn split_headers(headers: &[(String, String)]) -> (Option<&str>, Vec<(&str, &str)>) {
