@@ -11,6 +11,7 @@ use lh_host::{
     mcp::{self, Failure as McpFailure, Launch, Servers},
     output,
 };
+use serde_json::{Map, Value, json};
 use std::{io::Write, time::Duration};
 
 fn configured<'a>(invocation: &Invocation<'a>) -> Result<(Config, &'a str)> {
@@ -60,14 +61,18 @@ pub(super) fn logout(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result
 }
 
 /// `mcp tools`: each tool of each server a profile offers, or of `SERVER`,
-/// and what every profile does with a call to it: hidden, or its policy's
-/// decision. A server no profile offers is never started.
+/// and what every profile (or `--profile`) does with a call to it: hidden, or
+/// its policy's decision. A server no profile offers is never started.
 pub(super) fn tools(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     let path = config_path(invocation)?;
-    let names = missing(Config::names(&path), &path, invocation)?;
-    let cfgs = (names.iter())
-        .map(|name| Config::load(&path, Some(name)))
-        .collect::<Result<Vec<_>>>()?;
+    let cfgs = match invocation.get("profile") {
+        Some(profile) => vec![missing(
+            Config::load(&path, Some(profile)),
+            &path,
+            invocation,
+        )?],
+        None => missing(Config::load_listed(&path), &path, invocation)?,
+    };
     if cfgs.is_empty() {
         return Err(Error::new("MissingProfile"));
     }
@@ -78,22 +83,25 @@ pub(super) fn tools(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<
     let mut offered = std::collections::BTreeMap::new();
     for cfg in &cfgs {
         for (name, server) in &cfg.profile.mcp_servers {
-            offered.entry(name).or_insert(server);
+            if cfg.profile.servers().contains(&&**name) {
+                offered.entry(name).or_insert(server);
+            }
         }
     }
-    let offered = offered.into_iter();
     let wanted = invocation.values.first();
     if let Some(name) = wanted
         && offering(name).is_none()
     {
-        let names = offered.map(|(name, _)| name.to_string());
+        let names = offered.keys().map(|name| name.to_string());
         let names = Fact::Detail("servers", names.collect::<Vec<_>>().join(", "));
         let server = Fact::Detail("server", (*name).into());
         return Err(Error::new("UnknownServer").with(server).with(names));
     }
     let servers: Vec<_> = offered
+        .into_iter()
         .filter(|(name, _)| wanted.is_none_or(|wanted| **wanted == ***name))
         .collect();
+    let json_mode = invocation.has("json");
     let _signals = Signals::install()?;
     let clock = Clock::from_env();
     for (name, server) in servers {
@@ -137,27 +145,52 @@ pub(super) fn tools(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<
         })?;
         // A catalog that did not fit says so, as a turn's list does.
         if tools.dropped > 0 {
-            let (word, verb) = match tools.dropped {
-                1 => ("tool", "was"),
-                _ => ("tools", "were"),
-            };
-            let left = format!("{} more {word} {verb} too large to keep", tools.dropped);
-            output::text(out, &format!("{} · {left}\n", &**name))?;
+            if json_mode {
+                output::json(out, &json!({"server": &**name, "dropped": tools.dropped}))?;
+            } else {
+                let (word, verb) = match tools.dropped {
+                    1 => ("tool", "was"),
+                    _ => ("tools", "were"),
+                };
+                let left = format!("{} more {word} {verb} too large to keep", tools.dropped);
+                output::text(out, &format!("{} · {left}\n", &**name))?;
+            }
         }
         for tool in tools.tools.iter() {
-            let states = cfgs.iter().map(|cfg| {
+            let mut states = Vec::with_capacity(cfgs.len());
+            for cfg in &cfgs {
                 let text = format!("{} {}", &**name, tool.name);
                 let state = match cfg.profile.shows(name, &tool.name) {
-                    false => "hidden".into(),
+                    false => "hidden".to_owned(),
                     true => match Rules::verdict(cfg.profile.policy.rules("mcp").decide(&text)) {
-                        Verdict::Program(_) => "program".into(),
+                        Verdict::Program(_) => "program".to_owned(),
                         verdict => verdict.to_string(),
                     },
                 };
-                format!("{} {state}", cfg.name)
-            });
-            let states = states.collect::<Vec<_>>().join(", ");
-            output::text(out, &format!("{} {} · {states}\n", &**name, tool.name))?;
+                states.push((cfg.name.as_str(), state));
+            }
+
+            if json_mode {
+                let mut profiles = Map::new();
+                for (profile, state) in states {
+                    profiles.insert(profile.to_owned(), Value::String(state));
+                }
+                output::json(
+                    out,
+                    &json!({
+                        "server": &**name,
+                        "tool": &tool.name,
+                        "profiles": Value::Object(profiles),
+                    }),
+                )?;
+            } else {
+                let states = states
+                    .into_iter()
+                    .map(|(profile, state)| format!("{profile} {state}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                output::text(out, &format!("{} {} · {states}\n", &**name, tool.name))?;
+            }
         }
     }
     out.flush()?;

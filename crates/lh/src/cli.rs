@@ -43,10 +43,13 @@ use std::{
 /// after one makes it repeat. Capitals after no option are ordered values,
 /// `[A]` optional; after `--` all are values. A `TEXT` value is free text: the
 /// next word is its value even when it begins with `--`.
+/// Usage shared by bare `lh` and `lh attach`.
+const ATTACH_USAGE: &str = "[--config FILE] [--state-dir DIR | --host COMMAND] [--session ID] [--profile NAME] [--auto] [--name NAME] [--effort EFFORT] [--shell [NAME=]VALUE]... [--prompt TEXT | --prompt-file FILE]";
+
 const SPECS: &[Spec] = &[
     (
         "",
-        "[--config FILE] [--state-dir DIR | --host COMMAND] [--session ID] [--profile NAME] [--auto] [--name NAME] [--effort EFFORT] [--shell [NAME=]VALUE]... [--prompt TEXT | --prompt-file FILE]",
+        ATTACH_USAGE,
         "open the terminal UI in a new session, or in the one --session names",
         attach::run,
     ),
@@ -64,7 +67,7 @@ const SPECS: &[Spec] = &[
     ),
     (
         "attach",
-        "[--config FILE] [--state-dir DIR | --host COMMAND] [--session ID] [--profile NAME] [--auto] [--name NAME] [--effort EFFORT] [--shell [NAME=]VALUE]... [--prompt TEXT | --prompt-file FILE]",
+        ATTACH_USAGE,
         "open the terminal on a session the daemon holds, a new one unless --session names it",
         attach::run,
     ),
@@ -88,44 +91,44 @@ const SPECS: &[Spec] = &[
     ),
     (
         "sessions",
-        "[--state-dir DIR | --host COMMAND] [--config FILE] [--json] [--watch]",
+        "[--config FILE] [--state-dir DIR | --host COMMAND] [--json] [--watch]",
         "print the sessions; --watch prints each later change",
         sessions::run,
     ),
     (
         "archive",
-        "[--state-dir DIR | --host COMMAND] [--config FILE] SESSION",
+        "[--config FILE] [--state-dir DIR | --host COMMAND] SESSION",
         "put a session and its agents away: out of the list, kept on disk",
         sessions::archive,
     ),
     (
         "delete",
-        "[--state-dir DIR | --host COMMAND] [--config FILE] SESSION",
+        "[--config FILE] [--state-dir DIR | --host COMMAND] SESSION",
         "delete a session and its agents: its files are gone",
         sessions::delete,
     ),
     (
         "restore",
-        "[--state-dir DIR | --host COMMAND] [--config FILE] ID",
+        "[--config FILE] [--state-dir DIR | --host COMMAND] ID",
         "bring back a session that was put away",
         sessions::restore,
     ),
     (
         "fork",
-        "[--state-dir DIR | --host COMMAND] [--config FILE] SESSION",
+        "[--config FILE] [--state-dir DIR | --host COMMAND] [--profile NAME] [--name NAME] [--effort EFFORT] SESSION",
         "copy a session and its agents as a new session, and print its id",
         sessions::fork,
     ),
     (
         "warm",
-        "[--state-dir DIR | --host COMMAND] [--config FILE] SESSION",
+        "[--config FILE] [--state-dir DIR | --host COMMAND] SESSION",
         "send a session's present prefix to the provider for the least answer it takes, to warm its cache",
         sessions::warm,
     ),
     (
         "paths",
-        "[--config FILE] [--state-dir DIR]",
-        "print where the configuration, the state, the socket and the login are",
+        "[--config FILE] [--state-dir DIR] [--auth-dir DIR] [--json] [NAME]",
+        "print where the configuration, state, socket, log and login are",
         paths::run,
     ),
     (
@@ -136,7 +139,7 @@ const SPECS: &[Spec] = &[
     ),
     (
         "mcp tools",
-        "[--config FILE] [SERVER]",
+        "[--config FILE] [--profile NAME] [--json] [SERVER]",
         "list each MCP tool and its state per profile",
         mcp::tools,
     ),
@@ -154,13 +157,13 @@ const SPECS: &[Spec] = &[
     ),
     (
         "auth login",
-        "[--auth-dir DIR] [--config FILE]",
+        "[--config FILE] [--auth-dir DIR]",
         "sign in, and keep what the providers need",
         login,
     ),
     (
         "auth token",
-        "[--auth-dir DIR] [--config FILE]",
+        "[--config FILE] [--auth-dir DIR]",
         "print the stored access token; exit 5 when only a new login helps",
         token,
     ),

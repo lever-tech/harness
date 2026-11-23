@@ -53,6 +53,13 @@ impl Target {
             return client::through(&command, attended, client);
         }
 
+        // Refuses to start a daemon here when the configuration it would
+        // start with is not there, before a state directory is made.
+        let socket = self.state.join(lh_daemon::socket::NAME);
+        if !listening(&socket) {
+            ensure_config(self.launch.config.as_deref())?;
+        }
+
         let mut launch = self.launch;
         launch.attended = attended;
         launch.client = client;
@@ -80,28 +87,19 @@ pub(super) fn config_path(invocation: &Invocation<'_>) -> Result<PathBuf> {
     }
 }
 
-/// Refuses a command that would start a daemon here when the configuration it
-/// would start it with is not there: the error is the one a missing file gets,
-/// said before the daemon is asked for or a state directory is made. One that
-/// `--host` reaches has a configuration of its own, and where a daemon answers
-/// on the socket that daemon has read one. A socket name that no owner answers
-/// on is no daemon, whatever left it behind.
-pub(super) fn ensure_config(invocation: &Invocation<'_>) -> Result<()> {
-    if invocation.has("host") {
-        return Ok(());
-    }
-
-    let socket = state_dir(invocation)?.join(lh_daemon::socket::NAME);
-    if listening(&socket) {
-        return Ok(());
-    }
-
-    let path = config_path(invocation)?;
+/// Checks that the configuration a new daemon would start with exists.
+fn ensure_config(explicit: Option<&Path>) -> Result<()> {
+    let path = match explicit {
+        Some(path) => path.to_owned(),
+        None => Paths::discover()?.config,
+    };
     if path.exists() {
         return Ok(());
     }
-
-    missing(Err(Error::new(Error::FILE_NOT_FOUND)), &path, invocation)
+    if explicit.is_some() {
+        return Err(Error::new(Error::FILE_NOT_FOUND));
+    }
+    Err(missing_config(&path))
 }
 
 /// Whether an owner listens at `socket`. The name alone proves nothing: an
@@ -116,6 +114,14 @@ fn listening(socket: &Path) -> bool {
 }
 
 /// A missing default config is a setup step, not a typo: say how to make one.
+fn missing_config(path: &Path) -> Error {
+    Error::new("MissingConfiguration").with(Fact::Reason(format!(
+        "no configuration at {}: \"lh config default\" prints one to start from",
+        lh_host::error::home(path)
+    )))
+}
+
+/// A missing default config is a setup step, not a typo: say how to make one.
 /// Another file that is missing keeps its own error.
 pub(super) fn missing<T>(loaded: Result<T>, path: &Path, invocation: &Invocation<'_>) -> Result<T> {
     match loaded {
@@ -124,12 +130,7 @@ pub(super) fn missing<T>(loaded: Result<T>, path: &Path, invocation: &Invocation
                 && !invocation.has("config")
                 && !path.exists() =>
         {
-            Err(
-                Error::new("MissingConfiguration").with(Fact::Reason(format!(
-                    "no configuration at {}: \"lh config default\" prints one to start from",
-                    lh_host::error::home(path)
-                ))),
-            )
+            Err(missing_config(path))
         }
         result => result,
     }

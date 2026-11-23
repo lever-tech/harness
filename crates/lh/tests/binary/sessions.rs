@@ -530,3 +530,75 @@ fn a_session_is_deleted_with_its_agents_from_the_command_line() {
     watch.owner.stop(libc::SIGTERM);
     assert!(provider.finish().is_empty());
 }
+
+#[test]
+fn fork_applies_profile_name_and_effort_to_the_copy() {
+    let reply = |text: &str| response(&chat(None).replace("finished", text));
+    let provider = Peer::start(vec![reply("first-reply"), reply("second-reply")]);
+    let root = tempdir();
+    lh_testkit::write(
+        &root.path().join("config.json"),
+        lh_testkit::config(serde_json::json!({
+            "endpoint": provider.url,
+            "wire": "chat_completions",
+            "model": "first-model",
+            "shell": lh_testkit::sh(),
+            "profiles": {
+                "fixture": {},
+                "second": {"model": "second-model"},
+            },
+        })),
+    );
+    let (mut owner, mut connection) = Owner::start(root.path());
+    let session = daemon::create(&mut connection, false);
+
+    let lh = |words: &[&str]| {
+        let mut command = crate::lh(root.path());
+        command.args(words).args(["--state-dir", "daemon"]);
+
+        super::command::output(&mut command)
+    };
+    lh_testkit::succeeded(&lh(&["run", "--session", &session, "--prompt", "hi"]));
+
+    let forked = lh(&[
+        "fork",
+        "--profile",
+        "second",
+        "--name",
+        "branch",
+        "--effort",
+        "high",
+        &session,
+    ]);
+    lh_testkit::succeeded(&forked);
+    let copy = String::from_utf8(forked.stdout).unwrap();
+    let copy = copy.strip_suffix('\n').unwrap();
+
+    // The copy uses the new profile; the original is untouched.
+    lh_testkit::succeeded(&lh(&["run", "--session", copy, "--prompt", "next"]));
+
+    let listed = lh(&["sessions", "--json"]);
+    lh_testkit::succeeded(&listed);
+    let briefs: Vec<lh_session::roster::Brief> = String::from_utf8(listed.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let copy_brief = briefs.iter().find(|b| b.id == copy).unwrap();
+    assert_eq!(copy_brief.profile, "second");
+    assert_eq!(copy_brief.name.as_deref(), Some("branch"));
+
+    let orig_brief = briefs.iter().find(|b| b.id == session).unwrap();
+    assert_eq!(orig_brief.profile, "fixture");
+    assert_eq!(orig_brief.name, None);
+
+    let requests = provider.finish();
+    assert_eq!(lh_testkit::body(&requests[1])["model"], "second-model");
+
+    // Invalid positional session IDs fail at parse time with exit 2.
+    let bad = lh(&["fork", "../bad"]);
+    assert_eq!(bad.status.code(), Some(2));
+
+    drop(connection);
+    owner.stop(libc::SIGTERM);
+}

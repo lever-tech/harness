@@ -134,8 +134,8 @@ fn a_named_shell_asked_for_runs_where_its_value_says() {
 }
 
 #[test]
-fn a_shell_asked_for_is_refused_when_the_session_is_not_new() {
-    let provider = Peer::start(vec![response(&chat(None))]);
+fn a_shell_asked_for_updates_an_existing_session() {
+    let provider = Peer::start(vec![response(&chat(None)), response(&chat(None))]);
     let root = tempdir();
     let elsewhere = directory(root.path(), "elsewhere");
     write(
@@ -146,7 +146,7 @@ fn a_shell_asked_for_is_refused_when_the_session_is_not_new() {
         })),
     );
 
-    // The session first, without a shell of its own.
+    // The session first, without a shell override.
     let mut command = crate::lh(root.path());
     command.args([
         "run",
@@ -157,26 +157,38 @@ fn a_shell_asked_for_is_refused_when_the_session_is_not_new() {
         "--prompt",
         "go",
     ]);
-    lh_testkit::succeeded(&crate::command::output(&mut command));
+    let first = crate::command::output(&mut command);
+    lh_testkit::succeeded(&first);
+    let stderr = String::from_utf8_lossy(&first.stderr);
+    let session = stderr
+        .lines()
+        .find_map(|line| line.strip_prefix("session "))
+        .expect("session id on stderr")
+        .trim()
+        .to_owned();
 
-    // Where its shells run was settled when it began.
+    // Passing --shell on an existing session settles it via Up::Set before the prompt.
     let mut again = crate::lh(root.path());
     again.args([
         "run",
         "--config",
         "config.json",
         "--session",
-        "new",
+        &session,
         "--prompt",
-        "go",
+        "again",
         "--shell",
     ]);
     again.arg(&elsewhere);
-    let refused = crate::command::output(&mut again);
-    assert_eq!(refused.status.code(), Some(2));
-    let stderr = String::from_utf8_lossy(&refused.stderr);
-    assert!(stderr.contains("--shell needs --session new"), "{stderr}");
-    provider.finish();
+    lh_testkit::succeeded(&crate::command::output(&mut again));
+
+    let requests = provider.finish();
+    let launcher = through(&elsewhere);
+    let messages = said(&requests[1]);
+    assert!(
+        messages.contains(&note("shell", &launcher, &elsewhere)),
+        "{messages:?}"
+    );
 }
 
 #[test]
