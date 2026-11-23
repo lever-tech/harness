@@ -333,6 +333,7 @@ fn an_attachment_is_named_by_the_context_and_a_stored_name_comes_first() {
         ..message.files[0].clone()
     });
 
+    let expected = message.files[1].value_ref().unwrap();
     state.apply(&record(started(2))).unwrap();
     state
         .apply(&Record::Message {
@@ -341,7 +342,44 @@ fn an_attachment_is_named_by_the_context_and_a_stored_name_comes_first() {
         })
         .unwrap();
 
-    let file = format!("media-{}.png", "cd".repeat(32));
-    assert_eq!(state.meaning("shot.png"), Some(Meaning::Attachment(file)));
+    assert_eq!(state.meaning("shot.png"), Some(Meaning::Value(expected)));
     assert_eq!(state.meaning("x"), Some(held(1)));
+}
+
+#[test]
+fn oversized_attachments_are_omitted_from_listing() {
+    let mut state = one_turn();
+    let mut message = Message::text(Role::User, "look".into());
+    message.files.push(Media {
+        kind: lh_core::media::Kind::Png,
+        bytes: 4096,
+        width: 10,
+        height: 10,
+        sha256: "ab".repeat(32),
+        name: Some("small.png".into()),
+    });
+    message.files.push(Media {
+        kind: lh_core::media::Kind::Png,
+        bytes: lh_core::value::VALUE_LIMIT as usize + 1,
+        width: 1000,
+        height: 1000,
+        sha256: "cd".repeat(32),
+        name: Some("huge.png".into()),
+    });
+
+    state.apply(&record(started(2))).unwrap();
+    state
+        .apply(&Record::Message {
+            message: Box::new(message),
+            input: None,
+        })
+        .unwrap();
+
+    let list = state.listing_without(&[], &std::collections::BTreeSet::new());
+    assert!(list.contains("small.png  attachment"), "{list}");
+    assert!(!list.contains("huge.png"), "{list}");
+    assert_eq!(
+        state.meaning("huge.png"),
+        Some(Meaning::Oversized(lh_core::value::VALUE_LIMIT + 1))
+    );
 }

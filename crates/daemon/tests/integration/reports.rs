@@ -34,6 +34,7 @@ fn records() -> Vec<Record> {
             client: CLIENT.into(),
             key: 1,
             text: "hello".into(),
+            files: Vec::new(),
             origin: InputOrigin::View,
         },
         Input::Replied {

@@ -277,6 +277,7 @@ fn accepted(client: &str, key: u64, text: &str) -> Accepted {
         key,
         text: text.into(),
         own: None,
+        files: Vec::new(),
         at_ms: 0,
         origin: Default::default(),
     }
@@ -1548,4 +1549,42 @@ fn answer_passes_trimmed_deny_note_ignores_allow_note_and_bounds_length() {
     assert_eq!(answered.len(), 1);
     assert_eq!(answered[0]["approval"], "allow_once");
     assert!(answered[0]["note"].is_null());
+}
+
+#[test]
+fn web_blocks_include_attached_media_labels() {
+    let mut page = Page::new();
+    reach_selected(&mut page);
+    let media = lh_core::media::Media {
+        kind: lh_core::media::Kind::Png,
+        bytes: 4096,
+        width: 1600,
+        height: 900,
+        sha256: "a".repeat(64),
+        name: Some("chart.png".into()),
+    };
+    let mut user =
+        lh_core::conversation::Message::text(lh_core::conversation::Role::User, "look".into());
+    user.files.push(media);
+
+    page.down(&record(1, Record::Started { turn: 1, at_ms: 0 }));
+    let answer = page.down(&record(
+        2,
+        Record::Message {
+            message: Box::new(user),
+            input: None,
+        },
+    ));
+    let blocks = answer["state"]["blocks"].as_array().expect("blocks array");
+    let user_block = blocks
+        .iter()
+        .find(|b| b["kind"] == "you")
+        .expect("user block");
+    assert!(
+        user_block["text"]
+            .as_str()
+            .unwrap()
+            .contains("attached · chart.png, image/png 1600x900, 4 KiB"),
+        "{user_block}"
+    );
 }

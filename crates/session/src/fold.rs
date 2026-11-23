@@ -242,6 +242,10 @@ impl State {
         require(valid_client(&input.client) && !self.taken(&input.client, input.key))?;
         require(!input.text.is_empty() && input.text.len() <= PROMPT_LIMIT)?;
         require(input.own.is_none_or(|own| input.text.is_char_boundary(own)))?;
+        require(
+            input.files.len() <= lh_core::media::FILES_LIMIT
+                && input.files.iter().all(lh_core::media::Media::valid),
+        )?;
         require(input.origin.valid() && self.queue().len() < PENDING_LIMIT)
     }
 
@@ -424,17 +428,20 @@ impl State {
 
                 // Only a prompt has a part that is its sender's own, and
                 // that is the part the session took it with.
-                let prompt = match input {
+                let (prompt, expected_files) = match input {
                     Some(id) => {
                         let queued = self.queue().iter().find(|input| input.id == *id);
                         let queued = queued.ok_or_else(invalid)?;
                         require(message.typed())?;
 
-                        queued.own
+                        (queued.own, Some(queued.files.as_slice()))
                     }
-                    None => None,
+                    None => (None, None),
                 };
                 require(message.own == prompt)?;
+                if let Some(expected_files) = expected_files {
+                    require(message.files == expected_files)?;
+                }
 
                 if message.prompt == Some(Prompt::Note) {
                     self.noted(Source::record(seq));

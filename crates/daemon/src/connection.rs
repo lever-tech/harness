@@ -342,6 +342,7 @@ impl Connection {
             } => {
                 let input = Input::Prompt {
                     own: None,
+                    files: Vec::new(),
                     attended,
                     grant: None,
                     client,

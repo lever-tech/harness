@@ -7,10 +7,7 @@ use lh_core::{
     grant::Grant,
     value::{Kind, Ref, VALUE_LIMIT},
 };
-use lh_host::{
-    file::{self, Directory, Open},
-    objects::Objects,
-};
+use lh_host::{file, objects::Objects};
 use lh_session::machine::{Input, Outside};
 use std::sync::Arc;
 
@@ -38,7 +35,6 @@ pub(super) fn start(
 }
 
 fn snapshot(settings: &Settings, sources: Vec<Outside>, grant: &Grant) -> Result<Vec<Ref>> {
-    let dir = Directory::open(&settings.directory)?;
     let objects = Objects::open(&settings.directory)?;
 
     let text = |text: String| objects.put(text.as_bytes(), VALUE_LIMIT, Kind::Bytes);
@@ -48,11 +44,6 @@ fn snapshot(settings: &Settings, sources: Vec<Outside>, grant: &Grant) -> Result
         .map(|source| {
             let (name, input) = match source {
                 Outside::Listing(list) => return text(list),
-
-                Outside::Attachment(name) => {
-                    let input = dir.file(&name, Open::Read);
-                    (name, input)
-                }
 
                 Outside::Mounted(name) => {
                     let found = mounted(&name).or_else(|| listed(&name));

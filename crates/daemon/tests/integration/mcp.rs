@@ -38,6 +38,20 @@ struct Fixture {
 impl Fixture {
     /// Real configured workers, with optional wire faults and a shared or frozen injected clock.
     fn new(offered: &[&str], env: &[(&str, &str)], shared_clock: bool) -> Self {
+        Self::configured(offered, env, shared_clock, &[], true)
+    }
+
+    fn with_media(offered: &[&str], env: &[(&str, &str)], media: &[&str], has_shell: bool) -> Self {
+        Self::configured(offered, env, false, media, has_shell)
+    }
+
+    fn configured(
+        offered: &[&str],
+        env: &[(&str, &str)],
+        shared_clock: bool,
+        media: &[&str],
+        has_shell: bool,
+    ) -> Self {
         let root = tempdir();
         let path = root.path().join("config.json");
         let clock_path = root.path().join("clock");
@@ -47,13 +61,19 @@ impl Fixture {
             &clock_path,
             "2025-06-18",
         );
-        write(
-            &path,
-            config(
-                json!({"endpoint":"http://127.0.0.1:1","model":"m","mcp":offered,
-            "mcp_servers":{"fake":{"command":command}}}),
-            ),
-        );
+        let mut profile = json!({
+            "endpoint": "http://127.0.0.1:1",
+            "model": "m",
+            "mcp": offered,
+            "mcp_servers": {"fake": {"command": command}},
+        });
+        if !media.is_empty() {
+            profile["media"] = json!(media);
+        }
+        if !has_shell {
+            profile["shells"] = json!({});
+        }
+        write(&path, config(profile));
         let mut config = Config::load(&path, None).unwrap();
         let mut variables: Vec<_> = std::env::vars_os().collect();
         variables.extend(

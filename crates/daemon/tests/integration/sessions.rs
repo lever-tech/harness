@@ -58,6 +58,7 @@ impl Running {
             client: "0123456789abcdef".into(),
             key: 1,
             text: "delegate".into(),
+            files: Vec::new(),
             origin: InputOrigin::View,
         }));
         events
