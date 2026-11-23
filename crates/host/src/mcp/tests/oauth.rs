@@ -98,7 +98,7 @@ fn dormant_profiles_run_nothing_and_token_files_are_private_atomic_and_bound() {
     let clock = Clock::test(None);
     let (end, flag) = until(&clock);
     let store = Store::new(tmp.path(), "server", &remote).unwrap();
-    let _oauth = OAuth::new(&remote, store.clone(), &clock).unwrap();
+    let _oauth = OAuth::new(&remote, store.clone(), test_client(&clock), &clock);
     assert!(!tmp.path().join("mcp").exists());
     let held = store.lock(&clock, (end, &flag)).unwrap();
     let generation = held.put(Some(token(&clock, true)), None).unwrap();
@@ -153,7 +153,7 @@ fn refresh_tombstones_before_exchange_and_never_reuses_a_spent_refresh() {
         .unwrap()
         .put(Some(token(&clock, false)), None)
         .unwrap();
-    let mut oauth = OAuth::new(&remote, store.clone(), &clock).unwrap();
+    let mut oauth = OAuth::new(&remote, store.clone(), test_client(&clock), &clock);
     let mut replies = discovery_replies();
     replies.push(response(
         400,
@@ -205,12 +205,12 @@ fn concurrent_refresh_and_refusal_use_generations_not_stale_snapshots() {
         .unwrap()
         .put(Some(token(&clock, false)), None)
         .unwrap();
-    let mut first = OAuth::new(&remote, store.clone(), &clock).unwrap();
+    let mut first = OAuth::new(&remote, store.clone(), test_client(&clock), &clock);
     let mut replies = discovery_replies();
     replies.push(response(200,"",json!({"access_token":"synthetic-new-access","refresh_token":"rotated-refresh","token_type":"Bearer","expires_in":3600,"scope":"tools"})));
     let sent = script(&mut first.net, replies);
     assert_eq!(first.token((end, &flag)).unwrap(), "synthetic-new-access");
-    let mut second = OAuth::new(&remote, store.clone(), &clock).unwrap();
+    let mut second = OAuth::new(&remote, store.clone(), test_client(&clock), &clock);
     let no_network = script(&mut second.net, vec![]);
     assert_eq!(second.token((end, &flag)).unwrap(), "synthetic-new-access");
     store.refuse(&old).unwrap();
@@ -238,7 +238,7 @@ fn pkce_state_issuer_and_resource_bind_the_browser_exchange() {
     let remote = remote();
     let clock = Clock::test(None);
     let (end, flag) = until(&clock);
-    let mut net = net::Network::new(&clock).unwrap();
+    let mut net = net::Network::new(test_client(&clock), &clock);
     script(&mut net, discovery_replies());
     let meta = discovery::discover(
         &remote,
@@ -297,7 +297,7 @@ fn discovery_cannot_change_resource_issuer_or_challenge_origin() {
             r
         },
     ] {
-        let mut net = net::Network::new(&clock).unwrap();
+        let mut net = net::Network::new(test_client(&clock), &clock);
         script(&mut net, replies);
         assert!(
             discovery::discover(
@@ -326,7 +326,7 @@ fn failed_save_never_uses_the_fresh_token_and_keeps_the_tombstone() {
     store
         .fail_save
         .store(true, std::sync::atomic::Ordering::Relaxed);
-    let mut oauth = OAuth::new(&remote, store.clone(), &clock).unwrap();
+    let mut oauth = OAuth::new(&remote, store.clone(), test_client(&clock), &clock);
     let mut replies = discovery_replies();
     replies.push(response(200,"",json!({"access_token":"must-not-use-fresh-token", "token_type":"Bearer", "expires_in":3600})));
     let sent = script(&mut oauth.net, replies);
@@ -357,7 +357,7 @@ fn public_registration_is_one_bounded_exchange_and_rejects_client_secrets() {
     let (end, flag) = until(&clock);
     let remote = remote();
     for secret in [false, true] {
-        let mut net = net::Network::new(&clock).unwrap();
+        let mut net = net::Network::new(test_client(&clock), &clock);
         let mut registered = json!({"client_id":"synthetic-registered", "token_endpoint_auth_method":"none", "redirect_uris":["http://127.0.0.1:1234/callback"]});
         if secret {
             registered["client_secret"] = json!("must-not-accept");
@@ -443,7 +443,7 @@ fn oauth_response_and_token_lifetime_limits_are_explicit() {
         json!({"access_token":"a","token_type":"Basic","expires_in":3600}),
         json!({"access_token":"a","token_type":"Bearer","expires_in":3600,"scope":"wrong"}),
     ] {
-        let mut net = net::Network::new(&clock).unwrap();
+        let mut net = net::Network::new(test_client(&clock), &clock);
         script(&mut net, vec![response(200, "", value)]);
         assert!(
             token::grant(
@@ -468,7 +468,7 @@ fn authorization_code_login_saves_before_use_and_logout_supersedes_a_pending_log
         let clock = Clock::test(None);
         let (end, flag) = until(&clock);
         let store = Store::new(tmp.path(), "server", &remote).unwrap();
-        let mut oauth = OAuth::new(&remote, store.clone(), &clock).unwrap();
+        let mut oauth = OAuth::new(&remote, store.clone(), test_client(&clock), &clock);
         let mut replies = discovery_replies();
         replies.push(response(200,"",json!({"access_token":"synthetic-login-token","refresh_token":"synthetic-login-refresh","token_type":"Bearer","expires_in":3600})));
         let sent = script(&mut oauth.net, replies);
@@ -538,7 +538,7 @@ fn capability_advertisements_are_not_a_prerequisite_for_code_and_s256() {
         meta.as_object_mut().unwrap().remove(field);
     }
     replies[2] = response(200, "", meta);
-    let mut net = net::Network::new(&clock).unwrap();
+    let mut net = net::Network::new(test_client(&clock), &clock);
     script(&mut net, replies);
     let meta = discovery::discover(
         &remote,
@@ -558,4 +558,8 @@ fn capability_advertisements_are_not_a_prerequisite_for_code_and_s256() {
     assert!(url.contains("response_type=code"));
     assert!(url.contains("code_challenge_method=S256"));
     assert!(!url.contains("client_secret"));
+}
+
+fn test_client(clock: &Clock) -> Arc<Client> {
+    Arc::new(Client::with_environment(None, false, &[], clock.clone()).unwrap())
 }

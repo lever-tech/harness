@@ -181,13 +181,6 @@ impl Client {
         }
         pool.push((key, idle));
     }
-    pub(crate) fn close(&self) {
-        self.pool
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
-    }
-
     pub fn clock(&self) -> &Clock {
         &self.clock
     }

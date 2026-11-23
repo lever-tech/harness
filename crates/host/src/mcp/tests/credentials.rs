@@ -12,9 +12,12 @@ fn native(clock: &Clock, output: Vec<Result<Vec<u8>>>) -> Native {
                 state: None,
                 directory: "/must-not-exist".into(),
                 environment: Vec::new(),
+                ca_file: None,
+                proxy_env: false,
             },
             cached: None,
         },
+        oauth_server: None,
         clock: clock.clone(),
         printed: Some(output.into()),
     }
@@ -92,4 +95,38 @@ fn credentials_are_bounded_cancelled_and_never_read_early() {
     for valid in ["abc._~+/123-==", "a"] {
         assert!(access_token(valid).is_ok());
     }
+}
+
+#[test]
+fn oauth_login_required_names_lh_mcp_login_command() {
+    let clock = Clock::test(None);
+    let flag = Flag::new(false);
+    let until = (clock.now() + Duration::from_secs(1), &flag);
+    let state = lh_testkit::tempdir();
+    let remote = RemoteMcp {
+        url: "https://resource.invalid/mcp".into(),
+        allow_http: false,
+        headers: std::collections::BTreeMap::new(),
+        dialect: None,
+        credential_command: None,
+        oauth: Some(lh_config::layer::McpOAuth {
+            issuer: "https://issuer.invalid".into(),
+            client_id: Some("registered".into()),
+            scopes: vec![],
+            callback_port: 0,
+        }),
+    };
+    let context = Context {
+        state: Some(state.path().into()),
+        directory: state.path().into(),
+        environment: Vec::new(),
+        ca_file: None,
+        proxy_env: false,
+    };
+    let client = context.client(&clock).unwrap();
+    let mut credential = make(&remote, Some(&context), "slack", client, &clock).unwrap();
+    assert_eq!(
+        credential.headers(until),
+        Err(Failure::Failed("sign in: run `lh mcp login slack`".into()))
+    );
 }

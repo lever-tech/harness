@@ -136,13 +136,17 @@ fn a_server_lists_describes_and_calls_its_tools() {
     );
     assert!(described.contains("\noutput: object"), "{described}");
     assert!(!describe(&tools[0]).contains("\noutput:"));
-    // Calls: text, an error, structured content, and other parts named.
+    // Calls: text, an error, structured content, and mixed parts come back raw.
     assert_eq!(fake.call("echo").unwrap(), (ECHO.into(), false));
     assert_eq!(fake.call("fail").unwrap(), ("it failed".into(), true));
-    assert_eq!(fake.call("structured").unwrap().0, "{\n  \"n\": 1\n}");
-    let parts =
-        "see\n[image, not shown: image/png, 3 bytes]\n[resource_link, not shown: file:///x]";
-    assert_eq!(fake.call("parts").unwrap().0, parts);
+    assert_eq!(
+        fake.call_with("structured", &Flag::new(false)).unwrap()["structuredContent"],
+        json!({"n": 1})
+    );
+    let parts = fake.call_with("parts", &Flag::new(false)).unwrap();
+    assert_eq!(parts["content"][0]["text"], "see");
+    assert_eq!(parts["content"][1]["type"], "image");
+    assert_eq!(parts["content"][2]["type"], "resource_link");
     let received = fake.received();
     let initialize = &received[0]["params"];
     assert_eq!(initialize["protocolVersion"], VERSIONS[0]);
@@ -282,28 +286,7 @@ fn a_tool_list_is_bounded_in_tools_and_pages() {
 /// why it broke.
 
 #[test]
-fn bounded_rendering_preserves_small_content_and_pretty_json() {
-    let result = json!({
-        "content": [
-            {"type": "image", "mimeType": "image/png", "data": "YWJj"},
-            {"type": "text", "text": "first"},
-            {"type": "resource", "resource": {"uri": "test:resource", "text": "xy"}},
-            {"type": "text", "text": "second"}
-        ],
-        "structuredContent": {"ignored": true},
-        "isError": true
-    });
-    let text = "first\nsecond\n[image, not shown: image/png, 3 bytes]\n[resource, not shown: test:resource, 2 bytes]";
-    assert_eq!(content(&result), (text.into(), true));
-    let pretty = "{\n  \"n\": [\n    1,\n    2\n  ]\n}";
-    assert_eq!(
-        content(&json!({"structuredContent": {"n": [1, 2]}})),
-        (pretty.into(), false)
-    );
-    let empty =
-        json!({"content": [{"type": "text", "text": ""}], "structuredContent": {"ignored": true}});
-    assert_eq!(content(&empty), (String::new(), false));
-    assert_eq!(content(&json!({})), (String::new(), false));
+fn descriptions_are_rendered_for_the_model() {
     let tool = Tool {
         name: "example".into(),
         description: "One line.\nNext line. \n".into(),
@@ -328,9 +311,9 @@ fn rendering_retains_exact_limits_and_utf8_overflow_evidence() {
     let limit = 16 * 1024 * 1024;
     assert_eq!(OUTPUT_LIMIT, limit);
     for size in [limit - 1, limit, limit + 1] {
-        let result = json!({"content": [{"type": "text", "text": "x".repeat(size)}]});
-        let (text, error) = content(&result);
-        assert!(!error);
+        let mut out = Render::default();
+        out.text(&"x".repeat(size));
+        let text = out.finish();
         assert_eq!(text.len(), size);
         let run = captured(&mut io::sink(), &text);
         assert_eq!(run.total, size.min(limit));
@@ -344,9 +327,9 @@ fn rendering_retains_exact_limits_and_utf8_overflow_evidence() {
     }
     for seam in 0..4 {
         let original = format!("{}😀🦀", "x".repeat(limit - seam));
-        let result = json!({"content": [{"type": "text", "text": original}]});
-        let original = result["content"][0]["text"].as_str().unwrap();
-        let (text, _) = content(&result);
+        let mut out = Render::default();
+        out.text(&original);
+        let text = out.finish();
         assert!(text.len() > limit && text.len() <= limit + 4);
         assert!(text.capacity() <= 2 * (limit + 4));
         assert!(
@@ -382,8 +365,8 @@ fn an_accepted_compact_reply_cannot_expand_past_the_rendering_allowance() {
         panic!("the accepted reply must be an object")
     };
     let mut result = reply(message).unwrap();
-    let (text, error) = content(&result);
-    assert!(!error);
+    let raw = serde_json::value::to_raw_value(&result["structuredContent"]).unwrap();
+    let text = raw::pretty(&raw);
     assert!(text.starts_with("[\n  [\n    [\n"));
     assert!(text.len() > 16 * 1024 * 1024);
     assert!(text.len() <= 16 * 1024 * 1024 + 4);

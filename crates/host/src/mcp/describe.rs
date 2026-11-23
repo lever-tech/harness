@@ -1,7 +1,16 @@
-//! Catalog descriptions and the legacy text view.
+//! Catalog descriptions and bounded one-line input signatures.
 use super::*;
 
-/// One bounded rendering buffer for result text and pretty-printed schemas.
+/// Maximum nesting depth for recursive schema rendering.
+const MAX_DEPTH: usize = 8;
+/// Maximum depth for inline object expansion (depth 1 and depth 2).
+const INLINE_OBJECT_DEPTH: usize = 2;
+/// Maximum properties an inline object expands before collapsing to `{ … }`.
+const INLINE_OBJECT_FIELDS: usize = 6;
+/// Maximum branches in `anyOf`/`oneOf` or values in `enum`.
+const UNION_LIMIT: usize = 6;
+
+/// One bounded rendering buffer for pretty-printed values and schemas.
 /// Keep at most four bytes past capture's limit: enough to retain
 /// its exact byte prefix and let capture report OutputLimit, without building
 /// the rest of a pretty-printed value or a second joined output string.
@@ -12,9 +21,6 @@ pub(super) struct Render {
 impl Render {
     pub(super) fn text(&mut self, text: &str) {
         let _ = self.write_all(text.as_bytes());
-    }
-    pub(super) fn pretty(&mut self, value: &Value) {
-        let _ = serde_json::to_writer_pretty(self, value);
     }
     pub(super) fn full(&self) -> bool {
         self.bytes.len() > OUTPUT_LIMIT
@@ -43,81 +49,7 @@ impl Write for Render {
         Ok(())
     }
 }
-fn text_part(part: &Value) -> Option<&str> {
-    match (part.get("type").and_then(Value::as_str), part.get("text")) {
-        (Some("text"), Some(Value::String(text))) => Some(text),
-        _ => None,
-    }
-}
 
-/// The text a `tools/call` result reads as, and whether it is an error: its
-/// text parts, else its structured content as JSON, then one line naming
-/// each other part. Only capture's prefix and up to four extra bytes are owned.
-pub(super) fn content(result: &Value) -> (String, bool) {
-    let error = result.get("isError") == Some(&Value::Bool(true));
-    let parts = result.get("content").and_then(Value::as_array);
-    let mut out = Render::default();
-    let mut first = true;
-    for text in parts.into_iter().flatten().filter_map(text_part) {
-        if !first {
-            out.text("\n");
-        }
-        first = false;
-        out.text(text);
-        if out.full() {
-            return (out.finish(), error);
-        }
-    }
-    if first && let Some(structured) = result.get("structuredContent") {
-        out.pretty(structured);
-        first = false;
-    }
-    for part in parts
-        .into_iter()
-        .flatten()
-        .filter(|part| text_part(part).is_none())
-    {
-        if out.full() {
-            break;
-        }
-        if !first {
-            out.text("\n");
-        }
-        first = false;
-        out.text(&named(part));
-    }
-    (out.finish(), error)
-}
-/// One line naming a part lh does not pass on: its kind, URI, type, size.
-fn named(part: &Value) -> String {
-    let kind = part.get("type").and_then(Value::as_str);
-    let kind = kind.filter(|kind| tool_named(kind)).unwrap_or("unknown");
-    // An embedded resource holds its fields one level down.
-    let fields = part.get("resource").unwrap_or(part);
-    let field = |name| fields.get(name).and_then(Value::as_str);
-    let mut facts = Vec::new();
-    if let Some(uri) = field("uri") {
-        facts.push(text::prefix(uri, 256).to_owned());
-    }
-    if let Some(mime) = field("mimeType") {
-        facts.push(text::prefix(mime, 128).to_owned());
-    }
-    let size = match (field("data").or(field("blob")), field("text")) {
-        (Some(base64), _) => Some(base64.trim_end_matches('=').len() * 3 / 4),
-        (None, Some(text)) => Some(text.len()),
-        _ => fields
-            .get("size")
-            .and_then(Value::as_u64)
-            .map(|s| s as usize),
-    };
-    if let Some(size) = size {
-        facts.push(format!("{size} bytes"));
-    }
-    match facts.is_empty() {
-        true => format!("[{kind}, not shown]"),
-        false => format!("[{kind}, not shown: {}]", facts.join(", ")),
-    }
-}
 /// A tool list as the model reads it: each name and its description's
 /// first line, then how many its size limits left out.
 pub(super) fn listing<'a>(tools: impl IntoIterator<Item = &'a Tool>, dropped: usize) -> String {
@@ -163,7 +95,7 @@ pub(super) fn describe(tool: &Tool) -> String {
     out.text("\n");
     if !out.full()
         && let Some(kind) = tool.output_schema.as_ref().and_then(|schema| match schema {
-            Value::Object(schema) if !uses(schema) => schema.get("type")?.as_str(),
+            Value::Object(schema) if !uses_top(schema) => schema.get("type")?.as_str(),
             _ => None,
         })
     {
@@ -177,9 +109,14 @@ pub(super) fn signature(schema: &Value) -> Option<String> {
     let Value::Object(schema) = schema else {
         return None;
     };
-    if uses(schema) || !object(schema) {
+    if uses_top(schema) || !object(schema) {
         return None;
     }
+    object_fields(schema, 0, 0)
+}
+/// Formats an object schema's `properties` as `{a: string, b?: number}` (plus
+/// ` closed` when `additionalProperties` is `false`).
+fn object_fields(schema: &Map<String, Value>, object_depth: usize, depth: usize) -> Option<String> {
     let required: BTreeSet<&str> = (schema.get("required").and_then(Value::as_array))
         .map(|names| names.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
@@ -192,7 +129,10 @@ pub(super) fn signature(schema: &Value) -> Option<String> {
             true => "",
             false => "?",
         };
-        fields.push(format!("{name}{mark}: {}", kind(field)?));
+        fields.push(format!(
+            "{name}{mark}: {}",
+            kind(field, object_depth, depth + 1)?
+        ));
     }
     let mut out = format!("{{{}}}", fields.join(", "));
     if schema.get("additionalProperties") == Some(&Value::Bool(false)) {
@@ -217,19 +157,44 @@ fn object(schema: &Map<String, Value>) -> bool {
     })
 }
 /// The type of one field, as one line; `None` when one line cannot say it.
-fn kind(schema: &Value) -> Option<String> {
+fn kind(schema: &Value, object_depth: usize, depth: usize) -> Option<String> {
+    if depth > MAX_DEPTH {
+        return None;
+    }
     let Value::Object(schema) = schema else {
         return None;
     };
     if uses(schema) {
         return None;
     }
+    let union = match (schema.get("anyOf"), schema.get("oneOf")) {
+        (Some(branches), None) | (None, Some(branches)) => Some(branches),
+        (Some(_), Some(_)) => return None,
+        (None, None) => None,
+    };
+    if let Some(branches) = union {
+        if ["type", "enum", "const", "properties", "items"]
+            .iter()
+            .any(|key| schema.contains_key(*key))
+        {
+            return None;
+        }
+        let branches = branches.as_array()?;
+        if branches.is_empty() || branches.len() > UNION_LIMIT {
+            return None;
+        }
+        let parts = branches
+            .iter()
+            .map(|branch| kind(branch, object_depth, depth + 1))
+            .collect::<Option<Vec<_>>>()?;
+        return Some(parts.join(" | "));
+    }
     if let Some(values) = schema.get("enum").and_then(Value::as_array) {
         let shown = (values.iter())
-            .take(6)
+            .take(UNION_LIMIT)
             .map(|value| serde_json::to_string(value).ok())
             .collect::<Option<Vec<_>>>()?;
-        return Some(match values.len() > 6 {
+        return Some(match values.len() > UNION_LIMIT {
             true => format!("{} | …", shown.join(" | ")),
             false => shown.join(" | "),
         });
@@ -245,8 +210,26 @@ fn kind(schema: &Value) -> Option<String> {
         _ => return None,
     };
     let shown = match types.as_slice() {
-        ["array"] => format!("{}[]", kind(schema.get("items")?)?),
-        ["object"] => "{ … }".into(),
+        ["array"] => {
+            let item = kind(schema.get("items")?, object_depth, depth + 1)?;
+            if item.contains(" | ") {
+                format!("({item})[]")
+            } else {
+                format!("{item}[]")
+            }
+        }
+        ["object"] => {
+            let inline = object_depth < INLINE_OBJECT_DEPTH
+                && schema
+                    .get("properties")
+                    .and_then(Value::as_object)
+                    .is_some_and(|props| !props.is_empty() && props.len() <= INLINE_OBJECT_FIELDS);
+            if inline {
+                object_fields(schema, object_depth + 1, depth)?
+            } else {
+                "{ … }".into()
+            }
+        }
         types => (types.iter())
             .map(|name| name.to_string())
             .collect::<Vec<_>>()
@@ -261,12 +244,10 @@ fn kind(schema: &Value) -> Option<String> {
         _ => shown,
     })
 }
-/// Whether `schema` uses a construct one line cannot show.
+/// Whether `schema` uses a construct one line can never show.
 fn uses(schema: &Map<String, Value>) -> bool {
-    const UNSPOKEN: [&str; 10] = [
+    const UNSPOKEN: [&str; 8] = [
         "$ref",
-        "anyOf",
-        "oneOf",
         "allOf",
         "if",
         "then",
@@ -276,4 +257,8 @@ fn uses(schema: &Map<String, Value>) -> bool {
         "$defs",
     ];
     (schema.keys()).any(|key| UNSPOKEN.contains(&key.as_str()))
+}
+/// Top-level tool input/output schemas also cannot be `anyOf`/`oneOf`.
+fn uses_top(schema: &Map<String, Value>) -> bool {
+    uses(schema) || schema.contains_key("anyOf") || schema.contains_key("oneOf")
 }
