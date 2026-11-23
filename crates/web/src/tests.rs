@@ -1439,3 +1439,113 @@ fn a_call_waiting_on_its_tool_claims_no_spawn_and_says_what_the_gate_allowed() {
     assert_eq!(call["text"], "");
     assert_eq!(call["active"], true);
 }
+
+#[test]
+fn connect_utc_offset_shifts_rendered_footer_times() {
+    let mut page = Page::new();
+    page.act(json!({
+        "type": "connect",
+        "client": CLIENT,
+        "utc_offset_seconds": 7200,
+    }));
+    page.down(&hello());
+    page.down(&briefs(vec![brief(SESSION)]));
+    page.act(json!({"type": "select", "session": SESSION}));
+    page.down(&head_of(SESSION, 1));
+    page.down(&record(1, started(1)));
+    page.down(&record(2, said("done")));
+    let answer = page.down(&record(3, done(1)));
+
+    let footer = block(&answer, "footer:1:turn");
+    assert_eq!(footer["head"], "0s · 02:00");
+    assert_eq!(
+        footer["text"],
+        "ended · 1970-01-01 02:00\n0 in · 0 out · 0 cached"
+    );
+
+    // Extreme offsets are clamped to real timezone bounds (-12:00..=+14:00).
+    for (raw, expected) in [
+        (-999_999, "1969-12-31 12:00"),
+        (999_999, "1970-01-01 14:00"),
+    ] {
+        let mut bounded = Page::new();
+        bounded.act(json!({
+            "type": "connect",
+            "client": CLIENT,
+            "utc_offset_seconds": raw,
+        }));
+        bounded.down(&hello());
+        bounded.down(&briefs(vec![brief(SESSION)]));
+        bounded.act(json!({"type": "select", "session": SESSION}));
+        bounded.down(&head_of(SESSION, 1));
+        bounded.down(&record(1, started(1)));
+        bounded.down(&record(2, said("done")));
+        let answer = bounded.down(&record(3, done(1)));
+
+        let footer = block(&answer, "footer:1:turn");
+        assert!(
+            footer["text"]
+                .as_str()
+                .is_some_and(|text| text.starts_with(&format!("ended · {expected}\n"))),
+            "raw={raw}: {footer:?}"
+        );
+    }
+}
+
+#[test]
+fn answer_passes_trimmed_deny_note_ignores_allow_note_and_bounds_length() {
+    let mut page = Page::new();
+    reach_selected(&mut page);
+    page.down(&record(1, started(1)));
+    page.down(&record(2, called("c1")));
+    page.down(&status(Phase::Approval));
+    let answer = page.down(&asked("c1"));
+    let token = answer["state"]["question"]["token"]
+        .as_str()
+        .expect("a token")
+        .to_owned();
+
+    // Oversized note is refused without consuming the question.
+    let too_long = "x".repeat(lh_core::conversation::PROMPT_LIMIT + 1);
+    let answer = page.act(json!({
+        "type": "answer",
+        "session": SESSION,
+        "token": token,
+        "allow": false,
+        "note": too_long,
+    }));
+    assert_eq!(sent(&answer, "answer").len(), 0);
+    assert!(answer["state"]["question"].is_object());
+
+    // Trimmed deny note is forwarded.
+    let answer = page.act(json!({
+        "type": "answer",
+        "session": SESSION,
+        "token": token,
+        "allow": false,
+        "note": "  use ls instead  ",
+    }));
+    let answered = sent(&answer, "answer");
+    assert_eq!(answered.len(), 1);
+    assert_eq!(answered[0]["approval"], "deny");
+    assert_eq!(answered[0]["note"], "use ls instead");
+
+    // Allow ignores any note.
+    page.down(&record(3, called("c2")));
+    let answer = page.down(&asked("c2"));
+    let token = answer["state"]["question"]["token"]
+        .as_str()
+        .expect("a token")
+        .to_owned();
+    let answer = page.act(json!({
+        "type": "answer",
+        "session": SESSION,
+        "token": token,
+        "allow": true,
+        "note": "ignored",
+    }));
+    let answered = sent(&answer, "answer");
+    assert_eq!(answered.len(), 1);
+    assert_eq!(answered[0]["approval"], "allow_once");
+    assert!(answered[0]["note"].is_null());
+}

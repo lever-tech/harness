@@ -230,7 +230,7 @@ impl Coordinator {
             .saturating_sub(128);
 
         loop {
-            let (blocks, cut) = project(&self.mirror, budget);
+            let (blocks, cut) = project(&self.mirror, budget, self.utc_offset_seconds);
             let end = self.shown_end(&blocks);
             let seq = end.as_ref().map(|(seq, _)| *seq);
             let state = self.state(blocks, question.clone(), cut, end);

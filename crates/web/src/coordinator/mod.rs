@@ -159,6 +159,8 @@ struct Asking {
 pub struct Coordinator {
     /// Who this page's prompts are from, as it said in its `connect`.
     client: Option<String>,
+    /// Local offset from UTC supplied by the page on connect.
+    utc_offset_seconds: i32,
     connection: Connection,
     /// A stream this page opened is up.
     connected: bool,
@@ -225,6 +227,7 @@ impl Default for Coordinator {
     fn default() -> Self {
         Self {
             client: None,
+            utc_offset_seconds: 0,
             connection: Connection::Offline,
             connected: false,
             hello: Hello::Unknown,
@@ -304,7 +307,10 @@ impl Coordinator {
         let moment = action.moment();
 
         match action {
-            Action::Connect { client } => self.connect(&client),
+            Action::Connect {
+                client,
+                utc_offset_seconds,
+            } => self.connect(&client, utc_offset_seconds),
             Action::Lost => self.lost(),
             Action::Select { session } => self.select(session),
             Action::Profiles => self.profiles(),
@@ -316,7 +322,8 @@ impl Coordinator {
                 session,
                 token,
                 allow,
-            } => self.answer(&session, &token, allow),
+                note,
+            } => self.answer(&session, &token, allow, note),
             Action::Earlier { session } => self.earlier(&session),
             Action::RetryPrompt => self.retry(),
             Action::DismissRecovered => self.dismiss_recovered(),

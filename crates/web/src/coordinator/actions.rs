@@ -193,7 +193,7 @@ impl Coordinator {
 
     /// Answers the call the owner asks about, if the control is the one
     /// showing now. Nothing else gives consent.
-    pub(super) fn answer(&mut self, session: &str, token: &str, allow: bool) {
+    pub(super) fn answer(&mut self, session: &str, token: &str, allow: bool, note: Option<String>) {
         let Some(asking) = self.asking() else {
             self.notice = Some("there is no question to answer".into());
             return;
@@ -207,12 +207,22 @@ impl Coordinator {
         } else {
             Approval::Deny
         };
+        let note = (!allow)
+            .then_some(note)
+            .flatten()
+            .map(|text| text.trim().to_owned())
+            .filter(|text| !text.is_empty());
+
+        if note.as_ref().is_some_and(|text| text.len() > PROMPT_LIMIT) {
+            self.notice = Some("not sent: the note is longer than a prompt may be".into());
+            return;
+        }
 
         self.send(Up::Answer {
             session: session.to_owned(),
             call: asking.wire.clone(),
             approval,
-            note: None,
+            note,
         });
         self.answered = Some(asking.wire);
         self.stopping = false;

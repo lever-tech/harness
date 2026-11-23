@@ -23,8 +23,8 @@ pub const BLOCKS_MOST: usize = 256;
 
 /// The blocks of `mirror` a page renders, of at most `budget` bytes of JSON,
 /// and whether any were left out.
-pub fn project(mirror: &Mirror, budget: usize) -> (Vec<BlockOut>, bool) {
-    let env = Env::default();
+pub fn project(mirror: &Mirror, budget: usize, utc_offset_seconds: i32) -> (Vec<BlockOut>, bool) {
+    let env = Env { utc_offset_seconds };
     let plan = page::blocks(mirror, Zoom::All);
     let lines = Lines::new(mirror, &env);
 
