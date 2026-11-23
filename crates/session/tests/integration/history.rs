@@ -2,7 +2,7 @@
 //! nothing, so each test says exactly what it is about.
 use lh_core::{
     conversation::{Call, Message, Prompt, Role, Status, ToolResult},
-    record::Attempt,
+    record::{Attempt, Purpose},
     status::Timing,
     usage::Usage,
 };
@@ -674,7 +674,7 @@ fn a_summary_attempt_does_not_retry_an_ordinary_failure() {
     });
     let summary = Record::Attempt(Attempt {
         attempt: 2,
-        summary: true,
+        purpose: Purpose::Summary,
         ..Attempt::default()
     });
     let records = log(vec![started(1), user("go"), ordinary, summary, done(1)]);

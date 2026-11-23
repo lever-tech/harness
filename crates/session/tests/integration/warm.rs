@@ -5,11 +5,12 @@ use lh_core::{
     conversation::{Message, Role},
     error::{Error, Fact},
     model::{Effort, ModelResult, Wire},
+    record::Purpose,
     status::Phase,
     usage::{Speed, Usage},
 };
 use lh_session::{
-    machine::{Effect, Exchange, Input, Purpose, settings::SettingsChange},
+    machine::{Effect, Exchange, Input, settings::SettingsChange},
     record::Record,
 };
 
@@ -145,7 +146,7 @@ fn a_warm_sends_the_present_prefix_and_writes_only_the_exchange() {
     let Record::Attempt(attempt) = session.log.last().unwrap() else {
         panic!("an attempt")
     };
-    assert!(!attempt.summary);
+    assert_eq!(attempt.purpose, Purpose::Warm);
     assert_eq!(attempt.http_status, 200);
     assert!(attempt.error.is_none());
     assert_eq!(attempt.usage.unwrap().prompt_tokens, 100);
@@ -204,16 +205,27 @@ fn a_reply_the_budget_cut_is_what_a_warm_asked_for() {
         exchange: Box::new(measured(cut, usage(100, 1))),
     });
 
-    // The provider kept the prefix: what it metered is written, the word it
-    // said of a cut reply with it, and the session is idle.
+    // The provider kept the prefix: the cut reply is normalized to success
+    // before recording, so measurement, warmth, and usage totals stay clean.
     assert_eq!(session.log.len(), before + 1);
     let Record::Attempt(attempt) = session.log.last().unwrap() else {
         panic!("an attempt")
     };
-    assert_eq!(attempt.error.as_deref(), Some("IncompleteResponse"));
+    assert_eq!(attempt.purpose, Purpose::Warm);
+    assert_eq!(attempt.error, None);
+    assert!(attempt.detail.is_none());
+    assert!(attempt.at.is_none());
     assert_eq!(attempt.usage.unwrap().completion_tokens, 1);
     assert_eq!(warmed(&session), Some(None));
     assert_eq!(session.phase(), None);
+    let glance = session.machine.state().glance();
+    assert_eq!(glance.measured.unwrap().prompt_tokens, 100);
+    assert_eq!(glance.measured_ms, attempt.ended_unix_ms);
+
+    assert_eq!(
+        session.machine.state().measured_len(),
+        session.machine.state().context().len()
+    );
 }
 
 #[test]
@@ -325,32 +337,24 @@ fn name_and_effort_during_a_warm_settle_when_it_ends() {
         .iter()
         .position(|effect| matches!(effect, Effect::Append(record) if matches!(record.as_ref(), Record::Settings(_))))
         .expect("settings record appended");
-    let frame_pos = session
-        .effects
-        .iter()
-        .position(|effect| matches!(effect, Effect::Append(record) if matches!(record.as_ref(), Record::Frame(_))))
-        .expect("frame record appended");
+    assert!(!session.has(|effect| matches!(effect, Effect::Append(record) if matches!(record.as_ref(), Record::Frame(_)))));
     let warmed_pos = session
         .effects
         .iter()
         .position(|effect| matches!(effect, Effect::Warmed { .. }))
         .expect("warmed effect emitted");
     assert!(settings_pos < warmed_pos);
-    assert!(frame_pos < warmed_pos);
     assert!(!session.machine.settings_pending());
     let settings = session.machine.state().settings().unwrap();
     assert_eq!(settings.name.as_deref(), Some("renamed"));
     assert_eq!(settings.effort, Some(Effort::High));
-    assert_eq!(
-        session.machine.state().frame().unwrap().effort,
-        Some(Effort::High)
-    );
+    assert_eq!(session.machine.state().glance().effort, Some(Effort::High));
 
     // The queued prompt begins after settings settled, so its request carries
     // the updated effort.
     let (_, request) = session.request_body();
     assert_eq!(request.purpose, Purpose::Reply);
-    assert_eq!(request.frame.effort, Some(Effort::High));
+    assert_eq!(request.effort, Some(Effort::High));
 }
 
 #[test]
@@ -482,25 +486,163 @@ fn pending_settings_settle_when_a_warm_fails() {
         .iter()
         .position(|effect| matches!(effect, Effect::Append(record) if matches!(record.as_ref(), Record::Settings(_))))
         .expect("settings record appended");
-    let frame_pos = session
-        .effects
-        .iter()
-        .position(|effect| matches!(effect, Effect::Append(record) if matches!(record.as_ref(), Record::Frame(_))))
-        .expect("frame record appended");
+    assert!(!session.has(|effect| matches!(effect, Effect::Append(record) if matches!(record.as_ref(), Record::Frame(_)))));
     let warmed_pos = session
         .effects
         .iter()
         .position(|effect| matches!(effect, Effect::Warmed { .. }))
         .expect("warmed effect emitted");
     assert!(settings_pos < warmed_pos);
-    assert!(frame_pos < warmed_pos);
     assert!(!session.machine.settings_pending());
     assert!(session.machine.is_idle());
     let settings = session.machine.state().settings().unwrap();
     assert_eq!(settings.name.as_deref(), Some("after-fail"));
     assert_eq!(settings.effort, Some(Effort::Low));
+    assert_eq!(session.machine.state().glance().effort, Some(Effort::Low));
+}
+
+#[test]
+fn a_cut_warm_keeps_usage_clean_and_updates_measured_len_after_rewind() {
+    let mut session = Session::new(auto());
+    session.prompt("first");
+    let id = session.request();
+    session.feed(Input::Replied {
+        request: id,
+        exchange: Box::new(measured(spoke("one"), usage(80, 10))),
+    });
+    let first_reply = session
+        .log
+        .iter()
+        .rposition(|record| matches!(record, Record::Message { .. }))
+        .unwrap() as u64;
+
+    session.prompt("second");
+    let id = session.request();
+    session.feed(Input::Replied {
+        request: id,
+        exchange: Box::new(measured(spoke("two"), usage(160, 10))),
+    });
+
+    session.feed(Input::Rewind {
+        client: CLIENT.into(),
+        key: 5,
+        to: first_reply,
+    });
+    assert!(session.machine.state().measured().is_none());
+    assert_eq!(session.machine.state().measured_len(), 0);
+    assert!(!session.machine.state().context().is_empty());
+
+    session.ms += 5_000;
+    warm(&mut session, 7);
+    let id = session.request();
+    let cut = Err(Error::new("IncompleteResponse"));
+    session.feed(Input::Replied {
+        request: id,
+        exchange: Box::new(measured(cut, usage(80, 1))),
+    });
+
+    let Record::Attempt(attempt) = session.log.last().unwrap() else {
+        panic!("an attempt")
+    };
+    assert_eq!(attempt.purpose, Purpose::Warm);
+    assert_eq!(attempt.error, None);
+    let glance = session.machine.state().glance();
+    assert_eq!(glance.measured.unwrap().prompt_tokens, 80);
+    assert_eq!(glance.measured_ms, attempt.ended_unix_ms);
+    assert!(glance.usage.complete);
+    assert!(!glance.usage.unpriced);
     assert_eq!(
-        session.machine.state().frame().unwrap().effort,
-        Some(Effort::Low),
+        session.machine.state().measured_len(),
+        session.machine.state().context().len()
+    );
+}
+
+#[test]
+fn a_cut_warm_without_usage_normalizes_error_without_updating_measurement() {
+    let mut session = Session::new(auto());
+    session.prompt("first");
+    let id = session.request();
+    session.feed(Input::Replied {
+        request: id,
+        exchange: Box::new(measured(spoke("one"), usage(80, 10))),
+    });
+
+    let measured_before = session.machine.state().glance().measured;
+    let measured_ms_before = session.machine.state().glance().measured_ms;
+    let measured_len_before = session.machine.state().measured_len();
+
+    session.ms += 5_000;
+    warm(&mut session, 7);
+    let id = session.request();
+    let mut exchange = measured(Err(Error::new("IncompleteResponse")), usage(0, 0));
+    exchange.usage = None;
+    exchange.cost_usd_estimate = None;
+    session.feed(Input::Replied {
+        request: id,
+        exchange: Box::new(exchange),
+    });
+
+    let Record::Attempt(attempt) = session.log.last().unwrap() else {
+        panic!("an attempt")
+    };
+    assert_eq!(attempt.purpose, Purpose::Warm);
+    assert_eq!(attempt.error, None);
+    let glance = session.machine.state().glance();
+    assert_eq!(glance.measured, measured_before);
+    assert_eq!(glance.measured_ms, measured_ms_before);
+    assert_eq!(session.machine.state().measured_len(), measured_len_before);
+    assert!(!glance.usage.complete);
+    assert!(glance.usage.unmetered);
+}
+
+#[test]
+fn a_non_cut_warm_after_rewind_updates_measured_len() {
+    let mut session = Session::new(auto());
+    session.prompt("first");
+    let id = session.request();
+    session.feed(Input::Replied {
+        request: id,
+        exchange: Box::new(measured(spoke("one"), usage(80, 10))),
+    });
+    let first_reply = session
+        .log
+        .iter()
+        .rposition(|record| matches!(record, Record::Message { .. }))
+        .unwrap() as u64;
+
+    session.prompt("second");
+    let id = session.request();
+    session.feed(Input::Replied {
+        request: id,
+        exchange: Box::new(measured(spoke("two"), usage(160, 10))),
+    });
+
+    session.feed(Input::Rewind {
+        client: CLIENT.into(),
+        key: 5,
+        to: first_reply,
+    });
+    assert!(session.machine.state().measured().is_none());
+    assert_eq!(session.machine.state().measured_len(), 0);
+
+    session.ms += 5_000;
+    warm(&mut session, 7);
+    let id = session.request();
+    session.feed(Input::Replied {
+        request: id,
+        exchange: Box::new(measured(spoke("w"), usage(80, 1))),
+    });
+
+    let Record::Attempt(attempt) = session.log.last().unwrap() else {
+        panic!("an attempt")
+    };
+    assert_eq!(attempt.purpose, Purpose::Warm);
+    assert_eq!(attempt.error, None);
+    let glance = session.machine.state().glance();
+    assert_eq!(glance.measured.unwrap().prompt_tokens, 80);
+    assert_eq!(glance.measured_ms, attempt.ended_unix_ms);
+    assert_eq!(
+        session.machine.state().measured_len(),
+        session.machine.state().context().len()
     );
 }

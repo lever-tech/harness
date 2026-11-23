@@ -1,9 +1,11 @@
 //! Going on with a turn that did not end well, with no new prompt.
 use super::common::*;
-use lh_core::{compaction::Policy, conversation::Status, model::Wire, status::Phase};
+use lh_core::{
+    compaction::Policy, conversation::Status, model::Wire, record::Purpose, status::Phase,
+};
 use lh_session::{
     fold::State,
-    machine::{Config, Delta, Effect, Input, Purpose},
+    machine::{Config, Delta, Effect, Input},
     record::{Outcome, Record},
 };
 

@@ -42,11 +42,11 @@ fn the_log_numbers_turns_and_carries_the_facts() {
             &json!("chat_completions")
         ]
     );
-    assert_eq!(log[1]["effort"], "low", "the configured effort");
+    assert!(log[1].get("effort").is_none(), "frame carries no effort");
     let settings = [&log[2]["type"], &log[2]["profile"], &log[2]["effort"]];
     assert_eq!(
         settings,
-        [&json!("settings"), &json!("fixture"), &Value::Null]
+        [&json!("settings"), &json!("fixture"), &json!("low")]
     );
     assert_eq!(log[3]["type"], "grant");
     // Idle admission records the prompt's receipt and its run together.

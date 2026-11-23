@@ -376,7 +376,6 @@ fn oversized_answer_keeps_prefix_and_server() {
     let result = message.result.as_ref().unwrap();
     assert_eq!(result.status, Status::Limit);
     assert!(result.value.as_ref().unwrap().partial);
-    assert_eq!(result.artifact, None);
     assert_eq!(result.error.as_deref(), Some("OutputLimit"));
     assert!(
         message

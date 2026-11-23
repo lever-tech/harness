@@ -105,9 +105,10 @@ pub struct McpRecord {
     pub load: Option<String>,
 }
 
-/// What a turn runs with and the request never carries: the session's name,
-/// the profile and explicit effort that answer, optionally the shells, all
-/// of them, in place of the header's, and what the person turned off.
+/// What a turn runs with besides the frame: the session's name, the profile
+/// and effort (profile default or override) that answer, optionally the
+/// shells, all of them, in place of the header's, and what the person turned
+/// off.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
@@ -184,7 +185,6 @@ pub struct Frame {
     pub endpoint: String,
     pub wire: Wire,
     pub model: String,
-    pub effort: Option<Effort>,
     pub max_tokens: Option<u32>,
     pub instructions: String,
     pub tools: Vec<Value>,
@@ -226,6 +226,23 @@ impl Frame {
         })
     }
 }
+/// Whether a request answers the user, prepares a context checkpoint, or
+/// keeps the prefix a provider caches.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Purpose {
+    #[default]
+    Reply,
+    Summary,
+    Warm,
+}
+
+impl Purpose {
+    pub fn is_reply(&self) -> bool {
+        matches!(self, Self::Reply)
+    }
+}
+
 /// One HTTP exchange with the model, as raw facts: never content, a key, or
 /// a header. `retry_ms` is set when another attempt follows. `output_ms` is
 /// when the stream's output first and last grew, since the attempt began, and
@@ -235,9 +252,9 @@ impl Frame {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Attempt {
-    /// A summary-only request, not usage for the active model projection.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub summary: bool,
+    /// What the request was for: a reply, a compaction summary, or a warm.
+    #[serde(default, skip_serializing_if = "Purpose::is_reply")]
+    pub purpose: Purpose,
     pub attempt: u32,
     pub http_status: u16,
     pub error: Option<String>,
@@ -346,7 +363,7 @@ impl Attempt {
         } else if self.output_ms.is_some() {
             total.add(None, None);
         }
-        if self.summary {
+        if self.purpose == Purpose::Summary {
             total.last = last;
         }
     }
@@ -425,5 +442,32 @@ mod tests {
             assert_eq!(total.prompt, if metered { 100 } else { 0 });
             assert_eq!(total.completion, u64::from(metered));
         }
+    }
+
+    #[test]
+    fn attempt_purpose_serde_and_legacy_field_rejection() {
+        let reply = Attempt::default();
+        let encoded = serde_json::to_value(&reply).unwrap();
+        assert!(encoded.get("purpose").is_none());
+        let decoded: Attempt = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.purpose, Purpose::Reply);
+
+        for (purpose, wire) in [(Purpose::Summary, "summary"), (Purpose::Warm, "warm")] {
+            let attempt = Attempt {
+                purpose,
+                ..Attempt::default()
+            };
+            let encoded = serde_json::to_value(&attempt).unwrap();
+            assert_eq!(encoded["purpose"], wire);
+            let decoded: Attempt = serde_json::from_value(encoded).unwrap();
+            assert_eq!(decoded.purpose, purpose);
+        }
+
+        let mut legacy = serde_json::to_value(Attempt::default()).unwrap();
+        legacy["summary"] = json!(true);
+        assert!(serde_json::from_value::<Attempt>(legacy).is_err());
+
+        let legacy_result = json!({"status": "exited", "artifact": "old"});
+        assert!(serde_json::from_value::<crate::conversation::ToolResult>(legacy_result).is_err());
     }
 }
