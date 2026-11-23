@@ -19,19 +19,19 @@ fn one_idle_child_has_an_exact_value_but_multiple_or_all_have_none() {
     let (told, sent) = answer();
     stage.post(send(&root, "a", "work", 1, 4, told));
     stage.mailed(&stage.child("a"));
-    assert!(sent.try_recv().unwrap().unwrap().value.is_none());
+    assert!(sent.try_recv().unwrap().unwrap().value().is_none());
     stage.says(&stage.child("a"), done(1, 6, "\nanswer  \n"));
 
     let (told, said) = answer();
     stage.post(wait(&root, "one", &["a"], None, told));
     let said = said.try_recv().unwrap().unwrap();
-    assert_eq!(said.value.as_deref(), Some("\nanswer  \n"));
-    assert_eq!(said.text, "a (reviewer): done · 1 turn\n\nanswer  \n\n");
+    assert_eq!(said.value(), Some("\nanswer  \n"));
+    assert_eq!(said.text(), "a (reviewer): done · 1 turn\n\nanswer  \n\n");
 
     for names in [&["a", "ghost"][..], &[][..]] {
         let (told, said) = answer();
         stage.post(wait(&root, "many", names, None, told));
-        assert!(said.try_recv().unwrap().unwrap().value.is_none());
+        assert!(said.try_recv().unwrap().unwrap().value().is_none());
     }
     let (told, stopped) = answer();
     stage.post(Post::Agent {
@@ -40,7 +40,7 @@ fn one_idle_child_has_an_exact_value_but_multiple_or_all_have_none() {
         ask: Ask::Stop { name: "a".into() },
         reply: told,
     });
-    assert!(stopped.try_recv().unwrap().unwrap().value.is_none());
+    assert!(stopped.try_recv().unwrap().unwrap().value().is_none());
 }
 
 #[test]
@@ -59,10 +59,57 @@ fn running_child_has_no_value_even_when_an_older_answer_exists() {
 
     let (told, said) = answer();
     stage.post(wait(&root, "now", &["a"], Some(0), told));
-    assert!(said.try_recv().unwrap().unwrap().value.is_none());
+    assert!(said.try_recv().unwrap().unwrap().value().is_none());
     let (told, said) = answer();
     stage.post(wait(&root, "late", &["a"], Some(1), told));
     assert!(said.try_recv().is_err());
     stage.registry.deliver(Post::Tick, at(1000));
-    assert!(said.try_recv().unwrap().unwrap().value.is_none());
+    assert!(said.try_recv().unwrap().unwrap().value().is_none());
+}
+
+#[test]
+fn multi_child_wait_parts_follow_known_given_suppression() {
+    let mut stage = Stage::new(8);
+    let root = stage.root.clone();
+    for name in ["a", "b"] {
+        let (told, _sent) = answer();
+        stage.post(send(&root, name, "work", 1, 4, told));
+        stage.mailed(&stage.child(name));
+    }
+    stage.says(&stage.child("a"), done(1, 6, "first a"));
+    stage.says(&stage.child("b"), done(1, 6, "first b"));
+
+    // First multi-child wait yields both newly-given answers as parts, with no single value.
+    let (told, said) = answer();
+    stage.post(wait(&root, "w1", &["a", "b"], None, told));
+    let said = said.try_recv().unwrap().unwrap();
+    assert!(said.value().is_none());
+    assert_eq!(said.parts(), vec![("a", "first a"), ("b", "first b")]);
+
+    // Second multi-child wait suppresses already-given answers, so parts is empty.
+    let (told, said) = answer();
+    stage.post(wait(&root, "w2", &["a", "b"], None, told));
+    let said = said.try_recv().unwrap().unwrap();
+    assert!(said.value().is_none());
+    assert!(said.parts().is_empty());
+    assert!(said.text().contains("answer given before"));
+
+    // A new turn on `a` makes only `a` appear in parts on the next multi-child wait.
+    let (told, _sent) = answer();
+    stage.post(send(&root, "a", "again", 2, 4, told));
+    stage.mailed(&stage.child("a"));
+    stage.says(&stage.child("a"), done(2, 12, "second a"));
+
+    let (told, said) = answer();
+    stage.post(wait(&root, "w3", &["a", "b"], None, told));
+    let said = said.try_recv().unwrap().unwrap();
+    assert!(said.value().is_none());
+    assert_eq!(said.parts(), vec![("a", "second a")]);
+
+    // A single-child wait on `b` still repeats its answer as `value` (and no `parts`).
+    let (told, said) = answer();
+    stage.post(wait(&root, "w4", &["b"], None, told));
+    let said = said.try_recv().unwrap().unwrap();
+    assert_eq!(said.value(), Some("first b"));
+    assert!(said.parts().is_empty());
 }
