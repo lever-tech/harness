@@ -9,6 +9,16 @@ set -u
 window=${1:?usage: budget SECONDS COMMAND...}
 raw=$window
 shift
+if ! command -v timeout >/dev/null 2>&1; then
+  printf 'budget: GNU timeout is required; run inside nix develop\n' >&2
+  exit 2
+fi
+case "$(date +%s%N 2>/dev/null)" in
+  ''|*[!0-9]*)
+    printf 'budget: GNU date (%%N) is required; run inside nix develop\n' >&2
+    exit 2
+    ;;
+esac
 window=$(( window * ${LH_BUDGET_SCALE:-1} ))
 said=$(mktemp)
 trap 'rm -f "$said" "$said.all" "$said.ended"' EXIT

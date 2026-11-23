@@ -3,19 +3,21 @@
 
 Every fixture is a synthetic v29 log in a `tempfile.TemporaryDirectory`: no test
 reads the owner's state directory, a real session log, or the network. Nothing
-here names a path outside the temporary directory it made.
+here reads outside the repository or the temporary directory it made.
 """
 
 import importlib.util
 import io
 import json
 import os
+import re
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
 SOURCE = os.path.join(HERE, "audit-sessions.py")
 
 SESSION = "k7m2x9qd"
@@ -473,6 +475,83 @@ class PrivacyTest(unittest.TestCase):
                     "profile main", "error names: HttpStatus 2")
             for phrase in said:
                 self.assertIn(phrase, out)
+
+
+def read_source(*parts):
+    with open(os.path.join(ROOT, *parts), "r", encoding="utf-8") as f:
+        return f.read()
+
+
+def rust_record_version():
+    source = read_source("crates", "session", "src", "record.rs")
+    match = re.search(r"^\s*pub\s+const\s+VERSION\s*:\s*u32\s*=\s*(\d+)\s*;", source, re.MULTILINE)
+    assert match is not None, "pub const VERSION not found in crates/session/src/record.rs"
+    return int(match.group(1))
+
+
+def rust_record_types():
+    source = read_source("crates", "session", "src", "record.rs")
+    start = re.search(r"pub\s+enum\s+Record\s*\{", source)
+    assert start is not None, "pub enum Record not found in crates/session/src/record.rs"
+
+    depth = 1
+    types = set()
+    for line in source[start.end():].splitlines():
+        code = re.sub(r"//.*", "", line).strip()
+        if depth == 1 and code and not code.startswith("#["):
+            variant = re.match(r"^([A-Z][A-Za-z0-9]*)\b", code)
+            if variant:
+                snake = re.sub(r"(?<!^)(?=[A-Z])", "_", variant.group(1)).lower()
+                types.add(snake)
+        depth += code.count("{") - code.count("}")
+        if depth == 0:
+            break
+
+    assert depth == 0, "unterminated pub enum Record in crates/session/src/record.rs"
+    return frozenset(types)
+
+
+def rust_transient_errors():
+    retry = read_source("crates", "session", "src", "retry.rs")
+    fn_start = re.search(r"pub\s+fn\s+transient\b", retry)
+    assert fn_start is not None, "pub fn transient not found in crates/session/src/retry.rs"
+
+    arm = re.search(r"match\s+error\.name\(\)\s*\{(.*?)=>\s*true\s*,", retry[fn_start.start():], re.DOTALL)
+    assert arm is not None, "transient match arm not found in crates/session/src/retry.rs"
+
+    error_rs = read_source("crates", "core", "src", "error.rs")
+    names = set()
+    for part in arm.group(1).split("|"):
+        token = re.sub(r"//.*", "", part).strip()
+        if not token:
+            continue
+        literal = re.fullmatch(r'"([^"]+)"', token)
+        if literal:
+            names.add(literal.group(1))
+            continue
+        const = re.fullmatch(r"Error::([A-Z0-9_]+)", token)
+        if const:
+            defn = re.search(
+                rf'pub\s+const\s+{const.group(1)}\s*:\s*&\'static\s+str\s*=\s*"([^"]+)"\s*;',
+                error_rs,
+            )
+            assert defn is not None, f"{token} not found in crates/core/src/error.rs"
+            names.add(defn.group(1))
+            continue
+        raise AssertionError(f"unrecognized transient pattern in retry.rs: {token!r}")
+
+    return frozenset(names)
+
+
+class DriftGuardTests(unittest.TestCase):
+    def test_version_matches_session_record(self):
+        self.assertEqual(audit.VERSION, rust_record_version())
+
+    def test_types_match_session_record(self):
+        self.assertEqual(audit.TYPES, rust_record_types())
+
+    def test_transient_matches_session_retry(self):
+        self.assertEqual(audit.TRANSIENT, rust_transient_errors())
 
 
 if __name__ == "__main__":

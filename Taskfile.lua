@@ -71,13 +71,15 @@ task("test", seq(
 ))
 -- The portable crates build for the browser target. With Cargo's edges and
 -- their `clippy.toml` lists of host calls, this is their fence.
-task("wasm-core", warmed(1, "check", "--offline", "--locked", "-p", "lh-core", "-p", "lh-wire", "-p", "lh-yaml", "-p", "lh-config", "-p", "lh-front", "-p", "lh-session", "-p", "lh-view", "-p", "lh-web", "--target", "wasm32-unknown-unknown"))
+local wasm_core = root .. "/scripts/wasm-core"
+task("wasm-core", seq(budget(wasm_core), step(1, "sh", wasm_core)))
 task("check", needs("fmt-check", "clippy", "test", "wasm-core"))
 
 -- Slow checks, outside the fast gate.
 -- Browser transport tests, in plain Node: Node is not in the devshell, so this
 -- stays out of `check`; run it where `node` is installed.
 task("test-js", bin("node")("--test", "crates/web/tests/transport.test.mjs"))
+task("test-audit", bin("python3")("scripts/test-audit-sessions.py"))
 task("test-release", cargo("test", "--offline", "--locked", "--release", "--workspace"))
 -- The seeded tests with 20 times their cases, on new seeds; a failure prints
 -- the `LH_SEED` that replays it.
