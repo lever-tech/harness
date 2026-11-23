@@ -623,6 +623,6 @@ fn input_files_are_delivered_and_bounded_by_files_limit() {
         origin: InputOrigin::View,
         grant: None,
     });
-    assert!(session.has(|effect| matches!(effect, Effect::Refused { key: 1, .. })));
+    assert!(session.has(|effect| matches!(effect, Effect::Refused(_))));
     assert!(!session.log.iter().any(|r| matches!(r, Record::Input(_))));
 }

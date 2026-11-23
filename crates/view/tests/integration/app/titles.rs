@@ -16,6 +16,8 @@ fn the_title_names_the_shown_session_before_its_brief_arrives() {
             next: 0,
             glance: Box::new(glance),
             status: None,
+            runtime: Default::default(),
+            catchup: Vec::new(),
         }),
         0,
     );
@@ -44,6 +46,8 @@ fn the_title_follows_the_shown_sessions_name_and_state() {
                 ..Glance::default()
             }),
             status: None,
+            runtime: Default::default(),
+            catchup: Vec::new(),
         }),
         2,
     );

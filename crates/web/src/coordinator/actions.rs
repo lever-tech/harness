@@ -5,11 +5,11 @@
 //! follows from the state it holds, never from what a page says the owner
 //! should hear.
 
-use super::{Connection, Coordinator, PAGE, Pending, WindowBytes, one_line};
+use super::{Connection, Coordinator, PAGE, Pending, WindowBytes};
 use crate::state::Refused;
 use lh_core::{conversation::PROMPT_LIMIT, policy::Approval};
 use lh_session::{
-    protocol::{Mirror, Up},
+    protocol::{Mirror, Up, WireError},
     record::{Accepted, Seq},
 };
 
@@ -112,8 +112,10 @@ impl Coordinator {
             return;
         }
 
+        self.tag = self.tag.saturating_add(1);
         self.key = self.key.saturating_add(1);
         self.pending = Some(Pending {
+            tag: self.tag,
             session: session.to_owned(),
             key: self.key,
             text: text.clone(),
@@ -122,6 +124,7 @@ impl Coordinator {
             sent_in: self.generation,
         });
         self.send(Up::Prompt {
+            tag: self.tag,
             session: session.to_owned(),
             key: self.key,
             text,
@@ -144,12 +147,16 @@ impl Coordinator {
             self.notice = Some("not sent: that prompt is of a session not on screen".into());
             return;
         }
-        let prompt = pending.prompt();
-
-        if let Some(pending) = self.pending.as_mut() {
+        let _ = pending;
+        self.tag = self.tag.saturating_add(1);
+        let tag = self.tag;
+        let prompt = {
+            let pending = self.pending.as_mut().expect("checked");
+            pending.tag = tag;
             pending.uncertain = false;
             pending.sent_in = self.generation;
-        }
+            pending.prompt()
+        };
         self.send(prompt);
     }
 
@@ -165,12 +172,16 @@ impl Coordinator {
         {
             return;
         }
-        let prompt = pending.prompt();
-
-        if let Some(pending) = self.pending.as_mut() {
+        let _ = pending;
+        self.tag = self.tag.saturating_add(1);
+        let tag = self.tag;
+        let prompt = {
+            let pending = self.pending.as_mut().expect("checked");
+            pending.tag = tag;
             pending.sent_in = self.generation;
             pending.uncertain = false;
-        }
+            pending.prompt()
+        };
         self.send(prompt);
     }
 
@@ -238,10 +249,10 @@ impl Coordinator {
             return;
         }
 
-        self.key = self.key.saturating_add(1);
+        self.tag = self.tag.saturating_add(1);
         self.send(Up::Continue {
+            tag: self.tag,
             session: session.to_owned(),
-            key: self.key,
         });
     }
 
@@ -310,20 +321,16 @@ impl Coordinator {
 
     /// The session did not take a prompt this page sent: the person has it
     /// again, and it is theirs to send as a new one.
-    pub(super) fn refused_prompt(&mut self, session: &str, key: u64, error: &str) {
-        let why = one_line(error);
-        let Some(pending) = self
-            .pending
-            .take_if(|pending| pending.session == session && pending.key == key)
-        else {
-            self.notice = Some(format!("not done: {why}"));
-            return;
+    pub(super) fn refused_prompt(&mut self, tag: u64, error: &WireError) -> bool {
+        let Some(pending) = self.pending.take_if(|pending| pending.tag == tag) else {
+            return false;
         };
 
-        self.notice = Some(format!("not sent: {why}"));
+        self.notice = Some(format!("not sent: {}", error.summary));
         self.refused = Some(Refused {
             session: pending.session,
             text: pending.text,
         });
+        true
     }
 }

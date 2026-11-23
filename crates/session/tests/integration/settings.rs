@@ -16,8 +16,6 @@ use std::{collections::BTreeMap, sync::Arc};
 
 fn change(session: &mut Session, change: SettingsChange) {
     session.feed(Input::Settings {
-        client: CLIENT.into(),
-        key: 71,
         change: Box::new(change),
     });
 }
@@ -66,11 +64,9 @@ fn refused(session: &mut Session, name: &str) {
         .effects
         .iter()
         .position(|effect| matches!(effect, Effect::Refused { .. }));
-    let Effect::Refused { client, key, error } = session.effects.remove(index.unwrap()) else {
+    let Effect::Refused(error) = session.effects.remove(index.unwrap()) else {
         unreachable!()
     };
-    assert_eq!(client, CLIENT);
-    assert_eq!(key, 71);
     assert_eq!(error.name(), name);
     assert!(session.machine.fault().is_none());
 }
@@ -924,11 +920,7 @@ fn a_context_a_checkpoint_begins_says_what_the_messages_it_keeps_do_not() {
 
     // All of it fits the tail, but for the note the conversation began
     // with: that one goes into the summary.
-    session.feed(Input::Compact {
-        client: CLIENT.into(),
-        key: 7,
-        focus: None,
-    });
+    session.feed(Input::Compact { focus: None });
     session.reply(answer("the summary"));
 
     // The note that says the shell changed is kept, and says what the

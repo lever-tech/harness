@@ -235,7 +235,11 @@ fn a_menu_says_what_waits_without_taking_the_query_or_hiding_a_notice() {
     app.handle(
         Occurrence::Down(Down::Failed {
             tag: 99,
-            error: "not done: nope".into(),
+            error: lh_session::protocol::WireError {
+                code: "Error".into(),
+                summary: "not done: nope".into(),
+                detail: None,
+            },
         }),
         1_000,
     );
@@ -506,7 +510,13 @@ fn a_review_is_not_shown_for_another_question() {
     assert!(!screen.contains("tool · shell"), "{screen}");
 
     // And with no question at all, nothing is read.
-    app.handle(event(Event::Status(None)), 0);
+    app.handle(
+        event(Event::Status {
+            status: None,
+            runtime: Default::default(),
+        }),
+        0,
+    );
     assert_eq!(app.focus(), Focus::Composer);
     assert!(!text(&mut app).contains("allow? "));
 }

@@ -9,7 +9,7 @@ use lh_core::{
 };
 use lh_session::{
     machine::{Delta, Live},
-    protocol::{Down, Event, Glance, Launch, Loadable, Up, VERSION},
+    protocol::{Down, Event, Glance, Launch, Loadable, Runtime, Up, VERSION, WireError},
     record::{Outcome, Record},
     roster::{Brief, Ended},
 };
@@ -45,15 +45,19 @@ fn every_message_up_reads_back_as_it_was() {
             directory: String::new(),
             shells: Vec::new(),
         },
-        Up::Subscribe { session: session() },
+        Up::Subscribe {
+            session: session(),
+            after: None,
+        },
         Up::Leave { session: session() },
         Up::Read {
             tag: 2,
             session: session(),
-            from: 40,
+            before: 40,
             limit: 64,
         },
         Up::Prompt {
+            tag: 3,
             session: session(),
             key: 3,
             text: "hi".into(),
@@ -72,7 +76,7 @@ fn every_message_up_reads_back_as_it_was() {
         },
         Up::Compact {
             session: session(),
-            key: 6,
+            tag: 6,
             focus: None,
         },
         Up::Seen {
@@ -81,12 +85,12 @@ fn every_message_up_reads_back_as_it_was() {
         },
         Up::Rewind {
             session: session(),
-            key: 8,
+            tag: 8,
             to: 40,
         },
         Up::Set {
             session: session(),
-            key: 9,
+            tag: 9,
             name: Some(String::new()),
             effort: Some(Effort::Default),
             profile: None,
@@ -104,11 +108,11 @@ fn every_message_up_reads_back_as_it_was() {
         },
         Up::Continue {
             session: session(),
-            key: 13,
+            tag: 13,
         },
         Up::Set {
             session: session(),
-            key: 14,
+            tag: 14,
             name: None,
             effort: None,
             profile: Some("review".into()),
@@ -119,6 +123,7 @@ fn every_message_up_reads_back_as_it_was() {
             switch: None,
         },
         Up::Prompt {
+            tag: 15,
             session: session(),
             key: 15,
             text: "as @skill/review/SKILL.md says".into(),
@@ -128,14 +133,14 @@ fn every_message_up_reads_back_as_it_was() {
             tag: 16,
             profile: "review".into(),
         },
-        Up::Recall,
+        Up::Recall { tag: 16 },
         Up::Did {
             session: session(),
             what: "zoom".into(),
         },
         Up::Set {
             session: session(),
-            key: 17,
+            tag: 17,
             name: None,
             effort: None,
             profile: None,
@@ -168,7 +173,7 @@ fn every_message_up_reads_back_as_it_was() {
     assert_eq!(to_value(&ups[1]).unwrap(), json!({"type": "watch"}));
     assert_eq!(
         to_value(&ups[6]).unwrap(),
-        json!({"type": "prompt", "session": "abcd1234/review", "key": 3, "text": "hi"})
+        json!({"type": "prompt", "tag": 3, "session": "abcd1234/review", "key": 3, "text": "hi"})
     );
     assert_eq!(
         to_value(&ups[9]).unwrap(),
@@ -177,25 +182,25 @@ fn every_message_up_reads_back_as_it_was() {
     );
     assert_eq!(
         to_value(&ups[13]).unwrap(),
-        json!({"type": "set", "session": "abcd1234/review", "key": 9, "name": "",
+        json!({"type": "set", "tag": 9, "session": "abcd1234/review", "name": "",
                "effort": "default", "profile": null, "shell": null, "switch": null})
     );
     assert_eq!(
         to_value(&ups[18]).unwrap(),
-        json!({"type": "set", "session": "abcd1234/review", "key": 14, "name": null,
+        json!({"type": "set", "tag": 14, "session": "abcd1234/review", "name": null,
                "effort": null, "profile": "review",
                "shell": {"name": "shell", "words": ["/srv/a b"]}, "switch": null})
     );
     assert_eq!(
         to_value(&ups[23]).unwrap(),
-        json!({"type": "set", "session": "abcd1234/review", "key": 17, "name": null,
+        json!({"type": "set", "tag": 17, "session": "abcd1234/review", "name": null,
                "effort": null, "profile": null, "shell": null,
                "switch": {"tool": "mcp", "name": "github", "on": false}})
     );
 
     assert_eq!(
         to_value(&ups[19]).unwrap(),
-        json!({"type": "prompt", "session": "abcd1234/review", "key": 15,
+        json!({"type": "prompt", "tag": 15, "session": "abcd1234/review", "key": 15,
                "text": "as @skill/review/SKILL.md says", "load": ["skill/review/SKILL.md"]})
     );
     assert_eq!(
@@ -210,7 +215,10 @@ fn every_message_up_reads_back_as_it_was() {
         to_value(&ups[20]).unwrap(),
         json!({"type": "loadable", "tag": 16, "profile": "review"})
     );
-    assert_eq!(to_value(&ups[21]).unwrap(), json!({"type": "recall"}));
+    assert_eq!(
+        to_value(&ups[21]).unwrap(),
+        json!({"type": "recall", "tag": 16})
+    );
     assert_eq!(
         to_value(&ups[24]).unwrap(),
         json!({"type": "fork", "tag": 18, "session": "abcd1234/review"})
@@ -237,7 +245,7 @@ fn every_message_up_reads_back_as_it_was() {
     // What a client leaves out is absent.
     let brief = [
         json!({"type": "answer", "session": "a", "call": "c", "approval": "deny"}),
-        json!({"type": "set", "session": "a", "key": 1, "effort": "high"}),
+        json!({"type": "set", "tag": 1, "session": "a", "effort": "high"}),
     ];
     for up in brief {
         assert!(from_value::<Up>(up).is_ok());
@@ -311,6 +319,8 @@ fn every_message_down_reads_back_as_it_was() {
             next: 9,
             glance: Box::new(Glance::default()),
             status: Some(status.clone()),
+            runtime: Runtime::default(),
+            catchup: Vec::new(),
         },
         Event::Record {
             seq: 9,
@@ -325,14 +335,15 @@ fn every_message_down_reads_back_as_it_was() {
             why: "rm".into(),
             loads: Vec::new(),
         }),
-        Event::Status(None),
-        Event::Status(Some(status)),
-        Event::Refused {
-            client: "00000000000000aa".into(),
-            key: 3,
-            error: "QueueFull".into(),
+        Event::Status {
+            status: None,
+            runtime: Runtime::default(),
         },
-        Event::Fault("IoError".into()),
+        Event::Status {
+            status: Some(status),
+            runtime: Runtime::default(),
+        },
+        Event::Fault(WireError::code("IoError")),
     ];
 
     let brief = Brief {
@@ -369,7 +380,7 @@ fn every_message_down_reads_back_as_it_was() {
         },
         Down::Failed {
             tag: 2,
-            error: "UnknownSession".into(),
+            error: WireError::code("UnknownSession"),
         },
         Down::Page {
             tag: 2,
@@ -398,14 +409,8 @@ fn every_message_down_reads_back_as_it_was() {
         }],
     });
     downs.push(Down::Recall {
+        tag: 6,
         prompts: vec!["go on".into(), "fix the\nlogin".into()],
-    });
-    downs.push(Down::Event {
-        session: "abcd1234".into(),
-        event: Event::Taken {
-            client: "00000000000000aa".into(),
-            key: 4,
-        },
     });
     downs.push(Down::Deleted {
         sessions: vec!["abcd1234".into(), "abcd1234/review".into()],
@@ -440,37 +445,33 @@ fn every_message_down_reads_back_as_it_was() {
     );
     assert_eq!(
         written[12]["event"],
-        json!({"type": "status", "data": null})
+        json!({"type": "status", "data": {"status": null, "runtime": {"can_continue": false, "can_compact": false, "pending_settings": false}}})
     );
     assert_eq!(
-        written[15]["event"],
-        json!({"type": "fault", "data": "IoError"})
+        written[14]["event"],
+        json!({"type": "fault", "data": {"code": "IoError", "summary": "IoError"}})
     );
     assert_eq!(
-        written[16],
+        written[15],
         json!({"type": "profiles", "tag": 3, "profiles": ["sol", "luna"]})
     );
     assert_eq!(
-        written[17],
+        written[16],
         json!({"type": "gone", "sessions": ["abcd1234", "abcd1234/review"]})
     );
-    assert_eq!(written[18], json!({"type": "done", "tag": 4}));
+    assert_eq!(written[17], json!({"type": "done", "tag": 4}));
     assert_eq!(
-        written[19],
+        written[18],
         json!({"type": "loadable", "tag": 5, "files": [
             {"name": "skill/review/SKILL.md", "about": "How a change is reviewed."}
         ]})
     );
     assert_eq!(
+        written[19],
+        json!({"type": "recall", "tag": 6, "prompts": ["go on", "fix the\nlogin"]})
+    );
+    assert_eq!(
         written[20],
-        json!({"type": "recall", "prompts": ["go on", "fix the\nlogin"]})
-    );
-    assert_eq!(
-        written[21]["event"],
-        json!({"type": "taken", "data": {"client": "00000000000000aa", "key": 4}})
-    );
-    assert_eq!(
-        written[22],
         json!({"type": "deleted", "sessions": ["abcd1234", "abcd1234/review"]})
     );
 }
@@ -489,6 +490,8 @@ fn a_live_question_keeps_its_frozen_loads() {
         next: 0,
         glance: Box::default(),
         status: None,
+        runtime: Runtime::default(),
+        catchup: Vec::new(),
     });
     mirror.apply(Event::Live(Live::Asked {
         call: "c".into(),
@@ -497,4 +500,140 @@ fn a_live_question_keeps_its_frozen_loads() {
     }));
 
     assert_eq!(mirror.question.unwrap().loads, loads);
+}
+
+#[test]
+fn wire_error_bounds_code_summary_and_detail_on_utf8_boundaries() {
+    use lh_core::error::{Error, Fact};
+    use lh_session::protocol::{
+        ERROR_CODE_LIMIT, ERROR_DETAIL_LIMIT, ERROR_SUMMARY_LIMIT, WireError,
+    };
+
+    // Simple error has no redundant detail.
+    let simple = WireError::from(&Error::new("SessionBusy"));
+    assert_eq!(simple.code, "SessionBusy");
+    assert_eq!(simple.summary, "SessionBusy");
+    assert_eq!(simple.detail, None);
+    assert_eq!(simple.display_detail(), "SessionBusy");
+
+    // Error with facts keeps single-line summary and multi-line detail.
+    let rich = Error::new("FileNotFound")
+        .with(Fact::Path("~/config.yaml".into()))
+        .with(Fact::Reason("line one\nline two".into()));
+    let wire = WireError::from(&rich);
+    assert_eq!(wire.code, "FileNotFound");
+    assert!(!wire.summary.contains('\n'));
+    assert!(wire.summary.contains("~/config.yaml"));
+    assert!(wire.detail.as_deref().is_some_and(|d| d.contains('\n')));
+
+    // Oversized UTF-8 strings truncate cleanly on char boundaries.
+    let huge = "🦀".repeat(5000);
+    let bounded = WireError::new(&huge, format!("{huge}\nsecond"), Some(&huge));
+    assert!(bounded.code.len() <= ERROR_CODE_LIMIT);
+    assert!(bounded.summary.len() <= ERROR_SUMMARY_LIMIT);
+    assert!(!bounded.summary.contains('\n'));
+    assert!(
+        bounded
+            .detail
+            .as_deref()
+            .is_some_and(|d| d.len() <= ERROR_DETAIL_LIMIT)
+    );
+}
+
+#[test]
+fn mirror_catchup_preserves_usage_glance_and_history_and_resets_on_gap() {
+    use super::common::*;
+    use lh_core::usage::Usage;
+    use lh_session::{
+        protocol::{Mirror, Want},
+        record::Record,
+    };
+    use std::sync::Arc;
+
+    let mut session = Session::new(auto());
+    let mut first = answer("first");
+    first.usage =
+        Some(Usage::parse(&json!({"prompt_tokens": 100, "completion_tokens": 50})).unwrap());
+    session.prompt("one");
+    session.reply(first);
+    let after_turn_one = session.log.len();
+
+    let mut second = answer("second");
+    second.usage =
+        Some(Usage::parse(&json!({"prompt_tokens": 200, "completion_tokens": 80})).unwrap());
+    session.prompt("two");
+    session.reply(second);
+    let log: Vec<Arc<Record>> = session.log.into_iter().map(Arc::new).collect();
+
+    // Initial subscribe at after_turn_one, then page back to 0.
+    let mut mirror = Mirror::new(128);
+    assert_eq!(mirror.want(false), Some(Want::Subscribe { after: None }));
+
+    let glance_first = Glance::of(log[..after_turn_one].iter().map(Arc::as_ref));
+    mirror.apply(Event::Head {
+        next: after_turn_one as u64,
+        glance: Box::new(glance_first),
+        status: None,
+        runtime: Runtime::default(),
+        catchup: vec![],
+    });
+    assert_eq!(
+        mirror.want(false),
+        Some(Want::Read {
+            before: after_turn_one as u64,
+            limit: after_turn_one,
+        })
+    );
+    mirror.page(0, log[..after_turn_one].to_vec());
+    assert_eq!(mirror.want(false), None);
+    assert_eq!(mirror.glance.turns, 1);
+    assert!(!mirror.history().nodes().is_empty());
+    assert_eq!(mirror.glance.usage.prompt, 100);
+    assert_eq!(mirror.glance.usage.completion, 50);
+
+    // Disconnect and reconnect with bounded catchup carrying turn 2.
+    mirror.lose();
+    assert_eq!(
+        mirror.want(false),
+        Some(Want::Subscribe {
+            after: Some(after_turn_one as u64),
+        })
+    );
+
+    let glance_full = Glance::of(log.iter().map(Arc::as_ref));
+    mirror.apply(Event::Head {
+        next: log.len() as u64,
+        glance: Box::new(glance_full.clone()),
+        status: None,
+        runtime: Runtime::default(),
+        catchup: log[after_turn_one..].to_vec(),
+    });
+
+    // No extra Read needed, exact usage (no double-count), both turns present.
+    assert_eq!(mirror.want(false), None);
+    assert_eq!(mirror.glance.usage.prompt, 300);
+    assert_eq!(mirror.glance.usage.completion, 130);
+    assert_eq!(mirror.glance, glance_full);
+    assert_eq!(mirror.glance.turns, 2);
+    assert_eq!(mirror.history().nodes().len(), 2);
+    assert_eq!(mirror.history().next(), log.len() as u64);
+
+    // Disconnect again with a gap exceeding catchup budget (empty catchup, head advanced):
+    // Mirror resets records and requests a fresh backward page.
+    mirror.lose();
+    mirror.apply(Event::Head {
+        next: log.len() as u64 + 50,
+        glance: Box::new(glance_full),
+        status: None,
+        runtime: Runtime::default(),
+        catchup: vec![],
+    });
+    assert!(mirror.history().nodes().is_empty());
+    assert_eq!(
+        mirror.want(false),
+        Some(Want::Read {
+            before: log.len() as u64 + 50,
+            limit: (log.len() + 50).min(128),
+        })
+    );
 }

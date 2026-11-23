@@ -25,6 +25,7 @@ mod warm;
 
 use crate::{
     fold::State,
+    protocol::Runtime,
     record::{Accepted, Done, Outcome, Record, Seq},
     retry::Budget,
 };
@@ -122,21 +123,15 @@ impl Config {
 pub enum Input {
     /// Change only the named settings; name and effort may wait for idle.
     Settings {
-        client: String,
-        key: u64,
         change: Box<settings::SettingsChange>,
     },
     /// Summarize an idle session, optionally emphasizing the user’s focus.
-    Compact {
-        client: String,
-        key: u64,
-        focus: Option<String>,
-    },
+    Compact { focus: Option<String> },
     /// Send the prefix the next turn would send to the provider, for the
     /// least answer it takes, so that it keeps the prefix. It is no turn:
     /// nothing joins the conversation, and only the exchange is written
     /// down.
-    Warm { client: String, key: u64 },
+    Warm,
     /// A client or a parent sends a prompt. `key` is the sender's own number
     /// for it: the same one twice is taken once.
     Prompt {
@@ -156,17 +151,13 @@ pub enum Input {
     },
     /// Go on with a turn that failed, was stopped or was cut by a restart,
     /// with no new prompt, in a session that is idle.
-    Continue {
-        attended: bool,
-        client: String,
-        key: u64,
-    },
+    Continue { attended: bool },
     /// No agent this session started runs, and none ended a turn it was
     /// not told of: the answer to the `Rest` of the same key.
     Rested { key: u64 },
     /// Go back to the context as it was after record `to`, in a session
     /// that is idle.
-    Rewind { client: String, key: u64, to: Seq },
+    Rewind { to: Seq },
     /// A sender takes queued prompts back.
     Withdraw { inputs: Vec<u64> },
     /// The user stops the turn.
@@ -204,22 +195,6 @@ pub enum Input {
     },
     /// The deadline passed.
     Tick,
-}
-
-impl Input {
-    /// Who sent it and under which key, for an input whose sender hears of
-    /// a refusal.
-    pub fn sender(&self) -> Option<(&str, u64)> {
-        match self {
-            Self::Settings { client, key, .. }
-            | Self::Compact { client, key, .. }
-            | Self::Warm { client, key }
-            | Self::Prompt { client, key, .. }
-            | Self::Continue { client, key, .. }
-            | Self::Rewind { client, key, .. } => Some((client, *key)),
-            _ => None,
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -297,15 +272,8 @@ pub enum Effect {
     Rest { key: u64 },
     /// Tell the views something no record holds.
     Live(Live),
-    /// A warm request ended: the provider took the prefix, or said why
-    /// not. The attempt is in the log either way.
-    Warmed { error: Option<Error> },
     /// A sender's input was not taken.
-    Refused {
-        client: String,
-        key: u64,
-        error: Error,
-    },
+    Refused(Error),
     /// The machine met a state it cannot explain and takes no more input.
     /// The log is whole up to the last `Append`.
     Fault(Error),
@@ -471,6 +439,17 @@ impl Machine {
         matches!(self.stage, Stage::Idle)
     }
 
+    /// Whether a warm request is currently in flight (active or in backoff).
+    pub fn is_warming(&self) -> bool {
+        matches!(
+            &self.stage,
+            Stage::Request(requesting) if matches!(requesting.mode, request::RequestMode::Warm)
+        ) || matches!(
+            &self.stage,
+            Stage::Backoff(backoff) if matches!(backoff.mode, request::RequestMode::Warm)
+        )
+    }
+
     /// Whether `input` will start new work from an idle session, rather than
     /// being refused immediately (`NothingToWarm`, `NothingToCompact`, or
     /// `NothingToContinue`).
@@ -483,7 +462,7 @@ impl Machine {
             Input::Prompt { .. } => true,
             Input::Continue { .. } => self.resumable().is_some(),
             Input::Compact { .. } => self.state.frame().is_some() && self.has_new_work(),
-            Input::Warm { .. } => self.warmable(),
+            Input::Warm => self.warmable(),
             _ => false,
         }
     }
@@ -491,6 +470,19 @@ impl Machine {
     /// The running turn's phase and times, as every view shows them.
     pub fn status(&self, now: Moment) -> Option<Status> {
         self.ledger.as_ref().map(|ledger| ledger.snapshot(now))
+    }
+
+    /// Authoritative runtime affordances and context gauge derived from the
+    /// current machine state and configuration.
+    pub fn runtime(&self) -> Runtime {
+        Runtime {
+            ended: self.state.ended().cloned(),
+            can_continue: self.is_idle() && self.resumable().is_some(),
+            can_compact: self.is_idle() && self.state.frame().is_some() && self.has_new_work(),
+            context_used: self.compaction_context(),
+            context_tokens: self.compaction_threshold(),
+            pending_settings: self.settings_pending(),
+        }
     }
 
     /// The raw model window declared by the owner configuration.
@@ -561,13 +553,9 @@ impl Machine {
 
     fn dispatch(&mut self, input: Input, now: Now) -> Result<()> {
         match input {
-            Input::Settings {
-                client,
-                key,
-                change,
-            } => self.settings(client, key, *change),
-            Input::Compact { client, key, focus } => self.manual_compact(client, key, focus, now),
-            Input::Warm { client, key } => self.manual_warm(client, key, now),
+            Input::Settings { change } => self.settings(*change),
+            Input::Compact { focus } => self.manual_compact(focus, now),
+            Input::Warm => self.manual_warm(now),
             Input::Prompt {
                 attended,
                 client,
@@ -592,15 +580,11 @@ impl Machine {
                 attended,
                 now,
             ),
-            Input::Continue {
-                attended,
-                client,
-                key,
-            } => self.go_on(client, key, attended, now),
+            Input::Continue { attended } => self.go_on(attended, now),
             Input::Rested { key } => self.rested(key, now),
             Input::Withdraw { inputs } => self.withdraw(inputs),
             Input::Stop => self.stop(now),
-            Input::Rewind { client, key, to } => self.rewind(client, key, to),
+            Input::Rewind { to } => self.rewind(to),
             Input::Answer {
                 call,
                 approval,
@@ -656,7 +640,7 @@ impl Machine {
 
         // Refused input must not change the grant.
         if let Err(error) = self.state.check_input(&input) {
-            self.effects.push(Effect::Refused { client, key, error });
+            self.effects.push(Effect::Refused(error));
             return Ok(());
         }
 
@@ -674,7 +658,7 @@ impl Machine {
             Ok(grant) => grant,
             Err(why) => {
                 let error = Error::new("NotStartable").with(Fact::Detail("why", why));
-                self.effects.push(Effect::Refused { client, key, error });
+                self.effects.push(Effect::Refused(error));
                 return Ok(());
             }
         };

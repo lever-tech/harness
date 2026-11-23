@@ -16,7 +16,11 @@ fn failed(app: &mut App, now_ms: u64) {
     app.handle(
         Occurrence::Down(Down::Failed {
             tag: 99,
-            error: "cannot do that".into(),
+            error: lh_session::protocol::WireError {
+                code: "Error".into(),
+                summary: "cannot do that".into(),
+                detail: None,
+            },
         }),
         now_ms,
     );
@@ -37,7 +41,13 @@ fn feedback_expires_exactly_six_seconds_after_the_occurrence() {
         },
         3_000,
     );
-    app.handle(event(Event::Status(None)), 4_000);
+    app.handle(
+        event(Event::Status {
+            status: None,
+            runtime: Default::default(),
+        }),
+        4_000,
+    );
     assert_eq!(app.due(4_000), Some(7_700));
     assert!(shown(&mut app, 7_699).contains("cannot do that"));
     assert!(!shown(&mut app, 7_700).contains("cannot do that"));
@@ -158,7 +168,13 @@ fn feedback_behind_a_menu_stands_over_the_border() {
 fn handling_an_occurrence_at_the_deadline_retires_feedback() {
     let mut app = following();
     failed(&mut app, 1_000);
-    app.handle(event(Event::Status(None)), 7_000);
+    app.handle(
+        event(Event::Status {
+            status: None,
+            runtime: Default::default(),
+        }),
+        7_000,
+    );
 
     assert_eq!(app.due(7_000), None);
     assert!(!shown(&mut app, 7_000).contains("cannot do that"));

@@ -155,9 +155,9 @@ fn change_on(connection: &mut Connection, how: Change, text: &str) -> Result<Opt
 
             (_, Down::Done { tag: ASKED }) => Some(Ok(None)),
 
-            (_, Down::Failed { tag: ASKED, error }) => {
-                Some(Err(Error::new(how.refused()).with(Fact::Told(error))))
-            }
+            (_, Down::Failed { tag: ASKED, error }) => Some(Err(
+                Error::new(how.refused()).with(Fact::Told(error.display_detail().to_owned()))
+            )),
 
             _ => None,
         },

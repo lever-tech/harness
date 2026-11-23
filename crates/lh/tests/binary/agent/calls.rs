@@ -396,7 +396,7 @@ fn invalid_configuration_and_cli_do_not_create_sessions() {
         }
         let failed: Value = serde_json::from_str(stdout(&result).trim()).unwrap();
         assert_eq!(failed["type"], "failed", "{failed}");
-        let detail = failed["error"].as_str().unwrap();
+        let detail = failed["error"]["detail"].as_str().or_else(|| failed["error"]["summary"].as_str()).unwrap();
         assert!(
             detail.starts_with(expected.strip_prefix("lh: ").unwrap()),
             "{detail}"

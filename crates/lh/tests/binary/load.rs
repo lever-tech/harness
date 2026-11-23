@@ -4,7 +4,7 @@
 use super::daemon::{self, Owner};
 use super::set::follow;
 use lh_session::{
-    protocol::{Down, Event, Up},
+    protocol::{Down, Up},
     record::Outcome,
 };
 use lh_testkit::{Peer, body, chat, config, response, sh, tempdir, write};
@@ -44,6 +44,7 @@ fn a_prompt_goes_to_the_model_with_the_files_its_sender_names() {
     assert_eq!(names, ["own/fix.md"]);
 
     let prompt = |key, name: &str| Up::Prompt {
+        tag: key,
         session: session.clone(),
         key,
         text: format!("do as @{name} says"),
@@ -53,14 +54,12 @@ fn a_prompt_goes_to_the_model_with_the_files_its_sender_names() {
     // What cannot be read refuses the prompt, and no turn begins.
     client.send(&prompt(1, "own/missing.md")).unwrap();
     loop {
-        if let Down::Event {
-            event: Event::Refused { key, error, .. },
-            ..
-        } = daemon::next(&client)
-        {
-            assert_eq!(key, 1);
+        if let Down::Failed { tag, error } = daemon::next(&client) {
+            assert_eq!(tag, 1);
             assert!(
-                error.contains("load \"own/missing.md\" cannot be read"),
+                error
+                    .display_detail()
+                    .contains("load \"own/missing.md\" cannot be read"),
                 "{error}"
             );
             break;
@@ -195,6 +194,7 @@ fn a_prompt_attaches_non_utf8_media_from_mounts_into_objects() {
 
     client
         .send(&Up::Prompt {
+            tag: 1,
             session: session.clone(),
             key: 1,
             text: "inspect @own/shot.png".into(),

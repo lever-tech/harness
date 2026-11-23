@@ -255,7 +255,7 @@ fn refuses(down: &Down) -> bool {
 }
 
 fn refuses_event(event: &Event) -> bool {
-    matches!(event, Event::Refused { .. } | Event::Fault(_))
+    matches!(event, Event::Fault(_))
 }
 
 /// Whether `up` only looks: it asks to be shown something, and nothing is
@@ -271,7 +271,7 @@ fn looks(up: &Up) -> bool {
             | Up::Read { .. }
             | Up::Profiles { .. }
             | Up::Loadable { .. }
-            | Up::Recall
+            | Up::Recall { .. }
     )
 }
 
@@ -287,6 +287,7 @@ mod tests {
         let journal = Journal::open(&state, Clock::test(None));
 
         let prompt = Up::Prompt {
+            tag: 1,
             session: "s1".into(),
             key: 1,
             text: "remembered".into(),
@@ -323,6 +324,7 @@ mod tests {
             big.extend_from_slice(padding_line.as_bytes());
         }
         let prompt = Up::Prompt {
+            tag: 1,
             session: "s1".into(),
             key: 99,
             text: "survives-cap".into(),

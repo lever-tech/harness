@@ -43,16 +43,21 @@ impl App {
         self.tries = 0;
         self.watching = true;
 
+        self.tag += 1;
         intents.push(Intent::Send(Up::Watch));
-        intents.push(Intent::Send(Up::Recall));
+        intents.push(Intent::Send(Up::Recall { tag: self.tag }));
         self.want(intents);
 
         // A prompt may have gone with the connection. The session takes a
         // key once, so one that arrived is not taken again.
+        let mut tag = self.tag;
         for view in self.views() {
-            if let Some(sent) = &view.sent {
+            if let Some(sent) = &mut view.sent {
+                tag += 1;
+                sent.tag = tag;
                 intents.push(Intent::Send(sent.prompt(&view.session)));
             }
         }
+        self.tag = tag;
     }
 }

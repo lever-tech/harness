@@ -20,13 +20,7 @@ impl Machine {
     /// attempt at once. Any other session at work, and a context that ends with
     /// an answer the model finished, are the sender's to hear of: nothing is
     /// written.
-    pub(super) fn go_on(
-        &mut self,
-        client: String,
-        key: u64,
-        attended: bool,
-        now: Now,
-    ) -> Result<()> {
+    pub(super) fn go_on(&mut self, attended: bool, now: Now) -> Result<()> {
         if matches!(
             &self.stage,
             Stage::Backoff(backoff)
@@ -55,7 +49,7 @@ impl Machine {
             }
         };
 
-        self.effects.push(Effect::Refused { client, key, error });
+        self.effects.push(Effect::Refused(error));
         Ok(())
     }
 

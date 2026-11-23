@@ -91,6 +91,8 @@ pub fn mirror(records: Vec<Value>) -> Mirror {
         next: 0,
         glance: Box::new(Glance::default()),
         status: None,
+        runtime: Default::default(),
+        catchup: Vec::new(),
     });
     for (seq, record) in records.into_iter().enumerate() {
         let record: Record = serde_json::from_value(record).unwrap();

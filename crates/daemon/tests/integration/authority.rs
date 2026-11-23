@@ -117,7 +117,10 @@ fn child_authority() {
     inbox
         .send(Post::Mail {
             id: "parent".into(),
-            mail: Mail::Subscribe(view.into()),
+            mail: Mail::Subscribe {
+                after: None,
+                view: view.into(),
+            },
         })
         .unwrap();
     inbox
@@ -241,8 +244,6 @@ fn child_start(host: &mut Host, dir: &Directory, birth: Option<&Birth>) {
     // A child is always sent something: the change writes its log.
     handle
         .send(Input::Settings {
-            client: "0123456789abcdef".into(),
-            key: 0,
             change: Box::new(SettingsChange {
                 name: Some(Some("child".into())),
                 ..SettingsChange::default()

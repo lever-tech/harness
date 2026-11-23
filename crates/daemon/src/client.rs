@@ -332,7 +332,7 @@ fn refusal(greeting: &[u8]) -> Option<Error> {
         return None;
     };
 
-    Some(Error::new("DaemonRefused").with(Fact::Told(error)))
+    Some(Error::new("DaemonRefused").with(Fact::Told(error.display_detail().to_owned())))
 }
 
 /// Reads a refusal frame that arrived before `Hello` could be written.

@@ -62,7 +62,7 @@ fn wheels_scroll_history_anywhere_on_the_page_and_request_earlier_pages() {
     let records = [started(2), user("loaded"), answer("reply"), done(2)];
     paging.handle(
         Occurrence::Down(Down::Page {
-            tag: 1,
+            tag: 2,
             session: "root".into(),
             from: 4,
             records: records
@@ -76,9 +76,9 @@ fn wheels_scroll_history_anywhere_on_the_page_and_request_earlier_pages() {
     assert_eq!(
         point(&mut paging, MouseKind::WheelUp, 10, 17),
         [Intent::Send(Up::Read {
-            tag: 3,
+            tag: 4,
             session: "root".into(),
-            from: 0,
+            before: 4,
             limit: 4,
         })]
     );
@@ -159,6 +159,7 @@ fn a_press_on_the_parent_name_shows_the_parent_and_the_rest_lists_sessions() {
     let asked = point(&mut app, MouseKind::Press, 6, border);
     let parent = Intent::Send(Up::Subscribe {
         session: "top/middle".into(),
+        after: None,
     });
 
     assert!(asked.contains(&parent));
@@ -192,7 +193,8 @@ fn menu_wheels_step_and_menu_presses_choose_the_painted_item() {
     assert_eq!(
         enter(&mut app),
         [Intent::Send(Up::Subscribe {
-            session: "aaa".into()
+            session: "aaa".into(),
+            after: None
         })]
     );
 
@@ -209,7 +211,8 @@ fn menu_wheels_step_and_menu_presses_choose_the_painted_item() {
     assert_eq!(
         point(&mut app, MouseKind::Press, 3, bbb),
         [Intent::Send(Up::Subscribe {
-            session: "bbb".into()
+            session: "bbb".into(),
+            after: None
         })]
     );
 
@@ -221,7 +224,7 @@ fn menu_wheels_step_and_menu_presses_choose_the_painted_item() {
         point(&mut app, MouseKind::Press, 3, 0),
         [Intent::Send(Up::Set {
             session: "root".into(),
-            key: 1,
+            tag: 3,
             name: None,
             effort: Some(Effort::Default),
             profile: None,
@@ -261,7 +264,8 @@ fn a_press_on_a_chevron_folds_a_row_and_a_press_on_the_row_shows_the_session() {
     assert_eq!(
         point(&mut app, MouseKind::Press, 4, parent),
         [Intent::Send(Up::Subscribe {
-            session: "other".into()
+            session: "other".into(),
+            after: None
         })]
     );
     assert_eq!(app.focus(), Focus::Composer);

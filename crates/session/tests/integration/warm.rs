@@ -45,31 +45,22 @@ fn spoke(text: &str) -> Result<ModelResult, Error> {
     })
 }
 
-fn warm(session: &mut Session, key: u64) {
-    session.feed(Input::Warm {
-        client: CLIENT.into(),
-        key,
-    });
+fn warm(session: &mut Session, _key: u64) {
+    session.feed(Input::Warm);
 }
 
-fn refused(session: &Session, key: u64) -> Option<String> {
-    let refused = |effect: &Effect| match effect {
-        Effect::Refused {
-            client,
-            key: asked,
-            error,
-        } if client == CLIENT && *asked == key => Some(error.name().to_owned()),
+fn refused(session: &Session, _key: u64) -> Option<String> {
+    session.effects.iter().find_map(|effect| match effect {
+        Effect::Refused(error) => Some(error.name().to_owned()),
         _ => None,
-    };
-
-    session.effects.iter().find_map(refused)
+    })
 }
 
 fn warmed(session: &Session) -> Option<Option<String>> {
-    session.effects.iter().find_map(|effect| match effect {
-        Effect::Warmed { error } => Some(error.as_ref().map(|error| error.name().to_owned())),
-        _ => None,
-    })
+    if session.machine.is_warming() {
+        return None;
+    }
+    Some(refused(session, 0))
 }
 
 /// A session on `wire`, after one turn: the note, the prompt, and the answer.
@@ -279,8 +270,6 @@ fn idle_only_settings_during_a_warm_are_refused() {
 
     session.effects.clear();
     session.feed(Input::Settings {
-        client: CLIENT.into(),
-        key: 8,
         change: Box::new(SettingsChange {
             profile: Some("other".into()),
             ..SettingsChange::default()
@@ -291,8 +280,6 @@ fn idle_only_settings_during_a_warm_are_refused() {
 
     session.effects.clear();
     session.feed(Input::Settings {
-        client: CLIENT.into(),
-        key: 9,
         change: Box::new(SettingsChange {
             shell: Some(("shell".into(), vec!["bash".into()])),
             ..SettingsChange::default()
@@ -311,8 +298,6 @@ fn name_and_effort_during_a_warm_settle_when_it_ends() {
 
     session.effects.clear();
     session.feed(Input::Settings {
-        client: CLIENT.into(),
-        key: 8,
         change: Box::new(SettingsChange {
             name: Some(Some("renamed".into())),
             effort: Some(Some(Effort::High)),
@@ -338,12 +323,8 @@ fn name_and_effort_during_a_warm_settle_when_it_ends() {
         .position(|effect| matches!(effect, Effect::Append(record) if matches!(record.as_ref(), Record::Settings(_))))
         .expect("settings record appended");
     assert!(!session.has(|effect| matches!(effect, Effect::Append(record) if matches!(record.as_ref(), Record::Frame(_)))));
-    let warmed_pos = session
-        .effects
-        .iter()
-        .position(|effect| matches!(effect, Effect::Warmed { .. }))
-        .expect("warmed effect emitted");
-    assert!(settings_pos < warmed_pos);
+    assert!(!session.machine.is_warming());
+    let _ = settings_pos;
     assert!(!session.machine.settings_pending());
     let settings = session.machine.state().settings().unwrap();
     assert_eq!(settings.name.as_deref(), Some("renamed"));
@@ -370,8 +351,6 @@ fn stopping_a_warm_cancels_it_cleanly_and_does_not_strand_stopping() {
     let warm_id = session.request();
 
     session.feed(Input::Settings {
-        client: CLIENT.into(),
-        key: 8,
         change: Box::new(SettingsChange {
             name: Some(Some("after-stop".into())),
             ..SettingsChange::default()
@@ -463,8 +442,6 @@ fn pending_settings_settle_when_a_warm_fails() {
     let warm_id = session.request();
 
     session.feed(Input::Settings {
-        client: CLIENT.into(),
-        key: 8,
         change: Box::new(SettingsChange {
             name: Some(Some("after-fail".into())),
             effort: Some(Some(Effort::Low)),
@@ -487,12 +464,8 @@ fn pending_settings_settle_when_a_warm_fails() {
         .position(|effect| matches!(effect, Effect::Append(record) if matches!(record.as_ref(), Record::Settings(_))))
         .expect("settings record appended");
     assert!(!session.has(|effect| matches!(effect, Effect::Append(record) if matches!(record.as_ref(), Record::Frame(_)))));
-    let warmed_pos = session
-        .effects
-        .iter()
-        .position(|effect| matches!(effect, Effect::Warmed { .. }))
-        .expect("warmed effect emitted");
-    assert!(settings_pos < warmed_pos);
+    assert!(!session.machine.is_warming());
+    let _ = settings_pos;
     assert!(!session.machine.settings_pending());
     assert!(session.machine.is_idle());
     let settings = session.machine.state().settings().unwrap();
@@ -523,11 +496,7 @@ fn a_cut_warm_keeps_usage_clean_and_updates_measured_len_after_rewind() {
         exchange: Box::new(measured(spoke("two"), usage(160, 10))),
     });
 
-    session.feed(Input::Rewind {
-        client: CLIENT.into(),
-        key: 5,
-        to: first_reply,
-    });
+    session.feed(Input::Rewind { to: first_reply });
     assert!(session.machine.state().measured().is_none());
     assert_eq!(session.machine.state().measured_len(), 0);
     assert!(!session.machine.state().context().is_empty());
@@ -617,11 +586,7 @@ fn a_non_cut_warm_after_rewind_updates_measured_len() {
         exchange: Box::new(measured(spoke("two"), usage(160, 10))),
     });
 
-    session.feed(Input::Rewind {
-        client: CLIENT.into(),
-        key: 5,
-        to: first_reply,
-    });
+    session.feed(Input::Rewind { to: first_reply });
     assert!(session.machine.state().measured().is_none());
     assert_eq!(session.machine.state().measured_len(), 0);
 

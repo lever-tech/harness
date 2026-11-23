@@ -47,12 +47,12 @@ fn mirror_page(
     mirror: &mut Mirror,
 ) -> BTreeMap<u64, Arc<Record>> {
     let mut read = BTreeMap::new();
-    while let Some(Want::Read { from, limit }) = mirror.want(true) {
+    while let Some(Want::Read { before, limit }) = mirror.want(true) {
         client
             .send(&Up::Read {
                 tag: 2,
                 session: session.into(),
-                from,
+                before,
                 limit,
             })
             .unwrap();
@@ -75,8 +75,10 @@ fn mirror_page(
 
 fn done(client: &mut Client, mirror: &mut Mirror) {
     loop {
-        let Down::Event { event, .. } = client.receive().unwrap().unwrap() else {
-            panic!("event")
+        let event = match client.receive().unwrap().unwrap() {
+            Down::Event { event, .. } => event,
+            Down::Done { .. } => continue,
+            other => panic!("event, got {other:?}"),
         };
         let done = matches!(&event, Event::Record { record, .. } if matches!(record.as_ref(), Record::Done(_)));
         mirror.apply(event);
@@ -126,10 +128,12 @@ fn a_real_socket_mirror_reconnects_and_finishes_with_the_owners_history() {
     client
         .send(&Up::Subscribe {
             session: session.clone(),
+            after: None,
         })
         .unwrap();
     client
         .send(&Up::Prompt {
+            tag: 10,
             session: session.clone(),
             key: 1,
             text: "first".into(),
@@ -150,7 +154,10 @@ fn a_real_socket_mirror_reconnects_and_finishes_with_the_owners_history() {
     registry
         .send(Post::Mail {
             id: session.clone(),
-            mail: lh_daemon::actor::Mail::Subscribe(send.into()),
+            mail: lh_daemon::actor::Mail::Subscribe {
+                after: None,
+                view: send.into(),
+            },
         })
         .ok()
         .unwrap();
@@ -174,6 +181,7 @@ fn a_real_socket_mirror_reconnects_and_finishes_with_the_owners_history() {
     client
         .send(&Up::Subscribe {
             session: session.clone(),
+            after: None,
         })
         .unwrap();
     let Down::Event {
@@ -195,6 +203,8 @@ fn a_real_socket_mirror_reconnects_and_finishes_with_the_owners_history() {
         next: 0,
         glance: Box::default(),
         status: None,
+        runtime: Default::default(),
+        catchup: Vec::new(),
     });
     assert_eq!(
         serde_json::to_value(read.values().collect::<Vec<_>>()).unwrap(),
@@ -377,7 +387,7 @@ fn server_admission_refuses_one_over_and_drop_releases_its_slot() {
     let Down::Failed { tag: 0, error } = overflow.receive().unwrap().unwrap() else {
         panic!("a refusal")
     };
-    assert_eq!(error, "ConnectionCapacity");
+    assert_eq!(error.code, "ConnectionCapacity");
 
     peers.pop();
     let _replacement = Client::connect(server.path(), lh_testkit::HANG).unwrap();

@@ -197,7 +197,10 @@ fn a_session_is_put_away_with_its_agents_and_comes_back_as_it_was() {
     // Nobody knows it any more: a view of it is told so, and it is not
     // put away twice.
     let (view, events) = channel();
-    let mail = Mail::Subscribe(view.into());
+    let mail = Mail::Subscribe {
+        after: None,
+        view: view.into(),
+    };
     let post = Post::Mail {
         id: root.clone(),
         mail,
@@ -207,7 +210,7 @@ fn a_session_is_put_away_with_its_agents_and_comes_back_as_it_was() {
     let Event::Fault(fault) = heard(&events) else {
         panic!("a fault");
     };
-    assert!(fault.starts_with("UnknownSession"), "{fault}");
+    assert!(fault.code.starts_with("UnknownSession"), "{fault}");
     assert_eq!(
         archive(&inbox, &root, false).unwrap_err().name(),
         "UnknownSession"
