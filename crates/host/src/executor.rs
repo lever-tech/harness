@@ -20,7 +20,7 @@ use std::{
     fs::File,
     io::{Read, Seek, Write},
     os::{
-        fd::{AsRawFd, OwnedFd},
+        fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
         unix::{
             fs::OpenOptionsExt,
             net::UnixStream,
@@ -30,7 +30,6 @@ use std::{
     path::Path,
     process::{Child, Command, ExitStatus, Stdio},
     sync::{Arc, Mutex, PoisonError},
-    thread,
     time::{Duration, Instant},
 };
 
@@ -80,6 +79,8 @@ impl Eq for Variables {}
 #[cfg(test)]
 use lh_core::argv::Argv;
 use lh_core::argv::{INPUT, InputMode};
+#[cfg(test)]
+use std::thread;
 
 use lh_core::tool::ShellCall;
 
@@ -262,7 +263,7 @@ pub fn supervise(
     let mut capture = Capture {
         text: Stream::new(input, sink, Output::new(limit, keep), "OutputLimit"),
         file: None,
-        exit: None,
+        exit: ExitWatch::Disarmed,
         clock,
     };
     match streams {
@@ -311,7 +312,7 @@ pub fn supervise(
         }
     };
     let mut child = OwnedChild(Some(child));
-    capture.exit = exit_signal(child.pid());
+    capture.exit = ExitWatch::new(child.pid());
     let mut end = capture.watch(child.pid(), started + timeout, flag);
     let exit = child.stop(&mut capture, &mut end)?;
     let escaped = capture.drain(&mut end);
@@ -678,8 +679,8 @@ impl<'a> Stream<'a> {
 struct Capture<'a> {
     text: Stream<'a>,
     file: Option<Stream<'a>>,
-    /// Readable once the leader exits; taken when it was.
-    exit: Option<UnixStream>,
+    /// Notification that the leader exited; disarmed once observed.
+    exit: ExitWatch,
     clock: &'a Clock,
 }
 impl<'a> Capture<'a> {
@@ -689,30 +690,79 @@ impl<'a> Capture<'a> {
     fn eof(&self) -> bool {
         self.text.eof && self.file.as_ref().is_none_or(|s| s.eof)
     }
-    /// One tick; if nothing happened, waits for a pipe or the leader's
-    /// exit, at most a `TICK`, so the flag and the deadline are looked at.
-    fn poll(&mut self) -> Result<bool> {
+    /// Remaining wait in milliseconds for `libc::poll`, or `None` once
+    /// `deadline` has passed. Under a real clock with an exit fd (or post-exit
+    /// drain), waits until `deadline` without periodic wakeups; under a
+    /// synthetic test clock or an unavailable exit watch, caps the slice at
+    /// `TICK` so manual clock advances and fallback exit checks never hang.
+    fn poll_timeout_ms(&self, deadline: Instant) -> Option<libc::c_int> {
+        let remaining = deadline.saturating_duration_since(self.clock.now());
+        if remaining.is_zero() {
+            return None;
+        }
+        let wait = if !self.clock.runs() || matches!(self.exit, ExitWatch::Unavailable) {
+            remaining.min(TICK)
+        } else {
+            remaining
+        };
+        let millis = wait.as_millis() + u128::from(wait.subsec_nanos() % 1_000_000 != 0);
+        Some(millis.clamp(1, libc::c_int::MAX as u128) as libc::c_int)
+    }
+    /// One tick; if nothing happened, waits for a pipe, cancellation wake fd,
+    /// the leader's exit fd, or `deadline`.
+    fn poll(&mut self, deadline: Instant, wake: Option<RawFd>) -> Result<bool> {
         let mut moved = false;
         for stream in self.streams() {
             moved |= stream.tick()?;
         }
-        if !moved {
-            let mut fds = self.waiting();
-            let exit = self.exit.as_ref().map(AsRawFd::as_raw_fd);
-            fds.extend(exit.map(|fd| libc::pollfd {
+        if moved {
+            return Ok(true);
+        }
+        if matches!(self.exit, ExitWatch::Exited) {
+            // The leader was already gone when the watch attached: report exit
+            // once without sleeping in `poll`.
+            self.exit = ExitWatch::Disarmed;
+            return Ok(false);
+        }
+        let Some(timeout_ms) = self.poll_timeout_ms(deadline) else {
+            return Ok(false);
+        };
+        let mut fds = self.waiting();
+        if let Some(fd) = wake {
+            fds.push(libc::pollfd {
                 fd,
                 events: libc::POLLIN,
                 revents: 0,
-            }));
-            let tick = TICK.as_millis() as libc::c_int;
-            // SAFETY: `fds` is a live array of `fds.len()` entries for the call.
-            unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, tick) };
-            // An exit is news once: it stays readable.
-            if exit.is_some() && fds.last().is_some_and(|fd| fd.revents != 0) {
-                self.exit = None;
-            }
+            });
         }
-        Ok(moved)
+        let exit_index = match &self.exit {
+            ExitWatch::Fd(fd) => {
+                let index = fds.len();
+                fds.push(libc::pollfd {
+                    fd: fd.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+                Some(index)
+            }
+            ExitWatch::Exited | ExitWatch::Disarmed | ExitWatch::Unavailable => None,
+        };
+        let ptr = if fds.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            fds.as_mut_ptr()
+        };
+        // SAFETY: `ptr` is either null with count 0 or points to `fds.len()`
+        // initialized, live `pollfd` entries for the duration of the call.
+        let ready = unsafe { libc::poll(ptr, fds.len() as libc::nfds_t, timeout_ms) };
+        // An exit is news once: the descriptor stays readable.
+        if ready > 0
+            && let Some(index) = exit_index
+            && fds[index].revents != 0
+        {
+            self.exit = ExitWatch::Disarmed;
+        }
+        Ok(false)
     }
     /// The pipes a quiet tick waits on: those not yet ended. An ended pipe is
     /// always readable, so waiting on it would return at once and spin until
@@ -730,15 +780,22 @@ impl<'a> Capture<'a> {
     /// Reads output until the leader exits, the capture fails, the flag is
     /// set, or the deadline passes. Returns the end that says which.
     fn watch(&mut self, pid: libc::pid_t, deadline: Instant, flag: &Flag) -> End {
+        let wake = match flag.wake_fd() {
+            Ok(fd) => fd,
+            Err(error) => return failed(&error),
+        };
         loop {
-            if let Err(error) = self.poll() {
+            if let Err(error) = self.poll(deadline, Some(wake)) {
                 return failed(&error);
             }
             if cancel::check(flag).is_err() {
                 return (Status::Cancelled, None);
             }
             match exited(pid) {
-                Ok(true) => return EXITED,
+                Ok(true) => {
+                    self.exit = ExitWatch::Disarmed;
+                    return EXITED;
+                }
                 Ok(false) => {}
                 Err(_) => return CLEANUP,
             }
@@ -756,8 +813,9 @@ impl<'a> Capture<'a> {
     fn drain_after(&mut self, end: &mut End, before_idle: impl FnOnce()) -> bool {
         let clock = self.clock;
         let mut budget = CleanupBudget::new(clock, Duration::from_secs(1));
+        let until = budget.until;
         while !self.eof() {
-            let Some(polled) = budget.poll(clock, || self.poll()) else {
+            let Some(polled) = budget.poll(clock, || self.poll(until, None)) else {
                 break;
             };
             if let Err(error) = polled {
