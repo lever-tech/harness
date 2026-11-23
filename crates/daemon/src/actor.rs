@@ -629,14 +629,7 @@ impl<W: Workers> Actor<W> {
     /// changed. Invalid edited configuration refuses the turn cleanly without
     /// faulting the actor.
     fn refresh(&mut self, input: &Input, now: Now) -> Taken {
-        let starts_turn = matches!(
-            input,
-            Input::Prompt { .. }
-                | Input::Continue { .. }
-                | Input::Compact { .. }
-                | Input::Warm { .. }
-        );
-        if !starts_turn || !self.machine.is_idle() {
+        if !self.machine.will_start(input) {
             return Ok(());
         }
 
