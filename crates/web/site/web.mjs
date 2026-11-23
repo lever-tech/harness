@@ -138,6 +138,7 @@ let sightKey = NO_SIGHT;
 let seenTimer = 0;
 let retryAnchor = null;
 let retryTimer = 0;
+let warmthTimer = 0;
 let followTail = true;
 let composing = false;
 let frame = 0;
@@ -430,7 +431,7 @@ function settleRefused(sent, refusal) {
   const target = newer ? null : (visit ?? touchVisit(refusal.session));
 
   if (target === null) {
-    refusals.set(refusal.session, refusal.text);
+    rememberRefusal(refusal.session, refusal.text);
   } else {
     target.draft = refusal.text;
     target.selection = [0, refusal.text.length];
@@ -443,12 +444,33 @@ function settleRefused(sent, refusal) {
   }
 }
 
+function rememberRefusal(id, text) {
+  refusals.delete(id);
+
+  while (refusals.size >= MAX_VISITED) {
+    let evicted = false;
+
+    for (const key of refusals.keys()) {
+      if (key === state?.selected) continue;
+
+      refusals.delete(key);
+      evicted = true;
+      break;
+    }
+
+    if (!evicted) break;
+  }
+
+  refusals.set(id, text);
+}
+
 function fail(error) {
   if (fatal !== '') return;
 
   fatal = `The client adapter failed: ${error?.message ?? error}. Reload the page; a prompt already sent may have arrived.`;
 
   clearSight();
+  clearWarmthTick();
   syncRetry(null, null);
   transport?.close();
   transport = null;
@@ -459,6 +481,9 @@ function stopFatal(said) {
   if (fatal !== '') return;
 
   fatal = `${said} Reload after updating one of them.`;
+
+  clearSight();
+  clearWarmthTick();
   syncRetry(null, null);
   transport?.close();
   transport = null;
@@ -926,6 +951,12 @@ function tidyVisits(s) {
     if (visit.draft !== '' || id === selected || known.has(id)) continue;
 
     visits.delete(id);
+  }
+
+  for (const id of refusals.keys()) {
+    if (id === selected || known.has(id)) continue;
+
+    refusals.delete(id);
   }
 }
 
@@ -2182,13 +2213,16 @@ let paletteMode = 'commands';
 let palettePending = null;
 let paletteSelected = 0;
 let paletteReturnFocus = null;
-let warmthTimer = 0;
 
-function scheduleWarmthTick() {
+function clearWarmthTick() {
   if (warmthTimer !== 0) {
     clearTimeout(warmthTimer);
     warmthTimer = 0;
   }
+}
+
+function scheduleWarmthTick() {
+  clearWarmthTick();
   if (!bridge || fatal !== '' || !online(state)) return;
   if (!state?.meta?.cache_warmth?.startsWith('warm ')) return;
   warmthTimer = setTimeout(() => {

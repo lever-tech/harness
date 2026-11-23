@@ -959,3 +959,53 @@ fn along_refuses_disallowed_media_and_avoids_orphan_objects_on_preflight_failure
     assert!(err.contains("at most 16 files"), "{err}");
     assert!(!png_only.root.path().join("objects").exists());
 }
+
+#[test]
+fn along_enforces_load_limit_before_opening_files() {
+    use lh_session::protocol::LOAD_LIMIT;
+
+    let root = tempdir();
+    let at = |name: &str| root.path().join(name);
+    fs::create_dir_all(at("docs")).unwrap();
+    fs::write(at("docs/note.txt"), "x").unwrap();
+
+    let mut session = Session::configured(
+        "http://127.0.0.1:1",
+        "chat_completions",
+        json!({"mounts": {"docs": at("docs")}}),
+    );
+
+    // Exactly LOAD_LIMIT entries succeed.
+    let at_limit: Vec<String> = (0..LOAD_LIMIT).map(|_| "docs/note.txt".into()).collect();
+    let mut prompt = "go".to_owned();
+    let mut files = Vec::new();
+    session
+        .actor
+        .workers()
+        .loaded(&mut prompt, &mut files, &at_limit)
+        .unwrap();
+    assert!(files.is_empty());
+    assert_eq!(prompt.matches("\n\nx").count(), LOAD_LIMIT);
+
+    // LOAD_LIMIT + 1 entries are rejected with InvalidPrompt before Pass 1
+    // validates mounts or opens any file (nonexistent mount would otherwise
+    // yield UnknownMount).
+    let over_limit: Vec<String> = (0..=LOAD_LIMIT)
+        .map(|_| "missing/none.txt".into())
+        .collect();
+    let mut prompt = "go".to_owned();
+    let mut files = Vec::new();
+    let err = session
+        .actor
+        .workers()
+        .loaded(&mut prompt, &mut files, &over_limit)
+        .unwrap_err();
+    assert_eq!(err.name(), "InvalidPrompt");
+    assert!(
+        err.report(false)
+            .contains(&format!("at most {LOAD_LIMIT} files can be loaded")),
+        "{}",
+        err.report(false)
+    );
+    assert_eq!(prompt, "go");
+}

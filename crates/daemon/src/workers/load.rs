@@ -9,6 +9,7 @@ use lh_core::{
     value::Kind as ValueKind,
 };
 use lh_host::{file, media, objects::Objects};
+use lh_session::protocol::LOAD_LIMIT;
 use std::{fs::File, io::Read, path::Path};
 
 /// Ends `prompt` with what `input` holds, an empty line before it. The
@@ -68,6 +69,10 @@ pub(super) fn along(
     files: &mut Vec<Media>,
     load: &[String],
 ) -> Result<()> {
+    if load.len() > LOAD_LIMIT {
+        return Err(invalid(over_loads()));
+    }
+
     let allowed = &settings.config.profile.media;
 
     // Pass 1: validate mounts, open files, inspect leading bytes, and enforce
@@ -320,6 +325,10 @@ fn over_file(name: &str) -> String {
 
 fn over_files() -> String {
     format!("at most {FILES_LIMIT} files can be attached to a prompt")
+}
+
+fn over_loads() -> String {
+    format!("at most {LOAD_LIMIT} files can be loaded with a prompt")
 }
 
 fn invalid(reason: String) -> Error {
