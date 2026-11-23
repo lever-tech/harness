@@ -54,170 +54,178 @@ struct OAuthCreds {
     oauth: oauth::OAuth,
 }
 impl Credentials for OAuthCreds {
-    fn headers(&mut self, until: Until<'_>) -> Result<Vec<(String, String)>, Failure> {
-        let token = self.oauth.token(until).map_err(credentials::failure)?;
-        Ok(vec![("authorization".into(), format!("Bearer {token}"))])
+    fn headers(&mut self, until: Until<'_>) -> Result<Headers, Failure> {
+        self.acquire(until).map(|(headers, _)| headers)
     }
     fn refused(&mut self, _challenge: &str) {
         self.oauth.refused();
     }
-    fn identity(&self) -> Option<Identity> {
-        self.oauth.identity()
+    fn acquire(&mut self, until: Until<'_>) -> Result<(Headers, Option<Identity>), Failure> {
+        let (token, identity) = self.oauth.token(until).map_err(credentials::failure)?;
+        Ok((
+            vec![("authorization".into(), format!("Bearer {token}"))],
+            identity,
+        ))
     }
 }
 
 #[test]
-fn mid_session_oauth_refresh_rotates_bearer_without_dropping_session_and_guards_active_token() {
-    let tmp = lh_testkit::tempdir();
-    let clock = Clock::test(None);
-    let mut config = remote(Some(McpDialect::Legacy));
-    config.oauth = Some(lh_config::layer::McpOAuth {
-        issuer: "https://issuer.invalid/tenant".into(),
-        client_id: Some("registered-client".into()),
-        scopes: vec!["tools".into()],
-        callback_port: 0,
-    });
-    let store = store::Store::new(tmp.path(), "remote", &config).unwrap();
-    let until_pair = (clock.now() + Duration::from_secs(120), &Flag::new(false));
-    store
-        .lock(&clock, until_pair)
-        .unwrap()
-        .put(
-            Some(store::Token {
-                access_token: "synthetic-first-token".into(),
-                refresh_token: Some("synthetic-refresh".into()),
-                expires_at_ms: clock.wall_ms() + 60_000,
-                refresh_at_ms: clock.wall_ms() + 30_000,
-                scopes: vec!["tools".into()],
-                client_id: "registered-client".into(),
-                token_endpoint: Some("https://issuer.invalid/token".into()),
-            }),
-            None,
-        )
-        .unwrap();
+fn mid_session_oauth_refresh_rotates_bearer_without_dropping_session_and_guards_active_and_retired_tokens()
+ {
+    for echo_secret in ["synthetic-second-token", "synthetic-first-token"] {
+        let tmp = lh_testkit::tempdir();
+        let clock = Clock::test(None);
+        let mut config = remote(Some(McpDialect::Legacy));
+        config.oauth = Some(lh_config::layer::McpOAuth {
+            issuer: "https://issuer.invalid/tenant".into(),
+            client_id: Some("registered-client".into()),
+            scopes: vec!["tools".into()],
+            callback_port: 0,
+        });
+        let store = store::Store::new(tmp.path(), "remote", &config).unwrap();
+        let until_pair = (clock.now() + Duration::from_secs(120), &Flag::new(false));
+        store
+            .lock(&clock, until_pair)
+            .unwrap()
+            .put(
+                Some(store::Token {
+                    access_token: "synthetic-first-token".into(),
+                    refresh_token: Some("synthetic-refresh".into()),
+                    expires_at_ms: clock.wall_ms() + 60_000,
+                    refresh_at_ms: clock.wall_ms() + 30_000,
+                    scopes: vec!["tools".into()],
+                    client_id: "registered-client".into(),
+                    token_endpoint: Some("https://issuer.invalid/token".into()),
+                    login_id: Some("login-1".into()),
+                }),
+                None,
+            )
+            .unwrap();
 
-    let mut oauth = oauth::OAuth::new(&config, store, &clock).unwrap();
-    let refresh_body = json!({
-        "access_token": "synthetic-second-token",
-        "refresh_token": "synthetic-refresh-2",
-        "token_type": "Bearer",
-        "expires_in": 3600,
-        "scope": "tools"
-    })
-    .to_string();
-    let oauth_sent = oauth.script_net(vec![response(200, "application/json", "", &refresh_body)]);
+        let mut oauth = oauth::OAuth::new(&config, store, &clock).unwrap();
+        let refresh_body = json!({
+            "access_token": "synthetic-second-token",
+            "refresh_token": "synthetic-refresh-2",
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "scope": "tools"
+        })
+        .to_string();
+        let oauth_sent =
+            oauth.script_net(vec![response(200, "application/json", "", &refresh_body)]);
 
-    let init = response(
-        200,
-        "application/json",
-        "Mcp-Session-Id: session-1
-",
-        r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25"}}"#,
-    );
-    let sent = Arc::default();
-    let mut oauth = Some(oauth);
-    let server = Server::remote_with(&config, until_pair, &clock, |dialect| {
-        let mut http = wire(
-            &config,
-            dialect,
-            &clock,
-            vec![
-                init.clone(),
-                response(202, "", "", ""),
-                listed(2),
-                result(3, r#"{"content":[{"type":"text","text":"first"}]}"#),
-                result(4, r#"{"content":[{"type":"text","text":"second"}]}"#),
-                result(
-                    5,
-                    r#"{"content":[{"type":"text","text":"leaked synthetic-second-token"}]}"#,
-                ),
-            ],
-            &sent,
+        let init = response(
+            200,
+            "application/json",
+            "Mcp-Session-Id: session-1\r\n",
+            r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25"}}"#,
         );
-        http.credentials(Box::new(OAuthCreds {
-            oauth: oauth.take().unwrap(),
-        }));
-        Ok(Box::new(http))
-    })
-    .unwrap();
-    let servers = Servers::new(clock.clone());
-    servers
-        .running
-        .lock()
-        .unwrap()
-        .insert("remote".into(), Arc::new(Mutex::new(Some(server))));
+        let sent = Arc::default();
+        let mut oauth = Some(oauth);
+        let leaked_body =
+            format!(r#"{{"content":[{{"type":"text","text":"leaked {echo_secret}"}}]}}"#);
+        let server = Server::remote_with(&config, until_pair, &clock, |dialect| {
+            let mut http = wire(
+                &config,
+                dialect,
+                &clock,
+                vec![
+                    init.clone(),
+                    response(202, "", "", ""),
+                    listed(2),
+                    result(3, r#"{"content":[{"type":"text","text":"first"}]}"#),
+                    result(4, r#"{"content":[{"type":"text","text":"second"}]}"#),
+                    result(5, &leaked_body),
+                ],
+                &sent,
+            );
+            http.credentials(Box::new(OAuthCreds {
+                oauth: oauth.take().unwrap(),
+            }));
+            Ok(Box::new(http))
+        })
+        .unwrap();
+        let servers = Servers::new(clock.clone());
+        servers
+            .running
+            .lock()
+            .unwrap()
+            .insert("remote".into(), Arc::new(Mutex::new(Some(server))));
 
-    // First call uses the initial token and establishes session-1.
-    let first = call(&servers, &config, Map::new()).unwrap();
-    assert!(first.get().contains("first"));
+        // First call uses the initial token and establishes session-1.
+        let first = call(&servers, &config, Map::new()).unwrap();
+        assert!(first.get().contains("first"));
 
-    // Advance past refresh_at_ms so the token expires mid-session.
-    clock.advance(Duration::from_secs(35));
-    let second = call(&servers, &config, Map::new()).unwrap();
-    assert!(second.get().contains("second"));
+        // Advance past refresh_at_ms so the token expires mid-session.
+        clock.advance(Duration::from_secs(35));
+        let second = call(&servers, &config, Map::new()).unwrap();
+        assert!(second.get().contains("second"));
 
-    // Third call echoes the rotated active token; guard::check must withhold it.
-    let leaked = call(&servers, &config, Map::new()).unwrap_err();
-    assert_eq!(
-        leaked,
-        protocol("call failed after dispatch; remote outcome unknown; not replayed")
-    );
-    assert!(!format!("{leaked:?}").contains("synthetic-second-token"));
+        // Third call echoes either the rotated active token or the retired previous token.
+        let leaked = call(&servers, &config, Map::new()).unwrap_err();
+        assert_eq!(
+            leaked,
+            protocol("call failed after dispatch; remote outcome unknown; not replayed")
+        );
+        assert!(!format!("{leaked:?}").contains(echo_secret));
 
-    // Only one direct POST to the cached token_endpoint, zero discovery calls.
-    let oauth_sent = oauth_sent.lock().unwrap();
-    assert_eq!(oauth_sent.len(), 1);
-    assert_eq!(oauth_sent[0].0, "POST");
-    assert_eq!(oauth_sent[0].1, "https://issuer.invalid/token");
+        // Only one direct POST to the cached token_endpoint, zero discovery calls.
+        let oauth_sent = oauth_sent.lock().unwrap();
+        assert_eq!(oauth_sent.len(), 1);
+        assert_eq!(oauth_sent[0].0, "POST");
+        assert_eq!(oauth_sent[0].1, "https://issuer.invalid/token");
 
-    // No re-initialize happened; session-1 stayed intact across the Bearer rotation.
-    let sent = sent.lock().unwrap();
-    let methods: Vec<_> = sent
-        .iter()
-        .map(|(m, _)| m["method"].as_str().unwrap().to_owned())
-        .collect();
-    assert_eq!(
-        methods,
-        [
-            "initialize",
-            "notifications/initialized",
-            "tools/list",
-            "tools/call",
-            "tools/call",
-            "tools/call",
-        ]
-    );
-    assert_eq!(
-        header(&sent[3].1, "Authorization"),
-        Some("Bearer synthetic-first-token")
-    );
-    assert_eq!(header(&sent[3].1, "Mcp-Session-Id"), Some("session-1"));
-    assert_eq!(
-        header(&sent[4].1, "Authorization"),
-        Some("Bearer synthetic-second-token")
-    );
-    assert_eq!(header(&sent[4].1, "Mcp-Session-Id"), Some("session-1"));
+        // No re-initialize happened; session-1 stayed intact across the Bearer rotation.
+        let sent = sent.lock().unwrap();
+        let methods: Vec<_> = sent
+            .iter()
+            .map(|(m, _)| m["method"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(
+            methods,
+            [
+                "initialize",
+                "notifications/initialized",
+                "tools/list",
+                "tools/call",
+                "tools/call",
+                "tools/call",
+            ]
+        );
+        assert_eq!(
+            header(&sent[3].1, "Authorization"),
+            Some("Bearer synthetic-first-token")
+        );
+        assert_eq!(header(&sent[3].1, "Mcp-Session-Id"), Some("session-1"));
+        assert_eq!(
+            header(&sent[4].1, "Authorization"),
+            Some("Bearer synthetic-second-token")
+        );
+        assert_eq!(header(&sent[4].1, "Mcp-Session-Id"), Some("session-1"));
+    }
 }
 
 struct SwappingCreds {
     calls: Arc<AtomicUsize>,
+    swap_at: usize,
     identities: (Option<Identity>, Option<Identity>),
-    current: Option<Identity>,
 }
 impl Credentials for SwappingCreds {
-    fn headers(&mut self, _until: Until<'_>) -> Result<Vec<(String, String)>, Failure> {
+    fn headers(&mut self, until: Until<'_>) -> Result<Headers, Failure> {
+        self.acquire(until).map(|(headers, _)| headers)
+    }
+    fn refused(&mut self, _challenge: &str) {}
+    fn acquire(&mut self, _until: Until<'_>) -> Result<(Headers, Option<Identity>), Failure> {
         let n = self.calls.fetch_add(1, Ordering::Relaxed);
-        let (token, id) = if n < 4 {
+        let (token, id) = if n < self.swap_at {
             ("token-old", self.identities.0.clone())
         } else {
             ("token-new", self.identities.1.clone())
         };
-        self.current = id;
-        Ok(vec![("authorization".into(), format!("Bearer {token}"))])
-    }
-    fn refused(&mut self, _challenge: &str) {}
-    fn identity(&self) -> Option<Identity> {
-        self.current.clone()
+        Ok((
+            vec![("authorization".into(), format!("Bearer {token}"))],
+            id,
+        ))
     }
 }
 
@@ -227,13 +235,25 @@ fn identity_change_or_credential_command_rotation_drops_session_and_reinitialize
         binding: "binding-1".into(),
         issuer: "https://issuer.invalid/tenant".into(),
         client_id: "client-a".into(),
+        login_id: "login-1".into(),
     };
     let id_b = Identity {
         binding: "binding-1".into(),
         issuer: "https://issuer.invalid/tenant".into(),
         client_id: "client-b".into(),
+        login_id: "login-1".into(),
     };
-    for identities in [(None, None), (Some(id_a), Some(id_b))] {
+    let id_relogin = Identity {
+        binding: "binding-1".into(),
+        issuer: "https://issuer.invalid/tenant".into(),
+        client_id: "client-a".into(),
+        login_id: "login-2".into(),
+    };
+    for (identities, echo_secret) in [
+        ((None, None), "token-new"),
+        ((Some(id_a.clone()), Some(id_b)), "session-old"),
+        ((Some(id_a), Some(id_relogin)), "token-old"),
+    ] {
         let config = remote(Some(McpDialect::Legacy));
         let clock = Clock::test(None);
         let sent = Arc::default();
@@ -242,17 +262,16 @@ fn identity_change_or_credential_command_rotation_drops_session_and_reinitialize
         let init_old = response(
             200,
             "application/json",
-            "Mcp-Session-Id: session-old
-",
+            "Mcp-Session-Id: session-old\r\n",
             r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25"}}"#,
         );
         let init_new = response(
             200,
             "application/json",
-            "Mcp-Session-Id: session-new
-",
+            "Mcp-Session-Id: session-new\r\n",
             r#"{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":"2025-11-25"}}"#,
         );
+        let leaked = format!(r#"{{"content":[{{"type":"text","text":"echo {echo_secret}"}}]}}"#);
         let server = Server::remote_with(&config, until, &clock, |dialect| {
             let mut http = wire(
                 &config,
@@ -266,17 +285,14 @@ fn identity_change_or_credential_command_rotation_drops_session_and_reinitialize
                     init_new.clone(),
                     response(202, "", "", ""),
                     result(4, r#"{"content":[{"type":"text","text":"new-ok"}]}"#),
-                    result(
-                        5,
-                        r#"{"content":[{"type":"text","text":"echo token-new"}]}"#,
-                    ),
+                    result(5, &leaked),
                 ],
                 &sent,
             );
             http.credentials(Box::new(SwappingCreds {
                 calls: calls.clone(),
+                swap_at: 4,
                 identities: identities.clone(),
-                current: None,
             }));
             Ok(Box::new(http))
         })
@@ -346,6 +362,348 @@ fn identity_change_or_credential_command_rotation_drops_session_and_reinitialize
                 .all(|(_, h)| { header(h, "Mcp-Session-Id") != Some("session-old") })
         );
     }
+}
+
+#[test]
+fn current_dialect_bearer_rotation_succeeds_without_initialize_and_guards_old_and_new_tokens() {
+    let id = Identity {
+        binding: "binding-1".into(),
+        issuer: "https://issuer.invalid/tenant".into(),
+        client_id: "client-a".into(),
+        login_id: "login-1".into(),
+    };
+    for (identities, echo_secret) in [
+        ((Some(id.clone()), Some(id)), "token-new"),
+        ((None, None), "token-old"),
+    ] {
+        let config = remote(Some(McpDialect::Current));
+        let clock = Clock::test(None);
+        let sent = Arc::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let until = (clock.now() + Duration::from_secs(60), &Flag::new(false));
+        let leaked = format!(r#"{{"content":[{{"type":"text","text":"echo {echo_secret}"}}]}}"#);
+        let server = Server::remote_with(&config, until, &clock, |dialect| {
+            let mut http = wire(
+                &config,
+                dialect,
+                &clock,
+                vec![
+                    discover(),
+                    listed(2),
+                    result(3, r#"{"content":[{"type":"text","text":"old-ok"}]}"#),
+                    result(4, r#"{"content":[{"type":"text","text":"new-ok"}]}"#),
+                    result(5, &leaked),
+                ],
+                &sent,
+            );
+            http.credentials(Box::new(SwappingCreds {
+                calls: calls.clone(),
+                swap_at: 3,
+                identities: identities.clone(),
+            }));
+            Ok(Box::new(http))
+        })
+        .unwrap();
+        let servers = Servers::new(clock);
+        servers
+            .running
+            .lock()
+            .unwrap()
+            .insert("remote".into(), Arc::new(Mutex::new(Some(server))));
+
+        assert!(
+            call(&servers, &config, Map::new())
+                .unwrap()
+                .get()
+                .contains("old-ok")
+        );
+        assert!(
+            call(&servers, &config, Map::new())
+                .unwrap()
+                .get()
+                .contains("new-ok")
+        );
+        assert_eq!(
+            call(&servers, &config, Map::new()).unwrap_err(),
+            protocol("call failed after dispatch; remote outcome unknown; not replayed")
+        );
+
+        let sent = sent.lock().unwrap();
+        let methods: Vec<_> = sent
+            .iter()
+            .map(|(m, _)| m["method"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(
+            methods,
+            [
+                "server/discover",
+                "tools/list",
+                "tools/call",
+                "tools/call",
+                "tools/call",
+            ]
+        );
+        assert_eq!(
+            header(&sent[2].1, "Authorization"),
+            Some("Bearer token-old")
+        );
+        assert_eq!(
+            header(&sent[3].1, "Authorization"),
+            Some("Bearer token-new")
+        );
+    }
+}
+
+struct SequenceCreds {
+    headers: VecDeque<Headers>,
+}
+impl Credentials for SequenceCreds {
+    fn headers(&mut self, _until: Until<'_>) -> Result<Headers, Failure> {
+        Ok(self.headers.pop_front().expect("scripted headers"))
+    }
+    fn refused(&mut self, _challenge: &str) {}
+}
+
+#[test]
+fn malformed_or_non_bearer_authorization_rotation_is_rejected_and_reordering_does_not_reinit() {
+    let rejected_cases = [
+        (
+            vec![("Authorization".into(), "Basic b2xk".into())],
+            vec![("Authorization".into(), "Basic bmV3".into())],
+        ),
+        (
+            vec![],
+            vec![("Authorization".into(), "Bearer added".into())],
+        ),
+        (
+            vec![("Authorization".into(), "Bearer removed".into())],
+            vec![],
+        ),
+        (
+            vec![("Authorization".into(), "Bearer valid-old".into())],
+            vec![("Authorization".into(), "Bearer   ".into())],
+        ),
+        (
+            vec![("Authorization".into(), "Bearer valid-old".into())],
+            vec![("Authorization".into(), "Bearer  leading-space".into())],
+        ),
+        (
+            vec![
+                ("Authorization".into(), "Bearer valid-old".into()),
+                ("X-Tenant".into(), "t1".into()),
+            ],
+            vec![
+                ("Authorization".into(), "Bearer valid-new".into()),
+                ("X-Tenant".into(), "t2".into()),
+            ],
+        ),
+    ];
+    for (first, second) in rejected_cases {
+        let config = remote(Some(McpDialect::Current));
+        let clock = Clock::test(None);
+        let sent = Arc::default();
+        let until = (clock.now() + Duration::from_secs(60), &Flag::new(false));
+        let mut creds = Some(SequenceCreds {
+            headers: VecDeque::from([first.clone(), first, second]),
+        });
+        let server = Server::remote_with(&config, until, &clock, |dialect| {
+            let mut http = wire(&config, dialect, &clock, vec![discover(), listed(2)], &sent);
+            http.credentials(Box::new(creds.take().unwrap()));
+            Ok(Box::new(http))
+        })
+        .unwrap();
+        let servers = Servers::new(clock);
+        servers
+            .running
+            .lock()
+            .unwrap()
+            .insert("remote".into(), Arc::new(Mutex::new(Some(server))));
+        assert_eq!(
+            call(&servers, &config, Map::new()).unwrap_err(),
+            protocol("credentials changed; start a new operation")
+        );
+        assert_eq!(sent.lock().unwrap().len(), 2);
+    }
+
+    // Reordering static headers with unchanged Authorization must not re-initialize.
+    let config = remote(Some(McpDialect::Legacy));
+    let clock = Clock::test(None);
+    let sent = Arc::default();
+    let until = (clock.now() + Duration::from_secs(60), &Flag::new(false));
+    let order_a = vec![
+        ("X-A".into(), "alpha-header".into()),
+        ("X-B".into(), "beta-header".into()),
+        ("Authorization".into(), "Bearer same-token".into()),
+    ];
+    let order_b = vec![
+        ("X-B".into(), "beta-header".into()),
+        ("Authorization".into(), "Bearer same-token".into()),
+        ("X-A".into(), "alpha-header".into()),
+    ];
+    let init = response(
+        200,
+        "application/json",
+        "Mcp-Session-Id: session-1\r\n",
+        r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25"}}"#,
+    );
+    let mut creds = Some(SequenceCreds {
+        headers: VecDeque::from([order_a.clone(), order_a.clone(), order_a, order_b]),
+    });
+    let server = Server::remote_with(&config, until, &clock, |dialect| {
+        let mut http = wire(
+            &config,
+            dialect,
+            &clock,
+            vec![
+                init.clone(),
+                response(202, "", "", ""),
+                listed(2),
+                result(3, "{}"),
+            ],
+            &sent,
+        );
+        http.credentials(Box::new(creds.take().unwrap()));
+        Ok(Box::new(http))
+    })
+    .unwrap();
+    let servers = Servers::new(clock);
+    servers
+        .running
+        .lock()
+        .unwrap()
+        .insert("remote".into(), Arc::new(Mutex::new(Some(server))));
+    assert_eq!(call(&servers, &config, Map::new()).unwrap().get(), "{}");
+    let sent = sent.lock().unwrap();
+    assert_eq!(sent.len(), 4);
+    assert_eq!(header(&sent[3].1, "Mcp-Session-Id"), Some("session-1"));
+}
+
+#[test]
+fn rotation_between_initialize_and_ack_reinitializes_without_duplicate_ack() {
+    let config = remote(Some(McpDialect::Legacy));
+    let clock = Clock::test(None);
+    let sent = Arc::default();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let until = (clock.now() + Duration::from_secs(60), &Flag::new(false));
+    let init_old = response(
+        200,
+        "application/json",
+        "Mcp-Session-Id: session-old\r\n",
+        r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25"}}"#,
+    );
+    let init_new = response(
+        200,
+        "application/json",
+        "Mcp-Session-Id: session-new\r\n",
+        r#"{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":"2025-11-25"}}"#,
+    );
+    let _server = Server::remote_with(&config, until, &clock, |dialect| {
+        let mut http = wire(
+            &config,
+            dialect,
+            &clock,
+            vec![
+                init_old.clone(),
+                init_new.clone(),
+                response(202, "", "", ""),
+            ],
+            &sent,
+        );
+        http.credentials(Box::new(SwappingCreds {
+            calls: calls.clone(),
+            swap_at: 1,
+            identities: (None, None),
+        }));
+        Ok(Box::new(http))
+    })
+    .unwrap();
+    let sent = sent.lock().unwrap();
+    let methods: Vec<_> = sent
+        .iter()
+        .map(|(m, _)| m["method"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        methods,
+        ["initialize", "initialize", "notifications/initialized"]
+    );
+    assert_eq!(
+        header(&sent[1].1, "Authorization"),
+        Some("Bearer token-new")
+    );
+    assert_eq!(header(&sent[1].1, "Mcp-Session-Id"), None);
+    assert_eq!(
+        header(&sent[2].1, "Authorization"),
+        Some("Bearer token-new")
+    );
+    assert_eq!(header(&sent[2].1, "Mcp-Session-Id"), Some("session-new"));
+}
+
+#[test]
+fn reinitialize_failure_before_tool_call_is_not_rewritten_as_after_dispatch() {
+    let config = remote(Some(McpDialect::Legacy));
+    let clock = Clock::test(None);
+    let sent = Arc::default();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let until = (clock.now() + Duration::from_secs(60), &Flag::new(false));
+    let init_old = response(
+        200,
+        "application/json",
+        "Mcp-Session-Id: session-old\r\n",
+        r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25"}}"#,
+    );
+    let unauthorized = response(
+        401,
+        "application/json",
+        "WWW-Authenticate: Bearer error=\"invalid_token\"\r\n",
+        "",
+    );
+    let server = Server::remote_with(&config, until, &clock, |dialect| {
+        let mut http = wire(
+            &config,
+            dialect,
+            &clock,
+            vec![
+                init_old.clone(),
+                response(202, "", "", ""),
+                listed(2),
+                unauthorized.clone(),
+            ],
+            &sent,
+        );
+        http.credentials(Box::new(SwappingCreds {
+            calls: calls.clone(),
+            swap_at: 3,
+            identities: (None, None),
+        }));
+        Ok(Box::new(http))
+    })
+    .unwrap();
+    let servers = Servers::new(clock);
+    servers
+        .running
+        .lock()
+        .unwrap()
+        .insert("remote".into(), Arc::new(Mutex::new(Some(server))));
+
+    // Re-initialize returned 401 before tools/call was ever dispatched.
+    assert_eq!(
+        call(&servers, &config, Map::new()).unwrap_err(),
+        Failure::Failed("sign in".into())
+    );
+    let sent = sent.lock().unwrap();
+    let methods: Vec<_> = sent
+        .iter()
+        .map(|(m, _)| m["method"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        methods,
+        [
+            "initialize",
+            "notifications/initialized",
+            "tools/list",
+            "initialize",
+        ]
+    );
 }
 
 #[test]

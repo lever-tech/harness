@@ -35,6 +35,8 @@ pub(super) struct Token {
     pub client_id: String,
     #[serde(default)]
     pub token_endpoint: Option<String>,
+    #[serde(default)]
+    pub login_id: Option<String>,
 }
 impl Token {
     pub(super) fn validate(&self) -> Result<()> {
@@ -43,7 +45,14 @@ impl Token {
             crate::auth::token(token)?;
         }
         if let Some(endpoint) = &self.token_endpoint
-            && (endpoint.len() > 4096 || lh_config::layer::mcp_oauth_url(endpoint).is_err())
+            && lh_config::layer::mcp_oauth_url(endpoint).is_err()
+        {
+            return Err(Error::new("InvalidCredential"));
+        }
+        if let Some(login_id) = &self.login_id
+            && (login_id.is_empty()
+                || login_id.len() > 128
+                || !login_id.bytes().all(|b| (33..127).contains(&b)))
         {
             return Err(Error::new("InvalidCredential"));
         }

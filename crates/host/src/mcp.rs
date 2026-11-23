@@ -200,6 +200,7 @@ pub(crate) struct Identity {
     pub binding: String,
     pub issuer: String,
     pub client_id: String,
+    pub login_id: String,
 }
 
 pub(crate) type Headers = Vec<(String, String)>;
@@ -208,12 +209,9 @@ pub(crate) type Headers = Vec<(String, String)>;
 pub(crate) trait Credentials: Send {
     fn headers(&mut self, until: Until<'_>) -> Result<Headers, Failure>;
     fn refused(&mut self, challenge: &str);
-    fn identity(&self) -> Option<Identity> {
-        None
-    }
     fn acquire(&mut self, until: Until<'_>) -> Result<(Headers, Option<Identity>), Failure> {
         let headers = self.headers(until)?;
-        Ok((headers, self.identity()))
+        Ok((headers, None))
     }
 }
 
