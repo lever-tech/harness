@@ -217,11 +217,18 @@ fn invalid_profile_fields_name_their_error() {
     }
     // Each names its field.
     for (field, fields) in [
-        ("model", json!({"model": ""})),
+        ("id", json!({"model": ""})),
+        ("id", json!({"model": "MODEL"})),
+        ("effort", claude(json!({"effort": "none"}))),
+        ("efforts", claude(json!({"efforts": ["minimal"]}))),
         ("efforts", json!({"efforts": ["low", "low"]})),
         ("efforts", json!({"effort": "low", "efforts": ["high"]})),
     ] {
-        refused(profile(fields), "InvalidConfig", field);
+        refused(
+            profile(fields),
+            "InvalidConfig",
+            &format!("field `{field}`"),
+        );
     }
 }
 
@@ -494,6 +501,47 @@ fn effort_allowlist_bounds_the_picker_and_overrides() {
     assert!(cfg.efforts().is_empty());
     let refused = cfg.set_effort(Effort::High).unwrap_err();
     assert_eq!(refused.name(), "InvalidEffort");
+}
+
+#[test]
+fn schema_docs_and_limits_agree_with_shared_constants() {
+    use crate::settings::{API_KEY_COMMAND_LIMIT, COMPACT_RESERVE_DEFAULT};
+
+    let doc = |record: &str, field: &str| {
+        crate::schema::RECORDS
+            .iter()
+            .find(|(name, _)| *name == record)
+            .and_then(|(_, fields)| fields.iter().find(|entry| entry.name == field))
+            .expect("schema field")
+            .doc
+    };
+
+    let api_key_doc = doc("Provider", "api_key_command");
+    let expected_limit = format!("at most {API_KEY_COMMAND_LIMIT} bytes");
+    assert!(api_key_doc.contains(&expected_limit), "{api_key_doc}");
+
+    let reserve_doc = doc("Profile", "compact_reserve");
+    let expected_default = format!("default {COMPACT_RESERVE_DEFAULT}");
+    assert!(reserve_doc.contains(&expected_default), "{reserve_doc}");
+
+    assert_eq!(
+        ok(json!({})).profile.compact_reserve.0,
+        COMPACT_RESERVE_DEFAULT
+    );
+    assert_eq!(
+        ok(json!({"compact_reserve": 16000}))
+            .profile
+            .compact_reserve
+            .0,
+        16000
+    );
+
+    ok(json!({"api_key_command": "x".repeat(API_KEY_COMMAND_LIMIT)}));
+    refused(
+        profile(json!({"api_key_command": "x".repeat(API_KEY_COMMAND_LIMIT + 1)})),
+        "InvalidCredentialSource",
+        "field `api_key_command`",
+    );
 }
 
 #[path = "tests/border.rs"]

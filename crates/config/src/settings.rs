@@ -29,6 +29,10 @@ pub const IDLE_TIMEOUT_S: u32 = 120;
 /// The `mcp` tool's call limit when neither the call nor the server names
 /// one, in seconds.
 pub const MCP_TIMEOUT_S: u32 = 60;
+/// Longest `api_key_command` allowed, in bytes.
+pub const API_KEY_COMMAND_LIMIT: usize = 4096;
+/// Tokens kept free at compaction when `compact_reserve` is unset.
+pub const COMPACT_RESERVE_DEFAULT: u32 = 32000;
 /// The selected profile, including its resolved model, provider and host paths.
 #[derive(Clone)]
 pub struct Profile {
@@ -45,6 +49,7 @@ pub struct Profile {
     pub cost: Option<Cost>,
     pub context_tokens: Option<Int<1, 1_000_000_000>>,
     pub compact_threshold: Option<Int<1, 1_000_000_000>>,
+    pub compact_reserve: Int<1, 1_000_000_000>,
     pub compaction: lh_core::compaction::Policy,
     pub media: Vec<Kind>,
     pub mcp: Vec<McpEntry>,
@@ -119,10 +124,10 @@ impl Profile {
         }
         let offered = |effort: &Effort| self.wire.efforts().contains(effort);
         if !self.effort.iter().all(offered) {
-            return Err(Error::new("InvalidConfig").field("reasoning_effort"));
+            return Err(Error::new("InvalidConfig").field("effort"));
         }
         if !self.efforts.iter().flatten().all(offered) {
-            return Err(Error::new("InvalidConfig").field("reasoning_efforts"));
+            return Err(Error::new("InvalidConfig").field("efforts"));
         }
 
         Ok(())
@@ -133,14 +138,14 @@ impl Profile {
         let efforts = self.efforts.as_deref();
         let invalid = |field| Err(Error::new("InvalidConfig").field(field));
         if !text::valid(&self.id, 256) {
-            return invalid("model");
+            return invalid("id");
         }
         // The default config's ChatGPT profile ships without a model: one
         // the provider would refuse is refused here, before any request.
         if self.id == "MODEL" {
             let fix = "set model to the provider's model id".into();
             return Err(Error::new("InvalidConfig")
-                .field("model")
+                .field("id")
                 .with(Fact::Detail("fix", fix)));
         }
         // A reply as long as the window leaves no room for the prompt.
@@ -150,7 +155,7 @@ impl Profile {
             return invalid("max_tokens");
         }
         if !efforts.is_none_or(|efforts| valid_efforts(efforts, self.effort)) {
-            return invalid("reasoning_efforts");
+            return invalid("efforts");
         }
         if !self.cost.is_none_or(|cost| cost.valid()) {
             return invalid("cost");
@@ -165,7 +170,7 @@ impl Profile {
             return Err(Error::new("InvalidTransport").field("endpoint"));
         }
         let command = self.api_key_command.as_deref();
-        if !command.is_none_or(|command| text::valid(command, 4096)) {
+        if !command.is_none_or(|command| text::valid(command, API_KEY_COMMAND_LIMIT)) {
             return Err(Error::new("InvalidCredentialSource").field("api_key_command"));
         }
         Ok(())

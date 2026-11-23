@@ -39,7 +39,7 @@ pub fn show(cfg: &Config, tree: &Tree, home: impl Fn(&Path) -> String) -> Result
         "mcp": [], "agents": profile.agents,
         "policy": serde_json::from_str::<Value>(&profile.policy.json()).expect("policy JSON"),
         "mounts": mounts(false), "private_mounts": mounts(true),
-        "compact_threshold": profile.compact_threshold, "compact_reserve": p.typed::<u32>("compact_reserve")?.unwrap_or(32000),
+        "compact_threshold": profile.compact_threshold, "compact_reserve": profile.compact_reserve,
         "compaction": profile.compaction, "hidden": profile.hidden,
         "max_running_agents":profile.max_running_agents,
         "retry_budget_s":profile.retry_budget_s,
