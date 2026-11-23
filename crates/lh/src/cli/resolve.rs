@@ -2,16 +2,19 @@
 //! settled with the owner before any terminal modes change.
 use super::Invocation;
 use lh_core::{
-    argv::SHELL_NAME,
     error::{Error, Fact, Result},
     model::Effort,
 };
 use lh_daemon::client::{self, Connection};
+use lh_host::clock::Clock;
 use lh_session::{
     protocol::{Down, Event, Launch, Up},
     roster::{self, Brief},
 };
-use std::time::Duration;
+use std::{
+    sync::mpsc::{Receiver, RecvTimeoutError},
+    time::Duration,
+};
 
 /// The tag of the request for a new session.
 const CREATE: u64 = 0;
@@ -28,23 +31,47 @@ pub(super) fn here() -> Result<String> {
         .map_err(|_| Error::new("InvalidDirectory"))
 }
 
-/// Sends `up` and waits for the first message `take` claims, up to `limit`
-/// when given. `seen` gets every message before `take` inspects it.
+/// Sends `up` and waits for the first message `take` claims, within a total
+/// `limit` when given. `seen` gets every message before `take` inspects it.
 pub(super) fn ask<T>(
     connection: &mut Connection,
     up: &Up,
     limit: Option<Duration>,
-    mut seen: impl FnMut(&Down) -> Result<()>,
-    mut take: impl FnMut(Down) -> Option<Result<T>>,
+    seen: impl FnMut(&Down) -> Result<()>,
+    take: impl FnMut(Down) -> Option<Result<T>>,
 ) -> Result<T> {
     connection.send(up)?;
 
+    let clock = Clock::from_env();
+    wait_for(&connection.events, &clock, limit, seen, take)
+}
+
+/// Receives from `events` until `take` claims a message, bounded by a single
+/// total `limit` deadline when given so unrelated messages never reset the wait.
+fn wait_for<T>(
+    events: &Receiver<Down>,
+    clock: &Clock,
+    limit: Option<Duration>,
+    mut seen: impl FnMut(&Down) -> Result<()>,
+    mut take: impl FnMut(Down) -> Option<Result<T>>,
+) -> Result<T> {
+    let deadline = limit.map(|limit| clock.now() + limit);
+
     loop {
-        let down = match limit {
-            Some(limit) => connection.events.recv_timeout(limit).ok(),
-            None => connection.events.recv().ok(),
+        let down = match deadline {
+            Some(deadline) => {
+                let left = deadline.saturating_duration_since(clock.now());
+                if left.is_zero() {
+                    return Err(Error::new("Timeout"));
+                }
+                match events.recv_timeout(left) {
+                    Ok(down) => down,
+                    Err(RecvTimeoutError::Timeout) => return Err(Error::new("Timeout")),
+                    Err(RecvTimeoutError::Disconnected) => return Err(Error::new("DaemonClosed")),
+                }
+            }
+            None => events.recv().map_err(|_| Error::new("DaemonClosed"))?,
         };
-        let down = down.ok_or_else(|| Error::new("DaemonClosed"))?;
         seen(&down)?;
 
         if let Some(answer) = take(down) {
@@ -126,68 +153,52 @@ impl Wanted {
             self.shells.clear();
         }
 
-        let mut shells = self.shells.into_iter().map(|(name, target)| Launch {
-            name: name.unwrap_or_else(|| SHELL_NAME.to_owned()),
+        if self.shells.len() > 1 {
+            return Err(super::invalid(
+                "at most one --shell may be given for an existing session",
+                None,
+            ));
+        }
+
+        let shell = self.shells.into_iter().next().map(|(name, target)| Launch {
+            // An empty name resolves on the owner to the profile's first shell.
+            name: name.unwrap_or_default(),
             words: vec![target],
         });
-        let first_shell = shells.next();
 
-        if self.name.is_some()
-            || self.effort.is_some()
-            || self.profile.is_some()
-            || first_shell.is_some()
+        if self.name.is_none() && self.effort.is_none() && self.profile.is_none() && shell.is_none()
         {
-            let up = Up::Set {
-                session: session.into(),
-                key: SETTLE,
-                name: self.name,
-                effort: self.effort,
-                profile: self.profile,
-                shell: first_shell,
-                switch: None,
-            };
-            apply(connection, session, &up, &mut *seen)?;
+            return Ok(());
         }
 
-        for shell in shells {
-            let up = Up::Set {
-                session: session.into(),
-                key: SETTLE,
-                name: None,
-                effort: None,
-                profile: None,
-                shell: Some(shell),
-                switch: None,
-            };
-            apply(connection, session, &up, &mut *seen)?;
-        }
-
-        Ok(())
-    }
-}
-
-/// Sends one `Up::Set` keyed with `SETTLE` and waits for the owner's verdict.
-fn apply(
-    connection: &mut Connection,
-    session: &str,
-    up: &Up,
-    seen: &mut dyn FnMut(&Down) -> Result<()>,
-) -> Result<()> {
-    ask(connection, up, Some(client::WAIT), seen, |down| {
-        let Down::Event { session: of, event } = down else {
-            return None;
+        let up = Up::Set {
+            session: session.into(),
+            key: SETTLE,
+            name: self.name,
+            effort: self.effort,
+            profile: self.profile,
+            shell,
+            switch: None,
         };
 
-        match event {
-            Event::Taken { key: SETTLE, .. } if of == session => Some(Ok(())),
+        ask(connection, &up, Some(client::WAIT), seen, |down| {
+            let Down::Event { session: of, event } = down else {
+                return None;
+            };
 
-            Event::Refused {
-                key: SETTLE, error, ..
-            } if of == session => Some(Err(Error::new("SessionNotSet").with(Fact::Told(error)))),
+            match event {
+                Event::Taken { key: SETTLE, .. } if of == session => Some(Ok(())),
 
-            _ => None,
-        }
-    })
+                Event::Refused {
+                    key: SETTLE, error, ..
+                } if of == session => {
+                    Some(Err(Error::new("SessionNotSet").with(Fact::Told(error))))
+                }
+
+                _ => None,
+            }
+        })
+    }
 }
 
 /// Takes the initial inventory of a fresh watch.
@@ -197,7 +208,8 @@ pub(super) fn watch(connection: &mut Connection) -> Result<Vec<Brief>> {
     match connection.events.recv_timeout(client::WAIT) {
         Ok(Down::Briefs { briefs }) => Ok(briefs),
         Ok(_) => Err(Error::new("DaemonProtocol")),
-        Err(_) => Err(Error::new("DaemonClosed")),
+        Err(RecvTimeoutError::Timeout) => Err(Error::new("Timeout")),
+        Err(RecvTimeoutError::Disconnected) => Err(Error::new("DaemonClosed")),
     }
 }
 
@@ -239,5 +251,40 @@ pub(super) fn brief(connection: &mut Connection, text: &str) -> Result<Brief> {
 
             Err(Error::new("SessionAmbiguous").with(Fact::Detail("sessions", ids.join(", "))))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn wait_for_bounds_total_time_and_distinguishes_timeout_from_disconnect() {
+        // Disconnected channel yields DaemonClosed.
+        let (tx, rx) = mpsc::channel::<Down>();
+        drop(tx);
+        let clock = Clock::from_env();
+        let err = wait_for(
+            &rx,
+            &clock,
+            Some(Duration::from_secs(1)),
+            |_| Ok(()),
+            |_| None::<Result<()>>,
+        )
+        .unwrap_err();
+        assert_eq!(err.name(), "DaemonClosed");
+
+        // Zero/expired deadline yields Timeout immediately without waiting.
+        let (_tx, rx) = mpsc::channel::<Down>();
+        let err = wait_for(
+            &rx,
+            &clock,
+            Some(Duration::ZERO),
+            |_| Ok(()),
+            |_| None::<Result<()>>,
+        )
+        .unwrap_err();
+        assert_eq!(err.name(), "Timeout");
     }
 }

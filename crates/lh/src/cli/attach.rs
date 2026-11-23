@@ -87,6 +87,12 @@ pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u
 
         return Err(super::invalid(made, None));
     }
+    if invocation.has("session") && invocation.all("shell").len() > 1 {
+        return Err(super::invalid(
+            "at most one --shell may be given for an existing session",
+            None,
+        ));
+    }
     // What cannot be read is said first, wherever it was typed.
     let wanted = Wanted::read(invocation)?;
     let prompt = super::prompt(invocation)?;
@@ -115,7 +121,7 @@ pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u
 pub(super) fn next(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     let looks = looks(invocation)?;
     let mut connection = connect(invocation)?;
-    let briefs = super::resolve::watch(&mut connection)?;
+    let briefs = resolve::watch(&mut connection)?;
     let chosen = lh_session::roster::list(&briefs, None)
         .into_iter()
         .find(|(_, brief)| brief.attention() < lh_session::roster::Attention::Running);

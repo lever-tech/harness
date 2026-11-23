@@ -254,9 +254,9 @@ fn effort(invocation: &Invocation<'_>) -> Result<Option<Effort>> {
         None => Err(invalid(&format!("--effort {text}"), Some(invocation.spec))),
     }
 }
-/// Where each of a new session's shells runs, as `--shell [NAME=]VALUE` gave
-/// it: `VALUE` is the target of the shell `NAME`, or of the profile's first
-/// shell when it names none. The owner refuses a name its profile has not.
+/// Where a session's shells run, as `--shell [NAME=]VALUE` gave them:
+/// `VALUE` is the target of the shell `NAME`, or of the profile's first shell
+/// when it names none. The owner refuses a name its profile has not.
 fn shells(invocation: &Invocation<'_>) -> Result<Vec<(Option<String>, String)>> {
     let mut shells = Vec::new();
     for raw in invocation.all("shell") {

@@ -54,9 +54,13 @@ pub(super) fn restore(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Resu
 pub(super) fn fork(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     let wanted = Wanted::read(invocation)?;
     let mut connection = connect(invocation)?;
-    let made = change_on(&mut connection, Change::Fork, invocation.values[0])?.unwrap_or_default();
+    let made = change_on(&mut connection, Change::Fork, invocation.values[0])?
+        .ok_or_else(|| Error::new("DaemonProtocol"))?;
 
-    wanted.settle(&mut connection, &made, false, &mut |_| Ok(()))?;
+    if let Err(error) = wanted.settle(&mut connection, &made, false, &mut |_| Ok(())) {
+        let _ = change_on(&mut connection, Change::Delete, &made);
+        return Err(error);
+    }
 
     writeln!(out, "{made}")?;
     Ok(0)
@@ -136,15 +140,22 @@ fn change_on(connection: &mut Connection, how: Change, text: &str) -> Result<Opt
         &up,
         how.wait(),
         |_| Ok(()),
-        |down| match down {
-            Down::Done { tag: ASKED } => Some(Ok(None)),
+        |down| match (how, down) {
+            (
+                Change::Fork,
+                Down::Created {
+                    tag: ASKED,
+                    session,
+                },
+            ) => Some(Ok(Some(session))),
 
-            Down::Created {
-                tag: ASKED,
-                session,
-            } => Some(Ok(Some(session))),
+            (Change::Fork, Down::Done { tag: ASKED }) | (_, Down::Created { tag: ASKED, .. }) => {
+                Some(Err(Error::new("DaemonProtocol")))
+            }
 
-            Down::Failed { tag: ASKED, error } => {
+            (_, Down::Done { tag: ASKED }) => Some(Ok(None)),
+
+            (_, Down::Failed { tag: ASKED, error }) => {
                 Some(Err(Error::new(how.refused()).with(Fact::Told(error))))
             }
 

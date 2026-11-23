@@ -245,6 +245,23 @@ fn what_a_session_is_made_with_is_refused_for_one_that_is_made() {
         assert!(error.report(false).contains("--auto "), "{line}");
     }
 
+    for line in [
+        "--session a --shell /a --shell /b",
+        "attach --session a --shell /a --shell /b",
+        "run --session a --prompt x --shell /a --shell /b",
+    ] {
+        let args = args(line);
+        let invocation = parse(&args).unwrap();
+        let error = (invocation.spec.3)(&invocation, &mut Vec::new())
+            .err()
+            .unwrap();
+
+        assert!(
+            error.report(false).contains("at most one --shell"),
+            "{line}"
+        );
+    }
+
     let words = args("run --session parent/child --prompt x --archive");
     let invocation = parse(&words).unwrap();
     let error = (invocation.spec.3)(&invocation, &mut Vec::new())
@@ -362,4 +379,15 @@ fn prose_wraps_at_spaces_and_keeps_long_words_whole() {
     assert_eq!(wrap("one two three", 7), ["one two", "three"]);
     assert_eq!(wrap("ab abcdefgh", 4), ["ab", "abcdefgh"]);
     assert_eq!(wrap("", 40), [""]);
+}
+
+#[test]
+fn positionals_handles_repeated_flags_and_union_metavars() {
+    assert_eq!(positionals("[--flag]... POS"), vec![("POS", true)]);
+    assert_eq!(positionals("[--json] [SERVER]"), vec![("SERVER", false)]);
+    assert_eq!(
+        positionals("[--config FILE] ID|new [A|B]"),
+        vec![("ID|new", true), ("A|B", false)]
+    );
+    assert_eq!(positionals("--session ID|new POS"), vec![("POS", true)]);
 }

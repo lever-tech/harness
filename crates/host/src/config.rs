@@ -83,16 +83,11 @@ impl Config {
         settings::authentication(&tree(&path)?, confined)
     }
 
-    pub fn names(path: &Path) -> Result<Vec<String>> {
-        let path = absolute(path)?;
-        settings::Config::names(&tree(&path)?)
-    }
-
     /// Every listed profile from `path`, parsing the configuration tree once.
     pub fn load_listed(path: &Path) -> Result<Vec<Self>> {
         let path = absolute(path)?;
         let tree = tree(&path)?;
-        let names = settings::Config::names(&tree)?;
+        let names = settings::Config::names(&tree).map_err(|error| root_place(error, &path))?;
         names
             .iter()
             .map(|name| Self::parse(&path, Some(name), &tree))

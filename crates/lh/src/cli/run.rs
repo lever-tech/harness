@@ -66,6 +66,12 @@ pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8
         // It is what a session is made with, and this one is made.
         return Err(invalid("--auto needs --session new", None));
     }
+    if named != "new" && invocation.all("shell").len() > 1 {
+        return Err(invalid(
+            "at most one --shell may be given for an existing session",
+            None,
+        ));
+    }
     if invocation.has("archive") && named.contains('/') {
         return Err(invalid("--archive needs a root session", None));
     }
