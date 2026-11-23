@@ -218,7 +218,7 @@ fn an_ended_pipe_is_neither_moved_nor_waited_on() {
             Output::new(64, 64),
             "FileLimit",
         )),
-        exit: None,
+        exit: ExitWatch::Disarmed,
         clock: &clock,
     };
     let ended = capture.file.as_mut().unwrap();
@@ -499,14 +499,14 @@ fn a_spawning_siblings_descriptor_copy_does_not_escape_or_lose_output() {
             Capture {
                 text: Stream::new(closed, &mut unused, Output::new(64, 64), "OutputLimit"),
                 file: Some(stream),
-                exit: None,
+                exit: ExitWatch::Disarmed,
                 clock: &clock,
             }
         } else {
             Capture {
                 text: stream,
                 file: None,
-                exit: None,
+                exit: ExitWatch::Disarmed,
                 clock: &clock,
             }
         };
@@ -578,4 +578,288 @@ fn a_pair_made_beside_spawns_is_in_no_child() {
 
         assert!(!leaked, "a child holds the other end of a pair");
     });
+}
+
+#[test]
+fn fast_exit_child_esrch_and_live_exit_wake_without_waiting_for_deadline() {
+    let clock = Clock::default();
+    let flag = Flag::new(false);
+
+    // 1. Fast-exit race: child exits into a zombie before `ExitWatch::new` runs.
+    // On macOS, `kevent(EVFILT_PROC | NOTE_EXIT)` returns `ESRCH`, which must
+    // be treated as immediate child-exited ready (never sleeping until deadline).
+    let mut fast = Command::new("/bin/sh");
+    fast.args(["-c", "true"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0);
+    let fast_child = OwnedChild(Some(spawn(&mut fast).unwrap()));
+    let fast_pid = fast_child.pid();
+    assert!(
+        lh_testkit::until(|| exited(fast_pid).unwrap()),
+        "fast child did not exit"
+    );
+    let watch = ExitWatch::new(fast_pid);
+    #[cfg(target_os = "macos")]
+    assert!(
+        matches!(watch, ExitWatch::Exited),
+        "already-exited child must hit ESRCH -> ExitWatch::Exited on macOS"
+    );
+
+    let (open, _writer) = pair().unwrap();
+    open.set_nonblocking(true).unwrap();
+    let mut sink = Vec::new();
+    let mut capture = Capture {
+        text: Stream::new(open, &mut sink, Output::new(64, 64), "OutputLimit"),
+        file: None,
+        exit: watch,
+        clock: &clock,
+    };
+    let started = clock.now();
+    let end = capture.watch(fast_pid, started + Duration::from_secs(60), &flag);
+    assert_eq!(end, EXITED);
+    assert!(
+        clock.since(started) < Duration::from_secs(5),
+        "ESRCH fast-exit slept instead of returning immediately"
+    );
+    drop(fast_child);
+
+    // 2. Live child: `ExitWatch::Fd` attaches while running and wakes `watch`
+    // immediately when the child exits, even while stdout stays open and the
+    // deadline is 60s away.
+    let (stdin_read, stdin_write) = pair().unwrap();
+    let mut live = Command::new("/bin/sh");
+    live.args(["-c", "read _"])
+        .stdin(Stdio::from(OwnedFd::from(stdin_read)))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0);
+    let live_child = OwnedChild(Some(spawn(&mut live).unwrap()));
+    let live_pid = live_child.pid();
+    let watch = ExitWatch::new(live_pid);
+    assert!(
+        matches!(watch, ExitWatch::Fd(_)),
+        "live child should attach an OS exit fd"
+    );
+
+    let (open, _writer) = pair().unwrap();
+    open.set_nonblocking(true).unwrap();
+    let mut sink = Vec::new();
+    let mut capture = Capture {
+        text: Stream::new(open, &mut sink, Output::new(64, 64), "OutputLimit"),
+        file: None,
+        exit: watch,
+        clock: &clock,
+    };
+    let started = clock.now();
+    let end = thread::scope(|scope| {
+        let (entered, ready) = std::sync::mpsc::sync_channel(1);
+        let releaser = scope.spawn(move || {
+            ready.recv_timeout(lh_testkit::HANG).unwrap();
+            drop(stdin_write);
+        });
+        entered.send(()).unwrap();
+        let end = capture.watch(live_pid, started + Duration::from_secs(60), &flag);
+        releaser.join().unwrap();
+        end
+    });
+    assert_eq!(end, EXITED);
+    assert!(
+        clock.since(started) < Duration::from_secs(5),
+        "live child exit did not wake Capture::watch immediately"
+    );
+    drop(live_child);
+}
+
+#[test]
+fn capture_poll_uses_deadline_on_real_clock_short_slice_on_test_clock_and_wakes_on_cancel() {
+    use std::sync::atomic::Ordering;
+
+    let (open, _writer) = pair().unwrap();
+    open.set_nonblocking(true).unwrap();
+    let mut sink = Vec::new();
+
+    // Real clock: computes exact remaining timeout until deadline (not 50ms).
+    let real_clock = Clock::default();
+    let capture = Capture {
+        text: Stream::new(open.try_clone().unwrap(), &mut sink, Output::new(64, 64), "OutputLimit"),
+        file: None,
+        exit: ExitWatch::Disarmed,
+        clock: &real_clock,
+    };
+    let now = real_clock.now();
+    let timeout = capture.poll_timeout_ms(now + Duration::from_secs(10)).unwrap();
+    assert!(
+        (9_000..=10_000).contains(&timeout),
+        "expected ~10_000ms timeout under real clock, got {timeout}ms"
+    );
+    assert_eq!(capture.poll_timeout_ms(now), None);
+
+    // Unavailable exit watch: falls back to `TICK`-bounded slices.
+    let mut sink = Vec::new();
+    let unavailable = Capture {
+        text: Stream::new(open.try_clone().unwrap(), &mut sink, Output::new(64, 64), "OutputLimit"),
+        file: None,
+        exit: ExitWatch::Unavailable,
+        clock: &real_clock,
+    };
+    assert_eq!(
+        unavailable.poll_timeout_ms(real_clock.now() + Duration::from_secs(10)),
+        Some(TICK.as_millis() as libc::c_int)
+    );
+
+    // Synthetic test clock: keeps a short `TICK` slice so manual advances never hang.
+    let test_clock = Clock::test(None);
+    let mut sink = Vec::new();
+    let test_capture = Capture {
+        text: Stream::new(open.try_clone().unwrap(), &mut sink, Output::new(64, 64), "OutputLimit"),
+        file: None,
+        exit: ExitWatch::Disarmed,
+        clock: &test_clock,
+    };
+    assert_eq!(
+        test_capture.poll_timeout_ms(test_clock.now() + Duration::from_secs(60)),
+        Some(TICK.as_millis() as libc::c_int)
+    );
+
+    // Instant cancellation wakeup under real clock with a 60s deadline.
+    let flag = Flag::new(false);
+    let wake = flag.wake_fd().unwrap();
+    let (entered, ready) = std::sync::mpsc::sync_channel(1);
+    let (finished, done) = std::sync::mpsc::sync_channel(1);
+    thread::scope(|scope| {
+        let clock = &real_clock;
+        scope.spawn(move || {
+            let mut sink = Vec::new();
+            let mut cancel_capture = Capture {
+                text: Stream::new(open, &mut sink, Output::new(64, 64), "OutputLimit"),
+                file: None,
+                exit: ExitWatch::Disarmed,
+                clock,
+            };
+            let deadline = clock.now() + Duration::from_secs(60);
+            entered.send(()).unwrap();
+            let moved = cancel_capture.poll(deadline, Some(wake)).unwrap();
+            assert!(!moved);
+            finished.send(()).unwrap();
+        });
+        ready.recv_timeout(lh_testkit::HANG).unwrap();
+        let cancelled_at = real_clock.now();
+        flag.store(true, Ordering::Release);
+        done.recv_timeout(lh_testkit::HANG).unwrap();
+        assert!(
+            real_clock.since(cancelled_at) < Duration::from_secs(1),
+            "cancellation did not wake Capture::poll immediately"
+        );
+    });
+}
+
+#[test]
+fn poll_timeout_edges_pre_cancelled_watch_and_exiting_state_stay_bounded() {
+    let (open, _writer) = pair().unwrap();
+    open.set_nonblocking(true).unwrap();
+
+    // Sub-millisecond remaining rounds up to 1ms instead of spinning at 0ms.
+    let test_clock = Clock::test(None);
+    let mut sink = Vec::new();
+    let test_capture = Capture {
+        text: Stream::new(
+            open.try_clone().unwrap(),
+            &mut sink,
+            Output::new(64, 64),
+            "OutputLimit",
+        ),
+        file: None,
+        exit: ExitWatch::Disarmed,
+        clock: &test_clock,
+    };
+    assert_eq!(
+        test_capture.poll_timeout_ms(test_clock.now() + Duration::from_nanos(1)),
+        Some(1)
+    );
+
+    // Very distant deadlines clamp to `i32::MAX` instead of overflowing or wrapping negative.
+    let real_clock = Clock::default();
+    let mut sink = Vec::new();
+    let real_capture = Capture {
+        text: Stream::new(
+            open.try_clone().unwrap(),
+            &mut sink,
+            Output::new(64, 64),
+            "OutputLimit",
+        ),
+        file: None,
+        exit: ExitWatch::Disarmed,
+        clock: &real_clock,
+    };
+    assert_eq!(
+        real_capture.poll_timeout_ms(real_clock.now() + Duration::from_secs(i32::MAX as u64)),
+        Some(libc::c_int::MAX)
+    );
+
+    // Pre-cancelled flag returns `Cancelled` from `watch` immediately and wakes `poll`.
+    let cancelled = Flag::new(true);
+    let mut sink = Vec::new();
+    let mut pre_capture = Capture {
+        text: Stream::new(
+            open.try_clone().unwrap(),
+            &mut sink,
+            Output::new(64, 64),
+            "OutputLimit",
+        ),
+        file: None,
+        exit: ExitWatch::Disarmed,
+        clock: &real_clock,
+    };
+    let started = real_clock.now();
+    assert_eq!(
+        pre_capture.watch(0, started + Duration::from_secs(60), &cancelled),
+        (Status::Cancelled, None)
+    );
+    assert!(real_clock.since(started) < Duration::from_secs(1));
+    let wake = cancelled.wake_fd().unwrap();
+    let started = real_clock.now();
+    assert!(!pre_capture.poll(started + Duration::from_secs(60), Some(wake)).unwrap());
+    assert!(real_clock.since(started) < Duration::from_secs(1));
+
+    // Consuming `ExitWatch::Exited` or a fired `ExitWatch::Fd` before `exited(pid)`
+    // confirms zombie state must fall back to `ExitWatch::Unavailable` (`TICK` slice),
+    // never `Disarmed` (which would sleep until the full command deadline).
+    let mut sink = Vec::new();
+    let mut esrch_capture = Capture {
+        text: Stream::new(
+            open.try_clone().unwrap(),
+            &mut sink,
+            Output::new(64, 64),
+            "OutputLimit",
+        ),
+        file: None,
+        exit: ExitWatch::Exited,
+        clock: &real_clock,
+    };
+    let started = real_clock.now();
+    assert!(!esrch_capture.poll(started + Duration::from_secs(60), None).unwrap());
+    assert!(matches!(esrch_capture.exit, ExitWatch::Unavailable));
+    assert_eq!(
+        esrch_capture.poll_timeout_ms(real_clock.now() + Duration::from_secs(60)),
+        Some(TICK.as_millis() as libc::c_int)
+    );
+
+    let (ready_exit, closed_peer) = pair().unwrap();
+    drop(closed_peer);
+    let mut sink = Vec::new();
+    let mut fired_capture = Capture {
+        text: Stream::new(open, &mut sink, Output::new(64, 64), "OutputLimit"),
+        file: None,
+        exit: ExitWatch::Fd(OwnedFd::from(ready_exit)),
+        clock: &real_clock,
+    };
+    let started = real_clock.now();
+    assert!(!fired_capture.poll(started + Duration::from_secs(60), None).unwrap());
+    assert!(matches!(fired_capture.exit, ExitWatch::Unavailable));
+    assert_eq!(
+        fired_capture.poll_timeout_ms(real_clock.now() + Duration::from_secs(60)),
+        Some(TICK.as_millis() as libc::c_int)
+    );
 }
