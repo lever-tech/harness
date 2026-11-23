@@ -72,11 +72,6 @@ impl Coordinator {
         event: Event,
         wire_bytes: usize,
     ) -> Vec<(String, String)> {
-        if let Event::Refused { client, key, error } = &event
-            && self.client.as_deref() == Some(client.as_str())
-        {
-            self.refused_prompt(&session, *key, error);
-        }
         if self.selected.as_deref() != Some(session.as_str()) {
             return Vec::new();
         }
@@ -85,7 +80,12 @@ impl Coordinator {
             return Vec::new();
         }
         match &event {
-            Event::Head { next, glance, .. } => self.begin_head(*next, glance),
+            Event::Head {
+                next,
+                glance,
+                catchup,
+                ..
+            } => self.begin_head(&session, *next, glance, catchup, wire_bytes),
             Event::Record { seq, record } => {
                 if *seq != self.mirror.history().next() {
                     self.mirror.lose();
@@ -119,8 +119,30 @@ impl Coordinator {
 
     /// The subscription of the session shown begins: nothing was missed from
     /// here on, and a prompt still in the air is where the queue says.
-    fn begin_head(&mut self, next: Seq, glance: &Glance) {
-        if self.mirror.history().next() != next {
+    fn begin_head(
+        &mut self,
+        session: &str,
+        next: Seq,
+        glance: &Glance,
+        catchup: &[Arc<Record>],
+        wire_bytes: usize,
+    ) {
+        let joins = self
+            .mirror
+            .history()
+            .next()
+            .checked_add(catchup.len() as Seq)
+            == Some(next);
+        if joins {
+            if !catchup.is_empty() {
+                self.window_bytes.add(next - 1, wire_bytes);
+                for record in catchup {
+                    if let Record::Input(input) = &**record {
+                        self.took(input, session);
+                    }
+                }
+            }
+        } else {
             self.window_bytes = WindowBytes::default();
             self.visible_end = None;
         }
@@ -176,8 +198,9 @@ impl Coordinator {
             return;
         }
         let first = self.mirror.history().first();
-        if reading.from != from
-            || records.len() != reading.limit
+        if reading.before != first
+            || records.is_empty()
+            || records.len() > reading.limit
             || from.checked_add(records.len() as Seq) != Some(first)
         {
             self.capped = true;
@@ -212,8 +235,12 @@ impl Coordinator {
         };
         if !self.head {
             if !self.subscribing {
+                let after = match self.mirror.want(false) {
+                    Some(Want::Subscribe { after }) => after,
+                    _ => None,
+                };
                 self.subscribing = true;
-                self.send(Up::Subscribe { session });
+                self.send(Up::Subscribe { session, after });
             }
             return;
         }
@@ -231,21 +258,22 @@ impl Coordinator {
         }
 
         match self.mirror.want(more || reconcile) {
-            Some(Want::Subscribe) => {
+            Some(Want::Subscribe { after }) => {
                 if !self.subscribing {
                     self.subscribing = true;
-                    self.send(Up::Subscribe { session });
+                    self.send(Up::Subscribe { session, after });
                 }
             }
-            Some(Want::Read { from, limit }) => self.read(session, from, limit, more),
+            Some(Want::Read { before, limit }) => self.read(session, before, limit, more),
             None => {}
         }
     }
 
-    fn read(&mut self, session: String, from: Seq, limit: usize, more: bool) {
-        let held = self.held();
+    fn read(&mut self, session: String, before: Seq, limit: usize, more: bool) {
+        let room = RECORDS_MOST.saturating_sub(self.held());
+        let limit = limit.min(room);
 
-        if self.pages >= PAGES_MOST || held.saturating_add(limit) > RECORDS_MOST {
+        if self.pages >= PAGES_MOST || limit == 0 {
             self.capped = true;
             if more {
                 self.notice = Some("earlier records are more than this window holds".into());
@@ -259,13 +287,13 @@ impl Coordinator {
         self.reading = Some(Reading {
             tag,
             session: session.clone(),
-            from,
+            before,
             limit,
         });
         self.send(Up::Read {
             tag,
             session,
-            from,
+            before,
             limit,
         });
     }

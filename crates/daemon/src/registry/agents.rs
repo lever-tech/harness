@@ -281,7 +281,11 @@ impl<H: Host> Registry<H> {
             reply: Some(reply),
         };
         let taken = Sink::new(move |taken: Taken| {
-            heard.say(taken.map(|()| Answer::Plain(on_it.clone())));
+            heard.say(
+                taken
+                    .map(|()| Answer::Plain(on_it.clone()))
+                    .map_err(|error| error.display_detail().to_owned()),
+            );
             false
         });
 

@@ -368,7 +368,7 @@ mod mirror {
     use lh_core::status::{Phase, Status};
     use lh_session::{
         machine::{Delta, Live},
-        protocol::{Event, Glance, Mirror, Question, Want},
+        protocol::{Event, Glance, Mirror, Question, Runtime, Want},
     };
 
     fn head(next: u64) -> Event {
@@ -376,6 +376,8 @@ mod mirror {
             next,
             glance: Box::new(Glance::default()),
             status: None,
+            runtime: Runtime::default(),
+            catchup: Vec::new(),
         }
     }
 
@@ -383,8 +385,9 @@ mod mirror {
     fn read(mirror: &mut Mirror, records: &[Arc<Record>], more: bool) -> Vec<(u64, usize)> {
         let mut reads = Vec::new();
 
-        while let Some(Want::Read { from, limit }) = mirror.want(more) {
-            let page = records[from as usize..from as usize + limit].to_vec();
+        while let Some(Want::Read { before, limit }) = mirror.want(more) {
+            let from = before.saturating_sub(limit as u64);
+            let page = records[from as usize..before as usize].to_vec();
             mirror.page(from, page);
             reads.push((from, limit));
 
@@ -400,7 +403,7 @@ mod mirror {
         let records = two_turns();
         let mut mirror = Mirror::new(4);
 
-        assert_eq!(mirror.want(false), Some(Want::Subscribe));
+        assert!(matches!(mirror.want(false), Some(Want::Subscribe { .. })));
         mirror.apply(head(20));
 
         // Records 16..20 hold no turn's start; 12..16 hold the second's.
@@ -436,7 +439,7 @@ mod mirror {
         };
         mirror.apply(record(15));
         mirror.apply(record(17));
-        assert_eq!(mirror.want(false), Some(Want::Subscribe));
+        assert!(matches!(mirror.want(false), Some(Want::Subscribe { .. })));
 
         // Nothing is taken until the owner says where it is.
         mirror.apply(record(18));
@@ -505,6 +508,8 @@ mod mirror {
             next: 20,
             glance: Box::new(glance.clone()),
             status: Some(status.clone()),
+            runtime: Runtime::default(),
+            catchup: Vec::new(),
         });
         read(&mut mirror, &records, false);
         assert_eq!(mirror.history().first(), 12, "a window, not the whole log");
@@ -573,7 +578,13 @@ mod mirror {
             (20, 20)
         );
         assert!(mirror.history().nodes().is_empty());
-        assert_eq!(mirror.want(false), Some(Want::Read { from: 16, limit: 4 }));
+        assert_eq!(
+            mirror.want(false),
+            Some(Want::Read {
+                before: 20,
+                limit: 4
+            })
+        );
 
         // The log itself went nowhere: what went reads back.
         assert_eq!(read(&mut mirror, &records, false), [(16, 4), (12, 4)]);
@@ -592,7 +603,7 @@ mod mirror {
         // A loss is not a trim, and a trim is not a connection.
         mirror.lose();
         mirror.trim_before(15);
-        assert_eq!(mirror.want(false), Some(Want::Subscribe));
+        assert!(matches!(mirror.want(false), Some(Want::Subscribe { .. })));
 
         // The window still shows a whole turn, so nothing below what is
         // kept is read again, though the loss reached further back.

@@ -326,7 +326,7 @@ impl App {
             Action::Later => self.view.deferred = self.view.question().map(str::to_owned),
 
             Action::Continue => {
-                self.keyed(|session, key| Up::Continue { session, key }, intents);
+                self.tagged(|session, tag| Up::Continue { tag, session }, intents);
             }
 
             Action::Warm => self.warm(intents),
@@ -377,8 +377,10 @@ impl App {
 
         self.wrote(&text);
 
+        self.tag += 1;
         self.key += 1;
         let sent = Sent {
+            tag: self.tag,
             key: self.key,
             text,
             load,

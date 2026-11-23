@@ -1,6 +1,6 @@
 //! Configured session actors, started by the registry and joined after it closes.
 use crate::{
-    actor::{Actor, Handle, Standing},
+    actor::{Actor, Handle},
     log::{self, Log},
     open,
     registry::{Host as RegistryHost, Start},
@@ -111,15 +111,15 @@ impl RegistryHost for Host {
         };
         let existing = existing
             .map(|(log, records)| -> Result<_> {
-                let replayed = Standing::replay(&records)?;
+                let state = State::replay(&records)?;
                 let born = records
                     .into_iter()
                     .next()
                     .ok_or(Error::new("InvalidSession"))?;
-                Ok((log, born, replayed))
+                Ok((log, born, state))
             })
             .transpose()?;
-        let saved = existing.as_ref().map(|(_, _, (state, _))| state);
+        let saved = existing.as_ref().map(|(_, _, state)| state);
         let saved_settings = saved.and_then(State::settings);
         let options = self
             .root

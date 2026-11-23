@@ -24,7 +24,7 @@ impl Machine {
     /// an idle session with something to send. Any other session is
     /// refused and left as it was: one at work has a request of its own
     /// out, and one whose conversation has not begun has no prefix to keep.
-    pub(super) fn manual_warm(&mut self, client: String, key: u64, now: Now) -> Result<()> {
+    pub(super) fn manual_warm(&mut self, now: Now) -> Result<()> {
         let error = if !self.is_idle() {
             Some(Error::new("SessionBusy"))
         } else if !self.warmable() {
@@ -34,7 +34,7 @@ impl Machine {
         };
 
         if let Some(error) = error {
-            self.effects.push(Effect::Refused { client, key, error });
+            self.effects.push(Effect::Refused(error));
             return Ok(());
         }
 
@@ -59,7 +59,9 @@ impl Machine {
         self.stage = Stage::Idle;
         self.stopping = false;
         self.settle_settings()?;
-        self.effects.push(Effect::Warmed { error });
+        if let Some(error) = error {
+            self.effects.push(Effect::Refused(error));
+        }
 
         let waiting: Vec<u64> = self.state.queue().iter().map(|input| input.id).collect();
         if waiting.is_empty() {

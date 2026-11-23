@@ -7,7 +7,7 @@ fn recalling() -> App {
     let mut app = following();
     let prompts = vec!["go on".into(), "fix the\nlogin".into()];
 
-    let recalled = Occurrence::Down(Down::Recall { prompts });
+    let recalled = Occurrence::Down(Down::Recall { tag: 1, prompts });
     assert!(app.handle(recalled, 0).is_empty());
     app
 }

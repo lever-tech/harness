@@ -452,8 +452,8 @@ impl App {
             }) => {
                 self.menus.clear();
 
-                let key = self.keyed(|session, key| Up::Rewind { session, key, to }, intents);
-                self.view.rewinding = draft.map(|draft| (key, draft));
+                let tag = self.tagged(|session, tag| Up::Rewind { tag, session, to }, intents);
+                self.view.rewinding = draft.map(|draft| (tag, draft));
             }
 
             Some(Choice::Delete { session, listed }) => {
@@ -518,12 +518,12 @@ impl App {
 
         match action {
             Action::Compact => {
-                let compact = |session, key| Up::Compact {
+                let compact = |session, tag| Up::Compact {
+                    tag,
                     session,
-                    key,
                     focus: text,
                 };
-                self.keyed(compact, intents);
+                self.tagged(compact, intents);
             }
 
             // No name is the name taken away.
@@ -562,16 +562,16 @@ impl App {
         }
     }
 
-    /// Sends what `up` makes under the next key, and says which it was.
-    pub(super) fn keyed(
+    /// Sends what `up` makes under the next tag, and says which it was.
+    pub(super) fn tagged(
         &mut self,
         up: impl FnOnce(String, u64) -> Up,
         intents: &mut Vec<Intent>,
     ) -> u64 {
-        self.key += 1;
-        intents.push(Intent::Send(up(self.view.session.clone(), self.key)));
+        self.tag += 1;
+        intents.push(Intent::Send(up(self.view.session.clone(), self.tag)));
 
-        self.key
+        self.tag
     }
 
     /// Asks for a shell of the session to run where the rest of `text` says:
@@ -613,16 +613,16 @@ impl App {
             self.tell("taken when this turn ends".into());
         }
 
-        let set = |session, key| Up::Set {
+        let set = |session, tag| Up::Set {
+            tag,
             session,
-            key,
             name: change.name,
             effort: change.effort,
             profile: change.profile,
             shell: change.shell,
             switch: change.switch,
         };
-        self.keyed(set, intents);
+        self.tagged(set, intents);
     }
 }
 

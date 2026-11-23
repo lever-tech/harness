@@ -30,6 +30,9 @@ const LOADABLE: u64 = 1;
 /// The tag of the request to put a finished session away.
 const ARCHIVE: u64 = 2;
 
+/// The tag of the prompt or continue submitted by this run.
+const SUBMIT: u64 = 3;
+
 /// This client's number for its one prompt.
 const KEY: u64 = 1;
 
@@ -117,6 +120,7 @@ pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8
 
     connection.send(&Up::Subscribe {
         session: session.clone(),
+        after: None,
     })?;
     let mut mine = Mine {
         going: text.is_none(),
@@ -124,14 +128,15 @@ pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8
     };
     connection.send(&match text {
         Some(text) => Up::Prompt {
+            tag: SUBMIT,
             session: session.clone(),
             key: KEY,
             text,
             load,
         },
         None => Up::Continue {
+            tag: SUBMIT,
             session: session.clone(),
-            key: KEY,
         },
     })?;
 
@@ -190,12 +195,14 @@ pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8
             }
         }
 
-        let Down::Event { session: of, event } = down else {
-            continue;
+        let event = match down {
+            Down::Failed { tag: SUBMIT, error } => {
+                writeln!(std::io::stderr(), "lh: {}", error.display_detail())?;
+                return Ok(exit_code(&error.code).max(1));
+            }
+            Down::Event { session: of, event } if of == session => event,
+            _ => continue,
         };
-        if of != session {
-            continue;
-        }
 
         if let Some(code) = mine.follow(event, connection.identity(), &session)? {
             if !json && !mine.stopping && !mine.answer.is_empty() {
@@ -262,18 +269,8 @@ impl Mine {
                 return Ok(Some(4));
             }
 
-            Event::Refused {
-                client: of,
-                key,
-                error,
-            } if of == client && key == KEY => {
-                writeln!(std::io::stderr(), "lh: {error}")?;
-
-                return Ok(Some(exit_code(&error).max(1)));
-            }
-
             Event::Fault(error) => {
-                writeln!(std::io::stderr(), "lh: {error}")?;
+                writeln!(std::io::stderr(), "lh: {}", error.display_detail())?;
 
                 return Ok(Some(1));
             }
@@ -329,7 +326,10 @@ fn loadable(connection: &mut Connection, profile: &str) -> Result<Vec<Loadable>>
             Down::Failed {
                 tag: LOADABLE,
                 error,
-            } => Some(Err(Error::new("FilesNotListed").with(Fact::Told(error)))),
+            } => {
+                Some(Err(Error::new("FilesNotListed")
+                    .with(Fact::Told(error.display_detail().to_owned()))))
+            }
 
             _ => None,
         },
@@ -354,7 +354,8 @@ fn archive(connection: &mut Connection, session: &str) -> Result<()> {
             Down::Failed {
                 tag: ARCHIVE,
                 error,
-            } => Some(Err(Error::new("SessionNotArchived").with(Fact::Told(error)))),
+            } => Some(Err(Error::new("SessionNotArchived")
+                .with(Fact::Told(error.display_detail().to_owned())))),
 
             _ => None,
         },

@@ -257,17 +257,17 @@ fn unknown(id: &str) -> Error {
 /// Tells whoever sent `mail` that its session did not take it.
 fn refuse(mail: Mail, error: &Error) {
     match mail {
-        Mail::Subscribe(mut view) => {
-            view.send(Event::Fault(error.report(false)));
+        Mail::Subscribe { mut view, .. } => {
+            view.send(Event::Fault(lh_session::protocol::WireError::from(error)));
         }
         Mail::Read { mut reply, .. } => {
             reply.send(Err(error.clone()));
         }
         Mail::Submit { mut taken, .. } => {
-            taken.send(Err(error.report(false)));
+            taken.send(Err(lh_session::protocol::WireError::from(error)));
         }
         Mail::Warm { mut done, .. } => {
-            done.send(Err(error.report(false)));
+            done.send(Err(lh_session::protocol::WireError::from(error)));
         }
         // Unkeyed internal inputs have no remote sender.
         _ => {}

@@ -186,7 +186,7 @@ fn refuse(mut stream: UnixStream) -> Error {
     let error = Error::new("ConnectionCapacity");
     let down = Down::Failed {
         tag: 0,
-        error: error.report(false),
+        error: lh_session::protocol::WireError::from(&error),
     };
 
     // A peer that is gone, or that will not read, is refused either way:
@@ -510,13 +510,17 @@ mod tests {
     fn sized_down(length: usize) -> Down {
         let mut down = Down::Failed {
             tag: 0,
-            error: String::new(),
+            error: lh_session::protocol::WireError {
+                code: "X".into(),
+                summary: String::new(),
+                detail: None,
+            },
         };
         let overhead = encode(&down, LINE_LIMIT).unwrap().len();
         let Down::Failed { error, .. } = &mut down else {
             unreachable!();
         };
-        *error = "x".repeat(length - overhead);
+        error.summary = "x".repeat(length - overhead);
         down
     }
 
@@ -616,7 +620,7 @@ mod tests {
             tag: u64::MAX,
             session: "a".repeat(2048),
             from: u64::MAX,
-            records: vec![record; crate::transport::PAGE_RECORDS],
+            records: vec![record],
         };
         let bytes = encode(&page, LINE_LIMIT).unwrap();
         assert!(bytes.len() <= LINE_LIMIT + 1);

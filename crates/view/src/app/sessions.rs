@@ -505,7 +505,8 @@ impl App {
         if priced {
             said.push((Style::Muted, format!("· {} ", dollars(spent))));
         }
-        if let Some(context) = self.context(own) {
+        let _ = own;
+        if let Some(context) = self.context() {
             said.push((Style::Muted, format!("· {context} ")));
         }
         if agents > 0 {
@@ -522,12 +523,13 @@ impl App {
         said
     }
 
-    /// A ratio needs both numbers from the owner. Before an owner reports
-    /// its gauge, the last provider count can still stand on its own.
-    fn context(&self, brief: Option<&Brief>) -> Option<String> {
-        if let Some(brief) = brief
-            && let Some(used) = brief.context_used
-            && let Some(threshold) = brief.context_tokens
+    /// A ratio needs both numbers from the owner's runtime gauge. Before
+    /// an owner reports its gauge, the last provider count can still stand
+    /// on its own.
+    fn context(&self) -> Option<String> {
+        let runtime = &self.view.mirror.runtime;
+        if let Some(used) = runtime.context_used
+            && let Some(threshold) = runtime.context_tokens
         {
             return Some(format!("{}/{}", tokens(used), token_window(threshold)));
         }

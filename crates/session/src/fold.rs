@@ -12,17 +12,20 @@ use crate::input::{PENDING_LIMIT, valid_client};
 use crate::{
     protocol::Glance,
     record::{Accepted, Done, Edit, Entry, Header, Outcome, Record, Seq, Source, VERSION},
+    roster::{Ended, SAID},
 };
 use lh_core::{
     argv::{self, Shell},
     compaction,
     conversation::{
-        Call, Message, PROMPT_LIMIT, Prompt, Skip, Status, ToolResult, Transcript, child_named,
+        Call, Message, PROMPT_LIMIT, Prompt, Role, Skip, Status, ToolResult, Transcript,
+        child_named,
     },
     error::{Error, Result},
     grant::Grant,
     policy,
     record::{Frame, PolicyRecord, Purpose, Settings, WHY_LIMIT},
+    text,
     usage::{Usage, UsageTotal},
     value::{Ref, valid_loads},
 };
@@ -58,6 +61,7 @@ struct Context {
 pub struct Turn {
     pub number: u64,
     pub started_ms: u64,
+    pub started_seq: Seq,
 }
 
 pub struct State {
@@ -100,6 +104,10 @@ pub struct State {
     after_failure: bool,
     /// What a reply that broke off had shown: text the model did not end.
     broken: BTreeSet<Source>,
+    /// How the last turn ended, while no turn runs.
+    ended: Option<Ended>,
+    /// The last non-empty assistant answer of the last completed/ended turn.
+    last_answer: Option<Arc<str>>,
 }
 
 impl Default for State {
@@ -127,6 +135,8 @@ impl Default for State {
             notes: BTreeMap::new(),
             after_failure: false,
             broken: BTreeSet::new(),
+            ended: None,
+            last_answer: None,
         }
     }
 }
@@ -164,6 +174,16 @@ impl State {
     /// What a view shows besides history, from the same checked records.
     pub fn glance(&self) -> &Glance {
         &self.glance
+    }
+
+    /// How the last turn ended, while no turn runs.
+    pub fn ended(&self) -> Option<&Ended> {
+        self.ended.as_ref()
+    }
+
+    /// The last non-empty assistant answer in the last ended turn.
+    pub fn last_answer(&self) -> Option<&Arc<str>> {
+        self.last_answer.as_ref()
     }
 
     pub fn frame(&self) -> Option<&Frame> {
@@ -402,17 +422,17 @@ impl State {
                 require(!inputs.is_empty() && inputs.iter().all(queued))?;
             }
 
-            Record::Started { turn, .. } => {
+            Record::Started { turn, at_ms } => {
                 require(self.turn.is_none() && *turn == self.turns() + 1)?;
                 require(self.frame.is_some())?;
 
                 self.after_failure = false;
+                self.ended = None;
+                self.last_answer = None;
                 self.turn = Some(Turn {
                     number: *turn,
-                    started_ms: match record {
-                        Record::Started { at_ms, .. } => *at_ms,
-                        _ => 0,
-                    },
+                    started_ms: *at_ms,
+                    started_seq: seq,
                 });
             }
 
@@ -520,7 +540,7 @@ impl State {
             }
 
             Record::Done(done) => {
-                self.done(done)?;
+                self.done(seq, done)?;
             }
         }
 
@@ -626,13 +646,35 @@ impl State {
         Ok(())
     }
 
-    fn done(&mut self, done: &Done) -> Result<()> {
+    fn done(&mut self, seq: Seq, done: &Done) -> Result<()> {
         let turn = self.turn.ok_or_else(invalid)?;
 
         require(done.turn == turn.number && done.timing.valid())?;
         require(self.transcript.pending().is_empty())?;
         require((done.outcome == Outcome::Failed) == done.failure.is_some())?;
 
+        let said = |message: &Message| {
+            let text = message.content.as_deref()?;
+            let says = message.role == Role::Assistant && !text.is_empty();
+            says.then(|| Arc::from(text))
+        };
+        let answer = self
+            .context()
+            .iter()
+            .rev()
+            .take_while(|slot| slot.source.seq > turn.started_seq)
+            .find_map(|slot| said(&slot.message));
+
+        let failure = done.failure.as_ref();
+        let begins = |answer: &Arc<str>| text::prefix(answer.trim_start(), SAID).to_owned();
+
+        self.ended = Some(Ended {
+            seq,
+            outcome: done.outcome,
+            error: failure.and_then(|failure| failure.error.clone()),
+            said: answer.as_ref().map(begins),
+        });
+        self.last_answer = answer;
         self.turn = None;
         self.decided = None;
         Ok(())

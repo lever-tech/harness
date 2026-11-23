@@ -202,7 +202,7 @@ fn a_prompt_that_cannot_be_carved_is_refused_and_changes_nothing() {
     stranger.layers[0].agents.clear();
     sent(&mut session, 8, Some(stranger));
 
-    let refused = |effect: &&Effect| matches!(effect, Effect::Refused { error, .. } if error.name() == "NotStartable");
+    let refused = |effect: &&Effect| matches!(effect, Effect::Refused(error) if error.name() == "NotStartable");
     assert_eq!(session.effects.iter().filter(refused).count(), 2);
     assert_eq!(session.log.len(), before);
     assert!(session.machine.state().queue().is_empty());

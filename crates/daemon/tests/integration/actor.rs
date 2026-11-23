@@ -266,7 +266,13 @@ fn open(dir: &Dir, ms: u64) -> Actor<Notes> {
 
 fn subscribe(actor: &mut Actor<Notes>, room: usize) -> Receiver<Event> {
     let (view, events) = sync_channel(room);
-    assert!(actor.deliver(Mail::Subscribe(view.into()), now(0)));
+    assert!(actor.deliver(
+        Mail::Subscribe {
+            after: None,
+            view: view.into()
+        },
+        now(0)
+    ));
     events
 }
 
@@ -280,9 +286,7 @@ fn seen(events: &Receiver<Event>) -> Vec<String> {
             }
             Event::Record { seq, record } => format!("{seq}:{}", kind(&record)),
             Event::Live(_) => "live".into(),
-            Event::Status(status) => format!("status:{}", phase(&status)),
-            Event::Refused { error, .. } => format!("refused:{error}"),
-            Event::Taken { .. } => "taken".into(),
+            Event::Status { status, .. } => format!("status:{}", phase(&status)),
             Event::Fault(error) => format!("fault:{error}"),
         })
         .collect()
@@ -298,19 +302,19 @@ fn phase(status: &Option<lh_core::status::Status>) -> String {
     }
 }
 
-fn read(actor: &mut Actor<Notes>, from: u64, limit: usize) -> Vec<String> {
+fn read_before(actor: &mut Actor<Notes>, before: u64, limit: usize) -> (u64, Vec<String>) {
     let (reply, records) = channel();
     actor.deliver(
         Mail::Read {
-            from,
+            before,
             limit,
             reply: reply.into(),
         },
         now(0),
     );
 
-    let records = records.recv().unwrap().unwrap();
-    records.iter().map(kind).collect()
+    let (from, records) = records.recv().unwrap().unwrap();
+    (from, records.iter().map(kind).collect())
 }
 
 #[test]
@@ -364,13 +368,19 @@ fn a_view_pages_the_history() {
     actor.deliver(prompt(1, "hello"), now(1_000));
     actor.deliver(replied(1, answer("hi")), now(1_500));
 
-    assert_eq!(read(&mut actor, 0, 2), ["session", "frame"]);
     assert_eq!(
-        read(&mut actor, 8, 100),
-        ["message:assistant", "done:completed"]
+        read_before(&mut actor, 2, 2),
+        (0, vec!["session".into(), "frame".into()])
     );
-    assert_eq!(read(&mut actor, 10, 100), [] as [&str; 0]);
-    assert_eq!(read(&mut actor, 900, 100), [] as [&str; 0]);
+    assert_eq!(
+        read_before(&mut actor, 10, 2),
+        (8, vec!["message:assistant".into(), "done:completed".into()])
+    );
+    assert_eq!(read_before(&mut actor, 0, 100), (0, Vec::<String>::new()));
+    assert_eq!(
+        read_before(&mut actor, 900, 2),
+        (8, vec!["message:assistant".into(), "done:completed".into()])
+    );
 }
 
 #[test]
@@ -469,13 +479,16 @@ fn a_crash_inside_a_command_is_told_to_the_model() {
     let mut actor = open(&dir, 60_000);
     assert_eq!(actor.workers().asked, [], "a recovered turn runs nothing");
     assert_eq!(
-        read(&mut actor, 9, 100),
-        [
-            "policy",
-            "message:interrupted",
-            "message:not_run",
-            "done:failed"
-        ]
+        read_before(&mut actor, 13, 4),
+        (
+            9,
+            vec![
+                "policy".into(),
+                "message:interrupted".into(),
+                "message:not_run".into(),
+                "done:failed".into(),
+            ]
+        )
     );
     drop(actor);
 
@@ -500,8 +513,11 @@ fn a_view_that_falls_behind_is_dropped() {
     assert_eq!(seen(&slow), ["head:3:idle", "3:input"]);
     assert_eq!(seen(&fast).len(), 10);
 
-    // It comes back from the record after the last one it holds.
-    assert_eq!(read(&mut actor, 4, 2), ["started", "note"]);
+    // It comes back by reading backward before record 6.
+    assert_eq!(
+        read_before(&mut actor, 6, 2),
+        (4, vec!["started".into(), "note".into()])
+    );
 }
 
 #[test]
@@ -516,7 +532,14 @@ fn a_thread_runs_the_session_until_it_is_closed() {
     let handle = actor.handle();
 
     let (view, events) = sync_channel(64);
-    assert!(handle.mail(Mail::Subscribe(view.into())).is_ok());
+    assert!(
+        handle
+            .mail(Mail::Subscribe {
+                after: None,
+                view: view.into()
+            })
+            .is_ok()
+    );
     assert!(handle.mail(prompt(1, "hello")).is_ok());
 
     let session = thread::spawn(move || actor.run(mailbox, || now(1_000)));
@@ -555,18 +578,18 @@ fn catch_up(actor: &mut Actor<Notes>, events: &Receiver<Event>, mirror: &mut Mir
         mirror.apply(event);
     }
 
-    while let Some(Want::Read { from, limit }) = mirror.want(more) {
+    while let Some(Want::Read { before, limit }) = mirror.want(more) {
         let (reply, records) = channel();
         actor.deliver(
             Mail::Read {
-                from,
+                before,
                 limit,
                 reply: reply.into(),
             },
             now(0),
         );
 
-        let records = records.recv().unwrap().unwrap();
+        let (from, records) = records.recv().unwrap().unwrap();
         mirror.page(from, records.into_iter().map(Arc::new).collect());
     }
 }
@@ -674,9 +697,8 @@ fn a_profile_is_read_by_the_workers_and_taken_up_only_once_the_session_has_it() 
             profile: Some(name.into()),
             ..SettingsChange::default()
         };
+        let _ = key;
         let input = Input::Settings {
-            client: CLIENT.into(),
-            key,
             change: Box::new(change),
         };
 
@@ -692,9 +714,8 @@ fn a_profile_is_read_by_the_workers_and_taken_up_only_once_the_session_has_it() 
             shell: Some((name.into(), words)),
             ..SettingsChange::default()
         };
+        let _ = key;
         let input = Input::Settings {
-            client: CLIENT.into(),
-            key,
             change: Box::new(change),
         };
 
@@ -708,7 +729,7 @@ fn a_profile_is_read_by_the_workers_and_taken_up_only_once_the_session_has_it() 
     let lines_of = |dir: &Dir| lines(&dir.log());
 
     // Whoever sent a change hears what came of it.
-    let refused = |events: &Receiver<Taken>| events.try_recv().unwrap().err();
+    let refused = |events: &Receiver<Taken>| events.try_recv().unwrap().err().map(|e| e.code);
 
     // A session at work is refused before anything is read.
     actor.deliver(prompt(1, "hello"), now(1_000));
@@ -836,7 +857,7 @@ fn a_parent_hears_that_its_message_was_not_taken() {
     actor.deliver(mail, now(1_000));
 
     let why = taken.try_recv().unwrap().unwrap_err();
-    assert!(why.starts_with("NotStartable"), "{why}");
+    assert!(why.code.starts_with("NotStartable"), "{why}");
     assert_eq!(lines(&dir.log()), end);
     assert_eq!(seen(&events), ["head:3:idle"]);
 }
@@ -866,7 +887,7 @@ fn a_prompt_sent_with_files_is_kept_with_their_text_or_refused() {
     assert_eq!(lines(&dir.log()), end);
     // Only the sender hears of it: a view is told what happened.
     assert_eq!(seen(&events), ["head:3:idle"]);
-    assert_eq!(taken.try_recv().unwrap(), Err("UnknownMount".into()));
+    assert_eq!(taken.try_recv().unwrap().unwrap_err().code, "UnknownMount");
     assert!(actor.workers().asked.is_empty());
 
     // What is kept is what the model reads.
@@ -905,10 +926,7 @@ fn profile_and_shell_switches_during_a_warm_are_refused_before_reading() {
     // Start a warm request; the session is now busy with no active turn.
     actor.deliver(
         Mail::Warm {
-            input: Input::Warm {
-                client: CLIENT.into(),
-                key: 2,
-            },
+            input: Input::Warm,
             done: warm_done.into(),
         },
         now(2_000),
@@ -917,8 +935,6 @@ fn profile_and_shell_switches_during_a_warm_are_refused_before_reading() {
 
     let profile = Mail::Submit {
         input: Input::Settings {
-            client: CLIENT.into(),
-            key: 3,
             change: Box::new(SettingsChange {
                 profile: Some("other".into()),
                 ..SettingsChange::default()
@@ -933,14 +949,12 @@ fn profile_and_shell_switches_during_a_warm_are_refused_before_reading() {
         [Asked::Adopt(false)],
     );
     assert_eq!(
-        events.try_recv().unwrap().err().as_deref(),
+        events.try_recv().unwrap().err().map(|e| e.code).as_deref(),
         Some("SessionBusy"),
     );
 
     let shell = Mail::Submit {
         input: Input::Settings {
-            client: CLIENT.into(),
-            key: 4,
             change: Box::new(SettingsChange {
                 shell: Some(("shell".into(), vec!["bash".into(), "-c".into()])),
                 ..SettingsChange::default()
@@ -955,7 +969,217 @@ fn profile_and_shell_switches_during_a_warm_are_refused_before_reading() {
         [Asked::Adopt(false)],
     );
     assert_eq!(
-        events.try_recv().unwrap().err().as_deref(),
+        events.try_recv().unwrap().err().map(|e| e.code).as_deref(),
         Some("SessionBusy"),
     );
+}
+
+#[test]
+fn two_hundred_records_page_in_two_round_trips() {
+    use lh_core::conversation::{Message, Role};
+    use lh_session::protocol::PAGE_RECORDS;
+
+    let _ = (Message::note, Role::User);
+    let dir = Dir::new();
+    let mut actor = create(&dir);
+    let mut turn = 1u64;
+    while actor.machine().state().next() < 200 {
+        actor.deliver(prompt(turn, &format!("msg-{turn}")), now(turn * 100));
+        actor.deliver(
+            replied(turn, answer(&format!("ans-{turn}"))),
+            now(turn * 100 + 50),
+        );
+        turn += 1;
+    }
+    let total = actor.machine().state().next();
+    assert!(
+        total >= 200 && total <= 2 * PAGE_RECORDS as u64,
+        "total={total}"
+    );
+    let events = subscribe(&mut actor, 64);
+    let mut mirror = Mirror::new(PAGE_RECORDS);
+    for event in events.try_iter() {
+        mirror.apply(event);
+    }
+
+    let mut trips = 0usize;
+    while let Some(Want::Read { before, limit }) = mirror.want(true) {
+        trips += 1;
+        let (reply, records) = channel();
+        actor.deliver(
+            Mail::Read {
+                before,
+                limit,
+                reply: reply.into(),
+            },
+            now(0),
+        );
+        let (from, records) = records.recv().unwrap().unwrap();
+        mirror.page(from, records.into_iter().map(Arc::new).collect());
+    }
+
+    assert_eq!(trips, 2, "200 records should page in 2 round-trips");
+    assert_eq!(mirror.history().first(), 0);
+    assert_eq!(mirror.history().next(), total);
+}
+
+#[test]
+fn read_before_enforces_byte_budget_and_line_limit_on_1_5_mib_and_15_mib_records() {
+    use lh_core::conversation::{Message, Role};
+    use lh_session::protocol::{Down, PAGE_RECORDS};
+
+    let dir = Dir::new();
+    let mut log = Log::create(&dir.0).unwrap();
+    for record in &opening() {
+        log.append(record).unwrap();
+    }
+
+    // Append a 15 MiB record followed by a 1.5 MiB record.
+    let fifteen_mib = "a".repeat(15 * 1024 * 1024);
+    let one_half_mib = "b".repeat(1_500 * 1024);
+    log.append(&Record::Message {
+        input: None,
+        message: Box::new(Message::text(Role::User, fifteen_mib)),
+    })
+    .unwrap();
+    log.append(&Record::Message {
+        input: None,
+        message: Box::new(Message::text(Role::User, one_half_mib)),
+    })
+    .unwrap();
+    let total = log.len();
+    assert_eq!(total, 4);
+
+    // Walking backward from the end takes the 1.5 MiB record (fits in 2 MiB)
+    // and stops before the 15 MiB record so the combined page never breaches
+    // PAGE_BYTES or LINE_LIMIT.
+    let (from_1, page_1) = log
+        .read_before(total, PAGE_RECORDS, lh_session::protocol::PAGE_BYTES)
+        .unwrap();
+    assert_eq!(from_1, 3);
+    assert_eq!(page_1.len(), 1);
+    let line_1 = serde_json::to_vec(&Down::Page {
+        tag: 1,
+        session: "s1".into(),
+        from: from_1,
+        records: page_1.into_iter().map(Arc::new).collect(),
+    })
+    .unwrap();
+    assert!(line_1.len() <= lh_daemon::socket::LINE_LIMIT);
+
+    // Walking backward again takes the 15 MiB record by itself (always >= 1
+    // record even when it exceeds PAGE_BYTES), and stops before earlier records.
+    let (from_2, page_2) = log
+        .read_before(from_1, PAGE_RECORDS, lh_session::protocol::PAGE_BYTES)
+        .unwrap();
+    assert_eq!(from_2, 2);
+    assert_eq!(page_2.len(), 1);
+    let line_2 = serde_json::to_vec(&Down::Page {
+        tag: 2,
+        session: "s1".into(),
+        from: from_2,
+        records: page_2.into_iter().map(Arc::new).collect(),
+    })
+    .unwrap();
+    assert!(
+        line_2.len() <= lh_daemon::socket::LINE_LIMIT,
+        "15 MiB single-record page ({} bytes) must fit LINE_LIMIT ({})",
+        line_2.len(),
+        lh_daemon::socket::LINE_LIMIT,
+    );
+
+    // Walking backward a third time fetches the opening records [0, 2).
+    let (from_3, page_3) = log
+        .read_before(from_2, PAGE_RECORDS, lh_session::protocol::PAGE_BYTES)
+        .unwrap();
+    assert_eq!(from_3, 0);
+    assert_eq!(page_3.len(), 2);
+}
+
+#[test]
+fn reconnect_subscribe_catchup_preserves_usage_glance_and_history_and_resets_when_over_budget() {
+    use lh_core::usage::Usage;
+    use lh_session::protocol::PAGE_RECORDS;
+
+    let dir = Dir::new();
+    let mut actor = create(&dir);
+
+    let events_1 = subscribe(&mut actor, 64);
+    let mut mirror = Mirror::new(PAGE_RECORDS);
+    catch_up(&mut actor, &events_1, &mut mirror, true);
+
+    let mut reply_1 = answer("first");
+    reply_1.usage = Some(
+        Usage::parse(&serde_json::json!({"prompt_tokens": 120, "completion_tokens": 30})).unwrap(),
+    );
+    actor.deliver(prompt(1, "one"), now(1_000));
+    actor.deliver(replied(1, reply_1), now(1_500));
+    catch_up(&mut actor, &events_1, &mut mirror, true);
+
+    let after_turn_1 = mirror.history().next();
+    assert_eq!(mirror.glance.turns, 1);
+    assert_eq!(mirror.glance.usage.prompt, 120);
+    assert_eq!(mirror.glance.usage.completion, 30);
+
+    // Disconnect the first subscriber, complete a second turn while offline.
+    drop(events_1);
+    mirror.lose();
+    let mut reply_2 = answer("second");
+    reply_2.usage = Some(
+        Usage::parse(&serde_json::json!({"prompt_tokens": 240, "completion_tokens": 60})).unwrap(),
+    );
+    actor.deliver(prompt(2, "two"), now(2_000));
+    actor.deliver(replied(2, reply_2), now(2_500));
+
+    // Reconnect with `after = Some(after_turn_1)`: bounded catchup arrives in
+    // Event::Head without needing any Read round-trip and without double-counting.
+    let Some(Want::Subscribe { after }) = mirror.want(false) else {
+        panic!("expected subscribe")
+    };
+    assert_eq!(after, Some(after_turn_1));
+    let (view_2, events_2) = sync_channel(64);
+    assert!(actor.deliver(
+        Mail::Subscribe {
+            after,
+            view: view_2.into(),
+        },
+        now(3_000),
+    ));
+    for event in events_2.try_iter() {
+        mirror.apply(event);
+    }
+
+    assert_eq!(mirror.want(false), None, "catchup should need no Read");
+    assert_eq!(mirror.glance.turns, 2);
+    assert_eq!(mirror.glance.usage.prompt, 360);
+    assert_eq!(mirror.glance.usage.completion, 90);
+    assert_eq!(mirror.history().nodes().len(), 2);
+    assert_eq!(mirror.history().first(), 0);
+    assert_eq!(mirror.history().next(), actor.machine().state().next());
+
+    // Now disconnect and advance past PAGE_RECORDS so catchup is omitted and
+    // Mirror falls back to resetting records and requesting a backward page.
+    drop(events_2);
+    mirror.lose();
+    let before_gap = mirror.history().next();
+    for i in 0..25u64 {
+        let req = 3 + i;
+        actor.deliver(prompt(10 + i, &format!("p{i}")), now(4_000 + i * 100));
+        actor.deliver(replied(req, answer(&format!("a{i}"))), now(4_050 + i * 100));
+    }
+    assert!(actor.machine().state().next() - before_gap > PAGE_RECORDS as u64);
+
+    let (view_3, events_3) = sync_channel(64);
+    assert!(actor.deliver(
+        Mail::Subscribe {
+            after: Some(before_gap),
+            view: view_3.into(),
+        },
+        now(10_000),
+    ));
+    for event in events_3.try_iter() {
+        mirror.apply(event);
+    }
+    assert!(mirror.history().nodes().is_empty());
+    assert!(matches!(mirror.want(false), Some(Want::Read { .. })));
 }

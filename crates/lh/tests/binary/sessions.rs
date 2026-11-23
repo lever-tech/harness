@@ -33,7 +33,7 @@ fn inventory_with(
     connection
         .send(&Up::Set {
             session: template.clone(),
-            key: 43,
+            tag: 43,
             name: Some(String::new()),
             effort: None,
             profile: None,
@@ -106,7 +106,7 @@ fn name(connection: &mut Connection, id: &str, name: &str) {
     connection
         .send(&Up::Set {
             session: id.into(),
-            key: 42,
+            tag: 42,
             name: Some(name.into()),
             effort: None,
             profile: None,

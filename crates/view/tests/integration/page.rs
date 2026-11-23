@@ -407,7 +407,10 @@ fn a_work_a_tool_still_owes_turns_its_mark_until_the_result_is_here() {
     // Nothing is owed while the owner reports no phase.
     assert_eq!(stamp_at(&mirror, call, 0), stamp_at(&mirror, call, 125));
 
-    mirror.apply(Event::Status(Some(working())));
+    mirror.apply(Event::Status {
+        status: Some(working()),
+        runtime: Default::default(),
+    });
 
     assert_eq!(stamp_at(&mirror, call, 0), stamp_at(&mirror, call, 125));
 
