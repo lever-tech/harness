@@ -235,3 +235,60 @@ fn stored_structured_text_and_image_shows_only_the_summary_and_image() {
         )
     );
 }
+
+#[test]
+fn mcp_image_and_resource_blocks_attach_directly_when_store_is_unset() {
+    let chunk = |kind: &[u8], data: &[u8]| -> Vec<u8> {
+        let len = (data.len() as u32).to_be_bytes();
+        [&len[..], kind, data, &[0; 4]].concat()
+    };
+    let ihdr = [
+        &1u32.to_be_bytes()[..],
+        &1u32.to_be_bytes(),
+        &[8, 2, 0, 0, 0],
+    ]
+    .concat();
+    let png = [
+        &b"\x89PNG\r\n\x1a\n"[..],
+        &chunk(b"IHDR", &ihdr),
+        &chunk(b"IDAT", b"\x78\x9c\xff\xd9"),
+        &chunk(b"IEND", b""),
+    ]
+    .concat();
+    let pdf = b"%PDF-1.7\nbody\n%%EOF";
+    let raw = json!({
+        "content": [
+            {"type": "image", "data": lh_core::base64::standard(&png), "mimeType": "image/png"},
+            {"type": "resource", "resource": {"blob": lh_core::base64::standard(pdf), "mimeType": "application/pdf"}},
+        ]
+    })
+    .to_string();
+
+    // Shell-less profile with PNG and PDF enabled: both attach directly when `store` is unset.
+    let mut fixture = Fixture::with_media(
+        &["fake echo"],
+        &[("LH_TEST_MCP_RESULT", &raw)],
+        &["image/png", "application/pdf"],
+        false,
+    );
+    let message = fixture.run(json!({"tool": "echo", "arguments": {}}));
+    assert_eq!(message.files.len(), 2);
+    assert_eq!(message.files[0].kind, lh_core::media::Kind::Png);
+    assert_eq!(message.files[1].kind, lh_core::media::Kind::Pdf);
+    let objects = Objects::open(fixture.root.path()).unwrap();
+    assert_eq!(
+        fs::read(objects.path(&message.files[0].id().unwrap())).unwrap(),
+        png
+    );
+    assert_eq!(
+        fs::read(objects.path(&message.files[1].id().unwrap())).unwrap(),
+        pdf
+    );
+    let content = message.content.as_deref().unwrap();
+    assert!(content.contains("attached; load \"0/0\""), "{content}");
+    assert!(content.contains("attached; load \"0/1\""), "{content}");
+
+    // When `store` is set, blocks stay as parts and do not attach to `message.files`.
+    let stored = fixture.run(json!({"tool": "echo", "arguments": {}, "store": "saved"}));
+    assert!(stored.files.is_empty());
+}

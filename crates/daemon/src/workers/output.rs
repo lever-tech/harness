@@ -314,6 +314,9 @@ pub(super) fn input(
     let Some(load) = loads.iter().find(|load| load.slot == slot) else {
         return Ok(None);
     };
+    if load.value.bytes > VALUE_LIMIT {
+        return Err(lh_core::error::Error::new("ValueLimit"));
+    }
     let objects = Objects::open(&settings.directory)?;
     objects.verify(&load.value)?;
     objects.read(&load.value).map(Some)

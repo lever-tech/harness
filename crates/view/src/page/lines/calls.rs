@@ -348,13 +348,17 @@ fn pieces(called: &Called) -> Vec<String> {
     if let Some(details) = details {
         pieces.push(format!("request · {details}"));
     }
-    if let Some(content) = called
-        .result
-        .as_ref()
-        .and_then(|said| said.content.as_deref())
-        .filter(|content| !content.is_empty())
-    {
-        pieces.push(content.to_owned());
+    if let Some(result) = &called.result {
+        if let Some(content) = result
+            .content
+            .as_deref()
+            .filter(|content| !content.is_empty())
+        {
+            pieces.push(content.to_owned());
+        }
+        for file in &result.files {
+            pieces.push(format!("attached · {}", file.label()));
+        }
     }
     pieces
 }

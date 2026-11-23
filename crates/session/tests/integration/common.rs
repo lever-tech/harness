@@ -152,6 +152,7 @@ impl Session {
             client: CLIENT.into(),
             key: self.keys,
             text: text.into(),
+            files: Vec::new(),
             origin: InputOrigin::View,
             grant: None,
         });

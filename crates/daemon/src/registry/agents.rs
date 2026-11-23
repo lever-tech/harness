@@ -160,6 +160,7 @@ impl<H: Host> Registry<H> {
                 // repeated after a crash is taken once.
                 let input = Input::Prompt {
                     own: None,
+                    files: Vec::new(),
                     attended: false,
                     client: PARENT.into(),
                     key: dispatch.parent_bytes,
@@ -373,6 +374,7 @@ impl<H: Host> Registry<H> {
                 true => Input::Rested { key },
                 false => Input::Prompt {
                     own: None,
+                    files: Vec::new(),
                     attended: false,
                     client: CHILDREN.into(),
                     key,

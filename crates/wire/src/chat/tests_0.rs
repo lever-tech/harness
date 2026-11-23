@@ -128,7 +128,7 @@ fn files_follow_their_batch_of_calls_in_a_user_message() {
         ..file('b')
     };
     documents[2].files = vec![pdf];
-    let filename = format!("media-{}.pdf", "b".repeat(64));
+    let filename = format!("{}.pdf", "b".repeat(64));
     let content = json!([
         text("call c1: application/pdf, 10 bytes"),
         {"type":"file","file":{"filename":filename,"file_data":"data:b"}}

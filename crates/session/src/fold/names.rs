@@ -11,6 +11,7 @@ use super::Slot;
 use crate::record::{Seq, Source};
 use lh_core::{
     conversation::{Message, ROOT, listed, mounted, number, store_named},
+    media::Media,
     text,
     value::{Load, Part, Ref},
 };
@@ -30,8 +31,8 @@ const MADE_BY: usize = 96;
 pub enum Meaning {
     /// A value the log holds: nothing can change it.
     Value(Ref),
-    /// An attachment's file in the session directory. The host freezes it.
-    Attachment(String),
+    /// An attachment in `objects/` whose size exceeds `VALUE_LIMIT`.
+    Oversized(u64),
     /// A file under a mount, or a directory's list, by its spelling. The
     /// host freezes it.
     Mounted,
@@ -69,7 +70,7 @@ pub(super) struct Names {
     bound: BTreeMap<String, Ref>,
 
     /// The current context's attachments by name.
-    attachments: BTreeMap<String, String>,
+    attachments: BTreeMap<String, Media>,
 }
 
 impl Names {
@@ -180,7 +181,10 @@ impl Names {
         }
 
         let file = self.attachments.get(name)?;
-        Some(Meaning::Attachment(file.clone()))
+        match file.value_ref() {
+            Some(value) => Some(Meaning::Value(value)),
+            None => Some(Meaning::Oversized(file.bytes as u64)),
+        }
     }
 
     /// Whether a call may be given `load` now. A name the log binds gives
@@ -188,8 +192,8 @@ impl Names {
     pub(super) fn gives(&self, load: &Load) -> bool {
         match self.meaning(&load.name) {
             Some(Meaning::Value(value)) => value == load.value,
-            Some(Meaning::Attachment(_) | Meaning::Mounted | Meaning::Listing) => true,
-            None => false,
+            Some(Meaning::Mounted | Meaning::Listing) => true,
+            Some(Meaning::Oversized(_)) | None => false,
         }
     }
 
@@ -290,7 +294,7 @@ impl Names {
     fn files(&mut self, message: &Message) {
         for file in message.files.iter().rev() {
             if let Some(name) = &file.name {
-                self.attachments.insert(name.clone(), file.file());
+                self.attachments.insert(name.clone(), file.clone());
             }
         }
     }

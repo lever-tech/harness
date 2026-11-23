@@ -105,6 +105,11 @@ impl Objects {
         writer.finish(kind, None, false)
     }
 
+    /// Opens an object's bytes by digest, returning `Ok(None)` when absent.
+    pub fn open_id(&self, id: &Id) -> Result<Option<File>> {
+        file::missing(self.dir.file(id.as_str(), Open::Read))
+    }
+
     /// Opens a value's bytes for reading. An object that is missing, or not
     /// as long as the reference says, is lost: nothing stands in for it.
     pub fn read(&self, value: &Ref) -> Result<File> {

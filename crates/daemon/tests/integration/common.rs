@@ -150,6 +150,7 @@ pub fn prompt(key: u64, text: &str) -> Mail {
         client: CLIENT.into(),
         key,
         text: text.into(),
+        files: Vec::new(),
         origin: InputOrigin::View,
     })
 }

@@ -34,7 +34,7 @@ import sys
 
 # The log format this auditor reads: `VERSION` in
 # `crates/session/src/record.rs`, which a format change bumps.
-VERSION = 29
+VERSION = 30
 
 # Every record a v29 log may hold, as `Record` names them. One of another type
 # is no record this auditor knows, and is counted rather than read.

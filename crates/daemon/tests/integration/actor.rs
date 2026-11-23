@@ -233,7 +233,12 @@ impl Workers for Notes {
     }
 
     /// A file holds its own name, but for `nosuch`, which there is not.
-    fn loaded(&mut self, prompt: &mut String, load: &[String]) -> Result<()> {
+    fn loaded(
+        &mut self,
+        prompt: &mut String,
+        _files: &mut Vec<lh_core::media::Media>,
+        load: &[String],
+    ) -> Result<()> {
         for name in load {
             if name == "nosuch" {
                 return Err(Error::new("UnknownMount"));
@@ -814,6 +819,7 @@ fn a_parent_hears_that_its_message_was_not_taken() {
         client: lh_daemon::registry::PARENT.into(),
         key: 7,
         text,
+        files: Vec::new(),
         origin: lh_core::record::InputOrigin::Parent { dispatch },
         grant: None,
     };
