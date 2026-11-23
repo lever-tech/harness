@@ -20,7 +20,7 @@ impl<H: Host> Registry<H> {
     /// `copy`. The reply is the copy's id, after its brief went to the
     /// lists.
     pub(super) fn fork(&self, id: &str, mut reply: Sink<Result<String>>) {
-        let found = id::find(&self.root, id).ok_or_else(|| unknown(id));
+        let found = self.locate(id).ok_or_else(|| unknown(id));
         let named = found.and_then(|from| Ok((from, id::new_id()?)));
 
         let (from, new) = match named {

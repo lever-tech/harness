@@ -59,11 +59,13 @@ fn one(from: &Directory, to: &Directory, name: &str) -> Result<()> {
     let mut copy = to.file(name, Open::New)?;
 
     #[cfg(target_os = "linux")]
-    if try_ficlone(&source, &copy) {
-        return Ok(());
-    }
+    let cloned = try_ficlone(&source, &copy);
+    #[cfg(not(target_os = "linux"))]
+    let cloned = false;
 
-    io::copy(&mut source, &mut copy)?;
+    if !cloned {
+        io::copy(&mut source, &mut copy)?;
+    }
     file::sync(&copy)?;
 
     Ok(())
@@ -73,12 +75,9 @@ fn one(from: &Directory, to: &Directory, name: &str) -> Result<()> {
 fn try_ficlone(source: &fs::File, copy: &fs::File) -> bool {
     use std::os::fd::AsRawFd;
 
-    // `_IOW(0x94, 9, int)` — Linux `FICLONE` ioctl request code.
-    const FICLONE: libc::Ioctl = 0x4004_9409 as libc::Ioctl;
-
     // SAFETY: `copy` and `source` are live owned file descriptors; `FICLONE`
     // takes the source descriptor as a value argument and reads no pointer.
-    unsafe { libc::ioctl(copy.as_raw_fd(), FICLONE, source.as_raw_fd()) == 0 }
+    unsafe { libc::ioctl(copy.as_raw_fd(), libc::FICLONE, source.as_raw_fd()) == 0 }
 }
 
 #[cfg(test)]

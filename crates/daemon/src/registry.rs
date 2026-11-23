@@ -461,10 +461,11 @@ impl<H: Host> Registry<H> {
     }
 
     /// Where `id` sits on disk: a canonical id already in `self.known` skips
-    /// `read_dir` via `id::place`; anything else goes through `id::find`.
-    fn locate(&self, id: &str) -> Option<PathBuf> {
+    /// `read_dir` via `id::place`, falling back to `id::find` if a folded key
+    /// was recorded; unknown ids go straight through `id::find`.
+    pub(super) fn locate(&self, id: &str) -> Option<PathBuf> {
         if self.known.contains_key(id) {
-            id::place(&self.root, id)
+            id::place(&self.root, id).or_else(|| id::find(&self.root, id))
         } else {
             id::find(&self.root, id)
         }
