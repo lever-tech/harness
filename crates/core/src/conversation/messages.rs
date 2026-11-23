@@ -673,8 +673,3 @@ pub fn used(messages: &[Message], tool: &str) -> bool {
     let calls = messages.iter().flat_map(|m| &m.tool_calls);
     calls.into_iter().any(|call| call.function.name == tool)
 }
-
-/// The file that keeps the full output of tool call `index`.
-pub fn artifact(index: usize) -> String {
-    format!("tool-{index}.bin")
-}

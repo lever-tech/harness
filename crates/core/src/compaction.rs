@@ -1,7 +1,7 @@
 //! Pure compaction policy: whole-atom tails, optional user preservation and
 //! output masking. Selection is independent of providers and log addresses.
 use crate::{
-    conversation::{Message, Prompt, Role, Transcript},
+    conversation::{Message, Prompt, Role, Status, Transcript},
     error::{Error, Result},
     text,
 };
@@ -156,11 +156,25 @@ fn mask(message: &mut Message) {
     let Some(result) = &message.result else {
         return;
     };
-    let Some(artifact) = &result.artifact else {
+    let Some(value) = &result.value else {
         return;
     };
-    let envelope = serde_json::to_string(result).expect("serializable result");
-    let content = format!("Output stored as {artifact}; use load to read it. Result: {envelope}");
+
+    let status = match (result.status, result.exit_code) {
+        (Status::Exited, None) => "exited".into(),
+        _ => result.headline(),
+    };
+    let bytes = if result.output_bytes > 0 {
+        result.output_bytes as u64
+    } else {
+        value.bytes
+    };
+    let location = match &result.bound {
+        Some(name) => format!("output stored as \"{name}\"; load \"{name}\" to read"),
+        None => "output stored; load \"/\" to list".into(),
+    };
+    let content = format!("[{location}] ({status}, {bytes} bytes)");
+
     if !message.files.is_empty()
         || message
             .content
@@ -266,10 +280,24 @@ mod tests {
         assert_eq!(policy.kept(no_new_user).unwrap().first(), Some(&1));
     }
 
+    fn stored_ref(bytes: u64) -> crate::value::Ref {
+        crate::value::Ref {
+            id: crate::value::Id::of(&[0xab; 32]),
+            bytes,
+            kind: crate::value::Kind::Bytes,
+            media: None,
+            partial: false,
+            lines: None,
+        }
+    }
+
     #[test]
     fn optional_users_and_masking_are_bounded_and_leave_input_unchanged() {
         let mut messages = conversation();
-        messages[5].result.as_mut().unwrap().artifact = Some("outputs/1".into());
+        let result = messages[5].result.as_mut().unwrap();
+        result.exit_code = Some(0);
+        result.output_bytes = 6000;
+        result.value = Some(stored_ref(6000));
         messages.push(text(Role::User, "new work"));
         let policy = Policy {
             tail_tokens: 0,
@@ -327,5 +355,52 @@ mod tests {
             .check()
             .is_err()
         );
+    }
+
+    #[test]
+    fn masking_uses_compact_summary_strips_files_and_skips_unstored_values() {
+        let mut messages = conversation();
+        let result = messages[5].result.as_mut().unwrap();
+        result.exit_code = Some(0);
+        result.output_bytes = 6000;
+        result.value = Some(stored_ref(6000));
+        result.bound = Some("report".into());
+        result.parts = (0..4)
+            .map(|i| crate::value::Part {
+                name: format!("part{i}"),
+                value: stored_ref(1024),
+            })
+            .collect();
+        messages[5].files.push(crate::media::Media {
+            kind: crate::media::Kind::Png,
+            bytes: 4096,
+            width: 100,
+            height: 100,
+            sha256: "cd".repeat(32),
+            name: None,
+        });
+        messages.push(text(Role::User, "next"));
+
+        let policy = Policy {
+            tail_tokens: 0,
+            mask_outputs: true,
+            ..Policy::default()
+        };
+        let input = policy.input(&messages, false).unwrap();
+        let masked = input[5].content.as_deref().unwrap();
+        assert!(masked.contains("report"));
+        assert!(masked.contains("exit 0"));
+        assert!(masked.contains("6000 bytes"));
+        assert!(!masked.contains(&"ab".repeat(32)));
+        assert!(!masked.contains("part0"));
+        assert!(masked.len() < 120);
+        assert!(input[5].files.is_empty());
+        assert!(!messages[5].files.is_empty());
+
+        // Without `value`, masking leaves the tool message untouched.
+        let mut unstored = conversation();
+        unstored.push(text(Role::User, "next"));
+        let kept = policy.input(&unstored, false).unwrap();
+        assert_eq!(kept[5].content, unstored[5].content);
     }
 }

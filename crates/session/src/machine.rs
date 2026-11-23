@@ -760,7 +760,7 @@ impl Machine {
         self.deliver()?;
 
         if self.should_compact() {
-            return self.start_compact(None, false, now);
+            return self.start_compact(None, false, false, now);
         }
 
         self.request(1, Default::default(), now)
