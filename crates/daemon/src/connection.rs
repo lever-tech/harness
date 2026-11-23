@@ -88,7 +88,6 @@ impl Yielding {
             let next = if leaves {
                 YieldState::Leaving
             } else {
-                self.house.yielding.store(false, Ordering::Release);
                 YieldState::Open
             };
             match std::mem::replace(&mut *state, next) {
@@ -118,8 +117,6 @@ pub struct House {
     build: String,
     /// The clients it has greeted and serves.
     clients: AtomicUsize,
-    /// Whether an upgrade `Yield` is in flight or has been decided.
-    yielding: AtomicBool,
     /// Serializes greeting decisions and queues arrivals while a `Yield` is in
     /// flight.
     yield_state: Mutex<YieldState>,
@@ -132,7 +129,6 @@ impl House {
         Arc::new(Self {
             build,
             clients: AtomicUsize::new(0),
-            yielding: AtomicBool::new(false),
             yield_state: Mutex::new(YieldState::Open),
             journal,
         })
@@ -144,6 +140,7 @@ pub struct Connection {
     house: Arc<House>,
     output: Arc<Output>,
     attended: bool,
+    greeted: bool,
     counted: bool,
     watching: Arc<AtomicBool>,
     subscriptions: BTreeMap<String, Arc<AtomicBool>>,
@@ -162,6 +159,7 @@ impl Connection {
             }),
             house,
             attended: false,
+            greeted: false,
             counted: false,
             watching: Arc::new(AtomicBool::new(false)),
             subscriptions: BTreeMap::new(),
@@ -184,7 +182,7 @@ impl Connection {
         }
 
         match Greeting::read(line) {
-            Some(other) if self.output.client.get().is_none() && other.version != VERSION => {
+            Some(other) if !self.greeted && other.version != VERSION => {
                 self.greet(&other.build, false);
             }
             _ => self.fault(Error::new("InvalidMessage")),
@@ -207,6 +205,7 @@ impl Connection {
     /// running the owner leaves, which closes every connection unanswered,
     /// and the client starts its own.
     fn greet(&mut self, build: &str, serve: bool) {
+        self.greeted = true;
         let output = self.output.clone();
         let stay = move |leaves: bool| {
             if leaves {
@@ -248,7 +247,6 @@ impl Connection {
                     drop(state);
                     stay(false);
                 } else {
-                    self.house.yielding.store(true, Ordering::Release);
                     *state = YieldState::Pending(Vec::new());
                     drop(state);
 
@@ -269,6 +267,12 @@ impl Connection {
             return;
         }
         let Some(client) = self.output.client.get().cloned() else {
+            if self.greeted {
+                return self.fault(Error::new(match up {
+                    Up::Hello { .. } => "UnexpectedHello",
+                    _ => "MissingHello",
+                }));
+            }
             return self.hello(up);
         };
         let attended = self.attended;

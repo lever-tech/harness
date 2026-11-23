@@ -71,7 +71,7 @@ impl<H: Host> Registry<H> {
     /// anything runs stays: it is stopped first.
     pub(super) fn archive(&mut self, id: &str) -> Result<()> {
         root(id)?;
-        let path = id::find(&self.root, id).ok_or_else(|| unknown(id))?;
+        let path = self.locate(id).ok_or_else(|| unknown(id))?;
         let name = path
             .file_name()
             .and_then(OsStr::to_str)
@@ -117,7 +117,7 @@ impl<H: Host> Registry<H> {
     /// Moves the session `id` out of the list, then tells every list.
     fn take_out(&mut self, id: &str) -> Result<(PathBuf, Vec<String>)> {
         root(id)?;
-        let path = match id::find(&self.root, id) {
+        let path = match self.locate(id) {
             Some(path) => path,
             None if id::find(&self.shelf(), id).is_some() => {
                 let why = "restore it first";

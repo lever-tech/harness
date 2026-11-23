@@ -331,6 +331,24 @@ fn concurrent_arrivals_during_yield_follow_its_decision() {
     assert!(!stage.deliver());
     assert!(next_down.try_recv().is_err());
     assert!(next.is_closed());
+
+    // An unserved hello awaiting Yield faults on any second hello instead of
+    // re-entering greet or inflating the client count.
+    let other_new = format!(
+        r#"{{"type":"hello","version":{},"novel":[1],"build":"another"}}"#,
+        VERSION + 1
+    );
+    let mut stage = Stage::new();
+    stage.connection.read(other_new.as_bytes());
+    assert!(!stage.connection.is_closed());
+    stage.connection.read(other_new.as_bytes());
+    assert!(stage.connection.is_closed());
+
+    let mut stage = Stage::new();
+    stage.connection.read(other_new.as_bytes());
+    stage.connection.take(hello(BUILD));
+    assert!(stage.connection.is_closed());
+    assert!(!stage.deliver());
 }
 
 #[test]
