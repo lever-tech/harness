@@ -58,7 +58,7 @@ pub(super) fn start(
     settings: Arc<Settings>,
     registry: &Registry,
     mut call: AgentCall,
-    _number: usize,
+    number: usize,
     loads: Vec<Load>,
     grant: Arc<Grant>,
     back: Handle,
@@ -85,17 +85,28 @@ pub(super) fn start(
             let ask = loaded(&settings, &mut call, &loads).and_then(|()| ask(&call, grant));
             let reply: crate::registry::agents::Reply = Box::new(move |given| {
                 let result = catch_unwind(AssertUnwindSafe(|| {
-                    output::agent(&settings, call.tool_call_id, started, given)
+                    output::agent(
+                        &settings,
+                        call.tool_call_id,
+                        number,
+                        call.arguments.store.as_deref(),
+                        started,
+                        given,
+                    )
                 }))
                 .unwrap_or_else(|_| Err(Error::new("WorkerPanicked")))
                 .map_err(|error| error.name().into());
+                let delivered = result.is_ok();
                 terminal.send(result);
+                delivered
             });
             match ask {
-                Err(error) => reply(Err(error)),
+                Err(error) => {
+                    let _ = reply(Err(error));
+                }
                 Ok(ask) => {
                     if cancel::check(&flag).is_err() {
-                        reply(Err("Cancelled".into()));
+                        let _ = reply(Err("Cancelled".into()));
                         return;
                     }
                     let _ = inbox.send(Post::Agent {

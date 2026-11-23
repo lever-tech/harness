@@ -91,7 +91,8 @@ fn stopping_blocks_sends_until_idle() {
             name: "child".into(),
         },
         reply: Box::new(|answer| {
-            assert!(answer.unwrap().text.contains("is stopping"));
+            assert!(answer.unwrap().text().contains("is stopping"));
+            true
         }),
     });
     assert_eq!(stage.mailed(&child), ["stop", "mark 2"]);
