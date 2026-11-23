@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tests for `scripts/audit-sessions.py`.
 
-Every fixture is a synthetic v29 log in a `tempfile.TemporaryDirectory`: no test
+Every fixture is a synthetic v30 log in a `tempfile.TemporaryDirectory`: no test
 reads the owner's state directory, a real session log, or the network. Nothing
 here reads outside the repository or the temporary directory it made.
 """
@@ -84,10 +84,10 @@ class State:
 def opening(model="claude-x", profile="main", instructions=INSTRUCTIONS):
     """The records every session begins with: its header and its frame."""
     lines = [
-        {"type": "session", "version": 29, "shells": [], "directory": "/home/someone",
+        {"type": "session", "version": 30, "shells": [], "directory": "/home/someone",
          "created_ms": 1},
         {"type": "frame", "endpoint": "https://example.test/v1", "wire": "chat_completions",
-         "model": model, "effort": None, "max_tokens": None, "instructions": instructions,
+         "model": model, "max_tokens": None, "instructions": instructions,
          "tools": [], "extra_body": None, "cache_ttl": None},
     ]
     if profile is not None:
@@ -105,15 +105,18 @@ def message(role="user", content=PROMPT):
 
 
 def attempt(number=1, status=200, error=None, usage=None, retry=None, ended=1000,
-            summary=False, estimate=None, detail=None):
+            purpose="reply", estimate=None, detail=None):
     """One exchange, as `Attempt` writes it: facts, never content."""
-    return {
-        "type": "attempt", "summary": summary, "attempt": number, "http_status": status,
+    record = {
+        "type": "attempt", "attempt": number, "http_status": status,
         "error": error, "detail": detail, "at": None, "bytes": 1, "ms": 10,
         "retry_ms": retry, "output_ms": None, "answer_ms": None, "usage": usage,
         "timings": None, "body_sha256": "0123456789abcdef", "unsent_thinking": 0,
         "cost_usd_estimate": estimate, "cold_usd_estimate": None, "ended_unix_ms": ended,
     }
+    if purpose != "reply":
+        record["purpose"] = purpose
+    return record
 
 
 def done(turn=1, outcome="completed", failure=None, compacting=0):
@@ -277,7 +280,7 @@ class AuditTest(unittest.TestCase):
         lines = opening() + [
             started(),
             attempt(usage=usage(prompt=1000, completion=10, cost=0.0), estimate=0.25),
-            attempt(status=500, error="HttpStatus", detail=DETAIL, summary=True, retry=1000),
+            attempt(status=500, error="HttpStatus", detail=DETAIL, purpose="summary", retry=1000),
             {"type": "edit", "kind": "compaction",
              "entries": [{"role": "user", "content": SUMMARY}, 4]},
             done(outcome="failed", failure={"error": "ProviderError", "detail": DETAIL},
@@ -345,7 +348,18 @@ class AuditTest(unittest.TestCase):
             self.assertEqual(alone["roots"], ["sessions"])
             self.assertEqual(alone["sessions"]["total"], 1)
 
-    def test_an_older_log_is_not_v29(self):
+    def test_a_warm_attempt_is_counted_and_measured(self):
+        lines = opening() + [
+            attempt(purpose="warm", usage=usage(prompt=100, completion=1, cost=0.02)),
+        ]
+        with tempfile.TemporaryDirectory() as place:
+            State(place).write(SESSION, lines)
+            report = self.report(place)
+            self.assertEqual(report["turns"]["attempts"]["total"], 1)
+            self.assertEqual(report["turns"]["attempts"]["warm"], 1)
+            self.assertEqual(report["cost"]["unmeasured_attempts"], 0)
+
+    def test_an_older_log_is_not_v30(self):
         with tempfile.TemporaryDirectory() as place:
             state = State(place)
             older = opening()

@@ -1,7 +1,7 @@
 //! One model call: a request, the reply that streams back, and the retries
 //! of a transient failure inside the budget.
 use super::{
-    Delta, Effect, Exchange, Live, Machine, Now, Purpose, Request, Sent, Stage,
+    Delta, Effect, Exchange, Live, Machine, Now, Request, Sent, Stage,
     compact::{CompactMode, Compacting, overflow, paused},
     warm::{self, cut},
 };
@@ -13,7 +13,7 @@ use lh_core::{
     conversation::{Message, Role},
     error::{Error, Fact, Result},
     model::{ModelResult, Wire},
-    record::{Attempt, Failure},
+    record::{Attempt, Failure, Purpose},
     status::{Phase, Retry},
     time::Moment,
     usage::Speed,
@@ -119,9 +119,14 @@ impl Machine {
             started: now.at,
         });
 
+        let effort = match self.state.settings() {
+            Some(settings) => settings.effort,
+            None => self.config.default_effort,
+        };
         let request = Request {
             purpose,
             frame,
+            effort,
             messages,
             attempt,
         };
@@ -229,17 +234,19 @@ impl Machine {
             _ => None,
         };
 
-        let Failure { error, detail, at } = Failure::of(&result);
+        // A reply the budget cut is what a warm asked for: the provider kept
+        // the prompt either way, so normalize it to success before recording.
+        let cut_warm = warm && matches!(&result, Err(error) if cut(error));
+        let Failure { error, detail, at } = match cut_warm {
+            true => Failure::default(),
+            false => Failure::of(&result),
+        };
         let reply = result.as_ref().ok();
         let speed = reply.map(|reply| reply.speed);
         let timings = speed.filter(|speed| *speed != Speed::default());
-        let summary = match purpose {
-            Purpose::Reply | Purpose::Warm => false,
-            Purpose::Summary => true,
-        };
 
         self.append(Record::Attempt(Attempt {
-            summary,
+            purpose,
             attempt: requesting.attempt,
             http_status: status,
             error,
@@ -315,7 +322,7 @@ impl Machine {
             None => match requesting.mode {
                 // A reply the budget cut is what a warm asked for: the
                 // provider kept the prompt either way.
-                RequestMode::Warm if cut(&error) => self.warmed(None, now),
+                RequestMode::Warm if cut_warm => self.warmed(None, now),
                 RequestMode::Warm => self.warmed(Some(error), now),
                 _ if cancelled => self.finish(Outcome::Cancelled, None, now),
                 RequestMode::Reply

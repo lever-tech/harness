@@ -209,7 +209,7 @@ fn record_of(value: Value) -> Record {
 fn session_header() -> Record {
     record_of(json!({
         "type": "session",
-        "version": 29,
+        "version": 30,
         "shells": [],
         "directory": "/tmp",
         "created_ms": 0,

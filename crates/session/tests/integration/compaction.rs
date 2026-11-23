@@ -5,12 +5,13 @@ use lh_core::{
     conversation::{Message, PROMPT_LIMIT, Prompt, Replay, Role, Status},
     error::{Error, Fact},
     model::Wire,
+    record::Purpose,
     status::Phase,
     usage::Usage,
 };
 use lh_session::{
     fold::State,
-    machine::{Config, Delta, Effect, Input, Purpose},
+    machine::{Config, Delta, Effect, Input},
     record::{EditKind, Entry, Outcome, Record},
 };
 use serde_json::json;
@@ -263,7 +264,7 @@ fn overflow_reduces_once_then_stops_without_an_edit() {
         .log
         .iter()
         .filter_map(|record| match record {
-            Record::Attempt(attempt) if attempt.summary => Some(attempt),
+            Record::Attempt(attempt) if attempt.purpose == Purpose::Summary => Some(attempt),
             _ => None,
         })
         .collect();

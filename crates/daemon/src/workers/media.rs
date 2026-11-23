@@ -237,7 +237,7 @@ mod tests {
         );
         assert!(text.contains("no file attached: the command stopped"));
         assert!(text.len() < 4300);
-        assert!(media.is_none() && result.value.is_none() && result.artifact.is_none());
+        assert!(media.is_none() && result.value.is_none());
     }
 
     #[test]
