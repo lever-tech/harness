@@ -23,6 +23,7 @@ pub(super) struct OAuth {
     store: Store,
     net: net::Network,
     generation: Option<String>,
+    identity: Option<super::Identity>,
 }
 impl OAuth {
     pub(super) fn new(remote: &RemoteMcp, store: Store, clock: &Clock) -> Result<Self> {
@@ -31,7 +32,12 @@ impl OAuth {
             store,
             net: net::Network::new(clock)?,
             generation: None,
+            identity: None,
         })
+    }
+
+    pub(super) fn identity(&self) -> Option<super::Identity> {
+        self.identity.clone()
     }
 
     pub(super) fn token(&mut self, until: Until<'_>) -> Result<String> {
@@ -58,15 +64,48 @@ impl OAuth {
         }
         if old.refresh_at_ms > self.net.clock.wall_ms() {
             self.generation = Some(record.generation);
+            self.identity = Some(super::Identity {
+                binding: self.store.binding.clone(),
+                issuer: oauth.issuer.clone(),
+                client_id: old.client_id,
+            });
             return Ok(old.access_token);
         }
         if old.refresh_token.is_none() {
             return Err(Error::new("LoginRequired"));
         }
-        let meta = discovery::discover(&self.remote, oauth, &mut self.net, until)?;
-        // Serialize, reread, then durably tombstone before the single-use refresh.
-        let pending = held.put(None, Some(&record.generation))?;
-        let next = token::refresh(&mut self.net, &self.remote, &meta, old, until)?;
+        let (pending, next) = if let Some(endpoint) = old.token_endpoint.as_deref() {
+            // Serialize, reread, then durably tombstone before the single-use refresh.
+            let pending = held.put(None, Some(&record.generation))?;
+            let next = match token::refresh(&mut self.net, &self.remote, endpoint, &old, until)? {
+                Some(next) => next,
+                None => {
+                    let meta = discovery::discover(&self.remote, oauth, &mut self.net, until)?;
+                    token::refresh(
+                        &mut self.net,
+                        &self.remote,
+                        &meta.token_endpoint,
+                        &old,
+                        until,
+                    )?
+                    .ok_or(Error::new("LoginRequired"))?
+                }
+            };
+            (pending, next)
+        } else {
+            let meta = discovery::discover(&self.remote, oauth, &mut self.net, until)?;
+            // Serialize, reread, then durably tombstone before the single-use refresh.
+            let pending = held.put(None, Some(&record.generation))?;
+            let next = token::refresh(
+                &mut self.net,
+                &self.remote,
+                &meta.token_endpoint,
+                &old,
+                until,
+            )?
+            .ok_or(Error::new("LoginRequired"))?;
+            (pending, next)
+        };
         self.save(&held, next, &pending, until)
     }
 
@@ -78,9 +117,22 @@ impl OAuth {
         until: Until<'_>,
     ) -> Result<String> {
         check(&self.net.clock, until)?;
+        let issuer = self
+            .remote
+            .oauth
+            .as_ref()
+            .ok_or(Error::new("McpOAuthNotConfigured"))?
+            .issuer
+            .clone();
         let access = next.access_token.clone();
+        let client_id = next.client_id.clone();
         let refresh_at = next.refresh_at_ms;
         self.generation = Some(held.put(Some(next), Some(expected))?);
+        self.identity = Some(super::Identity {
+            binding: self.store.binding.clone(),
+            issuer,
+            client_id,
+        });
         check(&self.net.clock, until)?;
         if refresh_at <= self.net.clock.wall_ms() {
             return Err(Error::new("LoginRequired"));
@@ -92,6 +144,7 @@ impl OAuth {
         if let Some(generation) = self.generation.take() {
             let _ = self.store.refuse(&generation);
         }
+        self.identity = None;
     }
 
     pub(super) fn login(&mut self, until: Until<'_>, out: &mut dyn Write) -> Result<()> {
@@ -194,6 +247,13 @@ fn authorization(
 }
 fn safe(error: Error) -> Error {
     Error::new(error.name())
+}
+
+#[cfg(test)]
+impl OAuth {
+    pub(crate) fn script_net(&mut self, replies: Vec<Vec<u8>>) -> tests::Sent {
+        tests::script(&mut self.net, replies)
+    }
 }
 
 #[cfg(test)]
