@@ -5,6 +5,7 @@ use lh_core::{
     argv::Shell,
     conversation::Message,
     grant::Grant,
+    media::Media,
     record::{Attempt, Dispatch, Failure, Frame, InputOrigin, PolicyRecord, Settings},
     status::Timing,
 };
@@ -146,6 +147,9 @@ pub struct Accepted {
     /// them: what comes back to a sender who takes the prompt back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub own: Option<usize>,
+    /// Media files attached to the prompt, stored in `objects/`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<Media>,
     pub at_ms: u64,
     #[serde(default, skip_serializing_if = "InputOrigin::is_view")]
     pub origin: InputOrigin,

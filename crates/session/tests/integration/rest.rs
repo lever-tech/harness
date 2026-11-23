@@ -28,6 +28,7 @@ fn told(session: &mut Session, key: u64, text: &str) {
         client: "0000000000000001".into(),
         key,
         text: text.into(),
+        files: Vec::new(),
         origin: InputOrigin::Children,
         grant: None,
     });

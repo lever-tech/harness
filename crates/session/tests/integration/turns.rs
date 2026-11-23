@@ -405,6 +405,7 @@ fn a_stopped_turn_gives_queued_prompts_back_and_a_prompt_is_taken_once() {
         client: CLIENT.into(),
         key: 2,
         text: "second".into(),
+        files: Vec::new(),
         origin: InputOrigin::View,
         grant: None,
     });
@@ -532,6 +533,7 @@ fn what_its_sender_wrote_of_a_prompt_is_kept_with_it() {
         client: CLIENT.into(),
         key,
         text: text.into(),
+        files: Vec::new(),
         origin: InputOrigin::View,
         grant: None,
     };
@@ -562,4 +564,65 @@ fn what_its_sender_wrote_of_a_prompt_is_kept_with_it() {
     // The log reads back as the session it was.
     let resumed = Session::resumed(auto(), session.log.clone());
     assert_eq!(resumed.machine.state().turns(), 1);
+}
+
+#[test]
+fn input_files_are_delivered_and_bounded_by_files_limit() {
+    use lh_core::media::{FILES_LIMIT, Kind, Media};
+
+    let file = |index: usize| Media {
+        kind: Kind::Png,
+        bytes: 64,
+        width: 1,
+        height: 1,
+        sha256: format!("{index:064x}"),
+        name: Some(format!("img-{index}.png")),
+    };
+
+    // At the limit: accepted and delivered onto the user message.
+    let mut session = Session::new(Config::default());
+    let at_limit: Vec<Media> = (0..FILES_LIMIT).map(file).collect();
+    session.feed(Input::Prompt {
+        attended: false,
+        client: CLIENT.into(),
+        key: 1,
+        text: "look".into(),
+        own: None,
+        files: at_limit.clone(),
+        origin: InputOrigin::View,
+        grant: None,
+    });
+    assert!(
+        !session.has(|effect| matches!(effect, Effect::Refused { .. })),
+        "FILES_LIMIT files should be accepted"
+    );
+    let delivered = session
+        .log
+        .iter()
+        .find_map(|record| match record {
+            Record::Message {
+                message,
+                input: Some(1),
+            } => Some(message.files.clone()),
+            _ => None,
+        })
+        .expect("user message delivered");
+    assert_eq!(delivered, at_limit);
+    assert!(lh_session::fold::State::replay(&session.log).is_ok());
+
+    // Over the limit: refused cleanly, nothing written to the log.
+    let mut session = Session::new(Config::default());
+    let over_limit: Vec<Media> = (0..=FILES_LIMIT).map(file).collect();
+    session.feed(Input::Prompt {
+        attended: false,
+        client: CLIENT.into(),
+        key: 1,
+        text: "too many".into(),
+        own: None,
+        files: over_limit,
+        origin: InputOrigin::View,
+        grant: None,
+    });
+    assert!(session.has(|effect| matches!(effect, Effect::Refused { key: 1, .. })));
+    assert!(!session.log.iter().any(|r| matches!(r, Record::Input(_))));
 }

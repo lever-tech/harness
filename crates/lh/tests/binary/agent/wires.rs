@@ -204,11 +204,13 @@ fn a_view_call_sends_its_file_and_a_later_turn_needs_it_unchanged() {
         fs::write(dir.join("shot.png"), &png).unwrap();
         lh_testkit::succeeded(&run(dir, "look"));
         let session = crate::command::path(dir, "session");
-        let stored: Vec<_> = (fs::read_dir(&session).unwrap())
+        let legacy: Vec<_> = (fs::read_dir(&session).unwrap())
             .map(|entry| entry.unwrap().path())
             .filter(|path| path.to_string_lossy().contains("/media-"))
             .collect();
-        assert_eq!(stored.len(), 1);
+        assert!(legacy.is_empty(), "legacy media- files should not exist");
+        let digest = lh_core::digest::hex(&lh_host::file::sha256(&png));
+        let stored = [session.join("objects").join(digest)];
         assert_eq!(fs::read(&stored[0]).unwrap(), png);
         // The adapter can rediscover this single real session after restart.
         crate::command::stop(dir);
