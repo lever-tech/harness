@@ -113,15 +113,47 @@ impl Accepted {
     }
 
     fn reject(self) {
-        let _ = match self {
-            Self::Port(mut peer) => peer
-                .set_write_timeout(Some(OVERLOAD_WRITE))
-                .and_then(|()| http::busy(&mut peer)),
+        match self {
+            Self::Port(mut peer) => {
+                let _ = peer
+                    .set_write_timeout(Some(OVERLOAD_WRITE))
+                    .and_then(|()| http::busy(&mut peer))
+                    .and_then(|()| peer.shutdown(Shutdown::Write));
 
-            Self::File(mut peer) => peer
-                .set_write_timeout(Some(OVERLOAD_WRITE))
-                .and_then(|()| http::busy(&mut peer)),
-        };
+                // Drain already-buffered request bytes without blocking so
+                // close() does not send a TCP RST that discards the 503.
+                if peer.set_nonblocking(true).is_ok() {
+                    let mut sink = [0u8; 4096];
+                    let _ = peer.read(&mut sink);
+                }
+            }
+
+            Self::File(mut peer) => {
+                let _ = peer
+                    .set_write_timeout(Some(OVERLOAD_WRITE))
+                    .and_then(|()| http::busy(&mut peer))
+                    .and_then(|()| peer.shutdown(Shutdown::Write));
+            }
+        }
+    }
+}
+
+/// One occupied slot of `PEERS`, released on drop even if the peer thread panics.
+struct PeerSlot(Arc<Served>);
+
+impl PeerSlot {
+    fn acquire(served: &Arc<Served>) -> Option<Self> {
+        if served.peers.fetch_add(1, Ordering::SeqCst) >= PEERS {
+            served.peers.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        Some(Self(Arc::clone(served)))
+    }
+}
+
+impl Drop for PeerSlot {
+    fn drop(&mut self) {
+        self.0.peers.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -168,23 +200,20 @@ pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8
 
         // One more than there is room for is turned away with 503 under a
         // short write deadline so a stalled peer cannot freeze accept().
-        if served.peers.fetch_add(1, Ordering::SeqCst) >= PEERS {
-            served.peers.fetch_sub(1, Ordering::SeqCst);
+        let Some(slot) = PeerSlot::acquire(&served) else {
             accepted.reject();
-            continue;
-        }
-
-        let Ok((reader, writer)) = accepted.into_peer() else {
-            served.peers.fetch_sub(1, Ordering::SeqCst);
             continue;
         };
 
-        let served = served.clone();
+        let Ok((reader, writer)) = accepted.into_peer() else {
+            continue;
+        };
+
         let peer = thread::Builder::new().name("serve-peer".into());
 
         peer.spawn(move || {
-            served.peer(reader, writer);
-            served.peers.fetch_sub(1, Ordering::SeqCst);
+            let slot = slot;
+            slot.0.peer(reader, writer);
         })?;
     }
 }
@@ -290,7 +319,10 @@ impl Served {
         let mut reader = BufReader::new(reader);
 
         while let Ok(Some(request)) = http::read(&mut reader) {
-            if !self.prefix.is_empty() && request.path == self.prefix {
+            if !self.prefix.is_empty()
+                && request.path == self.prefix
+                && matches!(request.method.as_str(), "GET" | "HEAD")
+            {
                 let location = format!("{}/", self.prefix);
 
                 if http::redirect(&mut writer, &location).is_err() {
@@ -647,9 +679,12 @@ mod tests {
     }
 
     #[test]
-    fn a_rejected_peer_receives_service_unavailable() {
-        let (server, mut client) = UnixStream::pair().unwrap();
+    fn a_rejected_peer_receives_service_unavailable_on_unix_and_tcp() {
+        assert_eq!(IDLE, Duration::from_secs(30));
+        assert_eq!(OVERLOAD_WRITE, Duration::from_millis(100));
 
+        // Unix socket rejection.
+        let (server, mut client) = UnixStream::pair().unwrap();
         Accepted::File(server).reject();
 
         let mut response = String::new();
@@ -657,5 +692,54 @@ mod tests {
         assert!(response.starts_with("HTTP/1.1 503 Service Unavailable\r\n"));
         assert!(response.contains("connection: close\r\n"));
         assert!(response.ends_with("\r\n\r\ntoo many connections"));
+
+        // TCP rejection even with an unread client request in the receive buffer.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(address).unwrap();
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let (server, _) = listener.accept().unwrap();
+        Accepted::Port(server).reject();
+
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 503 Service Unavailable\r\n"));
+        assert!(response.contains("connection: close\r\n"));
+        assert!(response.ends_with("\r\n\r\ntoo many connections"));
+    }
+
+    #[test]
+    fn peer_slot_enforces_bound_and_releases_on_panic() {
+        let served = Arc::new(Served {
+            prefix: String::new(),
+            state: PathBuf::new(),
+            launch: Launch {
+                program: PathBuf::new(),
+                config: None,
+                wait: Duration::ZERO,
+                attended: false,
+                client: None,
+                build: String::new(),
+            },
+            streams: Mutex::default(),
+            peers: AtomicUsize::new(0),
+        });
+
+        let slots: Vec<PeerSlot> = (0..PEERS)
+            .map(|_| PeerSlot::acquire(&served).expect("slot within PEERS"))
+            .collect();
+        assert!(PeerSlot::acquire(&served).is_none());
+        drop(slots);
+        assert_eq!(served.peers.load(Ordering::SeqCst), 0);
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _slot = PeerSlot::acquire(&served).unwrap();
+            assert_eq!(served.peers.load(Ordering::SeqCst), 1);
+            panic!("simulated peer panic");
+        }));
+        assert!(result.is_err());
+        assert_eq!(served.peers.load(Ordering::SeqCst), 0);
     }
 }

@@ -1462,6 +1462,34 @@ fn connect_utc_offset_shifts_rendered_footer_times() {
         footer["text"],
         "ended · 1970-01-01 02:00\n0 in · 0 out · 0 cached"
     );
+
+    // Extreme offsets are clamped to real timezone bounds (-12:00..=+14:00).
+    for (raw, expected) in [
+        (-999_999, "1969-12-31 12:00"),
+        (999_999, "1970-01-01 14:00"),
+    ] {
+        let mut bounded = Page::new();
+        bounded.act(json!({
+            "type": "connect",
+            "client": CLIENT,
+            "utc_offset_seconds": raw,
+        }));
+        bounded.down(&hello());
+        bounded.down(&briefs(vec![brief(SESSION)]));
+        bounded.act(json!({"type": "select", "session": SESSION}));
+        bounded.down(&head_of(SESSION, 1));
+        bounded.down(&record(1, started(1)));
+        bounded.down(&record(2, said("done")));
+        let answer = bounded.down(&record(3, done(1)));
+
+        let footer = block(&answer, "footer:1:turn");
+        assert!(
+            footer["text"]
+                .as_str()
+                .is_some_and(|text| text.starts_with(&format!("ended · {expected}\n"))),
+            "raw={raw}: {footer:?}"
+        );
+    }
 }
 
 #[test]
