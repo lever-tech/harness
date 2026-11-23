@@ -111,17 +111,35 @@ fn history_presses_select_and_fold_unless_a_question_has_the_keys() {
     assert_eq!(app.focus(), Focus::Question);
 }
 
-/// A press below the draft border restores editing without moving its caret.
+/// A press below the draft border restores editing and places the caret at `(row, column)`.
 #[test]
 fn pressing_a_draft_row_returns_focus_to_the_composer() {
     let mut app = following();
     kind(&mut app, "keep editing");
     press(&mut app, Key::new(Code::Esc));
     let border = row(&mut app, "─ root ");
-    point(&mut app, MouseKind::Press, 3, border + 1);
+    point(&mut app, MouseKind::Press, 4, border + 1);
     assert_eq!(app.focus(), Focus::Composer);
-    kind(&mut app, " here");
-    assert!(text(&mut app).contains("keep editing here"));
+    kind(&mut app, " on");
+    assert!(text(&mut app).contains("keep on editing"));
+
+    // Clicking past the end of the line places the caret at the end.
+    point(&mut app, MouseKind::Press, 40, border + 1);
+    kind(&mut app, "!");
+    assert!(text(&mut app).contains("keep on editing!"));
+}
+
+/// Clicking a row of a multi-line draft moves the caret to that visual row and column.
+#[test]
+fn pressing_a_multiline_draft_row_places_the_caret_on_that_row() {
+    let mut app = following();
+    app.handle(Occurrence::Paste("alpha\nbeta\ngamma".into()), 0);
+    let border = row(&mut app, "─ root ");
+
+    point(&mut app, MouseKind::Press, 2, border + 2);
+    kind(&mut app, "X");
+    let screen = text(&mut app);
+    assert!(screen.contains("alpha\nbeXta\ngamma"), "{screen}");
 }
 
 /// The parent's name on the left badge goes to the parent, and every

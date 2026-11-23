@@ -73,6 +73,7 @@ impl App {
             }
         } else if row >= self.editor_top {
             self.view.base = Focus::Composer;
+            self.view.composer.click(row - self.editor_top, column);
         } else if row + 1 == self.editor_top && column < self.badge {
             // The parent's name goes to the parent; the rest lists them all.
             match self.parent_at(column) {

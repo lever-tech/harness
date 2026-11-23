@@ -129,7 +129,7 @@ fn the_list_stands_over_the_border_and_the_query_with_the_cursor_in_sight() {
         [
             "stop     stop the turn            ctrl+c",
             "compact  summarize the context now",
-            "─ commands ─────────────────────────────",
+            "─ commands ─────────────────────── 1/3 ─",
             "s",
         ]
     );
@@ -199,7 +199,7 @@ fn a_notice_stands_over_the_border_and_the_list_gives_it_a_row() {
             "compact  summarize the context now",
             "name     name the session",
             "the profile is now sol",
-            "─ commands ─────────────────────────────",
+            "─ commands ─────────────────────── 1/4 ─",
             "",
         ]
     );
@@ -210,7 +210,7 @@ fn a_notice_stands_over_the_border_and_the_list_gives_it_a_row() {
     let (lines, _) = menu.screen(40, 2, Some(notice));
     assert_eq!(
         lines.iter().map(Line::text).collect::<Vec<_>>(),
-        ["─ commands ─────────────────────────────", ""]
+        ["─ commands ─────────────────────── 1/4 ─", ""]
     );
 }
 
@@ -252,17 +252,58 @@ fn with_nothing_to_list_what_is_typed_is_all_there_is() {
     assert_eq!(menu.chosen(), None);
     assert_eq!(menu.query(), "review");
 
+    // Single-line by default: pasted newlines become spaces, newline chords do nothing.
     menu.paste(" of the\nparser");
-    assert_eq!(menu.query(), "review of the\nparser");
+    assert_eq!(menu.query(), "review of the parser");
+    menu.key(Key::new(Code::Enter));
+    menu.key(Key::control('j'));
+    menu.key(Key::control('m'));
+    assert_eq!(menu.query(), "review of the parser");
 
+    // No items means no match count on the border.
     let (lines, caret) = menu.screen(20, 9, None);
     assert_eq!(lines.len(), 9);
-    assert_eq!(lines[7].text(), "review of the");
-    assert_eq!(caret, Some((8, 6)));
+    assert_eq!(lines[6].text(), "─ name ─────────────");
+    assert_eq!(lines[7].text(), "review of the parser");
+    assert_eq!(caret, Some((8, 0)));
 
     // A press on the empty rows above the border chooses nothing.
     assert!(menu.hit(0, 0, 40).is_none());
-    assert!(menu.hit(6, 0, 40).is_none());
+    assert!(menu.hit(5, 0, 40).is_none());
+
+    // Opting into multiline keeps pasted and typed newlines.
+    let mut multi: Menu<()> = Menu::new("deny", Vec::new()).multiline().typed("review");
+    multi.paste(" of the\nparser");
+    assert_eq!(multi.query(), "review of the\nparser");
+    multi.key(Key::control('j'));
+    assert_eq!(multi.query(), "review of the\nparser\n");
+}
+
+#[test]
+fn the_border_counts_matches_and_tracks_the_cursor() {
+    let mut menu = commands();
+    let border = |menu: &mut Menu<&'static str>, width| {
+        let (lines, _) = menu.screen(width, 6, None);
+        lines[4].text()
+    };
+
+    assert!(border(&mut menu, 40).ends_with(" 1/4 ─"));
+    menu.step(Way::On);
+    assert!(border(&mut menu, 40).ends_with(" 2/4 ─"));
+
+    // Narrowing updates the denominator and resets the cursor to 1.
+    kind(&mut menu, "s");
+    assert!(border(&mut menu, 40).ends_with(" 1/3 ─"));
+    menu.step(Way::On);
+    assert!(border(&mut menu, 40).ends_with(" 2/3 ─"));
+
+    // Zero matches shows 0/{total}.
+    kind(&mut menu, "zzz");
+    assert!(border(&mut menu, 40).ends_with(" 0/4 ─"));
+
+    // Narrow screens drop the count before overflowing or losing the leading rule.
+    menu.clear();
+    assert_eq!(border(&mut menu, 4), "────");
 }
 
 #[test]

@@ -221,3 +221,17 @@ fn undo_redo_and_paste() {
     press(&mut editor, "ctrl+shift+z");
     assert_at(&mut editor, "one\n世界[2JtwY|o");
 }
+
+/// Single-line composers ignore newline chords and turn pasted newlines into spaces.
+#[test]
+fn single_line_ignores_newlines_and_flattens_paste() {
+    let mut editor = Composer::single_line();
+    typing(&mut editor, "hello");
+    assert!(!press(&mut editor, "enter"));
+    assert!(!press(&mut editor, "ctrl+j"));
+    assert!(!press(&mut editor, "ctrl+m"));
+    assert_at(&mut editor, "hello|");
+
+    editor.paste("\r\nworld\nagain").unwrap();
+    assert_at(&mut editor, "hello world again|");
+}

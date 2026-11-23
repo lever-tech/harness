@@ -112,3 +112,31 @@ fn send_and_set_reset_undo() {
     press(&mut editor, "ctrl+z");
     assert_eq!(editor.text(), "restored");
 }
+
+/// Replacing the whole draft records one undo step and keeps prior history.
+#[test]
+fn replace_preserves_undo_and_refuses_over_limit() {
+    let mut editor = Composer::new();
+    typing(&mut editor, "first");
+    press(&mut editor, "enter");
+    typing(&mut editor, "second");
+
+    // An unchanged replace leaves undo alone.
+    editor.replace("first\nsecond".into()).unwrap();
+    // Over-limit replace fails without touching text or undo.
+    let over = "x".repeat(PROMPT_LIMIT + 1);
+    assert_eq!(editor.replace(over), Err(Refused::PromptLimit));
+    assert_eq!(editor.text(), "first\nsecond");
+
+    editor.replace("from editor".into()).unwrap();
+    assert_eq!(editor.text(), "from editor");
+
+    press(&mut editor, "ctrl+z");
+    assert_eq!(editor.text(), "first\nsecond");
+    press(&mut editor, "ctrl+z");
+    assert_eq!(editor.text(), "first\n");
+    press(&mut editor, "ctrl+shift+z");
+    assert_eq!(editor.text(), "first\nsecond");
+    press(&mut editor, "ctrl+shift+z");
+    assert_eq!(editor.text(), "from editor");
+}

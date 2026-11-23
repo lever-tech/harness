@@ -87,7 +87,7 @@ impl<T> Menu<T> {
     pub fn new(title: &str, items: Vec<Item<T>>) -> Self {
         let mut menu = Self {
             title: title.into(),
-            query: Composer::new(),
+            query: Composer::single_line(),
             items,
             left: Vec::new(),
             at: 0,
@@ -99,6 +99,12 @@ impl<T> Menu<T> {
 
         menu.filter();
         menu
+    }
+
+    /// Allow multiple lines in the query, for free-form text arguments.
+    pub fn multiline(mut self) -> Self {
+        self.query = Composer::new();
+        self
     }
 
     /// The menu with `text` typed already.
@@ -460,7 +466,20 @@ impl<T> Menu<T> {
         badge
             .spans
             .extend(Line::new(Style::Muted, &format!("{} ", self.title)).spans);
-        let aside = Line::default();
+        let count = if self.items.is_empty() {
+            Line::default()
+        } else {
+            let text = match self.left.len() {
+                0 => format!("0/{}", self.items.len()),
+                shown => format!("{}/{shown}", self.at + 1),
+            };
+            Line::new(Style::Muted, &format!(" {text} ")).and(Style::Chrome, "─".into())
+        };
+        let aside = if columns(&count.text()) < usize::from(width) {
+            count
+        } else {
+            Line::default()
+        };
         let typed = composer_paint::bottom(&mut self.query, width, height, &badge, &aside);
 
         let (width, height) = (usize::from(width), usize::from(height));

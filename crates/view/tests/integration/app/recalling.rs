@@ -46,10 +46,12 @@ fn the_command_lists_them_and_the_one_chosen_goes_in_the_draft() {
     kind(&mut app, "recall");
     assert!(enter(&mut app).is_empty());
 
-    assert_eq!(
-        border(&mut app).trim_end_matches('─'),
-        "─ recall · a prompt written before "
+    let top = border(&mut app);
+    assert!(
+        top.starts_with("─ recall · a prompt written before ─"),
+        "{top}"
     );
+    assert!(top.ends_with(" 1/2 ─"), "{top}");
 
     let listed = listed(&mut app);
     assert_eq!(listed[0], "go on");
