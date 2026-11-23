@@ -9,6 +9,7 @@ use std::collections::VecDeque;
 pub(super) struct Http {
     client: Arc<Client>,
     url: String,
+    oauth_server: Option<String>,
     dialect: McpDialect,
     version: String,
     session: Option<String>,
@@ -32,8 +33,9 @@ struct Reply {
 impl Http {
     pub(super) fn new(
         remote: &RemoteMcp,
+        name: &str,
         dialect: McpDialect,
-        clock: &Clock,
+        client: Arc<Client>,
     ) -> Result<Self, Failure> {
         mcp_url(&remote.url, remote.allow_http).map_err(|_| protocol("invalid destination"))?;
         mcp_headers(&remote.headers).map_err(|_| protocol("invalid static headers"))?;
@@ -45,11 +47,9 @@ impl Http {
                 .collect(),
         );
         Ok(Self {
-            client: Arc::new(
-                Client::with_environment(None, false, &[], clock.clone())
-                    .map_err(|_| protocol("HTTP setup failed"))?,
-            ),
+            client,
             url: remote.url.clone(),
+            oauth_server: remote.oauth.as_ref().map(|_| name.into()),
             dialect,
             version: match dialect {
                 McpDialect::Current => dialect::CURRENT,
@@ -204,7 +204,7 @@ impl Http {
             for challenge in &reply.challenges {
                 self.credentials.refused(challenge);
             }
-            return Err(Failure::Failed("sign in".into()));
+            return Err(credentials::sign_in(self.oauth_server.as_deref()));
         }
         if matches!(reply.status, 400 | 404 | 406 | 415) {
             return Err(Failure::Incompatible(Incompatibility::Http(reply.status)));
@@ -342,7 +342,17 @@ impl Http {
             if code == -32601 {
                 return Err(Failure::Incompatible(Incompatibility::UnknownMethod));
             }
-            return Err(protocol(&format!("RPC error {code}")));
+            let words = error
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|words| !words.is_empty())
+                .map(|words| text::escape(text::prefix(words, 1024), &[]));
+            let detail = match words {
+                Some(words) => format!("RPC error {code}: {}", text::prefix(&words, 1024)),
+                None => format!("RPC error {code}"),
+            };
+            return Err(protocol(&detail));
         }
         let result = &message["result"];
         if result
@@ -419,7 +429,7 @@ impl Transport for Http {
     fn close(&mut self) {
         self.closed = true;
         self.incoming.clear();
-        self.client.clear_pool();
+
     }
 }
 
@@ -529,7 +539,11 @@ fn after_dispatch(error: Failure, message: &Value) -> Failure {
         Failure::Incompatible(Incompatibility::UnknownMethod) => {
             Failure::Failed(Incompatibility::UnknownMethod.message())
         }
-        Failure::Failed(reason) if reason == "sign in" || reason.starts_with("MCP: RPC error ") => {
+        Failure::Failed(reason)
+            if reason == "sign in"
+                || reason.starts_with("sign in:")
+                || reason.starts_with("MCP: RPC error ") =>
+        {
             Failure::Failed(reason)
         }
         _ => protocol("call failed after dispatch; remote outcome unknown; not replayed"),
