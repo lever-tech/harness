@@ -719,9 +719,10 @@ impl<'a> Capture<'a> {
             return Ok(true);
         }
         if matches!(self.exit, ExitWatch::Exited) {
-            // The leader was already gone when the watch attached: report exit
-            // once without sleeping in `poll`.
-            self.exit = ExitWatch::Disarmed;
+            // The leader entered exit before the watch attached: return at once
+            // so `watch` can check `exited(pid)`, and keep `TICK`-bounded polls
+            // until `exited(pid)` confirms zombie state.
+            self.exit = ExitWatch::Unavailable;
             return Ok(false);
         }
         let Some(timeout_ms) = self.poll_timeout_ms(deadline) else {
@@ -755,12 +756,14 @@ impl<'a> Capture<'a> {
         // SAFETY: `ptr` is either null with count 0 or points to `fds.len()`
         // initialized, live `pollfd` entries for the duration of the call.
         let ready = unsafe { libc::poll(ptr, fds.len() as libc::nfds_t, timeout_ms) };
-        // An exit is news once: the descriptor stays readable.
+        // An exit fd stays readable once triggered; stop polling it, but keep
+        // `TICK`-bounded waits until `exited(pid)` confirms zombie state (on
+        // macOS `NOTE_EXIT` can fire in `exit1()` before `waitid` sees `SZOMB`).
         if ready > 0
             && let Some(index) = exit_index
             && fds[index].revents != 0
         {
-            self.exit = ExitWatch::Disarmed;
+            self.exit = ExitWatch::Unavailable;
         }
         Ok(false)
     }
@@ -780,6 +783,9 @@ impl<'a> Capture<'a> {
     /// Reads output until the leader exits, the capture fails, the flag is
     /// set, or the deadline passes. Returns the end that says which.
     fn watch(&mut self, pid: libc::pid_t, deadline: Instant, flag: &Flag) -> End {
+        if cancel::check(flag).is_err() {
+            return (Status::Cancelled, None);
+        }
         let wake = match flag.wake_fd() {
             Ok(fd) => fd,
             Err(error) => return failed(&error),
