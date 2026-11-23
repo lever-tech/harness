@@ -41,11 +41,84 @@ fn listed(list: &Receiver<Down>) -> Vec<Brief> {
     }
 }
 
+/// Test-only inspection helpers for `agents::Answer`.
+pub(super) trait AnswerExt {
+    fn text(&self) -> String;
+    fn value(&self) -> Option<&str>;
+    fn parts(&self) -> Vec<(&str, &str)>;
+}
+
+impl AnswerExt for lh_daemon::registry::agents::Answer {
+    fn text(&self) -> String {
+        use lh_daemon::registry::agents::{Answer, Body};
+        match self {
+            Answer::Plain(text) => text.clone(),
+            Answer::Wait { preface, sections } => {
+                let mut text = String::new();
+                if let Some(preface) = preface {
+                    text.push_str(preface);
+                }
+                for (index, section) in sections.iter().enumerate() {
+                    if index > 0 || preface.is_some() {
+                        text.push_str("\n\n");
+                    }
+                    text.push_str(&section.header);
+                    match &section.body {
+                        None => {}
+                        Some(Body::Answer(answer)) => {
+                            text.push('\n');
+                            text.push_str(answer);
+                        }
+                        Some(Body::Note(note)) => {
+                            text.push('\n');
+                            text.push_str(note);
+                        }
+                    }
+                }
+                text.push('\n');
+                text
+            }
+        }
+    }
+
+    fn value(&self) -> Option<&str> {
+        use lh_daemon::registry::agents::{Answer, Body};
+        let Answer::Wait { sections, .. } = self else {
+            return None;
+        };
+        let [section] = sections.as_slice() else {
+            return None;
+        };
+        match &section.body {
+            Some(Body::Answer(answer)) => Some(answer),
+            _ => None,
+        }
+    }
+
+    fn parts(&self) -> Vec<(&str, &str)> {
+        use lh_daemon::registry::agents::{Answer, Body};
+        let Answer::Wait { sections, .. } = self else {
+            return Vec::new();
+        };
+        if sections.len() <= 1 {
+            return Vec::new();
+        }
+        sections
+            .iter()
+            .filter_map(|section| match &section.body {
+                Some(Body::Answer(answer)) => Some((section.name.as_str(), answer.as_ref())),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
 /// A reply that lands in a channel.
 pub(super) fn reply() -> (Reply, Receiver<std::result::Result<String, String>>) {
     let (sender, receiver) = channel();
     let reply: Reply = Box::new(move |text| {
         let _ = sender.send(text.map(|answer| answer.text()));
+        true
     });
 
     (reply, receiver)

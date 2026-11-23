@@ -11,15 +11,15 @@ use lh_host::{
     executor,
     objects::{Objects, Writer},
 };
-use std::process::ExitStatus;
+use std::{path::Path, process::ExitStatus};
 
-/// Bytes of an MCP call's answer the model reads at most. `output_bytes`
-/// is each shell's, so no field of the profile speaks for a server: this is
-/// what a shell that names none reads.
-pub(super) const MCP_OUTPUT_BYTES: usize = lh_core::argv::SHELL_OUTPUT_BYTES as usize;
+/// Bytes of a non-shell tool's answer (MCP or `agent` wait) the model reads at
+/// most before middle-cutting: what a shell that names no `output_bytes` reads.
+pub(super) const OUTPUT_BYTES: usize = lh_core::argv::SHELL_OUTPUT_BYTES as usize;
 
-/// Bytes of an agent wait's answer the model reads at most before middle-cutting.
-const AGENT_OUTPUT_BYTES: usize = MCP_OUTPUT_BYTES;
+/// Smallest inline slice worth showing per child in a multi-child wait; below
+/// this threshold, emit only a `load` / `wait` pointer.
+const MIN_INLINE_SHARE: usize = 256;
 
 /// Formats an `agent` call's result: stores single-child answers as `value` and
 /// newly-given multi-child answers as `parts`, honoring `store` and middle-cut bounds.
@@ -35,15 +35,25 @@ pub(super) fn agent(
         Err(error) => (1, error, None, Vec::new()),
         Ok(Answer::Plain(text)) => (0, text, None, Vec::new()),
         Ok(Answer::Wait { preface, sections }) => {
-            let objects = Objects::open(&settings.directory)?;
-            let (text, value, parts) =
-                render_wait(&objects, number, store, preface.as_deref(), &sections)?;
+            let (text, value, parts) = render_wait(
+                &settings.directory,
+                number,
+                store,
+                preface.as_deref(),
+                &sections,
+            )?;
             (0, text, value, parts)
         }
     };
+    let output_bytes = match &value {
+        Some(value) => value.bytes as usize,
+        None => parts.iter().fold(0usize, |sum, part| {
+            sum.saturating_add(part.value.bytes as usize)
+        }),
+    };
     let elapsed = settings.clock.since_moment(started);
     let result = lh_core::conversation::ToolResult {
-        output_bytes: value.as_ref().map_or(0, |value| value.bytes as usize),
+        output_bytes,
         value,
         parts,
         exit_code: Some(code),
@@ -54,18 +64,39 @@ pub(super) fn agent(
     Ok(Message::tool(id, result, text))
 }
 
+fn put_answer(objects: &mut Option<Objects>, directory: &Path, answer: &str) -> Result<Ref> {
+    let store = match objects {
+        Some(store) => store,
+        None => objects.insert(Objects::open(directory)?),
+    };
+    store.put(answer.as_bytes(), VALUE_LIMIT, Kind::Bytes)
+}
+
 fn render_wait(
-    objects: &Objects,
+    directory: &Path,
     number: usize,
     store: Option<&str>,
     preface: Option<&str>,
     sections: &[Section],
 ) -> Result<(String, Option<Ref>, Vec<Part>)> {
-    let keep = AGENT_OUTPUT_BYTES;
+    let mut objects = None;
 
     if let [section] = sections {
-        return render_single_wait(objects, number, store, keep, section);
+        debug_assert!(preface.is_none(), "single-child wait cannot have a preface");
+        return render_single_wait(
+            &mut objects,
+            directory,
+            number,
+            store,
+            OUTPUT_BYTES,
+            section,
+        );
     }
+
+    debug_assert!(
+        store.is_none(),
+        "store is only valid for a single-child wait"
+    );
 
     let mut text = String::new();
     if let Some(preface) = preface {
@@ -73,6 +104,12 @@ fn render_wait(
     }
 
     let mut parts = Vec::new();
+    let mut remaining = OUTPUT_BYTES;
+    let mut left = sections
+        .iter()
+        .filter(|section| matches!(section.body, Some(Body::Answer(_))))
+        .count();
+
     for (index, section) in sections.iter().enumerate() {
         if index > 0 || preface.is_some() {
             text.push_str("\n\n");
@@ -86,24 +123,39 @@ fn render_wait(
                 text.push_str(note);
             }
             Some(Body::Answer(answer)) => {
+                let share = remaining / left;
+                left -= 1;
                 text.push('\n');
-                let fresh = !parts.iter().any(|part: &Part| part.name == section.name);
-                if fresh && parts.len() < PARTS_LIMIT {
-                    let value = objects.put(answer.as_bytes(), VALUE_LIMIT, Kind::Bytes)?;
+
+                if parts.len() < PARTS_LIMIT {
+                    debug_assert!(!parts.iter().any(|part: &Part| part.name == section.name));
+                    let value = put_answer(&mut objects, directory, answer)?;
                     parts.push(Part {
                         name: section.name.clone(),
                         value,
                     });
                     let reference = format!("{number}/{}", section.name);
-                    text.push_str(&view(answer, keep, &reference));
-                } else if answer.len() <= keep {
+                    if answer.len() <= share {
+                        text.push_str(answer);
+                        remaining -= answer.len();
+                    } else if share < MIN_INLINE_SHARE {
+                        text.push_str(&view(answer, 0, &reference));
+                    } else {
+                        remaining = remaining.saturating_sub(share);
+                        text.push_str(&view(answer, share, &reference));
+                    }
+                } else if answer.len() <= share {
                     text.push_str(answer);
-                } else {
-                    text.push_str(lh_core::text::prefix(answer, keep));
+                    remaining -= answer.len();
+                } else if share < MIN_INLINE_SHARE {
                     text.push_str(&format!(
-                        "\n[truncated; {{\"wait\": [\"{}\"]}} gives the whole answer]",
+                        "[{} bytes omitted; {{\"wait\": [\"{}\"]}} gives the whole answer]",
+                        answer.len(),
                         section.name
                     ));
+                } else {
+                    remaining = remaining.saturating_sub(share);
+                    text.push_str(&middle_cut_wait(answer, share, &section.name));
                 }
             }
         }
@@ -114,7 +166,8 @@ fn render_wait(
 }
 
 fn render_single_wait(
-    objects: &Objects,
+    objects: &mut Option<Objects>,
+    directory: &Path,
     number: usize,
     store: Option<&str>,
     keep: usize,
@@ -123,12 +176,8 @@ fn render_single_wait(
     let mut text = section.header.clone();
     let value = match &section.body {
         Some(Body::Answer(answer)) => {
-            let value = objects.put(answer.as_bytes(), VALUE_LIMIT, Kind::Bytes)?;
-            let run = executor::Run::of(
-                (Status::Exited, None, None),
-                answer.as_bytes(),
-                (answer.len(), keep),
-            );
+            let value = put_answer(objects, directory, answer)?;
+            let run = run(answer, keep);
             text.push('\n');
             match store {
                 Some(name) => text.push_str(&run.stored(name)),
@@ -148,13 +197,57 @@ fn render_single_wait(
     Ok((text, value, Vec::new()))
 }
 
-fn view(text: &str, keep: usize, reference: &str) -> String {
+fn run(text: &str, keep: usize) -> executor::Run {
     executor::Run::of(
         (Status::Exited, None, None),
         text.as_bytes(),
         (text.len(), keep),
     )
-    .view(reference)
+}
+
+/// Renders a bounded middle-cut view of `text` referencing `reference`.
+pub(super) fn view(text: &str, keep: usize, reference: &str) -> String {
+    run(text, keep).view(reference)
+}
+
+/// Middle-cuts an oversized answer that was not stored as a `Part` (past `PARTS_LIMIT`),
+/// keeping both start and end on valid UTF-8 boundaries with no stray blank line.
+fn middle_cut_wait(answer: &str, keep: usize, name: &str) -> String {
+    let head_budget = keep / 4;
+    let tail_budget = keep - head_budget;
+
+    let mut end = head_budget.min(answer.len());
+    while end > 0 && !answer.is_char_boundary(end) {
+        end -= 1;
+    }
+    if let Some(at) = answer[..end].rfind('\n') {
+        end = at + 1;
+    }
+
+    let mut start = answer.len().saturating_sub(tail_budget);
+    while start < answer.len() && !answer.is_char_boundary(start) {
+        start += 1;
+    }
+    if let Some(at) = answer[start..].find('\n') {
+        start += at + 1;
+    }
+    if start < end {
+        start = end;
+    }
+
+    let head = &answer[..end];
+    let tail = &answer[start..];
+    let omitted = start.saturating_sub(end);
+    let newline = if head.is_empty() || head.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
+    let tail_newline = if tail.is_empty() { "" } else { "\n" };
+
+    format!(
+        "{head}{newline}[{omitted} bytes omitted; {{\"wait\": [\"{name}\"]}} gives the whole answer]{tail_newline}{tail}"
+    )
 }
 
 /// A non-streaming effect's output, opened before the effect and synced before publication.
@@ -198,7 +291,7 @@ impl<'a> Capture<'a> {
         bytes: &[u8],
         note: Option<&str>,
     ) -> Result<Message> {
-        let keep = MCP_OUTPUT_BYTES;
+        let keep = OUTPUT_BYTES;
         let run = executor::capture(&mut self.writer, end, bytes, keep)?;
         let (result, text) = report(
             self.settings,
@@ -256,12 +349,11 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
-    fn store_on_running_single_child_does_not_claim_stored() {
+    fn store_on_running_single_child_does_not_claim_stored_or_touch_objects() {
         let dir = lh_testkit::tempdir();
-        let objects = Objects::open(dir.path()).unwrap();
 
         let (text, value, parts) = render_wait(
-            &objects,
+            dir.path(),
             1,
             Some("saved"),
             None,
@@ -275,33 +367,33 @@ mod tests {
         assert!(value.is_none());
         assert!(parts.is_empty());
         assert_eq!(text, "a (reviewer): running\n");
+        assert!(!dir.path().join("objects").exists());
     }
 
     #[test]
-    fn multi_child_parts_are_capped_at_parts_limit() {
+    fn multi_child_parts_are_capped_and_total_inline_output_is_bounded_with_utf8() {
         let dir = lh_testkit::tempdir();
-        let objects = Objects::open(dir.path()).unwrap();
 
-        let big = "line of output\n".repeat(4000);
-        assert!(big.len() > AGENT_OUTPUT_BYTES);
+        // Multi-byte UTF-8 lines (é = 2 bytes, 🚀 = 4 bytes) exceeding OUTPUT_BYTES per child.
+        let mut big = String::from("HEAD_🚀_MARKER\n");
+        for i in 0..1000 {
+            big.push_str(&format!("café 🚀 line {i:04}: résumé naïve über\n"));
+        }
+        big.push_str("TAIL_🚀_MARKER\n");
+        assert!(big.len() > OUTPUT_BYTES);
 
         let sections: Vec<Section> = (0..(PARTS_LIMIT + 2))
             .map(|i| {
                 let name = format!("child_{i}");
-                let body = if i == PARTS_LIMIT {
-                    big.clone()
-                } else {
-                    format!("answer {i}")
-                };
                 Section {
                     header: format!("{name} (reviewer): done · 1 turn"),
                     name,
-                    body: Some(Body::Answer(Arc::from(body))),
+                    body: Some(Body::Answer(Arc::from(big.clone()))),
                 }
             })
             .collect();
 
-        let (text, value, parts) = render_wait(&objects, 7, None, None, &sections).unwrap();
+        let (text, value, parts) = render_wait(dir.path(), 7, None, None, &sections).unwrap();
         assert!(value.is_none());
         assert_eq!(parts.len(), PARTS_LIMIT);
         assert_eq!(parts[0].name, "child_0");
@@ -309,7 +401,22 @@ mod tests {
             parts[PARTS_LIMIT - 1].name,
             format!("child_{}", PARTS_LIMIT - 1)
         );
-        assert!(text.contains("[truncated; {\"wait\": [\"child_16\"]} gives the whole answer]"));
+        // Total inline output is bounded near OUTPUT_BYTES (headers + notices add small overhead),
+        // nowhere near 18 * OUTPUT_BYTES (576 KiB).
+        assert!(
+            text.len() < OUTPUT_BYTES + 8192,
+            "multi-child inline text was {} bytes, expected bounded near {}",
+            text.len(),
+            OUTPUT_BYTES
+        );
+        // No replacement characters from broken UTF-8 cuts.
+        assert!(!text.contains('\u{FFFD}'));
+        // Beyond PARTS_LIMIT: middle-cut preserves both head and tail, no broken part ref,
+        // and no stray blank line before the omission notice.
+        assert!(text.contains("omitted; {\"wait\": [\"child_16\"]} gives the whole answer]"));
+        assert!(!text.contains("\n\n["));
         assert!(!text.contains("\"7/child_16\""));
+        assert!(text.contains("HEAD_🚀_MARKER"));
+        assert!(text.contains("TAIL_🚀_MARKER"));
     }
 }

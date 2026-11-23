@@ -96,13 +96,17 @@ pub(super) fn start(
                 }))
                 .unwrap_or_else(|_| Err(Error::new("WorkerPanicked")))
                 .map_err(|error| error.name().into());
+                let delivered = result.is_ok();
                 terminal.send(result);
+                delivered
             });
             match ask {
-                Err(error) => reply(Err(error)),
+                Err(error) => {
+                    let _ = reply(Err(error));
+                }
                 Ok(ask) => {
                     if cancel::check(&flag).is_err() {
-                        reply(Err("Cancelled".into()));
+                        let _ = reply(Err("Cancelled".into()));
                         return;
                     }
                     let _ = inbox.send(Post::Agent {

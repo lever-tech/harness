@@ -13,8 +13,11 @@ use lh_core::{
     text,
     time::Moment,
 };
-use lh_session::{machine::Input, record::Outcome};
-use std::{path::PathBuf, sync::Arc};
+use lh_session::{
+    machine::Input,
+    record::{Outcome, Seq},
+};
+use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
 
 /// An `agent` call, as far as its parent's worker could take it alone.
 pub enum Ask {
@@ -40,8 +43,9 @@ pub enum Ask {
     },
 }
 
-/// Takes the text of a call's result: `Err` when the call did nothing.
-pub type Reply = Box<dyn FnOnce(std::result::Result<Answer, String>) + Send>;
+/// Takes a call's result: `Err` when the call did nothing.
+/// Returns `true` when the result was persisted and delivered to the parent.
+pub type Reply = Box<dyn FnOnce(std::result::Result<Answer, String>) -> bool + Send>;
 
 /// One child's standing in a `wait` answer: its status header line and optional body.
 #[derive(Debug)]
@@ -81,71 +85,6 @@ pub enum Answer {
     },
 }
 
-impl Answer {
-    /// Full registry text without truncation or `store` redaction.
-    pub fn text(&self) -> String {
-        match self {
-            Self::Plain(text) => text.clone(),
-            Self::Wait { preface, sections } => {
-                let mut text = String::new();
-                if let Some(preface) = preface {
-                    text.push_str(preface);
-                }
-                for (index, section) in sections.iter().enumerate() {
-                    if index > 0 || preface.is_some() {
-                        text.push_str("\n\n");
-                    }
-                    text.push_str(&section.header);
-                    match &section.body {
-                        None => {}
-                        Some(Body::Answer(answer)) => {
-                            text.push('\n');
-                            text.push_str(answer);
-                        }
-                        Some(Body::Note(note)) => {
-                            text.push('\n');
-                            text.push_str(note);
-                        }
-                    }
-                }
-                text.push('\n');
-                text
-            }
-        }
-    }
-
-    /// Exact answer of an explicit single-child idle wait, if present.
-    pub fn value(&self) -> Option<&str> {
-        let Self::Wait { sections, .. } = self else {
-            return None;
-        };
-        let [section] = sections.as_slice() else {
-            return None;
-        };
-        match &section.body {
-            Some(Body::Answer(answer)) => Some(answer),
-            _ => None,
-        }
-    }
-
-    /// Newly-given idle child answers of a multi-child wait.
-    pub fn parts(&self) -> Vec<(&str, &str)> {
-        let Self::Wait { sections, .. } = self else {
-            return Vec::new();
-        };
-        if sections.len() <= 1 {
-            return Vec::new();
-        }
-        sections
-            .iter()
-            .filter_map(|section| match &section.body {
-                Some(Body::Answer(answer)) => Some((section.name.as_str(), answer.as_ref())),
-                _ => None,
-            })
-            .collect()
-    }
-}
-
 pub(super) struct Wait {
     parent: String,
     call: String,
@@ -170,7 +109,7 @@ impl Heard {
         };
         let name = &self.name;
 
-        reply(taken.map_err(|why| format!("{name} did not take the message: {why}")));
+        let _ = reply(taken.map_err(|why| format!("{name} did not take the message: {why}")));
     }
 }
 
@@ -204,7 +143,8 @@ impl<H: Host> Registry<H> {
                 grant,
             } => {
                 if let Err(why) = self.sendable(&parent, &name, &prompt, &grant) {
-                    return reply(Err(why));
+                    let _ = reply(Err(why));
+                    return;
                 }
 
                 let birth = Birth {
@@ -230,7 +170,13 @@ impl<H: Host> Registry<H> {
                 self.send(&parent, &name, birth, input, reply);
             }
 
-            Ask::Wait { names, timeout_s } => {
+            Ask::Wait {
+                mut names,
+                timeout_s,
+            } => {
+                let mut seen = BTreeSet::new();
+                names.retain(|name| seen.insert(name.clone()));
+
                 let runs = |name: &&String| self.busy(&child(&parent, name));
                 let running: Vec<_> = names.iter().filter(runs).cloned().collect();
 
@@ -240,7 +186,7 @@ impl<H: Host> Registry<H> {
                 let finished = names.iter().find(news).cloned();
 
                 if running.is_empty() || finished.is_some() || timeout_s == Some(0) {
-                    reply(Ok(self.standing(&parent, &names, finished.as_deref())));
+                    self.answer_wait(&parent, &names, finished.as_deref(), reply);
                     return;
                 }
 
@@ -254,7 +200,9 @@ impl<H: Host> Registry<H> {
                 });
             }
 
-            Ask::Stop { name } => reply(Ok(Answer::Plain(self.stop(&parent, &name)))),
+            Ask::Stop { name } => {
+                let _ = reply(Ok(Answer::Plain(self.stop(&parent, &name))));
+            }
         }
     }
 
@@ -264,8 +212,7 @@ impl<H: Host> Registry<H> {
 
         if let Some(index) = self.waits.iter().position(asked) {
             let wait = self.waits.swap_remove(index);
-            let text = self.standing(&wait.parent, &wait.names, None);
-            (wait.reply)(Ok(text));
+            self.answer_wait(&wait.parent, &wait.names, None, wait.reply);
         }
     }
 
@@ -381,8 +328,7 @@ impl<H: Host> Registry<H> {
             }
 
             let wait = self.waits.swap_remove(index);
-            let text = self.standing(&wait.parent, &wait.names, finished.as_deref());
-            (wait.reply)(Ok(text));
+            self.answer_wait(&wait.parent, &wait.names, finished.as_deref(), wait.reply);
         }
 
         self.rest();
@@ -471,9 +417,32 @@ impl<H: Host> Registry<H> {
         text
     }
 
+    /// Answers a wait and commits `known.given` only once the result was persisted and delivered.
+    fn answer_wait(
+        &mut self,
+        parent: &str,
+        names: &[String],
+        finished: Option<&str>,
+        reply: Reply,
+    ) {
+        let (answer, given) = self.standing(parent, names, finished);
+        if reply(Ok(answer)) {
+            for (id, ended) in given {
+                if let Some(known) = self.known.get_mut(&id) {
+                    known.given = ended;
+                }
+            }
+        }
+    }
+
     /// How the children `names` stand: a section each. A wait that ended on
     /// one child first says how to wait for the rest.
-    fn standing(&mut self, parent: &str, names: &[String], finished: Option<&str>) -> Answer {
+    fn standing(
+        &mut self,
+        parent: &str,
+        names: &[String],
+        finished: Option<&str>,
+    ) -> (Answer, Vec<(String, Option<Seq>)>) {
         let preface = finished.and_then(|name| {
             let runs = |other: &&String| self.busy(&child(parent, other));
             let others: Vec<_> = names
@@ -491,48 +460,63 @@ impl<H: Host> Registry<H> {
         });
 
         let alone = names.len() == 1;
-        let sections = names
-            .iter()
-            .map(|name| self.section(parent, name, alone))
-            .collect();
+        let mut sections = Vec::with_capacity(names.len());
+        let mut given = Vec::new();
+        for name in names {
+            let (section, mark) = self.section(parent, name, alone);
+            sections.push(section);
+            if let Some(mark) = mark {
+                given.push(mark);
+            }
+        }
 
-        Answer::Wait { preface, sections }
+        (Answer::Wait { preface, sections }, given)
     }
 
     /// How one child stands, in a header line; then its last answer when it is
     /// idle. Among others, an answer its parent was given already is not
     /// said again: a wait for that child `alone` says it.
-    fn section(&mut self, parent: &str, name: &str, alone: bool) -> Section {
+    fn section(
+        &mut self,
+        parent: &str,
+        name: &str,
+        alone: bool,
+    ) -> (Section, Option<(String, Option<Seq>)>) {
         let header = self.line(parent, name);
         let id = child(parent, name);
 
         if self.busy(&id) {
-            return Section::plain(name, header);
+            return (Section::plain(name, header), None);
         }
-        let Some(known) = self.known.get_mut(&id) else {
-            return Section::plain(name, header);
+        let Some(known) = self.known.get(&id) else {
+            return (Section::plain(name, header), None);
         };
         let Some(answer) = known.answer.clone() else {
-            return Section::plain(name, header);
+            return (Section::plain(name, header), None);
         };
 
         let ended = known.brief.ended.as_ref().map(|ended| ended.seq);
-        let given = known.given.is_some() && known.given >= ended;
+        let already = known.given.is_some() && known.given >= ended;
 
-        let body = if given && !alone {
-            Body::Note(format!(
-                "answer given before; {{\"wait\": [\"{name}\"]}} repeats it"
-            ))
+        let (body, mark) = if already && !alone {
+            (
+                Body::Note(format!(
+                    "answer given before; {{\"wait\": [\"{name}\"]}} repeats it"
+                )),
+                None,
+            )
         } else {
-            known.given = ended;
-            Body::Answer(answer)
+            (Body::Answer(answer), Some((id, ended)))
         };
 
-        Section {
-            name: name.into(),
-            header,
-            body: Some(body),
-        }
+        (
+            Section {
+                name: name.into(),
+                header,
+                body: Some(body),
+            },
+            mark,
+        )
     }
 
     /// How one child stands, in a line. Its parent is told by it how the

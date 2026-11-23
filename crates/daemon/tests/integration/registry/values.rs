@@ -3,10 +3,15 @@ use super::*;
 use lh_daemon::registry::agents::Answer;
 
 fn answer() -> (Reply, Receiver<std::result::Result<Answer, String>>) {
+    answer_with(true)
+}
+
+fn answer_with(delivered: bool) -> (Reply, Receiver<std::result::Result<Answer, String>>) {
     let (sender, receiver) = channel();
     (
         Box::new(move |answer| {
             let _ = sender.send(answer);
+            delivered
         }),
         receiver,
     )
@@ -112,4 +117,47 @@ fn multi_child_wait_parts_follow_known_given_suppression() {
     let said = said.try_recv().unwrap().unwrap();
     assert_eq!(said.value(), Some("first b"));
     assert!(said.parts().is_empty());
+}
+
+#[test]
+fn duplicate_wait_names_are_deduplicated_and_keep_single_child_value() {
+    let mut stage = Stage::new(8);
+    let root = stage.root.clone();
+    let (told, _sent) = answer();
+    stage.post(send(&root, "a", "work", 1, 4, told));
+    stage.mailed(&stage.child("a"));
+    stage.says(&stage.child("a"), done(1, 6, "exact answer"));
+
+    let (told, said) = answer();
+    stage.post(wait(&root, "dup", &["a", "a"], None, told));
+    let said = said.try_recv().unwrap().unwrap();
+    assert_eq!(said.value(), Some("exact answer"));
+    assert!(said.parts().is_empty());
+    assert!(!said.text().contains("answer given before"));
+}
+
+#[test]
+fn failed_delivery_does_not_mark_answer_as_given() {
+    let mut stage = Stage::new(8);
+    let root = stage.root.clone();
+    for name in ["a", "b"] {
+        let (told, _sent) = answer();
+        stage.post(send(&root, name, "work", 1, 4, told));
+        stage.mailed(&stage.child(name));
+    }
+    stage.says(&stage.child("a"), done(1, 6, "first a"));
+    stage.says(&stage.child("b"), done(1, 6, "first b"));
+
+    // Simulate output persistence failure (reply returns false).
+    let (told, said) = answer_with(false);
+    stage.post(wait(&root, "w_fail", &["a", "b"], None, told));
+    let said = said.try_recv().unwrap().unwrap();
+    assert_eq!(said.parts(), vec![("a", "first a"), ("b", "first b")]);
+
+    // Subsequent multi-child wait must still receive both answers instead of suppressing them.
+    let (told, said) = answer();
+    stage.post(wait(&root, "w_retry", &["a", "b"], None, told));
+    let said = said.try_recv().unwrap().unwrap();
+    assert_eq!(said.parts(), vec![("a", "first a"), ("b", "first b")]);
+    assert!(!said.text().contains("answer given before"));
 }
