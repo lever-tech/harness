@@ -1,7 +1,7 @@
 //! Compaction stages driven by values, including every failure boundary.
 use super::common::*;
 use lh_core::{
-    compaction::{Policy, estimate},
+    compaction::{Policy, estimate, overhead},
     conversation::{Message, PROMPT_LIMIT, Prompt, Replay, Role, Status},
     error::Error,
     model::Wire,
@@ -484,4 +484,152 @@ fn compact_refusals_echo_the_sender_without_logging_or_deduplication() {
     assert_eq!(refusals, 2);
     assert_eq!(session.log.len(), before);
     assert!(!session.machine.state().taken("control sender", 99));
+}
+
+#[test]
+fn compaction_context_matches_estimate_and_overhead_across_measurement_and_resets() {
+    let expected_context = |state: &State| -> u64 {
+        let context = state.context();
+        let measured = state.measured();
+        let start = measured.map_or(0, |_| state.measured_len());
+        let unmeasured: Vec<Message> = context[start..]
+            .iter()
+            .map(|slot| (*slot.message).clone())
+            .collect();
+        let additions = estimate(&unmeasured);
+
+        let base = match measured {
+            Some(usage) => usage.prompt_tokens,
+            None => {
+                let frame = state.frame().expect("frame present");
+                estimate(&[frame.system()]).saturating_add(overhead(frame))
+            }
+        };
+
+        base.saturating_add(additions)
+    };
+
+    let mut cfg = auto();
+    cfg.compact_threshold = Some(100_000);
+    let mut session = Session::new(cfg.clone());
+
+    // Unmeasured: frame overhead + all context slots.
+    session.prompt("first prompt");
+    assert!(session.machine.state().measured().is_none());
+    assert_eq!(
+        session.machine.compaction_context(),
+        Some(expected_context(session.machine.state()))
+    );
+
+    // Measured reply: provider prompt_tokens + unmeasured assistant reply.
+    let mut first_reply = answer("first answer");
+    first_reply.usage = Some(
+        serde_json::from_value(json!({
+            "prompt_tokens": 500, "completion_tokens": 20
+        }))
+        .unwrap(),
+    );
+    session.reply(first_reply);
+    assert_eq!(
+        session.machine.state().measured().unwrap().prompt_tokens,
+        500
+    );
+    assert_eq!(
+        session.machine.compaction_context(),
+        Some(expected_context(session.machine.state()))
+    );
+
+    // Another prompt extends the unmeasured tail on top of the measured base.
+    session.prompt("second prompt with extra words");
+    assert_eq!(
+        session.machine.compaction_context(),
+        Some(expected_context(session.machine.state()))
+    );
+    let mut second_reply = answer("second answer");
+    second_reply.usage = Some(
+        serde_json::from_value(json!({
+            "prompt_tokens": 750, "completion_tokens": 30
+        }))
+        .unwrap(),
+    );
+    session.reply(second_reply);
+    assert_eq!(
+        session.machine.compaction_context(),
+        Some(expected_context(session.machine.state()))
+    );
+    let before_compact_seq = session.log.len() as u64 - 1;
+
+    // Record::Edit via manual compaction resets measurement to unmeasured estimate.
+    session.feed(Input::Compact {
+        client: CLIENT.into(),
+        key: 50,
+        focus: None,
+    });
+    session.reply(answer("compact summary"));
+    assert!(session.machine.state().measured().is_none());
+    assert_eq!(
+        session.machine.compaction_context(),
+        Some(expected_context(session.machine.state()))
+    );
+
+    // Re-measure, then Record::Rewind resets measurement.
+    session.prompt("after compact");
+    let mut third_reply = answer("third answer");
+    third_reply.usage = Some(
+        serde_json::from_value(json!({
+            "prompt_tokens": 900, "completion_tokens": 15
+        }))
+        .unwrap(),
+    );
+    session.reply(third_reply);
+    assert_eq!(
+        session.machine.state().measured().unwrap().prompt_tokens,
+        900
+    );
+    assert_eq!(
+        session.machine.compaction_context(),
+        Some(expected_context(session.machine.state()))
+    );
+
+    session.feed(Input::Rewind {
+        client: CLIENT.into(),
+        key: 51,
+        to: before_compact_seq,
+    });
+    assert!(session.machine.state().measured().is_none());
+    assert_eq!(
+        session.machine.compaction_context(),
+        Some(expected_context(session.machine.state()))
+    );
+
+    // Record::Frame resets measurement and updates frame overhead.
+    session.prompt("before frame");
+    let mut fourth_reply = answer("fourth answer");
+    fourth_reply.usage = Some(
+        serde_json::from_value(json!({
+            "prompt_tokens": 1100, "completion_tokens": 25
+        }))
+        .unwrap(),
+    );
+    session.reply(fourth_reply);
+    assert_eq!(
+        session.machine.state().measured().unwrap().prompt_tokens,
+        1100
+    );
+
+    let mut log = session.log.clone();
+    let mut updated_frame = session.machine.state().frame().unwrap().clone();
+    updated_frame.instructions = "updated instructions with more tokens".into();
+    updated_frame.tools.push(json!({
+        "name": "extra_tool",
+        "description": "extra tool definition for overhead"
+    }));
+    log.push(Record::Frame(updated_frame));
+
+    let resumed = Session::resumed(cfg, log);
+    assert!(resumed.machine.state().measured().is_none());
+    assert_eq!(
+        resumed.machine.compaction_context(),
+        Some(expected_context(resumed.machine.state()))
+    );
 }

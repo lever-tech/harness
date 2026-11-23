@@ -44,7 +44,7 @@ pub struct Slot {
     pub placed: Seq,
     pub message: Arc<Message>,
     /// Cached `compaction::estimate` for `message`.
-    pub tokens: u64,
+    pub(crate) tokens: u64,
 }
 
 /// A context the session had, from the record that began it. Within one,
@@ -64,8 +64,9 @@ pub struct State {
     /// How many records were taken: the address of the next.
     next: Seq,
     header: Option<Header>,
-    frame: Option<Frame>,
-    frame_overhead: u64,
+    /// Active frame paired with its cached system-message and tool-definition
+    /// token estimate.
+    frame: Option<(Frame, u64)>,
     settings: Option<Settings>,
     grant: Option<Arc<Grant>>,
 
@@ -107,7 +108,6 @@ impl Default for State {
             next: 0,
             header: None,
             frame: None,
-            frame_overhead: 0,
             settings: None,
             grant: None,
             contexts: vec![Context {
@@ -141,6 +141,10 @@ fn require(holds: bool) -> Result<()> {
     if holds { Ok(()) } else { Err(invalid()) }
 }
 
+fn message_tokens(message: &Message) -> u64 {
+    compaction::estimate(slice::from_ref(message))
+}
+
 impl State {
     /// The state a whole log folds to, or the first record it cannot take.
     pub fn replay<'a>(records: impl IntoIterator<Item = &'a Record>) -> Result<Self> {
@@ -163,12 +167,12 @@ impl State {
     }
 
     pub fn frame(&self) -> Option<&Frame> {
-        self.frame.as_ref()
+        self.frame.as_ref().map(|(frame, _)| frame)
     }
 
     /// Cached system-message and tool-definition token estimate for the active frame.
-    pub fn frame_overhead(&self) -> u64 {
-        self.frame_overhead
+    pub(crate) fn frame_overhead(&self) -> Option<u64> {
+        self.frame.as_ref().map(|(_, overhead)| *overhead)
     }
 
     /// The grant in force: the last the log holds.
@@ -524,13 +528,13 @@ impl State {
     }
 
     fn set_frame(&mut self, frame: &Frame) {
-        let system = compaction::estimate(&[frame.system()]);
-        self.frame_overhead = system.saturating_add(compaction::overhead(frame));
-        self.frame = Some(frame.clone());
+        let system = message_tokens(&frame.system());
+        let overhead = system.saturating_add(compaction::overhead(frame));
+        self.frame = Some((frame.clone(), overhead));
     }
 
     fn place(&mut self, source: Source, placed: Seq, message: Arc<Message>) {
-        let tokens = compaction::estimate(slice::from_ref(message.as_ref()));
+        let tokens = message_tokens(&message);
         self.names.message(source, &message);
         self.messages.insert(source, (message.clone(), tokens));
 
@@ -576,7 +580,7 @@ impl State {
                         seq,
                         entry: index as u32 + 1,
                     };
-                    let tokens = compaction::estimate(slice::from_ref(message));
+                    let tokens = message_tokens(message);
                     (source, Arc::new((**message).clone()), tokens)
                 }
             };
@@ -799,11 +803,13 @@ mod tests {
 
     #[test]
     fn cached_token_estimates_match_compaction_estimate_across_inserts_edits_and_rewinds() {
+        assert_eq!(State::default().frame_overhead(), None);
+
         let assert_cached = |state: &State| {
             let frame = state.frame().expect("frame present");
             let expected_overhead =
                 compaction::estimate(&[frame.system()]).saturating_add(compaction::overhead(frame));
-            assert_eq!(state.frame_overhead(), expected_overhead);
+            assert_eq!(state.frame_overhead(), Some(expected_overhead));
 
             let messages: Vec<Message> = state
                 .context()
@@ -823,6 +829,45 @@ mod tests {
         };
 
         let mut state = State::replay(&two_turns()).unwrap();
+        assert_cached(&state);
+
+        // A refused Frame leaves frame_overhead unchanged.
+        let before_overhead = state.frame_overhead();
+        let bad_frame = records(json!([{
+            "type": "frame",
+            "endpoint": "https://example.test/v1",
+            "wire": "chat_completions",
+            "model": "m",
+            "effort": null,
+            "max_tokens": 0,
+            "instructions": "should not take effect",
+            "tools": [],
+            "extra_body": null,
+            "cache_ttl": null
+        }]));
+        assert!(state.apply(&bad_frame[0]).is_err());
+        assert_eq!(state.frame_overhead(), before_overhead);
+        assert_cached(&state);
+
+        // A refused Edit with a valid replacement frame leaves frame_overhead unchanged.
+        let bad_edit = records(json!([{
+            "type": "edit",
+            "kind": "manual",
+            "entries": [999],
+            "frame": {
+                "endpoint": "https://example.test/v1",
+                "wire": "chat_completions",
+                "model": "m-refused",
+                "effort": null,
+                "max_tokens": null,
+                "instructions": "should also not take effect",
+                "tools": [{"name": "shell"}],
+                "extra_body": null,
+                "cache_ttl": null
+            }
+        }]));
+        assert!(state.apply(&bad_edit[0]).is_err());
+        assert_eq!(state.frame_overhead(), before_overhead);
         assert_cached(&state);
 
         // Record 10: a new frame with tool definitions updates frame_overhead.

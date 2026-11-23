@@ -49,7 +49,7 @@ impl Machine {
 
         let base = match measured {
             Some(usage) => usage.prompt_tokens,
-            None => self.state.frame_overhead(),
+            None => self.state.frame_overhead().expect("a turn has a frame"),
         };
 
         base.saturating_add(additions)
