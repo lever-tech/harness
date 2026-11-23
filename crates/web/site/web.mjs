@@ -16,6 +16,10 @@ const INPUT_SLACK = 64 * 1024;
 /** The most per-session states the page keeps, and never one with a draft. */
 const MAX_VISITED = 16;
 
+/** Per-tab draft storage key and total serialized character bound. */
+const DRAFTS_KEY = `lh.drafts.v1:${location.pathname}`;
+const DRAFTS_STORAGE_LIMIT = 256 * 1024;
+
 /** The most characters of one block painted before a person asks for all of it. */
 const BLOCK_PREVIEW = 12_000;
 
@@ -90,6 +94,7 @@ const el = {
   approvalArguments: byId('approval-arguments'),
   approvalWhy: byId('approval-why'),
   approvalLoads: byId('approval-loads'),
+  approvalNote: byId('approval-note'),
   approvalControls: byId('approval-controls'),
   pending: byId('pending'),
   pendingText: byId('pending-text'),
@@ -130,6 +135,7 @@ let markupCount = 0;
 let profileKey = '\u0000';
 let focusConversation = false;
 let focusHeld = false;
+let wantedSession = hashSession();
 
 const visits = new Map();
 const rows = new Map();
@@ -291,8 +297,12 @@ function apply(answer, sent = null) {
   const after = answer.state.selected ?? null;
   const arrived = after !== null && after !== before;
 
-  if (after !== before) switchVisit(before, after);
-  else if (after !== null) adoptRecorded(answer.recorded ?? []);
+  if (after !== before) {
+    switchVisit(before, after);
+    syncHash(after);
+  } else if (after !== null) {
+    adoptRecorded(answer.recorded ?? []);
+  }
 
   if (arrived) {
     // Remember whether closing the form will displace focus.
@@ -317,6 +327,15 @@ function apply(answer, sent = null) {
   }
 
   if (!wasOnline && online(state)) readOpenProfiles();
+
+  if (online(state) && wantedSession !== null) {
+    const target = wantedSession;
+
+    wantedSession = null;
+    if (target !== after && Array.isArray(state.known) && state.known.includes(target)) {
+      choose(target);
+    }
+  }
 
   schedule();
 }
@@ -343,7 +362,10 @@ function adoptRecorded(recorded) {
 function settleSubmitted(sent) {
   const visit = visits.get(sent.session);
 
-  if (visit && visit.draft === sent.text) visit.draft = '';
+  if (visit && visit.draft === sent.text) {
+    visit.draft = '';
+    saveDrafts();
+  }
   if (state.selected === sent.session && el.draft.value === sent.text) el.draft.value = '';
 }
 
@@ -359,6 +381,7 @@ function settleRefused(sent, refusal) {
   } else {
     target.draft = refusal.text;
     target.selection = [0, refusal.text.length];
+    saveDrafts();
 
     if (state.selected === refusal.session) {
       el.draft.value = refusal.text;
@@ -569,25 +592,31 @@ function drawRoster(s) {
 function buildRow(id) {
   const root = document.createElement('li');
   const button = document.createElement('button');
+  const head = document.createElement('span');
   const attention = document.createElement('span');
   const name = document.createElement('span');
+  const summary = document.createElement('span');
 
   root.className = 'row';
   button.type = 'button';
   button.className = 'row-button';
   button.dataset.session = id;
+  head.className = 'row-head';
   attention.className = 'attention';
   name.className = 'session-name';
-  button.append(name, attention);
+  summary.className = 'session-summary';
+  head.append(name, attention);
+  button.append(head, summary);
   button.addEventListener('click', () => choose(id));
   root.append(button);
 
-  return { root, button, attention, name };
+  return { root, button, attention, name, summary };
 }
 
 function paintRow(row, session, selected) {
   const attention = session.attention ?? 'idle';
   const word = ATTENTION_WORDS[attention] ?? attention;
+  const summary = session.summary ?? '';
 
   row.root.style.setProperty('--depth', String(clampDepth(session.depth)));
   row.root.dataset.attention = attention;
@@ -596,6 +625,8 @@ function paintRow(row, session, selected) {
   row.attention.textContent = word;
   row.attention.hidden = word === '';
   row.name.textContent = session.name ?? '';
+  row.summary.textContent = summary;
+  row.summary.hidden = summary === '';
 }
 
 function drawCreate(s) {
@@ -783,7 +814,7 @@ async function copyHeld(entry) {
   try {
     if (navigator.clipboard?.writeText) {
       await navigator.clipboard.writeText(text);
-      flashStatus('Copied the held text.');
+      flashStatus(entry.copied ?? 'Copied the held text.');
 
       return;
     }
@@ -812,6 +843,7 @@ function discardHeld(entry) {
   } else {
     visits.delete(entry.session);
   }
+  saveDrafts();
   // The control that was pressed goes with the text: focus the list it left.
   focusHeld = true;
   schedule();
@@ -844,7 +876,10 @@ function drawConversation(s) {
   const name = session?.name ?? (s?.selected ? 'New session' : 'Conversation');
 
   el.name.textContent = name;
-  document.title = s?.selected ? `${name} · lh` : 'lh';
+  const waiting = (s?.sessions ?? []).filter((entry) => entry.attention === 'asking').length;
+  const baseTitle = s?.selected ? `${name} · lh` : 'lh';
+
+  document.title = waiting > 0 ? `(${waiting}) ${baseTitle}` : baseTitle;
   el.empty.hidden = Boolean(s?.selected);
   el.transcript.hidden = !s?.selected;
   el.dock.hidden = !s?.selected;
@@ -951,6 +986,7 @@ function buildBlock(type) {
   const more = document.createElement('button');
   const fold = Object.hasOwn(ACTIVITY, type);
   let summary = null;
+  let copyBar = null;
 
   root.className = 'block';
   kind.className = type === 'failed' || type === 'queued' ? 'block-kind' : 'sr-only';
@@ -964,11 +1000,21 @@ function buildBlock(type) {
   if (fold) {
     const details = document.createElement('details');
     const body = document.createElement('div');
+    const copy = document.createElement('button');
 
+    copyBar = document.createElement('div');
     summary = document.createElement('summary');
     details.className = 'activity';
     body.className = 'activity-body';
-    body.append(text, more);
+    copyBar.className = 'activity-bar';
+    copy.type = 'button';
+    copy.className = 'copy-button';
+    copy.setAttribute('aria-label', 'Copy block text');
+    copy.addEventListener('click', () => {
+      void copyHeld({ text, copied: 'Copied.' });
+    });
+    copyBar.append(copy);
+    body.append(copyBar, text, more);
     details.append(summary, body);
     root.append(details);
   } else {
@@ -976,7 +1022,7 @@ function buildBlock(type) {
   }
 
   // `head` is what the summary shows: nothing has been painted into it yet.
-  const entry = { root, type, text, more, summary, head: null, body: '', painted: null, expanded: false, markup: 0 };
+  const entry = { root, type, text, more, summary, copyBar, head: null, body: '', painted: null, expanded: false, markup: 0 };
 
   more.addEventListener('click', () => {
     entry.expanded = true;
@@ -1012,6 +1058,7 @@ function paintBlock(entry, block) {
   }
 
   if (body !== entry.body) entry.body = body;
+  if (entry.copyBar) entry.copyBar.hidden = body === '';
 
   paintText(entry);
 }
@@ -1170,6 +1217,30 @@ function markdownFragment(tokens) {
         scroll.className = 'table-scroll';
         scroll.append(node);
         parent.append(scroll);
+      } else if (value === 'pre') {
+        const wrap = document.createElement('div');
+        const bar = document.createElement('div');
+        const copy = document.createElement('button');
+
+        wrap.className = 'code-block';
+        bar.className = 'code-bar';
+        if (typeof attr === 'string' && attr !== '') {
+          const lang = document.createElement('span');
+
+          lang.className = 'code-lang';
+          lang.dataset.lang = attr;
+          lang.setAttribute('aria-hidden', 'true');
+          bar.append(lang);
+        }
+        copy.type = 'button';
+        copy.className = 'copy-button';
+        copy.setAttribute('aria-label', 'Copy code');
+        copy.addEventListener('click', () => {
+          void copyHeld({ text: node, copied: 'Copied code.' });
+        });
+        bar.append(copy);
+        wrap.append(bar, node);
+        parent.append(wrap);
       } else {
         parent.append(node);
       }
@@ -1211,6 +1282,7 @@ function drawApproval(s) {
 
   if (!show) {
     el.approval.hidden = true;
+    el.approvalNote.value = '';
 
     if (answerToken !== null || el.approvalControls.childElementCount > 0) el.approvalControls.replaceChildren();
 
@@ -1233,10 +1305,14 @@ function drawApproval(s) {
   loadsValue.hidden = noLoads;
   loadsValue.previousElementSibling.hidden = noLoads;
 
-  if (question.token !== answerToken) buildAnswerControls(question.token);
+  if (question.token !== answerToken) {
+    el.approvalNote.value = '';
+    buildAnswerControls(question.token);
+  }
 
   const locked = blocked() || s?.connection !== 'online' || answering !== null;
 
+  el.approvalNote.disabled = locked;
   for (const control of el.approvalControls.children) control.disabled = locked;
 
   // A control disabled or made for another call takes the caret with it: it
@@ -1280,8 +1356,16 @@ function answer(token, allow) {
   if (!s.selected || !s.question || s.question.token !== token) return;
   if (answering !== null) return;
 
+  const action = { type: 'answer', session: s.selected, token, allow };
+
+  if (!allow) {
+    const note = el.approvalNote.value.trim();
+
+    if (note !== '') action.note = note;
+  }
+
   answering = token;
-  dispatch({ type: 'answer', session: s.selected, token, allow });
+  dispatch(action);
   schedule();
 }
 
@@ -1719,6 +1803,7 @@ function updateDraft() {
   } else {
     visit.draft = text;
     rememberSelection(visit);
+    saveDrafts();
   }
 
   schedule();
@@ -1812,6 +1897,132 @@ function returnToPage() {
   schedule();
 }
 
+// --- hash deep-linking and bounded per-tab draft survival
+
+function hashSession() {
+  const raw = location.hash;
+
+  if (!raw.startsWith('#s=')) return null;
+
+  try {
+    const id = decodeURIComponent(raw.slice(3));
+
+    return id !== '' ? id : null;
+  } catch {
+    return null;
+  }
+}
+
+function syncHash(selected) {
+  const want = selected ? `#s=${encodeURIComponent(selected)}` : '';
+
+  if (location.hash === want) return;
+
+  try {
+    const url = new URL(location.href);
+
+    url.hash = want;
+    history.replaceState(null, '', url);
+  } catch (error) {
+    void error;
+  }
+}
+
+function loadDrafts(limit) {
+  let raw;
+
+  try {
+    raw = sessionStorage.getItem(DRAFTS_KEY);
+  } catch {
+    return;
+  }
+
+  if (typeof raw !== 'string' || raw.length === 0 || raw.length > DRAFTS_STORAGE_LIMIT) return;
+
+  let parsed;
+
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return;
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+
+  let count = 0;
+
+  for (const [id, text] of Object.entries(parsed)) {
+    if (count >= MAX_VISITED) break;
+    if (typeof id !== 'string' || id === '' || id.length > 256) continue;
+    if (typeof text !== 'string' || text === '' || text.length > limit) continue;
+    if (!wellFormed(text) || ENCODER.encode(text).length > limit) continue;
+
+    const visit = touchVisit(id);
+
+    if (!visit) break;
+
+    visit.draft = text;
+    visit.selection = [text.length, text.length];
+    count += 1;
+  }
+}
+
+function saveDrafts() {
+  const out = {};
+  let total = 2;
+  let count = 0;
+
+  for (const [id, visit] of visits) {
+    if (visit.draft === '') continue;
+    if (count >= MAX_VISITED) break;
+
+    const entrySize = id.length + visit.draft.length + 8;
+
+    if (total + entrySize > DRAFTS_STORAGE_LIMIT) continue;
+
+    out[id] = visit.draft;
+    total += entrySize;
+    count += 1;
+  }
+
+  try {
+    if (count === 0) {
+      sessionStorage.removeItem(DRAFTS_KEY);
+    } else {
+      const serialized = JSON.stringify(out);
+
+      if (serialized.length <= DRAFTS_STORAGE_LIMIT) sessionStorage.setItem(DRAFTS_KEY, serialized);
+    }
+  } catch {
+    // Storage unavailable or full: in-memory visits still hold the drafts.
+  }
+}
+
+window.addEventListener('hashchange', () => {
+  const target = hashSession();
+
+  if (target === null) {
+    wantedSession = null;
+    if (online(state) && state?.selected != null) {
+      dispatch({ type: 'select', session: null });
+      schedule();
+    }
+    return;
+  }
+
+  if (target === (state?.selected ?? null)) {
+    wantedSession = null;
+    return;
+  }
+
+  if (online(state) && Array.isArray(state?.known) && state.known.includes(target)) {
+    wantedSession = null;
+    choose(target);
+  } else {
+    wantedSession = target;
+  }
+});
+
 // --- the start: the module, then the stream
 
 async function boot() {
@@ -1829,6 +2040,7 @@ async function boot() {
 
   bridge = opened;
   el.draft.maxLength = bridge.draftLimit;
+  loadDrafts(bridge.draftLimit);
 
   transport = new Transport({
     base: new URL('./', document.baseURI),
@@ -1846,7 +2058,11 @@ async function boot() {
 
         connectedGeneration = generation;
         flashStatus(null);
-        dispatch({ type: 'connect', client: clientId });
+        dispatch({
+          type: 'connect',
+          client: clientId,
+          utc_offset_seconds: -new Date().getTimezoneOffset() * 60 || 0,
+        });
       },
       onLine: (bytes) => feedLine(bytes),
       onLost: ({ kind, detail }) => {

@@ -23,7 +23,7 @@ use std::{
     collections::BTreeMap,
     fs,
     io::{self, BufRead, BufReader, ErrorKind, Read, Write},
-    net::{Shutdown, SocketAddr, TcpListener},
+    net::{Shutdown, SocketAddr, TcpListener, TcpStream},
     os::unix::{
         fs::{FileTypeExt, PermissionsExt},
         net::{UnixListener, UnixStream},
@@ -45,10 +45,13 @@ const LISTEN: &str = "127.0.0.1:10804";
 const QUIET: Duration = Duration::from_secs(15);
 
 /// How long an HTTP peer may send nothing between requests.
-const IDLE: Duration = Duration::from_secs(120);
+const IDLE: Duration = Duration::from_secs(30);
 
 /// How long a socket write may stall, toward the HTTP peer or the owner.
 const STALLED: Duration = Duration::from_secs(30);
+
+/// How long a 503 to a turned-away peer may stall before `accept` moves on.
+const OVERLOAD_WRITE: Duration = Duration::from_millis(100);
 
 /// The most peers at once: a thread each.
 const PEERS: usize = 64;
@@ -86,26 +89,48 @@ enum Listener {
 
 type Peer = (Box<dyn Read + Send>, Box<dyn Write + Send>);
 
-impl Listener {
-    /// The next peer, as a way to read it and a way to write to it.
-    fn accept(&self) -> io::Result<Peer> {
-        match self {
-            Self::Port(listener) => {
-                let (peer, _) = listener.accept()?;
+enum Accepted {
+    Port(TcpStream),
+    File(UnixStream),
+}
 
+impl Accepted {
+    fn into_peer(self) -> io::Result<Peer> {
+        match self {
+            Self::Port(peer) => {
                 peer.set_nodelay(true)?;
                 peer.set_read_timeout(Some(IDLE))?;
                 peer.set_write_timeout(Some(STALLED))?;
                 Ok((Box::new(peer.try_clone()?), Box::new(peer)))
             }
 
-            Self::File(listener) => {
-                let (peer, _) = listener.accept()?;
-
+            Self::File(peer) => {
                 peer.set_read_timeout(Some(IDLE))?;
                 peer.set_write_timeout(Some(STALLED))?;
                 Ok((Box::new(peer.try_clone()?), Box::new(peer)))
             }
+        }
+    }
+
+    fn reject(self) {
+        let _ = match self {
+            Self::Port(mut peer) => peer
+                .set_write_timeout(Some(OVERLOAD_WRITE))
+                .and_then(|()| http::busy(&mut peer)),
+
+            Self::File(mut peer) => peer
+                .set_write_timeout(Some(OVERLOAD_WRITE))
+                .and_then(|()| http::busy(&mut peer)),
+        };
+    }
+}
+
+impl Listener {
+    /// The next peer, before its thread slot is decided.
+    fn accept(&self) -> io::Result<Accepted> {
+        match self {
+            Self::Port(listener) => listener.accept().map(|(peer, _)| Accepted::Port(peer)),
+            Self::File(listener) => listener.accept().map(|(peer, _)| Accepted::File(peer)),
         }
     }
 }
@@ -131,7 +156,7 @@ pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8
     out.flush()?;
 
     loop {
-        let (reader, writer) = match listener.accept() {
+        let accepted = match listener.accept() {
             Ok(peer) => peer,
 
             // A peer that left before it was taken is nobody's fault.
@@ -141,11 +166,18 @@ pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8
             Err(error) => return Err(error.into()),
         };
 
-        // One more than there is room for is let go unanswered.
+        // One more than there is room for is turned away with 503 under a
+        // short write deadline so a stalled peer cannot freeze accept().
         if served.peers.fetch_add(1, Ordering::SeqCst) >= PEERS {
             served.peers.fetch_sub(1, Ordering::SeqCst);
+            accepted.reject();
             continue;
         }
+
+        let Ok((reader, writer)) = accepted.into_peer() else {
+            served.peers.fetch_sub(1, Ordering::SeqCst);
+            continue;
+        };
 
         let served = served.clone();
         let peer = thread::Builder::new().name("serve-peer".into());
@@ -258,6 +290,15 @@ impl Served {
         let mut reader = BufReader::new(reader);
 
         while let Ok(Some(request)) = http::read(&mut reader) {
+            if !self.prefix.is_empty() && request.path == self.prefix {
+                let location = format!("{}/", self.prefix);
+
+                if http::redirect(&mut writer, &location).is_err() {
+                    return;
+                }
+                continue;
+            }
+
             let path = request.path.strip_prefix(&self.prefix).unwrap_or("");
             let text = "text/plain; charset=utf-8";
 
@@ -603,5 +644,18 @@ mod tests {
             Ok(Said::Gone)
         ));
         assert_eq!(line.as_slice(), b"b".as_slice());
+    }
+
+    #[test]
+    fn a_rejected_peer_receives_service_unavailable() {
+        let (server, mut client) = UnixStream::pair().unwrap();
+
+        Accepted::File(server).reject();
+
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 503 Service Unavailable\r\n"));
+        assert!(response.contains("connection: close\r\n"));
+        assert!(response.ends_with("\r\n\r\ntoo many connections"));
     }
 }
