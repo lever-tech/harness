@@ -32,43 +32,87 @@ pub fn show(cfg: &Config, tree: &Tree, home: impl Fn(&Path) -> String) -> Result
         .into_iter()
         .map(|(name, path)| (name, path.map(|path| path_value(path))))
         .collect();
-    let mut values = json!({
-        "effort": profile.effort,
-        "rules": profile.rules.as_ref().map(|paths| paths.iter().map(|path| path_value(path)).collect::<Vec<_>>()), "compact": profile.compact.as_ref().map(|paths| paths.iter().map(|path| path_value(path)).collect::<Vec<_>>()),
-        "tool_descriptions": described,
-        "mcp": [], "agents": profile.agents,
-        "policy": serde_json::from_str::<Value>(&profile.policy.json()).expect("policy JSON"),
-        "mounts": mounts(false), "private_mounts": mounts(true),
-        "compact_threshold": profile.compact_threshold, "compact_reserve": profile.compact_reserve,
-        "compaction": profile.compaction, "hidden": profile.hidden,
-        "max_running_agents":profile.max_running_agents,
-        "retry_budget_s":profile.retry_budget_s,
+    let selections: Vec<_> = profile
+        .mcp_servers
+        .iter()
+        .map(|(name, server)| {
+            let mut server_value = match &server.transport {
+                McpTransport::Stdio(command) => {
+                    let mut words = command.words();
+                    if command.program.is_absolute() {
+                        words[0] = path_value(&command.program);
+                    }
+                    json!({"command": words})
+                }
+                McpTransport::Http(remote) => json!({
+                    "url": remote.url,
+                    "allow_http": remote.allow_http,
+                    "dialect": remote.dialect,
+                    "headers": remote
+                        .headers
+                        .keys()
+                        .map(|name| (name, "<redacted>"))
+                        .collect::<BTreeMap<_, _>>(),
+                    "credential_command": remote
+                        .credential_command
+                        .as_ref()
+                        .map(|_| vec!["<redacted>"]),
+                    "oauth": remote.oauth,
+                }),
+            };
+            server_value["timeout_s"] = json!(server.timeout_s);
+            server_value
+                .as_object_mut()
+                .expect("server object")
+                .retain(|_, value| !value.is_null());
+            let tools: Vec<_> = profile
+                .mcp
+                .iter()
+                .filter(|entry| entry.server == *name)
+                .map(|entry| entry.tools.as_str())
+                .collect();
+            json!({"server": server_value, "name": &**name, "tools": tools})
+        })
+        .collect();
+    let rules = profile.rules.as_ref().map(|paths| {
+        paths
+            .iter()
+            .map(|path| path_value(path))
+            .collect::<Vec<_>>()
     });
-    let selections: Vec<_> = profile.mcp_servers.iter().map(|(name, server)| {
-        let mut server_value = match &server.transport {
-            McpTransport::Stdio(command) => {
-                let mut words = command.words();
-                if command.program.is_absolute() { words[0] = path_value(&command.program); }
-                json!({"command": words})
-            },
-            McpTransport::Http(remote) => json!({
-                "url": remote.url, "allow_http": remote.allow_http, "dialect": remote.dialect,
-                "headers": remote.headers.keys().map(|name| (name, "<redacted>")).collect::<BTreeMap<_, _>>(),
-                "credential_command": remote.credential_command.as_ref().map(|_| vec!["<redacted>"]), "oauth":remote.oauth,
-            }),
-        };
-        server_value["timeout_s"] = json!(server.timeout_s);
-        server_value.as_object_mut().expect("server object").retain(|_, value| !value.is_null());
-        let tools: Vec<_> = profile.mcp.iter().filter(|entry| entry.server == *name).map(|entry| entry.tools.as_str()).collect();
-        json!({"server":server_value,"name": &**name,"tools":tools})
-    }).collect();
-    values["mcp"] = json!(selections);
+    let compact = profile.compact.as_ref().map(|paths| {
+        paths
+            .iter()
+            .map(|path| path_value(path))
+            .collect::<Vec<_>>()
+    });
+    let values = json!({
+        "effort": profile.effort,
+        "rules": rules,
+        "compact": compact,
+        "tool_descriptions": described,
+        "mcp": selections,
+        "agents": profile.agents,
+        "mounts": mounts(false),
+        "private_mounts": mounts(true),
+        "compact_threshold": profile.compact_threshold,
+        "compact_reserve": profile.compact_reserve,
+        "compaction": profile.compaction,
+        "hidden": profile.hidden,
+        "max_running_agents": profile.max_running_agents,
+        "retry_budget_s": profile.retry_budget_s,
+    });
     let mut out = format!("# profile {} of {root}\n", cfg.name);
     out += "model:\n";
     let model_values = json!({
-        "id":profile.id,"context_tokens":profile.context_tokens,"max_tokens":profile.max_tokens,
-        "cost":profile.cost,"media":profile.media,"cache_ttl":profile.cache_ttl,
-        "extra_body":profile.extra_body,"efforts":profile.efforts,
+        "id": profile.id,
+        "context_tokens": profile.context_tokens,
+        "max_tokens": profile.max_tokens,
+        "cost": profile.cost,
+        "media": profile.media,
+        "cache_ttl": profile.effective_cache_ttl(),
+        "extra_body": profile.extra_body,
+        "efforts": profile.efforts,
     });
     rows(
         &mut out,
@@ -81,8 +125,12 @@ pub fn show(cfg: &Config, tree: &Tree, home: impl Fn(&Path) -> String) -> Result
     );
     out += "  provider:\n";
     let provider_values = json!({
-        "endpoint":profile.endpoint,"wire":profile.wire,"api_key_command":profile.api_key_command,
-        "ca_file":profile.ca_file.as_ref().map(|path| path_value(path)),"allow_http":profile.allow_http,"proxy_env":profile.proxy_env,
+        "endpoint": profile.endpoint,
+        "wire": profile.wire,
+        "api_key_command": profile.api_key_command,
+        "ca_file": profile.ca_file.as_ref().map(|path| path_value(path)),
+        "allow_http": profile.allow_http,
+        "proxy_env": profile.proxy_env,
     });
     rows(
         &mut out,
