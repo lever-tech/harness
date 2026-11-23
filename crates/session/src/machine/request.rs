@@ -1,7 +1,8 @@
 //! One model call: a request, the reply that streams back, and the retries
 //! of a transient failure inside the budget.
 use super::{
-    Delta, Effect, Exchange, Live, Machine, Now, Purpose, Request, Sent, Stage, compact::paused,
+    Delta, Effect, Exchange, Live, Machine, Now, Purpose, Request, Sent, Stage,
+    compact::{CompactMode, overflow, paused},
     warm::cut,
 };
 use crate::{
@@ -204,7 +205,9 @@ impl Machine {
         // spend the prompt again.
         let warm = requesting.purpose == Purpose::Warm;
         let wait = match &result {
-            Err(error) if !cancelled && !warm && retry::transient(error, status) => {
+            Err(error)
+                if !cancelled && !warm && !overflow(error) && retry::transient(error, status) =>
+            {
                 retries.next(&self.config.retry, now.at, retry_after_ms)
             }
             _ => None,
@@ -295,6 +298,14 @@ impl Machine {
                 Purpose::Warm if cut(&error) => self.warmed(None, now),
                 Purpose::Warm => self.warmed(Some(error), now),
                 _ if cancelled => self.finish(Outcome::Cancelled, None, now),
+                Purpose::Reply
+                    if overflow(&error)
+                        && !self.summary_failed
+                        && self.has_new_work()
+                        && self.config.compact_threshold.is_some() =>
+                {
+                    self.start_compact(None, CompactMode::Forced, now)
+                }
                 Purpose::Reply => self.finish(Outcome::Failed, Some(error), now),
                 Purpose::Summary => self.compact_failed(error, now),
             },

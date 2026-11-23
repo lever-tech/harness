@@ -3,7 +3,7 @@ use super::common::*;
 use lh_core::{
     compaction::{Policy, estimate, overhead},
     conversation::{Message, PROMPT_LIMIT, Prompt, Replay, Role, Status},
-    error::Error,
+    error::{Error, Fact},
     model::Wire,
     status::Phase,
     usage::Usage,
@@ -632,4 +632,198 @@ fn compaction_context_matches_estimate_and_overhead_across_measurement_and_reset
         resumed.machine.compaction_context(),
         Some(expected_context(resumed.machine.state()))
     );
+}
+
+fn failure_error(session: &Session) -> Option<&str> {
+    session.log.iter().rev().find_map(|record| match record {
+        Record::Done(done) => done.failure.as_ref().and_then(|f| f.error.as_deref()),
+        _ => None,
+    })
+}
+
+fn provider_overflow() -> lh_session::machine::Exchange {
+    let error = Error::new("ProviderError").with(Fact::Reason(
+        "This model's maximum context length is exceeded".into(),
+    ));
+    lh_session::machine::Exchange {
+        result: Err(error),
+        ..failed("ProviderError", 400)
+    }
+}
+
+#[test]
+fn reply_overflow_triggers_one_compaction_and_retries() {
+    let mut cfg = compact_config();
+    cfg.compact_threshold = Some(100_000);
+    cfg.context_tokens = Some(200_000);
+
+    let mut session = Session::resumed(cfg.clone(), history());
+    session.prompt("continue");
+
+    let (first, reply_req) = session.request_body();
+    assert_eq!(reply_req.purpose, Purpose::Reply);
+    send(&mut session, first, failed("ContextLengthExceeded", 400));
+
+    // Default config (`summary_model: None`, `mask_outputs: false`) starts
+    // reactive compaction reduced immediately instead of sending a doomed full summary.
+    let (summary, summary_req) = session.request_body();
+    assert_eq!(summary_req.purpose, Purpose::Summary);
+    assert!(summary_req.messages.len() <= reply_req.messages.len());
+    send(&mut session, summary, answer("checkpoint"));
+    assert_eq!(edits(&session), 1);
+
+    let (retry, request) = session.request_body();
+    assert_eq!(request.purpose, Purpose::Reply);
+    send(&mut session, retry, answer("done"));
+    assert_eq!(outcome(&session), Outcome::Completed);
+
+    // If the retried reply still overflows, no second compaction fires.
+    let mut session = Session::resumed(cfg, history());
+    session.prompt("continue");
+    let (first, _) = session.request_body();
+    send(&mut session, first, failed("ContextLengthExceeded", 400));
+    let (summary, _) = session.request_body();
+    send(&mut session, summary, answer("checkpoint"));
+    let (retry, request) = session.request_body();
+    assert_eq!(request.purpose, Purpose::Reply);
+    send(&mut session, retry, failed("ContextLengthExceeded", 400));
+    assert_eq!(outcome(&session), Outcome::Failed);
+    assert_eq!(failure_error(&session), Some("ContextLengthExceeded"));
+    assert!(!session.has(|effect| matches!(effect, Effect::Request { .. })));
+}
+
+#[test]
+fn reply_overflow_compaction_failure_stops_without_extra_doomed_reply() {
+    let mut cfg = compact_config();
+    cfg.compact_threshold = Some(100_000);
+    cfg.context_tokens = Some(200_000);
+
+    // Summary request fails with a non-overflow error while `self.fits()` is true.
+    let mut session = Session::resumed(cfg.clone(), history());
+    session.prompt("continue");
+    let (first, request) = session.request_body();
+    assert_eq!(request.purpose, Purpose::Reply);
+    send(&mut session, first, failed("ContextLengthExceeded", 400));
+
+    let (summary, request) = session.request_body();
+    assert_eq!(request.purpose, Purpose::Summary);
+    send(&mut session, summary, failed("BadRequest", 400));
+    assert_eq!(outcome(&session), Outcome::Failed);
+    assert_eq!(failure_error(&session), Some("ContextTooLarge"));
+    assert_eq!(edits(&session), 0);
+    assert!(!session.has(|effect| matches!(effect, Effect::Request { .. })));
+
+    // Preparation itself fails while `self.fits()` is true.
+    let mut bad_prompt = cfg.clone();
+    bad_prompt.compact_prompt = Some("   ".into());
+    let mut session = Session::resumed(bad_prompt, history());
+    session.prompt("continue");
+    let (first, request) = session.request_body();
+    assert_eq!(request.purpose, Purpose::Reply);
+    send(&mut session, first, failed("ContextLengthExceeded", 400));
+    assert_eq!(outcome(&session), Outcome::Failed);
+    assert_eq!(failure_error(&session), Some("ContextTooLarge"));
+    assert_eq!(edits(&session), 0);
+    assert!(!session.has(|effect| matches!(effect, Effect::Request { .. })));
+
+    // Without a compact threshold, reply overflow fails immediately.
+    let mut disabled = cfg;
+    disabled.compact_threshold = None;
+    let mut session = Session::resumed(disabled, history());
+    session.prompt("continue");
+    let (first, request) = session.request_body();
+    assert_eq!(request.purpose, Purpose::Reply);
+    send(&mut session, first, failed("ContextLengthExceeded", 400));
+    assert_eq!(outcome(&session), Outcome::Failed);
+    assert_eq!(failure_error(&session), Some("ContextLengthExceeded"));
+    assert!(!session.has(|effect| matches!(effect, Effect::Request { .. })));
+}
+
+#[test]
+fn reply_overflow_with_provider_error_skips_backoff_and_compacts_immediately() {
+    let mut cfg = compact_config();
+    cfg.compact_threshold = Some(100_000);
+    cfg.context_tokens = Some(200_000);
+
+    let mut session = Session::resumed(cfg, history());
+    session.prompt("continue");
+    let (first, request) = session.request_body();
+    assert_eq!(request.purpose, Purpose::Reply);
+
+    send(&mut session, first, provider_overflow());
+    let (summary, request) = session.request_body();
+    assert_eq!(request.purpose, Purpose::Summary);
+
+    send(&mut session, summary, answer("checkpoint"));
+    let (retry, request) = session.request_body();
+    assert_eq!(request.purpose, Purpose::Reply);
+    send(&mut session, retry, answer("ok"));
+    assert_eq!(outcome(&session), Outcome::Completed);
+}
+
+#[test]
+fn reply_overflow_after_prior_summary_failure_fails_immediately() {
+    let mut cfg = compact_config();
+    cfg.context_tokens = Some(200_000);
+
+    let mut session = Session::resumed(cfg, history());
+    session.prompt("continue");
+
+    // Proactive compaction fires first and fails; fitting context continues to Reply.
+    let (summary, request) = session.request_body();
+    assert_eq!(request.purpose, Purpose::Summary);
+    send(&mut session, summary, failed("BadRequest", 400));
+
+    let (reply, request) = session.request_body();
+    assert_eq!(request.purpose, Purpose::Reply);
+    send(&mut session, reply, failed("ContextLengthExceeded", 400));
+
+    // `summary_failed` is already set, so no second compaction fires.
+    assert_eq!(outcome(&session), Outcome::Failed);
+    assert_eq!(failure_error(&session), Some("ContextLengthExceeded"));
+    assert_eq!(edits(&session), 0);
+    assert!(!session.has(|effect| matches!(effect, Effect::Request { .. })));
+}
+
+#[test]
+fn reply_overflow_summary_overflow_reduces_once_then_recovers_or_stops() {
+    let mut cfg = compact_config();
+    cfg.compact_threshold = Some(100_000);
+    cfg.context_tokens = Some(200_000);
+    cfg.compaction.summary_model = Some("summarizer".into());
+
+    // Unreduced summary overflows -> single reduced retry succeeds -> reply succeeds.
+    let mut session = Session::resumed(cfg.clone(), history());
+    session.prompt("continue");
+    let (first, request) = session.request_body();
+    assert_eq!(request.purpose, Purpose::Reply);
+    send(&mut session, first, failed("ContextLengthExceeded", 400));
+
+    let (summary1, req1) = session.request_body();
+    assert_eq!(req1.purpose, Purpose::Summary);
+    send(&mut session, summary1, provider_overflow());
+
+    let (summary2, req2) = session.request_body();
+    assert_eq!(req2.purpose, Purpose::Summary);
+    assert!(req2.messages.len() < req1.messages.len());
+    send(&mut session, summary2, answer("checkpoint"));
+
+    let (retry, request) = session.request_body();
+    assert_eq!(request.purpose, Purpose::Reply);
+    send(&mut session, retry, answer("done"));
+    assert_eq!(outcome(&session), Outcome::Completed);
+
+    // Unreduced summary overflows -> reduced retry also overflows -> fails cleanly.
+    let mut session = Session::resumed(cfg, history());
+    session.prompt("continue");
+    let (first, _) = session.request_body();
+    send(&mut session, first, failed("ContextLengthExceeded", 400));
+    let (summary1, _) = session.request_body();
+    send(&mut session, summary1, failed("ContextLengthExceeded", 400));
+    let (summary2, _) = session.request_body();
+    send(&mut session, summary2, failed("ContextLengthExceeded", 400));
+    assert_eq!(outcome(&session), Outcome::Failed);
+    assert_eq!(failure_error(&session), Some("ContextTooLarge"));
+    assert_eq!(edits(&session), 0);
+    assert!(!session.has(|effect| matches!(effect, Effect::Request { .. })));
 }

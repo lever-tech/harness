@@ -130,7 +130,6 @@ pub(super) fn report(
     let started_ms = settings.clock.wall_ms().saturating_sub(run.elapsed_ms);
     let value = writer.finish(Kind::Bytes, None, partial)?;
     let (mut result, text) = run.report(store, number, note);
-    result.artifact = None;
     result.value = Some(value);
     result.started_ms = Some(started_ms);
 
