@@ -30,9 +30,10 @@ pub(super) struct Requesting {
 
 #[derive(Clone, Copy)]
 pub(super) struct Backoff {
-    attempt: u32,
-    retries: Retries,
+    pub(super) attempt: u32,
+    pub(super) retries: Retries,
     pub(super) until: Moment,
+    pub(super) asked_ms: Option<u64>,
 }
 
 impl Machine {
@@ -285,6 +286,7 @@ impl Machine {
                     attempt,
                     retries,
                     until: now.at.after(wait),
+                    asked_ms: retry_after_ms,
                 });
 
                 Ok(())

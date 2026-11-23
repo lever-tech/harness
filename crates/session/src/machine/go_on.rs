@@ -16,8 +16,10 @@ impl Machine {
     /// reads no word it was not sent before. Calls that were killed or
     /// never ran stay as their results say: only they know what they did.
     ///
-    /// A session at work, and a context that ends with an answer the model
-    /// finished, are the sender's to hear of: nothing is written.
+    /// A session waiting in non-`Retry-After` backoff wakes and sends its next
+    /// attempt at once. Any other session at work, and a context that ends with
+    /// an answer the model finished, are the sender's to hear of: nothing is
+    /// written.
     pub(super) fn go_on(
         &mut self,
         client: String,
@@ -25,6 +27,19 @@ impl Machine {
         attended: bool,
         now: Now,
     ) -> Result<()> {
+        if let Stage::Backoff(backoff) = self.stage
+            && backoff.asked_ms.is_none()
+        {
+            if attended && !self.grant().tree.attended {
+                let mut grant = (**self.grant()).clone();
+
+                grant.tree.attended = true;
+                self.adopt(grant)?;
+            }
+
+            return self.request(backoff.attempt, backoff.retries, now);
+        }
+
         let error = match self.resumable() {
             _ if !matches!(self.stage, Stage::Idle) => Error::new("SessionBusy"),
             None => Error::new("NothingToContinue"),
