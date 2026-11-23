@@ -58,7 +58,13 @@ pub struct State {
     /// What of the session shown is read, outermost first, bounded.
     pub blocks: Vec<BlockOut>,
     /// What its running turn is doing, where it runs.
-    pub phase: Option<String>,
+    pub phase: Option<PhaseOut>,
+    /// A scheduled provider retry, when one is waiting.
+    pub retry: Option<RetryOut>,
+    /// A session fault the owner reported, if any.
+    pub fault: Option<String>,
+    /// A queued prompt of this page's withdrawn back to the draft.
+    pub withdrawn: Option<Withdrawn>,
     /// What a stop must say to be about this turn and no other.
     pub stop_token: Option<String>,
     /// What a Continue must say to be about the turn the log ended last and
@@ -68,8 +74,6 @@ pub struct State {
     /// The call waiting for the person, with everything it would run, or
     /// nothing where the call is not on screen whole.
     pub question: Option<QuestionOut>,
-    /// The owner waits for approval, even if this exchange cannot show the full request.
-    pub approval_waiting: bool,
     /// There are records before the window shown.
     pub older: bool,
     /// Load Earlier can make another request within this window's limits.
@@ -165,5 +169,26 @@ pub struct Recovered {
 pub struct Refused {
     pub session: String,
     /// The text, for the draft: a refusal returns a prompt to the person.
+    pub text: String,
+}
+
+/// What a running turn is doing, as worded by the coordinator.
+#[derive(Serialize)]
+pub struct PhaseOut {
+    pub label: String,
+    pub active: bool,
+}
+
+/// A scheduled provider retry: which attempt and how long until it fires.
+#[derive(Serialize)]
+pub struct RetryOut {
+    pub attempt: u32,
+    pub in_ms: u64,
+}
+
+/// A queued prompt of this page's that was withdrawn and returned to the draft.
+#[derive(Serialize, Clone)]
+pub struct Withdrawn {
+    pub session: String,
     pub text: String,
 }

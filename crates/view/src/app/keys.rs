@@ -3,7 +3,7 @@ use super::{
     App, Intent, REPEAT, along,
     menus::{self, StageKind},
     review::Review,
-    view::{Fetch, Sent},
+    view::Fetch,
 };
 use crate::{
     command::{Action, Command, Focus, Scroll, Way, Zooming},
@@ -121,7 +121,7 @@ impl App {
             Way::Back => {
                 self.view.outline.scroll(-lines);
                 self.view.fetch = if self.view.outline.top() <= self.view.rows
-                    && self.view.mirror.history().first() > 0
+                    && self.view.mirror().history().first() > 0
                 {
                     Fetch::Page
                 } else {
@@ -213,7 +213,7 @@ impl App {
 
             Action::Step(step) => {
                 self.view.outline.step(step);
-                let more = self.view.mirror.history().first() > 0;
+                let more = self.view.mirror().history().first() > 0;
 
                 self.view.fetch = match step {
                     Step::First if more => Fetch::First,
@@ -275,7 +275,7 @@ impl App {
 
             Action::Read => {
                 let text = if self.review.is_some() || self.focus() == Focus::Question {
-                    Live::review_text(&self.view.mirror)
+                    Live::review_text(self.view.mirror())
                 } else {
                     self.selected()
                 };
@@ -379,15 +379,11 @@ impl App {
 
         self.tag += 1;
         self.key += 1;
-        let sent = Sent {
-            tag: self.tag,
-            key: self.key,
-            text,
-            load,
-        };
-        intents.push(Intent::Send(sent.prompt(&self.view.session)));
-
-        self.view.sent = Some(sent);
+        let up = self
+            .view
+            .tracked
+            .send_prompt(self.tag, self.key, text, load, 0);
+        intents.push(Intent::Send(up));
         self.view.outline.follow();
     }
 
@@ -396,7 +392,7 @@ impl App {
     fn stop(&mut self, intents: &mut Vec<Intent>) {
         // Whether a turn runs is not known before the session is followed:
         // a stop with nothing to stop does no harm.
-        if self.view.mirror.status.is_some() || !self.view.follows() {
+        if self.view.mirror().status.is_some() || !self.view.follows() {
             intents.push(Intent::Send(Up::Stop {
                 session: self.view.session.clone(),
             }));
@@ -430,7 +426,7 @@ impl App {
             return;
         }
 
-        let queue = &self.view.mirror.glance.queue;
+        let queue = &self.view.mirror().glance.queue;
         let selected = (self.view.base == Focus::History)
             .then(|| self.view.outline.cursor())
             .flatten()
@@ -455,7 +451,7 @@ impl App {
     fn prompt(&mut self, way: Way) {
         if self.prompt_in(way) {
             self.view.fetch = Fetch::None;
-        } else if way == Way::Back && self.view.mirror.history().first() > 0 {
+        } else if way == Way::Back && self.view.mirror().history().first() > 0 {
             self.view.fetch = Fetch::PrevPrompt;
         } else {
             self.view.fetch = Fetch::None;
@@ -473,7 +469,7 @@ impl App {
         let blocks: Vec<page::Key> = heads.map(|row| row.key).collect();
         let at = blocks.iter().position(|key| Some(*key) == outline.cursor());
 
-        let nodes = self.view.mirror.history().nodes();
+        let nodes = self.view.mirror().history().nodes();
         let prompt = |key: &&page::Key| match key {
             page::Key::Node(id) => {
                 let kind = menus::find(nodes, *id).map(|node| &node.kind);

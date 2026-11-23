@@ -46,7 +46,7 @@ impl App {
             return;
         }
 
-        let profile = &self.view.mirror.glance.profile;
+        let profile = &self.view.mirror().glance.profile;
         let known = self.along.profile.as_ref() == Some(profile);
 
         if known && !again {

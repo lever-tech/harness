@@ -1,21 +1,20 @@
-//! The owner's side: its lines, the window they fill, and the reads that
-//! keep that window whole.
+//! The owner's side: its lines, the hot session windows they fill, and the
+//! reads that keep the shown window whole.
 //!
-//! Nothing of the owner's is applied outside a connection this page opened,
-//! and nothing of a session that is no longer shown changes what is on
-//! screen. A record that does not follow the last one loses the window, and
-//! the next head says where reading begins again.
+//! Nothing of the owner's is applied outside a connection this page opened.
+//! Hot mirrors in the LRU stay up to date in the background so switching
+//! between recent sessions is instant; only the shown session drives
+//! pagination and DOM block transitions.
 
-use super::{
-    Connection, Coordinator, HISTORY_MOST, Hello, PAGES_MOST, RECORDS_MOST, Reading, WindowBytes,
-};
-use crate::blocks::name;
+use super::{Connection, Coordinator, Hello};
+use crate::{blocks::name, state::Withdrawn};
 use lh_session::{
-    protocol::{Down, Event, Glance, Up, Want},
+    client::{EventOutcome, PageOutcome, WantStep},
+    protocol::{Down, Event},
     record::{Record, Seq},
 };
-use lh_view::page;
-use std::sync::Arc;
+use lh_view::{page, roster::label, withdrawn_own};
+use std::{collections::BTreeSet, sync::Arc};
 
 impl Coordinator {
     /// Takes one line of the owner's.
@@ -63,53 +62,83 @@ impl Coordinator {
         self.encode(recorded)
     }
 
-    /// Takes what happened in a session. A prompt of this page's is settled
-    /// by the session that holds it, shown or not; nothing else of a session
-    /// that is no longer shown changes what is on screen.
+    /// Takes what happened in a hot session. Background hot mirrors stay in
+    /// sync (and recover withdrawn prompts or settle pending ones); only the
+    /// shown session emits DOM block transition pairs.
     fn on_event(
         &mut self,
         session: String,
         event: Event,
         wire_bytes: usize,
     ) -> Vec<(String, String)> {
-        if self.selected.as_deref() != Some(session.as_str()) {
+        let is_selected = self.selected.as_deref() == Some(session.as_str());
+        let client = self.client.as_deref();
+        let Some(hot) = self.mirrors.get_mut(&session) else {
+            return Vec::new();
+        };
+
+        if !hot.tracked.has_head() && !matches!(&event, Event::Head { .. }) {
             return Vec::new();
         }
 
-        if !self.head && !matches!(&event, Event::Head { .. }) {
-            return Vec::new();
+        // Recover queued prompts of this client withdrawn by the owner or
+        // another client before `apply_event` removes them from `glance.queue`.
+        let mut withdrawn = None;
+        let mut withdrawn_notice = None;
+        if let Event::Record { seq, record } = &event
+            && *seq == hot.tracked.mirror().history().next()
+            && let Record::Withdrawn { inputs } = &**record
+            && let Some(client) = client
+            && let Some(text) = withdrawn_own(
+                &hot.tracked.mirror().glance.queue,
+                inputs,
+                client,
+                &BTreeSet::new(),
+            )
+        {
+            let manual = hot.tracked.mirror().status.is_some();
+            withdrawn = Some(Withdrawn {
+                session: session.clone(),
+                text,
+            });
+            withdrawn_notice = Some(if manual {
+                "withdrawn: back in the draft"
+            } else {
+                "not sent, the turn did not end well: back in the draft"
+            });
         }
-        match &event {
-            Event::Head {
-                next,
-                glance,
-                catchup,
-                ..
-            } => self.begin_head(&session, *next, glance, catchup, wire_bytes),
-            Event::Record { seq, record } => {
-                if *seq != self.mirror.history().next() {
-                    self.mirror.lose();
-                    self.head = false;
-                    self.reading = None;
-                    self.dwell.forget();
-                    self.answered = None;
-                    return Vec::new();
+
+        let recorded = if is_selected {
+            page::recorded(hot.tracked.mirror(), &event)
+        } else {
+            Vec::new()
+        };
+
+        let outcome = hot.tracked.apply_event(event, client, 0, Some(wire_bytes));
+        match outcome {
+            EventOutcome::Ignored | EventOutcome::Gap => return Vec::new(),
+            EventOutcome::Applied { joined } => {
+                if joined == Some(false) {
+                    hot.visible_end = None;
                 }
-                self.window_bytes.add(*seq, wire_bytes);
-                if let Record::Input(input) = &**record {
-                    self.took(input, &session);
+                if joined.is_some() {
+                    hot.further = false;
                 }
             }
-            _ => {}
         }
 
-        let recorded = page::recorded(&self.mirror, &event);
-        self.mirror.apply(event);
-        self.trim();
-
-        if self.mirror.question.is_none() {
-            self.answered = None;
+        if let Some(withdrawn) = withdrawn {
+            self.withdrawn = Some(withdrawn);
         }
+        if let Some(notice) = withdrawn_notice {
+            self.notice = Some(if is_selected {
+                notice.into()
+            } else {
+                format!("{}: {notice}", label(&self.briefs, &session))
+            });
+        }
+
+        self.enforce_pool_budget();
 
         recorded
             .into_iter()
@@ -117,67 +146,8 @@ impl Coordinator {
             .collect()
     }
 
-    /// The subscription of the session shown begins: nothing was missed from
-    /// here on, and a prompt still in the air is where the queue says.
-    fn begin_head(
-        &mut self,
-        session: &str,
-        next: Seq,
-        glance: &Glance,
-        catchup: &[Arc<Record>],
-        wire_bytes: usize,
-    ) {
-        let joins = self.mirror.joins(next, catchup.len());
-        if joins {
-            if !catchup.is_empty() {
-                self.window_bytes.add(next - 1, wire_bytes);
-                for record in catchup {
-                    if let Record::Input(input) = &**record {
-                        self.took(input, session);
-                    }
-                }
-            }
-        } else {
-            self.window_bytes = WindowBytes::default();
-            self.visible_end = None;
-        }
-        self.subscribing = false;
-        self.head = true;
-        self.head_next = next;
-        self.pages = 0;
-        self.further = false;
-        self.reading = None;
-        self.capped = false;
-        self.oversize_at = None;
-
-        let Some(pending) = self.pending.as_ref() else {
-            return;
-        };
-        if Some(pending.session.as_str()) != self.selected.as_deref() {
-            return;
-        }
-        let key = pending.key;
-        let at = pending.at;
-        let queued = glance
-            .queue
-            .iter()
-            .any(|input| input.key == key && Some(input.client.as_str()) == self.client.as_deref());
-
-        if queued {
-            self.pending = None;
-            return;
-        }
-        if let Some(pending) = self.pending.as_mut() {
-            // Records were written past where it was sent from: whether the
-            // session took it is not in what this window shows. Before that,
-            // its own line is still to come.
-            pending.uncertain = next > at;
-        }
-    }
-
-    /// Takes the records asked for with `tag`, where they are still the ones
-    /// the page is waiting for: a page for a session that is no longer shown
-    /// changes nothing.
+    /// Takes the records asked for with `tag` for any hot session that
+    /// requested them.
     fn on_page(
         &mut self,
         tag: u64,
@@ -186,41 +156,37 @@ impl Coordinator {
         records: Vec<Arc<Record>>,
         wire_bytes: usize,
     ) {
-        let Some(reading) = self.reading.take_if(|reading| reading.tag == tag) else {
+        let is_selected = self.selected.as_deref() == Some(session.as_str());
+        let client = self.client.as_deref();
+        let Some(hot) = self.mirrors.get_mut(&session) else {
             return;
         };
-        if reading.session != session || self.selected.as_deref() != Some(session.as_str()) {
-            return;
-        }
-        let first = self.mirror.history().first();
-        if reading.before != first
-            || records.is_empty()
-            || records.len() > reading.limit
-            || from.checked_add(records.len() as Seq) != Some(first)
+
+        match hot
+            .tracked
+            .apply_page(tag, from, records, client, Some(wire_bytes))
         {
-            self.capped = true;
-            self.notice = Some("an earlier page did not join the history".into());
-            return;
-        }
-        for record in &records {
-            if let Record::Input(input) = &**record {
-                self.took(input, &session);
+            PageOutcome::Unmatched => return,
+            PageOutcome::Applied { .. } => {}
+            PageOutcome::Disjoint => {
+                if is_selected {
+                    self.notice = Some("an earlier page did not join the history".into());
+                }
+                return;
+            }
+            PageOutcome::Oversize => {
+                if is_selected {
+                    self.notice = Some("earlier history is larger than this window".into());
+                }
+                return;
             }
         }
-        if self.window_bytes.total.saturating_add(wire_bytes) > HISTORY_MOST {
-            // The page can still settle a receipt, but cannot grow the window.
-            self.capped = true;
-            self.oversize_at = Some(first);
-            self.notice = Some("earlier history is larger than this window".into());
-            return;
-        }
-        self.window_bytes.add(first - 1, wire_bytes);
-        self.mirror.page(from, records);
-        self.trim();
+
+        self.enforce_pool_budget();
     }
 
-    /// Asks the owner for what the window lacks: its head, or records before
-    /// it, one request at a time.
+    /// Asks the owner for what the shown window lacks: its head, a pending
+    /// prompt replay, or records before it, one request at a time.
     pub(super) fn flow(&mut self) {
         if self.connection != Connection::Online {
             return;
@@ -228,83 +194,36 @@ impl Coordinator {
         let Some(session) = self.selected.clone() else {
             return;
         };
-        if !self.head {
-            if !self.subscribing {
-                let after = match self.mirror.want(false) {
-                    Some(Want::Subscribe { after }) => after,
-                    _ => None,
-                };
-                self.subscribing = true;
-                self.send(Up::Subscribe { session, after });
-            }
-            return;
-        }
-        self.replay();
-        if self.reading.is_some() {
-            return;
-        }
+        let generation = self.generation;
+        let mut tag = self.tag;
+        let mut out = Vec::new();
+        let mut capped_notice = false;
 
-        let reconcile = self.pending.as_ref().is_some_and(|pending| {
-            pending.session == session && self.mirror.history().first() > pending.at
-        });
-        let more = std::mem::take(&mut self.further);
-        if self.capped && !more {
-            return;
-        }
+        if let Some(hot) = self.mirrors.get_mut(&session) {
+            if !hot.tracked.has_head() {
+                if let WantStep::Send(up) = hot.tracked.next_request(&mut tag, false) {
+                    out.push(up);
+                }
+            } else {
+                if let Some(up) = hot.tracked.replay_pending(&mut tag, generation) {
+                    out.push(up);
+                }
 
-        match self.mirror.want(more || reconcile) {
-            Some(Want::Subscribe { after }) => {
-                if !self.subscribing {
-                    self.subscribing = true;
-                    self.send(Up::Subscribe { session, after });
+                let more = std::mem::take(&mut hot.further);
+                match hot.tracked.next_request(&mut tag, more) {
+                    WantStep::Send(up) => out.push(up),
+                    WantStep::Capped if more => capped_notice = true,
+                    WantStep::Capped | WantStep::Idle => {}
                 }
             }
-            Some(Want::Read { before, limit }) => self.read(session, before, limit, more),
-            None => {}
-        }
-    }
-
-    fn read(&mut self, session: String, before: Seq, limit: usize, more: bool) {
-        let room = RECORDS_MOST.saturating_sub(self.held());
-        let limit = limit.min(room);
-
-        if self.pages >= PAGES_MOST || limit == 0 {
-            self.capped = true;
-            if more {
-                self.notice = Some("earlier records are more than this window holds".into());
-            }
-            return;
         }
 
-        self.pages = self.pages.saturating_add(1);
-        self.tag = self.tag.saturating_add(1);
-        let tag = self.tag;
-        self.reading = Some(Reading {
-            tag,
-            session: session.clone(),
-            before,
-            limit,
-        });
-        self.send(Up::Read {
-            tag,
-            session,
-            before,
-            limit,
-        });
-    }
-
-    /// Keeps the window in its bound. A prefix goes, and nothing is read back
-    /// unasked for in this window: a record read again would go again.
-    fn trim(&mut self) {
-        let history = self.mirror.history();
-        let (first, next) = (history.first(), history.next());
-
-        let keep = first.max(next.saturating_sub(RECORDS_MOST as u64));
-        let keep = self.window_bytes.fit(keep, HISTORY_MOST);
-        if keep > first {
-            self.mirror.trim_before(keep);
-            self.trimmed = true;
-            self.capped = true;
+        self.tag = tag;
+        for up in out {
+            self.send(up);
+        }
+        if capped_notice {
+            self.notice = Some("earlier records are more than this window holds".into());
         }
     }
 }

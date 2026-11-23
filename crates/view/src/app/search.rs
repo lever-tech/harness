@@ -24,7 +24,7 @@ use lh_session::record::Seq;
 impl App {
     /// The lines of the session on screen, as a stage of the menu.
     pub(super) fn search(&mut self) -> Stage {
-        let first = self.view.mirror.history().first();
+        let first = self.view.mirror().history().first();
         self.view.fetch = if first > 0 { Fetch::Page } else { Fetch::None };
 
         Stage {
@@ -48,7 +48,7 @@ impl App {
         else {
             return;
         };
-        let first = self.view.mirror.history().first();
+        let first = self.view.mirror().history().first();
         self.view.fetch = if first > 0 { Fetch::Page } else { Fetch::None };
         if listed == 0 || first > listed / 2 {
             return;

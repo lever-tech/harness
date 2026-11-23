@@ -14,6 +14,8 @@
 
 mod input;
 
+pub mod client;
+pub mod dwell;
 pub mod fold;
 pub mod history;
 pub mod machine;

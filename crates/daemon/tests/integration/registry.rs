@@ -9,13 +9,13 @@ use lh_core::{
 use lh_daemon::{
     actor::{Handle, Mail, Report},
     registry::{
-        Host, PARENT, Post, Registry, SEEN, SHUTDOWN_WAIT, Start,
+        Host, Post, Registry, SEEN, SHUTDOWN_WAIT, Start,
         agents::{Ask, Reply},
     },
 };
 use lh_session::{
     machine::Input,
-    protocol::{Down, Event, Glance},
+    protocol::{Down, Event, Glance, PARENT_CLIENT},
     record::Outcome,
     roster::{Attention, Brief, Ended},
 };
@@ -465,7 +465,7 @@ fn a_send_makes_the_child_and_keys_its_prompt_by_the_parents_record() {
     else {
         panic!("a prompt and its mark");
     };
-    assert_eq!((client.as_str(), *key), (PARENT, 7));
+    assert_eq!((client.as_str(), *key), (PARENT_CLIENT, 7));
     assert!(matches!(origin, InputOrigin::Parent { dispatch } if dispatch.parent_bytes == 7));
 
     // The call is answered once the child has taken the message.
