@@ -271,8 +271,8 @@ fn with_nothing_to_list_what_is_typed_is_all_there_is() {
     assert!(menu.hit(0, 0, 40).is_none());
     assert!(menu.hit(5, 0, 40).is_none());
 
-    // Opting into multiline keeps pasted and typed newlines.
-    let mut multi: Menu<()> = Menu::new("deny", Vec::new()).multiline().typed("review");
+    // Opting into multiline preserves any already-typed query and keeps newlines.
+    let mut multi: Menu<()> = Menu::new("deny", Vec::new()).typed("review").multiline();
     multi.paste(" of the\nparser");
     assert_eq!(multi.query(), "review of the\nparser");
     multi.key(Key::control('j'));

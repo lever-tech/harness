@@ -103,7 +103,7 @@ impl<T> Menu<T> {
 
     /// Allow multiple lines in the query, for free-form text arguments.
     pub fn multiline(mut self) -> Self {
-        self.query = Composer::new();
+        self.query.set_multiline();
         self
     }
 
@@ -466,19 +466,21 @@ impl<T> Menu<T> {
         badge
             .spans
             .extend(Line::new(Style::Muted, &format!("{} ", self.title)).spans);
-        let count = if self.items.is_empty() {
+        let aside = if self.items.is_empty() {
             Line::default()
         } else {
             let text = match self.left.len() {
                 0 => format!("0/{}", self.items.len()),
                 shown => format!("{}/{shown}", self.at + 1),
             };
-            Line::new(Style::Muted, &format!(" {text} ")).and(Style::Chrome, "─".into())
-        };
-        let aside = if columns(&count.text()) < usize::from(width) {
-            count
-        } else {
-            Line::default()
+            let count =
+                Line::new(Style::Muted, &format!(" {text} ")).and(Style::Chrome, "─".into());
+
+            if columns(&count.text()) < usize::from(width) {
+                count
+            } else {
+                Line::default()
+            }
         };
         let typed = composer_paint::bottom(&mut self.query, width, height, &badge, &aside);
 

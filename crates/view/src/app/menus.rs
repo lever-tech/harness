@@ -136,13 +136,15 @@ impl App {
 
     /// The stage that asks for what `command` needs, if it needs anything.
     pub(super) fn argument(&self, command: &Command) -> Option<Stage> {
-        let typed = |title: &str, text: &str| Stage {
-            menu: Menu::new(title, Vec::new()).typed(text),
+        let stage = |menu| Stage {
+            menu,
             text: Some(command.action),
             sessions: false,
             search: None,
             held: None,
         };
+        let typed = |title: &str, text: &str| stage(Menu::new(title, Vec::new()).typed(text));
+        let default_title = || format!("{} · {}", command.name, command.about);
         let glance = &self.view.mirror.glance;
 
         Some(match (command.argument, command.action) {
@@ -152,15 +154,12 @@ impl App {
             (_, Action::Explain) if self.view.question().is_none() => return None,
 
             (Argument::Text, Action::Name) => typed("name", glance.name.as_deref().unwrap_or("")),
-            (Argument::Text, Action::Explain) => Stage {
-                menu: Menu::new("deny · what to do instead", Vec::new()).multiline(),
-                ..typed("", "")
-            },
-            (Argument::Text, Action::Compact) => Stage {
-                menu: Menu::new(&format!("{} · {}", command.name, command.about), Vec::new())
-                    .multiline(),
-                ..typed("", "")
-            },
+            (Argument::Text, Action::Explain) => {
+                stage(Menu::new("deny · what to do instead", Vec::new()).multiline())
+            }
+            (Argument::Text, Action::Compact) => {
+                stage(Menu::new(&default_title(), Vec::new()).multiline())
+            }
 
             // The words typed say where the shell runs: the session's
             // shells are listed, each with what it runs commands through now.
@@ -173,12 +172,9 @@ impl App {
                 let items = glance.shells.iter().map(shell).collect();
                 let asks = "shell · a shell, then where it runs, such as a directory";
 
-                Stage {
-                    menu: Menu::new(asks, items).typed(""),
-                    ..typed("", "")
-                }
+                stage(Menu::new(asks, items))
             }
-            (Argument::Text, _) => typed(&format!("{} · {}", command.name, command.about), ""),
+            (Argument::Text, _) => typed(&default_title(), ""),
 
             (Argument::Effort, _) => {
                 let now = glance.effort.unwrap_or(Effort::Default);
