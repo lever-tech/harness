@@ -320,6 +320,23 @@ fn name_and_effort_during_a_warm_settle_when_it_ends() {
     });
 
     assert_eq!(warmed(&session), Some(None));
+    let settings_pos = session
+        .effects
+        .iter()
+        .position(|effect| matches!(effect, Effect::Append(record) if matches!(record.as_ref(), Record::Settings(_))))
+        .expect("settings record appended");
+    let frame_pos = session
+        .effects
+        .iter()
+        .position(|effect| matches!(effect, Effect::Append(record) if matches!(record.as_ref(), Record::Frame(_))))
+        .expect("frame record appended");
+    let warmed_pos = session
+        .effects
+        .iter()
+        .position(|effect| matches!(effect, Effect::Warmed { .. }))
+        .expect("warmed effect emitted");
+    assert!(settings_pos < warmed_pos);
+    assert!(frame_pos < warmed_pos);
     assert!(!session.machine.settings_pending());
     let settings = session.machine.state().settings().unwrap();
     assert_eq!(settings.name.as_deref(), Some("renamed"));
@@ -404,5 +421,86 @@ fn stopping_a_warm_cancels_it_cleanly_and_does_not_strand_stopping() {
             .content
             .as_deref(),
         Some("ok"),
+    );
+}
+
+#[test]
+fn stopping_a_warm_withdraws_queued_prompts() {
+    let mut session = answered();
+    let turns = session.machine.state().turns();
+
+    warm(&mut session, 7);
+    let warm_id = session.request();
+    session.prompt("queued");
+    assert_eq!(session.machine.state().queue().len(), 1);
+    let queued_id = session.machine.state().queue()[0].id;
+
+    session.effects.clear();
+    session.feed(Input::Stop);
+
+    assert!(session.has(|effect| matches!(effect, Effect::Abort { id } if *id == warm_id)));
+    assert_eq!(warmed(&session), Some(Some(Error::CANCELLED.into())));
+    assert!(session.machine.is_idle());
+    assert!(session.machine.state().turn().is_none());
+    assert_eq!(session.machine.state().turns(), turns);
+    assert!(session.machine.state().queue().is_empty());
+    assert!(!session.has(|effect| matches!(effect, Effect::Request { .. })));
+    assert!(matches!(
+        session.log.last(),
+        Some(Record::Withdrawn { inputs }) if inputs == &[queued_id]
+    ));
+}
+
+#[test]
+fn pending_settings_settle_when_a_warm_fails() {
+    let mut session = answered();
+
+    warm(&mut session, 7);
+    let warm_id = session.request();
+
+    session.feed(Input::Settings {
+        client: CLIENT.into(),
+        key: 8,
+        change: Box::new(SettingsChange {
+            name: Some(Some("after-fail".into())),
+            effort: Some(Some(Effort::Low)),
+            ..SettingsChange::default()
+        }),
+    });
+    assert!(session.machine.settings_pending());
+
+    session.effects.clear();
+    let failed = Err(Error::new("HttpStatus").with(Fact::Status(503)));
+    session.feed(Input::Replied {
+        request: warm_id,
+        exchange: Box::new(measured(failed, usage(0, 0))),
+    });
+
+    assert_eq!(warmed(&session), Some(Some("HttpStatus".into())));
+    let settings_pos = session
+        .effects
+        .iter()
+        .position(|effect| matches!(effect, Effect::Append(record) if matches!(record.as_ref(), Record::Settings(_))))
+        .expect("settings record appended");
+    let frame_pos = session
+        .effects
+        .iter()
+        .position(|effect| matches!(effect, Effect::Append(record) if matches!(record.as_ref(), Record::Frame(_))))
+        .expect("frame record appended");
+    let warmed_pos = session
+        .effects
+        .iter()
+        .position(|effect| matches!(effect, Effect::Warmed { .. }))
+        .expect("warmed effect emitted");
+    assert!(settings_pos < warmed_pos);
+    assert!(frame_pos < warmed_pos);
+    assert!(!session.machine.settings_pending());
+    assert!(session.machine.is_idle());
+    let settings = session.machine.state().settings().unwrap();
+    assert_eq!(settings.name.as_deref(), Some("after-fail"));
+    assert_eq!(settings.effort, Some(Effort::Low));
+    assert_eq!(
+        session.machine.state().frame().unwrap().effort,
+        Some(Effort::Low),
     );
 }

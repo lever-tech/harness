@@ -3,7 +3,7 @@
 use super::{
     Delta, Effect, Exchange, Live, Machine, Now, Purpose, Request, Sent, Stage,
     compact::{Compacting, paused},
-    warm::cut,
+    warm::{self, cut},
 };
 use crate::{
     record::{Outcome, Record},
@@ -13,7 +13,7 @@ use lh_core::{
     conversation::{Message, Role},
     error::{Error, Fact, Result},
     model::{ModelResult, Wire},
-    record::{Attempt, Failure, Frame},
+    record::{Attempt, Failure},
     status::{Phase, Retry},
     time::Moment,
     usage::Speed,
@@ -23,7 +23,7 @@ use std::sync::Arc;
 pub(super) enum RequestMode {
     Reply,
     Summary(Box<Compacting>),
-    Warm(Frame),
+    Warm,
 }
 
 impl RequestMode {
@@ -31,7 +31,7 @@ impl RequestMode {
         match self {
             Self::Reply => Purpose::Reply,
             Self::Summary(_) => Purpose::Summary,
-            Self::Warm(_) => Purpose::Warm,
+            Self::Warm => Purpose::Warm,
         }
     }
 }
@@ -77,12 +77,14 @@ impl Machine {
             }
             // A warm sends the context as it is: the prefix the next reply
             // would send, for the least answer the provider takes.
-            RequestMode::Warm(warm) => {
+            RequestMode::Warm => {
+                let current = self.state.frame().expect("a warmable session has a frame");
+                let frame = warm::frame(current);
                 let slots = self.state.context().iter();
                 let shared = slots.map(|slot| slot.message.clone());
                 let messages = shared.collect();
 
-                (warm.clone(), messages)
+                (frame, messages)
             }
             RequestMode::Reply => {
                 let current = self.state.frame().expect("a turn has a frame");
@@ -153,16 +155,12 @@ impl Machine {
 
     /// Sends a retry only when the shared backoff deadline has arrived.
     pub(super) fn tick(&mut self, now: Now) -> Result<()> {
-        let Stage::Backoff(backoff) = &self.stage else {
-            return Ok(());
-        };
-
-        if now.at < backoff.until {
-            return Ok(());
-        }
-
-        let Stage::Backoff(backoff) = std::mem::replace(&mut self.stage, Stage::Idle) else {
-            unreachable!();
+        let backoff = match std::mem::replace(&mut self.stage, Stage::Idle) {
+            Stage::Backoff(backoff) if now.at >= backoff.until => backoff,
+            other => {
+                self.stage = other;
+                return Ok(());
+            }
         };
 
         self.request(backoff.mode, backoff.attempt, backoff.retries, now)
@@ -171,12 +169,12 @@ impl Machine {
     /// Records the exchange once, then routes it to its purpose or the shared
     /// retry path. A stop wins over any content that arrived meanwhile.
     pub(super) fn replied(&mut self, request: u64, exchange: Exchange, now: Now) -> Result<()> {
-        if !self.awaits(request) {
-            return Ok(());
-        }
-
-        let Stage::Request(requesting) = std::mem::replace(&mut self.stage, Stage::Idle) else {
-            return Ok(());
+        let requesting = match std::mem::replace(&mut self.stage, Stage::Idle) {
+            Stage::Request(requesting) if requesting.id == request => requesting,
+            other => {
+                self.stage = other;
+                return Ok(());
+            }
         };
 
         let purpose = requesting.mode.purpose();
@@ -267,7 +265,7 @@ impl Machine {
                     }
                     // What a warm reads of the answer is nothing: only the
                     // prefix mattered, and it reached the provider.
-                    RequestMode::Warm(_) => self.warmed(None, now),
+                    RequestMode::Warm => self.warmed(None, now),
                 };
             }
             Err(error) => error,
@@ -313,18 +311,13 @@ impl Machine {
             None => match requesting.mode {
                 // A reply the budget cut is what a warm asked for: the
                 // provider kept the prompt either way.
-                RequestMode::Warm(_) if cut(&error) => self.warmed(None, now),
-                RequestMode::Warm(_) => self.warmed(Some(error), now),
+                RequestMode::Warm if cut(&error) => self.warmed(None, now),
+                RequestMode::Warm => self.warmed(Some(error), now),
                 _ if cancelled => self.finish(Outcome::Cancelled, None, now),
                 RequestMode::Reply => self.finish(Outcome::Failed, Some(error), now),
                 RequestMode::Summary(compacting) => self.compact_failed(compacting, error, now),
             },
         }
-    }
-
-    /// Ignores late or unrelated events without disturbing the current request.
-    fn awaits(&self, request: u64) -> bool {
-        matches!(&self.stage, Stage::Request(requesting) if requesting.id == request)
     }
 
     /// Records a normal answer and runs its calls, or continues with queued input.

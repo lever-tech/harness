@@ -827,19 +827,20 @@ impl Machine {
             Stage::Request(requesting) => {
                 self.effects.push(Effect::Abort { id: requesting.id });
 
-                if matches!(requesting.mode, request::RequestMode::Warm(_)) {
-                    return self.warmed(Some(Error::new(Error::CANCELLED)), now);
+                match requesting.mode {
+                    request::RequestMode::Warm => {
+                        self.warmed(Some(Error::new(Error::CANCELLED)), now)
+                    }
+                    request::RequestMode::Reply | request::RequestMode::Summary(_) => {
+                        self.phase(now, Phase::Stopping, None);
+                        self.stage = Stage::Request(requesting);
+                        Ok(())
+                    }
                 }
-
-                self.phase(now, Phase::Stopping, None);
-                self.stage = Stage::Request(requesting);
-                Ok(())
             }
 
             Stage::Backoff(backoff) => match backoff.mode {
-                request::RequestMode::Warm(_) => {
-                    self.warmed(Some(Error::new(Error::CANCELLED)), now)
-                }
+                request::RequestMode::Warm => self.warmed(Some(Error::new(Error::CANCELLED)), now),
                 request::RequestMode::Reply | request::RequestMode::Summary(_) => {
                     self.finish(Outcome::Cancelled, None, now)
                 }

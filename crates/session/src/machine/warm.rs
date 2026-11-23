@@ -5,9 +5,11 @@
 //! no reply does, and no `started` or `done` record is written. What the
 //! provider metered is one `attempt` record, cost and usage as everywhere.
 use super::{Effect, Machine, Now, Stage, request::RequestMode};
+use crate::record::Record;
 use lh_core::{
     error::{Error, Result},
     model::Wire,
+    record::Frame,
     status::Ledger,
 };
 
@@ -36,35 +38,47 @@ impl Machine {
             return Ok(());
         }
 
-        let frame = self.state.frame().expect("a warmable session has a frame");
-        let mut warm = frame.clone();
-        warm.max_tokens = Some(least(warm.wire));
-
         // The session is at the provider, though no turn opened: the phase
         // says so to every view, and keeps it from being put away while the
         // prefix is on its way.
         let turn = self.state.turns();
         self.ledger = Some(Ledger::new(turn, now.at, now.wall.millis()));
 
-        self.request(RequestMode::Warm(warm), 1, Default::default(), now)
+        self.request(RequestMode::Warm, 1, Default::default(), now)
     }
 
     /// Ends the warm request: the exchange is in the log, the session is
     /// idle again, and whoever asked hears how it went. A prompt that came
-    /// while the prefix went takes its turn now.
+    /// while the prefix went takes its turn now, unless the user stopped it.
     pub(super) fn warmed(&mut self, error: Option<Error>, now: Now) -> Result<()> {
+        let cancelled = error
+            .as_ref()
+            .is_some_and(|error| error.name() == Error::CANCELLED);
+
         self.ledger = None;
         self.stage = Stage::Idle;
         self.stopping = false;
-        self.effects.push(Effect::Warmed { error });
         self.settle_settings()?;
+        self.effects.push(Effect::Warmed { error });
 
-        if self.state.queue().is_empty() {
+        let waiting: Vec<u64> = self.state.queue().iter().map(|input| input.id).collect();
+        if waiting.is_empty() {
             return Ok(());
         }
 
-        self.begin(now)
+        if cancelled {
+            self.append(Record::Withdrawn { inputs: waiting })
+        } else {
+            self.begin(now)
+        }
     }
+}
+
+/// The session's frame adjusted to ask for the least answer its wire takes.
+pub(super) fn frame(current: &Frame) -> Frame {
+    let mut warm = current.clone();
+    warm.max_tokens = Some(least(warm.wire));
+    warm
 }
 
 /// The least answer a wire takes: a reply cut off at once is all a warm
