@@ -328,6 +328,7 @@ impl Workers for Host {
         grant.layers[0] = machine.grant.own().clone();
         machine.grant = grant;
 
+        let agent_descriptions = config.profile.agent_descriptions.clone();
         let servers = Servers::configured(old.clock.clone(), &config);
         self.remade = Some(Arc::new(Settings {
             config,
@@ -342,6 +343,7 @@ impl Workers for Host {
             frame,
             config: machine,
             shells,
+            agent_descriptions,
         })
     }
 

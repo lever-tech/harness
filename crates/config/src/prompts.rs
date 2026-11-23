@@ -62,8 +62,6 @@ impl Prompts {
 
 /// Bytes of a `SKILL.md` read for its front matter.
 pub const SKILL_HEAD: usize = 8 * 1024;
-/// Characters of a skill's description, as Agent Skills bounds it.
-const DESCRIPTION_LIMIT: usize = 1024;
 /// Bytes of what the mounts add to a tool's description: past it, the
 /// configuration is refused rather than any skill left out.
 pub const MOUNTED_LIMIT: usize = 64 * 1024;
@@ -111,8 +109,7 @@ pub fn description(head: &[u8]) -> Result<Option<String>> {
     }
     let description = crate::tree::scalar(description).ok_or_else(invalid)?;
     let line = description.split_whitespace().collect::<Vec<_>>().join(" ");
-    if line.is_empty() || line.chars().count() > DESCRIPTION_LIMIT || line.chars().any(text::moves)
-    {
+    if !text::valid_description(&line) {
         return Err(invalid());
     }
     Ok(Some(line))
@@ -155,6 +152,13 @@ pub(crate) fn readable(mounted: &str) -> String {
     }
 }
 
+/// What `mounted` carries for a profile without a shell: the mount names
+/// alone, without skills or the `/` listing that only a shell's bare `load`
+/// can read.
+pub(crate) fn mounts_only(mounted: &str) -> &str {
+    mounted.lines().next().unwrap_or("").trim_end()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -191,6 +195,11 @@ mod tests {
         assert_eq!(
             readable("Mounts for `load` as MOUNT/PATH: docs.\n"),
             format!("Mounts for `load` as MOUNT/PATH: docs.\n\n{READABLE}")
+        );
+        assert_eq!(mounts_only(""), "");
+        assert_eq!(
+            mounts_only("Mounts for `load` as MOUNT/PATH: docs.\nSkills:\n- docs/a/SKILL.md: A."),
+            "Mounts for `load` as MOUNT/PATH: docs."
         );
     }
 

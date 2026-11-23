@@ -455,10 +455,8 @@ fn oversized_agent_prompt_is_a_clear_error_and_never_starts_a_child() {
                         running: 1,
                         attended: false,
                     },
-                    serde_json::from_value(
-                        json!({"profile":"parent", "agents":{"reviewer":"carved"}}),
-                    )
-                    .unwrap(),
+                    serde_json::from_value(json!({"profile":"parent", "agents":["reviewer"]}))
+                        .unwrap(),
                 )),
             },
             reply: Box::new(move |text| {

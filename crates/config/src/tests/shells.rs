@@ -321,7 +321,7 @@ fn a_hidden_profile_is_checked_as_any_other() {
 }
 
 #[test]
-fn a_shell_reading_its_command_from_stdin_has_no_load() {
+fn a_shell_reading_its_command_from_stdin_keeps_load_for_bare_reads() {
     let cfg = parsed(
         "{db: {command: [psql], input: stdin}, sh: {command: [sh, -c]}}",
         "[shells/db, shells/sh]",
@@ -330,11 +330,56 @@ fn a_shell_reading_its_command_from_stdin_has_no_load() {
     let stdin = properties(&cfg, 0);
     let arg = properties(&cfg, 1);
 
-    assert!(stdin.get("load").is_none(), "{stdin}");
-    assert!(arg.get("load").is_some(), "{arg}");
-    // Only `load` goes: the call still names its command, output and store.
-    for field in ["command", "store", "timeout"] {
+    let stdin_load = stdin["load"]["description"].as_str().unwrap();
+    let arg_load = arg["load"]["description"].as_str().unwrap();
+    assert!(stdin_load.contains("Without command only"), "{stdin_load}");
+    assert!(!stdin_load.contains("With command: stdin"), "{stdin_load}");
+    assert!(arg_load.contains("With command: stdin"), "{arg_load}");
+    for field in ["command", "load", "store", "timeout"] {
         assert!(stdin.get(field).is_some(), "{field}: {stdin}");
+    }
+}
+
+#[test]
+fn a_profile_description_is_optional_bounded_one_line_and_collected_for_agents() {
+    let source = format!(
+        "profiles:\n  lead:\n    model: {INLINE}\n    description: >\n      Coordinates\n      reviewers.\n    agents: [fast, plain]\n  fast:\n    model: {INLINE}\n    description: Quick triage model\n  plain:\n    model: {INLINE}\n"
+    );
+    let tree = tree_of(&source);
+    let lead = parse(&tree, Some("lead")).unwrap();
+
+    assert_eq!(
+        lead.profile.description.as_deref(),
+        Some("Coordinates reviewers.")
+    );
+    assert_eq!(
+        lead.profile
+            .agent_descriptions
+            .get("fast")
+            .map(String::as_str),
+        Some("Quick triage model")
+    );
+    assert!(!lead.profile.agent_descriptions.contains_key("plain"));
+
+    let shown = crate::show::show(&lead, &tree, |p| p.display().to_string()).unwrap();
+    assert!(
+        shown.contains(r#"description: "Coordinates reviewers.""#),
+        "{shown}"
+    );
+
+    let long = "x".repeat(lh_core::text::DESCRIPTION_LIMIT + 1);
+    for bad in [
+        "description: ''".to_owned(),
+        "description: '   '".to_owned(),
+        format!("description: '{long}'"),
+        "description: \"bad\u{202e}bidi\"".to_owned(),
+        "description: 42".to_owned(),
+    ] {
+        let source = format!("profiles:\n  a: {{model: {INLINE}, {bad}}}\n");
+        let error = load(None, source)
+            .err()
+            .unwrap_or_else(|| panic!("expected error for {bad}"));
+        assert_eq!(error.name(), "InvalidConfig", "{bad}: {error}");
     }
 }
 

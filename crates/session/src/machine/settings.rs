@@ -23,6 +23,7 @@ pub struct SettingsChange {
     pub shell: Option<(String, Vec<String>)>,
     pub shells: Option<Vec<Shell>>,
     pub switch: Option<Switch>,
+    pub agent_descriptions: Option<BTreeMap<String, String>>,
     pub frame: Option<Frame>,
     pub config: Option<Config>,
 }
@@ -33,6 +34,7 @@ impl SettingsChange {
             || self.shell.is_some()
             || self.shells.is_some()
             || self.switch.is_some()
+            || self.agent_descriptions.is_some()
             || self.frame.is_some()
             || self.config.is_some()
     }
@@ -70,6 +72,10 @@ impl SettingsChange {
 
         if let Some(switch) = &self.switch {
             settings.switch(switch);
+        }
+
+        if let Some(agent_descriptions) = &self.agent_descriptions {
+            settings.agent_descriptions.clone_from(agent_descriptions);
         }
     }
 }
@@ -119,6 +125,7 @@ impl Machine {
             effort: None,
             shells: None,
             off: BTreeMap::new(),
+            agent_descriptions: BTreeMap::new(),
         });
         change.apply(&mut settings);
 

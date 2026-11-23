@@ -3,7 +3,7 @@
 use super::common::*;
 use lh_core::{
     conversation::{Call, Message, Role, Skip, ToolResult},
-    grant::{Edge, Grant, Layer, Tree},
+    grant::{Grant, Layer, Tree},
     policy::Action,
     record::{Dispatch, InputOrigin, PolicyRecord},
 };
@@ -31,7 +31,7 @@ fn lead() -> Grant {
         "policy": {"shell": {"git .*": "allow", "git push.*": "deny"}, "agent": "allow"},
         "servers": {"jira": ["get_*"]},
         "mounts": ["ROOT"],
-        "agents": {"dev": "carved"},
+        "agents": ["dev"],
     }));
 
     Grant::root(tree, own)
@@ -44,7 +44,7 @@ fn dev() -> Layer {
         "policy": {"shell": "allow", "mcp": "allow", "agent": "allow"},
         "servers": {"jira": ["*"], "slack": ["*"]},
         "mounts": ["ROOT", "private"],
-        "agents": {"dev": "carved", "ops": "carved"},
+        "agents": ["dev", "ops"],
     }))
 }
 
@@ -381,24 +381,6 @@ fn what_some_layer_does_not_offer_is_not_there() {
     assert!(policy(&session, "read").is_none());
     assert!(session.has(|effect| matches!(effect, Effect::Live(_))));
     assert!(!session.has(|effect| matches!(effect, Effect::Run(_))));
-}
-
-#[test]
-fn a_wide_edge_leaves_the_child_its_own_authority_and_the_trees_values() {
-    let mut parent = lead();
-    parent.tree.auto = true;
-    parent.layers[0].agents.insert("dev".into(), Edge::Wide);
-
-    let mut session = child();
-    sent(&mut session, 7, Some(parent));
-
-    let held = session.machine.state().grant().unwrap();
-    assert_eq!(held.layers.len(), 1);
-    assert!(
-        held.tree.auto,
-        "what the person set at the root holds here too"
-    );
-    assert_eq!(held.tree.running, 4);
 }
 
 #[test]

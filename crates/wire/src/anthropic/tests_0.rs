@@ -3,7 +3,7 @@ use crate::feed;
 use lh_testkit::fuzz;
 fn tool() -> Vec<Value> {
     let prompt = include_str!("../../../config/src/prompts/shell.md");
-    vec![conversation::shell_schema("shell", prompt, 60, &[], "")]
+    vec![conversation::shell_schema("shell", prompt, 60, &[], "", lh_core::argv::InputMode::Arg)]
 }
 fn stream(values: &[Value]) -> String {
     let event = |value: &Value| {

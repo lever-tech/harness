@@ -20,6 +20,7 @@ macro_rules! fields {
 
 fields!(PROFILE {
     model: "MODEL name or record" => "Required model, with its provider.",
+    description: "text" => "One-line summary shown to a parent profile that may start this one; at most 1024 characters.",
     effort: "EFFORT" => "Default effort; must be offered by the model and wire.",
     rules: "[PATH...]" => "System prompt files joined byte for byte; unset uses the built-in prompt.",
     compact: "[PATH...]" => "Compaction prompt files; unset uses the built-in prompt.",
@@ -79,7 +80,7 @@ fields!(SHELL {
     command: "[PROGRAM, ARG...]" => "Required; at most 4096 bytes; a program with a `/` resolves against the file declaring it; a `{input}` word is where the command goes.",
     cwd: "PATH or $target" => "The directory its commands run in; unset is `/`; the built-in default shell sets `$target`.",
     target: "text or $PWD" => "What the shell runs on, or where lh itself runs; unset names none; the built-in default shell sets `$PWD`.",
-    input: "arg | stdin" => "Where the command goes: the last argument, or stdin, which then has no `load` and no `{input}`; default `arg`.",
+    input: "arg | stdin" => "Where the command goes: the last argument, or stdin, which then takes no `load` with a command and no `{input}`; default `arg`.",
     env: "text map" => "Variables its commands get besides lh's own: at most 64 and 16384 bytes, no `=` or NUL in a name.",
     description: "PATH" => "The file replacing the tool's own description.",
     timeout_s: "1 to 1800" => "Deadline of a call that names none; default 60 seconds.",

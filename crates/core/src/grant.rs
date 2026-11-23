@@ -8,10 +8,6 @@
 //!
 //! Nothing is merged, and no two patterns are ever intersected. Each layer
 //! answers a question alone, and the strictest answer stands.
-//!
-//! The one exception is the person's to write: a layer that names a profile
-//! `wide` does not bind the sessions of that profile started beneath it.
-//! Every other layer still does.
 use crate::{
     argv::Argv,
     policy::{self, Action, Policy, Rules, Verdict},
@@ -34,7 +30,7 @@ pub struct Grant {
 }
 
 /// What the person set at the root. Every session of the tree has the same,
-/// whatever its layers: no child changes it, and no wide edge drops it.
+/// whatever its layers: no child changes it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Tree {
@@ -65,18 +61,9 @@ pub struct Layer {
     /// The mounts `load` reads.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub mounts: BTreeSet<String>,
-    /// The profiles a session may start, and whether this layer binds them.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub agents: BTreeMap<String, Edge>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Edge {
-    /// The child runs under this layer too.
-    Carved,
-    /// The person lets the child out of this layer.
-    Wide,
+    /// The profiles a session may start.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub agents: BTreeSet<String>,
 }
 
 fn is_false(flag: &bool) -> bool {
@@ -124,19 +111,16 @@ impl Grant {
     }
 
     /// The grant of a child that asks for `own`, started from here: its own
-    /// layer, then every layer of this grant that does not name its profile
-    /// wide. The words are for the model that tried.
+    /// layer, then every layer of this grant. The words are for the model that
+    /// tried.
     pub fn carve(&self, own: Layer) -> std::result::Result<Self, String> {
-        let profile = own.profile.clone();
-        let profile = &profile;
-
-        if !self.starts(profile) {
-            return Err(unstartable(profile, &self.profiles()));
+        if !self.starts(&own.profile) {
+            return Err(unstartable(&own.profile, &self.profiles()));
         }
 
-        let binds = |layer: &&Layer| layer.agents.get(profile) != Some(&Edge::Wide);
-        let above = self.layers.iter().filter(binds).cloned();
-        let layers: Vec<Layer> = std::iter::once(own).chain(above).collect();
+        let layers: Vec<Layer> = std::iter::once(own)
+            .chain(self.layers.iter().cloned())
+            .collect();
 
         if layers.len() > LAYERS {
             return Err(format!(
@@ -153,7 +137,7 @@ impl Grant {
 
     /// Whether a session of `profile` may be started: every layer names it.
     pub fn starts(&self, profile: &str) -> bool {
-        self.every(|layer| layer.agents.contains_key(profile))
+        self.every(|layer| layer.agents.contains(profile))
     }
 
     /// What the grant holds of the tool `tool` that a conversation may be
@@ -168,7 +152,7 @@ impl Grant {
 
     /// The profiles that may be started.
     pub fn profiles(&self) -> Vec<&str> {
-        self.named(|layer| layer.agents.keys())
+        self.named(|layer| layer.agents.iter())
     }
 
     /// Whether `server` may be reached, and `tool` of it when one is named:
@@ -409,7 +393,7 @@ mod tests {
                 "policy": {"shell": {"git .*": "allow", "git push.*": "deny"}},
                 "servers": {"jira": ["get_*"], "wiki": ["*"]},
                 "mounts": ["skills", "notes"],
-                "agents": {"dev": "carved", "ops": "wide", "review": "carved"},
+                "agents": ["dev", "ops", "review"],
             })),
         )
     }
@@ -420,7 +404,7 @@ mod tests {
             "policy": {"shell": "allow"},
             "servers": {"jira": ["*"], "slack": ["*"]},
             "mounts": ["skills", "private"],
-            "agents": {"review": "carved", "dev": "carved", "ops": "carved"},
+            "agents": ["review", "dev", "ops"],
         }))
     }
 
@@ -520,26 +504,6 @@ mod tests {
     }
 
     #[test]
-    fn a_wide_edge_drops_only_the_layers_that_name_it_wide() {
-        let lead = lead();
-        let dev = lead.carve(dev()).unwrap();
-        let ops = layer(json!({"profile": "ops", "policy": {"shell": "allow"}}));
-
-        // From the lead, which names it wide: its own authority alone.
-        let wide = lead.carve(ops.clone()).unwrap();
-        assert_eq!(wide.layers.len(), 1);
-        assert_eq!(wide.tree, lead.tree);
-        let push = wide.gate("shell", "git push", false).decision();
-        assert_eq!(push.action, Action::Allow);
-
-        // From `dev`, which names it carved: `dev` binds it, the lead still
-        // does not.
-        let under = dev.carve(ops).unwrap();
-        let profiles: Vec<_> = under.layers.iter().map(|l| l.profile.as_str()).collect();
-        assert_eq!(profiles, ["ops", "dev"]);
-    }
-
-    #[test]
     fn carving_ends_at_a_bounded_depth() {
         let mut grant = lead().carve(dev()).unwrap();
         let mut deepest = Ok(());
@@ -566,12 +530,12 @@ mod tests {
         let own = layer(json!({
             "profile": "dev",
             "policy": {"shell": {".*": ["/bin/own"]}},
-            "agents": {},
+            "agents": [],
         }));
         let parent = layer(json!({
             "profile": "lead",
             "policy": {"shell": {".*": ["/bin/lead"], "rm .*": "deny"}},
-            "agents": {"dev": "carved"},
+            "agents": ["dev"],
         }));
 
         Grant::root(tree(), parent).carve(own).unwrap()
