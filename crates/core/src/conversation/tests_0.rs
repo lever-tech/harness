@@ -402,3 +402,48 @@ fn a_conversation_is_told_what_it_works_with_and_no_description_says_it() {
     let text = mounted["description"].as_str().unwrap();
     assert!(text.starts_with("Run.\n\nMounted: a.\n- a/x/SKILL.md: X.\n\nThe user sees"));
 }
+
+#[test]
+fn tool_messages_accept_up_to_files_limit_and_reject_more() {
+    use crate::media::{FILES_LIMIT, Kind, Media};
+
+    let make = |index: usize| Media {
+        kind: Kind::Png,
+        bytes: 64,
+        width: 1,
+        height: 1,
+        sha256: format!("{index:064x}"),
+        name: None,
+    };
+
+    let mut transcript = Transcript::default();
+    let user = Message::text(Role::User, "go".into());
+    transcript.check(&user).unwrap();
+    transcript.commit(&user);
+
+    let assistant = Message {
+        role: Role::Assistant,
+        tool_calls: vec![Call {
+            id: "c1".into(),
+            kind: CallKind::Function,
+            function: Function {
+                name: "mcp".into(),
+                arguments: "{}".into(),
+            },
+        }],
+        ..Message::text(Role::Assistant, String::new())
+    };
+    transcript.check(&assistant).unwrap();
+    transcript.commit(&assistant);
+
+    let mut at_limit = Message::tool("c1".into(), ToolResult::new(Status::Exited), "ok".into());
+    at_limit.files = (0..FILES_LIMIT).map(make).collect();
+    assert!(transcript.check(&at_limit).is_ok());
+
+    let mut over_limit = Message::tool("c1".into(), ToolResult::new(Status::Exited), "ok".into());
+    over_limit.files = (0..=FILES_LIMIT).map(make).collect();
+    assert_eq!(
+        transcript.check(&over_limit).unwrap_err().name(),
+        "InvalidTranscript"
+    );
+}

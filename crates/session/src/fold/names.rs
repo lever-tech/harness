@@ -229,8 +229,9 @@ impl Names {
 
         rows.extend(
             self.attachments
-                .keys()
-                .map(|name| format!("{name}  attachment")),
+                .iter()
+                .filter(|(_, file)| file.value_ref().is_some())
+                .map(|(name, _)| format!("{name}  attachment")),
         );
         rows.extend(mounts.iter().map(|mount| format!("{mount}/")));
 

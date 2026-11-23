@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Audit v29 lh session logs: counts, turns, retries, tokens, cost, failures.
+"""Audit v30 lh session logs: counts, turns, retries, tokens, cost, failures.
 
 Every fact here is structure: a record's type, a status, a name, a number, a
 session id. Content never reaches the report, because no field that holds it is
@@ -36,7 +36,7 @@ import sys
 # `crates/session/src/record.rs`, which a format change bumps.
 VERSION = 30
 
-# Every record a v29 log may hold, as `Record` names them. One of another type
+# Every record a v30 log may hold, as `Record` names them. One of another type
 # is no record this auditor knows, and is counted rather than read.
 TYPES = frozenset({
     "session",

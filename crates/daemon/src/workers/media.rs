@@ -84,6 +84,9 @@ pub(super) fn attach(
 /// Checks all metadata before allocating encoded files, then reads each once.
 pub(super) fn urls(settings: &Settings, messages: &[Message]) -> Result<Urls> {
     let mut urls = Urls::default();
+    if !messages.iter().any(|message| !message.files.is_empty()) {
+        return Ok(urls);
+    }
     let mut seen = HashSet::new();
     let mut opened = Vec::new();
     let mut encoded_size = 0u64;
@@ -361,6 +364,67 @@ mod tests {
         assert_eq!(
             annotate(Error::new("Unrelated"), Some(&summary)).report(false),
             "Unrelated"
+        );
+    }
+
+    #[test]
+    fn urls_with_no_files_does_not_create_objects_directory() {
+        let tmp = lh_testkit::tempdir();
+        let settings = settings(tmp.path());
+        let plain = Message::text(lh_core::conversation::Role::User, "hello".into());
+        let urls = urls(&settings, &[plain]).unwrap();
+        assert!(!tmp.path().join("objects").exists());
+        drop(urls);
+    }
+
+    #[test]
+    fn view_over_value_limit_attaches_media_with_no_result_value() {
+        let tmp = lh_testkit::tempdir();
+        let mut settings = settings(tmp.path());
+        settings.config.profile.media = vec![lh_core::media::Kind::Pdf];
+        let objects = Objects::open(tmp.path()).unwrap();
+        let call = ShellCall {
+            name: "shell".into(),
+            tool_call_id: "big".into(),
+            command: Some("fixture".into()),
+            shell: lh_core::argv::Argv::read("sh\n-c").unwrap(),
+            cwd: None,
+            input: lh_core::argv::InputMode::Arg,
+            env: std::collections::BTreeMap::new(),
+            timeout: 1,
+            view: true,
+            load: None,
+            store: None,
+            output_bytes: 32768,
+        };
+        // Valid PDF just over VALUE_LIMIT (16 MiB + 1 byte).
+        let mut bytes = Vec::with_capacity(VALUE_LIMIT as usize + 16);
+        bytes.extend_from_slice(b"%PDF-1.7\n");
+        bytes.resize(VALUE_LIMIT as usize + 1, b'x');
+        bytes.extend_from_slice(b"\n%%EOF");
+        let ok = <std::process::ExitStatus as std::os::unix::process::ExitStatusExt>::from_raw(0);
+        let run = Run::of((Status::Exited, None, Some(ok)), &[], (FILE_LIMIT, 0));
+        let (result, _text, media) = attach(
+            &settings,
+            &objects,
+            &call,
+            run,
+            &bytes,
+            settings.clock.moment(),
+            0,
+        )
+        .unwrap();
+        let media = media.expect("oversized PDF within FILE_LIMIT still attaches");
+        assert!(
+            result.value.is_none(),
+            "must not set result.value > VALUE_LIMIT"
+        );
+        assert_eq!(media.bytes, bytes.len());
+        assert_eq!(
+            fs::metadata(objects.path(&media.id().unwrap()))
+                .unwrap()
+                .len(),
+            bytes.len() as u64
         );
     }
 }

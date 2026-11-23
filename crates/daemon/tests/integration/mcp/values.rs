@@ -292,3 +292,89 @@ fn mcp_image_and_resource_blocks_attach_directly_when_store_is_unset() {
     let stored = fixture.run(json!({"tool": "echo", "arguments": {}, "store": "saved"}));
     assert!(stored.files.is_empty());
 }
+
+#[test]
+fn mcp_attachment_respects_media_allowlist_files_limit_and_fills_missing_mime() {
+    let chunk = |kind: &[u8], data: &[u8]| -> Vec<u8> {
+        let len = (data.len() as u32).to_be_bytes();
+        [&len[..], kind, data, &[0; 4]].concat()
+    };
+    let ihdr = [
+        &1u32.to_be_bytes()[..],
+        &1u32.to_be_bytes(),
+        &[8, 2, 0, 0, 0],
+    ]
+    .concat();
+    let png = [
+        &b"\x89PNG\r\n\x1a\n"[..],
+        &chunk(b"IHDR", &ihdr),
+        &chunk(b"IDAT", b"\x78\x9c\xff\xd9"),
+        &chunk(b"IEND", b""),
+    ]
+    .concat();
+    let png_b64 = lh_core::base64::standard(&png);
+
+    // 1. Disallowed kind (PDF-only profile) and empty profile.media do not attach PNG.
+    let one_png = json!({"content": [{"type": "image", "data": png_b64, "mimeType": "image/png"}]})
+        .to_string();
+    let mut pdf_only = Fixture::with_media(
+        &["fake echo"],
+        &[("LH_TEST_MCP_RESULT", &one_png)],
+        &["application/pdf"],
+        false,
+    );
+    assert!(
+        pdf_only
+            .run(json!({"tool": "echo", "arguments": {}}))
+            .files
+            .is_empty()
+    );
+
+    let mut no_media = Fixture::with_media(
+        &["fake echo"],
+        &[("LH_TEST_MCP_RESULT", &one_png)],
+        &[],
+        false,
+    );
+    assert!(
+        no_media
+            .run(json!({"tool": "echo", "arguments": {}}))
+            .files
+            .is_empty()
+    );
+
+    // 2. Audio and malformed image blocks stay unattached; missing mimeType gets detected MIME.
+    let mixed = json!({
+        "content": [
+            {"type": "audio", "data": png_b64, "mimeType": "audio/wav"},
+            {"type": "image", "data": "AA==", "mimeType": "image/png"},
+            {"type": "image", "data": png_b64},
+        ]
+    })
+    .to_string();
+    let mut fixture = Fixture::with_media(
+        &["fake echo"],
+        &[("LH_TEST_MCP_RESULT", &mixed)],
+        &["image/png"],
+        false,
+    );
+    let msg = fixture.run(json!({"tool": "echo", "arguments": {}}));
+    assert_eq!(msg.files.len(), 1);
+    let content = msg.content.as_deref().unwrap();
+    assert!(content.contains("[2: image, image/png,"), "{content}");
+    assert!(content.contains("attached; load \"0/2\""), "{content}");
+
+    // 3. 17 valid PNG blocks are capped at 16 (PARTS_LIMIT / FILES_LIMIT).
+    let seventeen: Vec<_> = (0..17)
+        .map(|_| json!({"type": "image", "data": png_b64, "mimeType": "image/png"}))
+        .collect();
+    let many = json!({"content": seventeen}).to_string();
+    let mut capped = Fixture::with_media(
+        &["fake echo"],
+        &[("LH_TEST_MCP_RESULT", &many)],
+        &["image/png"],
+        false,
+    );
+    let msg = capped.run(json!({"tool": "echo", "arguments": {}}));
+    assert_eq!(msg.files.len(), lh_core::media::FILES_LIMIT);
+}
