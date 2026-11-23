@@ -13,7 +13,11 @@ pub enum Action {
     /// The stream is up: here is who this page is. `client` is sixteen
     /// lowercase hex digits, not all zero: the name its prompts go under,
     /// for the life of the document.
-    Connect { client: String },
+    Connect {
+        client: String,
+        #[serde(default)]
+        utc_offset_seconds: i32,
+    },
     /// The stream went. What only a connection tells is gone with it, and
     /// a prompt in flight is unresolved until something says otherwise.
     Lost,
@@ -35,6 +39,8 @@ pub enum Action {
         session: String,
         token: String,
         allow: bool,
+        #[serde(default)]
+        note: Option<String>,
     },
     /// Read records before the window shown.
     Earlier { session: String },

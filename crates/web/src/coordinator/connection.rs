@@ -15,13 +15,14 @@ use std::collections::BTreeMap;
 impl Coordinator {
     /// The stream a page opened is up: greet the owner as this page, and
     /// ask for the list.
-    pub(super) fn connect(&mut self, client: &str) {
+    pub(super) fn connect(&mut self, client: &str, utc_offset_seconds: i32) {
         if !valid_client(client) {
             self.notice = Some("a page's name is sixteen hex digits, not all zero".into());
             return;
         }
         let fresh = self.client.as_deref() != Some(client);
         self.client = Some(client.to_owned());
+        self.utc_offset_seconds = utc_offset_seconds.clamp(-86_400, 86_400);
         self.connected = true;
         self.generation = self.generation.saturating_add(1);
         self.hello = Hello::Unknown;

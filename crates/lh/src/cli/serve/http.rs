@@ -69,7 +69,7 @@ pub(super) fn read(reader: &mut impl BufRead) -> io::Result<Option<Request>> {
     };
     let path = target.split('?').next().unwrap_or(target);
 
-    let mut length = 0;
+    let mut length: Option<usize> = None;
     let (mut site, mut origin, mut host) = (None, None, None);
 
     loop {
@@ -89,7 +89,10 @@ pub(super) fn read(reader: &mut impl BufRead) -> io::Result<Option<Request>> {
         }
 
         if name == "content-length" {
-            length = value.parse().map_err(|_| invalid("a length"))?;
+            if length.is_some() {
+                return Err(invalid("duplicate content-length"));
+            }
+            length = Some(value.parse().map_err(|_| invalid("a length"))?);
         }
         // A body that says its length piece by piece is not read: a page
         // sends none, and a proxy counts before it passes one on.
@@ -98,6 +101,7 @@ pub(super) fn read(reader: &mut impl BufRead) -> io::Result<Option<Request>> {
         }
     }
 
+    let length = length.unwrap_or(0);
     if length > BODY_LIMIT {
         return Err(invalid("a body that is too long"));
     }
@@ -125,6 +129,30 @@ pub(super) fn answer(
     body: &[u8],
 ) -> io::Result<()> {
     counted(out, status, kind, "", body)
+}
+
+/// Temporarily redirects to `location`, keeping the connection open.
+pub(super) fn redirect(out: &mut impl Write, location: &str) -> io::Result<()> {
+    let extra = format!("location: {location}\r\n");
+
+    counted(
+        out,
+        "307 Temporary Redirect",
+        "text/plain; charset=utf-8",
+        &extra,
+        b"",
+    )
+}
+
+/// Turns a peer away when there is no room for another connection.
+pub(super) fn busy(out: &mut impl Write) -> io::Result<()> {
+    counted(
+        out,
+        "503 Service Unavailable",
+        "text/plain; charset=utf-8",
+        "connection: close\r\n",
+        b"too many connections",
+    )
 }
 
 /// The bundled content can load only this origin's scripts, styles and
@@ -233,5 +261,31 @@ mod tests {
         assert!(requests(&format!("GET /{} HTTP/1.1\r\n\r\n", "a".repeat(20_000))).is_err());
         assert!(requests("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n").is_err());
         assert!(requests("POST / HTTP/1.1\r\nContent-Length: 99999999999\r\n\r\n").is_err());
+        assert!(
+            requests("POST / HTTP/1.1\r\nContent-Length: 3\r\nContent-Length: 3\r\n\r\nabc")
+                .is_err()
+        );
+        assert!(
+            requests("POST / HTTP/1.1\r\nContent-Length: 3\r\nContent-Length: 5\r\n\r\nabcde")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn redirect_and_busy_carry_expected_status_and_headers() {
+        let mut out = Vec::new();
+        redirect(&mut out, "/abc/").unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.starts_with("HTTP/1.1 307 Temporary Redirect\r\n"));
+        assert!(text.contains("location: /abc/\r\n"));
+        assert!(text.contains("cache-control: no-store\r\n"));
+        assert!(text.contains("content-length: 0\r\n"));
+
+        let mut out = Vec::new();
+        busy(&mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.starts_with("HTTP/1.1 503 Service Unavailable\r\n"));
+        assert!(text.contains("connection: close\r\n"));
+        assert!(text.ends_with("\r\n\r\ntoo many connections"));
     }
 }
