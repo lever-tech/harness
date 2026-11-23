@@ -22,7 +22,7 @@ use lh_core::{
     error::{Error, Result},
     grant::Grant,
     policy,
-    record::{Frame, PolicyRecord, Settings, WHY_LIMIT},
+    record::{Frame, PolicyRecord, Purpose, Settings, WHY_LIMIT},
     usage::{Usage, UsageTotal},
     value::{Ref, valid_loads},
 };
@@ -459,20 +459,19 @@ impl State {
             }
 
             Record::Attempt(attempt) => {
-                // A warm request is no turn's: it measured the prefix that
-                // was already there, and what it failed with is no reply of
-                // this conversation's.
                 require(attempt.valid())?;
 
-                if self.turn.is_some() {
-                    // A summary request measures its own input, not the context.
-                    let measures = attempt.error.is_none() && !attempt.summary;
-                    if measures && attempt.usage.is_some() {
-                        self.measured_len = self.context().len();
-                    }
-                    if !attempt.summary {
-                        self.after_failure = attempt.error.is_some();
-                    }
+                // A summary request measures its own input, not the context.
+                let measures = attempt.error.is_none()
+                    && attempt.purpose != Purpose::Summary
+                    && attempt.usage.is_some();
+                if measures {
+                    self.measured_len = self.context().len();
+                }
+
+                // Only a reply inside a turn can leave a broken reply after it.
+                if self.turn.is_some() && attempt.purpose == Purpose::Reply {
+                    self.after_failure = attempt.error.is_some();
                 }
             }
 
@@ -647,7 +646,7 @@ mod tests {
             {"type": "session", "version": VERSION, "shells": [{"name": "shell", "launcher": ["sh", "-c"]}],
              "directory": "/", "created_ms": 1},
             {"type": "frame", "endpoint": "https://example.test/v1", "wire": "chat_completions",
-             "model": "m", "effort": null, "max_tokens": null, "instructions": "be brief",
+             "model": "m", "max_tokens": null, "instructions": "be brief",
              "tools": [], "extra_body": null, "cache_ttl": null},
         ])
     }
@@ -838,7 +837,7 @@ mod tests {
             "endpoint": "https://example.test/v1",
             "wire": "chat_completions",
             "model": "m",
-            "effort": null,
+
             "max_tokens": 0,
             "instructions": "should not take effect",
             "tools": [],
@@ -858,7 +857,7 @@ mod tests {
                 "endpoint": "https://example.test/v1",
                 "wire": "chat_completions",
                 "model": "m-refused",
-                "effort": null,
+
                 "max_tokens": null,
                 "instructions": "should also not take effect",
                 "tools": [{"name": "shell"}],
@@ -876,7 +875,7 @@ mod tests {
             "endpoint": "https://example.test/v1",
             "wire": "chat_completions",
             "model": "m",
-            "effort": null,
+
             "max_tokens": null,
             "instructions": "be thorough and cite sources",
             "tools": [{
@@ -903,7 +902,7 @@ mod tests {
                 "endpoint": "https://example.test/v1",
                 "wire": "chat_completions",
                 "model": "m2",
-                "effort": null,
+
                 "max_tokens": null,
                 "instructions": "short",
                 "tools": [],

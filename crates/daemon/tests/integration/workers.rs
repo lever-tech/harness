@@ -1,5 +1,11 @@
 //! Real host leaves driven by deterministic actor inputs and loopback providers.
-use lh_core::{argv::Argv, conversation::Role, policy::Action, record::InputOrigin, status::Phase};
+use lh_core::{
+    argv::Argv,
+    conversation::Role,
+    policy::Action,
+    record::{InputOrigin, Purpose},
+    status::Phase,
+};
 use lh_daemon::{
     actor::{Actor, Mail, Workers},
     open,
@@ -7,7 +13,7 @@ use lh_daemon::{
 };
 use lh_host::{clock::Clock, config::Config, file::Directory};
 use lh_session::{
-    machine::{Delta, Input, Now, Purpose, Request},
+    machine::{Delta, Input, Now, Request},
     protocol::Event,
     record::Record,
 };
@@ -75,6 +81,7 @@ impl Session {
         let request = Request {
             purpose: Purpose::Reply,
             frame: frame.clone(),
+            effort: None,
             messages: vec![],
             attempt: 1,
         };
@@ -275,7 +282,6 @@ fn shell_store_load_and_objects_match_executor() {
     let objects = lh_host::objects::Objects::open(session.root.path()).unwrap();
     for message in &tools {
         let result = message.result.as_ref().unwrap();
-        assert_eq!(result.artifact, None);
         assert!(result.started_ms.is_some());
         let value = result.value.as_ref().unwrap();
         objects.verify(value).unwrap();

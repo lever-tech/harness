@@ -71,7 +71,7 @@ pub fn opening() -> Vec<Record> {
         {"type": "session", "version": VERSION, "shells": [{"name": "shell", "launcher": ["sh", "-c"]}],
          "directory": "/", "created_ms": 1},
         {"type": "frame", "endpoint": "https://example.test/v1", "wire": "chat_completions",
-         "model": "m", "effort": null, "max_tokens": null, "instructions": "be brief",
+         "model": "m", "max_tokens": null, "instructions": "be brief",
          "tools": [{"name": "shell", "parameters": {"properties": {}}}],
          "extra_body": null, "cache_ttl": null},
     ]);

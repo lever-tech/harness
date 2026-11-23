@@ -394,7 +394,6 @@ pub(crate) fn frame_with_tools(cfg: &Config, used_mcp: bool, used_agent: bool) -
         endpoint: profile.endpoint.clone(),
         wire: profile.wire,
         model: profile.id.clone(),
-        effort: cfg.effort(),
         max_tokens: profile.max_tokens.map(|n| n.0),
         instructions: cfg.prompts.instructions.clone(),
 

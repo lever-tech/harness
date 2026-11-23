@@ -167,8 +167,6 @@ pub struct ToolResult {
     /// Wall-clock milliseconds the call took, when it ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elapsed_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub artifact: Option<String>,
     /// The cause of `limit` or `failed`, or why an `invalid` call cannot run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -197,7 +195,6 @@ impl ToolResult {
             signal: None,
             output_bytes: 0,
             elapsed_ms: None,
-            artifact: None,
             error: None,
             started_ms: None,
             value: None,

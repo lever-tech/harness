@@ -11,7 +11,7 @@
 use crate::record::{Done, Edit, EditKind, Entry, Record, Seq};
 use lh_core::{
     conversation::{Call, Message, Prompt, Role},
-    record::{Attempt, PolicyRecord},
+    record::{Attempt, PolicyRecord, Purpose},
     usage::UsageTotal,
 };
 use std::{ops::Deref, sync::Arc};
@@ -225,7 +225,7 @@ pub struct History {
     measured: Option<u64>,
     /// An edit no request has measured yet.
     unmeasured: Option<Id>,
-    last_attempt: Option<(Id, u32, bool)>,
+    last_attempt: Option<(Id, u32, Purpose)>,
     /// Success is not visibly empty until another attempt or Done confirms it.
     unreplied: Option<(Seq, Arc<Record>)>,
 }
@@ -451,17 +451,19 @@ impl History {
     }
 
     fn attempt(&mut self, seq: Seq, record: &Arc<Record>, attempt: &Attempt) {
+        let summary = attempt.purpose == Purpose::Summary;
+
         if let Some((turn, _)) = self.turn() {
             turn.usage.count(attempt);
-            if !attempt.summary && turn.first_output_ms.is_none() {
+            if !summary && turn.first_output_ms.is_none() {
                 turn.first_output_ms = attempt.output_ms.map(|[first, _]| first);
             }
         }
 
         self.flush_unreplied();
 
-        if let Some((id, number, summary)) = self.last_attempt {
-            let same = summary == attempt.summary && attempt.attempt > number;
+        if let Some((id, number, purpose)) = self.last_attempt {
+            let same = purpose == attempt.purpose && attempt.attempt > number;
 
             if same
                 && let Some(node) = find(&mut self.nodes, id)
@@ -475,19 +477,19 @@ impl History {
             seq,
             part: Part::Failure,
         };
-        self.last_attempt = Some((id, attempt.attempt, attempt.summary));
+        self.last_attempt = Some((id, attempt.attempt, attempt.purpose));
 
         if attempt.error.is_some() {
             self.unseen_attempt(seq, record);
             return;
         }
 
-        if !attempt.summary {
+        if attempt.purpose == Purpose::Reply {
             self.unreplied = Some((seq, record.clone()));
         }
 
         // A summary request measures its own input, not the context.
-        let Some(usage) = attempt.usage.filter(|_| !attempt.summary) else {
+        let Some(usage) = attempt.usage.filter(|_| !summary) else {
             return;
         };
         let tokens = usage.prompt_tokens + usage.completion_tokens;

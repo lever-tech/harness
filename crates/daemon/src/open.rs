@@ -33,7 +33,7 @@ pub fn configured(
         Record::Settings(Settings {
             name: None,
             profile: config.name.clone(),
-            effort: config.effort,
+            effort: config.effort(),
             shells: None,
             off: BTreeMap::new(),
         }),
@@ -71,6 +71,7 @@ pub(crate) fn framed(config: &Config, id: &str) -> (Frame, machine::Config) {
         compaction: config.profile.compaction.clone(),
         compact_prompt: Some(config.prompts.compact.clone()),
         efforts: config.profile.efforts.clone(),
+        default_effort: config.profile.effort,
     };
 
     (frame, machine)
