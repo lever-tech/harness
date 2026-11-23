@@ -9,14 +9,7 @@ use lh_core::{
 };
 use lh_host::{cancel::Flag, executor, objects::Objects};
 use lh_session::machine::Input;
-use std::{
-    panic::{AssertUnwindSafe, catch_unwind},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    thread,
-};
+use std::{io::Write, sync::Arc};
 
 /// Starts a supervised shell and sends one result after publishing its object.
 pub(super) fn start(
@@ -26,38 +19,22 @@ pub(super) fn start(
     loads: Vec<Load>,
     back: Handle,
 ) -> Option<Job<String>> {
-    let cancel = Arc::new(Flag::new(false));
-    let flag = cancel.clone();
-    let completed = Arc::new(AtomicBool::new(false));
-    let done = completed.clone();
-    let id = call.tool_call_id.clone();
-    let key = id.clone();
-    let reply = back.clone();
-    let spawned = thread::Builder::new().name("shell".into()).spawn(move || {
-        let ran = catch_unwind(AssertUnwindSafe(|| {
-            perform(&settings, &call, number, &loads, &flag)
-        }))
-        .unwrap_or_else(|_| Err(Error::new("WorkerPanicked")))
-        .map(Box::new)
-        .map_err(|error| error.report(false));
-        done.store(true, Ordering::Release);
-        reply.send(Input::Ran { call: id, ran });
-    });
-    match spawned {
-        Ok(thread) => Some(Job {
-            key,
-            cancel,
-            completed,
-            thread,
-        }),
-        Err(error) => {
-            back.send(Input::Ran {
-                call: key,
-                ran: Err(Error::from(error).name().into()),
-            });
-            None
-        }
-    }
+    let key = call.tool_call_id.clone();
+    super::spawn_job(
+        "shell",
+        key,
+        back,
+        move |id, flag, _| {
+            let ran = perform(&settings, &call, number, &loads, flag)
+                .map(Box::new)
+                .map_err(|error| error.report(false));
+            Input::Ran { call: id, ran }
+        },
+        |call, error| Input::Ran {
+            call,
+            ran: Err(error.report(false)),
+        },
+    )
 }
 
 /// Uses exactly the old executor's capture, reporting, timeout and cancellation semantics.
@@ -74,7 +51,7 @@ fn perform(
     }
     let objects = Objects::open(&settings.directory)?;
     let mut output = objects.writer(VALUE_LIMIT)?;
-    let mut diagnostic = objects.writer(DIAGNOSTIC_LIMIT)?;
+    let mut stderr = Vec::new();
     let mut dropped = false;
     let started = settings.clock.moment();
     // Bytes of its output the model reads: its shell's, as the profile said.
@@ -85,7 +62,7 @@ fn perform(
         Some(_) => executor::separate::execute(
             (call, input.as_ref()),
             settings.config.variables.as_slice(),
-            (sink, &mut diagnostic, &mut dropped),
+            (sink, &mut stderr, &mut dropped),
             (
                 if call.view {
                     lh_core::media::FILE_LIMIT
@@ -142,12 +119,13 @@ fn perform(
             None,
         )?
     };
-    let diagnostic = diagnostic.finish(Kind::Bytes, None, partial || dropped)?;
-    if diagnostic.bytes > 0 {
-        let bytes = std::fs::read(objects.path(&diagnostic.id))?;
+    if !stderr.is_empty() {
+        let mut diagnostic = objects.writer(DIAGNOSTIC_LIMIT)?;
+        diagnostic.write_all(&stderr)?;
+        let diagnostic = diagnostic.finish(Kind::Bytes, None, partial || dropped)?;
         let shown = executor::Run::of(
             (Status::Exited, None, None),
-            &bytes,
+            &stderr,
             (DIAGNOSTIC_LIMIT as usize, keep),
         );
         if !text.ends_with('\n') {

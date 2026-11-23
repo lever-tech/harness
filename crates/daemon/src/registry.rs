@@ -39,7 +39,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        mpsc::{Receiver, RecvTimeoutError, Sender, channel},
+        mpsc::{Receiver, Sender, channel},
     },
     time::Duration,
 };
@@ -323,26 +323,14 @@ impl<H: Host> Registry<H> {
     }
 
     /// The thread's body: mail until `Close`, a tick when one is due.
-    pub fn run(mut self, mailbox: Receiver<Post>, clock: impl Fn() -> Moment) {
-        loop {
-            let due = self.deadline().map(|due| due.since(clock()));
-
-            let post = match due {
-                None => mailbox.recv().ok(),
-                Some(ms) => match mailbox.recv_timeout(Duration::from_millis(ms)) {
-                    Ok(post) => Some(post),
-                    Err(RecvTimeoutError::Timeout) => Some(Post::Tick),
-                    Err(RecvTimeoutError::Disconnected) => None,
-                },
-            };
-
-            let Some(post) = post else {
-                break;
-            };
-            if !self.deliver(post, clock()) {
-                break;
-            }
-        }
+    pub fn run(self, mailbox: Receiver<Post>, clock: impl Fn() -> Moment) {
+        crate::run_until_deadline(
+            self,
+            mailbox,
+            |registry| registry.deadline().map(|due| due.since(clock())),
+            || Post::Tick,
+            |registry, post| registry.deliver(post, clock()),
+        );
     }
 
     /// Takes one piece of mail. False when the registry is done.
@@ -472,12 +460,22 @@ impl<H: Host> Registry<H> {
         entry.told != Some(entry.mark) || self.known.get(id).is_some_and(runs)
     }
 
+    /// Where `id` sits on disk: a canonical id already in `self.known` skips
+    /// `read_dir` via `id::place`; anything else goes through `id::find`.
+    fn locate(&self, id: &str) -> Option<PathBuf> {
+        if self.known.contains_key(id) {
+            id::place(&self.root, id)
+        } else {
+            id::find(&self.root, id)
+        }
+    }
+
     /// The directory of `id`. A child's is made if `make` and it is new.
     fn directory(&self, id: &str, make: bool) -> Result<Directory> {
         if !id::valid_id(id) {
             return Err(unknown(id));
         }
-        if let Some(path) = id::find(&self.root, id) {
+        if let Some(path) = self.locate(id) {
             return Directory::open(&path);
         }
         if !make {
@@ -485,7 +483,7 @@ impl<H: Host> Registry<H> {
         }
 
         let (parent, name) = id.rsplit_once('/').ok_or_else(|| unknown(id))?;
-        let parent = id::find(&self.root, parent).ok_or_else(|| unknown(id))?;
+        let parent = self.locate(parent).ok_or_else(|| unknown(id))?;
 
         let agents = parent.join("agents");
         file::create_dir(&agents)?;

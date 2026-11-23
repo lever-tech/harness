@@ -33,9 +33,8 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel},
+        mpsc::{Receiver, Sender, SyncSender, channel},
     },
-    time::Duration,
 };
 
 /// A profile read again for a session: what its requests carry, what the
@@ -254,7 +253,7 @@ pub type Watcher = Box<dyn Fn(Report) + Send>;
 
 /// The last turn's end, kept as the records pass.
 #[derive(Default)]
-struct Standing {
+pub struct Standing {
     /// The `started` record of the running or the last turn.
     from: Seq,
     ended: Option<Ended>,
@@ -263,7 +262,7 @@ struct Standing {
 
 impl Standing {
     /// Replays records in order, retaining the answer as it was at each Done.
-    fn replay(records: &[Record]) -> Result<(State, Self)> {
+    pub fn replay(records: &[Record]) -> Result<(State, Self)> {
         let mut state = State::default();
         let mut standing = Self::default();
         for (seq, record) in records.iter().enumerate() {
@@ -417,20 +416,20 @@ impl<W: Workers> Actor<W> {
         now: Now,
     ) -> Result<(Self, Receiver<Mail>)> {
         let (log, records) = Log::open(dir)?;
-        Self::resume(log, records, config, None, workers, now)
+        let replayed = Standing::replay(&records)?;
+        Self::resume(log, replayed, config, None, workers, now)
     }
 
-    /// Continues an already locked and read log without opening it a second time.
+    /// Continues an already locked and replayed log without opening or
+    /// replaying it a second time.
     pub fn resume(
         log: Log,
-        records: Vec<Record>,
+        (state, standing): (State, Standing),
         config: Config,
         profile: Option<(Frame, Vec<Shell>)>,
         workers: W,
         now: Now,
     ) -> Result<(Self, Receiver<Mail>)> {
-        let (state, standing) = Standing::replay(&records)?;
-
         let (mut machine, first) = Machine::new(config, state)?;
 
         // What the profile asks for now, when the owner read it again.
@@ -504,26 +503,14 @@ impl<W: Workers> Actor<W> {
     }
 
     /// The thread's body: mail until `Close`, a tick when one is due.
-    pub fn run(mut self, mailbox: Receiver<Mail>, clock: impl Fn() -> Now) {
-        loop {
-            let due = self.deadline().map(|due| due.since(clock().at));
-
-            let mail = match due {
-                None => mailbox.recv().ok(),
-                Some(ms) => match mailbox.recv_timeout(Duration::from_millis(ms)) {
-                    Ok(mail) => Some(mail),
-                    Err(RecvTimeoutError::Timeout) => Some(Mail::Input(Input::Tick)),
-                    Err(RecvTimeoutError::Disconnected) => None,
-                },
-            };
-
-            let Some(mail) = mail else {
-                break;
-            };
-            if !self.deliver(mail, clock()) {
-                break;
-            }
-        }
+    pub fn run(self, mailbox: Receiver<Mail>, clock: impl Fn() -> Now) {
+        crate::run_until_deadline(
+            self,
+            mailbox,
+            |actor| actor.deadline().map(|due| due.since(clock().at)),
+            || Mail::Input(Input::Tick),
+            |actor, mail| actor.deliver(mail, clock()),
+        );
     }
 
     /// Takes one piece of mail. False when the actor is done.
