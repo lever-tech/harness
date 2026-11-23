@@ -21,11 +21,16 @@ use lh_view::page::{
 /// The most blocks one window holds.
 pub const BLOCKS_MOST: usize = 256;
 
-/// The blocks of `mirror` a page renders, of at most `budget` bytes of JSON,
-/// and whether any were left out.
-pub fn project(mirror: &Mirror, budget: usize, utc_offset_seconds: i32) -> (Vec<BlockOut>, bool) {
+/// The blocks of `mirror` a page renders at `zoom`, of at most `budget` bytes
+/// of JSON, and whether any were left out.
+pub fn project(
+    mirror: &Mirror,
+    zoom: Zoom,
+    budget: usize,
+    utc_offset_seconds: i32,
+) -> (Vec<BlockOut>, bool) {
     let env = Env { utc_offset_seconds };
-    let plan = page::blocks(mirror, Zoom::All);
+    let plan = page::blocks(mirror, zoom);
     let lines = Lines::new(mirror, &env);
 
     // The newest blocks fit: what is happening now is what a page shows.
@@ -43,7 +48,7 @@ pub fn project(mirror: &Mirror, budget: usize, utc_offset_seconds: i32) -> (Vec<
             depth: block.depth,
             active: lines.active(&block.key),
         };
-        let size = serde_json::to_vec(&item).map_or(0, |bytes| bytes.len() + 1);
+        let size = json_block_size(&item);
 
         if used.saturating_add(size) > budget {
             cut = true;
@@ -55,6 +60,46 @@ pub fn project(mirror: &Mirror, budget: usize, utc_offset_seconds: i32) -> (Vec<
     out.reverse();
 
     (out, cut)
+}
+
+/// Exact serialized JSON byte length of one [`BlockOut`] plus one byte for its
+/// array comma, computed in a single pass with zero allocations.
+pub(crate) fn json_block_size(block: &BlockOut) -> usize {
+    // {"id":,"kind":,"head":,"text":,"depth":} = 40 bytes, plus 1 for comma.
+    const FIXED: usize = 40 + 1;
+    // ,"active":true = 14 bytes when active is true.
+    const ACTIVE: usize = 14;
+
+    FIXED
+        + json_string_size(&block.id)
+        + json_string_size(&block.kind)
+        + json_string_size(&block.head)
+        + json_string_size(&block.text)
+        + decimal_digits(block.depth)
+        + usize::from(block.active) * ACTIVE
+}
+
+/// Exact serialized JSON byte length of a UTF-8 string (including quotes).
+fn json_string_size(text: &str) -> usize {
+    let mut size = 2;
+
+    for byte in text.bytes() {
+        size += match byte {
+            b'"' | b'\\' | b'\x08' | b'\x0c' | b'\n' | b'\r' | b'\t' => 2,
+            0x00..=0x1f => 6,
+            _ => 1,
+        };
+    }
+
+    size
+}
+
+fn decimal_digits(number: usize) -> usize {
+    if number == 0 {
+        1
+    } else {
+        number.ilog10() as usize + 1
+    }
 }
 
 /// A block's name: the record that made it and which part of the record it
@@ -93,5 +138,58 @@ fn kind(key: &Key, lines: &Lines<'_>) -> String {
         Key::Footer(_) => "footer".into(),
         Key::Between(_) => "group".into(),
         _ => lines.kind(key).into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_block_size_matches_serde_json_exactly() {
+        let cases = [
+            BlockOut {
+                id: "0:user".into(),
+                kind: "you".into(),
+                head: String::new(),
+                text: "hello world".into(),
+                depth: 0,
+                active: false,
+            },
+            BlockOut {
+                id: "12:call0".into(),
+                kind: "call".into(),
+                head: "shell \"echo \\hi\"".into(),
+                text: "line1\nline2\r\t\x08\x0c\x00\x1f emoji 🚀 日本語".into(),
+                depth: 123,
+                active: true,
+            },
+            BlockOut {
+                id: String::new(),
+                kind: String::new(),
+                head: String::new(),
+                text: String::new(),
+                depth: 9,
+                active: false,
+            },
+            BlockOut {
+                id: "thinking".into(),
+                kind: "thought".into(),
+                head: "thinking".into(),
+                text: "\u{0001}\u{001e}\"".repeat(10),
+                depth: 10,
+                active: true,
+            },
+        ];
+
+        for item in &cases {
+            let expected = serde_json::to_vec(item).expect("valid json").len() + 1;
+            assert_eq!(
+                json_block_size(item),
+                expected,
+                "mismatch for {:?}",
+                item.id
+            );
+        }
     }
 }

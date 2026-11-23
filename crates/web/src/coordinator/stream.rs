@@ -6,11 +6,11 @@
 //! between recent sessions is instant; only the shown session drives
 //! pagination and DOM block transitions.
 
-use super::{Connection, Coordinator, Hello};
+use super::{Connection, Coordinator, Hello, RECALL_MOST};
 use crate::{blocks::name, state::Withdrawn};
 use lh_session::{
     client::{EventOutcome, PageOutcome, WantStep},
-    protocol::{Down, Event},
+    protocol::{Down, Event, Loadable, Up},
     record::{Record, Seq},
 };
 use lh_view::{page, roster::label, withdrawn_own};
@@ -41,6 +41,22 @@ impl Coordinator {
                 if self.profiles_tag == Some(tag) {
                     self.profiles_tag = None;
                     self.profiles = profiles;
+                    self.profiles_dirty = true;
+                }
+            }
+            Down::Loadable { tag, files } => {
+                if self.loadable_tag == Some(tag) {
+                    self.loadable_tag = None;
+                    self.loadable = files.into_iter().filter(Loadable::spelled).collect();
+                    self.loadable_dirty = true;
+                }
+            }
+            Down::Recall { tag, mut prompts } => {
+                if self.recall_tag == Some(tag) {
+                    self.recall_tag = None;
+                    prompts.truncate(RECALL_MOST);
+                    self.recall = prompts;
+                    self.recall_dirty = true;
                 }
             }
             Down::Done { tag } => self.on_replied(tag, None),
@@ -54,9 +70,6 @@ impl Coordinator {
                 from,
                 records,
             } => self.on_page(tag, session, from, records, wire_bytes),
-            // Recall and Loadable are a later milestone's: nothing asks for
-            // them yet, and nothing of them is kept.
-            _ => {}
         }
         self.flow();
         self.encode(recorded)
@@ -120,9 +133,13 @@ impl Coordinator {
             EventOutcome::Applied { joined } => {
                 if joined == Some(false) {
                     hot.visible_end = None;
+                    hot.visible_end_id = None;
                 }
                 if joined.is_some() {
                     hot.further = false;
+                }
+                if is_selected {
+                    self.blocks_dirty = true;
                 }
             }
         }
@@ -167,7 +184,11 @@ impl Coordinator {
             .apply_page(tag, from, records, client, Some(wire_bytes))
         {
             PageOutcome::Unmatched => return,
-            PageOutcome::Applied { .. } => {}
+            PageOutcome::Applied { .. } => {
+                if is_selected {
+                    self.blocks_dirty = true;
+                }
+            }
             PageOutcome::Disjoint => {
                 if is_selected {
                     self.notice = Some("an earlier page did not join the history".into());
@@ -186,7 +207,7 @@ impl Coordinator {
     }
 
     /// Asks the owner for what the shown window lacks: its head, a pending
-    /// prompt replay, or records before it, one request at a time.
+    /// prompt replay, records before it, or loadable files for its profile.
     pub(super) fn flow(&mut self) {
         if self.connection != Connection::Online {
             return;
@@ -198,6 +219,7 @@ impl Coordinator {
         let mut tag = self.tag;
         let mut out = Vec::new();
         let mut capped_notice = false;
+        let mut want_loadable: Option<String> = None;
 
         if let Some(hot) = self.mirrors.get_mut(&session) {
             if !hot.tracked.has_head() {
@@ -215,7 +237,24 @@ impl Coordinator {
                     WantStep::Capped if more => capped_notice = true,
                     WantStep::Capped | WantStep::Idle => {}
                 }
+
+                let profile = &hot.tracked.mirror().glance.profile;
+                if !profile.is_empty()
+                    && self.loadable_profile.as_deref() != Some(profile.as_str())
+                    && self.loadable_tag.is_none()
+                {
+                    want_loadable = Some(profile.clone());
+                }
             }
+        }
+
+        if let Some(profile) = want_loadable {
+            tag = tag.saturating_add(1);
+            self.loadable_profile = Some(profile.clone());
+            self.loadable_tag = Some(tag);
+            self.loadable.clear();
+            self.loadable_dirty = true;
+            out.push(Up::Loadable { tag, profile });
         }
 
         self.tag = tag;
