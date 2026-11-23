@@ -3,7 +3,7 @@
 //! The parent's worker brings a call here as an [`Ask`], with what only it
 //! knows already settled: the profile is one the parent may start, the
 //! prompt holds what it loads. The answer is the text of the call's result.
-use super::{Birth, CHILDREN, Host, PARENT, Registry};
+use super::{Birth, CHILDREN, Host, Registry};
 use crate::actor::{Mail, Report, Sink, Taken};
 use lh_core::{
     conversation::PROMPT_LIMIT,
@@ -15,6 +15,7 @@ use lh_core::{
 };
 use lh_session::{
     machine::Input,
+    protocol::PARENT_CLIENT,
     record::{Outcome, Seq},
 };
 use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
@@ -162,7 +163,7 @@ impl<H: Host> Registry<H> {
                     own: None,
                     files: Vec::new(),
                     attended: false,
-                    client: PARENT.into(),
+                    client: PARENT_CLIENT.into(),
                     key: dispatch.parent_bytes,
                     text: prompt,
                     origin: InputOrigin::Parent { dispatch },

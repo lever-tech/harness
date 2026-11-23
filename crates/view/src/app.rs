@@ -20,7 +20,6 @@ mod view;
 use crate::{
     command::{Action, COMMANDS, Focus, Way},
     composer_paint,
-    dwell::Dwell,
     keys::{Fault, Keymap, Pending},
     outline::{Glyph, Shape, Step},
     page::{
@@ -193,9 +192,6 @@ pub struct App {
     review_rows: usize,
     /// The left badge's visible display columns on the last screen.
     badge: usize,
-    /// The end of a turn in sight, and for how long it has been: what
-    /// `Up::Seen` waits on.
-    seen_dwell: Dwell,
     /// One line the person should read: a refusal, what a key did.
     notice: Option<String>,
     /// When that line leaves.
@@ -253,7 +249,6 @@ impl App {
             top_rows: 0,
             review_rows: 0,
             badge: 0,
-            seen_dwell: Dwell::default(),
             notice: None,
             notice_until: None,
             lost: None,
@@ -463,7 +458,7 @@ impl App {
         // between the transcript and the draft border.
         let above = height.saturating_sub(draft.lines.len());
         let most = above.min(height / 2);
-        let live = Live::new(&self.view.mirror, self.view.status_ms);
+        let live = Live::new(self.view.mirror(), self.view.tracked.status_ms());
         let mut facts = if self.review.is_some() {
             live.fault(width).into_iter().collect()
         } else {
@@ -480,7 +475,7 @@ impl App {
         let reading = self
             .review
             .as_mut()
-            .map(|review| review.region(&self.view.mirror, width, most));
+            .map(|review| review.region(self.view.mirror(), width, most));
         let read = reading.as_ref().map_or(0, |lines| lines.len());
         self.review_rows = read;
 
@@ -536,7 +531,7 @@ impl App {
         let blocks = self.blocks();
         // The block kinds and what they say are borrowed from the mirror
         // and the environment, so that the outline beneath is alone.
-        let content = Lines::new(&self.view.mirror, &self.env).at(self.now_ms);
+        let content = Lines::new(self.view.tracked.mirror(), &self.env).at(self.now_ms);
         let width = usize::from(self.width);
 
         self.view
@@ -549,14 +544,14 @@ impl App {
         let phase = self
             .menus
             .is_empty()
-            .then(|| Live::new(&self.view.mirror, self.view.status_ms).due(now_ms));
+            .then(|| Live::new(self.view.mirror(), self.view.tracked.status_ms()).due(now_ms));
 
         phase
             .flatten()
             .into_iter()
             .chain(self.notice_until)
             .chain(self.again)
-            .chain(self.seen_dwell.due())
+            .chain(self.view.tracked.seen_due())
             .chain(self.border_due(now_ms))
             .min()
     }
@@ -669,7 +664,7 @@ impl App {
             approval,
             note,
         }));
-        self.view.answered = Some(call);
+        self.view.tracked.mark_answered(call);
     }
 
     /// Takes owner updates and asks the surface to announce new needs out of focus.
@@ -691,7 +686,7 @@ impl App {
                 }
 
                 // Nothing more can be said to a question that is gone.
-                if shown && self.view.mirror.question.is_none() {
+                if shown && self.view.mirror().question.is_none() {
                     self.menus.retain(|stage| {
                         !matches!(stage.kind, menus::StageKind::Text(Action::Explain))
                     });
@@ -711,10 +706,11 @@ impl App {
                 records,
             } => {
                 let shown = session == self.view.session;
+                let client = self.client.clone();
                 let arrived = self
                     .views()
                     .find(|view| view.session == session)
-                    .is_some_and(|view| view.page(tag, from, records));
+                    .is_some_and(|view| view.page(tag, from, records, &client));
 
                 if arrived && shown {
                     self.paged();
@@ -790,7 +786,7 @@ impl App {
                             format!("{}: {message}", self.label(&session))
                         }
                     }
-                    None => view::worded(&error),
+                    None => crate::error_words(&error),
                 };
                 self.tell(message);
             }
@@ -832,7 +828,7 @@ impl App {
 
     /// Continues a multi-page jump (`g g` or `[ [`) after an earlier page arrives.
     fn paged(&mut self) {
-        let first = self.view.mirror.history().first();
+        let first = self.view.mirror().history().first();
 
         match self.view.fetch {
             view::Fetch::None | view::Fetch::Page => {}

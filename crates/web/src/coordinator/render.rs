@@ -8,37 +8,42 @@ use super::{Asking, Connection, Coordinator};
 use crate::{
     abi::ANSWER_MOST,
     blocks::{name, project},
-    state::{Answer, BlockOut, PendingOut, QuestionOut, Row, State},
+    state::{Answer, BlockOut, PendingOut, PhaseOut, QuestionOut, RetryOut, Row, State, Withdrawn},
 };
-use lh_core::{
-    status::Phase,
-    value::{Kind as ValueKind, Load},
-};
+use lh_core::status::Phase;
 use lh_session::{
     record::Seq,
     roster::{self, Attention, Brief},
 };
 use lh_view::{
-    page::Key,
+    page::{
+        Key,
+        lines::live::{format_load, phase_active, phase_label},
+    },
     roster::{label, news},
 };
 
 impl Coordinator {
     fn phase(&self) -> Option<Phase> {
-        self.mirror.status.as_ref().map(|status| status.phase)
+        self.current_mirror()
+            .status
+            .as_ref()
+            .map(|status| status.phase)
     }
 
     fn shown_end(&self, blocks: &[BlockOut]) -> Option<(Seq, String)> {
-        let (seq, turn) = self.mirror.history().last_done()?;
+        let (seq, turn) = self.current_mirror().history().last_done()?;
         let id = name(&Key::Footer(turn));
 
         (self.ready() && blocks.iter().any(|block| block.id == id)).then_some((seq, id))
     }
 
     fn watch_end(&mut self, end: Option<Seq>) {
-        if end != self.visible_end {
-            self.dwell.forget();
-            self.visible_end = end;
+        if let Some(hot) = self.current_mut()
+            && end != hot.visible_end
+        {
+            hot.tracked.forget_dwell();
+            hot.visible_end = end;
         }
     }
 
@@ -46,11 +51,12 @@ impl Coordinator {
     /// connection.
     pub(super) fn stop_token(&self) -> Option<String> {
         let session = self.selected.as_ref()?;
+        let hot = self.current()?;
 
-        if self.connection != Connection::Online || !self.head {
+        if self.connection != Connection::Online || !hot.tracked.has_head() {
             return None;
         }
-        let status = self.mirror.status.as_ref()?;
+        let status = hot.tracked.mirror().status.as_ref()?;
         if status.phase == Phase::Stopping {
             return None;
         }
@@ -68,12 +74,14 @@ impl Coordinator {
     /// flight, and the owner's runtime reports `can_continue`.
     pub(super) fn continue_token(&self) -> Option<String> {
         let session = self.selected.as_ref()?;
+        let hot = self.current()?;
+        let mirror = hot.tracked.mirror();
 
         if self.connection != Connection::Online
-            || !self.head
-            || self.mirror.status.is_some()
-            || self.pending.is_some()
-            || !self.mirror.runtime.can_continue
+            || !hot.tracked.has_head()
+            || mirror.status.is_some()
+            || self.pending().is_some()
+            || !mirror.runtime.can_continue
         {
             return None;
         }
@@ -82,7 +90,7 @@ impl Coordinator {
             "continue",
             &self.generation.to_string(),
             session,
-            &self.mirror.history().next().to_string(),
+            &mirror.history().next().to_string(),
         ]))
     }
 
@@ -91,21 +99,26 @@ impl Coordinator {
     /// nothing to consent to.
     pub(super) fn asking(&self) -> Option<Asking> {
         let session = self.selected.as_ref()?;
+        let hot = self.current()?;
 
-        if self.connection != Connection::Online || !self.head {
+        if self.connection != Connection::Online || !hot.tracked.has_head() {
             return None;
         }
-        let question = self.mirror.question.as_ref()?;
-        if self.answered.as_deref() == Some(question.call.as_str()) {
-            return None;
-        }
-        let called = self.mirror.history().waiting(&question.call)?;
+        let call_id = hot.tracked.question()?;
+        let mirror = hot.tracked.mirror();
+        let question = mirror.question.as_ref()?;
+        let called = mirror.history().waiting(call_id)?;
         let call = called.call();
-        let loads = loads_text(&question.loads);
+        let loads = question
+            .loads
+            .iter()
+            .map(format_load)
+            .collect::<Vec<_>>()
+            .join("\n");
         let token = token(&[
             "ask",
             &self.generation.to_string(),
-            &self.head_next.to_string(),
+            &hot.tracked.head_next().to_string(),
             session,
             &question.call,
             &question.why,
@@ -143,11 +156,47 @@ impl Coordinator {
         &self,
         blocks: Vec<BlockOut>,
         question: Option<QuestionOut>,
+        withdrawn: Option<Withdrawn>,
         cut: bool,
         end: Option<(Seq, String)>,
     ) -> State {
         let seen = end.as_ref().map(|(seq, _)| *seq);
-        let whole = self.mirror.history().whole();
+        let hot = self.current();
+        let mirror = self.current_mirror();
+        let whole = mirror.history().whole();
+        let status = mirror.status.as_ref();
+        let answered = hot.and_then(|hot| hot.tracked.answered());
+        let approval_waiting = self.phase() == Some(Phase::Approval) && answered.is_none();
+
+        let phase = if approval_waiting && question.is_none() {
+            Some(PhaseOut {
+                label: "Approval details unavailable".into(),
+                active: false,
+            })
+        } else if question.is_some() {
+            None
+        } else {
+            status.and_then(|status| {
+                (status.phase != Phase::Approval).then(|| PhaseOut {
+                    label: phase_label(status.phase).into(),
+                    active: phase_active(status.phase),
+                })
+            })
+        };
+
+        let retry = status
+            .and_then(|status| status.retry.as_ref())
+            .map(|retry| RetryOut {
+                attempt: retry.attempt,
+                in_ms: retry.in_ms,
+            });
+        let fault = mirror.fault.as_ref().map(|fault| fault.summary.clone());
+
+        let reading = hot.is_some_and(|hot| hot.tracked.reading().is_some());
+        let trimmed = hot.is_some_and(|hot| hot.tracked.trimmed());
+        let capped = hot.is_some_and(|hot| hot.tracked.capped());
+        let visible_end = hot.and_then(|hot| hot.visible_end);
+        let dwell_due = hot.and_then(|hot| hot.tracked.seen_due());
 
         State {
             connection: self.connection.name(),
@@ -158,8 +207,8 @@ impl Coordinator {
             creating: self.creating.is_some(),
             ready: self.ready(),
             notice: self.notice.clone(),
-            pending: self.pending.as_ref().map(|pending| PendingOut {
-                session: pending.session.clone(),
+            pending: self.pending().map(|(session, pending)| PendingOut {
+                session: session.to_owned(),
                 text: if pending.uncertain {
                     pending.text.clone()
                 } else {
@@ -169,19 +218,19 @@ impl Coordinator {
             }),
             recovered: self.recovered.clone(),
             blocks,
-            phase: self.phase().map(|phase| phase.label().to_owned()),
+            phase,
+            retry,
+            fault,
+            withdrawn,
             stop_token: self.stop_token(),
             continue_token: self.continue_token(),
             question,
-            approval_waiting: self.phase() == Some(Phase::Approval) && self.answered.is_none(),
             older: self.older(),
-            earlier_ready: self.older() && self.reading.is_none() && !cut && self.earlier_fits(),
-            partial: cut || self.trimmed || !self.earlier_fits() || (self.capped && !whole),
+            earlier_ready: self.older() && !reading && !cut && self.earlier_fits(),
+            partial: cut || trimmed || !self.earlier_fits() || (capped && !whole),
             seen_seq: seen.map(|seq| seq.to_string()),
             seen_block: end.map(|(_, id)| id),
-            seen_due: (seen == self.visible_end)
-                .then(|| self.dwell.due())
-                .flatten(),
+            seen_due: (seen == visible_end).then_some(dwell_due).flatten(),
         }
     }
 
@@ -192,12 +241,13 @@ impl Coordinator {
         let up = self.drain();
         let submitted = std::mem::take(&mut self.submitted);
         let refused = self.refused.take();
+        let withdrawn = self.withdrawn.take();
         let question = self.asking().map(|asking| asking.out);
         let asked = match &question {
             Some(question) => serde_json::to_vec(question).map_or(0, |bytes| bytes.len()),
             None => 2,
         };
-        let bare = self.state(Vec::new(), None, false, None);
+        let bare = self.state(Vec::new(), None, withdrawn.clone(), false, None);
         let base = serde_json::to_vec(&Answer {
             up: Vec::new(),
             state: bare,
@@ -214,10 +264,10 @@ impl Coordinator {
             .saturating_sub(128);
 
         loop {
-            let (blocks, cut) = project(&self.mirror, budget, self.utc_offset_seconds);
+            let (blocks, cut) = project(self.current_mirror(), budget, self.utc_offset_seconds);
             let end = self.shown_end(&blocks);
             let seq = end.as_ref().map(|(seq, _)| *seq);
-            let state = self.state(blocks, question.clone(), cut, end);
+            let state = self.state(blocks, question.clone(), withdrawn.clone(), cut, end);
             let mut answer = Answer {
                 up: up.clone(),
                 state,
@@ -231,7 +281,9 @@ impl Coordinator {
             };
 
             if bytes.len() <= ANSWER_MOST {
-                self.projection_cut = cut;
+                if let Some(hot) = self.current_mut() {
+                    hot.projection_cut = cut;
+                }
                 self.watch_end(seq);
                 return bytes;
             }
@@ -242,7 +294,9 @@ impl Coordinator {
                 answer.state.question = None;
                 answer.state.sessions.clear();
                 answer.state.profiles.clear();
-                self.projection_cut = true;
+                if let Some(hot) = self.current_mut() {
+                    hot.projection_cut = true;
+                }
                 answer.state.earlier_ready = false;
                 answer.state.partial = true;
                 self.watch_end(None);
@@ -267,35 +321,6 @@ fn attention(brief: &Brief) -> &'static str {
         Attention::Running => "running",
         Attention::Idle => "idle",
     }
-}
-
-/// Every input a call would be given, frozen: what it is, and how much.
-fn loads_text(loads: &[Load]) -> String {
-    let lines: Vec<String> = loads
-        .iter()
-        .map(|load| {
-            let value = &load.value;
-            let kind = match value.kind {
-                ValueKind::Bytes => "bytes",
-                ValueKind::Json => "json",
-            };
-            let mut says = format!("{} ← {} · {} {}", load.slot, load.name, value.bytes, kind);
-
-            if let Some(media) = &value.media {
-                says.push_str(" · ");
-                says.push_str(media);
-            }
-            if let Some(lines) = value.lines {
-                says.push_str(&format!(" · {lines} lines"));
-            }
-            if value.partial {
-                says.push_str(" · partial");
-            }
-            says
-        })
-        .collect();
-
-    lines.join("\n")
 }
 
 /// A name for a control, from everything that makes it the one showing now.

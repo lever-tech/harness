@@ -52,10 +52,11 @@ impl App {
         // key once, so one that arrived is not taken again.
         let mut tag = self.tag;
         for view in self.views() {
-            if let Some(sent) = &mut view.sent {
+            if view.tracked.pending().is_some() {
                 tag += 1;
-                sent.tag = tag;
-                intents.push(Intent::Send(sent.prompt(&view.session)));
+                if let Some(up) = view.tracked.retry_prompt(tag, 0) {
+                    intents.push(Intent::Send(up));
+                }
             }
         }
         self.tag = tag;

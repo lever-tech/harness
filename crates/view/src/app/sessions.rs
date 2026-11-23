@@ -70,7 +70,7 @@ impl App {
 
         self.view.rest(false);
         self.pending.clear();
-        self.seen_dwell.forget();
+        self.view.tracked.forget_dwell();
     }
 
     /// Stops following the sessions left longest ago, while more are
@@ -358,15 +358,12 @@ impl App {
     /// Says that the end of the shown session's last turn was looked at,
     /// once it has stayed in sight for a moment.
     pub(super) fn regard(&mut self, now_ms: u64, intents: &mut Vec<Intent>) {
-        let Some(seq) = self.seen_dwell.sample(self.in_sight(), now_ms) else {
+        let in_sight = self.in_sight();
+        let Some(up) = self.view.tracked.sample_seen(in_sight, now_ms) else {
             return;
         };
 
-        self.view.seen = Some(seq);
-        intents.push(Intent::Send(Up::Seen {
-            session: self.view.session.clone(),
-            seq,
-        }));
+        intents.push(Intent::Send(up));
     }
 
     /// The end of a turn nobody has looked at that the person can see now:
@@ -376,8 +373,8 @@ impl App {
         let seq = brief.ended.as_ref()?.seq;
 
         let news = matches!(brief.attention(), Attention::Failed | Attention::Unseen)
-            && self.view.seen < Some(seq);
-        let shown = self.view.mirror.history().next() > seq && self.view.outline.follows();
+            && self.view.tracked.seen() < Some(seq);
+        let shown = self.view.mirror().history().next() > seq && self.view.outline.follows();
         let looking = self.focused && self.lost.is_none() && self.menus.is_empty();
 
         (news && shown && looking).then_some(seq)
@@ -386,7 +383,7 @@ impl App {
     /// What a session is called. Of the one on screen the view knows it
     /// before the list does.
     pub(super) fn label(&self, session: &str) -> String {
-        let shown = &self.view.mirror.glance.name;
+        let shown = &self.view.mirror().glance.name;
 
         match shown {
             Some(name) if session == self.view.session => name.clone(),
@@ -396,12 +393,12 @@ impl App {
 
     /// The blocks of the session shown: its history.
     pub(super) fn blocks(&self) -> Vec<Block<Key>> {
-        page::blocks_at(&self.view.mirror, self.zoom, self.now_ms)
+        page::blocks_at(self.view.mirror(), self.zoom, self.now_ms)
     }
 
     /// What those blocks say.
     pub(super) fn content(&self) -> Lines<'_> {
-        Lines::new(&self.view.mirror, &self.env)
+        Lines::new(self.view.mirror(), &self.env)
     }
 
     /// The way down to the session shown, as the border says it: a mark
@@ -496,7 +493,7 @@ impl App {
 
         // The shown session before its brief is heard: what the view holds.
         if own.is_none() {
-            let usage = &self.view.mirror.glance.usage;
+            let usage = &self.view.mirror().glance.usage;
             spent += usage.cost_usd;
             priced |= usage.priced;
         }
@@ -526,14 +523,14 @@ impl App {
     /// an owner reports its gauge, the last provider count can still stand
     /// on its own.
     fn context(&self) -> Option<String> {
-        let runtime = &self.view.mirror.runtime;
+        let runtime = &self.view.mirror().runtime;
         if let Some(used) = runtime.context_used
             && let Some(threshold) = runtime.context_tokens
         {
             return Some(format!("{}/{}", tokens(used), token_window(threshold)));
         }
 
-        let usage = self.view.mirror.glance.measured?;
+        let usage = self.view.mirror().glance.measured?;
         let counted = usage.prompt_tokens.saturating_add(usage.completion_tokens);
 
         Some(tokens(counted))

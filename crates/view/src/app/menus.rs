@@ -145,7 +145,7 @@ impl App {
         };
         let typed = |title: &str, text: &str| stage(Menu::new(title, Vec::new()).typed(text));
         let default_title = || format!("{} · {}", command.name, command.about);
-        let glance = &self.view.mirror.glance;
+        let glance = &self.view.mirror().glance;
 
         Some(match (command.argument, command.action) {
             (Argument::None, _) => return None,
@@ -204,7 +204,7 @@ impl App {
                 Some((to, draft)) => rewind_confirm(to, draft),
                 None => {
                     let mut items = Vec::new();
-                    prompts(self.view.mirror.history().nodes(), &mut items);
+                    prompts(self.view.mirror().history().nodes(), &mut items);
                     items.reverse();
 
                     if items.is_empty() {
@@ -219,7 +219,7 @@ impl App {
     /// What the grant holds of `tool`, each as it is now and with the
     /// switch that turns it the other way. Nothing held is nothing to list.
     fn held(&self, tool: &str) -> Option<Vec<Item<Choice>>> {
-        let glance = &self.view.mirror.glance;
+        let glance = &self.view.mirror().glance;
         let held = glance.held.get(tool).filter(|held| !held.is_empty())?;
         let off = |name: &String| glance.off.get(tool).is_some_and(|off| off.contains(name));
 
@@ -267,7 +267,7 @@ impl App {
             page::Key::Node(id) | page::Key::Footer(id) => id,
             _ => return None,
         };
-        let node = find(self.view.mirror.history().nodes(), id)?;
+        let node = find(self.view.mirror().history().nodes(), id)?;
 
         let to = match &node.kind {
             Kind::User(said) => return Some((id.seq.checked_sub(1)?, written(said))),
@@ -493,7 +493,7 @@ impl App {
         // Where the session's own profile is asked for, the one it has
         // is said.
         let now = match stage.kind {
-            StageKind::Text(Action::Profile) => self.view.mirror.glance.profile.as_str(),
+            StageKind::Text(Action::Profile) => self.view.mirror().glance.profile.as_str(),
             _ => "",
         };
 
@@ -578,7 +578,7 @@ impl App {
     /// the shell `text` begins with the name of, else the first. With nothing
     /// to read, the shell runs where it did when the session began.
     fn launch(&mut self, text: &str, intents: &mut Vec<Intent>) {
-        let shells = &self.view.mirror.glance.shells;
+        let shells = &self.view.mirror().glance.shells;
         let (first, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
 
         let (shell, word) = match shells.iter().find(|shell| shell.name == first) {
@@ -609,7 +609,7 @@ impl App {
         // the session refuses the rest then, and says so.
         let waits = change.name.is_some() || change.effort.is_some();
 
-        if waits && self.view.mirror.status.is_some() {
+        if waits && self.view.mirror().status.is_some() {
             self.tell("taken when this turn ends".into());
         }
 

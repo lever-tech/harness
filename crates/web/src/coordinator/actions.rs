@@ -5,13 +5,14 @@
 //! follows from the state it holds, never from what a page says the owner
 //! should hear.
 
-use super::{Connection, Coordinator, PAGE, Pending, WindowBytes};
+use super::{Connection, Coordinator, HOT_MIRRORS, HotMirror};
 use crate::state::Refused;
 use lh_core::{conversation::PROMPT_LIMIT, policy::Approval};
 use lh_session::{
-    protocol::{Mirror, Up, WireError},
-    record::{Accepted, Seq},
+    protocol::{Up, WireError},
+    record::Seq,
 };
+use lh_view::error_words;
 
 impl Coordinator {
     /// Follows `session`, or nothing.
@@ -29,31 +30,52 @@ impl Coordinator {
         if self.selected == session {
             return;
         }
-        if let Some(old) = self.selected.take() {
-            self.send(Up::Leave { session: old });
+        if let Some(old) = self.current_mut() {
+            old.tracked.forget_dwell();
         }
-        self.reset_window();
+        self.stopping = false;
         self.selected = session;
+
+        if let Some(id) = self.selected.clone() {
+            self.mirror_tick = self.mirror_tick.saturating_add(1);
+            let tick = self.mirror_tick;
+            let pool_bytes = self.pool_bytes;
+
+            match self.mirrors.get_mut(&id) {
+                Some(hot) => {
+                    hot.last_used = tick;
+                    hot.tracked.forget_dwell();
+                }
+                None => {
+                    self.mirrors
+                        .insert(id.clone(), HotMirror::new(id, tick, pool_bytes));
+                }
+            }
+
+            self.evict_lru();
+        }
     }
 
-    /// Forgets the window of the session shown: another session is followed
-    /// from its own head, and what was read of the last is left.
-    fn reset_window(&mut self) {
-        self.mirror = Mirror::new(PAGE);
-        self.window_bytes = WindowBytes::default();
-        self.subscribing = false;
-        self.head = false;
-        self.head_next = 0;
-        self.reading = None;
-        self.pages = 0;
-        self.further = false;
-        self.capped = false;
-        self.trimmed = false;
-        self.oversize_at = None;
-        self.visible_end = None;
-        self.answered = None;
-        self.dwell.forget();
-        self.seen = None;
+    /// Evicts the least-recently-used inactive mirror(s) when more than
+    /// [`HOT_MIRRORS`] are held. A mirror holding an unresolved prompt is
+    /// never evicted.
+    fn evict_lru(&mut self) {
+        while self.mirrors.len() > HOT_MIRRORS {
+            let victim = self
+                .mirrors
+                .iter()
+                .filter(|(id, hot)| {
+                    self.selected.as_deref() != Some(id.as_str()) && hot.tracked.pending().is_none()
+                })
+                .min_by_key(|(_, hot)| hot.last_used)
+                .map(|(id, _)| id.clone());
+
+            let Some(victim) = victim else {
+                break;
+            };
+            self.mirrors.remove(&victim);
+            self.send(Up::Leave { session: victim });
+        }
     }
 
     /// Which profiles a new session can be of.
@@ -107,29 +129,21 @@ impl Coordinator {
             self.notice = Some("not sent: it is longer than a prompt may be".into());
             return;
         }
-        if self.pending.is_some() {
+        if self.pending().is_some() {
             self.notice = Some("not sent: a prompt of this page is unresolved".into());
             return;
         }
 
         self.tag = self.tag.saturating_add(1);
         self.key = self.key.saturating_add(1);
-        self.pending = Some(Pending {
-            tag: self.tag,
-            session: session.to_owned(),
-            key: self.key,
-            text: text.clone(),
-            at: self.mirror.history().next(),
-            uncertain: false,
-            sent_in: self.generation,
-        });
-        self.send(Up::Prompt {
-            tag: self.tag,
-            session: session.to_owned(),
-            key: self.key,
-            text,
-            load: Vec::new(),
-        });
+        let (tag, key, generation) = (self.tag, self.key, self.generation);
+        let Some(hot) = self.mirrors.get_mut(session) else {
+            return;
+        };
+        let up = hot
+            .tracked
+            .send_prompt(tag, key, text, Vec::new(), generation);
+        self.send(up);
         self.submitted = true;
     }
 
@@ -139,50 +153,23 @@ impl Coordinator {
             self.notice = Some("not sent: the session is not connected".into());
             return;
         }
-        let Some(pending) = self.pending.as_ref() else {
+        let Some((pending_session, _)) = self.pending() else {
             self.notice = Some("nothing is unresolved".into());
             return;
         };
-        if self.selected.as_deref() != Some(pending.session.as_str()) {
+        let pending_session = pending_session.to_owned();
+        if self.selected.as_deref() != Some(pending_session.as_str()) {
             self.notice = Some("not sent: that prompt is of a session not on screen".into());
             return;
         }
-        let _ = pending;
         self.tag = self.tag.saturating_add(1);
-        let tag = self.tag;
-        let prompt = {
-            let pending = self.pending.as_mut().expect("checked");
-            pending.tag = tag;
-            pending.uncertain = false;
-            pending.sent_in = self.generation;
-            pending.prompt()
-        };
-        self.send(prompt);
-    }
-
-    /// Sends the prompt again on a connection that has just begun, and only
-    /// where it is still the session on screen: the session takes a key once.
-    pub(super) fn replay(&mut self) {
-        let Some(pending) = self.pending.as_ref() else {
+        let (tag, generation) = (self.tag, self.generation);
+        let Some(hot) = self.mirrors.get_mut(&pending_session) else {
             return;
         };
-        if pending.sent_in == self.generation
-            || self.selected.as_deref() != Some(pending.session.as_str())
-            || self.mirror.history().first() > pending.at
-        {
-            return;
+        if let Some(up) = hot.tracked.retry_prompt(tag, generation) {
+            self.send(up);
         }
-        let _ = pending;
-        self.tag = self.tag.saturating_add(1);
-        let tag = self.tag;
-        let prompt = {
-            let pending = self.pending.as_mut().expect("checked");
-            pending.tag = tag;
-            pending.sent_in = self.generation;
-            pending.uncertain = false;
-            pending.prompt()
-        };
-        self.send(prompt);
     }
 
     /// Stops the turn of the session on screen, if the control is the one
@@ -235,7 +222,9 @@ impl Coordinator {
             approval,
             note,
         });
-        self.answered = Some(asking.wire);
+        if let Some(hot) = self.mirrors.get_mut(session) {
+            hot.tracked.mark_answered(asking.wire);
+        }
         self.stopping = false;
     }
 
@@ -262,7 +251,7 @@ impl Coordinator {
             self.notice = Some("that page is not on screen".into());
             return;
         }
-        if self.connection != Connection::Online || !self.head {
+        if !self.ready() {
             self.notice = Some("not read: there is no connection".into());
             return;
         }
@@ -270,67 +259,70 @@ impl Coordinator {
             self.notice = Some("the session begins here".into());
             return;
         }
-        if self.reading.is_some() {
+        let Some(hot) = self.mirrors.get_mut(session) else {
+            return;
+        };
+        if hot.tracked.reading().is_some() {
             return;
         }
-        if self.projection_cut || !self.earlier_fits() {
+        if hot.projection_cut || !hot.tracked.earlier_fits() {
             self.notice = Some("earlier history is outside this window's limit".into());
             return;
         }
         // One page of reading is one operation: the pages of the last are
         // not this one's bound.
-        self.pages = 0;
-        self.further = true;
+        hot.tracked.reset_pages();
+        hot.further = true;
     }
 
     /// What the page says is in sight, on its own clock.
     pub(super) fn sight(&mut self, session: Option<String>, seq: Option<String>, now_ms: u64) {
+        let ready = self.ready();
+        let selected = self.selected.clone();
+        let Some(selected) = selected else {
+            return;
+        };
         let eligible = match (session, seq) {
-            (Some(session), Some(seq)) if self.selected.as_deref() == Some(session.as_str()) => {
-                seq.parse::<Seq>().ok()
-            }
+            (Some(session), Some(seq)) if session == selected => seq.parse::<Seq>().ok(),
             _ => None,
         };
-        let eligible = eligible.filter(|seq| {
-            self.visible_end == Some(*seq) && self.seen != Some(*seq) && self.ready()
-        });
 
-        let Some(seq) = self.dwell.sample(eligible, now_ms) else {
-            return;
+        let up = {
+            let Some(hot) = self.mirrors.get_mut(&selected) else {
+                return;
+            };
+            let eligible = eligible.filter(|seq| {
+                hot.visible_end == Some(*seq) && hot.tracked.seen() != Some(*seq) && ready
+            });
+            hot.tracked.sample_seen(eligible, now_ms)
         };
-        let Some(session) = self.selected.clone() else {
-            return;
-        };
 
-        self.seen = Some(seq);
-        self.send(Up::Seen { session, seq });
-    }
-
-    /// The session took a prompt this page sent.
-    pub(super) fn took(&mut self, input: &Accepted, session: &str) {
-        let ours = self.client.as_deref() == Some(input.client.as_str());
-        let taking = self
-            .pending
-            .as_ref()
-            .is_some_and(|pending| ours && pending.session == session && pending.key == input.key);
-
-        if taking {
-            self.pending = None;
+        if let Some(up) = up {
+            self.send(up);
         }
     }
 
     /// The session did not take a prompt this page sent: the person has it
     /// again, and it is theirs to send as a new one.
     pub(super) fn refused_prompt(&mut self, tag: u64, error: &WireError) -> bool {
-        let Some(pending) = self.pending.take_if(|pending| pending.tag == tag) else {
+        let refused = self
+            .mirrors
+            .values_mut()
+            .find_map(|hot| {
+                let pending = hot.tracked.settle_failed(tag)?;
+                Some((hot.tracked.session().to_owned(), pending.text))
+            })
+            .or_else(|| {
+                let (session, pending) = self.stranded.take_if(|(_, p)| p.tag == tag)?;
+                Some((session, pending.text))
+            });
+
+        let Some((session, text)) = refused else {
             return false;
         };
 
-        self.notice = Some(format!("not sent: {}", error.summary));
-        self.refused = Some(Refused {
-            session: pending.session,
-            text: pending.text,
-        });
+        self.notice = Some(format!("not sent: {}", error_words(error)));
+        self.refused = Some(Refused { session, text });
         true
     }
 }

@@ -32,6 +32,15 @@ use std::{
 /// hold. Owner and client must agree on it.
 pub const VERSION: u32 = 21;
 
+/// Reserved client id for a parent session submitting prompts to a child agent.
+pub const PARENT_CLIENT: &str = "0000000000000000";
+
+/// Whether `client` is a valid external client id: sixteen lowercase hex
+/// digits, not all zero (which is reserved for a parent session).
+pub fn valid_client(client: &str) -> bool {
+    crate::input::valid_client(client) && client != PARENT_CLIENT
+}
+
 /// The most bytes of an encoded record.
 pub const RECORD_LIMIT: usize = 16 * 1024 * 1024;
 /// The most records one backward page read or subscribe catch-up may carry.

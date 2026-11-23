@@ -31,7 +31,7 @@ impl App {
     /// What the border says at its right: the answers where there are any,
     /// else the parts the file lists that fit after the identity.
     fn right(&self, identity: &Line, width: usize) -> Line {
-        let live = Live::new(&self.view.mirror, self.view.status_ms);
+        let live = Live::new(self.view.mirror(), self.view.tracked.status_ms());
         let phase = live.phase(self.now_ms);
 
         // The answers take the whole width: they are what the person is to
@@ -97,7 +97,7 @@ impl App {
     /// lists that has something to say. As a file that says nothing has it:
     /// what the session runs on, which is its profile, naming the model.
     fn runs(&self) -> Vec<String> {
-        let glance = &self.view.mirror.glance;
+        let glance = &self.view.mirror().glance;
 
         let says = |part: &Part| match part {
             Part::Zoom => (self.zoom != Zoom::Steps).then(|| self.zoom.name().to_owned()),
@@ -121,7 +121,7 @@ impl App {
             return Some(format!("warm {}m", held.div_ceil(60_000)));
         }
 
-        Some(match self.view.mirror.glance.cold_usd {
+        Some(match self.view.mirror().glance.cold_usd {
             Some(cost) => format!("cold {}", dollars(cost)),
             None => "cold".into(),
         })
@@ -133,10 +133,10 @@ impl App {
     /// requests keep the context there.
     fn held_ms(&self) -> Option<u64> {
         let view = &self.view;
-        let glance = &view.mirror.glance;
+        let glance = &view.mirror().glance;
 
         let counted = glance.measured.is_some() && glance.measured_ms > 0;
-        if !counted || view.mirror.status.is_some() {
+        if !counted || view.mirror().status.is_some() {
             return None;
         }
 

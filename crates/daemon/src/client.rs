@@ -11,7 +11,7 @@ use lh_host::{
     cancel, file,
     socket::{self, reader::Reader},
 };
-use lh_session::protocol::{Down, Greeting, Up, VERSION};
+use lh_session::protocol::{Down, Greeting, Up, VERSION, valid_client};
 use std::{
     io::{BufReader, Write},
     net::Shutdown,
@@ -227,12 +227,7 @@ fn greet(
             Ok(wait)
         }
     };
-    if client.len() != 16
-        || client == "0000000000000000"
-        || !client
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
+    if !valid_client(client) {
         return Err(Error::new("InvalidClient"));
     }
     writer.set_write_timeout(Some(remaining()?))?;
