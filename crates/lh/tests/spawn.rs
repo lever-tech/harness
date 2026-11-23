@@ -694,7 +694,7 @@ fn inherited_fd_case(mode: &str, probe: &str) {
         let replies = [probe, lh_testkit::chat(None)];
         let peer =
             lh_testkit::Peer::start(replies.iter().map(|r| lh_testkit::response(r)).collect());
-        let mut profile = lh_testkit::profile_wire("fixture", &peer.url, "chat_completions");
+        let mut profile = lh_testkit::profile("fixture", &peer.url);
         profile["policy"] = serde_json::json!({"shell": "allow"});
         // The probe reads its manifest where the bootstrap wrote it.
         let shell = serde_json::json!(["env", "-C", path, worker(), WORKER, "fd-probe=closed"]);

@@ -168,31 +168,22 @@ pub(crate) fn play(name: &str, table: &Value) -> Played {
         "n=$(cat '{0}' 2>/dev/null || echo 0); echo $((n + 1)) > '{0}'; echo {KEY}-$n",
         counter.display()
     );
-    let mut base = lh_testkit::profile_wire("fixture", &peer.url, &wire);
+    let mut base = lh_testkit::profile("fixture", &peer.url);
+    base["model"]["provider"]["wire"] = json!(wire);
     base["model"]["provider"]["allow_http"] = json!(true);
     base["model"]["provider"]["api_key_command"] = json!(key_command);
     if wire == "anthropic_messages" {
         base["model"]["max_tokens"] = 1024.into();
     }
-    for (field, value) in table["config"].as_object().into_iter().flatten() {
-        base[field] = value.clone();
-    }
-    for (field, value) in table["profile"].as_object().into_iter().flatten() {
-        base[field] = value.clone();
+    for key in ["config", "profile"] {
+        if table[key].is_object() {
+            lh_testkit::merge_profile(&mut base, table[key].clone());
+        }
     }
     let mut config = json!({"default": "fixture", "profiles": {"fixture": base}});
     for (name, overrides) in table["profiles"].as_object().into_iter().flatten() {
         let mut profile = config["profiles"]["fixture"].clone();
-        for (field, value) in overrides.as_object().unwrap() {
-            if field == "model" {
-                profile["model"]
-                    .as_object_mut()
-                    .unwrap()
-                    .extend(value.as_object().unwrap().clone());
-            } else {
-                profile[field] = value.clone();
-            }
-        }
+        lh_testkit::merge_profile(&mut profile, overrides.clone());
         config["profiles"][name] = profile;
     }
     if table["mcp"].as_bool() == Some(true) {

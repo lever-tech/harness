@@ -536,9 +536,9 @@ fn fork_applies_profile_name_and_effort_to_the_copy() {
     let reply = |text: &str| response(&chat(None).replace("finished", text));
     let provider = Peer::start(vec![reply("first-reply"), reply("second-reply")]);
     let root = tempdir();
-    let mut fixture = lh_testkit::profile_wire("first-model", &provider.url, "chat_completions");
+    let mut fixture = lh_testkit::profile("first-model", &provider.url);
     fixture["shells"] = lh_testkit::default_shell(lh_testkit::sh());
-    let mut second = lh_testkit::profile_wire("second-model", &provider.url, "chat_completions");
+    let mut second = lh_testkit::profile("second-model", &provider.url);
     second["shells"] = lh_testkit::default_shell(lh_testkit::sh());
     lh_testkit::write(
         &root.path().join("config.json"),

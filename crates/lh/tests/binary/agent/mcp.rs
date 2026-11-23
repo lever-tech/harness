@@ -67,7 +67,7 @@ fn mcp_tools_says_what_each_profile_does_with_each_tool() {
     };
     let mut a = make_profile(json!([{"server": "servers/fake", "tools": ["e*", "structured"]}]));
     a["policy"] = json!({"mcp": {"fake echo": "allow", "fake s.*": ["./judge"]}});
-    // `b` replaces the file's policy whole; `a` shows only some tools.
+    // `a` shows only some tools; `b` exposes all tools under its own policy.
     let mut b = make_profile(json!(["servers/fake"]));
     b["policy"] = json!({"mcp": {"fake (echo|env)": "allow", "fake fail": "deny"}});
     // No profile offers `idle`, so it never starts: it would fail.

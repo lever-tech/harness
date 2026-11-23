@@ -11,7 +11,7 @@ use lh_session::{
     record::{Outcome, Record},
 };
 use lh_testkit::{
-    HANG, Peer, body, call, chat, default_shell, profile_wire, response, sh, single, tempdir, write,
+    HANG, Peer, body, call, chat, default_shell, profile, response, sh, single, tempdir, write,
 };
 use serde_json::json;
 use std::{
@@ -275,7 +275,7 @@ pub(super) fn brief(
 }
 
 pub(super) fn settings(root: &Path, provider: &Peer) {
-    let mut profile = profile_wire("m", &provider.url, "chat_completions");
+    let mut profile = profile("m", &provider.url);
     profile["shells"] = default_shell(sh());
     profile["policy"] = json!({"shell": ["ask .*"]});
     write(&root.join("config.json"), single(profile));
@@ -433,7 +433,7 @@ fn a_reopened_session_goes_on_with_its_profile_as_it_is_now() {
     owner.stop(libc::SIGTERM);
 
     // The person edits the profile while the session rests.
-    let mut profile = profile_wire("another", &provider.url, "chat_completions");
+    let mut profile = profile("another", &provider.url);
     profile["shells"] = default_shell(sh());
     profile["policy"] = json!({"shell": ["ask .*"]});
     write(&root.path().join("config.json"), single(profile));

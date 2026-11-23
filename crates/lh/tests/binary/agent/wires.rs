@@ -32,7 +32,8 @@ fn each_wire_executes_and_continues_with_recorded_output() {
         let tmp = lh_testkit::tempdir();
         let peer = Peer::start(replies);
         let url = format!("{}/model", peer.url);
-        let mut profile = lh_testkit::profile_wire("fixture", &url, wire);
+        let mut profile = lh_testkit::profile("fixture", &url);
+        profile["model"]["provider"]["wire"] = json!(wire);
         profile["model"]["provider"]["allow_http"] = json!(true);
         profile["model"]["provider"]["api_key_command"] = json!("printf synthetic-key");
         profile["policy"] = allow();

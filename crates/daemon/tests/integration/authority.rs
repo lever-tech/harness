@@ -12,7 +12,7 @@ use lh_session::{
     protocol::Event,
     record::{Outcome, Record},
 };
-use lh_testkit::{Peer, chat, default_shell, profile_wire, response, sh, tempdir, write};
+use lh_testkit::{Peer, chat, default_shell, profile, response, sh, tempdir, write};
 use serde_json::{Value, json};
 use std::{
     sync::{Arc, mpsc},
@@ -79,13 +79,13 @@ fn child_authority() {
         response(&chat(None)),
     ]);
     let path = root.path().join("config.json");
-    let mut parent_profile = profile_wire("p", &parent.url, "chat_completions");
+    let mut parent_profile = profile("p", &parent.url);
     parent_profile["shells"] = default_shell(sh());
     parent_profile["agents"] = json!(["child"]);
     parent_profile["max_running_agents"] = json!(2);
     parent_profile["mcp"] = json!([{"server": "servers/shared", "tools": ["get*"]}]);
     parent_profile["policy"] = json!({"agent": "allow", "shell": {"parent-only": "deny", "child-only": "allow"}, "mcp": "allow"});
-    let mut child_profile = profile_wire("c", &child.url, "chat_completions");
+    let mut child_profile = profile("c", &child.url);
     child_profile["shells"] = default_shell(sh());
     child_profile["max_running_agents"] = json!(64);
     child_profile["mcp"] = json!(["servers/shared", "servers/private"]);
@@ -268,12 +268,12 @@ fn child_start(host: &mut Host, dir: &Directory, birth: Option<&Birth>) {
 fn reopened_child_keeps_tree() {
     let root = tempdir();
     let path = root.path().join("config.json");
-    let mut parent_profile = profile_wire("m", "http://127.0.0.1:1", "chat_completions");
+    let mut parent_profile = profile("m", "http://127.0.0.1:1");
     parent_profile["shells"] = default_shell(sh());
     parent_profile["agents"] = json!(["child"]);
     parent_profile["max_running_agents"] = json!(2);
     parent_profile["policy"] = json!({"agent": "allow"});
-    let mut child_profile = profile_wire("m", "http://127.0.0.1:1", "chat_completions");
+    let mut child_profile = profile("m", "http://127.0.0.1:1");
     child_profile["shells"] = default_shell(sh());
     child_profile["max_running_agents"] = json!(64);
     child_profile["policy"] = json!({"shell": "allow"});
@@ -343,7 +343,7 @@ fn unreadable_mount_never_freezes() {
 
     let root = tempdir();
     let path = root.path().join("config.json");
-    let mut parent = profile_wire("m", "http://127.0.0.1:1", "chat_completions");
+    let mut parent = profile("m", "http://127.0.0.1:1");
     parent["shells"] = default_shell(sh());
     parent["mounts"] = json!({"readable": root.path()});
     parent["private_mounts"] = json!({"hidden": root.path()});
