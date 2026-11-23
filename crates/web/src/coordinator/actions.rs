@@ -6,13 +6,14 @@
 //! should hear.
 
 use super::{Connection, Coordinator, HOT_MIRRORS, HotMirror};
-use crate::state::Refused;
-use lh_core::{conversation::PROMPT_LIMIT, policy::Approval};
+use crate::{action::ZoomMode, state::Refused};
+use lh_core::{conversation::PROMPT_LIMIT, model::Effort, policy::Approval, record::Switch};
 use lh_session::{
-    protocol::{Up, WireError},
+    protocol::{Launch, Loadable, Up, WireError},
     record::Seq,
+    roster::{Attention, Brief},
 };
-use lh_view::error_words;
+use lh_view::{error_words, page::Zoom};
 
 impl Coordinator {
     /// Follows `session`, or nothing.
@@ -30,11 +31,17 @@ impl Coordinator {
         if self.selected == session {
             return;
         }
+        if let Some(old_id) = self.selected.clone() {
+            self.previous_selected = Some(old_id);
+        }
         if let Some(old) = self.current_mut() {
             old.tracked.forget_dwell();
         }
         self.stopping = false;
+        self.loadable_explicit = false;
         self.selected = session;
+        self.roster_dirty = true;
+        self.blocks_dirty = true;
 
         if let Some(id) = self.selected.clone() {
             self.mirror_tick = self.mirror_tick.saturating_add(1);
@@ -111,7 +118,8 @@ impl Coordinator {
         });
     }
 
-    /// Sends a draft to the session on screen.
+    /// Sends a draft to the session on screen, attaching any `@MOUNT/PATH`
+    /// mentions from the active profile's loadable files.
     pub(super) fn send_prompt(&mut self, session: &str, text: String) {
         if self.connection != Connection::Online || !self.ready() {
             self.notice = Some("not sent: the session is not connected".into());
@@ -134,15 +142,19 @@ impl Coordinator {
             return;
         }
 
-        self.tag = self.tag.saturating_add(1);
-        self.key = self.key.saturating_add(1);
-        let (tag, key, generation) = (self.tag, self.key, self.generation);
         let Some(hot) = self.mirrors.get_mut(session) else {
             return;
         };
-        let up = hot
-            .tracked
-            .send_prompt(tag, key, text, Vec::new(), generation);
+        let session_profile = &hot.tracked.mirror().glance.profile;
+        let load = if self.loadable_profile.as_deref() == Some(session_profile.as_str()) {
+            Loadable::mentioned(&text, &self.loadable)
+        } else {
+            Vec::new()
+        };
+        self.tag = self.tag.saturating_add(1);
+        self.key = self.key.saturating_add(1);
+        let (tag, key, generation) = (self.tag, self.key, self.generation);
+        let up = hot.tracked.send_prompt(tag, key, text, load, generation);
         self.send(up);
         self.submitted = true;
     }
@@ -273,6 +285,278 @@ impl Coordinator {
         // not this one's bound.
         hot.tracked.reset_pages();
         hot.further = true;
+    }
+
+    /// Changes the conversation zoom level.
+    pub(super) fn set_zoom(&mut self, mode: ZoomMode) {
+        let next = match mode {
+            ZoomMode::Next => self.zoom.next(),
+            ZoomMode::Story => Zoom::Story,
+            ZoomMode::Steps => Zoom::Steps,
+            ZoomMode::All => Zoom::All,
+            ZoomMode::More => self.zoom.step(true),
+            ZoomMode::Less => self.zoom.step(false),
+        };
+        if next != self.zoom {
+            self.zoom = next;
+            self.blocks_dirty = true;
+        }
+        self.notice = Some(format!(
+            "zoom: {} ({})",
+            self.zoom.name(),
+            self.zoom.about()
+        ));
+    }
+
+    /// Switches to the next (or previous) session that needs attention.
+    pub(super) fn next_waiting(&mut self, back: bool) {
+        let mut needing: Vec<&Brief> = self
+            .briefs
+            .values()
+            .filter(|brief| brief.attention() < Attention::Running)
+            .collect();
+        needing.sort_by(|a, b| a.rank().cmp(&b.rank()).then_with(|| a.id.cmp(&b.id)));
+
+        let count = needing.len();
+        let here = self
+            .selected
+            .as_deref()
+            .and_then(|sel| needing.iter().position(|brief| brief.id == sel));
+
+        if count == usize::from(here.is_some()) {
+            self.notice = Some("no other session needs you".into());
+            return;
+        }
+
+        let to = match (back, here) {
+            (false, Some(at)) => (at + 1) % count,
+            (true, Some(at)) => (at + count - 1) % count,
+            (false, None) => 0,
+            (true, None) => count - 1,
+        };
+        let session = needing[to].id.clone();
+        self.show(Some(session));
+    }
+
+    /// Switches back to the session shown before this one.
+    pub(super) fn before(&mut self) {
+        let Some(prev) = self.previous_selected.clone() else {
+            self.notice = Some("no other session was shown yet".into());
+            return;
+        };
+        if !self.briefs.contains_key(&prev) {
+            self.previous_selected = None;
+            self.notice = Some("the previous session is no longer listed".into());
+            return;
+        }
+        self.show(Some(prev));
+    }
+
+    /// Changes settings for `session` (rename, effort, profile, shell, switch).
+    pub(super) fn set_settings(
+        &mut self,
+        session: &str,
+        name: Option<String>,
+        effort: Option<Effort>,
+        profile: Option<String>,
+        shell: Option<Launch>,
+        switch: Option<Switch>,
+    ) {
+        if self.connection != Connection::Online {
+            self.notice = Some("not updated: there is no connection".into());
+            return;
+        }
+        if name.is_none()
+            && effort.is_none()
+            && profile.is_none()
+            && shell.is_none()
+            && switch.is_none()
+        {
+            self.notice = Some("nothing to change".into());
+            return;
+        }
+        self.tag = self.tag.saturating_add(1);
+        self.send(Up::Set {
+            tag: self.tag,
+            session: session.to_owned(),
+            name,
+            effort,
+            profile,
+            shell,
+            switch,
+        });
+    }
+
+    /// Summarizes the context of `session` now.
+    pub(super) fn compact(&mut self, session: &str, focus: Option<String>) {
+        if self.connection != Connection::Online {
+            self.notice = Some("not compacted: there is no connection".into());
+            return;
+        }
+        let focus = focus
+            .map(|text| text.trim().to_owned())
+            .filter(|text| !text.is_empty());
+        if focus.as_ref().is_some_and(|text| text.len() > PROMPT_LIMIT) {
+            self.notice = Some("not compacted: the focus is longer than a prompt may be".into());
+            return;
+        }
+        self.tag = self.tag.saturating_add(1);
+        self.send(Up::Compact {
+            tag: self.tag,
+            session: session.to_owned(),
+            focus,
+        });
+    }
+
+    /// Rewinds `session` back to record `to`.
+    pub(super) fn rewind(&mut self, session: &str, to: &str) {
+        if self.connection != Connection::Online {
+            self.notice = Some("not rewound: there is no connection".into());
+            return;
+        }
+        let Ok(seq) = to.trim().parse::<Seq>() else {
+            self.notice = Some("not rewound: that is not a record number".into());
+            return;
+        };
+        self.tag = self.tag.saturating_add(1);
+        self.send(Up::Rewind {
+            tag: self.tag,
+            session: session.to_owned(),
+            to: seq,
+        });
+    }
+
+    /// Forks `session` beside itself.
+    pub(super) fn fork(&mut self, session: &str) {
+        if self.connection != Connection::Online {
+            self.notice = Some("not forked: there is no connection".into());
+            return;
+        }
+        if self.creating.is_some() {
+            self.notice = Some("a session is already being made".into());
+            return;
+        }
+        self.tag = self.tag.saturating_add(1);
+        self.creating = Some(self.tag);
+        self.send(Up::Fork {
+            tag: self.tag,
+            session: session.to_owned(),
+        });
+    }
+
+    /// Archives `session` out of the list.
+    pub(super) fn archive(&mut self, session: &str) {
+        if self.connection != Connection::Online {
+            self.notice = Some("not archived: there is no connection".into());
+            return;
+        }
+        self.tag = self.tag.saturating_add(1);
+        self.send(Up::Archive {
+            tag: self.tag,
+            session: session.to_owned(),
+        });
+    }
+
+    /// Deletes `session` and its files.
+    pub(super) fn delete(&mut self, session: &str) {
+        if self.connection != Connection::Online {
+            self.notice = Some("not deleted: there is no connection".into());
+            return;
+        }
+        self.tag = self.tag.saturating_add(1);
+        self.send(Up::Delete {
+            tag: self.tag,
+            session: session.to_owned(),
+        });
+    }
+
+    /// Warms the provider's cache for `session`.
+    pub(super) fn warm(&mut self, session: &str) {
+        if self.connection != Connection::Online {
+            self.notice = Some("not warmed: there is no connection".into());
+            return;
+        }
+        if self.warming_tag.is_some() {
+            self.notice = Some("already warming".into());
+            return;
+        }
+        self.tag = self.tag.saturating_add(1);
+        self.warming_tag = Some(self.tag);
+        self.send(Up::Warm {
+            tag: self.tag,
+            session: session.to_owned(),
+        });
+    }
+
+    /// Takes queued prompts back into the draft.
+    pub(super) fn withdraw(&mut self, session: &str, inputs: Vec<String>) {
+        if self.connection != Connection::Online {
+            self.notice = Some("not withdrawn: there is no connection".into());
+            return;
+        }
+        let ids: Vec<u64> = if inputs.is_empty() {
+            let Some(hot) = self.mirrors.get(session) else {
+                self.notice = Some("there is no queued prompt to withdraw".into());
+                return;
+            };
+            let Some(last) = hot.tracked.mirror().glance.queue.last() else {
+                self.notice = Some("there is no queued prompt to withdraw".into());
+                return;
+            };
+            vec![last.id]
+        } else {
+            let mut parsed = Vec::with_capacity(inputs.len());
+            for item in &inputs {
+                let Ok(id) = item.parse::<u64>() else {
+                    self.notice = Some("not withdrawn: invalid queued prompt id".into());
+                    return;
+                };
+                parsed.push(id);
+            }
+            parsed
+        };
+
+        if let Some(hot) = self.mirrors.get_mut(session) {
+            hot.withdrawing.extend(ids.iter().copied());
+        }
+        self.send(Up::Withdraw {
+            session: session.to_owned(),
+            inputs: ids,
+        });
+    }
+
+    /// Asks the owner for loadable files for `profile` (or the selected
+    /// session's profile when absent).
+    pub(super) fn request_loadable(&mut self, profile: Option<String>) {
+        if self.connection != Connection::Online {
+            self.notice = Some("not read: there is no connection".into());
+            return;
+        }
+        let explicit = profile.is_some();
+        let profile = profile.unwrap_or_else(|| self.current_mirror().glance.profile.clone());
+        if self.loadable_profile.as_deref() != Some(profile.as_str()) {
+            self.loadable.clear();
+            self.loadable_dirty = true;
+        }
+        self.loadable_profile = Some(profile.clone());
+        self.loadable_explicit = explicit;
+        self.tag = self.tag.saturating_add(1);
+        self.loadable_tag = Some(self.tag);
+        self.send(Up::Loadable {
+            tag: self.tag,
+            profile,
+        });
+    }
+
+    /// Asks the owner for recently written prompts across sessions.
+    pub(super) fn request_recall(&mut self) {
+        if self.connection != Connection::Online {
+            self.notice = Some("not read: there is no connection".into());
+            return;
+        }
+        self.tag = self.tag.saturating_add(1);
+        self.recall_tag = Some(self.tag);
+        self.send(Up::Recall { tag: self.tag });
     }
 
     /// What the page says is in sight, on its own clock.

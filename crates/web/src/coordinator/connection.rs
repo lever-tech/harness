@@ -9,15 +9,18 @@ use crate::state::Recovered;
 use lh_session::{
     client::Pending,
     protocol::{Up, VERSION, WireError, valid_client},
-    roster::Brief,
+    roster::{Attention, Brief},
 };
-use lh_view::error_words;
+use lh_view::{
+    error_words,
+    roster::{label, news},
+};
 use std::collections::BTreeMap;
 
 impl Coordinator {
     /// The stream a page opened is up: greet the owner as this page, and
     /// ask for the list.
-    pub(super) fn connect(&mut self, client: &str, utc_offset_seconds: i32) {
+    pub(super) fn connect(&mut self, client: &str, utc_offset_seconds: i32, wall_ms: Option<u64>) {
         if !valid_client(client) {
             self.notice = Some("a page's name is sixteen hex digits, not all zero".into());
             return;
@@ -25,17 +28,37 @@ impl Coordinator {
         let fresh = self.client.as_deref() != Some(client);
         self.client = Some(client.to_owned());
         self.utc_offset_seconds = utc_offset_seconds.clamp(-43_200, 50_400);
+        if let Some(wall_ms) = wall_ms {
+            self.wall_ms = Some(wall_ms);
+        }
         self.connected = true;
         self.generation = self.generation.saturating_add(1);
         self.hello = Hello::Unknown;
         self.watched = false;
         self.snapshot = true;
         self.stopping = false;
+        self.profiles_tag = None;
+        self.loadable_tag = None;
+        self.loadable_profile = None;
+        self.loadable_explicit = false;
+        self.loadable.clear();
+        self.recall_tag = None;
+        self.warming_tag = None;
+
+        // Full sync on connect: emit all sections so a freshly loaded page
+        // starts from authoritative coordinator state.
+        self.roster_dirty = true;
+        self.blocks_dirty = true;
+        self.profiles_dirty = true;
+        self.loadable_dirty = true;
+        self.commands_dirty = true;
 
         for hot in self.mirrors.values_mut() {
             hot.tracked.lose();
             hot.further = false;
             hot.visible_end = None;
+            hot.visible_end_id = None;
+            hot.withdrawing.clear();
         }
 
         if fresh {
@@ -47,7 +70,10 @@ impl Coordinator {
             self.key = 0;
             self.briefs.clear();
             self.selected = None;
+            self.previous_selected = None;
             self.creating = None;
+            self.recall.clear();
+            self.recall_dirty = true;
         }
 
         self.settle();
@@ -66,6 +92,13 @@ impl Coordinator {
         self.hello = Hello::Unknown;
         self.watched = false;
         self.snapshot = true;
+        self.profiles_tag = None;
+        self.loadable_tag = None;
+        self.loadable_profile = None;
+        self.loadable_explicit = false;
+        self.recall_tag = None;
+        self.warming_tag = None;
+        self.blocks_dirty = true;
 
         let had_answered = self
             .current()
@@ -74,6 +107,7 @@ impl Coordinator {
         for hot in self.mirrors.values_mut() {
             hot.tracked.lose();
             hot.further = false;
+            hot.withdrawing.clear();
         }
         if let Some((_, pending)) = self.stranded.as_mut() {
             pending.uncertain = true;
@@ -120,6 +154,8 @@ impl Coordinator {
     /// Takes the list: the first after a watch is all of it, and the rest is
     /// what changed.
     pub(super) fn on_briefs(&mut self, briefs: Vec<Brief>) {
+        self.roster_dirty = true;
+
         if self.snapshot {
             // The list of a connection that begins replaces the one before
             // it: what it does not hold is no session of the owner's now.
@@ -145,13 +181,28 @@ impl Coordinator {
         }
 
         for brief in briefs {
-            self.briefs.insert(brief.id.clone(), brief);
+            let id = brief.id.clone();
+            let needs = matches!(
+                brief.attention(),
+                Attention::Asking | Attention::Failed | Attention::Unseen
+            );
+            let old = self.briefs.insert(id.clone(), brief);
+            let began = old
+                .is_some_and(|old| matches!(old.attention(), Attention::Running | Attention::Idle));
+
+            if began && needs {
+                let brief = &self.briefs[&id];
+                self.notify = Some(format!("{}: {}", label(&self.briefs, &id), news(brief)));
+            }
         }
         self.watched = true;
         self.settle();
     }
 
     pub(super) fn on_gone(&mut self, sessions: Vec<String>, how: &str) {
+        if !sessions.is_empty() {
+            self.roster_dirty = true;
+        }
         for id in &sessions {
             self.departed(id, how);
         }
@@ -162,6 +213,11 @@ impl Coordinator {
     /// kept, with the fact that it may have arrived.
     fn departed(&mut self, id: &str, how: &str) {
         self.briefs.remove(id);
+        self.roster_dirty = true;
+
+        if self.previous_selected.as_deref() == Some(id) {
+            self.previous_selected = None;
+        }
 
         let was_selected = self.selected.as_deref() == Some(id);
         let removed = self.mirrors.remove(id);
@@ -174,6 +230,7 @@ impl Coordinator {
         if was_selected {
             self.selected = None;
             self.stopping = false;
+            self.blocks_dirty = true;
             self.notice = Some(format!("the session on screen {how}"));
         }
 
@@ -225,8 +282,8 @@ impl Coordinator {
         }
         self.creating = None;
 
-        // Created is the authority for a new draft. It need not be in any
-        // roster until the first record, but the creator can work in it now.
+        // Created is the authority for a new draft or fork. It need not be in
+        // any roster until the first record, but the creator can work in it now.
         self.show(Some(session));
     }
 
@@ -241,11 +298,24 @@ impl Coordinator {
         if self.profiles_tag == Some(tag) {
             self.profiles_tag = None;
         }
+        if self.loadable_tag == Some(tag) {
+            self.loadable_tag = None;
+        }
+        if self.recall_tag == Some(tag) {
+            self.recall_tag = None;
+        }
+        let warming = self.warming_tag == Some(tag);
+        if warming {
+            self.warming_tag = None;
+        }
         let Some(error) = error else {
             for hot in self.mirrors.values_mut() {
                 hot.tracked.settle_done(tag);
             }
             self.stranded.take_if(|(_, pending)| pending.tag == tag);
+            if warming {
+                self.notice = Some("cache warmed".into());
+            }
             return;
         };
         if self.refused_prompt(tag, &error) {

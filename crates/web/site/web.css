@@ -762,7 +762,7 @@ input, select, textarea {
 }
 
 @media (min-width: 47.501rem) {
-  .conversation-nav {
+  #back {
     display: none;
   }
 }
@@ -789,4 +789,118 @@ input, select, textarea {
     scrollbar-gutter: auto;
     padding-block-start: 0.55rem;
   }
+}
+
+
+.conversation-title {
+  flex: 1 1 auto;
+  min-inline-size: 0;
+}
+
+.session-meta {
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 0.78rem;
+  line-height: 1.3;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+#palette-open {
+  flex: 0 0 auto;
+  padding: 0.28rem 0.6rem;
+  font-size: 0.85rem;
+}
+
+#palette {
+  inline-size: min(34rem, calc(100vw - 2rem));
+  max-block-size: min(32rem, calc(100dvh - 3rem));
+  padding: 1rem;
+  border: 1px solid var(--edge);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--ink);
+}
+
+#palette::backdrop {
+  background: rgba(0, 0, 0, 0.7);
+}
+
+.palette-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin-block-end: 0.75rem;
+}
+
+.palette-head h2 {
+  font-size: 1rem;
+}
+
+.palette-head-actions {
+  display: flex;
+  gap: 0.4rem;
+}
+
+#palette-query,
+#palette-input {
+  inline-size: 100%;
+  padding: 0.45rem 0.6rem;
+  margin-block-end: 0.65rem;
+  border: 1px solid var(--edge);
+  border-radius: 4px;
+  background: var(--background);
+  color: var(--ink);
+  font: inherit;
+}
+
+#palette-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-block-size: 20rem;
+  overflow-y: auto;
+}
+
+.palette-item {
+  display: flex;
+  flex-direction: column;
+  inline-size: 100%;
+  text-align: start;
+  padding: 0.45rem 0.6rem;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--ink);
+  cursor: pointer;
+}
+
+.palette-item:hover,
+.palette-item:focus-visible,
+.palette-item[aria-selected="true"] {
+  background: var(--hover);
+}
+
+.palette-item-name {
+  font-family: var(--mono);
+  font-size: 0.9rem;
+}
+
+.palette-item-about {
+  color: var(--muted);
+  font-size: 0.82rem;
+}
+
+.palette-prompt {
+  margin-block-end: 0.6rem;
+  color: var(--ink);
+}
+
+.palette-choices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin-block-end: 0.75rem;
 }

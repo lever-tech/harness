@@ -48,7 +48,11 @@
     <section id="conversation-pane" aria-labelledby="conversation-heading">
       <div class="conversation-nav">
         <button id="back" type="button" aria-label="Back to sessions"><span aria-hidden="true">←</span> Sessions</button>
-        <h2 id="conversation-heading" tabindex="-1">Conversation</h2>
+        <div class="conversation-title">
+          <h2 id="conversation-heading" tabindex="-1">Conversation</h2>
+          <p id="session-meta" class="session-meta" hidden></p>
+        </div>
+        <button id="palette-open" type="button" aria-haspopup="dialog">Commands</button>
       </div>
 
       <p id="empty" class="hint">No session selected.</p>
@@ -117,6 +121,27 @@
       </div>
     </section>
   </main>
+
+  <dialog id="palette" aria-labelledby="palette-heading">
+    <div class="palette-head">
+      <h2 id="palette-heading">Commands</h2>
+      <div class="palette-head-actions">
+        <button id="palette-notify" type="button" hidden>Enable notifications</button>
+        <button id="palette-close" type="button" aria-label="Close">Close</button>
+      </div>
+    </div>
+    <input id="palette-query" type="search" autocomplete="off" spellcheck="false" placeholder="Filter commands…">
+    <ul id="palette-list" role="listbox" aria-label="Commands"></ul>
+    <form id="palette-form" hidden>
+      <p id="palette-prompt" class="palette-prompt"></p>
+      <input id="palette-input" type="text" autocomplete="off" spellcheck="false" hidden>
+      <div id="palette-choices" class="palette-choices" hidden></div>
+      <div class="controls">
+        <button id="palette-back" type="button">Back</button>
+        <button id="palette-confirm" type="submit">Run</button>
+      </div>
+    </form>
+  </dialog>
 </div>
 </body>
 </html>
