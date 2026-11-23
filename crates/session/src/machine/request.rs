@@ -105,7 +105,7 @@ impl Machine {
         let id = self.requests;
 
         if let Some(ledger) = &mut self.ledger {
-            ledger.requested(now.at);
+            ledger.requested(now.at, attempt);
         }
 
         let phase = match purpose {

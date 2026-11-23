@@ -60,6 +60,7 @@ fn offline_pauses_retry_burn_and_surfaces_offline_status() {
     // Connectivity returns: wakes immediately (seed == 0) and fires attempt 2.
     session.feed(Input::Network { online: true });
     assert_eq!(pending_attempt(&session), Some(2));
+    assert_eq!(session.machine.status(session.now().at).unwrap().attempt, 2);
 
     // A second failure still has transient elapsed budget left because the 30s
     // offline pause was NOT charged against elapsed_ms (only 100ms spent).
@@ -293,6 +294,14 @@ fn stop_and_continue_during_offline_pause() {
         key: 99,
     });
     assert_eq!(pending_attempt(&continuing), Some(2));
+    assert_eq!(
+        continuing
+            .machine
+            .status(continuing.now().at)
+            .unwrap()
+            .attempt,
+        2
+    );
 
     // Still has transient retry budget left after 20s offline pause.
     continuing.reply(failed("ConnectFailed", 0));
@@ -313,4 +322,103 @@ fn stop_and_continue_during_offline_pause() {
     continuing.reply(answer("back online"));
     assert!(continuing.machine.is_idle());
     assert_eq!(outcome(&continuing), Outcome::Completed);
+}
+
+#[test]
+fn cumulative_offline_cap_bounds_repeated_offline_online_cycles() {
+    let config = Config {
+        retry: Budget {
+            elapsed_ms: 10_000,
+            base_ms: 500,
+            ceiling_ms: 2_000,
+            offline_ms: 10_000,
+            seed: 0,
+        },
+        ..auto()
+    };
+    let mut session = Session::new(config);
+    session.prompt("hello");
+
+    // Cycle 1: fail online, go offline for 6_000ms (remaining offline budget: 4_000ms).
+    session.reply(failed("ConnectFailed", 0));
+    session.feed(Input::Network { online: false });
+    session.pass(6_000);
+    session.feed(Input::Network { online: true });
+    assert_eq!(pending_attempt(&session), Some(2));
+    assert_eq!(session.machine.status(session.now().at).unwrap().attempt, 2);
+
+    // Cycle 2: fail again, go offline: deadline is capped at remaining 4_000ms, NOT 10_000ms.
+    session.reply(failed("ConnectFailed", 0));
+    session.feed(Input::Network { online: false });
+    assert_eq!(
+        session.machine.deadline(),
+        Some(session.now().at.after(4_000))
+    );
+
+    // At 3_999ms still paused; at 4_000ms cumulative offline cap expires and fails cleanly.
+    session.pass(3_999);
+    session.feed(Input::Tick);
+    assert!(!session.machine.is_idle());
+
+    session.pass(1);
+    session.feed(Input::Tick);
+    assert!(session.machine.is_idle());
+    assert_eq!(pending_attempt(&session), None);
+    assert_eq!(outcome(&session), Outcome::Failed);
+}
+
+#[test]
+fn summary_compaction_pauses_offline_wakes_to_compacting_and_respects_offline_cap() {
+    use lh_core::record::Purpose;
+
+    let make_compact_config = || Config {
+        compact_threshold: Some(1),
+        retry: Budget {
+            elapsed_ms: 10_000,
+            base_ms: 500,
+            ceiling_ms: 2_000,
+            offline_ms: 5_000,
+            seed: 0,
+        },
+        ..auto()
+    };
+
+    // 1. Network fault during summary compaction pauses in Phase::Offline and
+    //    wakes back to Phase::Compacting on online: true.
+    let mut waking = Session::new(make_compact_config());
+    waking.prompt("task");
+    waking.reply(failed("ConnectFailed", 0));
+    assert_eq!(waking.phase(), Some(Phase::Retrying));
+
+    waking.feed(Input::Network { online: false });
+    assert_eq!(waking.phase(), Some(Phase::Offline));
+
+    waking.pass(2_000);
+    waking.feed(Input::Network { online: true });
+    assert_eq!(waking.phase(), Some(Phase::Compacting));
+    assert_eq!(waking.machine.status(waking.now().at).unwrap().attempt, 2);
+    let (id, req) = waking.request_body();
+    assert_eq!(req.purpose, Purpose::Summary);
+    assert_eq!(req.attempt, 2);
+
+    waking.feed(Input::Replied {
+        request: id,
+        exchange: Box::new(answer("compact summary")),
+    });
+    waking.reply(answer("done"));
+    assert_eq!(outcome(&waking), Outcome::Completed);
+
+    // 2. When offline_ms expires during summary compaction, it fails cleanly
+    //    via compact_failed without firing a doomed connect attempt.
+    let mut expired = Session::new(make_compact_config());
+    expired.feed(Input::Network { online: false });
+    expired.prompt("task");
+    expired.reply(failed("ConnectFailed", 0));
+    assert_eq!(expired.phase(), Some(Phase::Offline));
+
+    expired.pass(5_000);
+    expired.feed(Input::Tick);
+    // Auto-compaction failure falls through to reply request (since context fits)
+    // or ends cleanly; either way it is no longer stuck in Phase::Offline.
+    assert_ne!(expired.phase(), Some(Phase::Offline));
 }
