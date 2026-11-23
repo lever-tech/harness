@@ -694,13 +694,12 @@ fn inherited_fd_case(mode: &str, probe: &str) {
         let replies = [probe, lh_testkit::chat(None)];
         let peer =
             lh_testkit::Peer::start(replies.iter().map(|r| lh_testkit::response(r)).collect());
-        let config = serde_json::json!({"endpoint": peer.url, "model": "fixture", "wire": "chat_completions",
-            "policy": {"shell": "allow"}});
+        let mut profile = lh_testkit::profile_wire("fixture", &peer.url, "chat_completions");
+        profile["policy"] = serde_json::json!({"shell": "allow"});
         // The probe reads its manifest where the bootstrap wrote it.
         let shell = serde_json::json!(["env", "-C", path, worker(), WORKER, "fd-probe=closed"]);
-        let mut config = config;
-        config["shell"] = lh_testkit::shell(&shell);
-        lh_testkit::write(&path.join("config"), lh_testkit::config(config));
+        profile["shells"] = lh_testkit::default_shell(lh_testkit::shell(&shell));
+        lh_testkit::write(&path.join("config"), lh_testkit::single(profile));
         command.arg(crate::lh(path).get_program());
         command
             .args(["run", "--config", "config", "--state-dir"])

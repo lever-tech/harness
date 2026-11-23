@@ -7,7 +7,7 @@ use lh_daemon::{
 };
 use lh_host::{clock::Clock, config::Config, executor::Variables, file::Directory};
 use lh_session::machine::{Input, Job, McpCall, ToolRequest};
-use lh_testkit::{config, tempdir, write};
+use lh_testkit::{profile, tempdir, write};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -26,9 +26,11 @@ fn profile_grant_precedes_the_first_credential_or_remote_effect() {
             .extend(source.as_object().unwrap().clone());
         write(
             &path,
-            config(
-                json!({"endpoint":"https://provider.invalid","model":"m", "mcp_servers":{"private":remote}}),
-            ),
+            json!({
+                "default": "fixture",
+                "servers": {"private": remote},
+                "profiles": {"fixture": profile("m", "https://provider.invalid")},
+            }),
         );
         let mut config = Config::load(&path, None).unwrap();
         config.variables = Arc::new(Variables::new(vec![(

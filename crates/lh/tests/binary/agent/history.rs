@@ -30,7 +30,7 @@ fn a_config_edit_continues_the_session() {
     let replies = [None, Some(calls), None].map(|calls| response(&chat(calls)));
     let mut shell = lh_testkit::sh();
     shell["output_bytes"] = json!(32768);
-    let (tmp, peer) = fixture(replies.into(), json!({"shell": shell}));
+    let (tmp, peer) = fixture(replies.into(), json!({"shells": lh_testkit::default_shell(shell)}));
     let dir = tmp.path();
     assert!(run_in(dir).status.success());
     let before = log(dir).len();
@@ -55,12 +55,11 @@ fn a_config_edit_continues_the_session() {
 fn fixture(replies: Vec<Vec<u8>>, extra: Value) -> (lh_testkit::TempDir, Peer) {
     let tmp = lh_testkit::tempdir();
     let peer = Peer::start(replies);
-    let mut config = json!({"endpoint":peer.url,"model":"fixture",
-        "allow_http":true,"policy":allow()});
-    let config_map = config.as_object_mut().unwrap();
-    config_map.extend(extra.as_object().unwrap().clone());
-    config_map.retain(|_, value| !value.is_null());
-    configure(tmp.path(), config);
+    let mut profile = lh_testkit::profile("fixture", &peer.url);
+    profile["model"]["provider"]["allow_http"] = json!(true);
+    profile["policy"] = allow();
+    merge(&mut profile, extra);
+    configure(tmp.path(), profile);
     (tmp, peer)
 }
 fn kinds(output: &Output, kind: &str) -> usize {

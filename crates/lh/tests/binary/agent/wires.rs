@@ -32,11 +32,11 @@ fn each_wire_executes_and_continues_with_recorded_output() {
         let tmp = lh_testkit::tempdir();
         let peer = Peer::start(replies);
         let url = format!("{}/model", peer.url);
-        configure(
-            tmp.path(),
-            json!({"endpoint":url,"model":"fixture","wire":wire,"allow_http":true,"policy":allow(),
-                "api_key_command":"printf synthetic-key"}),
-        );
+        let mut profile = lh_testkit::profile_wire("fixture", &url, wire);
+        profile["model"]["provider"]["allow_http"] = json!(true);
+        profile["model"]["provider"]["api_key_command"] = json!("printf synthetic-key");
+        profile["policy"] = allow();
+        configure(tmp.path(), profile);
         let dir = tmp.path();
         let output = run(dir, "fixture");
         lh_testkit::succeeded(&output);
@@ -198,7 +198,7 @@ fn a_view_call_sends_its_file_and_a_later_turn_needs_it_unchanged() {
                 response(&stream(wire, None)),
                 error_reply("413 Payload Too Large"),
             ],
-            json!({"wire":wire,"media":["image/png"]}),
+            json!({"model":{"provider":{"wire":wire},"media":["image/png"]}}),
         );
         let dir = tmp.path();
         fs::write(dir.join("shot.png"), &png).unwrap();
@@ -268,7 +268,7 @@ fn a_view_call_without_a_file_says_why() {
                 response(&stream(wire, Some(calls))),
                 response(&stream(wire, None)),
             ],
-            json!({"wire":wire,"media":["image/jpeg"]}),
+            json!({"model":{"provider":{"wire":wire},"media":["image/jpeg"]}}),
         );
         fs::write(tmp.path().join("shot.png"), png()).unwrap();
         lh_testkit::succeeded(&run(tmp.path(), "look"));
@@ -316,7 +316,7 @@ fn a_view_of_a_loaded_value_needs_no_command() {
                 response(&stream(wire, Some(calls))),
                 response(&stream(wire, None)),
             ],
-            json!({"wire":wire,"media":["image/png"]}),
+            json!({"model":{"provider":{"wire":wire},"media":["image/png"]}}),
         );
         fs::write(tmp.path().join("shot.png"), png()).unwrap();
         lh_testkit::succeeded(&run(tmp.path(), "look at a value"));

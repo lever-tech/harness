@@ -428,10 +428,10 @@ mod tests {
         let config_path = dir.path().join("config");
         lh_testkit::write(
             &config_path,
-            lh_testkit::config(serde_json::json!({
-                "endpoint": "https://fixture.invalid/model",
-                "model": "fixture",
-            })),
+            lh_testkit::single(lh_testkit::profile(
+                "fixture",
+                "https://fixture.invalid/model",
+            )),
         );
         let config = lh_host::config::Config::load(&config_path, None).unwrap();
         let clock = lh_host::clock::Clock::test(None);
