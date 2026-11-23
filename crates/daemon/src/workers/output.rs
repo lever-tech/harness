@@ -436,7 +436,7 @@ mod tests {
         let config = lh_host::config::Config::load(&config_path, None).unwrap();
         let clock = lh_host::clock::Clock::test(None);
         let settings = Settings {
-            servers: lh_host::mcp::Servers::configured(clock.clone(), &config),
+            servers: std::sync::Arc::new(lh_host::mcp::Servers::configured(clock.clone(), &config)),
             config,
             clock,
             directory: dir.path().into(),

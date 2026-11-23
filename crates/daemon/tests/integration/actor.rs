@@ -191,9 +191,11 @@ impl Workers for Notes {
         let mut config = config();
         config.grant.layers[0].profile = profile.into();
 
+        let effort = config.default_effort;
         Ok(Remade {
             frame,
             config,
+            effort,
             shells: state.shells().to_vec(),
             agent_descriptions: Default::default(),
         })

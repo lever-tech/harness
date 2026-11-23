@@ -1242,6 +1242,7 @@ impl Running {
             client: "0123456789abcdef".into(),
             key,
             text: text.into(),
+            files: Vec::new(),
             origin: InputOrigin::View,
         };
         self.mail(Mail::Submit {
@@ -1922,4 +1923,66 @@ fn editing_config_while_busy_defers_refresh_until_next_idle_turn() {
     assert_eq!(body(&requests[0])["model"], "model-v1");
     assert_eq!(body(&requests[1])["model"], "model-v1");
     assert_eq!(body(&requests[2])["model"], "model-v2-after-busy");
+}
+
+#[test]
+fn editing_agent_description_and_profile_effort_refreshes_on_next_turn() {
+    let root = tempdir();
+    let config = root.path().join("config.yaml");
+    let peer = Peer::start(vec![response(&chat(None)), response(&chat(None))]);
+    write(
+        &config,
+        json!({"profiles": {
+            "parent": {
+                "endpoint": peer.url,
+                "wire": "chat_completions",
+                "model": "model-v1",
+                "effort": "low",
+                "agents": ["worker"],
+            },
+            "worker": {
+                "endpoint": peer.url,
+                "wire": "chat_completions",
+                "model": "worker-model",
+                "description": "Initial triage",
+            }
+        }}),
+    );
+
+    let running = Running::new(root.path(), &config);
+    let events = running.begin(Vec::new(), None);
+    assert_eq!(running.submit_prompt(1, "turn one"), Ok(()));
+    wait_completed(&events);
+
+    write(
+        &config,
+        json!({"profiles": {
+            "parent": {
+                "endpoint": peer.url,
+                "wire": "chat_completions",
+                "model": "model-v1",
+                "effort": "high",
+                "agents": ["worker"],
+            },
+            "worker": {
+                "endpoint": peer.url,
+                "wire": "chat_completions",
+                "model": "worker-model",
+                "description": "Updated deep analysis",
+            }
+        }}),
+    );
+
+    assert_eq!(running.submit_prompt(2, "turn two"), Ok(()));
+    wait_completed(&events);
+    drop(running);
+
+    let requests = peer.finish();
+    assert_eq!(requests.len(), 2);
+    let first = body(&requests[0]);
+    let second = body(&requests[1]);
+    assert_eq!(first["reasoning_effort"], "low");
+    assert_eq!(second["reasoning_effort"], "high");
+    assert!(first.to_string().contains("Initial triage"));
+    assert!(second.to_string().contains("Updated deep analysis"));
 }
