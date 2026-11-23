@@ -1,6 +1,6 @@
 //! Native public-client OAuth behind the credential seam. Never a 401 replay.
 mod browser;
-mod discovery;
+pub(super) mod discovery;
 mod net;
 mod token;
 

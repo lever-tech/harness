@@ -69,8 +69,8 @@ impl Network {
         }
         .map_err(safe)?;
         let status = response.status;
-        let media = response.content_type.clone();
-        let challenges = std::mem::take(&mut response.www_authenticate);
+        let media = crate::mcp::http::media_type(response.headers("content-type"));
+        let challenges = super::discovery::www_authenticate(response.headers("www-authenticate"));
         let mut bytes = Vec::new();
         response
             .read_to_end(&mut bytes)
@@ -87,10 +87,13 @@ impl Network {
 #[cfg(test)]
 impl Response {
     pub(super) fn fixture(bytes: &[u8]) -> Result<Self> {
-        let (status, media, challenges, _, body) =
-            crate::http::mcp_fixture(std::io::BufReader::new(bytes))?;
+        use crate::http::Headers as _;
+        let fixture = crate::http::fixture(std::io::BufReader::new(bytes))?;
+        let status = fixture.status;
+        let media = crate::mcp::http::media_type(fixture.headers("content-type"));
+        let challenges = super::discovery::www_authenticate(fixture.headers("www-authenticate"));
         let mut bytes = Vec::new();
-        body.take((LIMIT + 1) as u64).read_to_end(&mut bytes)?;
+        fixture.take((LIMIT + 1) as u64).read_to_end(&mut bytes)?;
         if bytes.len() > LIMIT {
             return Err(Error::new("OAuthLimit"));
         }
