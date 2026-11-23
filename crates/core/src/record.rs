@@ -184,7 +184,6 @@ pub struct Frame {
     pub endpoint: String,
     pub wire: Wire,
     pub model: String,
-    pub effort: Option<Effort>,
     pub max_tokens: Option<u32>,
     pub instructions: String,
     pub tools: Vec<Value>,
@@ -232,12 +231,29 @@ impl Frame {
 /// `answer_ms` the same for the answer alone. `body_sha256` is a short hash
 /// of the request body: two requests that share a prefix share it, so a
 /// cache hit or a prefix break is auditable.
+/// Whether a request answers the user, prepares a context checkpoint, or
+/// keeps the prefix a provider caches.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Purpose {
+    #[default]
+    Reply,
+    Summary,
+    Warm,
+}
+
+impl Purpose {
+    pub fn is_reply(&self) -> bool {
+        matches!(self, Self::Reply)
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Attempt {
-    /// A summary-only request, not usage for the active model projection.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub summary: bool,
+    /// What the request was for: a reply, a compaction summary, or a warm.
+    #[serde(default, skip_serializing_if = "Purpose::is_reply")]
+    pub purpose: Purpose,
     pub attempt: u32,
     pub http_status: u16,
     pub error: Option<String>,
@@ -346,7 +362,7 @@ impl Attempt {
         } else if self.output_ms.is_some() {
             total.add(None, None);
         }
-        if self.summary {
+        if self.purpose == Purpose::Summary {
             total.last = last;
         }
     }

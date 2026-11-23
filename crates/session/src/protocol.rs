@@ -15,7 +15,7 @@ use lh_core::{
     conversation::Role,
     model::{CacheTtl, Effort},
     policy::Approval,
-    record::Switch,
+    record::{Purpose, Switch},
     status::{Phase, Status},
     usage::{Usage, UsageTotal},
 };
@@ -471,7 +471,6 @@ impl Glance {
         match record {
             Record::Frame(frame) => {
                 self.model = frame.model.clone();
-                self.effort = frame.effort;
                 self.cache_ttl = frame.cache_ttl;
                 self.measured = None;
             }
@@ -479,6 +478,7 @@ impl Glance {
             Record::Settings(settings) => {
                 self.name = settings.name.clone();
                 self.profile = settings.profile.clone();
+                self.effort = settings.effort;
 
                 if let Some(shells) = &settings.shells {
                     self.shells.clone_from(shells);
@@ -522,8 +522,10 @@ impl Glance {
             Record::Attempt(attempt) => {
                 self.usage.count(attempt);
 
-                let measures = attempt.error.is_none() && !attempt.summary;
-                if measures && attempt.usage.is_some() {
+                let measures = attempt.error.is_none()
+                    && attempt.purpose != Purpose::Summary
+                    && attempt.usage.is_some();
+                if measures {
                     self.measured = attempt.usage;
                     self.measured_ms = attempt.ended_unix_ms;
                     self.cold_usd = attempt.cold_usd_estimate;
@@ -533,7 +535,6 @@ impl Glance {
             Record::Edit(edit) => {
                 if let Some(frame) = &edit.frame {
                     self.model = frame.model.clone();
-                    self.effort = frame.effort;
                     self.cache_ttl = frame.cache_ttl;
                 }
                 self.measured = None;

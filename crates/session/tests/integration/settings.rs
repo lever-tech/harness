@@ -89,7 +89,7 @@ fn idle_changes_append_only_differences_then_fence_even_on_reissue() {
         ..SettingsChange::default()
     };
     change(&mut session, patch.clone());
-    assert_eq!(session.kinds(), ["settings", "frame"]);
+    assert_eq!(session.kinds(), ["settings"]);
     assert_eq!(
         session.machine.state().shell("shell"),
         Some(&named_shell("shell", "bash"))
@@ -113,7 +113,7 @@ fn idle_changes_append_only_differences_then_fence_even_on_reissue() {
     );
     assert_eq!(settings(&session).name, None);
     assert_eq!(settings(&session).effort, None);
-    assert_eq!(session.machine.state().frame().unwrap().effort, None);
+    assert_eq!(session.machine.state().glance().effort, None);
     assert_eq!(
         session.machine.state().shell("shell"),
         Some(&named_shell("shell", "sh"))
@@ -188,15 +188,12 @@ fn deferred_fields_merge_last_touched_value_and_apply_after_every_outcome() {
 
         let kinds = session.kinds();
         assert_eq!(
-            &kinds[kinds.len() - 3..],
-            [format!("done:{ending}"), "settings".into(), "frame".into()]
+            &kinds[kinds.len() - 2..],
+            [format!("done:{ending}"), "settings".into()]
         );
         assert_eq!(settings(&session).name.as_deref(), Some("last"));
         assert_eq!(settings(&session).effort, Some(Effort::Low));
-        assert_eq!(
-            session.machine.state().frame().unwrap().effort,
-            Some(Effort::Low)
-        );
+        assert_eq!(session.machine.state().glance().effort, Some(Effort::Low));
         assert_eq!(
             session.machine.state().shell("shell"),
             Some(&named_shell("shell", "bash"))
@@ -227,7 +224,7 @@ fn deferred_clears_are_changes_not_missing_fields() {
     session.reply(answer("done"));
     assert_eq!(settings(&session).name, None);
     assert_eq!(settings(&session).effort, None);
-    assert_eq!(session.machine.state().frame().unwrap().effort, None);
+    assert_eq!(session.machine.state().glance().effort, None);
 }
 
 #[test]
@@ -245,10 +242,8 @@ fn an_effort_is_one_the_profile_offers() {
     assert_eq!(session.log.len(), end);
 
     change(&mut session, effort(Some(Effort::High)));
-    assert_eq!(
-        session.machine.state().frame().unwrap().effort,
-        Some(Effort::High)
-    );
+    assert_eq!(settings(&session).effort, Some(Effort::High));
+    assert_eq!(session.machine.state().glance().effort, Some(Effort::High));
 }
 
 #[test]
@@ -296,7 +291,6 @@ fn invalid_idle_settings_and_frames_never_append_a_partial_transaction() {
     invalid.instructions = "x".repeat(PROMPT_LIMIT + 1);
     let mut unsupported = original;
     unsupported.wire = Wire::AnthropicMessages;
-    unsupported.effort = Some(Effort::Disabled);
 
     for (patch, error) in [
         (
@@ -323,6 +317,7 @@ fn invalid_idle_settings_and_frames_never_append_a_partial_transaction() {
         (
             SettingsChange {
                 frame: Some(unsupported),
+                effort: Some(Some(Effort::Disabled)),
                 ..named("lost")
             },
             "InvalidEffort",
@@ -379,7 +374,8 @@ fn recovery_uses_each_durable_prefix_not_unrecorded_intent() {
         },
     );
 
-    for prefix in OPENING..=OPENING + 2 {
+    assert_eq!(session.log.len(), OPENING + 1);
+    for prefix in OPENING..=OPENING + 1 {
         let state = State::replay(&session.log[..prefix]).unwrap();
         let (mut machine, first) = Machine::new(auto(), state).unwrap();
         assert!(first.is_empty(), "the grant is in every prefix");
@@ -387,8 +383,8 @@ fn recovery_uses_each_durable_prefix_not_unrecorded_intent() {
         assert!(!machine.settings_pending());
         assert_eq!(machine.state().settings().is_some(), prefix > OPENING);
         assert_eq!(
-            machine.state().frame().unwrap().effort,
-            if prefix == OPENING + 2 {
+            machine.state().glance().effort,
+            if prefix == OPENING + 1 {
                 Some(Effort::High)
             } else {
                 None
@@ -470,8 +466,8 @@ fn name_and_effort_wait_in_every_busy_stage_and_fence_after_done() {
         assert!(!session.machine.settings_pending(), "{stage}");
         let kinds = session.kinds();
         assert_eq!(
-            &kinds[kinds.len() - 3..],
-            ["done:cancelled", "settings", "frame"],
+            &kinds[kinds.len() - 2..],
+            ["done:cancelled", "settings"],
             "{stage}"
         );
         assert!(
@@ -491,7 +487,7 @@ fn effort_does_not_change_any_request_until_the_turn_ends() {
     session.reply(calls(&[("c1", "ls")]));
     session.ran("c1", Status::Exited);
     let (id, request) = session.request_body();
-    assert_eq!(request.frame.effort, None);
+    assert_eq!(request.effort, None);
     assert!(session.machine.settings_pending());
     session.feed(Input::Replied {
         request: id,
@@ -499,7 +495,7 @@ fn effort_does_not_change_any_request_until_the_turn_ends() {
     });
     session.prompt("next turn");
     let (_, request) = session.request_body();
-    assert_eq!(request.frame.effort, Some(Effort::High));
+    assert_eq!(request.effort, Some(Effort::High));
 }
 
 #[test]
@@ -1074,4 +1070,74 @@ fn what_the_person_turned_off_is_not_there_for_this_conversation_and_its_grant_i
     assert_eq!(replayed.note(), None);
     assert_eq!(replayed.glance().off, settings(&session).off);
     assert_eq!(replayed.glance().held["mcp"], ["jira", "slack"]);
+}
+
+#[test]
+fn toggling_effort_preserves_measurement_writes_no_frame_and_keeps_default_effort() {
+    use lh_core::{
+        conversation::{Message, Role},
+        model::ModelResult,
+        usage::{Speed, Usage},
+    };
+    use lh_session::machine::Exchange;
+
+    let mut cfg = auto();
+    cfg.default_effort = Some(Effort::Low);
+    let mut session = Session::new(cfg.clone());
+
+    session.prompt("hello");
+    let (id, request) = session.request_body();
+    assert_eq!(request.effort, Some(Effort::Low));
+
+    let metered = Usage {
+        prompt_tokens: 120,
+        completion_tokens: 15,
+        cached_tokens: None,
+        cache_write_tokens: None,
+        cache_write_1h_tokens: None,
+        reasoning_tokens: None,
+        cost_usd: None,
+    };
+    let mut exchange = Exchange {
+        result: Ok(ModelResult {
+            message: Message::text(Role::Assistant, "hi".into()),
+            usage: None,
+            speed: Speed::default(),
+            replaced: Vec::new(),
+        }),
+        usage: Some(metered),
+        cost_usd_estimate: Some(0.05),
+        ..answer("hi")
+    };
+    exchange.sent.body_sha256 = "0123456789abcdef".into();
+    session.feed(Input::Replied {
+        request: id,
+        exchange: Box::new(exchange),
+    });
+
+    let measured_before = session.machine.state().glance().measured;
+    let measured_ms_before = session.machine.state().glance().measured_ms;
+    let measured_len_before = session.machine.state().measured_len();
+    assert_eq!(measured_before.unwrap().prompt_tokens, 120);
+    assert!(measured_ms_before > 0);
+    assert_eq!(measured_len_before, 2);
+
+    let log_before = session.log.len();
+    change(&mut session, effort(Some(Effort::High)));
+
+    assert_eq!(session.log.len(), log_before + 1);
+    assert!(matches!(session.log.last(), Some(Record::Settings(_))));
+    assert_eq!(session.machine.state().glance().effort, Some(Effort::High));
+    assert_eq!(session.machine.state().glance().measured, measured_before);
+    assert_eq!(
+        session.machine.state().glance().measured_ms,
+        measured_ms_before
+    );
+    assert_eq!(session.machine.state().measured_len(), measured_len_before);
+
+    // Replaying preserves the chosen effort on the next request.
+    let mut resumed = Session::resumed(cfg, session.log);
+    resumed.prompt("again");
+    let (_, request) = resumed.request_body();
+    assert_eq!(request.effort, Some(Effort::High));
 }

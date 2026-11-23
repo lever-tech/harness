@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Audit v29 lh session logs: counts, turns, retries, tokens, cost, failures.
+"""Audit v30 lh session logs: counts, turns, retries, tokens, cost, failures.
 
 Every fact here is structure: a record's type, a status, a name, a number, a
 session id. Content never reaches the report, because no field that holds it is
@@ -34,9 +34,9 @@ import sys
 
 # The log format this auditor reads: `VERSION` in
 # `crates/session/src/record.rs`, which a format change bumps.
-VERSION = 29
+VERSION = 30
 
-# Every record a v29 log may hold, as `Record` names them. One of another type
+# Every record a v30 log may hold, as `Record` names them. One of another type
 # is no record this auditor knows, and is counted rather than read.
 TYPES = frozenset({
     "session",
@@ -474,7 +474,7 @@ def took(audit, record, model, profile):
     status = whole(record.get("http_status"))
     error = record.get("error")
     named = name(error) if error is not None else None
-    summary = record.get("summary") is True
+    summary = record.get("purpose") == "summary"
     if summary:
         audit.summary_attempts += 1
     if named is not None:
@@ -519,7 +519,7 @@ def folded(audit, session_id, path, cap):
             audit.unknown_records += 1
         if kind == "attempt":
             audit.attempts += 1
-            if open_turn is None:
+            if record.get("purpose") == "warm" or open_turn is None:
                 # `lh warm` writes an attempt outside any turn.
                 audit.warm_attempts += 1
             else:
@@ -659,7 +659,7 @@ def options(argv):
     """The command line."""
     parser = argparse.ArgumentParser(
         prog="audit-sessions.py",
-        description="Audit v29 lh session logs: structure, tokens, cost, failures.",
+        description="Audit v30 lh session logs: structure, tokens, cost, failures.",
     )
     parser.add_argument("state", nargs="?", metavar="STATE_DIR", default=None,
                         help="the directory that holds sessions and archive")
@@ -704,7 +704,7 @@ def usage_line(tokens, cost):
 
 def text(report):
     """The concise report, from the same facts `--json` prints."""
-    lines = ["v29 audit of lh session logs ({})".format(", ".join(report["roots"]))]
+    lines = ["v30 audit of lh session logs ({})".format(", ".join(report["roots"]))]
     sessions = report["sessions"]
     versions = ", ".join(
         "{} {}".format("v" + key if key.isdigit() else key, count)
@@ -712,7 +712,7 @@ def text(report):
     )
     # One version only says what the two counts beside it say.
     detail = "; " + versions if len(sessions["versions"]) > 1 else ""
-    lines.append("sessions: {:,} (v29 {:,}, older or unknown {:,}{})".format(
+    lines.append("sessions: {:,} (v30 {:,}, older or unknown {:,}{})".format(
         sessions["total"], sessions["current"], sessions["other"], detail))
     counts = [
         ("torn tails", sessions["torn_tails"]),

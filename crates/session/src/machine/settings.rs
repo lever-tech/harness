@@ -156,27 +156,27 @@ impl Machine {
             return Err(Error::new("InvalidSettings"));
         }
 
-        let mut frame = change.frame.clone();
+        let frame = change.frame.clone();
 
-        if let Some(effort) = change.effort {
-            if frame.is_none() {
-                frame = self.state.frame().cloned();
-            }
-
-            let frame = frame.as_mut().ok_or(Error::new("InvalidSession"))?;
-            frame.effort = effort;
+        if let Some(frame) = &frame
+            && !frame.valid()
+        {
+            return Err(Error::new("InvalidRecord"));
         }
 
-        if let Some(frame) = &frame {
-            if !frame.valid() {
-                return Err(Error::new("InvalidRecord"));
-            }
-
+        if change.effort.is_some() || frame.is_some() {
+            let effective = frame
+                .as_ref()
+                .or_else(|| self.state.frame())
+                .ok_or(Error::new("InvalidSession"))?;
             // The profile the session goes on with says what it offers.
             let config = change.config.as_ref().unwrap_or(&self.config);
-            let offered = config.efforts.as_deref().unwrap_or(frame.wire.efforts());
+            let offered = config
+                .efforts
+                .as_deref()
+                .unwrap_or(effective.wire.efforts());
 
-            if frame
+            if settings
                 .effort
                 .is_some_and(|effort| !offered.contains(&effort))
             {

@@ -6,7 +6,7 @@ use crate::{
     error::{Error, Result},
     json,
     media::Urls,
-    model::Wire,
+    model::{Effort, Wire},
     record::Frame,
     url::Url,
 };
@@ -27,6 +27,7 @@ pub struct Body {
 /// The request body `frame` makes for `messages`, with its extra fields.
 pub fn body(
     frame: &Frame,
+    effort: Option<Effort>,
     messages: &[Message],
     urls: &mut Urls,
     cache_key: &str,
@@ -50,7 +51,7 @@ pub fn body(
         endpoint: &frame.endpoint,
         model: &frame.model,
         max_tokens: frame.max_tokens,
-        effort: frame.effort,
+        effort,
         cache_key,
         cache_ttl: frame.cache_ttl.unwrap_or_default(),
         reasoning: reasoning(backend_host(&frame.endpoint).as_deref()),

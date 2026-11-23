@@ -136,7 +136,14 @@ fn perform(
         messages.insert(0, request.frame.system());
     }
     let mut urls = super::media::urls(settings, &messages)?;
-    let encoded = body(&request.frame, &messages, &mut urls, key, file::sha256)?;
+    let encoded = body(
+        &request.frame,
+        request.effort,
+        &messages,
+        &mut urls,
+        key,
+        file::sha256,
+    )?;
     evidence.sent = Sent {
         body_sha256: encoded.sha256,
         prefix: encoded.prefix,

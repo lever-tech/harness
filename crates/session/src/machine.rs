@@ -37,7 +37,7 @@ use lh_core::{
     grant::Grant,
     model::{Effort, ModelResult},
     policy::{self, Action, Approval},
-    record::{Dispatch, Failure, Frame, InputOrigin},
+    record::{Dispatch, Failure, Frame, InputOrigin, Purpose},
     status::{Ledger, Phase, Status, Timing},
     time::{Moment, Wall},
     tool::ShellCall,
@@ -81,6 +81,8 @@ pub struct Config {
     pub compact_prompt: Option<String>,
     /// The efforts the profile offers; unset, those its wire takes.
     pub efforts: Option<Vec<Effort>>,
+    /// The profile's default effort, when settings carry none.
+    pub default_effort: Option<Effort>,
 }
 
 /// What a profile says of one of its shells besides where and how it runs:
@@ -306,18 +308,10 @@ pub enum Effect {
     Fault(Error),
 }
 
-/// Whether a request answers the user, prepares a context checkpoint, or
-/// keeps the prefix a provider caches.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Purpose {
-    Reply,
-    Summary,
-    Warm,
-}
-
 pub struct Request {
     pub purpose: Purpose,
     pub frame: Frame,
+    pub effort: Option<Effort>,
     pub messages: Vec<Arc<Message>>,
     /// From 1, within one model call.
     pub attempt: u32,

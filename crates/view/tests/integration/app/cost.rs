@@ -211,7 +211,6 @@ fn a_profile_switch_clears_the_context_until_the_next_count() {
         "endpoint": "https://example.test/v1",
         "wire": "chat_completions",
         "model": "m2",
-        "effort": null,
         "max_tokens": null,
         "instructions": "be brief",
         "tools": [],
