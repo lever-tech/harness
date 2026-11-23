@@ -6,7 +6,7 @@ use crate::{
     },
     prompts::Prompts,
     schema::{self, Record},
-    settings::{Config, Profile},
+    settings::{COMPACT_RESERVE_DEFAULT, Config, Profile},
     tree::{At, Found, Tree, scalar},
 };
 use lh_core::{
@@ -262,8 +262,10 @@ fn resolved(
     let m = Record::read(tree, p.need("model")?, schema::MODEL).map_err(model_name)?;
     let provider = Record::read(tree, m.need("provider")?, schema::PROVIDER)?;
     let context_tokens: Option<Int<1, 1_000_000_000>> = m.typed("context_tokens")?;
-    let reserve: Int<1, 1_000_000_000> = p.typed("compact_reserve")?.unwrap_or(Int(32000));
-    let room = context_tokens.map(|window| Int(window.0.saturating_sub(reserve.0).max(1)));
+    let compact_reserve: Int<1, 1_000_000_000> = p
+        .typed("compact_reserve")?
+        .unwrap_or(Int(COMPACT_RESERVE_DEFAULT));
+    let room = context_tokens.map(|window| Int(window.0.saturating_sub(compact_reserve.0).max(1)));
     let model: String = tree.typed(m.need("id")?)?;
     let mut paths = Paths::default();
     let shells = shells(p, &mut paths)?;
@@ -293,6 +295,7 @@ fn resolved(
         efforts: m.typed("efforts")?,
         effort: p.typed("effort")?,
         compact_threshold: p.typed("compact_threshold")?.or(room),
+        compact_reserve,
         compaction: p.typed("compaction")?.unwrap_or_default(),
         max_running_agents: p.typed("max_running_agents")?.unwrap_or(Int(32)),
         tool_descriptions: tools(p, &mut paths)?,
@@ -337,7 +340,7 @@ fn resolved(
         });
         match field {
             Some("endpoint" | "api_key_command") => provider.locate(error),
-            Some("model" | "max_tokens" | "cache_ttl" | "reasoning_efforts" | "cost" | "media") => {
+            Some("id" | "max_tokens" | "cache_ttl" | "efforts" | "cost" | "media") => {
                 m.locate(error)
             }
             None if error.name() == "InvalidExtraBody" => m.locate(error),
