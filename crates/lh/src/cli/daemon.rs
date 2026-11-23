@@ -99,9 +99,6 @@ pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u
     let mut network = lh_host::network::Watcher::start(move |event| {
         let _ = net_inbox.send(Post::Network(event));
     });
-    if !network.state().is_online() {
-        let _ = inbox.send(Post::Network(lh_host::network::NetworkEvent::Offline));
-    }
     let scanned = scan::scan(&sessions, &inbox);
     for (id, error) in scanned.unreadable {
         writeln!(std::io::stderr(), "session {id}: {error}")?;

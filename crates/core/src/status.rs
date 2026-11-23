@@ -135,9 +135,9 @@ impl Ledger {
         true
     }
 
-    pub fn requested(&mut self, now: Moment) {
+    pub fn requested(&mut self, now: Moment, attempt: u32) {
         self.accrue(now);
-        self.status.attempt = self.status.retry.as_ref().map_or(1, |retry| retry.attempt);
+        self.status.attempt = attempt;
         if self.status.phase != Phase::Compacting && self.status.phase != Phase::Stopping {
             self.status.phase = Phase::Requested;
             self.phase_at = self.at;
@@ -180,7 +180,7 @@ mod tests {
     #[test]
     fn labels_are_bounded_attempts_reset_and_invalid_partitions_are_rejected() {
         let mut ledger = Ledger::new(1, Moment::from_millis(0), 0);
-        ledger.requested(Moment::from_millis(0));
+        ledger.requested(Moment::from_millis(0), 1);
         ledger.retrying(
             Moment::from_millis(1),
             Retry {
@@ -188,13 +188,13 @@ mod tests {
                 attempt: 2,
             },
         );
-        ledger.requested(Moment::from_millis(11));
+        ledger.requested(Moment::from_millis(11), 2);
         assert_eq!(ledger.snapshot(Moment::from_millis(11)).attempt, 2);
         ledger.transition(Moment::from_millis(12), Phase::Tool, Some(&"é".repeat(200)));
         let status = ledger.snapshot(Moment::from_millis(12));
         let label = status.call.unwrap();
         assert_eq!((label.len(), label.ends_with("é…")), (199, true));
-        ledger.requested(Moment::from_millis(13));
+        ledger.requested(Moment::from_millis(13), 1);
         assert_eq!(ledger.snapshot(Moment::from_millis(13)).attempt, 1);
         let mut timing = ledger.finish(Moment::from_millis(14), 14);
         timing.total_ms += 1;
@@ -236,7 +236,7 @@ mod tests {
     #[test]
     fn no_reasoning_parallel_tools_and_retry_countdown_need_no_extra_clock() {
         let mut ledger = Ledger::new(1, Moment::from_millis(0), 0);
-        ledger.requested(Moment::from_millis(0));
+        ledger.requested(Moment::from_millis(0), 1);
         ledger.transition(Moment::from_millis(25), Phase::Generating, None);
         ledger.transition(Moment::from_millis(30), Phase::Tool, Some("shell"));
         assert!(!ledger.transition(Moment::from_millis(40), Phase::Tool, Some("shell")));
