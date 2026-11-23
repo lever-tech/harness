@@ -33,3 +33,32 @@ pub mod sessions;
 
 pub mod client;
 mod transport;
+
+/// Drains `mailbox` until disconnected or `deliver` returns `false`,
+/// synthesizing `tick` whenever `deadline` elapses before mail arrives.
+#[cfg(feature = "server")]
+pub(crate) fn run_until_deadline<S, M>(
+    mut state: S,
+    mailbox: std::sync::mpsc::Receiver<M>,
+    mut deadline: impl FnMut(&S) -> Option<u64>,
+    mut tick: impl FnMut() -> M,
+    mut deliver: impl FnMut(&mut S, M) -> bool,
+) {
+    loop {
+        let mail = match deadline(&state) {
+            None => mailbox.recv().ok(),
+            Some(ms) => match mailbox.recv_timeout(std::time::Duration::from_millis(ms)) {
+                Ok(mail) => Some(mail),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Some(tick()),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,
+            },
+        };
+
+        let Some(mail) = mail else {
+            break;
+        };
+        if !deliver(&mut state, mail) {
+            break;
+        }
+    }
+}

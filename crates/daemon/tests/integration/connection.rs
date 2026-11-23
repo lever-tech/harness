@@ -274,6 +274,84 @@ fn a_hello_of_another_version_is_read_for_what_every_version_says() {
 }
 
 #[test]
+fn concurrent_arrivals_during_yield_follow_its_decision() {
+    let greeted =
+        |down: &Receiver<Down>| matches!(down.try_recv(), Ok(Down::Hello { version: VERSION }));
+
+    // A same-build client arriving while an upgrade Yield is in flight is not
+    // greeted on a dying daemon, and neither is one arriving after it left.
+    let mut stage = Stage::new();
+    stage.connection.take(hello("another"));
+    let (mut second, second_down) = stage.another();
+    second.take(hello(BUILD));
+    assert!(second_down.try_recv().is_err());
+
+    assert!(!stage.deliver());
+    assert!(stage.down.try_recv().is_err());
+    assert!(stage.connection.is_closed());
+    assert!(second_down.try_recv().is_err());
+    assert!(second.is_closed());
+
+    let (mut third, third_down) = stage.another();
+    third.take(hello(BUILD));
+    assert!(third_down.try_recv().is_err());
+    assert!(third.is_closed());
+
+    // When a turn is running, the daemon stays and greets both the yielding
+    // client and any concurrent arrival.
+    let mut stage = Stage::new();
+    stage.hello();
+    stage.create();
+    let (next, down) = stage.another();
+    drop(std::mem::replace(&mut stage.connection, next));
+    stage.connection.take(hello("another"));
+
+    let (mut concurrent, concurrent_down) = stage.another();
+    concurrent.take(hello(BUILD));
+    assert!(concurrent_down.try_recv().is_err());
+
+    assert!(stage.deliver());
+    assert!(greeted(&down));
+    assert!(!stage.connection.is_closed());
+    assert!(greeted(&concurrent_down));
+    assert!(!concurrent.is_closed());
+
+    // An unserved other-version hello never inflates the client count.
+    let other = format!(
+        r#"{{"type":"hello","version":{},"novel":[1],"build":"{BUILD}"}}"#,
+        VERSION + 1
+    );
+    let mut stage = Stage::new();
+    stage.connection.read(other.as_bytes());
+    assert!(greeted(&stage.down));
+    assert!(stage.connection.is_closed());
+
+    let (mut next, next_down) = stage.another();
+    next.take(hello("another"));
+    assert!(!stage.deliver());
+    assert!(next_down.try_recv().is_err());
+    assert!(next.is_closed());
+
+    // An unserved hello awaiting Yield faults on any second hello instead of
+    // re-entering greet or inflating the client count.
+    let other_new = format!(
+        r#"{{"type":"hello","version":{},"novel":[1],"build":"another"}}"#,
+        VERSION + 1
+    );
+    let mut stage = Stage::new();
+    stage.connection.read(other_new.as_bytes());
+    assert!(!stage.connection.is_closed());
+    stage.connection.read(other_new.as_bytes());
+    assert!(stage.connection.is_closed());
+
+    let mut stage = Stage::new();
+    stage.connection.read(other_new.as_bytes());
+    stage.connection.take(hello(BUILD));
+    assert!(stage.connection.is_closed());
+    assert!(!stage.deliver());
+}
+
+#[test]
 fn subscriptions_are_tagged_replaced_and_left() {
     let mut stage = Stage::new();
     stage.hello();

@@ -43,16 +43,41 @@ pub fn copy(from: &Path, to: &Path) -> Result<()> {
 }
 
 /// Copies the file `name` of `from` into `to`, as private as it was.
+///
+/// Uses copy-on-write cloning (`fclonefileat` on macOS, `FICLONE` on Linux)
+/// when the filesystem supports it, falling back to `io::copy` with `fsync`.
 fn one(from: &Directory, to: &Directory, name: &str) -> Result<()> {
     let Some(mut source) = file::missing(from.file(name, Open::Read))? else {
         return Ok(());
     };
+
+    #[cfg(target_os = "macos")]
+    if to.clone_from(&source, name).is_ok() {
+        return Ok(());
+    }
+
     let mut copy = to.file(name, Open::New)?;
 
-    io::copy(&mut source, &mut copy)?;
+    #[cfg(target_os = "linux")]
+    let cloned = try_ficlone(&source, &copy);
+    #[cfg(not(target_os = "linux"))]
+    let cloned = false;
+
+    if !cloned {
+        io::copy(&mut source, &mut copy)?;
+    }
     file::sync(&copy)?;
 
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn try_ficlone(source: &fs::File, copy: &fs::File) -> bool {
+    use std::os::fd::AsRawFd;
+
+    // SAFETY: `copy` and `source` are live owned file descriptors; `FICLONE`
+    // takes the source descriptor as a value argument and reads no pointer.
+    unsafe { libc::ioctl(copy.as_raw_fd(), libc::FICLONE, source.as_raw_fd()) == 0 }
 }
 
 #[cfg(test)]

@@ -395,6 +395,29 @@ impl Directory {
         };
         remove().map_err(|error| self.named(name, error))
     }
+    /// Clones the already-verified regular file `source` into this directory
+    /// under `name` using APFS copy-on-write, preserving mode and never
+    /// overwriting an existing entry.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn clone_from(&self, source: &File, name: &str) -> io::Result<()> {
+        let name = name_c(name).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+        // From `<sys/clonefile.h>` (`CLONE_NOFOLLOW`).
+        const CLONE_NOFOLLOW: u32 = 0x0001;
+        // SAFETY: `source` and `self.file` are live owned descriptors, and
+        // `name` is a validated NUL-terminated single path component.
+        let cloned = unsafe {
+            libc::fclonefileat(
+                source.as_raw_fd(),
+                self.file.as_raw_fd(),
+                name.as_ptr(),
+                CLONE_NOFOLLOW,
+            )
+        };
+        if cloned != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
     pub fn sync(&self) -> Result<()> {
         sync(&self.file).map_err(|error| Error::from(error).path(&self.path))
     }
