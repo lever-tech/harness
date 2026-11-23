@@ -46,9 +46,10 @@ pub(super) struct Requesting {
 
 pub(super) struct Backoff {
     pub(super) mode: RequestMode,
-    attempt: u32,
-    retries: Retries,
+    pub(super) attempt: u32,
+    pub(super) retries: Retries,
     pub(super) until: Moment,
+    pub(super) retry_after: bool,
 }
 
 impl Machine {
@@ -306,6 +307,7 @@ impl Machine {
                     attempt,
                     retries,
                     until: now.at.after(wait),
+                    retry_after: retry_after_ms.is_some_and(|ms| ms > 0),
                 });
 
                 Ok(())

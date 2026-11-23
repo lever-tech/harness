@@ -1,5 +1,5 @@
 //! Going on: a turn that did not end well is taken up with no new prompt.
-use super::{Effect, Machine, Now};
+use super::{Effect, Machine, Now, Stage, request::RequestMode};
 use crate::{
     fold::Slot,
     record::{Record, Seq},
@@ -16,8 +16,10 @@ impl Machine {
     /// reads no word it was not sent before. Calls that were killed or
     /// never ran stay as their results say: only they know what they did.
     ///
-    /// A session at work, and a context that ends with an answer the model
-    /// finished, are the sender's to hear of: nothing is written.
+    /// A session waiting in non-`Retry-After` backoff wakes and sends its next
+    /// attempt at once. Any other session at work, and a context that ends with
+    /// an answer the model finished, are the sender's to hear of: nothing is
+    /// written.
     pub(super) fn go_on(
         &mut self,
         client: String,
@@ -25,17 +27,25 @@ impl Machine {
         attended: bool,
         now: Now,
     ) -> Result<()> {
+        if matches!(
+            &self.stage,
+            Stage::Backoff(backoff)
+                if !backoff.retry_after && !matches!(backoff.mode, RequestMode::Warm)
+        ) {
+            self.attend(attended)?;
+            let Stage::Backoff(backoff) = std::mem::replace(&mut self.stage, Stage::Idle) else {
+                unreachable!()
+            };
+
+            return self.request(backoff.mode, backoff.attempt, backoff.retries, now);
+        }
+
         let error = match self.resumable() {
             _ if !self.is_idle() => Error::new("SessionBusy"),
             None => Error::new("NothingToContinue"),
 
             Some(back) => {
-                if attended && !self.grant().tree.attended {
-                    let mut grant = (**self.grant()).clone();
-
-                    grant.tree.attended = true;
-                    self.adopt(grant)?;
-                }
+                self.attend(attended)?;
 
                 if let Some(to) = back {
                     self.append(Record::Rewind { to })?;
@@ -46,6 +56,17 @@ impl Machine {
         };
 
         self.effects.push(Effect::Refused { client, key, error });
+        Ok(())
+    }
+
+    fn attend(&mut self, attended: bool) -> Result<()> {
+        if attended && !self.grant().tree.attended {
+            let mut grant = (**self.grant()).clone();
+
+            grant.tree.attended = true;
+            self.adopt(grant)?;
+        }
+
         Ok(())
     }
 
