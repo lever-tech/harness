@@ -328,9 +328,13 @@ impl App {
             self.tell("not warmed: there is no connection to lh yet".into());
             return;
         }
+        if self.view.warming.is_some() {
+            self.tell("already warming".into());
+            return;
+        }
 
         self.tag += 1;
-        self.warming = Some(self.tag);
+        self.view.warming = Some(self.tag);
         intents.push(Intent::Send(Up::Warm {
             tag: self.tag,
             session: self.view.session.clone(),
@@ -350,16 +354,15 @@ impl App {
             .then(|| self.view.outline.cursor())
             .flatten()
             .and_then(|key| match key {
-                page::Key::Queued(id) => queue.iter().find(|input| input.id == id),
+                page::Key::Queued(id) => queue.iter().any(|input| input.id == id).then_some(id),
                 _ => None,
             });
-        let Some(input) = selected.or_else(|| queue.last()) else {
+        let Some(id) = selected.or_else(|| queue.last().map(|input| input.id)) else {
             self.tell("there is no queued prompt to withdraw".into());
             return;
         };
 
-        let id = input.id;
-        self.view.withdrawing = Some(id);
+        self.view.withdrawing.insert(id);
         intents.push(Intent::Send(Up::Withdraw {
             session: self.view.session.clone(),
             inputs: vec![id],
