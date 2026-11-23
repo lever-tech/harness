@@ -2,7 +2,7 @@
 //! of a transient failure inside the budget.
 use super::{
     Delta, Effect, Exchange, Live, Machine, Now, Purpose, Request, Sent, Stage,
-    compact::{overflow, paused},
+    compact::{CompactMode, overflow, paused},
     warm::cut,
 };
 use crate::{
@@ -205,7 +205,9 @@ impl Machine {
         // spend the prompt again.
         let warm = requesting.purpose == Purpose::Warm;
         let wait = match &result {
-            Err(error) if !cancelled && !warm && retry::transient(error, status) => {
+            Err(error)
+                if !cancelled && !warm && !overflow(error) && retry::transient(error, status) =>
+            {
                 retries.next(&self.config.retry, now.at, retry_after_ms)
             }
             _ => None,
@@ -302,7 +304,7 @@ impl Machine {
                         && self.has_new_work()
                         && self.config.compact_threshold.is_some() =>
                 {
-                    self.start_compact(None, false, true, now)
+                    self.start_compact(None, CompactMode::Forced, now)
                 }
                 Purpose::Reply => self.finish(Outcome::Failed, Some(error), now),
                 Purpose::Summary => self.compact_failed(error, now),

@@ -149,41 +149,67 @@ pub fn estimate(messages: &[Message]) -> u64 {
     })
 }
 
+const MASK_STATUS_LIMIT: usize = 64;
+const MASK_BOUND_LIMIT: usize = 64;
+
+fn one_line(raw: &str, limit: usize) -> String {
+    let flat: String = raw.chars().map(text::blank).collect();
+    text::prefix(&flat, limit).trim().to_owned()
+}
+
 fn mask(message: &mut Message) {
     if message.role != Role::Tool {
         return;
     }
     let Some(result) = &message.result else {
-        return;
-    };
-    let Some(value) = &result.value else {
+        message.files.clear();
         return;
     };
 
     let status = match (result.status, result.exit_code) {
         (Status::Exited, None) => "exited".into(),
-        _ => result.headline(),
+        _ => one_line(&result.headline(), MASK_STATUS_LIMIT),
     };
+
+    let Some(value) = &result.value else {
+        if !message.files.is_empty() {
+            let content = format!("[media omitted] ({status})");
+            if message
+                .content
+                .as_ref()
+                .is_none_or(|old| old.len() > content.len())
+            {
+                message.content = Some(content);
+            }
+            message.files.clear();
+        }
+        return;
+    };
+
     let bytes = if result.output_bytes > 0 {
         result.output_bytes as u64
     } else {
         value.bytes
     };
-    let location = match &result.bound {
+    let bound = result
+        .bound
+        .as_deref()
+        .map(|name| one_line(name, MASK_BOUND_LIMIT))
+        .filter(|name| !name.is_empty());
+    let location = match bound {
         Some(name) => format!("output stored as \"{name}\"; load \"{name}\" to read"),
         None => "output stored; load \"/\" to list".into(),
     };
     let content = format!("[{location}] ({status}, {bytes} bytes)");
 
-    if !message.files.is_empty()
-        || message
-            .content
-            .as_ref()
-            .is_some_and(|old| old.len() > content.len())
+    if message
+        .content
+        .as_ref()
+        .is_some_and(|old| old.len() > content.len())
     {
         message.content = Some(content);
-        message.files.clear();
     }
+    message.files.clear();
 }
 
 fn atoms(messages: &[Message]) -> Result<Vec<Range<usize>>> {
@@ -402,5 +428,86 @@ mod tests {
         unstored.push(text(Role::User, "next"));
         let kept = policy.input(&unstored, false).unwrap();
         assert_eq!(kept[5].content, unstored[5].content);
+    }
+
+    #[test]
+    fn masking_strips_media_without_value_handles_defaults_and_bounds_summary() {
+        let png = crate::media::Media {
+            kind: crate::media::Kind::Png,
+            bytes: 4096,
+            width: 100,
+            height: 100,
+            sha256: "cd".repeat(32),
+            name: None,
+        };
+        let policy = Policy {
+            tail_tokens: 0,
+            mask_outputs: true,
+            ..Policy::default()
+        };
+
+        // 1. `view: true` shell attachment: `files` non-empty, `value: None`.
+        let mut media_only = conversation();
+        media_only[5].result.as_mut().unwrap().exit_code = Some(0);
+        media_only[5].content = Some("exit 0\nattached: image/png".into());
+        media_only[5].files.push(png.clone());
+        media_only.push(text(Role::User, "next"));
+        let masked = policy.input(&media_only, false).unwrap();
+        assert!(masked[5].files.is_empty());
+        assert_eq!(
+            masked[5].content.as_deref(),
+            Some("[media omitted] (exit 0)")
+        );
+        assert!(
+            !masked[5]
+                .content
+                .as_deref()
+                .unwrap()
+                .contains("output stored")
+        );
+
+        // 2. Unbound value with `output_bytes = 0` and `exit_code = None`.
+        let mut unbound = conversation();
+        unbound[5].result.as_mut().unwrap().value = Some(stored_ref(4321));
+        unbound.push(text(Role::User, "next"));
+        let masked = policy.input(&unbound, false).unwrap();
+        assert_eq!(
+            masked[5].content.as_deref(),
+            Some("[output stored; load \"/\" to list] (exited, 4321 bytes)")
+        );
+
+        // 3. Short content without files is never bloated.
+        let mut short = conversation();
+        short[5].result.as_mut().unwrap().value = Some(stored_ref(2));
+        short[5].content = Some("ok".into());
+        short.push(text(Role::User, "next"));
+        let masked = policy.input(&short, false).unwrap();
+        assert_eq!(masked[5].content.as_deref(), Some("ok"));
+
+        // 4. Multi-line / oversized error and bound are flattened and bounded,
+        //    and short content with files is not grown when files are cleared.
+        let mut noisy = conversation();
+        let res = noisy[5].result.as_mut().unwrap();
+        res.status = Status::Failed;
+        res.error = Some(format!("line1\nline2\n{}", "x".repeat(500)));
+        res.value = Some(stored_ref(9000));
+        res.bound = Some(format!("bad\nname\t{}", "y".repeat(200)));
+        noisy.push(text(Role::User, "next"));
+        let masked = policy.input(&noisy, false).unwrap();
+        let line = masked[5].content.as_deref().unwrap();
+        assert!(!line.contains('\n') && !line.contains('\t'));
+        assert!(line.len() < 260, "len={}", line.len());
+
+        let mut short_with_file = conversation();
+        let res = short_with_file[5].result.as_mut().unwrap();
+        res.status = Status::Failed;
+        res.error = Some("x".repeat(500));
+        res.value = Some(stored_ref(9000));
+        short_with_file[5].content = Some("ok".into());
+        short_with_file[5].files.push(png);
+        short_with_file.push(text(Role::User, "next"));
+        let masked = policy.input(&short_with_file, false).unwrap();
+        assert!(masked[5].files.is_empty());
+        assert_eq!(masked[5].content.as_deref(), Some("ok"));
     }
 }
