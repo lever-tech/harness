@@ -194,14 +194,29 @@ impl Machine {
 
     /// Makes `frame` the one in force, as a line of the log, unless it is.
     /// The owner read the profile again: the session goes on with the
-    /// model, the prompts and the tools the profile names now.
-    pub fn reframe(&mut self, frame: Frame) -> Result<()> {
-        if self.state.frame() == Some(&frame) {
+    /// model, the prompts and the tools the profile names now, and falls back
+    /// to `fallback_effort` if the saved effort is no longer offered.
+    pub fn reframe(&mut self, frame: Frame, fallback_effort: Option<Effort>) -> Result<()> {
+        let offered = self
+            .config
+            .efforts
+            .as_deref()
+            .unwrap_or(frame.wire.efforts());
+        let effort = self
+            .state
+            .settings()
+            .and_then(|settings| settings.effort)
+            .is_some_and(|effort| !offered.contains(&effort))
+            .then_some(fallback_effort);
+        let frame = (self.state.frame() != Some(&frame)).then_some(frame);
+
+        if frame.is_none() && effort.is_none() {
             return Ok(());
         }
 
         self.write_settings(SettingsChange {
-            frame: Some(frame),
+            effort,
+            frame,
             ..SettingsChange::default()
         })
     }

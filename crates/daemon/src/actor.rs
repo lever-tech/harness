@@ -470,6 +470,14 @@ pub struct Actor<W> {
     previous_cwd: BTreeMap<String, PathBuf>,
 }
 
+/// Reloaded profile fields applied when resuming a saved session.
+pub struct ResumedProfile {
+    pub frame: Frame,
+    pub shells: Vec<Shell>,
+    pub agent_descriptions: BTreeMap<String, String>,
+    pub default_effort: Option<Effort>,
+}
+
 impl<W: Workers> Actor<W> {
     /// A new session in `dir`: `opening` is its `session` record and
     /// whatever else it begins with.
@@ -533,17 +541,17 @@ impl<W: Workers> Actor<W> {
         log: Log,
         state: State,
         config: Config,
-        profile: Option<(Frame, Vec<Shell>, BTreeMap<String, String>)>,
+        profile: Option<ResumedProfile>,
         workers: W,
         now: Now,
     ) -> Result<(Self, Receiver<Mail>)> {
         let (mut machine, first) = Machine::new(config, state)?;
 
         // What the profile asks for now, when the owner read it again.
-        if let Some((frame, shells, agent_descriptions)) = profile {
-            machine.reframe(frame)?;
-            machine.reshell(shells)?;
-            machine.redescribe(agent_descriptions)?;
+        if let Some(profile) = profile {
+            machine.reframe(profile.frame, profile.default_effort)?;
+            machine.reshell(profile.shells)?;
+            machine.redescribe(profile.agent_descriptions)?;
         }
 
         let (mut actor, mailbox) = Self::around(machine, log, workers);

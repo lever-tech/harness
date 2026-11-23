@@ -534,6 +534,10 @@ impl Coordinator {
         }
         let explicit = profile.is_some();
         let profile = profile.unwrap_or_else(|| self.current_mirror().glance.profile.clone());
+        if profile.is_empty() {
+            self.notice = Some("not read: no session is open".into());
+            return;
+        }
         if self.loadable_profile.as_deref() != Some(profile.as_str()) {
             self.loadable.clear();
             self.loadable_dirty = true;

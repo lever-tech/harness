@@ -45,10 +45,30 @@ pub(super) enum FsJob {
     },
 }
 
+struct InFlight(Arc<AtomicUsize>);
+
+impl InFlight {
+    fn acquire(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(counter))
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct QueuedJob {
+    job: FsJob,
+    _in_flight: InFlight,
+}
+
 pub(super) struct FsWorker {
     cancel: Arc<Flag>,
     in_flight: Arc<AtomicUsize>,
-    sender: Option<SyncSender<FsJob>>,
+    sender: Option<SyncSender<QueuedJob>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -100,30 +120,32 @@ impl FsWorker {
                 return;
             }
 
-            self.in_flight.fetch_add(1, Ordering::AcqRel);
+            let queued = QueuedJob {
+                job,
+                _in_flight: InFlight::acquire(&self.in_flight),
+            };
             let sender = self.sender.as_ref().expect("worker started");
-            match sender.try_send(job) {
+            match sender.try_send(queued) {
                 Ok(()) => return,
                 Err(TrySendError::Full(returned)) => {
-                    self.in_flight.fetch_sub(1, Ordering::AcqRel);
-                    fail_job(returned, Self::busy_error());
+                    fail_job(returned.job, Self::busy_error());
                     return;
                 }
                 Err(TrySendError::Disconnected(returned)) => {
-                    self.in_flight.fetch_sub(1, Ordering::AcqRel);
+                    job = returned.job;
+                    drop(returned._in_flight);
                     self.sender = None;
                     if let Some(thread) = self.thread.take() {
                         let _ = thread.join();
                     }
                     if self.cancel.load(Ordering::Acquire) {
-                        fail_job(returned, Error::new("Cancelled"));
+                        fail_job(job, Error::new("Cancelled"));
                         return;
                     }
                     if attempt == 1 {
-                        fail_job(returned, Error::new("FsWorkerStopped"));
+                        fail_job(job, Error::new("FsWorkerStopped"));
                         return;
                     }
-                    job = returned;
                 }
             }
         }
@@ -136,10 +158,9 @@ impl FsWorker {
 
         let (sender, receiver) = sync_channel(QUEUE);
         let cancel = Arc::clone(&self.cancel);
-        let in_flight = Arc::clone(&self.in_flight);
         let handle = thread::Builder::new()
             .name("registry-fs".into())
-            .spawn(move || run(receiver, cancel, in_flight))?;
+            .spawn(move || run(receiver, cancel))?;
 
         self.sender = Some(sender);
         self.thread = Some(handle);
@@ -157,22 +178,14 @@ impl Drop for FsWorker {
     }
 }
 
-struct InFlight<'a>(&'a AtomicUsize);
-
-impl Drop for InFlight<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
-fn run(receiver: Receiver<FsJob>, cancel: Arc<Flag>, in_flight: Arc<AtomicUsize>) {
-    while let Ok(job) = receiver.recv() {
-        let _guard = InFlight(&in_flight);
+fn run(receiver: Receiver<QueuedJob>, cancel: Arc<Flag>) {
+    while let Ok(queued) = receiver.recv() {
+        let _guard = queued._in_flight;
         if cancel.load(Ordering::Acquire) {
-            fail_job(job, Error::new("Cancelled"));
+            fail_job(queued.job, Error::new("Cancelled"));
             continue;
         }
-        run_job(job, &cancel);
+        run_job(queued.job, &cancel);
     }
 }
 
@@ -316,6 +329,61 @@ mod tests {
         assert!(panic_rx.recv().is_err());
 
         // Subsequent job respawns the worker cleanly instead of reporting FsBusy.
+        let (ok_tx, ok_rx) = channel();
+        worker.submit(FsJob::Hook {
+            run: Box::new(|_| {}),
+            reply: ok_tx.into(),
+        });
+        assert!(ok_rx.recv().unwrap().is_ok());
+    }
+
+    #[test]
+    fn panic_with_queued_jobs_releases_all_in_flight_slots() {
+        let mut worker = FsWorker::new();
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+
+        let (panic_tx, panic_rx) = channel();
+        let entered_job = Arc::clone(&entered);
+        let release_job = Arc::clone(&release);
+        worker.submit(FsJob::Hook {
+            run: Box::new(move |_| {
+                entered_job.wait();
+                release_job.wait();
+                panic!("boom with queued jobs");
+            }),
+            reply: panic_tx.into(),
+        });
+        entered.wait();
+
+        // Queue several additional jobs behind the panicking job.
+        let mut queued = Vec::new();
+        for _ in 0..8 {
+            let (tx, rx) = channel();
+            worker.submit(FsJob::Hook {
+                run: Box::new(|_| {}),
+                reply: tx.into(),
+            });
+            queued.push(rx);
+        }
+        assert_eq!(worker.in_flight.load(Ordering::Acquire), 9);
+
+        // Release the active job so it panics and unwinds the worker thread,
+        // dropping the receiver and all queued jobs.
+        release.wait();
+        assert!(panic_rx.recv().is_err());
+        for rx in queued {
+            assert!(rx.recv().is_err());
+        }
+
+        // All 9 slots (active + 8 queued) must be released before respawn.
+        if let Some(thread) = worker.thread.take() {
+            let _ = thread.join();
+        }
+        worker.sender = None;
+        assert_eq!(worker.in_flight.load(Ordering::Acquire), 0);
+
+        // Worker respawns cleanly with full capacity.
         let (ok_tx, ok_rx) = channel();
         worker.submit(FsJob::Hook {
             run: Box::new(|_| {}),

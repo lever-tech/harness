@@ -58,7 +58,7 @@ pub(super) fn fork(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u
         .ok_or_else(|| Error::new("DaemonProtocol"))?;
 
     if let Err(error) = wanted.settle(&mut connection, &made, false, &mut |_| Ok(())) {
-        let _ = change_on(&mut connection, Change::Delete, &made);
+        let _ = apply_on(&mut connection, Change::Delete, &made);
         return Err(error);
     }
 
@@ -133,7 +133,14 @@ fn change(invocation: &Invocation<'_>, how: Change, text: &str) -> Result<Option
 /// reads its answer: the session a `fork` made, when one was.
 fn change_on(connection: &mut Connection, how: Change, text: &str) -> Result<Option<String>> {
     let session = named(connection, how, text)?;
-    let up = how.up(session);
+
+    apply_on(connection, how, &session)
+}
+
+/// Asks the owner on `connection` to `change` the exact `session` id without
+/// re-resolving it through the session list.
+fn apply_on(connection: &mut Connection, how: Change, session: &str) -> Result<Option<String>> {
+    let up = how.up(session.to_owned());
 
     resolve::ask(
         connection,
