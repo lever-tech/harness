@@ -1,7 +1,7 @@
 //! Opening records and machine policy from the same resolved config as `lh run`.
 use lh_core::{
     argv::Shell,
-    grant::{Edge, Grant, Layer, Tree},
+    grant::{Grant, Layer, Tree},
     record::{Frame, Settings},
 };
 use lh_host::{clock::Clock, config::Config};
@@ -36,6 +36,7 @@ pub fn configured(
             effort: config.effort(),
             shells: None,
             off: BTreeMap::new(),
+            agent_descriptions: config.profile.agent_descriptions.clone(),
         }),
     ];
 
@@ -114,12 +115,7 @@ pub(crate) fn layer(config: &Config) -> Layer {
             .filter(|(_, mount)| !mount.private)
             .map(|(name, _)| name.clone())
             .collect(),
-        agents: config
-            .profile
-            .agents
-            .iter()
-            .map(|name| (name.clone(), Edge::Carved))
-            .collect(),
+        agents: config.profile.agents.iter().cloned().collect(),
     }
 }
 

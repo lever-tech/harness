@@ -88,7 +88,7 @@ pub fn grant(auto: bool) -> lh_core::grant::Grant {
         },
         lh_core::grant::Layer {
             profile: "default".into(),
-            agents: [("reviewer".into(), lh_core::grant::Edge::Carved)].into(),
+            agents: ["reviewer".into()].into(),
             ..Default::default()
         },
     )
@@ -256,6 +256,7 @@ impl Host for Threads {
                     effort: None,
                     shells: None,
                     off: std::collections::BTreeMap::new(),
+                    agent_descriptions: std::collections::BTreeMap::new(),
                 }));
 
                 let mut config = config();

@@ -61,7 +61,8 @@ impl State {
 
         for name in names {
             let now = match name {
-                "mcp" | "agent" => self.has(name).map(listed),
+                "mcp" => self.has(name).map(listed),
+                "agent" => self.has(name).map(|names| self.agents_listed(names)),
                 shell => self.shell(shell).map(shown),
             };
 
@@ -69,6 +70,22 @@ impl State {
         }
 
         facts
+    }
+
+    fn agents_listed(&self, names: Vec<&str>) -> String {
+        if names.is_empty() {
+            return "none".into();
+        }
+        let descriptions = self
+            .settings
+            .as_ref()
+            .map(|settings| &settings.agent_descriptions);
+        let item = |name: &str| match descriptions.and_then(|map| map.get(name)) {
+            Some(desc) => format!("{name} ({desc})"),
+            None => name.to_owned(),
+        };
+
+        names.into_iter().map(item).collect::<Vec<_>>().join(", ")
     }
 
     /// What a context of `sources` says of each tool: what the last note

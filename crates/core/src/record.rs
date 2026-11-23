@@ -20,6 +20,10 @@ use std::collections::{BTreeMap, BTreeSet};
 const DETAIL_LIMIT: usize = 4096;
 /// The most bytes of a policy record's `why`.
 pub const WHY_LIMIT: usize = 8192;
+/// Most agent profile descriptions a settings record holds.
+pub const AGENT_DESCRIPTIONS_LIMIT: usize = 256;
+/// Most total bytes of agent profile descriptions (names and values).
+pub const AGENT_DESCRIPTIONS_BYTES_LIMIT: usize = 64 * 1024;
 
 /// Parent dispatch identity. The session tree identifies the parent; the
 /// durable policy-batch boundary disambiguates call IDs reused after an edit.
@@ -122,6 +126,9 @@ pub struct Settings {
     /// is every other session.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub off: BTreeMap<String, BTreeSet<String>>,
+    /// One-line descriptions of agent profiles this session may start, by name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agent_descriptions: BTreeMap<String, String>,
 }
 
 /// One thing a conversation has of a tool, turned `on` or off: the MCP
@@ -143,10 +150,22 @@ impl Settings {
             matches!(tool.as_str(), "mcp" | "agent") && named && !names.is_empty()
         };
 
+        let described = |(name, desc): (&String, &String)| {
+            text::valid_label(name) && text::valid_description(desc)
+        };
+        let description_bytes: usize = self
+            .agent_descriptions
+            .iter()
+            .map(|(name, desc)| name.len() + desc.len())
+            .sum();
+
         applies
             && self.name.as_deref().is_none_or(text::valid_label)
             && text::valid_label(&self.profile)
             && self.off.iter().all(switched)
+            && self.agent_descriptions.len() <= AGENT_DESCRIPTIONS_LIMIT
+            && description_bytes <= AGENT_DESCRIPTIONS_BYTES_LIMIT
+            && self.agent_descriptions.iter().all(described)
     }
 
     /// Whether the person turned `name` of `tool` off.
@@ -469,5 +488,44 @@ mod tests {
 
         let legacy_result = json!({"status": "exited", "artifact": "old"});
         assert!(serde_json::from_value::<crate::conversation::ToolResult>(legacy_result).is_err());
+    }
+
+    #[test]
+    fn settings_agent_descriptions_respect_count_byte_and_text_bounds() {
+        let base = || Settings {
+            name: None,
+            profile: "lead".into(),
+            effort: None,
+            shells: None,
+            off: BTreeMap::new(),
+            agent_descriptions: BTreeMap::new(),
+        };
+
+        let mut at_count = base();
+        for i in 0..AGENT_DESCRIPTIONS_LIMIT {
+            at_count
+                .agent_descriptions
+                .insert(format!("p{i}"), "ok".into());
+        }
+        assert!(at_count.valid());
+        at_count
+            .agent_descriptions
+            .insert("overflow".into(), "ok".into());
+        assert!(!at_count.valid());
+
+        let mut over_bytes = base();
+        let chunk = "x".repeat(text::DESCRIPTION_LIMIT);
+        for i in 0..65 {
+            over_bytes
+                .agent_descriptions
+                .insert(format!("p{i:02}"), chunk.clone());
+        }
+        assert!(!over_bytes.valid());
+
+        let mut bad_sep = base();
+        bad_sep
+            .agent_descriptions
+            .insert("fast".into(), "a\u{2028}b".into());
+        assert!(!bad_sep.valid());
     }
 }
