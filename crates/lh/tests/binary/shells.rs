@@ -134,8 +134,8 @@ fn a_named_shell_asked_for_runs_where_its_value_says() {
 }
 
 #[test]
-fn a_shell_asked_for_is_refused_when_the_session_is_not_new() {
-    let provider = Peer::start(vec![response(&chat(None))]);
+fn a_shell_asked_for_updates_an_existing_session() {
+    let provider = Peer::start(vec![response(&chat(None)), response(&chat(None))]);
     let root = tempdir();
     let elsewhere = directory(root.path(), "elsewhere");
     write(
@@ -146,7 +146,7 @@ fn a_shell_asked_for_is_refused_when_the_session_is_not_new() {
         })),
     );
 
-    // The session first, without a shell of its own.
+    // The session first, without a shell override.
     let mut command = crate::lh(root.path());
     command.args([
         "run",
@@ -159,7 +159,7 @@ fn a_shell_asked_for_is_refused_when_the_session_is_not_new() {
     ]);
     lh_testkit::succeeded(&crate::command::output(&mut command));
 
-    // Where its shells run was settled when it began.
+    // Passing --shell on the existing session settles it via Up::Set before the prompt.
     let mut again = crate::lh(root.path());
     again.args([
         "run",
@@ -168,15 +168,22 @@ fn a_shell_asked_for_is_refused_when_the_session_is_not_new() {
         "--session",
         "new",
         "--prompt",
-        "go",
+        "again",
         "--shell",
     ]);
     again.arg(&elsewhere);
-    let refused = crate::command::output(&mut again);
-    assert_eq!(refused.status.code(), Some(2));
-    let stderr = String::from_utf8_lossy(&refused.stderr);
-    assert!(stderr.contains("--shell needs --session new"), "{stderr}");
-    provider.finish();
+    lh_testkit::succeeded(&crate::command::output(&mut again));
+
+    let requests = provider.finish();
+    let launcher = through(&elsewhere);
+    let messages = said(&requests[1]);
+    assert!(messages.contains(&"go".to_owned()), "{messages:?}");
+    assert!(
+        messages
+            .iter()
+            .any(|m| { m.contains("the tool `shell` changed:") && m.contains(&launcher) }),
+        "{messages:?}"
+    );
 }
 
 #[test]
@@ -296,4 +303,79 @@ fn a_shell_that_reads_its_command_on_stdin_runs_it() {
     // `/bin/sh` with no argument of its own runs what its stdin holds.
     let requests = provider.finish();
     assert_eq!(tool_said(&requests[1]), "exit 0\n\nfrom stdin");
+}
+
+#[test]
+fn unnamed_shell_on_existing_session_updates_profiles_first_shell_and_rejects_multiple() {
+    let provider = Peer::start(vec![response(&chat(None)), response(&chat(None))]);
+    let root = tempdir();
+    let elsewhere = directory(root.path(), "elsewhere");
+    write(
+        &root.path().join("config.json"),
+        config(json!({
+            "endpoint": provider.url, "wire": "chat_completions", "model": "m",
+            "shells": {"one": sh(), "two": sh()},
+        })),
+    );
+
+    let mut command = crate::lh(root.path());
+    command.args([
+        "run",
+        "--config",
+        "config.json",
+        "--session",
+        "new",
+        "--prompt",
+        "go",
+    ]);
+    lh_testkit::succeeded(&crate::command::output(&mut command));
+
+    // More than one --shell on an existing session is refused with exit 2.
+    let mut multi = crate::lh(root.path());
+    multi.args([
+        "run",
+        "--config",
+        "config.json",
+        "--session",
+        "new",
+        "--prompt",
+        "no",
+        "--shell",
+    ]);
+    multi.arg(format!("one={}", elsewhere.display()));
+    multi.arg("--shell");
+    multi.arg(format!("two={}", elsewhere.display()));
+    let refused = crate::command::output(&mut multi);
+    assert_eq!(refused.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("at most one --shell"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+
+    // Unnamed --shell VALUE updates the profile's first shell (`one`), not hardcoded `shell`.
+    let mut again = crate::lh(root.path());
+    again.args([
+        "run",
+        "--config",
+        "config.json",
+        "--session",
+        "new",
+        "--prompt",
+        "again",
+        "--shell",
+    ]);
+    again.arg(&elsewhere);
+    lh_testkit::succeeded(&crate::command::output(&mut again));
+
+    let requests = provider.finish();
+    let messages = said(&requests[1]);
+    assert!(messages.contains(&"go".to_owned()), "{messages:?}");
+    let launcher = through(&elsewhere);
+    assert!(
+        messages
+            .iter()
+            .any(|m| { m.contains("the tool `one` changed:") && m.contains(&launcher) }),
+        "{messages:?}"
+    );
 }

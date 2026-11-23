@@ -35,6 +35,7 @@ use std::{
 };
 
 pub const NAME: &str = "daemon.sock";
+pub const LOG: &str = "daemon.log";
 /// JSON bytes, not counting the newline. Four maximum log lines plus an
 /// envelope fit without encoding records as strings and escaping them twice.
 pub const LINE_LIMIT: usize = crate::transport::LINE_LIMIT;
