@@ -12,6 +12,7 @@ use lh_core::{
     argv::{Argv, Shell},
     conversation::{Message, Role},
     error::{Error, Fact, Result},
+    model::Effort,
     record::Frame,
     status::{Phase, Status},
     text,
@@ -44,6 +45,7 @@ use std::{
 pub struct Remade {
     pub frame: Frame,
     pub config: Config,
+    pub effort: Option<Effort>,
     pub shells: Vec<Shell>,
     pub agent_descriptions: BTreeMap<String, String>,
 }
@@ -806,18 +808,21 @@ impl<W: Workers> Actor<W> {
         };
 
         let state = self.machine.state();
-        let effort = state
-            .settings()
-            .and_then(|settings| settings.effort)
-            .is_some_and(|effort| Some(effort) != remade.frame.effort)
-            .then_some(remade.frame.effort);
+        let current_effort = state.settings().and_then(|settings| settings.effort);
+        let effort = (current_effort != remade.effort).then_some(remade.effort);
         let shells = (state.shells() != remade.shells).then_some(remade.shells);
+        let current_descriptions = state
+            .settings()
+            .map(|settings| &settings.agent_descriptions);
+        let agent_descriptions = (current_descriptions != Some(&remade.agent_descriptions))
+            .then_some(remade.agent_descriptions);
         let change = SettingsChange {
             profile: Some(remade.config.grant.own().profile.clone()),
             effort,
             frame: Some(remade.frame),
             config: Some(remade.config),
             shells,
+            agent_descriptions,
             ..SettingsChange::default()
         };
 
@@ -997,7 +1002,7 @@ impl<W: Workers> Actor<W> {
             change.profile = Some(remade.config.grant.own().profile.clone());
             // An effort asked for with the profile is the one, not the
             // profile's.
-            change.effort.get_or_insert(remade.config.default_effort);
+            change.effort.get_or_insert(remade.effort);
             change.frame = Some(remade.frame);
             change.config = Some(remade.config);
             change.shells = Some(remade.shells);
@@ -1214,7 +1219,6 @@ mod tests {
                 "endpoint": "https://example.test/v1",
                 "wire": "chat_completions",
                 "model": "m",
-                "effort": null,
                 "max_tokens": null,
                 "instructions": "be brief",
                 "tools": [{"name": "shell", "parameters": {"properties": {}}}],

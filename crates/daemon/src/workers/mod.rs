@@ -195,6 +195,7 @@ impl Host {
         Ok(Remade {
             frame,
             config: machine,
+            effort: config.effort(),
             shells,
             agent_descriptions: config.profile.agent_descriptions.clone(),
         })
@@ -418,24 +419,44 @@ impl Workers for Host {
             config.profile.id = model.clone();
         }
 
-        // Preserve `--effort` and `/effort` overrides across repeated edits as
-        // long as the updated profile still offers that effort.
-        if let Some(effort) = state.settings().and_then(|settings| settings.effort)
-            && (old.config.effort.is_some() || old.config.profile.effort != Some(effort))
-        {
-            let _ = config.set_effort(effort);
-        }
+        // Preserve `--effort`, `/effort <level>`, and `/effort off` overrides
+        // across repeated edits as long as the updated profile still offers
+        // that effort.
+        let current_effort = state.settings().and_then(|settings| settings.effort);
+        let effort_overridden =
+            old.config.effort.is_some() || current_effort != old.config.profile.effort;
+        let desired_effort = if effort_overridden {
+            match current_effort {
+                Some(effort) if config.set_effort(effort).is_ok() => Some(effort),
+                None => None,
+                Some(_) => config.profile.effort,
+            }
+        } else {
+            config.profile.effort
+        };
 
-        let remade = self.resolve(&config, state)?;
+        let mut remade = self.resolve(&config, state)?;
+        remade.effort = desired_effort;
 
         let same_frame = state.frame() == Some(&remade.frame);
         let same_grant = state.grant().map(Arc::as_ref) == Some(&remade.config.grant);
         let same_shells = state.shells() == remade.shells;
+        let same_effort = current_effort == remade.effort;
+        let same_agent_descriptions = state
+            .settings()
+            .map(|settings| &settings.agent_descriptions)
+            == Some(&remade.agent_descriptions);
         let same_profile = old.config.name == config.name
             && old.config.profile == config.profile
             && old.config.prompts == config.prompts;
 
-        if same_frame && same_grant && same_shells && same_profile {
+        if same_frame
+            && same_grant
+            && same_shells
+            && same_effort
+            && same_agent_descriptions
+            && same_profile
+        {
             self.files = config.loaded_files().clone();
             return Ok(None);
         }
