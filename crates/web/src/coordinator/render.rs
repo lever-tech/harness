@@ -191,10 +191,8 @@ impl Coordinator {
             return None;
         }
         let lifetime = glance.cache_ttl?.millis();
-        let held = match self.wall_ms {
-            Some(now) => lifetime.saturating_sub(now.saturating_sub(glance.measured_ms)),
-            None => lifetime,
-        };
+        let now = self.wall_ms?;
+        let held = lifetime.saturating_sub(now.saturating_sub(glance.measured_ms));
         if held > 0 {
             return Some(format!("warm {}m", held.div_ceil(60_000)));
         }
@@ -357,10 +355,19 @@ impl Coordinator {
             }
             // Heavy non-block section exceeded ANSWER_MOST; fall back cleanly.
             answer.state.question = None;
-            answer.state.sessions = Some(Vec::new());
-            answer.state.profiles = Some(Vec::new());
-            answer.state.loadable = None;
-            answer.state.recall = None;
+            if answer.state.sessions.is_some() {
+                answer.state.sessions = Some(Vec::new());
+                answer.state.known = Some(Vec::new());
+            }
+            if answer.state.profiles.is_some() {
+                answer.state.profiles = Some(Vec::new());
+            }
+            if answer.state.loadable.is_some() {
+                answer.state.loadable = Some(Vec::new());
+            }
+            if answer.state.recall.is_some() {
+                answer.state.recall = Some(Vec::new());
+            }
             answer.state.notice = Some("session details exceed this page's size limit".into());
             self.clear_dirty();
             return serde_json::to_vec(&answer).unwrap_or_default();
@@ -428,10 +435,19 @@ impl Coordinator {
                 // not a cut approval or a partial roster passed off as whole.
                 answer.state.blocks = Some(Vec::new());
                 answer.state.question = None;
-                answer.state.sessions = Some(Vec::new());
-                answer.state.profiles = Some(Vec::new());
-                answer.state.loadable = None;
-                answer.state.recall = None;
+                if answer.state.sessions.is_some() {
+                    answer.state.sessions = Some(Vec::new());
+                    answer.state.known = Some(Vec::new());
+                }
+                if answer.state.profiles.is_some() {
+                    answer.state.profiles = Some(Vec::new());
+                }
+                if answer.state.loadable.is_some() {
+                    answer.state.loadable = Some(Vec::new());
+                }
+                if answer.state.recall.is_some() {
+                    answer.state.recall = Some(Vec::new());
+                }
                 if let Some(hot) = self.current_mut() {
                     hot.projection_cut = true;
                 }
@@ -457,7 +473,11 @@ fn palette_commands() -> Vec<CommandOut> {
     COMMANDS
         .iter()
         .filter(|cmd| {
-            !cmd.name.is_empty() && !matches!(cmd.action, ViewAction::Edit | ViewAction::Quit)
+            !cmd.name.is_empty()
+                && !matches!(
+                    cmd.action,
+                    ViewAction::Edit | ViewAction::Quit | ViewAction::Shell | ViewAction::Switch(_)
+                )
         })
         .map(|cmd| CommandOut {
             name: cmd.name,

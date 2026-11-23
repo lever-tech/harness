@@ -14,7 +14,7 @@ use lh_session::{
     record::{Record, Seq},
 };
 use lh_view::{page, roster::label, withdrawn_own};
-use std::{collections::BTreeSet, sync::Arc};
+use std::sync::Arc;
 
 impl Coordinator {
     /// Takes one line of the owner's.
@@ -94,31 +94,44 @@ impl Coordinator {
             return Vec::new();
         }
 
-        // Recover queued prompts of this client withdrawn by the owner or
-        // another client before `apply_event` removes them from `glance.queue`.
+        // Recover queued prompts of this client (or explicitly withdrawn by
+        // this page) before `apply_event` removes them from `glance.queue`.
         let mut withdrawn = None;
         let mut withdrawn_notice = None;
+        let mut settled_withdrawing: Vec<u64> = Vec::new();
         if let Event::Record { seq, record } = &event
             && *seq == hot.tracked.mirror().history().next()
-            && let Record::Withdrawn { inputs } = &**record
-            && let Some(client) = client
-            && let Some(text) = withdrawn_own(
-                &hot.tracked.mirror().glance.queue,
-                inputs,
-                client,
-                &BTreeSet::new(),
-            )
         {
-            let manual = hot.tracked.mirror().status.is_some();
-            withdrawn = Some(Withdrawn {
-                session: session.clone(),
-                text,
-            });
-            withdrawn_notice = Some(if manual {
-                "withdrawn: back in the draft"
-            } else {
-                "not sent, the turn did not end well: back in the draft"
-            });
+            match &**record {
+                Record::Withdrawn { inputs } => {
+                    settled_withdrawing.extend(inputs.iter().copied());
+                    if let Some(client) = client
+                        && let Some(text) = withdrawn_own(
+                            &hot.tracked.mirror().glance.queue,
+                            inputs,
+                            client,
+                            &hot.withdrawing,
+                        )
+                    {
+                        let manual = hot.tracked.mirror().status.is_some();
+                        withdrawn = Some(Withdrawn {
+                            session: session.clone(),
+                            text,
+                        });
+                        withdrawn_notice = Some(if manual {
+                            "withdrawn: back in the draft"
+                        } else {
+                            "not sent, the turn did not end well: back in the draft"
+                        });
+                    }
+                }
+                Record::Message {
+                    input: Some(taken), ..
+                } => {
+                    settled_withdrawing.push(*taken);
+                }
+                _ => {}
+            }
         }
 
         let recorded = if is_selected {
@@ -129,11 +142,22 @@ impl Coordinator {
 
         let outcome = hot.tracked.apply_event(event, client, 0, Some(wire_bytes));
         match outcome {
-            EventOutcome::Ignored | EventOutcome::Gap => return Vec::new(),
+            EventOutcome::Ignored => return Vec::new(),
+            EventOutcome::Gap => {
+                hot.withdrawing.clear();
+                if is_selected {
+                    self.blocks_dirty = true;
+                }
+                return Vec::new();
+            }
             EventOutcome::Applied { joined } => {
+                for id in settled_withdrawing {
+                    hot.withdrawing.remove(&id);
+                }
                 if joined == Some(false) {
                     hot.visible_end = None;
                     hot.visible_end_id = None;
+                    hot.withdrawing.clear();
                 }
                 if joined.is_some() {
                     hot.further = false;
@@ -239,7 +263,8 @@ impl Coordinator {
                 }
 
                 let profile = &hot.tracked.mirror().glance.profile;
-                if !profile.is_empty()
+                if !self.loadable_explicit
+                    && !profile.is_empty()
                     && self.loadable_profile.as_deref() != Some(profile.as_str())
                     && self.loadable_tag.is_none()
                 {

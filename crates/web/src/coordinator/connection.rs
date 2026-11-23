@@ -37,8 +37,10 @@ impl Coordinator {
         self.watched = false;
         self.snapshot = true;
         self.stopping = false;
+        self.profiles_tag = None;
         self.loadable_tag = None;
         self.loadable_profile = None;
+        self.loadable_explicit = false;
         self.loadable.clear();
         self.recall_tag = None;
         self.warming_tag = None;
@@ -56,6 +58,7 @@ impl Coordinator {
             hot.further = false;
             hot.visible_end = None;
             hot.visible_end_id = None;
+            hot.withdrawing.clear();
         }
 
         if fresh {
@@ -69,6 +72,8 @@ impl Coordinator {
             self.selected = None;
             self.previous_selected = None;
             self.creating = None;
+            self.recall.clear();
+            self.recall_dirty = true;
         }
 
         self.settle();
@@ -87,8 +92,10 @@ impl Coordinator {
         self.hello = Hello::Unknown;
         self.watched = false;
         self.snapshot = true;
+        self.profiles_tag = None;
         self.loadable_tag = None;
         self.loadable_profile = None;
+        self.loadable_explicit = false;
         self.recall_tag = None;
         self.warming_tag = None;
         self.blocks_dirty = true;
@@ -100,6 +107,7 @@ impl Coordinator {
         for hot in self.mirrors.values_mut() {
             hot.tracked.lose();
             hot.further = false;
+            hot.withdrawing.clear();
         }
         if let Some((_, pending)) = self.stranded.as_mut() {
             pending.uncertain = true;
