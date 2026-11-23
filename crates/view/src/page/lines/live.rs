@@ -251,7 +251,10 @@ fn given(load: &Load) -> String {
 }
 
 fn animates(phase: Phase) -> bool {
-    !matches!(phase, Phase::Approval | Phase::Retrying | Phase::Queued)
+    !matches!(
+        phase,
+        Phase::Approval | Phase::Retrying | Phase::Offline | Phase::Queued
+    )
 }
 
 fn retry_time(status: &Status, delta: u64) -> Option<(u32, u64)> {

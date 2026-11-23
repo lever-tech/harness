@@ -27,9 +27,14 @@ impl Machine {
                 if !backoff.retry_after && !matches!(backoff.mode, RequestMode::Warm)
         ) {
             self.attend(attended)?;
-            let Stage::Backoff(backoff) = std::mem::replace(&mut self.stage, Stage::Idle) else {
+            let Stage::Backoff(mut backoff) = std::mem::replace(&mut self.stage, Stage::Idle)
+            else {
                 unreachable!()
             };
+
+            if let Some(since) = backoff.offline_since.take() {
+                backoff.retries.add_paused(now.at.since(since));
+            }
 
             return self.request(backoff.mode, backoff.attempt, backoff.retries, now);
         }

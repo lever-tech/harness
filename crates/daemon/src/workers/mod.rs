@@ -518,6 +518,13 @@ impl Workers for Host {
             self.settings = settings;
         }
     }
+
+    fn clear_http_pool(&mut self) {
+        self.settings.servers.clear_pool();
+        if let Some((remade, _)) = &self.remade {
+            remade.servers.clear_pool();
+        }
+    }
 }
 
 impl Drop for Host {

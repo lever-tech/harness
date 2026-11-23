@@ -195,6 +195,8 @@ pub enum Input {
     },
     /// The deadline passed.
     Tick,
+    /// Network connectivity or route state changed.
+    Network { online: bool },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -381,6 +383,8 @@ pub struct Machine {
     ledger: Option<Ledger>,
     /// The user stopped the turn: it ends at the first point it can.
     stopping: bool,
+    /// Whether the host currently has network connectivity.
+    online: bool,
     requests: u64,
     summary_failed: bool,
     pending_settings: settings::SettingsChange,
@@ -402,6 +406,7 @@ impl Machine {
             stage: Stage::Idle,
             ledger: None,
             stopping: false,
+            online: true,
             requests: 0,
             summary_failed: false,
             pending_settings: settings::SettingsChange::default(),
@@ -596,6 +601,7 @@ impl Machine {
             Input::Ruled { call, ruling } => self.ruled(&call, ruling, now),
             Input::Ran { call, ran } => self.ran(&call, ran, now),
             Input::Tick => self.tick(now),
+            Input::Network { online } => self.network(online, now),
         }
     }
 
