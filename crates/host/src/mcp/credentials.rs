@@ -106,6 +106,12 @@ impl Credentials for Native {
             Source::OAuth(oauth) => oauth.refused(),
         }
     }
+    fn identity(&self) -> Option<super::Identity> {
+        match &self.source {
+            Source::Command { .. } => None,
+            Source::OAuth(oauth) => oauth.identity(),
+        }
+    }
 }
 
 pub(super) fn make(
@@ -276,6 +282,24 @@ impl Credentials for Shared {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .refused(challenge);
+    }
+    fn identity(&self) -> Option<super::Identity> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .identity()
+    }
+    fn acquire(
+        &mut self,
+        until: Until<'_>,
+    ) -> std::result::Result<(Vec<(String, String)>, Option<super::Identity>), Failure> {
+        let mut inner = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let headers = inner.headers(until)?;
+        let identity = inner.identity();
+        Ok((headers, identity))
     }
 }
 
