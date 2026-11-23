@@ -50,7 +50,7 @@ impl State {
     /// commands run through and where, and the MCP servers and the
     /// profiles for an agent that the conversation has.
     fn standing(&self) -> Vec<(&str, String)> {
-        let tools = self.frame.iter().flat_map(|frame| &frame.tools);
+        let tools = self.frame().into_iter().flat_map(|frame| &frame.tools);
         let names = tools.filter_map(|tool| tool["name"].as_str());
         let listed = |names: Vec<&str>| match names.as_slice() {
             [] => "none".into(),
