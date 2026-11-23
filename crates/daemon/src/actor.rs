@@ -43,6 +43,7 @@ pub struct Remade {
     pub frame: Frame,
     pub config: Config,
     pub shells: Vec<Shell>,
+    pub agent_descriptions: BTreeMap<String, String>,
 }
 
 /// What performs a session's effects off its thread. Each method returns at
@@ -764,6 +765,7 @@ impl<W: Workers> Actor<W> {
             change.frame = Some(remade.frame);
             change.config = Some(remade.config);
             change.shells = Some(remade.shells);
+            change.agent_descriptions = Some(remade.agent_descriptions);
         }
 
         if let Some((name, words)) = &change.shell {

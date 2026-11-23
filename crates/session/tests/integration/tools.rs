@@ -3,7 +3,6 @@ use super::common::*;
 use lh_core::{
     argv::{Argv, InputMode, Shell},
     conversation::{AgentAction, Call, Message, Role, Skip, Status},
-    grant::Edge,
     policy::{Action, Approval},
     status::Phase,
 };
@@ -23,7 +22,7 @@ fn offered(policy: Value) -> Config {
 
     own.servers.insert("server".into(), vec!["*".into()]);
     for profile in ["coder", "other"] {
-        own.agents.insert(profile.into(), Edge::Carved);
+        own.agents.insert(profile.into());
     }
     config
 }
@@ -1005,6 +1004,16 @@ fn a_shell_that_reads_its_command_on_stdin_has_no_load() {
     assert_eq!(planned.cwd, None);
     assert_eq!(planned.timeout, 30);
     assert_eq!(planned.output_bytes, 1024);
+
+    // Bare `load` without a command never spawns the shell, so it is allowed
+    // on a stdin shell too.
+    let mut session = two_shells(auto());
+    session.prompt("read");
+    batch(
+        &mut session,
+        vec![call("read", "raw", json!({"load": "/"}))],
+    );
+    assert!(session.has(|effect| matches!(effect, Effect::Freeze { call, .. } if call == "read")));
 }
 
 #[test]

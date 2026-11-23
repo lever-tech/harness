@@ -798,9 +798,7 @@ fn the_servers_and_profiles_said_are_those_the_grant_holds_and_a_change_is_said(
         own.servers = (servers.iter())
             .map(|name| ((*name).to_owned(), vec!["*".to_owned()]))
             .collect();
-        own.agents = (agents.iter())
-            .map(|name| ((*name).to_owned(), lh_core::grant::Edge::Carved))
-            .collect();
+        own.agents = agents.iter().map(|name| (*name).to_owned()).collect();
         config
     };
 
@@ -854,7 +852,10 @@ fn a_shell_is_said_where_and_how_it_runs_and_any_change_of_that_is_said_too() {
     session.reply(answer("done"));
     assert_eq!(
         prompts(&session),
-        [&begun("sh -c (cwd: /srv) (stdin)"), "first"]
+        [
+            "[`shell`: commands run on stdin of `sh -c (cwd: /srv)`]\n[`mcp` servers: none]\n[`agent` profiles: none]",
+            "first"
+        ]
     );
 
     // Moving it is a change, said from what was to what is.
@@ -863,9 +864,9 @@ fn a_shell_is_said_where_and_how_it_runs_and_any_change_of_that_is_said_too() {
         running(Some("/srv/app"), InputMode::Stdin, &[]),
     );
     session.prompt("second");
-    let note = "[the tool `shell` changed: commands ran as the last argument of \
-                `sh -c (cwd: /srv) (stdin)` until now, and run as the last \
-                argument of `sh -c (cwd: /srv/app) (stdin)` from now on]";
+    let note = "[the tool `shell` changed: commands ran on stdin of \
+                `sh -c (cwd: /srv)` until now, and run on stdin of \
+                `sh -c (cwd: /srv/app)` from now on]";
     assert_eq!(prompts(&session)[2..], [note, "second"]);
     session.reply(answer("done"));
 
@@ -876,9 +877,9 @@ fn a_shell_is_said_where_and_how_it_runs_and_any_change_of_that_is_said_too() {
         running(Some("/srv/app"), InputMode::Stdin, &[("PGDATABASE", "srv")]),
     );
     session.prompt("third");
-    let note = "[the tool `shell` changed: commands ran as the last argument of \
-                `sh -c (cwd: /srv/app) (stdin)` until now, and run as the last \
-                argument of `sh -c (cwd: /srv/app) (stdin) (env: PGDATABASE)` \
+    let note = "[the tool `shell` changed: commands ran on stdin of \
+                `sh -c (cwd: /srv/app)` until now, and run on stdin of \
+                `sh -c (cwd: /srv/app) (env: PGDATABASE)` \
                 from now on]";
     assert_eq!(prompts(&session)[4..], [note, "third"]);
 
@@ -974,9 +975,7 @@ fn what_the_person_turned_off_is_not_there_for_this_conversation_and_its_grant_i
         own.servers.insert(server.into(), vec!["*".into()]);
     }
     for profile in ["dev", "ops"] {
-        let edge = lh_core::grant::Edge::Carved;
-
-        own.agents.insert(profile.into(), edge);
+        own.agents.insert(profile.into());
     }
 
     let mut session = Session::new(config);
@@ -1074,4 +1073,36 @@ fn what_the_person_turned_off_is_not_there_for_this_conversation_and_its_grant_i
     assert_eq!(replayed.note(), None);
     assert_eq!(replayed.glance().off, settings(&session).off);
     assert_eq!(replayed.glance().held["mcp"], ["jira", "slack"]);
+}
+
+#[test]
+fn agent_profile_descriptions_are_advertised_in_notes_and_follow_switches() {
+    let mut cfg = auto();
+    cfg.grant.layers[0].agents = ["cheap".into(), "strong".into()].into();
+    let mut session = Session::new(cfg);
+
+    change(
+        &mut session,
+        SettingsChange {
+            agent_descriptions: Some(
+                [("cheap".into(), "Fast triage".into())]
+                    .into_iter()
+                    .collect(),
+            ),
+            ..SettingsChange::default()
+        },
+    );
+
+    let note = session.machine.state().note().unwrap();
+    assert!(
+        note.contains("[`agent` profiles: cheap (Fast triage), strong]"),
+        "{note}"
+    );
+
+    session.prompt("go");
+    session.reply(answer("done"));
+
+    change(&mut session, switched("agent", "cheap", false));
+    let note = session.machine.state().note().unwrap();
+    assert_eq!(note, "[`agent` profiles from now on: strong]");
 }

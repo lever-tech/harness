@@ -121,6 +121,9 @@ pub struct Settings {
     /// is every other session.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub off: BTreeMap<String, BTreeSet<String>>,
+    /// One-line descriptions of agent profiles this session may start, by name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agent_descriptions: BTreeMap<String, String>,
 }
 
 /// One thing a conversation has of a tool, turned `on` or off: the MCP
@@ -142,10 +145,15 @@ impl Settings {
             matches!(tool.as_str(), "mcp" | "agent") && named && !names.is_empty()
         };
 
+        let described = |(name, desc): (&String, &String)| {
+            text::valid_label(name) && text::valid_description(desc)
+        };
+
         applies
             && self.name.as_deref().is_none_or(text::valid_label)
             && text::valid_label(&self.profile)
             && self.off.iter().all(switched)
+            && self.agent_descriptions.iter().all(described)
     }
 
     /// Whether the person turned `name` of `tool` off.

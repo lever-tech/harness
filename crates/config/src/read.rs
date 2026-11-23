@@ -246,6 +246,30 @@ pub(crate) fn inspect(
     resolved(path, tree, name, &profile, listed, prompts)
 }
 
+fn profile_description(p: &Record<'_>) -> Result<Option<String>> {
+    let Some(at) = p.get("description") else {
+        return Ok(None);
+    };
+    let at = p.tree.input(at)?;
+    if let lh_yaml::Value::Scalar { text, plain: true } = &at.node.value
+        && (matches!(text.as_str(), "null" | "~" | "true" | "false") || text.parse::<f64>().is_ok())
+    {
+        return Err(p
+            .tree
+            .fail(at, "InvalidConfig", "a profile's description must be text"));
+    }
+    let raw: String = p.tree.typed(at)?;
+    let line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if !lh_core::text::valid_description(&line) {
+        return Err(p.tree.fail(
+            at,
+            "InvalidConfig",
+            "a profile's description is 1 to 1024 characters on one line without control characters",
+        ));
+    }
+    Ok(Some(line))
+}
+
 fn model_name(error: Error) -> Error {
     if error.name() == "UnknownName" {
         error.with(Fact::Reason("a model's id belongs under `id`".into()))
@@ -273,16 +297,19 @@ fn resolved(
     let mut paths = Paths::default();
     let shells = shells(p, &mut paths)?;
     let selected = servers(p, &mut paths)?;
-    let agents = p
-        .get("agents")
-        .map(|at| {
-            named_items(tree, at, "agents")?
-                .into_iter()
-                .map(|at| agent(tree, at, listed).map(|(name, _)| name))
-                .collect()
-        })
-        .transpose()?
-        .unwrap_or_default();
+    let description = profile_description(p)?;
+    let mut agents = Vec::new();
+    let mut agent_descriptions = BTreeMap::new();
+    if let Some(at) = p.get("agents") {
+        for at in named_items(tree, at, "agents")? {
+            let (child_name, child) = agent(tree, at, listed)?;
+            let child_record = Record::read(tree, child.at, schema::PROFILE)?;
+            if let Some(desc) = profile_description(&child_record)? {
+                agent_descriptions.insert(child_name.clone(), desc);
+            }
+            agents.push(child_name);
+        }
+    }
     let profile = Profile {
         endpoint: tree.typed(provider.need("endpoint")?)?,
         configured_model: model.clone(),
@@ -306,8 +333,10 @@ fn resolved(
         tool_descriptions: tools(p, &mut paths)?,
         shells,
         hidden: p.typed("hidden")?.unwrap_or(false),
+        description,
         mcp: selected.entries,
         agents,
+        agent_descriptions,
         rules: paths.list(p, "rules")?,
         compact: paths.list(p, "compact")?,
         mounts: mounts(p, &mut paths)?,

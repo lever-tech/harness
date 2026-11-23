@@ -4,7 +4,7 @@ use crate::{
     prompts::Prompts,
     tree::Tree,
 };
-use lh_core::{argv::InputMode, conversation::Message, record::Frame};
+use lh_core::{conversation::Message, record::Frame};
 use lh_core::{
     error::{Error, Fact, Result},
     json::{self, Int},
@@ -65,7 +65,10 @@ pub struct Profile {
     pub compaction: lh_core::compaction::Policy,
     pub media: Vec<Kind>,
     pub mcp: Vec<McpEntry>,
+    pub description: Option<String>,
     pub agents: Vec<String>,
+    /// One-line descriptions of profiles this profile may start, by name.
+    pub agent_descriptions: BTreeMap<String, String>,
     pub max_running_agents: Int<1, MAX_RUNNING_AGENTS_LIMIT>,
     pub extra_body: Option<Map<String, Value>>,
     /// The shells in the order written, each a tool of its name.
@@ -171,6 +174,11 @@ impl Profile {
         }
         if !self.cost.is_none_or(|cost| cost.valid()) {
             return invalid("cost");
+        }
+        if let Some(description) = &self.description
+            && !text::valid_description(description)
+        {
+            return invalid("description");
         }
         Ok(())
     }
@@ -343,34 +351,28 @@ fn with_mounts(text: &str, mounted: &str) -> String {
 pub(crate) fn frame_with_tools(cfg: &Config, used_mcp: bool, used_agent: bool) -> Frame {
     let profile = &cfg.profile;
     // What `load` reads is said once, by the first tool that reads it: the
-    // first shell, else `mcp`, else `agent`. The mounts a profile names come
-    // with what this session itself may read.
-    let mut mounted = crate::prompts::readable(&cfg.prompts.mounts);
+    // first shell, else `mcp`, else `agent`. Without a shell, neither `/` nor
+    // skills can be bare-loaded, so only the mount names are advertised.
+    let mut mounted = if profile.shells.is_empty() {
+        crate::prompts::mounts_only(&cfg.prompts.mounts).to_owned()
+    } else {
+        crate::prompts::readable(&cfg.prompts.mounts)
+    };
     let mut tools = Vec::new();
 
     for shell in &profile.shells {
         let text = cfg.prompts.shells.get(&shell.name);
         let text = text.map_or(crate::prompts::SHELL, String::as_str);
         let schema = lh_core::conversation::shell_schema;
-        let stdin = shell.input == InputMode::Stdin;
-        let shell_mounted = if stdin {
-            String::new()
-        } else {
-            std::mem::take(&mut mounted)
-        };
-        let mut tool = schema(
+        let shell_mounted = std::mem::take(&mut mounted);
+        let tool = schema(
             &shell.name,
             text,
             shell.timeout_s.0,
             &profile.media,
             &shell_mounted,
+            shell.input,
         );
-
-        // A shell that reads its command from stdin has no `load`: its
-        // stdin is the command itself.
-        if stdin && let Some(properties) = tool["parameters"]["properties"].as_object_mut() {
-            properties.remove("load");
-        }
         tools.push(tool);
     }
 
@@ -382,13 +384,15 @@ pub(crate) fn frame_with_tools(cfg: &Config, used_mcp: bool, used_agent: bool) -
     }
     if !profile.agents.is_empty() || used_agent {
         let agent = lh_core::conversation::agent_schema;
+        let load_shell = profile
+            .shells
+            .iter()
+            .zip(&tools)
+            .find(|(_, tool)| tool["parameters"]["properties"].get("load").is_some())
+            .map(|(shell, _)| shell.name.as_str());
 
         let text = with_mounts(&cfg.prompts.agent, &std::mem::take(&mut mounted));
-        tools.push(agent(
-            &text,
-            profile.max_running_agents.0,
-            profile.shells.first().map(|shell| shell.name.as_str()),
-        ));
+        tools.push(agent(&text, profile.max_running_agents.0, load_shell));
     }
     Frame {
         endpoint: profile.endpoint.clone(),
