@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tests for `scripts/audit-sessions.py`.
 
-Every fixture is a synthetic v29 log in a `tempfile.TemporaryDirectory`: no test
+Every fixture is a synthetic v30 log in a `tempfile.TemporaryDirectory`: no test
 reads the owner's state directory, a real session log, or the network. Nothing
 here reads outside the repository or the temporary directory it made.
 """
@@ -345,7 +345,7 @@ class AuditTest(unittest.TestCase):
             self.assertEqual(alone["roots"], ["sessions"])
             self.assertEqual(alone["sessions"]["total"], 1)
 
-    def test_an_older_log_is_not_v29(self):
+    def test_an_older_log_is_not_v30(self):
         with tempfile.TemporaryDirectory() as place:
             state = State(place)
             older = opening()

@@ -1105,4 +1105,69 @@ fn agent_profile_descriptions_are_advertised_in_notes_and_follow_switches() {
     change(&mut session, switched("agent", "cheap", false));
     let note = session.machine.state().note().unwrap();
     assert_eq!(note, "[`agent` profiles from now on: strong]");
+
+    session.prompt("next");
+    session.reply(answer("done"));
+
+    // Turning `cheap` back on restores its description.
+    change(&mut session, switched("agent", "cheap", true));
+    let note = session.machine.state().note().unwrap();
+    assert_eq!(
+        note,
+        "[`agent` profiles from now on: cheap (Fast triage), strong]"
+    );
+
+    session.prompt("updated");
+    session.reply(answer("done"));
+
+    // Updating descriptions mid-session emits a change note.
+    change(
+        &mut session,
+        SettingsChange {
+            agent_descriptions: Some(
+                [
+                    ("cheap".into(), "Fast triage".into()),
+                    ("strong".into(), "Deep reasoning".into()),
+                ]
+                .into_iter()
+                .collect(),
+            ),
+            ..SettingsChange::default()
+        },
+    );
+    let note = session.machine.state().note().unwrap();
+    assert_eq!(
+        note,
+        "[`agent` profiles from now on: cheap (Fast triage), strong (Deep reasoning)]"
+    );
+
+    // A carved child whose grant omits a profile never leaks its description.
+    let mut carved = auto();
+    carved.grant.layers[0].agents = ["cheap".into(), "strong".into()].into();
+    carved.grant.layers.push(lh_core::grant::Layer {
+        profile: "parent".into(),
+        agents: ["strong".into()].into(),
+        ..Default::default()
+    });
+    let mut child = Session::new(carved);
+    change(
+        &mut child,
+        SettingsChange {
+            agent_descriptions: Some(
+                [
+                    ("cheap".into(), "Secret".into()),
+                    ("strong".into(), "Allowed".into()),
+                ]
+                .into_iter()
+                .collect(),
+            ),
+            ..SettingsChange::default()
+        },
+    );
+    let note = child.machine.state().note().unwrap();
+    assert!(
+        note.contains("[`agent` profiles: strong (Allowed)]"),
+        "{note}"
+    );
+    assert!(!note.contains("Secret"), "{note}");
 }

@@ -4,7 +4,11 @@ use crate::{
     prompts::Prompts,
     tree::Tree,
 };
-use lh_core::{conversation::Message, record::Frame};
+use lh_core::{
+    argv::InputMode,
+    conversation::Message,
+    record::{AGENT_DESCRIPTIONS_BYTES_LIMIT, AGENT_DESCRIPTIONS_LIMIT, Frame},
+};
 use lh_core::{
     error::{Error, Fact, Result},
     json::{self, Int},
@@ -179,6 +183,20 @@ impl Profile {
             && !text::valid_description(description)
         {
             return invalid("description");
+        }
+        let desc_bytes: usize = self
+            .agent_descriptions
+            .iter()
+            .map(|(name, desc)| name.len() + desc.len())
+            .sum();
+        if self.agent_descriptions.len() > AGENT_DESCRIPTIONS_LIMIT
+            || desc_bytes > AGENT_DESCRIPTIONS_BYTES_LIMIT
+            || !self
+                .agent_descriptions
+                .iter()
+                .all(|(name, desc)| text::valid_label(name) && text::valid_description(desc))
+        {
+            return invalid("agents");
         }
         Ok(())
     }
@@ -361,8 +379,12 @@ pub(crate) fn frame_with_tools(cfg: &Config, used_mcp: bool, used_agent: bool) -
     let mut tools = Vec::new();
 
     for shell in &profile.shells {
+        let default_text = match shell.input {
+            InputMode::Arg => crate::prompts::SHELL,
+            InputMode::Stdin => crate::prompts::SHELL_STDIN,
+        };
         let text = cfg.prompts.shells.get(&shell.name);
-        let text = text.map_or(crate::prompts::SHELL, String::as_str);
+        let text = text.map_or(default_text, String::as_str);
         let schema = lh_core::conversation::shell_schema;
         let shell_mounted = std::mem::take(&mut mounted);
         let tool = schema(
@@ -384,12 +406,7 @@ pub(crate) fn frame_with_tools(cfg: &Config, used_mcp: bool, used_agent: bool) -
     }
     if !profile.agents.is_empty() || used_agent {
         let agent = lh_core::conversation::agent_schema;
-        let load_shell = profile
-            .shells
-            .iter()
-            .zip(&tools)
-            .find(|(_, tool)| tool["parameters"]["properties"].get("load").is_some())
-            .map(|(shell, _)| shell.name.as_str());
+        let load_shell = profile.shells.first().map(|shell| shell.name.as_str());
 
         let text = with_mounts(&cfg.prompts.agent, &std::mem::take(&mut mounted));
         tools.push(agent(&text, profile.max_running_agents.0, load_shell));

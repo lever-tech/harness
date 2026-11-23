@@ -427,16 +427,17 @@ impl<W: Workers> Actor<W> {
         log: Log,
         (state, standing): (State, Standing),
         config: Config,
-        profile: Option<(Frame, Vec<Shell>)>,
+        profile: Option<(Frame, Vec<Shell>, BTreeMap<String, String>)>,
         workers: W,
         now: Now,
     ) -> Result<(Self, Receiver<Mail>)> {
         let (mut machine, first) = Machine::new(config, state)?;
 
         // What the profile asks for now, when the owner read it again.
-        if let Some((frame, shells)) = profile {
+        if let Some((frame, shells, agent_descriptions)) = profile {
             machine.reframe(frame)?;
             machine.reshell(shells)?;
+            machine.redescribe(agent_descriptions)?;
         }
 
         let (mut actor, mailbox) = Self::around(machine, log, workers, standing);

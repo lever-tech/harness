@@ -966,7 +966,7 @@ fn a_policy_program_reads_where_a_shells_commands_run() {
 }
 
 #[test]
-fn a_shell_that_reads_its_command_on_stdin_has_no_load() {
+fn a_stdin_shell_allows_bare_load_and_refuses_load_with_command() {
     let mut session = two_shells(auto());
     session.prompt("feed");
     batch(

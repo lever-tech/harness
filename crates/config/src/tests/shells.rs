@@ -366,6 +366,16 @@ fn a_profile_description_is_optional_bounded_one_line_and_collected_for_agents()
         shown.contains(r#"description: "Coordinates reviewers.""#),
         "{shown}"
     );
+    let plain = parse(&tree, Some("plain")).unwrap();
+    let plain_shown = crate::show::show(&plain, &tree, |p| p.display().to_string()).unwrap();
+    assert!(!plain_shown.contains("description:"), "{plain_shown}");
+
+    let mut bad_agents = lead.clone();
+    bad_agents
+        .profile
+        .agent_descriptions
+        .insert("fast".into(), "line\u{2028}break".into());
+    assert_eq!(bad_agents.validate().unwrap_err().name(), "InvalidConfig");
 
     let long = "x".repeat(lh_core::text::DESCRIPTION_LIMIT + 1);
     for bad in [
@@ -401,4 +411,40 @@ fn the_default_file_reads_as_a_profile_with_the_one_shell() {
     );
     assert!(!cfg.profile.hidden);
     assert_eq!(cfg.profile.tool_descriptions.mcp, None);
+}
+
+#[test]
+fn a_stdin_only_shell_carries_mounts_uses_stdin_prompt_and_agent_points_to_it() {
+    let source = format!(
+        "shells:\n  db: {{command: [psql], input: stdin}}\nprofiles:\n  a:\n    model: {INLINE}\n    shells: [shells/db]\n    agents: [b]\n  b: {{model: {INLINE}}}\n"
+    );
+    let mut cfg = load(Some("a"), source).unwrap();
+    cfg.prompts.mounts =
+        "Mounts for `load` as MOUNT/PATH: docs.\nSkills:\n- docs/s/SKILL.md: S.".into();
+
+    let frame = crate::settings::frame(&cfg, &[]);
+    assert_eq!(frame.tools.len(), 2);
+    let db = &frame.tools[0];
+    let agent = &frame.tools[1];
+
+    let db_desc = db["description"].as_str().unwrap();
+    assert!(
+        db_desc.contains("Mounts for `load` as MOUNT/PATH: docs."),
+        "{db_desc}"
+    );
+    assert!(db_desc.contains("SKILL.md"), "{db_desc}");
+    assert!(db_desc.contains(crate::prompts::READABLE), "{db_desc}");
+    assert!(
+        !db_desc.contains("stdin is empty unless `load` is set"),
+        "{db_desc}"
+    );
+    assert!(
+        db_desc.contains("do not combine `command` with `load`"),
+        "{db_desc}"
+    );
+
+    let agent_load = agent["parameters"]["properties"]["load"]["description"]
+        .as_str()
+        .unwrap();
+    assert_eq!(agent_load, "Appended to the prompt; as db's `load`.");
 }

@@ -251,23 +251,15 @@ fn profile_description(p: &Record<'_>) -> Result<Option<String>> {
         return Ok(None);
     };
     let at = p.tree.input(at)?;
-    if let lh_yaml::Value::Scalar { text, plain: true } = &at.node.value
-        && (matches!(text.as_str(), "null" | "~" | "true" | "false") || text.parse::<f64>().is_ok())
-    {
-        return Err(p
-            .tree
-            .fail(at, "InvalidConfig", "a profile's description must be text"));
-    }
-    let raw: String = p.tree.typed(at)?;
-    let line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    if !lh_core::text::valid_description(&line) {
-        return Err(p.tree.fail(
-            at,
-            "InvalidConfig",
-            "a profile's description is 1 to 1024 characters on one line without control characters",
-        ));
-    }
-    Ok(Some(line))
+    crate::prompts::parse_description(&at.node.value)
+        .map(Some)
+        .ok_or_else(|| {
+            p.tree.fail(
+                at,
+                "InvalidConfig",
+                "a profile's description is 1 to 1024 characters on one line without control or bidi characters",
+            )
+        })
 }
 
 fn model_name(error: Error) -> Error {

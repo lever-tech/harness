@@ -33,7 +33,9 @@ pub fn valid_description(text: &str) -> bool {
         && text.chars().count() <= DESCRIPTION_LIMIT
         && !text.starts_with(char::is_whitespace)
         && !text.ends_with(char::is_whitespace)
-        && !text.chars().any(moves)
+        && !text
+            .chars()
+            .any(|ch| moves(ch) || (ch.is_whitespace() && ch != ' '))
 }
 
 /// Non-empty, at most `limit` bytes, no NUL.
@@ -205,6 +207,9 @@ mod tests {
             " leading",
             "trailing ",
             "two\nlines",
+            "line\u{2028}sep",
+            "para\u{2029}sep",
+            "tab\there",
             "ctrl\x1bseq",
             "bidi\u{202e}text",
         ] {
