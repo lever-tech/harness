@@ -6,15 +6,15 @@
 //! between recent sessions is instant; only the shown session drives
 //! pagination and DOM block transitions.
 
-use super::{Connection, Coordinator, Hello};
+use super::{Connection, Coordinator, Hello, RECALL_MOST};
 use crate::{blocks::name, state::Withdrawn};
 use lh_session::{
     client::{EventOutcome, PageOutcome, WantStep},
-    protocol::{Down, Event},
+    protocol::{Down, Event, Loadable, Up},
     record::{Record, Seq},
 };
 use lh_view::{page, roster::label, withdrawn_own};
-use std::{collections::BTreeSet, sync::Arc};
+use std::sync::Arc;
 
 impl Coordinator {
     /// Takes one line of the owner's.
@@ -41,6 +41,22 @@ impl Coordinator {
                 if self.profiles_tag == Some(tag) {
                     self.profiles_tag = None;
                     self.profiles = profiles;
+                    self.profiles_dirty = true;
+                }
+            }
+            Down::Loadable { tag, files } => {
+                if self.loadable_tag == Some(tag) {
+                    self.loadable_tag = None;
+                    self.loadable = files.into_iter().filter(Loadable::spelled).collect();
+                    self.loadable_dirty = true;
+                }
+            }
+            Down::Recall { tag, mut prompts } => {
+                if self.recall_tag == Some(tag) {
+                    self.recall_tag = None;
+                    prompts.truncate(RECALL_MOST);
+                    self.recall = prompts;
+                    self.recall_dirty = true;
                 }
             }
             Down::Done { tag } => self.on_replied(tag, None),
@@ -54,9 +70,6 @@ impl Coordinator {
                 from,
                 records,
             } => self.on_page(tag, session, from, records, wire_bytes),
-            // Recall and Loadable are a later milestone's: nothing asks for
-            // them yet, and nothing of them is kept.
-            _ => {}
         }
         self.flow();
         self.encode(recorded)
@@ -81,31 +94,44 @@ impl Coordinator {
             return Vec::new();
         }
 
-        // Recover queued prompts of this client withdrawn by the owner or
-        // another client before `apply_event` removes them from `glance.queue`.
+        // Recover queued prompts of this client (or explicitly withdrawn by
+        // this page) before `apply_event` removes them from `glance.queue`.
         let mut withdrawn = None;
         let mut withdrawn_notice = None;
+        let mut settled_withdrawing: Vec<u64> = Vec::new();
         if let Event::Record { seq, record } = &event
             && *seq == hot.tracked.mirror().history().next()
-            && let Record::Withdrawn { inputs } = &**record
-            && let Some(client) = client
-            && let Some(text) = withdrawn_own(
-                &hot.tracked.mirror().glance.queue,
-                inputs,
-                client,
-                &BTreeSet::new(),
-            )
         {
-            let manual = hot.tracked.mirror().status.is_some();
-            withdrawn = Some(Withdrawn {
-                session: session.clone(),
-                text,
-            });
-            withdrawn_notice = Some(if manual {
-                "withdrawn: back in the draft"
-            } else {
-                "not sent, the turn did not end well: back in the draft"
-            });
+            match &**record {
+                Record::Withdrawn { inputs } => {
+                    settled_withdrawing.extend(inputs.iter().copied());
+                    if let Some(client) = client
+                        && let Some(text) = withdrawn_own(
+                            &hot.tracked.mirror().glance.queue,
+                            inputs,
+                            client,
+                            &hot.withdrawing,
+                        )
+                    {
+                        let manual = hot.tracked.mirror().status.is_some();
+                        withdrawn = Some(Withdrawn {
+                            session: session.clone(),
+                            text,
+                        });
+                        withdrawn_notice = Some(if manual {
+                            "withdrawn: back in the draft"
+                        } else {
+                            "not sent, the turn did not end well: back in the draft"
+                        });
+                    }
+                }
+                Record::Message {
+                    input: Some(taken), ..
+                } => {
+                    settled_withdrawing.push(*taken);
+                }
+                _ => {}
+            }
         }
 
         let recorded = if is_selected {
@@ -116,13 +142,28 @@ impl Coordinator {
 
         let outcome = hot.tracked.apply_event(event, client, 0, Some(wire_bytes));
         match outcome {
-            EventOutcome::Ignored | EventOutcome::Gap => return Vec::new(),
+            EventOutcome::Ignored => return Vec::new(),
+            EventOutcome::Gap => {
+                hot.withdrawing.clear();
+                if is_selected {
+                    self.blocks_dirty = true;
+                }
+                return Vec::new();
+            }
             EventOutcome::Applied { joined } => {
+                for id in settled_withdrawing {
+                    hot.withdrawing.remove(&id);
+                }
                 if joined == Some(false) {
                     hot.visible_end = None;
+                    hot.visible_end_id = None;
+                    hot.withdrawing.clear();
                 }
                 if joined.is_some() {
                     hot.further = false;
+                }
+                if is_selected {
+                    self.blocks_dirty = true;
                 }
             }
         }
@@ -167,7 +208,11 @@ impl Coordinator {
             .apply_page(tag, from, records, client, Some(wire_bytes))
         {
             PageOutcome::Unmatched => return,
-            PageOutcome::Applied { .. } => {}
+            PageOutcome::Applied { .. } => {
+                if is_selected {
+                    self.blocks_dirty = true;
+                }
+            }
             PageOutcome::Disjoint => {
                 if is_selected {
                     self.notice = Some("an earlier page did not join the history".into());
@@ -186,7 +231,7 @@ impl Coordinator {
     }
 
     /// Asks the owner for what the shown window lacks: its head, a pending
-    /// prompt replay, or records before it, one request at a time.
+    /// prompt replay, records before it, or loadable files for its profile.
     pub(super) fn flow(&mut self) {
         if self.connection != Connection::Online {
             return;
@@ -198,6 +243,7 @@ impl Coordinator {
         let mut tag = self.tag;
         let mut out = Vec::new();
         let mut capped_notice = false;
+        let mut want_loadable: Option<String> = None;
 
         if let Some(hot) = self.mirrors.get_mut(&session) {
             if !hot.tracked.has_head() {
@@ -215,7 +261,25 @@ impl Coordinator {
                     WantStep::Capped if more => capped_notice = true,
                     WantStep::Capped | WantStep::Idle => {}
                 }
+
+                let profile = &hot.tracked.mirror().glance.profile;
+                if !self.loadable_explicit
+                    && !profile.is_empty()
+                    && self.loadable_profile.as_deref() != Some(profile.as_str())
+                    && self.loadable_tag.is_none()
+                {
+                    want_loadable = Some(profile.clone());
+                }
             }
+        }
+
+        if let Some(profile) = want_loadable {
+            tag = tag.saturating_add(1);
+            self.loadable_profile = Some(profile.clone());
+            self.loadable_tag = Some(tag);
+            self.loadable.clear();
+            self.loadable_dirty = true;
+            out.push(Up::Loadable { tag, profile });
         }
 
         self.tag = tag;

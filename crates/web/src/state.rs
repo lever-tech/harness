@@ -21,6 +21,9 @@ pub struct Answer<'a> {
     pub refused: Option<Refused>,
     /// No connection is up and one should be made.
     pub reconnect: bool,
+    /// One-line notification when a session transitions to needing attention.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notify: Option<String>,
 }
 
 /// A session as it stands now.
@@ -33,14 +36,17 @@ pub struct State {
     /// agreed.
     pub connection: &'static str,
     pub selected: Option<String>,
-    /// The list, in the order every client shows it.
-    pub sessions: Vec<Row>,
+    /// The list, in the order every client shows it. Omitted when unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sessions: Option<Vec<Row>>,
     /// Every session the owner's briefs hold, by id: the ones the list
     /// shows, the agents it leaves out, and a session nothing was sent to
-    /// yet. Each of them is one a page may select; one that is not here is
-    /// no session to go back to until it is listed again.
-    pub known: Vec<String>,
-    pub profiles: Vec<String>,
+    /// yet. Omitted when unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub known: Option<Vec<String>>,
+    /// Profiles available to create or switch to. Omitted when unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profiles: Option<Vec<String>>,
     /// A session was asked for and is not made yet.
     pub creating: bool,
     /// The session shown has said where its records begin and could take a
@@ -56,7 +62,24 @@ pub struct State {
     /// stays here, where the person can take it, until they put it away.
     pub recovered: Option<Recovered>,
     /// What of the session shown is read, outermost first, bounded.
-    pub blocks: Vec<BlockOut>,
+    /// Omitted when unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocks: Option<Vec<BlockOut>>,
+    /// Current conversation zoom level: `story`, `steps`, or `everything`.
+    pub zoom: &'static str,
+    /// Compact `Glance` + `Runtime` metadata for the selected session.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub meta: Option<SessionMeta>,
+    /// Files loadable as `@MOUNT/PATH` for the active profile. Omitted when unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loadable: Option<Vec<LoadableOut>>,
+    /// Recently written prompts across sessions. Omitted when unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recall: Option<Vec<String>>,
+    /// Command palette entries derived from [`lh_view::command::COMMANDS`].
+    /// Sent on initial sync and omitted afterwards.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commands: Option<Vec<CommandOut>>,
     /// What its running turn is doing, where it runs.
     pub phase: Option<PhaseOut>,
     /// A scheduled provider retry, when one is waiting.
@@ -87,6 +110,41 @@ pub struct State {
     /// When the end in sight will have been there long enough to count, on
     /// the page's own clock, if it is in sight at all.
     pub seen_due: Option<u64>,
+}
+
+/// Compact runtime and glance metadata for the selected session.
+#[derive(Serialize)]
+pub struct SessionMeta {
+    pub profile: String,
+    pub model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_used: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_warmth: Option<String>,
+    pub can_compact: bool,
+    pub pending_settings: bool,
+    pub queued: usize,
+}
+
+/// A file loadable via `@MOUNT/PATH` in a prompt.
+#[derive(Serialize)]
+pub struct LoadableOut {
+    pub name: String,
+    pub about: String,
+}
+
+/// One command palette entry sourced from [`lh_view::command::COMMANDS`].
+#[derive(Serialize)]
+pub struct CommandOut {
+    pub name: &'static str,
+    pub about: &'static str,
+    pub argument: &'static str,
 }
 
 /// One session of the list.

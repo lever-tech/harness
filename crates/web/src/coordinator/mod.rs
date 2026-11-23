@@ -20,11 +20,12 @@ use crate::{
 };
 use lh_session::{
     client::{Pending, TrackedMirror, WindowLimits},
-    protocol::{Mirror, Up},
+    protocol::{Loadable, Mirror, Up},
     record::Seq,
     roster::Brief,
 };
-use std::collections::{BTreeMap, VecDeque};
+use lh_view::page::Zoom;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 mod actions;
 mod connection;
@@ -44,6 +45,8 @@ pub const HOT_MIRRORS: usize = 6;
 /// Lines of the owner's one answer carries: one write at a time is the
 /// page's, and this bounds what one exchange can put in its hand.
 pub const UP_MOST: usize = 32;
+/// Maximum recall prompts retained from a `Down::Recall` reply.
+pub const RECALL_MOST: usize = 256;
 
 /// Whether a connection to the owner is up, and whether it is one this page
 /// can speak over.
@@ -90,6 +93,10 @@ struct HotMirror {
     projection_cut: bool,
     /// The latest `done` whose footer made it into the last exchange.
     visible_end: Option<Seq>,
+    /// The rendered block id of `visible_end`, reused when blocks are not dirty.
+    visible_end_id: Option<String>,
+    /// Queued input ids this page asked to withdraw, so their text returns to the draft.
+    withdrawing: BTreeSet<u64>,
 }
 
 impl HotMirror {
@@ -107,6 +114,8 @@ impl HotMirror {
             further: false,
             projection_cut: false,
             visible_end: None,
+            visible_end_id: None,
+            withdrawing: BTreeSet::new(),
         }
     }
 }
@@ -123,6 +132,8 @@ pub struct Coordinator {
     client: Option<String>,
     /// Local offset from UTC supplied by the page on connect.
     utc_offset_seconds: i32,
+    /// Optional wall clock milliseconds supplied by the page for cache warmth.
+    wall_ms: Option<u64>,
     connection: Connection,
     /// A stream this page opened is up.
     connected: bool,
@@ -136,16 +147,40 @@ pub struct Coordinator {
     snapshot: bool,
     briefs: BTreeMap<String, Brief>,
     selected: Option<String>,
+    /// Session shown before the current one, for `Action::Before`.
+    previous_selected: Option<String>,
     /// Bounded LRU of hot mirrors, sharing [`Self::pool_bytes`].
     mirrors: BTreeMap<String, HotMirror>,
     mirror_tick: u64,
     pool_bytes: usize,
     /// Fallback empty mirror when no session is selected.
     empty_mirror: Mirror,
+    /// Current conversation zoom level (defaults to `Zoom::Steps`).
+    zoom: Zoom,
     profiles: Vec<String>,
     profiles_tag: Option<u64>,
     creating: Option<u64>,
+    /// Files loadable as `@MOUNT/PATH` for `loadable_profile`.
+    loadable: Vec<Loadable>,
+    loadable_profile: Option<String>,
+    loadable_tag: Option<u64>,
+    /// Whether `loadable_profile` was requested explicitly via `Action::Loadable`.
+    loadable_explicit: bool,
+    /// Prompts returned by `Down::Recall`.
+    recall: Vec<String>,
+    recall_tag: Option<u64>,
+    /// In-flight `Up::Warm` tag.
+    warming_tag: Option<u64>,
+    /// Dirty flags: only changed heavy sections are serialized into `State`.
+    roster_dirty: bool,
+    blocks_dirty: bool,
+    profiles_dirty: bool,
+    loadable_dirty: bool,
+    recall_dirty: bool,
+    commands_dirty: bool,
     notice: Option<String>,
+    /// One-shot attention transition notification for the next answer.
+    notify: Option<String>,
     /// A prompt whose session departed while [`Self::recovered`] was already
     /// occupied: stays pending/uncertain until the person clears `recovered`.
     stranded: Option<(String, Pending)>,
@@ -170,6 +205,7 @@ impl Default for Coordinator {
         Self {
             client: None,
             utc_offset_seconds: 0,
+            wall_ms: None,
             connection: Connection::Offline,
             connected: false,
             hello: Hello::Unknown,
@@ -178,14 +214,30 @@ impl Default for Coordinator {
             snapshot: false,
             briefs: BTreeMap::new(),
             selected: None,
+            previous_selected: None,
             mirrors: BTreeMap::new(),
             mirror_tick: 0,
             pool_bytes: HISTORY_MOST,
             empty_mirror: Mirror::new(PAGE),
+            zoom: Zoom::default(),
             profiles: Vec::new(),
             profiles_tag: None,
             creating: None,
+            loadable: Vec::new(),
+            loadable_profile: None,
+            loadable_tag: None,
+            loadable_explicit: false,
+            recall: Vec::new(),
+            recall_tag: None,
+            warming_tag: None,
+            roster_dirty: true,
+            blocks_dirty: true,
+            profiles_dirty: true,
+            loadable_dirty: false,
+            recall_dirty: false,
+            commands_dirty: true,
             notice: None,
+            notify: None,
             stranded: None,
             recovered: None,
             stopping: false,
@@ -222,7 +274,7 @@ impl Coordinator {
         match *frame {
             b'!' => {
                 let action: Action = serde_json::from_slice(rest).ok()?;
-                Some(self.act(action))
+                Some(self.apply(action))
             }
             b'+' => Some(match serde_json::from_slice(trimmed(rest)) {
                 Ok(down) => self.receive(down, rest.len()),
@@ -237,8 +289,8 @@ impl Coordinator {
         }
     }
 
-    /// Takes one action of the page's.
-    fn act(&mut self, action: Action) -> Vec<u8> {
+    /// Applies one decoded page action and returns the encoded JSON answer.
+    pub fn apply(&mut self, action: Action) -> Vec<u8> {
         self.submitted = false;
         if action.is_intent() {
             self.notice = None;
@@ -249,7 +301,8 @@ impl Coordinator {
             Action::Connect {
                 client,
                 utc_offset_seconds,
-            } => self.connect(&client, utc_offset_seconds),
+                wall_ms,
+            } => self.connect(&client, utc_offset_seconds, wall_ms),
             Action::Lost => self.lost(),
             Action::Select { session } => self.select(session),
             Action::Profiles => self.profiles(),
@@ -266,10 +319,40 @@ impl Coordinator {
             Action::Earlier { session } => self.earlier(&session),
             Action::RetryPrompt => self.retry(),
             Action::DismissRecovered => self.dismiss_recovered(),
-            Action::Sight { session, seq, .. } => match moment {
-                Some(now_ms) => self.sight(session, seq, now_ms),
-                None => self.notice = Some("the page sent a time that is not one".into()),
-            },
+            Action::Sight {
+                session,
+                seq,
+                wall_ms,
+                ..
+            } => {
+                if let Some(wall_ms) = wall_ms {
+                    self.wall_ms = Some(wall_ms);
+                }
+                match moment {
+                    Some(now_ms) => self.sight(session, seq, now_ms),
+                    None => self.notice = Some("the page sent a time that is not one".into()),
+                }
+            }
+            Action::Zoom { mode } => self.set_zoom(mode),
+            Action::NextWaiting { back } => self.next_waiting(back),
+            Action::Before => self.before(),
+            Action::Set {
+                session,
+                name,
+                effort,
+                profile,
+                shell,
+                switch,
+            } => self.set_settings(&session, name, effort, profile, shell, switch),
+            Action::Compact { session, focus } => self.compact(&session, focus),
+            Action::Rewind { session, to } => self.rewind(&session, &to),
+            Action::Fork { session } => self.fork(&session),
+            Action::Archive { session } => self.archive(&session),
+            Action::Delete { session } => self.delete(&session),
+            Action::Warm { session } => self.warm(&session),
+            Action::Withdraw { session, inputs } => self.withdraw(&session, inputs),
+            Action::Loadable { profile } => self.request_loadable(profile),
+            Action::Recall => self.request_recall(),
         }
         self.flow();
         self.encode(Vec::new())
@@ -359,7 +442,9 @@ impl Coordinator {
                     let shrunk = self
                         .current_mut()
                         .is_some_and(|hot| hot.tracked.trim_to_bytes(budget));
-                    if !shrunk {
+                    if shrunk {
+                        self.blocks_dirty = true;
+                    } else {
                         break;
                     }
                 }
