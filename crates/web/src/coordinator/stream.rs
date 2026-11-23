@@ -113,7 +113,8 @@ impl Coordinator {
                             &hot.withdrawing,
                         )
                     {
-                        let manual = hot.tracked.mirror().status.is_some();
+                        let manual = inputs.iter().any(|id| hot.withdrawing.contains(id))
+                            || hot.tracked.mirror().status.is_some();
                         withdrawn = Some(Withdrawn {
                             session: session.clone(),
                             text,

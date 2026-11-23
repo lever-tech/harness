@@ -2726,3 +2726,77 @@ fn set_action_supports_shell_and_switch() {
         json!({"tool": "mcp", "name": "slack", "on": false})
     );
 }
+
+#[test]
+fn manual_withdraw_racing_done_still_reports_withdrawn_notice() {
+    let mut page = Page::new();
+    page.act(json!({"type": "connect", "client": CLIENT}));
+    page.down(&hello());
+    page.down(&briefs(vec![brief(SESSION)]));
+    page.act(json!({"type": "select", "session": SESSION}));
+
+    let mut glance = Glance::default();
+    glance.queue.push(accepted(CLIENT, 9, "queued prompt"));
+    page.down(&Down::Event {
+        session: SESSION.into(),
+        event: Event::Head {
+            next: 0,
+            glance: Box::new(glance),
+            status: Some(Status {
+                run: 1,
+                phase: Phase::Thinking,
+                phase_elapsed_ms: 0,
+                turn_started_unix_ms: 0,
+                turn_elapsed_ms: 0,
+                attempt: 0,
+                retry: None,
+                call: None,
+            }),
+            runtime: Default::default(),
+            catchup: Vec::new(),
+        },
+    });
+
+    let wd = page.act(json!({"type": "withdraw", "session": SESSION}));
+    assert_eq!(sent(&wd, "withdraw")[0]["inputs"], json!([9]));
+
+    // Turn finishes before Record::Withdrawn arrives, clearing mirror status.
+    page.down(&Down::Event {
+        session: SESSION.into(),
+        event: Event::Status {
+            status: None,
+            runtime: Default::default(),
+        },
+    });
+
+    let recovered = page.down(&Down::Event {
+        session: SESSION.into(),
+        event: Event::Record {
+            seq: 0,
+            record: Arc::new(Record::Withdrawn { inputs: vec![9] }),
+        },
+    });
+    assert_eq!(
+        recovered["state"]["withdrawn"],
+        json!({"session": SESSION, "text": "queued prompt"})
+    );
+    assert_eq!(
+        recovered["state"]["notice"],
+        json!("withdrawn: back in the draft")
+    );
+}
+
+#[test]
+fn request_loadable_without_selected_session_sets_notice_and_sends_nothing() {
+    let mut page = Page::new();
+    page.act(json!({"type": "connect", "client": CLIENT}));
+    page.down(&hello());
+    page.down(&briefs(vec![brief(SESSION)]));
+
+    let answer = page.act(json!({"type": "loadable"}));
+    assert!(sent(&answer, "loadable").is_empty());
+    assert_eq!(
+        answer["state"]["notice"],
+        json!("not read: no session is open")
+    );
+}

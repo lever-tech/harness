@@ -227,16 +227,23 @@ impl RegistryHost for Host {
             Some((log, _, replayed)) => {
                 let mut frame = None;
                 let mut agent_descriptions = std::collections::BTreeMap::new();
+                let mut default_effort = None;
                 for record in opening {
                     match record {
                         Record::Frame(found) => frame = Some(found),
                         Record::Settings(settings) => {
                             agent_descriptions = settings.agent_descriptions;
+                            default_effort = settings.effort;
                         }
                         _ => {}
                     }
                 }
-                let profile = frame.map(|frame| (frame, shells, agent_descriptions));
+                let profile = frame.map(|frame| crate::actor::ResumedProfile {
+                    frame,
+                    shells,
+                    agent_descriptions,
+                    default_effort,
+                });
 
                 Actor::resume(log, replayed, machine, profile, workers, now)?
             }

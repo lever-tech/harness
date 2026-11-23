@@ -279,21 +279,24 @@ fn watch_loop(
             break;
         }
 
-        if fds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-            abnormal_exit = true;
-            break;
-        }
-
-        if fds[0].revents & libc::POLLIN != 0 {
-            let relevant = drain_messages(route_fd);
-            if relevant {
+        match handle_route_revents(fds[0].revents, || drain_messages(route_fd)) {
+            RouteAction::AbnormalExit => {
+                abnormal_exit = true;
+                break;
+            }
+            RouteAction::Relevant => {
                 pending_polls = pending_polls.saturating_add(1);
                 if debounce_ms <= 0 || pending_polls >= max_coalesce_polls {
                     pending_polls = 0;
                     flush_probe(&probe_state, online, &mut current, on_event);
                 }
+                continue;
             }
-            continue;
+            RouteAction::Continue => {
+                if fds[0].revents & (libc::POLLIN | libc::POLLERR) != 0 {
+                    continue;
+                }
+            }
         }
 
         if status == 0 && pending_polls > 0 {
@@ -331,40 +334,88 @@ fn flush_probe(
     }
 }
 
-fn drain_messages(fd: RawFd) -> bool {
-    let mut buf = [0u8; MESSAGE_BUFFER];
-    let mut saw_relevant = false;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DrainOutcome {
+    saw_relevant: bool,
+    saw_enobufs: bool,
+    fatal_error: bool,
+}
 
-    for _ in 0..DRAIN_LIMIT {
-        // SAFETY: `buf` is valid writable memory of length `MESSAGE_BUFFER`.
-        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
-        if n > 0 {
-            if is_relevant_message(&buf[..n as usize]) {
-                saw_relevant = true;
-            }
-            continue;
-        }
-        if n == 0 {
-            break;
-        }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RouteAction {
+    Continue,
+    Relevant,
+    AbnormalExit,
+}
 
-        let err = io::Error::last_os_error();
-        if err.kind() == io::ErrorKind::WouldBlock {
-            break;
-        }
-        if err.kind() == io::ErrorKind::Interrupted {
-            continue;
-        }
-        if err.raw_os_error() == Some(libc::ENOBUFS) {
-            // Netlink/route socket overflowed during a burst: something changed
-            // and we must keep draining until EAGAIN.
-            saw_relevant = true;
-            continue;
-        }
-        break;
+fn handle_route_revents(
+    revents: libc::c_short,
+    drain: impl FnOnce() -> DrainOutcome,
+) -> RouteAction {
+    if revents & (libc::POLLHUP | libc::POLLNVAL) != 0 {
+        return RouteAction::AbnormalExit;
     }
 
-    saw_relevant
+    if revents & (libc::POLLIN | libc::POLLERR) != 0 {
+        let outcome = drain();
+        if outcome.fatal_error {
+            return RouteAction::AbnormalExit;
+        }
+        if (revents & libc::POLLERR) != 0 && !outcome.saw_enobufs && !outcome.saw_relevant {
+            return RouteAction::AbnormalExit;
+        }
+        if outcome.saw_relevant {
+            return RouteAction::Relevant;
+        }
+    }
+
+    RouteAction::Continue
+}
+
+fn drain_messages(fd: RawFd) -> DrainOutcome {
+    drain_messages_with(|buf| {
+        // SAFETY: `buf` is valid writable memory of length `buf.len()`.
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+        if n >= 0 {
+            Ok(n as usize)
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    })
+}
+
+fn drain_messages_with(mut read: impl FnMut(&mut [u8]) -> io::Result<usize>) -> DrainOutcome {
+    let mut buf = [0u8; MESSAGE_BUFFER];
+    let mut outcome = DrainOutcome {
+        saw_relevant: false,
+        saw_enobufs: false,
+        fatal_error: false,
+    };
+
+    for _ in 0..DRAIN_LIMIT {
+        match read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if is_relevant_message(&buf[..n]) {
+                    outcome.saw_relevant = true;
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) if err.raw_os_error() == Some(libc::ENOBUFS) => {
+                // Netlink/route socket overflowed during a burst: something changed
+                // and we must keep draining until EAGAIN.
+                outcome.saw_enobufs = true;
+                outcome.saw_relevant = true;
+            }
+            Err(_) => {
+                outcome.fatal_error = true;
+                break;
+            }
+        }
+    }
+
+    outcome
 }
 
 /// Probes whether the host currently has at least one non-loopback UP+RUNNING
@@ -603,37 +654,55 @@ fn parse_rt_dump(buf: &[u8]) -> bool {
 
         if up && !excluded && has_dst {
             let entry_end = offset + msglen;
-            let sa_offset = offset + hdr_size;
-            // Need at least `sa_len` + `sa_family` (2 bytes).
-            if sa_offset + 2 <= entry_end {
-                let sa_len = usize::from(buf[sa_offset]);
-                let sa_family = i32::from(buf[sa_offset + 1]);
-                let avail = entry_end - sa_offset;
+            let mut pos = offset + hdr_size;
+            // Need at least `sa_len` + `sa_family` (2 bytes) for `RTA_DST`.
+            if pos + 2 <= entry_end {
+                let dst_len = usize::from(buf[pos]);
+                let dst_family = i32::from(buf[pos + 1]);
+                let addr_spec = match dst_family {
+                    // `sockaddr_in`: sa_len(1), sa_family(1), sin_port(2), sin_addr(4).
+                    libc::AF_INET => Some((4usize, 4usize)),
+                    // `sockaddr_in6`: sa_len(1), sa_family(1), sin6_port(2),
+                    // sin6_flowinfo(4), sin6_addr(16).
+                    libc::AF_INET6 => Some((8usize, 16usize)),
+                    _ => None,
+                };
 
-                if sa_len <= avail {
-                    match sa_family {
-                        // `sockaddr_in`: sa_len(1), sa_family(1), sin_port(2), sin_addr(4).
-                        libc::AF_INET
-                            if is_compressed_zero_addr(
-                                &buf[sa_offset..sa_offset + sa_len],
-                                4,
-                                4,
-                            ) =>
+                if let Some((addr_offset, addr_len)) = addr_spec
+                    && dst_len <= entry_end - pos
+                    && is_compressed_zero_addr(&buf[pos..pos + dst_len], addr_offset, addr_len)
+                {
+                    if (rtm.rtm_addrs & libc::RTA_NETMASK) == 0 {
+                        return true;
+                    }
+
+                    pos = pos.saturating_add(bsd_sa_step(dst_len));
+
+                    let mut valid = true;
+                    if (rtm.rtm_addrs & libc::RTA_GATEWAY) != 0 {
+                        if pos < entry_end {
+                            let gw_len = usize::from(buf[pos]);
+                            if gw_len <= entry_end - pos {
+                                pos = pos.saturating_add(bsd_sa_step(gw_len));
+                            } else {
+                                valid = false;
+                            }
+                        } else {
+                            valid = false;
+                        }
+                    }
+
+                    if valid && pos < entry_end {
+                        let mask_len = usize::from(buf[pos]);
+                        if mask_len <= entry_end - pos
+                            && is_compressed_zero_addr(
+                                &buf[pos..pos + mask_len],
+                                addr_offset,
+                                addr_len,
+                            )
                         {
                             return true;
                         }
-                        // `sockaddr_in6`: sa_len(1), sa_family(1), sin6_port(2),
-                        // sin6_flowinfo(4), sin6_addr(16).
-                        libc::AF_INET6
-                            if is_compressed_zero_addr(
-                                &buf[sa_offset..sa_offset + sa_len],
-                                8,
-                                16,
-                            ) =>
-                        {
-                            return true;
-                        }
-                        _ => {}
                     }
                 }
             }
@@ -643,6 +712,13 @@ fn parse_rt_dump(buf: &[u8]) -> bool {
     }
 
     false
+}
+
+/// Advances past one BSD routing `sockaddr` using 4-byte alignment (or 4 bytes
+/// when `sa_len == 0`).
+#[cfg(target_os = "macos")]
+fn bsd_sa_step(sa_len: usize) -> usize {
+    if sa_len == 0 { 4 } else { (sa_len + 3) & !3 }
 }
 
 /// Checks whether the address field starting at `addr_offset` (of width
@@ -1102,5 +1178,162 @@ eth0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0
         let compressed_v4_nonzero = [5u8, libc::AF_INET as u8, 0, 0, 10];
         let nonzero_entry = build_entry(libc::RTF_UP | libc::RTF_GATEWAY, &compressed_v4_nonzero);
         assert!(!parse_rt_dump(&nonzero_entry));
+    }
+
+    #[test]
+    fn pollerr_with_enobufs_recovers_while_other_errors_and_hup_exit() {
+        use std::collections::VecDeque;
+
+        // Linux NETLINK_ROUTE sets POLLERR when sk_err == ENOBUFS; draining
+        // ENOBUFS followed by WouldBlock must keep the watcher alive and trigger
+        // a re-probe.
+        let mut seq = VecDeque::from([
+            Err(io::Error::from_raw_os_error(libc::ENOBUFS)),
+            Err(io::Error::from(io::ErrorKind::WouldBlock)),
+        ]);
+        let action = handle_route_revents(libc::POLLERR, || {
+            drain_messages_with(|_| seq.pop_front().unwrap())
+        });
+        assert_eq!(action, RouteAction::Relevant);
+
+        // Non-ENOBUFS read error under POLLERR must exit abnormally.
+        let mut seq = VecDeque::from([Err(io::Error::from_raw_os_error(libc::EIO))]);
+        let action = handle_route_revents(libc::POLLERR, || {
+            drain_messages_with(|_| seq.pop_front().unwrap())
+        });
+        assert_eq!(action, RouteAction::AbnormalExit);
+
+        // Sticky POLLERR with immediate WouldBlock (no ENOBUFS, no data) must
+        // exit abnormally instead of spinning.
+        let mut seq = VecDeque::from([Err(io::Error::from(io::ErrorKind::WouldBlock))]);
+        let action = handle_route_revents(libc::POLLERR, || {
+            drain_messages_with(|_| seq.pop_front().unwrap())
+        });
+        assert_eq!(action, RouteAction::AbnormalExit);
+
+        // POLLHUP and POLLNVAL exit immediately without draining.
+        let mut called = false;
+        assert_eq!(
+            handle_route_revents(libc::POLLHUP, || {
+                called = true;
+                DrainOutcome {
+                    saw_relevant: true,
+                    saw_enobufs: true,
+                    fatal_error: false,
+                }
+            }),
+            RouteAction::AbnormalExit
+        );
+        assert!(!called);
+        assert_eq!(
+            handle_route_revents(libc::POLLNVAL, || {
+                called = true;
+                DrainOutcome {
+                    saw_relevant: true,
+                    saw_enobufs: true,
+                    fatal_error: false,
+                }
+            }),
+            RouteAction::AbnormalExit
+        );
+        assert!(!called);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_rt_dump_parser_requires_zero_netmask_when_rta_netmask_present() {
+        fn push_sa(buf: &mut Vec<u8>, sa: &[u8]) {
+            buf.extend_from_slice(sa);
+            let step = bsd_sa_step(sa.first().copied().map(usize::from).unwrap_or(0));
+            if sa.len() < step {
+                buf.resize(buf.len() + (step - sa.len()), 0);
+            }
+        }
+
+        fn build_addrs_entry(flags: i32, addrs: i32, sockaddrs: &[&[u8]]) -> Vec<u8> {
+            let hdr_size = std::mem::size_of::<libc::rt_msghdr>();
+            let mut payload = Vec::new();
+            for sa in sockaddrs {
+                push_sa(&mut payload, sa);
+            }
+            let total = hdr_size + payload.len();
+            // SAFETY: zero-initialized plain C struct.
+            let mut rtm: libc::rt_msghdr = unsafe { std::mem::zeroed() };
+            rtm.rtm_msglen = total as u16;
+            rtm.rtm_version = libc::RTM_VERSION as u8;
+            rtm.rtm_flags = flags;
+            rtm.rtm_addrs = addrs;
+
+            let mut out = vec![0u8; total];
+            // SAFETY: copying `rt_msghdr` bytes into `out[..hdr_size]`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    (&rtm as *const libc::rt_msghdr).cast::<u8>(),
+                    out.as_mut_ptr(),
+                    hdr_size,
+                );
+            }
+            out[hdr_size..].copy_from_slice(&payload);
+            out
+        }
+
+        let mut v4_zero = [0u8; 16];
+        v4_zero[0] = 16;
+        v4_zero[1] = libc::AF_INET as u8;
+
+        let mut v4_gw = [0u8; 16];
+        v4_gw[0] = 16;
+        v4_gw[1] = libc::AF_INET as u8;
+        v4_gw[4..8].copy_from_slice(&[192, 168, 1, 1]);
+
+        // 0.0.0.0/8 (compressed netmask with 255.0.0.0) must NOT count as default route.
+        let v4_slash8_mask = [5u8, 0, 0, 0, 255];
+        let v4_non_default = build_addrs_entry(
+            libc::RTF_UP | libc::RTF_GATEWAY,
+            libc::RTA_DST | libc::RTA_GATEWAY | libc::RTA_NETMASK,
+            &[&v4_zero, &v4_gw, &v4_slash8_mask],
+        );
+        assert!(!parse_rt_dump(&v4_non_default));
+
+        // 0.0.0.0/0 with sa_len == 0 netmask MUST count as default route.
+        let zero_len_mask = [0u8, 0, 0, 0];
+        let v4_default_zero_len = build_addrs_entry(
+            libc::RTF_UP | libc::RTF_GATEWAY,
+            libc::RTA_DST | libc::RTA_GATEWAY | libc::RTA_NETMASK,
+            &[&v4_zero, &v4_gw, &zero_len_mask],
+        );
+        assert!(parse_rt_dump(&v4_default_zero_len));
+
+        // ::/96 (non-zero IPv6 netmask) must NOT count as default route.
+        let mut v6_zero = [0u8; 28];
+        v6_zero[0] = 28;
+        v6_zero[1] = libc::AF_INET6 as u8;
+
+        let mut v6_gw = [0u8; 28];
+        v6_gw[0] = 28;
+        v6_gw[1] = libc::AF_INET6 as u8;
+        v6_gw[8] = 0xfe;
+        v6_gw[9] = 0x80;
+        v6_gw[23] = 1;
+
+        let mut v6_slash96_mask = [0u8; 20];
+        v6_slash96_mask[0] = 20;
+        v6_slash96_mask[1] = 0; // kernel often leaves sa_family = AF_UNSPEC
+        v6_slash96_mask[8..20].fill(0xff);
+        let v6_non_default = build_addrs_entry(
+            libc::RTF_UP | libc::RTF_GATEWAY,
+            libc::RTA_DST | libc::RTA_GATEWAY | libc::RTA_NETMASK,
+            &[&v6_zero, &v6_gw, &v6_slash96_mask],
+        );
+        assert!(!parse_rt_dump(&v6_non_default));
+
+        // ::/0 with full zero IPv6 netmask MUST count as default route.
+        let v6_zero_mask = [4u8, 0, 0, 0];
+        let v6_default = build_addrs_entry(
+            libc::RTF_UP | libc::RTF_GATEWAY,
+            libc::RTA_DST | libc::RTA_GATEWAY | libc::RTA_NETMASK,
+            &[&v6_zero, &v6_gw, &v6_zero_mask],
+        );
+        assert!(parse_rt_dump(&v6_default));
     }
 }

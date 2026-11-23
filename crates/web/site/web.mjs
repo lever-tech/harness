@@ -155,6 +155,7 @@ let focusHeld = false;
 let wantedSession = hashSession();
 
 const visits = new Map();
+const refusals = new Map();
 const rows = new Map();
 const heldEntries = new Map();
 const blockEntries = new Map();
@@ -303,6 +304,9 @@ function apply(answer, sent = null) {
   const wasCreating = prev?.creating === true;
   const wasOnline = online(prev);
   const next = answer.state;
+  const profilesUpdated = next.profiles !== undefined;
+  const loadableUpdated = next.loadable !== undefined;
+  const recallUpdated = next.recall !== undefined;
 
   if (prev) {
     if (next.sessions === undefined) next.sessions = prev.sessions;
@@ -318,11 +322,16 @@ function apply(answer, sent = null) {
 
   if (typeof answer.notify === 'string' && answer.notify !== '') maybeNotify(answer.notify);
   if (el.palette.open) {
-    if (palettePending?.kind === 'profile' && Array.isArray(state.profiles) && state.profiles.length > 0) {
+    if (
+      palettePending?.kind === 'profile' &&
+      (profilesUpdated || palettePending.text) &&
+      Array.isArray(state.profiles) &&
+      state.profiles.length > 0
+    ) {
       palettePending.choices = state.profiles;
       palettePending.text = false;
       renderPalette();
-    } else if (paletteMode === 'load' || paletteMode === 'recall') {
+    } else if ((paletteMode === 'load' && loadableUpdated) || (paletteMode === 'recall' && recallUpdated)) {
       renderPalette();
     }
   }
@@ -421,8 +430,7 @@ function settleRefused(sent, refusal) {
   const target = newer ? null : (visit ?? touchVisit(refusal.session));
 
   if (target === null) {
-    el.refusedText.textContent = refusal.text;
-    el.refused.hidden = false;
+    refusals.set(refusal.session, refusal.text);
   } else {
     target.draft = refusal.text;
     target.selection = [0, refusal.text.length];
@@ -944,6 +952,10 @@ function drawConversation(s) {
   el.stop.disabled = !live || (s?.stop_token ?? null) === stopSent;
   // The dock holds the turn's own state, and nothing of an idle one.
   el.turnState.hidden = el.phase.hidden && el.stop.hidden && el.continue.hidden;
+  const refused = s?.selected ? refusals.get(s.selected) : undefined;
+  el.refusedText.textContent = refused ?? '';
+  el.refused.hidden = refused === undefined;
+
   el.older.hidden = !s?.older;
   el.older.disabled = !live || !s?.earlier_ready;
 
@@ -1485,7 +1497,8 @@ function drawComposer(s) {
   el.draftLimit.textContent = full
     ? `${MAX_VISITED} sessions hold drafts. Clear one to write here, in its session or from the ones held here.`
     : '';
-  el.send.disabled = !ready || composing || !typed || !el.refused.hidden;
+  const hasRefusal = s?.selected ? refusals.has(s.selected) : false;
+  el.send.disabled = !ready || composing || !typed || hasRefusal;
 }
 
 // --- the seen sample: an end in view, in a focused page, following the tail
@@ -1682,7 +1695,7 @@ function submitDraft() {
   const s = state;
 
   if (blocked() || !s || s.connection !== 'online' || s.ready !== true || !s.selected) return;
-  if (composing || !el.refused.hidden) return;
+  if (composing || refusals.has(s.selected)) return;
 
   const text = visits.get(s.selected)?.draft ?? '';
 
@@ -1943,8 +1956,7 @@ function updateDraft() {
 }
 
 el.dismissRefusal.addEventListener('click', () => {
-  el.refused.hidden = true;
-  el.refusedText.textContent = '';
+  if (state?.selected) refusals.delete(state.selected);
   schedule();
 });
 
@@ -2408,6 +2420,7 @@ function activatePaletteItem(item) {
       el.profile.focus();
       return;
     case 'load':
+      if (!session) return closePalette();
       paletteMode = 'load';
       paletteSelected = 0;
       el.paletteQuery.value = '';

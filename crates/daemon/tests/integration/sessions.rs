@@ -1965,3 +1965,43 @@ fn editing_agent_description_and_profile_effort_refreshes_on_next_turn() {
     assert!(first.to_string().contains("Initial triage"));
     assert!(second.to_string().contains("Updated deep analysis"));
 }
+
+#[test]
+fn resuming_saved_session_reconciles_obsolete_effort_when_profile_efforts_narrow() {
+    let root = tempdir();
+    let config = root.path().join("config.yaml");
+    let peer = Peer::start(vec![response(&chat(None)), response(&chat(None))]);
+    let mut first_profile = prof("model-v1", &peer.url, json!({"effort": "high"}));
+    first_profile["model"]["efforts"] = json!(["low", "medium", "high"]);
+    write(&config, json!({"profiles": {"parent": first_profile}}));
+
+    let running = Running::new(root.path(), &config);
+    let events = running.begin(Vec::new(), None);
+    assert_eq!(running.submit_prompt(1, "turn one"), Ok(()));
+    wait_completed(&events);
+    drop(running);
+
+    // Narrow offered efforts and change model before cold-resuming the saved session.
+    let mut second_profile = prof("model-v2", &peer.url, json!({"effort": "medium"}));
+    second_profile["model"]["efforts"] = json!(["low", "medium"]);
+    write(&config, json!({"profiles": {"parent": second_profile}}));
+
+    let resumed = Running::new(root.path(), &config);
+    let (view, events) = mpsc::sync_channel(256);
+    resumed.mail(Mail::Subscribe {
+        after: None,
+        view: view.into(),
+    });
+    assert_eq!(resumed.submit_prompt(2, "turn two"), Ok(()));
+    wait_completed(&events);
+    drop(resumed);
+
+    let requests = peer.finish();
+    assert_eq!(requests.len(), 2);
+    let first = body(&requests[0]);
+    let second = body(&requests[1]);
+    assert_eq!(first["model"], "model-v1");
+    assert_eq!(first["reasoning_effort"], "high");
+    assert_eq!(second["model"], "model-v2");
+    assert_eq!(second["reasoning_effort"], "medium");
+}
