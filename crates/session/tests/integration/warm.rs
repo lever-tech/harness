@@ -4,12 +4,12 @@ use super::common::*;
 use lh_core::{
     conversation::{Message, Role},
     error::{Error, Fact},
-    model::{ModelResult, Wire},
+    model::{Effort, ModelResult, Wire},
     status::Phase,
     usage::{Speed, Usage},
 };
 use lh_session::{
-    machine::{Effect, Exchange, Input, Purpose},
+    machine::{Effect, Exchange, Input, Purpose, settings::SettingsChange},
     record::Record,
 };
 
@@ -256,4 +256,153 @@ fn a_prompt_that_waits_for_a_warm_takes_its_turn_after() {
     assert_eq!(request.purpose, Purpose::Reply);
     let last = request.messages.last().unwrap();
     assert_eq!(last.content.as_deref(), Some("more"));
+}
+
+#[test]
+fn idle_only_settings_during_a_warm_are_refused() {
+    let mut session = answered();
+    warm(&mut session, 7);
+    assert!(!session.machine.is_idle());
+    let before = session.log.len();
+
+    session.effects.clear();
+    session.feed(Input::Settings {
+        client: CLIENT.into(),
+        key: 8,
+        change: Box::new(SettingsChange {
+            profile: Some("other".into()),
+            ..SettingsChange::default()
+        }),
+    });
+    assert_eq!(refused(&session, 8), Some("SessionBusy".into()));
+    assert_eq!(session.log.len(), before);
+
+    session.effects.clear();
+    session.feed(Input::Settings {
+        client: CLIENT.into(),
+        key: 9,
+        change: Box::new(SettingsChange {
+            shell: Some(("shell".into(), vec!["bash".into()])),
+            ..SettingsChange::default()
+        }),
+    });
+    assert_eq!(refused(&session, 9), Some("SessionBusy".into()));
+    assert_eq!(session.log.len(), before);
+}
+
+#[test]
+fn name_and_effort_during_a_warm_settle_when_it_ends() {
+    let mut session = answered();
+    warm(&mut session, 7);
+    let warm_id = session.request();
+    let before = session.log.len();
+
+    session.effects.clear();
+    session.feed(Input::Settings {
+        client: CLIENT.into(),
+        key: 8,
+        change: Box::new(SettingsChange {
+            name: Some(Some("renamed".into())),
+            effort: Some(Some(Effort::High)),
+            ..SettingsChange::default()
+        }),
+    });
+
+    assert_eq!(refused(&session, 8), None);
+    assert!(session.machine.settings_pending());
+    assert_eq!(session.log.len(), before);
+
+    session.prompt("next");
+    session.effects.clear();
+    session.feed(Input::Replied {
+        request: warm_id,
+        exchange: Box::new(measured(spoke("w"), usage(100, 1))),
+    });
+
+    assert_eq!(warmed(&session), Some(None));
+    assert!(!session.machine.settings_pending());
+    let settings = session.machine.state().settings().unwrap();
+    assert_eq!(settings.name.as_deref(), Some("renamed"));
+    assert_eq!(settings.effort, Some(Effort::High));
+    assert_eq!(
+        session.machine.state().frame().unwrap().effort,
+        Some(Effort::High)
+    );
+
+    // The queued prompt begins after settings settled, so its request carries
+    // the updated effort.
+    let (_, request) = session.request_body();
+    assert_eq!(request.purpose, Purpose::Reply);
+    assert_eq!(request.frame.effort, Some(Effort::High));
+}
+
+#[test]
+fn stopping_a_warm_cancels_it_cleanly_and_does_not_strand_stopping() {
+    let mut session = answered();
+    let done_before = session
+        .log
+        .iter()
+        .filter(|record| matches!(record, Record::Done(_)))
+        .count();
+
+    warm(&mut session, 7);
+    let warm_id = session.request();
+
+    session.feed(Input::Settings {
+        client: CLIENT.into(),
+        key: 8,
+        change: Box::new(SettingsChange {
+            name: Some(Some("after-stop".into())),
+            ..SettingsChange::default()
+        }),
+    });
+    assert!(session.machine.settings_pending());
+
+    session.effects.clear();
+    session.feed(Input::Stop);
+
+    assert!(session.has(|effect| matches!(effect, Effect::Abort { id } if *id == warm_id)));
+    assert_eq!(warmed(&session), Some(Some(Error::CANCELLED.into())));
+    assert!(session.machine.is_idle());
+    assert_eq!(session.phase(), None);
+    assert!(session.machine.state().turn().is_none());
+    assert!(!session.machine.settings_pending());
+    assert_eq!(
+        session.machine.state().settings().unwrap().name.as_deref(),
+        Some("after-stop"),
+    );
+
+    let done_after = session
+        .log
+        .iter()
+        .filter(|record| matches!(record, Record::Done(_)))
+        .count();
+    assert_eq!(done_after, done_before);
+
+    // Late reply from the aborted warm request is ignored.
+    let log_len = session.log.len();
+    session.effects.clear();
+    session.feed(Input::Replied {
+        request: warm_id,
+        exchange: Box::new(measured(Err(Error::new(Error::CANCELLED)), usage(0, 0))),
+    });
+    assert!(session.effects.is_empty());
+    assert_eq!(session.log.len(), log_len);
+
+    // A subsequent turn runs to completion: `stopping` was not stranded.
+    session.prompt("after");
+    session.reply(answer("ok"));
+    assert!(session.machine.is_idle());
+    assert_eq!(
+        session
+            .machine
+            .state()
+            .context()
+            .last()
+            .unwrap()
+            .message
+            .content
+            .as_deref(),
+        Some("ok"),
+    );
 }
