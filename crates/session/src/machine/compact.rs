@@ -1,5 +1,5 @@
 //! A summary is a request stage; only its successful edit changes context.
-use super::{Effect, Machine, Now, Stage};
+use super::{Effect, Machine, Now, request::RequestMode};
 use crate::record::{Edit, EditKind, Entry, Outcome, Record};
 use lh_core::{
     compaction::{Policy, estimate, overhead},
@@ -118,7 +118,7 @@ impl Machine {
         focus: Option<String>,
         now: Now,
     ) -> Result<()> {
-        let error = if !matches!(self.stage, Stage::Idle) {
+        let error = if !self.is_idle() {
             Some(Error::new("SessionBusy"))
         } else if self.state.frame().is_none() || !self.has_new_work() {
             Some(Error::new("NothingToCompact"))
@@ -143,10 +143,8 @@ impl Machine {
         manual: bool,
         now: Now,
     ) -> Result<()> {
-        let prepared = self.prepare_compact(focus, manual);
-
-        match prepared {
-            Ok(compacting) => self.compacting = Some(compacting),
+        let mut compacting = match self.prepare_compact(focus, manual) {
+            Ok(compacting) => Box::new(compacting),
             Err(error) if manual => return self.finish(Outcome::Failed, Some(error), now),
             Err(_) => {
                 self.summary_failed = true;
@@ -157,13 +155,13 @@ impl Machine {
 
                 return self.step(now);
             }
+        };
+
+        if let Err(error) = self.summary_input(&mut compacting, false) {
+            return self.compact_failed(compacting, error, now);
         }
 
-        if let Err(error) = self.summary_input(false) {
-            return self.compact_failed(error, now);
-        }
-
-        self.request(1, Default::default(), now)
+        self.request(RequestMode::Summary(compacting), 1, Default::default(), now)
     }
 
     /// Adds focus to the instruction and selects stable sources to retain.
@@ -221,13 +219,12 @@ impl Machine {
 
     /// Builds summary input without changing context. An oversized input gets
     /// one deterministic reduction, and an unchanged reduction is never sent.
-    fn summary_input(&mut self, reduced: bool) -> Result<()> {
+    fn summary_input(&self, compacting: &mut Compacting, reduced: bool) -> Result<()> {
         let window = self.window();
         // What the provider counted, not the local estimate: opaque replay
         // weighs its sealed size here but fewer tokens there, and an estimate
         // above the window must not refuse input the provider would take.
         let used = self.context_tokens();
-        let compacting = self.compacting.as_mut().expect("summary stage");
         compacting.reduced = reduced;
 
         let mut input = compacting.policy.input(&compacting.original, reduced)?;
@@ -251,7 +248,7 @@ impl Machine {
                 return Err(paused());
             }
 
-            return self.summary_input(true);
+            return self.summary_input(compacting, true);
         }
 
         let messages = input.into_iter().skip(1);
@@ -262,23 +259,23 @@ impl Machine {
 
     /// Tries the single overflow recovery or ends the summary unchanged.
     /// Only an unreduced automatic failure may continue with fitting context.
-    pub(super) fn compact_failed(&mut self, error: Error, now: Now) -> Result<()> {
-        let compacting = self.compacting.as_ref();
-        let manual = compacting.is_none_or(|compact| compact.manual);
-        let reduced = compacting.is_some_and(|compact| compact.reduced);
-
-        if overflow(&error) && self.compacting.is_some() && !reduced {
-            if self.summary_input(true).is_ok() {
-                return self.request(1, Default::default(), now);
+    pub(super) fn compact_failed(
+        &mut self,
+        mut compacting: Box<Compacting>,
+        error: Error,
+        now: Now,
+    ) -> Result<()> {
+        if overflow(&error) && !compacting.reduced {
+            if self.summary_input(&mut compacting, true).is_ok() {
+                return self.request(RequestMode::Summary(compacting), 1, Default::default(), now);
             }
 
             return self.finish(Outcome::Failed, Some(paused()), now);
         }
 
-        self.compacting = None;
         self.summary_failed = true;
 
-        if manual || reduced || !self.fits() {
+        if compacting.manual || compacting.reduced || !self.fits() {
             let error = if !self.fits() { paused() } else { error };
 
             return self.finish(Outcome::Failed, Some(error), now);
@@ -292,7 +289,12 @@ impl Machine {
     /// The context it begins says what the session works with as a
     /// conversation's first does, before its first prompt: of all that
     /// what it keeps does not say.
-    pub(super) fn summarized(&mut self, summary: Message, now: Now) -> Result<()> {
+    pub(super) fn summarized(
+        &mut self,
+        compacting: Box<Compacting>,
+        summary: Message,
+        now: Now,
+    ) -> Result<()> {
         let content_valid = summary
             .content
             .as_ref()
@@ -301,10 +303,8 @@ impl Machine {
             summary.role == Role::Assistant && summary.tool_calls.is_empty() && content_valid;
 
         if !valid {
-            return self.compact_failed(Error::new("InvalidSummary"), now);
+            return self.compact_failed(compacting, Error::new("InvalidSummary"), now);
         }
-
-        let compacting = self.compacting.take().expect("summary stage");
         let mut checkpoint = Message::text(Role::Assistant, summary.content.unwrap());
         checkpoint.prompt = Some(Prompt::Checkpoint);
 

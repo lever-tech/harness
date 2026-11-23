@@ -709,7 +709,7 @@ impl<W: Workers> Actor<W> {
         // keeps its old directory for the target `-`.
         let before = self.cwds();
 
-        if self.machine.state().turn().is_none()
+        if self.machine.is_idle()
             && let Err(error) = self.resolve(&mut change)
         {
             self.workers.adopt(false);

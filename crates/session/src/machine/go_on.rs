@@ -1,5 +1,5 @@
 //! Going on: a turn that did not end well is taken up with no new prompt.
-use super::{Effect, Machine, Now, Stage};
+use super::{Effect, Machine, Now};
 use crate::{
     fold::Slot,
     record::{Record, Seq},
@@ -26,7 +26,7 @@ impl Machine {
         now: Now,
     ) -> Result<()> {
         let error = match self.resumable() {
-            _ if !matches!(self.stage, Stage::Idle) => Error::new("SessionBusy"),
+            _ if !self.is_idle() => Error::new("SessionBusy"),
             None => Error::new("NothingToContinue"),
 
             Some(back) => {
