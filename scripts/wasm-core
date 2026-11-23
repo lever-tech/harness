@@ -1,0 +1,15 @@
+#!/bin/sh
+# The portable crates build for the browser target. With Cargo's edges and
+# their `clippy.toml` lists of host calls, this is their fence.
+set -eu
+exec cargo check --offline --locked \
+  -p lh-core \
+  -p lh-wire \
+  -p lh-yaml \
+  -p lh-config \
+  -p lh-front \
+  -p lh-session \
+  -p lh-view \
+  -p lh-web \
+  --target wasm32-unknown-unknown \
+  "$@"
