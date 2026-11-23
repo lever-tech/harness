@@ -189,10 +189,6 @@ impl Client {
             .clear();
     }
 
-    pub(crate) fn close(&self) {
-        self.clear_pool();
-    }
-
     pub fn clock(&self) -> &Clock {
         &self.clock
     }
