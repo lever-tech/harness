@@ -6,6 +6,9 @@ use lh_core::error::Error;
 use lh_wire::sse::Events;
 use std::collections::VecDeque;
 
+/// Bounded retired tokens/sessions still guarded after rotation (total secrets <= 65).
+const RETIRED_LIMIT: usize = 16;
+
 pub(super) struct Http {
     client: Arc<Client>,
     url: String,
@@ -15,6 +18,8 @@ pub(super) struct Http {
     session: Option<String>,
     credentials: Box<dyn Credentials>,
     pinned: Option<Vec<(String, String)>>,
+    identity: Option<Identity>,
+    retired: VecDeque<String>,
     routing: BTreeMap<String, Result<Vec<routing::Annotation>, Failure>>,
     incoming: VecDeque<Vec<u8>>,
     routing_bytes: usize,
@@ -59,6 +64,8 @@ impl Http {
             session: None,
             credentials: Box::new(credentials),
             pinned: None,
+            identity: None,
+            retired: VecDeque::new(),
             routing: BTreeMap::new(),
             incoming: VecDeque::new(),
             routing_bytes: 0,
@@ -76,7 +83,7 @@ impl Http {
         &mut self,
         bytes: &[u8],
         until: Until<'_>,
-    ) -> Result<(Value, Vec<(String, String)>), Failure> {
+    ) -> Result<Option<(Value, Headers)>, Failure> {
         if let Some(stop) = stopped(self.client.clock(), until) {
             return Err(stop);
         }
@@ -98,27 +105,111 @@ impl Http {
             }
             dialect::metadata(&mut message["params"]);
         }
-        let headers = self.request_headers(&message, &method, until)?;
+        let (creds, reinitialized) = self.acquire_credentials(&method, until)?;
+        if reinitialized && method == "notifications/initialized" {
+            return Ok(None);
+        }
+        let headers = self.request_headers(&message, &method, creds)?;
         if let Some(stop) = stopped(self.client.clock(), until) {
             return Err(stop);
         }
-        Ok((message, headers))
+        Ok(Some((message, headers)))
+    }
+
+    fn retire(&mut self, secret: String) {
+        if secret.is_empty() || self.retired.iter().any(|held| held == &secret) {
+            return;
+        }
+        if self.retired.len() == RETIRED_LIMIT {
+            self.retired.pop_front();
+        }
+        self.retired.push_back(secret);
+    }
+
+    fn acquire_credentials(
+        &mut self,
+        method: &str,
+        until: Until<'_>,
+    ) -> Result<(Headers, bool), Failure> {
+        let (headers, identity) = self.credentials.acquire(until)?;
+        credential_headers(&headers)?;
+        let Some(held) = self.pinned.as_ref() else {
+            self.pinned = Some(headers.clone());
+            self.identity = identity;
+            return Ok((headers, false));
+        };
+        let (held_auth, held_rest) = split_headers(held);
+        let (next_auth, next_rest) = split_headers(&headers);
+        if held_rest != next_rest {
+            return Err(protocol("credentials changed; start a new operation"));
+        }
+        if held_auth == next_auth && self.identity == identity {
+            self.pinned = Some(headers.clone());
+            return Ok((headers, false));
+        }
+        let retired_token = if held_auth != next_auth {
+            let Some(old_token) = bearer_token(held_auth) else {
+                return Err(protocol("credentials changed; start a new operation"));
+            };
+            if bearer_token(next_auth).is_none() {
+                return Err(protocol("credentials changed; start a new operation"));
+            }
+            Some(old_token.to_owned())
+        } else {
+            None
+        };
+        let same_identity = self.identity.is_some() && self.identity == identity;
+        if let Some(token) = retired_token {
+            self.retire(token);
+        }
+        self.pinned = Some(headers.clone());
+        self.identity = identity;
+        if !same_identity {
+            if let Some(session) = self.session.take() {
+                self.retire(session);
+            }
+            if self.dialect == McpDialect::Legacy && method != "initialize" {
+                self.reinitialize(&headers, until)?;
+                return Ok((headers, true));
+            }
+        }
+        Ok((headers, false))
+    }
+
+    fn reinitialize(
+        &mut self,
+        creds: &[(String, String)],
+        until: Until<'_>,
+    ) -> Result<(), Failure> {
+        self.version = VERSIONS[0].into();
+        let init = json!({
+            "jsonrpc": "2.0",
+            "id": 0,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": VERSIONS[0],
+                "capabilities": {},
+                "clientInfo": {"name": NAME, "version": env!("CARGO_PKG_VERSION")},
+            }
+        });
+        let headers = self.request_headers(&init, "initialize", creds.to_vec())?;
+        self.dispatch(&init, &headers, until)?;
+        self.incoming.pop_back();
+        let ack = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized",
+        });
+        let headers = self.request_headers(&ack, "notifications/initialized", creds.to_vec())?;
+        self.dispatch(&ack, &headers, until)?;
+        Ok(())
     }
 
     fn request_headers(
-        &mut self,
+        &self,
         message: &Value,
         method: &str,
-        until: Until<'_>,
+        mut headers: Vec<(String, String)>,
     ) -> Result<Vec<(String, String)>, Failure> {
-        let mut headers = self.credentials.headers(until)?;
-        credential_headers(&headers)?;
-        if self.pinned.as_ref().is_some_and(|held| held != &headers) {
-            return Err(protocol("credentials changed; start a new operation"));
-        }
-        if self.pinned.is_none() {
-            self.pinned = Some(headers.clone());
-        }
         if method == "tools/call" {
             let name = message["params"]["name"]
                 .as_str()
@@ -304,14 +395,18 @@ impl Http {
             let value = if name.eq_ignore_ascii_case("authorization") {
                 value
                     .split_once(' ')
-                    .map_or(value.as_str(), |(_, token)| token)
+                    .map_or(value.as_str(), |(_, token)| token.trim_start())
             } else {
                 value.as_str()
             };
+            if value.is_empty() {
+                return None;
+            }
             Some(Some(value))
         });
         let mut secrets: Vec<_> = secrets.collect();
         secrets.push(self.session.as_deref());
+        secrets.extend(self.retired.iter().map(|secret| Some(secret.as_str())));
         guard::check(&bytes, &message, &secrets, self.client.clock(), until).map_err(|error| match error.name() {
             Error::CANCELLED => Failure::Cancelled,
             "RequestTimeout" => Failure::Timeout,
@@ -435,15 +530,29 @@ impl Transport for Http {
 
 impl Http {
     fn exchange(&mut self, bytes: &[u8], until: Until<'_>) -> Result<(), Failure> {
-        let (message, headers) = self.prepare(bytes, until)?;
-        let body = serde_json::to_vec(&message).map_err(|_| protocol("request encoding failed"))?;
+        let Some((message, headers)) = self.prepare(bytes, until)? else {
+            return Ok(());
+        };
+        self.dispatch(&message, &headers, until)
+    }
+
+    fn dispatch(
+        &mut self,
+        message: &Value,
+        headers: &[(String, String)],
+        until: Until<'_>,
+    ) -> Result<(), Failure> {
+        if let Some(stop) = stopped(self.client.clock(), until) {
+            return Err(stop);
+        }
+        let body = serde_json::to_vec(message).map_err(|_| protocol("request encoding failed"))?;
         if body.len() > OUTPUT_LIMIT {
             return Err(protocol("request limit"));
         }
         let remaining = until.0.saturating_duration_since(self.client.clock().now());
         let options = Request {
             body: &body,
-            headers: &headers,
+            headers,
             timeout_ms: remaining.as_millis().clamp(1, u128::from(u32::MAX)) as u32,
             deadline: Some(until.0),
             response_limit: OUTPUT_LIMIT,
@@ -452,8 +561,8 @@ impl Http {
         #[cfg(test)]
         if self.transcript.is_some() {
             return self
-                .scripted(&message, &headers, until)
-                .map_err(|error| after_dispatch(error, &message));
+                .scripted(message, headers, until)
+                .map_err(|error| after_dispatch(error, message));
         }
         let client = self.client.clone();
         let unsent = client
@@ -474,8 +583,31 @@ impl Http {
                     .map_err(|_| protocol("invalid session header"))?
             },
         };
-        self.accept(&message, reply, &mut response, until)
-            .map_err(|error| after_dispatch(error, &message))
+        self.accept(message, reply, &mut response, until)
+            .map_err(|error| after_dispatch(error, message))
+    }
+}
+
+fn split_headers(headers: &[(String, String)]) -> (Option<&str>, Vec<(&str, &str)>) {
+    let mut auth = None;
+    let mut rest = Vec::with_capacity(headers.len());
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case("authorization") {
+            auth = Some(value.as_str());
+        } else {
+            rest.push((name.as_str(), value.as_str()));
+        }
+    }
+    rest.sort_unstable();
+    (auth, rest)
+}
+
+fn bearer_token(value: Option<&str>) -> Option<&str> {
+    let (scheme, token) = value?.split_once(' ')?;
+    if scheme.eq_ignore_ascii_case("bearer") && credentials::access_token(token).is_ok() {
+        Some(token)
+    } else {
+        None
     }
 }
 

@@ -16,15 +16,17 @@ struct Grant {
     scope: Option<String>,
 }
 
-pub(super) fn grant(
+#[allow(clippy::too_many_arguments)]
+fn exchange(
     net: &mut net::Network,
     endpoint: &str,
     body: &str,
     client_id: &str,
     previous: Option<String>,
     scopes: &[String],
+    login_id: Option<String>,
     until: Until<'_>,
-) -> Result<Token> {
+) -> Result<std::result::Result<Token, u16>> {
     lh_config::layer::mcp_oauth_url(endpoint)?;
     let issued = net.clock.wall_ms();
     let response = net.request(
@@ -36,7 +38,7 @@ pub(super) fn grant(
         until,
     )?;
     if response.status != 200 {
-        return Err(Error::new("LoginRequired"));
+        return Ok(Err(response.status));
     }
     let grant: Grant =
         serde_json::from_value(response.json()?).map_err(|_| Error::new("InvalidOAuthResponse"))?;
@@ -59,10 +61,29 @@ pub(super) fn grant(
         refresh_at_ms: issued.saturating_add(grant.expires_in * 900),
         scopes: received,
         client_id: client_id.into(),
+        token_endpoint: Some(endpoint.into()),
+        login_id,
     };
     token.validate()?;
     check(&net.clock, until)?;
-    Ok(token)
+    Ok(Ok(token))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn grant(
+    net: &mut net::Network,
+    endpoint: &str,
+    body: &str,
+    client_id: &str,
+    previous: Option<String>,
+    scopes: &[String],
+    login_id: Option<String>,
+    until: Until<'_>,
+) -> Result<Token> {
+    exchange(
+        net, endpoint, body, client_id, previous, scopes, login_id, until,
+    )?
+    .map_err(|_| Error::new("LoginRequired"))
 }
 
 pub(super) fn registration(
@@ -100,27 +121,36 @@ pub(super) fn registration(
         .ok_or(Error::new("OAuthRegistrationFailed"))
 }
 
+/// Returns `Ok(None)` only on 404/405 so the caller can re-discover `token_endpoint`.
 pub(super) fn refresh(
     net: &mut net::Network,
     remote: &RemoteMcp,
-    meta: &discovery::Metadata,
-    old: Token,
+    endpoint: &str,
+    old: &Token,
     until: Until<'_>,
-) -> Result<Token> {
-    let refresh = old.refresh_token.ok_or(Error::new("LoginRequired"))?;
+) -> Result<Option<Token>> {
+    let refresh = old
+        .refresh_token
+        .as_deref()
+        .ok_or(Error::new("LoginRequired"))?;
     let body = form(&[
         ("grant_type", "refresh_token"),
-        ("refresh_token", &refresh),
+        ("refresh_token", refresh),
         ("client_id", &old.client_id),
         ("resource", &remote.url),
     ]);
-    grant(
+    match exchange(
         net,
-        &meta.token_endpoint,
+        endpoint,
         &body,
         &old.client_id,
-        Some(refresh),
+        Some(refresh.to_owned()),
         &old.scopes,
+        old.login_id.clone(),
         until,
-    )
+    )? {
+        Ok(token) => Ok(Some(token)),
+        Err(404 | 405) => Ok(None),
+        Err(_) => Err(Error::new("LoginRequired")),
+    }
 }

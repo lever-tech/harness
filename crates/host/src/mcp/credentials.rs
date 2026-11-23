@@ -83,7 +83,19 @@ enum Source {
 }
 impl Credentials for Native {
     fn headers(&mut self, until: Until<'_>) -> std::result::Result<Vec<(String, String)>, Failure> {
-        let token = (|| {
+        self.acquire(until).map(|(headers, _)| headers)
+    }
+    fn refused(&mut self, _challenge: &str) {
+        match &mut self.source {
+            Source::Command { cached, .. } => *cached = None,
+            Source::OAuth(oauth) => oauth.refused(),
+        }
+    }
+    fn acquire(
+        &mut self,
+        until: Until<'_>,
+    ) -> std::result::Result<(Vec<(String, String)>, Option<super::Identity>), Failure> {
+        let (token, identity) = (|| {
             check(&self.clock, until)?;
             match &mut self.source {
                 Source::Command {
@@ -104,7 +116,7 @@ impl Credentials for Native {
                             None => command_token(command, context, &self.clock, until)?,
                         });
                     }
-                    Ok(cached.as_ref().expect("filled").clone())
+                    Ok((cached.as_ref().expect("filled").clone(), None))
                 }
                 Source::OAuth(oauth) => oauth.token(until),
             }
@@ -113,13 +125,7 @@ impl Credentials for Native {
         check(&self.clock, until).map_err(|error| failure(error, self.oauth_server.as_deref()))?;
         let mut headers = self.static_headers.clone();
         headers.push(("authorization".into(), format!("Bearer {token}")));
-        Ok(headers)
-    }
-    fn refused(&mut self, _challenge: &str) {
-        match &mut self.source {
-            Source::Command { cached, .. } => *cached = None,
-            Source::OAuth(oauth) => oauth.refused(),
-        }
+        Ok((headers, identity))
     }
 }
 
@@ -307,6 +313,15 @@ impl Credentials for Shared {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .refused(challenge);
+    }
+    fn acquire(
+        &mut self,
+        until: Until<'_>,
+    ) -> std::result::Result<(Vec<(String, String)>, Option<super::Identity>), Failure> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .acquire(until)
     }
 }
 
