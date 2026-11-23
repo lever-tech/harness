@@ -447,3 +447,38 @@ fn an_off_list_root_is_deleted_by_its_exact_id() {
 
     inbox.send(Post::Close).ok().unwrap();
 }
+
+#[test]
+fn shutdown_cancels_and_joins_in_flight_fs_worker_cleanly() {
+    let dir = Dir::new();
+    let root = sessions(&dir);
+    lh_host::file::create_dir(&root).unwrap();
+
+    let (registry, posts) = Registry::new(root.clone(), Threads, 8);
+    let inbox = registry.inbox();
+    let thread = thread::spawn(move || registry.run(posts, || Moment::from_millis(0)));
+
+    let (id, _) = begun(&inbox);
+    let (reply_tx, reply_rx) = channel();
+    inbox
+        .send(Post::Fork {
+            id,
+            reply: reply_tx.into(),
+        })
+        .unwrap();
+    inbox.send(Post::Close).unwrap();
+
+    // Joining the registry thread guarantees `Registry::drop` -> `FsWorker::drop`
+    // has cancelled and joined the FS worker before returning.
+    thread.join().unwrap();
+
+    // The fork either finished cleanly before cancel or was cancelled cleanly;
+    // either way no partial `.fork-*` directory remains beside `sessions`.
+    let _ = reply_rx.try_recv();
+    let leftovers: Vec<_> = std::fs::read_dir(dir.0.path())
+        .unwrap()
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(".fork-"))
+        .collect();
+    assert!(leftovers.is_empty(), "leftover partial fork: {leftovers:?}");
+}

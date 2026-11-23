@@ -1,8 +1,7 @@
 //! Local Up/Down: private Unix sockets, newline JSON, a byte-bounded backlog
 //! per client. Sinks encode without waiting; only socket threads do I/O.
 use crate::{
-    actor::Sink,
-    connection::{Connection, House},
+    connection::{Connection, DownSink, House},
     journal::Journal,
     log::RECORD_LIMIT,
     registry::Post,
@@ -10,7 +9,7 @@ use crate::{
 };
 use lh_core::error::{Error, Fact, Result};
 use lh_host::{
-    file::{Directory, Locked},
+    file::{self, Directory, Locked, Open},
     socket::{self as host, reader::Reader},
 };
 use lh_session::protocol::{Down, Up};
@@ -36,6 +35,10 @@ use std::{
 
 pub const NAME: &str = "daemon.sock";
 pub const LOG: &str = "daemon.log";
+pub const LOG_PREVIOUS: &str = "daemon.log.1";
+/// Diagnostic logs larger than this are rotated on daemon startup, under the
+/// exclusive state-directory lock.
+pub const LOG_MAX_BYTES: u64 = 4 * 1024 * 1024;
 /// JSON bytes, not counting the newline. Four maximum log lines plus an
 /// envelope fit without encoding records as strings and escaping them twice.
 pub const LINE_LIMIT: usize = crate::transport::LINE_LIMIT;
@@ -67,6 +70,16 @@ impl Server {
     /// `build` is which lh this owner is, as its clients say theirs: see
     /// `Up::Hello`. An owner with an empty one leaves for no client.
     pub fn bind(path: &Path, build: String, journal: Journal) -> Result<Self> {
+        Self::bind_with(path, build, |_| journal)
+    }
+
+    /// Like [`Server::bind`], constructing the [`Journal`] inside `make_journal`
+    /// only after the exclusive state-directory lock is acquired.
+    pub fn bind_with(
+        path: &Path,
+        build: String,
+        make_journal: impl FnOnce(&Directory) -> Journal,
+    ) -> Result<Self> {
         let _directory = if path.exists() {
             Directory::open(path)?
         } else {
@@ -83,6 +96,7 @@ impl Server {
         let Ok(gate) = Locked::take(gate)? else {
             return Err(Error::new("SocketInUse"));
         };
+        let journal = make_journal(&directory);
         let bound = host::PrivateSocket::bind(directory, NAME, ".daemon.lock")?;
 
         // Whoever accepts waits in `poll`, beside what else may wake it: an
@@ -146,6 +160,24 @@ impl Server {
         };
         Peer::start(stream, registry, self.house.clone(), permit)
     }
+}
+
+/// Opens `daemon.log` for appending, rotating it to `daemon.log.1` (or
+/// truncating as a fallback) when it exceeds `LOG_MAX_BYTES`. Call while
+/// holding the exclusive state-directory lock.
+pub fn open_log(state: &Directory) -> Result<std::fs::File> {
+    if let Some(existing) = file::missing(state.file(LOG, Open::Read))?
+        && existing.metadata()?.len() > LOG_MAX_BYTES
+    {
+        drop(existing);
+        if state.rename(LOG, LOG_PREVIOUS).is_ok() {
+            let _ = state.sync();
+        } else if let Ok(file) = state.file(LOG, Open::Write) {
+            let _ = file.set_len(0);
+        }
+    }
+
+    state.file(LOG, Open::Either)
 }
 
 /// Tells a peer that there is no room for it, and why, then lets it go.
@@ -221,7 +253,7 @@ impl Control {
 
 pub struct Peer {
     control: Arc<Control>,
-    queue: Sender<Option<Vec<u8>>>,
+    queue: Sender<Option<Arc<[u8]>>>,
     reader: Option<JoinHandle<()>>,
     writer: Option<JoinHandle<()>>,
 }
@@ -320,43 +352,61 @@ impl Drop for Peer {
     }
 }
 
-fn queue_sink(control: &Arc<Control>, delivery: Sender<Option<Vec<u8>>>) -> Sink<Down> {
-    let weak = Arc::downgrade(control);
-    Sink::new(move |down| {
-        let Some(control) = weak.upgrade() else {
-            return false;
-        };
-        if !control.alive.load(Ordering::Acquire) {
-            return false;
-        }
-        let Ok(line) = encode(&down, LINE_LIMIT) else {
-            control.stop();
-            return false;
-        };
-        let length = line.len();
-        if control
-            .queued
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |queued| {
-                queued
-                    .checked_add(length)
-                    .filter(|total| queued == 0 || *total <= BACKLOG)
-            })
-            .is_err()
-        {
-            control.stop();
-            return false;
-        }
+fn enqueue(control: &Control, delivery: &Sender<Option<Arc<[u8]>>>, line: Arc<[u8]>) -> bool {
+    let length = line.len();
+    if control
+        .queued
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |queued| {
+            queued
+                .checked_add(length)
+                .filter(|total| queued == 0 || *total <= BACKLOG)
+        })
+        .is_err()
+    {
+        control.stop();
+        return false;
+    }
 
-        if delivery.send(Some(line)).is_err() {
-            control.queued.fetch_sub(length, Ordering::AcqRel);
-            control.stop();
-            return false;
-        }
-        true
-    })
+    if delivery.send(Some(line)).is_err() {
+        control.queued.fetch_sub(length, Ordering::AcqRel);
+        control.stop();
+        return false;
+    }
+    true
 }
 
-fn write_replies(writer: &mut impl Write, replies: Receiver<Option<Vec<u8>>>, control: &Control) {
+fn queue_sink(control: &Arc<Control>, delivery: Sender<Option<Arc<[u8]>>>) -> DownSink {
+    let weak_down = Arc::downgrade(control);
+    let delivery_down = delivery.clone();
+    let weak_bytes = Arc::downgrade(control);
+
+    DownSink::with_bytes(
+        move |down| {
+            let Some(control) = weak_down.upgrade() else {
+                return false;
+            };
+            if !control.alive.load(Ordering::Acquire) {
+                return false;
+            }
+            let Ok(line) = encode(&down, LINE_LIMIT) else {
+                control.stop();
+                return false;
+            };
+            enqueue(&control, &delivery_down, Arc::from(line))
+        },
+        move |line| {
+            let Some(control) = weak_bytes.upgrade() else {
+                return false;
+            };
+            if !control.alive.load(Ordering::Acquire) {
+                return false;
+            }
+            enqueue(&control, &delivery, line)
+        },
+    )
+}
+
+fn write_replies(writer: &mut impl Write, replies: Receiver<Option<Arc<[u8]>>>, control: &Control) {
     while let Ok(Some(line)) = replies.recv() {
         if !control.alive.load(Ordering::Acquire) {
             break;
@@ -570,5 +620,95 @@ mod tests {
         };
         let bytes = encode(&page, LINE_LIMIT).unwrap();
         assert!(bytes.len() <= LINE_LIMIT + 1);
+    }
+
+    #[test]
+    fn open_log_keeps_at_limit_and_rotates_over_limit() {
+        let dir = lh_testkit::tempdir();
+        let state = Directory::create(&dir.path().join("state")).unwrap();
+        let log = state.path().join(LOG);
+        let prev = state.path().join(LOG_PREVIOUS);
+
+        // Exactly at LOG_MAX_BYTES: untouched, no rotation.
+        file::create_file(&log, &vec![b'a'; LOG_MAX_BYTES as usize]).unwrap();
+        let _file = open_log(&state).unwrap();
+        assert_eq!(std::fs::metadata(&log).unwrap().len(), LOG_MAX_BYTES);
+        assert!(!prev.exists());
+
+        // One byte over LOG_MAX_BYTES: rotated to daemon.log.1 and fresh daemon.log created.
+        file::replace_with(&state, LOG, &[&vec![b'b'; LOG_MAX_BYTES as usize + 1]]).unwrap();
+        let _file = open_log(&state).unwrap();
+        assert_eq!(std::fs::metadata(&log).unwrap().len(), 0);
+        assert_eq!(std::fs::metadata(&prev).unwrap().len(), LOG_MAX_BYTES + 1);
+    }
+
+    #[test]
+    fn open_log_handles_rename_failure_and_symlinks_safely() {
+        use std::os::unix::fs::symlink;
+
+        // (a) When daemon.log.1 is a non-empty directory, rename fails and
+        // open_log falls back to truncating daemon.log to 0.
+        let dir = lh_testkit::tempdir();
+        let state = Directory::create(&dir.path().join("state")).unwrap();
+        let log = state.path().join(LOG);
+        let prev = state.path().join(LOG_PREVIOUS);
+        file::create_dir(&prev).unwrap();
+        file::create_file(&prev.join("blocker"), b"x").unwrap();
+        file::create_file(&log, &vec![b'a'; LOG_MAX_BYTES as usize + 1]).unwrap();
+
+        let _file = open_log(&state).unwrap();
+        assert_eq!(std::fs::metadata(&log).unwrap().len(), 0);
+        assert!(prev.is_dir());
+
+        // (b) When daemon.log is a symlink, open_log rejects it.
+        let dir = lh_testkit::tempdir();
+        let state = Directory::create(&dir.path().join("state")).unwrap();
+        let target = dir.path().join("outside");
+        file::create_file(&target, b"keep").unwrap();
+        symlink(&target, state.path().join(LOG)).unwrap();
+        assert!(open_log(&state).is_err());
+
+        // (c) When daemon.log.1 is a symlink, rotation atomically replaces the
+        // symlink itself without modifying its target.
+        let dir = lh_testkit::tempdir();
+        let state = Directory::create(&dir.path().join("state")).unwrap();
+        let log = state.path().join(LOG);
+        let prev = state.path().join(LOG_PREVIOUS);
+        let target = dir.path().join("outside");
+        file::create_file(&target, b"untouched").unwrap();
+        symlink(&target, &prev).unwrap();
+        file::create_file(&log, &vec![b'c'; LOG_MAX_BYTES as usize + 1]).unwrap();
+
+        let _file = open_log(&state).unwrap();
+        assert_eq!(std::fs::metadata(&log).unwrap().len(), 0);
+        assert!(
+            !std::fs::symlink_metadata(&prev)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::metadata(&prev).unwrap().len(), LOG_MAX_BYTES + 1);
+        assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
+    }
+
+    #[test]
+    fn pre_encoded_bytes_preserve_backlog_accounting() {
+        let (control, _remote) = control();
+        let (queue, replies) = channel();
+        let mut down = queue_sink(&control, queue);
+
+        let half: Arc<[u8]> = Arc::from(encode(&sized_down(BACKLOG / 2), LINE_LIMIT).unwrap());
+        assert!(down.send_bytes(Arc::clone(&half)));
+        assert!(down.send_bytes(Arc::clone(&half)));
+        assert_eq!(control.queued.load(Ordering::Acquire), BACKLOG);
+
+        let extra: Arc<[u8]> = Arc::from(encode(&Down::Hello { version: 1 }, LINE_LIMIT).unwrap());
+        assert!(!down.send_bytes(extra));
+        assert!(!control.alive.load(Ordering::Acquire));
+
+        let first = replies.recv().unwrap().unwrap();
+        let second = replies.recv().unwrap().unwrap();
+        assert!(Arc::ptr_eq(&first, &half));
+        assert!(Arc::ptr_eq(&second, &half));
     }
 }

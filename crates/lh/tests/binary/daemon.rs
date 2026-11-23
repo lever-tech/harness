@@ -958,5 +958,102 @@ fn a_run_hangup_detaches_but_interrupt_and_terminate_cancel() {
     }
 }
 
+#[test]
+fn startup_caps_oversized_logs_and_serves_cached_roster_immediately() {
+    let root = tempdir();
+    let provider = Peer::serve(1, |_, stream| {
+        stream.write_all(&response(&chat(None))).unwrap();
+    });
+    settings(root.path(), &provider);
+
+    // 1. Create a real session with a saved log, then stop the daemon cleanly.
+    let (mut owner, mut connection) = Owner::start(root.path());
+    let state = owner.state.clone();
+    let session = create(&mut connection, true);
+    connection
+        .send(&Up::Prompt {
+            session: session.clone(),
+            key: 1,
+            text: "first prompt".into(),
+            load: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(done(&connection, &mut Mirror::new(8)), Outcome::Completed);
+    drop(connection);
+    owner.stop(libc::SIGTERM);
+    assert_eq!(provider.finish().len(), 1);
+
+    // 2. Seed oversized journal.jsonl (> 16 MiB) and daemon.log (> 4 MiB).
+    let state_dir = Directory::open(&state).unwrap();
+    let journal_path = state.join(lh_daemon::journal::NAME);
+    let padding = format!(
+        r#"{{"at":1,"client":"0123456789abcdef","up":{{"type":"did","what":"{}"}}}}"#,
+        "x".repeat(4000)
+    ) + "\n";
+    let mut big_journal = Vec::with_capacity(lh_daemon::journal::MAX_BYTES as usize + 8192);
+    while (big_journal.len() as u64) <= lh_daemon::journal::MAX_BYTES {
+        big_journal.extend_from_slice(padding.as_bytes());
+    }
+    let kept_prompt = Up::Prompt {
+        session: session.clone(),
+        key: 2,
+        text: "kept across cap".into(),
+        load: Vec::new(),
+    };
+    let tail_line = format!(
+        r#"{{"at":2,"client":"0123456789abcdef","up":{}}}"#,
+        serde_json::to_string(&kept_prompt).unwrap()
+    ) + "\n";
+    big_journal.extend_from_slice(tail_line.as_bytes());
+    lh_host::file::replace_with(&state_dir, lh_daemon::journal::NAME, &[&big_journal]).unwrap();
+
+    let big_log = vec![b'z'; lh_daemon::socket::LOG_MAX_BYTES as usize + 128];
+    lh_host::file::replace_with(&state_dir, lh_daemon::socket::LOG, &[&big_log]).unwrap();
+
+    // 3. Cold restart: oversized logs are bounded under the lock, and Up::Watch
+    //    immediately sees the session (never an empty roster) and populates `.brief`.
+    let (mut owner, mut connection) = Owner::start(root.path());
+    connection.send(&Up::Watch).unwrap();
+    let Down::Briefs { briefs } = next(&connection) else {
+        panic!("expected immediate briefs");
+    };
+    assert!(
+        briefs.iter().any(|brief| brief.id == session),
+        "expected {session} in initial briefs: {briefs:?}"
+    );
+    let brief_cache = state
+        .join("sessions")
+        .join(&session)
+        .join(lh_daemon::actor::BRIEF);
+    assert!(brief_cache.exists());
+
+    // Journal was compacted to <= TAIL and retained the newest prompt.
+    assert!(fs::metadata(&journal_path).unwrap().len() <= lh_daemon::journal::TAIL);
+    connection.send(&Up::Recall).unwrap();
+    let Down::Recall { prompts } = next(&connection) else {
+        panic!("expected recall");
+    };
+    assert_eq!(prompts.first().map(String::as_str), Some("kept across cap"));
+
+    // daemon.log was rotated to daemon.log.1 and fresh daemon.log is small.
+    let log_path = state.join(lh_daemon::socket::LOG);
+    let prev_log = state.join(lh_daemon::socket::LOG_PREVIOUS);
+    assert!(fs::metadata(&log_path).unwrap().len() < lh_daemon::socket::LOG_MAX_BYTES);
+    assert_eq!(fs::metadata(&prev_log).unwrap().len(), big_log.len() as u64);
+
+    drop(connection);
+    owner.stop(libc::SIGTERM);
+
+    // 4. Cached restart: Up::Watch immediately sees the session from `.brief`.
+    let (mut owner, mut connection) = Owner::start(root.path());
+    connection.send(&Up::Watch).unwrap();
+    let Down::Briefs { briefs } = next(&connection) else {
+        panic!("expected immediate briefs on cached restart");
+    };
+    assert!(briefs.iter().any(|brief| brief.id == session));
+    drop(connection);
+    owner.stop(libc::SIGTERM);
+}
+
 #[path = "daemon/commands.rs"]
 mod commands;

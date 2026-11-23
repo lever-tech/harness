@@ -776,7 +776,7 @@ fn multi_child_wait_exposes_parts_and_respects_known_given() {
         }
         true
     });
-    running.inbox.send(Post::Watch(watch)).unwrap();
+    running.inbox.send(Post::Watch(watch.into())).unwrap();
 
     let events = running.prompt();
     loop {
