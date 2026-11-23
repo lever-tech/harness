@@ -7,11 +7,7 @@
 //! removes it. Nothing of a session is changed on the way out, and lh keeps
 //! no other record of it: a person may move the directories themselves, and
 //! an lh that starts later finds what they left.
-use super::{
-    Host, Registry, beside,
-    fs::{FsJob, FsWorker},
-    unknown,
-};
+use super::{Host, Registry, beside, fs::FsJob, unknown};
 use crate::actor::{Mail, Sink};
 use lh_core::error::{Error, Fact, Result};
 use lh_host::{file, session::id};
@@ -99,8 +95,8 @@ impl<H: Host> Registry<H> {
     /// runs stays: it is stopped first. The directory leaves the list by a
     /// rename; the tracked FS worker removes it and answers `reply`.
     pub(super) fn delete(&mut self, id: &str, mut reply: Sink<Result<()>>) {
-        if !self.fs.has_room() {
-            let _ = reply.send(Err(FsWorker::busy_error()));
+        if let Err(error) = self.fs.check_ready() {
+            let _ = reply.send(Err(error));
             return;
         }
 
@@ -168,8 +164,8 @@ impl<H: Host> Registry<H> {
     /// scanning the restored session runs on the tracked FS worker so it never
     /// blocks the registry thread.
     pub(super) fn restore(&mut self, id: &str, mut reply: Sink<Result<()>>) {
-        if !self.fs.has_room() {
-            let _ = reply.send(Err(FsWorker::busy_error()));
+        if let Err(error) = self.fs.check_ready() {
+            let _ = reply.send(Err(error));
             return;
         }
 
