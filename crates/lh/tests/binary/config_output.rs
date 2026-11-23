@@ -337,3 +337,27 @@ fn check_rejects_untypable_key_aliases_and_accepts_valid_chord_overrides() {
         );
     }
 }
+
+#[test]
+fn check_aggregates_invalid_keys_alongside_other_root_errors_with_field_and_path() {
+    let invalid = config(concat!(
+        "models: {m: {id: m, provider: {endpoint: https://provider.invalid}}}\n",
+        "profiles: {p: {model: models/m}}\n",
+        "notify: not-a-bool\n",
+        "keys: {'ctrl+i': stop}\n",
+    ));
+    let checked = run(
+        invalid.path(),
+        &["config", "check", "--config", "config.yaml"],
+    );
+    assert_eq!(checked.status.code(), Some(1));
+    let out = text(&checked);
+    assert!(out.contains("notify"), "{out}");
+    assert!(
+        out.contains("InvalidKey")
+            && out.contains("ctrl+i")
+            && out.contains("in: field `keys` of ~/config.yaml"),
+        "{out}"
+    );
+    assert!(out.contains("2 errors."), "{out}");
+}

@@ -342,7 +342,10 @@ impl App {
         let text_action = match stage.kind {
             StageKind::Text(action) => Some(action),
             StageKind::Load => Some(Action::Load),
-            _ => None,
+            StageKind::List
+            | StageKind::Sessions
+            | StageKind::Search { .. }
+            | StageKind::Held(_) => None,
         };
         if let (Some(action), None) = (text_action, &chosen) {
             let text = stage.menu.query().trim().to_owned();
