@@ -20,7 +20,7 @@ fn ask_deny_and_unanswerable_calls_never_execute() {
                 "deny" => json!({"shell": {"sh -c.*": "deny"}}),
                 _ => allow(),
             };
-            let (tmp, peer) = fixture(replies, json!({"wire":wire,"policy":policy}));
+            let (tmp, peer) = fixture(replies, json!({"model":{"provider":{"wire":wire}},"policy":policy}));
             let output = run(tmp.path(), "fixture");
             let expected = match mode {
                 "ask" => 4,
@@ -76,7 +76,7 @@ fn calls_that_cannot_run_are_answered_and_the_turn_goes_on() {
             response(&stream(wire, None)),
             response(&stream(wire, None)),
         ];
-        let (tmp, peer) = fixture(replies, json!({"wire":wire}));
+        let (tmp, peer) = fixture(replies, json!({"model":{"provider":{"wire":wire}}}));
         let output = run(tmp.path(), "fixture");
         assert!(output.status.success(), "{wire}: {}", stderr(&output));
         assert_eq!(read(tmp.path(), "marker"), b"ran");
@@ -287,11 +287,12 @@ fn load_reads_mounted_files_and_mcp_takes_its_arguments_from_one() {
     let peer = Peer::start(vec![response(&chat(Some(calls))), response(&chat(None))]);
     // A rule sees what a call loads by name, never its contents.
     let policy = json!({"shell":"allow","mcp":{r#"fake echo < "[^"]*""#:"allow"}});
-    configure(
-        dir,
-        json!({"endpoint":peer.url,"model":"fixture","allow_http":true,"policy":policy,
-            "mounts":{"skills":"skills"},"mcp":["fake"],"mcp_servers":{"fake":{"command":command}}}),
-    );
+    let mut profile = lh_testkit::profile("fixture", &peer.url);
+    profile["model"]["provider"]["allow_http"] = json!(true);
+    profile["policy"] = policy;
+    profile["mounts"] = json!({"skills": "skills"});
+    profile["mcp"] = json!(["servers/fake"]);
+    configure_servers(dir, profile, json!({"fake": {"command": command}}));
     lh_testkit::succeeded(&run(dir, "go"));
     let requests = peer.finish();
     // The skill is listed in the shell tool's description.
@@ -363,7 +364,7 @@ fn invalid_configuration_and_cli_do_not_create_sessions() {
             "lh: InvalidConfig: unknown field `environment`",
         ),
         // A shell's command is argv: text is no launcher.
-        ("shell", json!({"command": " "}), "lh: InvalidConfig"),
+        ("shells", json!([{"shell": {"command": " "}, "name": "shell"}]), "lh: InvalidConfig"),
         // A shell's name is its tool's, and `mcp` is another tool's.
         (
             "shells",
@@ -377,9 +378,9 @@ fn invalid_configuration_and_cli_do_not_create_sessions() {
             "lh: InvalidConfig",
         ),
     ] {
-        let mut config = json!({"endpoint":"http://127.0.0.1:1","model":"fixture"});
-        config[field] = value;
-        configure(dir, config);
+        let mut profile = lh_testkit::profile("fixture", "http://127.0.0.1:1");
+        profile[field] = value;
+        configure(dir, profile);
         let result = run(dir, "x");
         assert_eq!(result.status.code(), Some(1), "{field}");
         assert!(!crate::command::path(dir, "session").exists());
@@ -431,12 +432,11 @@ fn a_program_rule_decides_each_call_and_its_reason_reaches_the_model() {
     ]);
     let tmp = lh_testkit::tempdir();
     let dir = tmp.path();
-    configure(
-        dir,
-        json!({"endpoint":peer.url,"model":"fixture","allow_http":true,
-        "api_key_command":"printf synthetic-held",
-        "policy":{"shell":{"(?s).*":["./judge"]}}}),
-    );
+    let mut profile = lh_testkit::profile("fixture", &peer.url);
+    profile["model"]["provider"]["allow_http"] = json!(true);
+    profile["model"]["provider"]["api_key_command"] = json!("printf synthetic-held");
+    profile["policy"] = json!({"shell": {"(?s).*": ["./judge"]}});
+    configure(dir, profile);
     script(
         &dir.join("judge"),
         r#"#!/bin/sh

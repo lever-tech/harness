@@ -6,8 +6,7 @@ use std::collections::BTreeMap;
 
 /// A config from `source` as the loader reads it, holding no include.
 fn from_source(path: &Path, profile: Option<&str>, source: Arc<str>) -> Result<Config> {
-    let source = fixture(source.to_string());
-    let tree = Tree::load(path, &mut |path| Ok(Source { path: path.to_owned(), label: crate::error::home(path), text: source.clone() }))?;
+    let tree = Tree::load(path, &mut |path| Ok(Source { path: path.to_owned(), label: crate::error::home(path), text: source.to_string() }))?;
     Config::parse(path, profile, &tree, LoadedFiles::default())
 }
 fn config(value: Value) -> Result<Config> {
@@ -22,7 +21,7 @@ fn error(value: Value) -> &'static str {
 }
 /// A file with one profile `a`: a valid endpoint and model plus `fields`.
 fn profile(fields: Value) -> Value {
-    let mut profile = json!({"endpoint": "https://provider.invalid/x", "model": "m"});
+    let mut profile = lh_testkit::profile("m", "https://provider.invalid/x");
     profile
         .as_object_mut()
         .unwrap()
@@ -39,12 +38,7 @@ fn dir(file: &Value) -> (TempDir, PathBuf) {
     (tmp, path)
 }
 fn put(path: &Path, text: impl ToString) {
-    std::fs::write(path, fixture(text.to_string())).unwrap();
-}
-/// Legacy flat fixtures are translated in one shared testkit adapter.
-fn fixture(text: String) -> String {
-    serde_json::from_str::<Value>(&text).ok().filter(|value| value.get("profiles").is_some())
-        .map_or(text, |value| lh_testkit::config(value).to_string())
+    std::fs::write(path, text.to_string()).unwrap();
 }
 /// Asserts `result` failed as `name`, its report holding `text`.
 fn fails<T>(result: Result<T>, name: &str, text: &str) -> Error {
@@ -66,8 +60,8 @@ fn prompts(p: &mut Prompts) -> [&mut String; 4] {
 #[test]
 fn prompt_fields_join_their_files_and_unset_ones_are_built_in() {
     let mut file = profile(json!({"rules": ["a.md", "b.md", "a.md"]}));
-    file["compact"] = json!(["b.md"]);
-    file["tool_descriptions"] = json!({"mcp": "a.md"});
+    file["profiles"]["a"]["compact"] = json!(["b.md"]);
+    file["profiles"]["a"]["tool_descriptions"] = json!({"mcp": "a.md"});
     let (tmp, path) = dir(&file);
     put(&tmp.path().join("a.md"), "one\n");
     put(&tmp.path().join("b.md"), "two");
@@ -98,10 +92,10 @@ fn prompt_fields_join_their_files_and_unset_ones_are_built_in() {
 
 #[test]
 fn model_override_does_not_rebind_configured_rates() {
-    let mut cfg = config(profile(json!({
-        "cost": {"input_usd_per_million": 1.0, "output_usd_per_million": 2.0}
-    })))
-    .unwrap();
+    let mut file = profile(json!({}));
+    file["profiles"]["a"]["model"]["cost"] =
+        json!({"input_usd_per_million": 1.0, "output_usd_per_million": 2.0});
+    let mut cfg = config(file).unwrap();
     cfg.variables = Arc::new(Variables::new(Vec::new()));
     let configured = frame(&cfg, &[]);
     cfg.profile.id = "different-model".into();

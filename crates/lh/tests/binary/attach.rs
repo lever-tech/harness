@@ -30,7 +30,10 @@ fn fixture(provider: &Peer) -> TempDir {
     // Share the daemon fixture, but exercise the default policy, not an explicit ask rule.
     let path = root.path().join("config.json");
     let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    config.as_object_mut().unwrap().remove("policy");
+    config["profiles"]["fixture"]
+        .as_object_mut()
+        .unwrap()
+        .remove("policy");
     write(&path, config);
     assert!(root.path().join("daemon/daemon.sock").as_os_str().len() < 104);
     root

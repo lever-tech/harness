@@ -9,7 +9,7 @@ fn a_threshold_compaction_extends_the_cached_request_and_keeps_only_the_summary(
             answer(wire, "second answer"),
         ];
         // The config's own prompts replace the built-in ones.
-        let extra = json!({"wire":wire,"compact":["snips/compact"],"compact_threshold":10000});
+        let extra = json!({"model":{"provider":{"wire":wire}},"compact":["snips/compact"],"compact_threshold":10000});
         let (tmp, peer) = fixture(replies, extra);
         let dir = tmp.path();
         fs::create_dir(dir.join("snips")).unwrap();
@@ -98,7 +98,7 @@ fn a_late_summary_log_failure_stops_without_repeating_effects() {
     });
     let (tmp, _) = fixture(
         Vec::new(),
-        json!({"endpoint":peer.url,"compact_threshold":10000}),
+        json!({"model":{"provider":{"endpoint":peer.url}},"compact_threshold":10000}),
     );
     let dir = tmp.path();
     let state = dir.join("daemon");
@@ -207,7 +207,7 @@ fn a_summary_retry_preserves_the_request_frame_and_attempt_accounting() {
             answer(wire, "summary after retry"),
             answer(wire, "continued"),
         ];
-        let (tmp, peer) = fixture(replies, json!({"wire":wire,"compact_threshold":10000}));
+        let (tmp, peer) = fixture(replies, json!({"model":{"provider":{"wire":wire}},"compact_threshold":10000}));
         lh_testkit::succeeded(&run(tmp.path(), "work"));
         let requests = peer.finish();
         assert_eq!(requests.len(), 4);
@@ -237,7 +237,7 @@ fn a_chat_only_turn_compacts_at_the_next_prompt_without_losing_it() {
             answer(wire, "the summary"),
             answer(wire, "second answer"),
         ];
-        let (tmp, peer) = fixture(replies, json!({"wire":wire,"compact_threshold":10000}));
+        let (tmp, peer) = fixture(replies, json!({"model":{"provider":{"wire":wire}},"compact_threshold":10000}));
         let first = run(tmp.path(), "first");
         lh_testkit::succeeded(&first);
         assert_eq!(

@@ -176,9 +176,9 @@ fn direct_multiline_child_input_is_delivered_once_before_the_parent_wait_finishe
     let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     config["default"] = json!("fixture");
     config["profiles"]["worker"] = config["profiles"]["fixture"].clone();
-    config["profiles"]["worker"]["endpoint"] = json!(worker.url);
+    config["profiles"]["worker"]["model"]["provider"]["endpoint"] = json!(worker.url);
     config["profiles"]["fixture"]["agents"] = json!(["worker"]);
-    config["policy"] = json!({"agent":"allow"});
+    config["profiles"]["fixture"]["policy"] = json!({"agent": "allow"});
     write(&path, config);
     let (mut owner, connection) = Owner::start(root.path());
     drop(connection);

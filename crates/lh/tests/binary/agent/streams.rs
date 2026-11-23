@@ -14,7 +14,7 @@ fn broken_stream_continues_from_the_text_already_shown() {
             _ => claude_cut(),
         };
         let replies = vec![response(&truncated), response(&stream(wire, None))];
-        let (tmp, peer) = fixture(replies, json!({"wire":wire}));
+        let (tmp, peer) = fixture(replies, json!({"model":{"provider":{"wire":wire}}}));
         let output = run_in(tmp.path());
         assert!(output.status.success(), "{wire}: {}", stderr(&output));
         assert_eq!(kinds(&output, "attempt"), 2, "{wire}");
@@ -52,7 +52,7 @@ fn claude_cut() -> String {
 #[test]
 fn a_broken_claude_stream_out_of_retries_drops_nothing_more() {
     let replies = vec![response(&claude_cut()); 1 + RETRIES];
-    let (tmp, peer) = fixture(replies, json!({"wire":"anthropic_messages"}));
+    let (tmp, peer) = fixture(replies, json!({"model":{"provider":{"wire":"anthropic_messages"}}}));
     let output = run_in(tmp.path());
     assert_eq!(output.status.code(), Some(1));
     // Each retry follows a drop, the last attempt none: a drop comes after the
@@ -110,7 +110,7 @@ fn blank_final_replies_retry_without_changing_history_on_each_wire() {
             _ => answer(wire, " \t\n "),
         };
         let replies = vec![answer(wire, ""), blank, answer(wire, "usable answer")];
-        let (tmp, peer) = fixture(replies, json!({"wire":wire,"retry_budget_s":5}));
+        let (tmp, peer) = fixture(replies, json!({"model":{"provider":{"wire":wire}},"retry_budget_s":5}));
         lh_testkit::succeeded(&run(tmp.path(), "answer"));
         let requests = peer.stop();
         assert_eq!(requests.len(), 3, "{wire}");

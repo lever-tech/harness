@@ -2,7 +2,9 @@
 //! would send, for the least answer the wire takes, and nothing of the
 //! conversation written down.
 use crate::daemon::{self, Owner};
-use lh_testkit::{HANG, Peer, body, config, records, sh, tempdir, write};
+use lh_testkit::{
+    HANG, Peer, body, default_shell, profile_wire, records, sh, single, tempdir, write,
+};
 use serde_json::{Value, json};
 use std::{
     io::Write,
@@ -18,15 +20,11 @@ fn reply(text: &str) -> Vec<u8> {
 }
 
 fn settings(root: &Path, provider: &Peer) {
-    write(
-        &root.join("config.json"),
-        config(json!({
-            "endpoint": provider.url, "model": "m", "wire": "chat_completions",
-            "shell": sh(),
-            "policy": {"shell": ["ask .*"]},
-            "cost": {"input_usd_per_million": 1.0, "output_usd_per_million": 2.0}
-        })),
-    );
+    let mut p = profile_wire("m", &provider.url, "chat_completions");
+    p["model"]["cost"] = json!({"input_usd_per_million": 1.0, "output_usd_per_million": 2.0});
+    p["shells"] = default_shell(sh());
+    p["policy"] = json!({"shell": ["ask .*"]});
+    write(&root.join("config.json"), single(p));
 }
 
 /// `lh run` of one prompt in the session the owner holds under `id`.

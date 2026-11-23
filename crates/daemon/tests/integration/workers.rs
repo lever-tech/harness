@@ -17,7 +17,9 @@ use lh_session::{
     protocol::Event,
     record::Record,
 };
-use lh_testkit::{Peer, TempDir, body, chat, config, events, response, tempdir, write};
+use lh_testkit::{
+    Peer, TempDir, body, chat, events, profile_wire, response, single, tempdir, write,
+};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -51,12 +53,19 @@ impl Session {
     fn configured(endpoint: &str, wire: &str, extra: Value) -> Self {
         let root = tempdir();
         let path = root.path().join("config.json");
-        let mut settings = json!({"endpoint":endpoint,"model":"m","wire":wire,"max_tokens":1024});
-        settings
-            .as_object_mut()
-            .unwrap()
-            .extend(extra.as_object().unwrap().clone());
-        write(&path, config(settings));
+        let mut p = profile_wire("m", endpoint, wire);
+        p["model"]["max_tokens"] = json!(1024);
+        for (key, value) in extra.as_object().unwrap() {
+            if key == "model" {
+                p["model"]
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(value.as_object().unwrap().clone());
+            } else {
+                p[key] = value.clone();
+            }
+        }
+        write(&path, single(p));
         let mut config = Config::load(&path, None).unwrap();
         config.auto = true;
         let clock = Clock::test(None);
@@ -796,7 +805,7 @@ fn non_utf8_media_files_attach_to_objects_with_basename_and_enforce_limits() {
         json!({
             "mounts": {"docs": at("docs")},
             "private_mounts": {"own": at("own")},
-            "media": ["image/png", "application/pdf"],
+            "model": {"media": ["image/png", "application/pdf"]},
         }),
     );
 
@@ -927,7 +936,7 @@ fn along_refuses_disallowed_media_and_avoids_orphan_objects_on_preflight_failure
     let mut png_only = Session::configured(
         "http://127.0.0.1:1",
         "chat_completions",
-        json!({"mounts": {"docs": at("docs")}, "media": ["image/png"]}),
+        json!({"mounts": {"docs": at("docs")}, "model": {"media": ["image/png"]}}),
     );
     let mut prompt = "look".to_owned();
     let mut files = Vec::new();

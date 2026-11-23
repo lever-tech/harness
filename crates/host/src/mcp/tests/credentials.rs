@@ -136,20 +136,21 @@ fn mcp_login_uses_profile_ca_file_before_opening_callback() {
     let dir = lh_testkit::tempdir();
     let config_path = dir.path().join("config.json");
     let bad_ca = dir.path().join("missing-ca.pem");
+    let mut profile = lh_testkit::profile("m", "https://provider.invalid/v1");
+    profile["model"]["provider"]["ca_file"] = serde_json::json!(bad_ca.to_str().unwrap());
+    profile["mcp"] = serde_json::json!(["servers/slack"]);
     lh_testkit::write(
         &config_path,
-        lh_testkit::config(serde_json::json!({
-            "endpoint": "https://provider.invalid/v1",
-            "model": "m",
-            "ca_file": bad_ca.to_str().unwrap(),
-            "mcp_servers": {
+        serde_json::json!({
+            "default": "fixture",
+            "servers": {
                 "slack": {
                     "url": "https://resource.invalid/mcp",
                     "oauth": {"issuer": "https://issuer.invalid", "client_id": "registered"}
                 }
             },
-            "mcp": ["slack"]
-        })),
+            "profiles": {"fixture": profile},
+        }),
     );
     let mut cfg = crate::config::Config::load(&config_path, None).unwrap();
     cfg.variables = std::sync::Arc::new(crate::executor::Variables::new(vec![(
