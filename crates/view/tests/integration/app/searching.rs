@@ -244,3 +244,30 @@ fn all_of_the_session_is_searched_as_it_is_read_back() {
     assert!(border(&mut app).starts_with("─ search ─"));
     assert_eq!(listed(&mut app), ["you  two", "you  one"]);
 }
+
+#[test]
+fn again_matches_kind_and_words_case_insensitively_across_blocks() {
+    let mut app = talked();
+    let copied = |app: &mut App| match &press(app, char('y'))[..] {
+        [Intent::Copy(text)] => text.clone(),
+        other => panic!("{other:?}"),
+    };
+
+    // Search for a block kind paired with a word in mixed case.
+    press(&mut app, control('r'));
+    kind(&mut app, "ANSWER");
+    enter(&mut app);
+    assert_eq!(copied(&mut app), "second");
+
+    // Step backward to the earlier answer, skipping prompts and footers.
+    kind(&mut app, "N");
+    assert_eq!(copied(&mut app), "first");
+    kind(&mut app, "N");
+    assert!(text(&mut app).contains("no more above"));
+
+    // Step forward back to the later answer.
+    kind(&mut app, "n");
+    assert_eq!(copied(&mut app), "second");
+    kind(&mut app, "n");
+    assert!(text(&mut app).contains("no more below"));
+}

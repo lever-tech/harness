@@ -655,3 +655,47 @@ fn a_menu_clear_is_undone_as_the_draft_s_is() {
     let again = text(&mut app);
     assert!(!again.contains("write the draft in your editor"), "{again}");
 }
+
+#[test]
+fn name_menu_is_single_line_while_compact_and_explain_allow_newlines() {
+    let mut app = following();
+
+    // Name menu flattens pasted newlines to spaces and ignores Ctrl+J.
+    kind(&mut app, "/name ");
+    app.handle(Occurrence::Paste("my\nsession".into()), 0);
+    press(&mut app, control('j'));
+    let sent = enter(&mut app);
+    assert!(
+        matches!(&sent[..], [Intent::Send(Up::Set { name, .. })] if name.as_deref() == Some("my session")),
+        "{sent:?}"
+    );
+
+    // Compact menu opts out of single-line and preserves pasted newlines.
+    kind(&mut app, "/compact ");
+    app.handle(Occurrence::Paste("keep\ntests".into()), 0);
+    let sent = enter(&mut app);
+    assert!(
+        matches!(&sent[..], [Intent::Send(Up::Compact { focus: Some(focus), .. })] if focus == "keep\ntests"),
+        "{sent:?}"
+    );
+
+    // Explain menu opts out of single-line and preserves pasted and typed newlines.
+    ask(&mut app, "c1");
+    press(&mut app, char('e'));
+    app.handle(Occurrence::Paste("first\rsecond".into()), 0);
+    press(&mut app, control('j'));
+    kind(&mut app, "third");
+    let sent = enter(&mut app);
+    assert!(
+        matches!(
+            &sent[..],
+            [Intent::Send(Up::Answer {
+                call,
+                approval: Approval::Deny,
+                note: Some(note),
+                ..
+            })] if call == "c1" && note == "first\nsecond\nthird"
+        ),
+        "{sent:?}"
+    );
+}

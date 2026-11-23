@@ -146,3 +146,42 @@ fn narrow_and_zero_geometry() {
         }
     }
 }
+
+/// Clicking places the caret at the clicked visual row and column, honoring wrapping,
+/// wide clusters, and viewport scroll.
+#[test]
+fn click_places_caret_across_wrapped_wide_and_scrolled_rows() {
+    let mut editor = Composer::new();
+    editor.set("hello world\na中b\nthird".into()).unwrap();
+    // Width 6 wraps: "hello", "world", "a中b", "third".
+    editor.lay(6, 5);
+
+    editor.click(0, 2);
+    typing(&mut editor, "X");
+    assert_eq!(editor.text(), "heXllo world\na中b\nthird");
+
+    // Reset and test wide cluster (second cell of 中 stays before 中, never splits it).
+    editor.set("hello world\na中b\nthird".into()).unwrap();
+    editor.lay(6, 5);
+    editor.click(2, 2);
+    typing(&mut editor, "!");
+    assert_eq!(editor.text(), "hello world\na!中b\nthird");
+
+    // Clicking past the end of a row lands at its end; below the last row lands at text end.
+    editor.set("hi\nbye".into()).unwrap();
+    editor.lay(10, 4);
+    editor.click(0, 9);
+    typing(&mut editor, "!");
+    assert_eq!(editor.text(), "hi!\nbye");
+    editor.click(3, 0);
+    typing(&mut editor, "?");
+    assert_eq!(editor.text(), "hi!\nbye?");
+
+    // Scrolled viewport maps viewport row 0 to the first visible row.
+    editor.set("r0\nr1\nr2\nr3".into()).unwrap();
+    let laid = editor.lay(10, 2);
+    assert_eq!(laid.scroll, 2);
+    editor.click(0, 1);
+    typing(&mut editor, "X");
+    assert_eq!(editor.text(), "r0\nr1\nrX2\nr3");
+}

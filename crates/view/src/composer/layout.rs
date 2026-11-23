@@ -150,19 +150,8 @@ pub(super) fn position(rows: &[Row], at: usize, width: usize) -> (usize, usize) 
     }
 }
 
-/// Choose the furthest caret not beyond the preferred column on the adjacent visual row.
-pub(super) fn vertical(
-    rows: &[Row],
-    row: usize,
-    column: usize,
-    down: bool,
-    width: usize,
-) -> Option<usize> {
-    let target = if down {
-        (row + 1 < rows.len()).then_some(row + 1)?
-    } else {
-        row.checked_sub(1)?
-    };
+/// Choose the furthest caret not beyond `column` on visual row `target`.
+pub(super) fn offset(rows: &[Row], target: usize, column: usize, width: usize) -> usize {
     let row = &rows[target];
     let mut offset = row.start;
     for &(at, cell, _) in &row.marks {
@@ -178,5 +167,21 @@ pub(super) fn vertical(
     if !soft_seam && end_column <= column && end_column < width {
         offset = row.end;
     }
-    Some(offset)
+    offset
+}
+
+/// Choose the furthest caret not beyond the preferred column on the adjacent visual row.
+pub(super) fn vertical(
+    rows: &[Row],
+    row: usize,
+    column: usize,
+    down: bool,
+    width: usize,
+) -> Option<usize> {
+    let target = if down {
+        (row + 1 < rows.len()).then_some(row + 1)?
+    } else {
+        row.checked_sub(1)?
+    };
+    Some(offset(rows, target, column, width))
 }
