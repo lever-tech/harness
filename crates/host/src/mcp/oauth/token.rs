@@ -16,6 +16,7 @@ struct Grant {
     scope: Option<String>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn exchange(
     net: &mut net::Network,
     endpoint: &str,
@@ -23,6 +24,7 @@ fn exchange(
     client_id: &str,
     previous: Option<String>,
     scopes: &[String],
+    login_id: Option<String>,
     until: Until<'_>,
 ) -> Result<std::result::Result<Token, u16>> {
     lh_config::layer::mcp_oauth_url(endpoint)?;
@@ -60,12 +62,14 @@ fn exchange(
         scopes: received,
         client_id: client_id.into(),
         token_endpoint: Some(endpoint.into()),
+        login_id,
     };
     token.validate()?;
     check(&net.clock, until)?;
     Ok(Ok(token))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn grant(
     net: &mut net::Network,
     endpoint: &str,
@@ -73,10 +77,13 @@ pub(super) fn grant(
     client_id: &str,
     previous: Option<String>,
     scopes: &[String],
+    login_id: Option<String>,
     until: Until<'_>,
 ) -> Result<Token> {
-    exchange(net, endpoint, body, client_id, previous, scopes, until)?
-        .map_err(|_| Error::new("LoginRequired"))
+    exchange(
+        net, endpoint, body, client_id, previous, scopes, login_id, until,
+    )?
+    .map_err(|_| Error::new("LoginRequired"))
 }
 
 pub(super) fn registration(
@@ -139,6 +146,7 @@ pub(super) fn refresh(
         &old.client_id,
         Some(refresh.to_owned()),
         &old.scopes,
+        old.login_id.clone(),
         until,
     )? {
         Ok(token) => Ok(Some(token)),

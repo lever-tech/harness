@@ -6,6 +6,9 @@ use lh_core::error::Error;
 use lh_wire::sse::Events;
 use std::collections::VecDeque;
 
+/// Bounded retired tokens/sessions still guarded after rotation (total secrets <= 65).
+const RETIRED_LIMIT: usize = 16;
+
 pub(super) struct Http {
     client: Arc<Client>,
     url: String,
@@ -15,6 +18,7 @@ pub(super) struct Http {
     credentials: Box<dyn Credentials>,
     pinned: Option<Vec<(String, String)>>,
     identity: Option<Identity>,
+    retired: VecDeque<String>,
     routing: BTreeMap<String, Result<Vec<routing::Annotation>, Failure>>,
     incoming: VecDeque<Vec<u8>>,
     routing_bytes: usize,
@@ -61,6 +65,7 @@ impl Http {
             credentials: Box::new(credentials),
             pinned: None,
             identity: None,
+            retired: VecDeque::new(),
             routing: BTreeMap::new(),
             incoming: VecDeque::new(),
             routing_bytes: 0,
@@ -111,37 +116,64 @@ impl Http {
         Ok(Some((message, headers)))
     }
 
+    fn retire(&mut self, secret: String) {
+        if secret.is_empty() || self.retired.iter().any(|held| held == &secret) {
+            return;
+        }
+        if self.retired.len() == RETIRED_LIMIT {
+            self.retired.pop_front();
+        }
+        self.retired.push_back(secret);
+    }
+
     fn acquire_credentials(
         &mut self,
         method: &str,
         until: Until<'_>,
-    ) -> Result<(Vec<(String, String)>, bool), Failure> {
+    ) -> Result<(Headers, bool), Failure> {
         let (headers, identity) = self.credentials.acquire(until)?;
         credential_headers(&headers)?;
-        match &self.pinned {
-            None => {
-                self.pinned = Some(headers.clone());
-                self.identity = identity;
-                Ok((headers, false))
+        let Some(held) = self.pinned.as_ref() else {
+            self.pinned = Some(headers.clone());
+            self.identity = identity;
+            return Ok((headers, false));
+        };
+        let (held_auth, held_rest) = split_headers(held);
+        let (next_auth, next_rest) = split_headers(&headers);
+        if held_rest != next_rest {
+            return Err(protocol("credentials changed; start a new operation"));
+        }
+        if held_auth == next_auth && self.identity == identity {
+            self.pinned = Some(headers.clone());
+            return Ok((headers, false));
+        }
+        let retired_token = if held_auth != next_auth {
+            let Some(old_token) = bearer_token(held_auth) else {
+                return Err(protocol("credentials changed; start a new operation"));
+            };
+            if bearer_token(next_auth).is_none() {
+                return Err(protocol("credentials changed; start a new operation"));
             }
-            Some(held) if held == &headers => Ok((headers, false)),
-            Some(held) => {
-                if !only_bearer_authorization_changed(held, &headers) {
-                    return Err(protocol("credentials changed; start a new operation"));
-                }
-                let same_identity = self.identity.is_some() && self.identity == identity;
-                self.pinned = Some(headers.clone());
-                self.identity = identity;
-                if !same_identity {
-                    self.session = None;
-                    if self.dialect == McpDialect::Legacy && method != "initialize" {
-                        self.reinitialize(&headers, until)?;
-                        return Ok((headers, true));
-                    }
-                }
-                Ok((headers, false))
+            Some(old_token.to_owned())
+        } else {
+            None
+        };
+        let same_identity = self.identity.is_some() && self.identity == identity;
+        if let Some(token) = retired_token {
+            self.retire(token);
+        }
+        self.pinned = Some(headers.clone());
+        self.identity = identity;
+        if !same_identity {
+            if let Some(session) = self.session.take() {
+                self.retire(session);
+            }
+            if self.dialect == McpDialect::Legacy && method != "initialize" {
+                self.reinitialize(&headers, until)?;
+                return Ok((headers, true));
             }
         }
+        Ok((headers, false))
     }
 
     fn reinitialize(
@@ -363,14 +395,18 @@ impl Http {
             let value = if name.eq_ignore_ascii_case("authorization") {
                 value
                     .split_once(' ')
-                    .map_or(value.as_str(), |(_, token)| token)
+                    .map_or(value.as_str(), |(_, token)| token.trim_start())
             } else {
                 value.as_str()
             };
+            if value.is_empty() {
+                return None;
+            }
             Some(Some(value))
         });
         let mut secrets: Vec<_> = secrets.collect();
         secrets.push(self.session.as_deref());
+        secrets.extend(self.retired.iter().map(|secret| Some(secret.as_str())));
         guard::check(&bytes, &message, &secrets, self.client.clock(), until).map_err(|error| match error.name() {
             Error::CANCELLED => Failure::Cancelled,
             "RequestTimeout" => Failure::Timeout,
@@ -542,33 +578,27 @@ impl Http {
     }
 }
 
-fn only_bearer_authorization_changed(held: &[(String, String)], next: &[(String, String)]) -> bool {
-    fn split(headers: &[(String, String)]) -> (Option<&str>, Vec<(&str, &str)>) {
-        let mut auth = None;
-        let mut rest = Vec::with_capacity(headers.len());
-        for (name, value) in headers {
-            if name.eq_ignore_ascii_case("authorization") {
-                auth = Some(value.as_str());
-            } else {
-                rest.push((name.as_str(), value.as_str()));
-            }
+fn split_headers(headers: &[(String, String)]) -> (Option<&str>, Vec<(&str, &str)>) {
+    let mut auth = None;
+    let mut rest = Vec::with_capacity(headers.len());
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case("authorization") {
+            auth = Some(value.as_str());
+        } else {
+            rest.push((name.as_str(), value.as_str()));
         }
-        rest.sort_unstable();
-        (auth, rest)
     }
-    let (held_auth, held_rest) = split(held);
-    let (next_auth, next_rest) = split(next);
-    if held_rest != next_rest {
-        return false;
+    rest.sort_unstable();
+    (auth, rest)
+}
+
+fn bearer_token(value: Option<&str>) -> Option<&str> {
+    let (scheme, token) = value?.split_once(' ')?;
+    if scheme.eq_ignore_ascii_case("bearer") && credentials::access_token(token).is_ok() {
+        Some(token)
+    } else {
+        None
     }
-    let is_bearer = |value: Option<&str>| {
-        value
-            .and_then(|v| v.split_once(' '))
-            .is_some_and(|(scheme, token)| {
-                scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()
-            })
-    };
-    is_bearer(held_auth) && is_bearer(next_auth)
 }
 
 /// Static metadata may occupy 32 fields, plus the acquired bearer credential.
