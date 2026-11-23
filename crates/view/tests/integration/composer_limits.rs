@@ -30,11 +30,12 @@ fn atomic_limits_and_key_refusal() {
 fn paste_filters_controls_and_preserves_lf() {
     let mut editor = Composer::new();
     editor.paste("a\r\nb\x1b[2J\tc\0\u{85}\r").unwrap();
-    assert_eq!(editor.text(), "a\nb[2Jc");
+    assert_eq!(editor.text(), "a\nb[2Jc\n");
     press(&mut editor, "ctrl+z");
     assert!(editor.is_empty());
     editor.set("x".repeat(PROMPT_LIMIT)).unwrap();
-    editor.paste("\r\t\0\x1b").unwrap();
+    assert_eq!(editor.paste("\r"), Err(Refused::PromptLimit));
+    editor.paste("\t\0\x1b").unwrap();
     assert_eq!(editor.text().len(), PROMPT_LIMIT);
     press(&mut editor, "backspace");
     assert_eq!(editor.refusal(), None);
@@ -111,4 +112,32 @@ fn send_and_set_reset_undo() {
     editor.set("restored".into()).unwrap();
     press(&mut editor, "ctrl+z");
     assert_eq!(editor.text(), "restored");
+}
+
+/// Replacing the whole draft records one undo step and keeps prior history.
+#[test]
+fn replace_preserves_undo_and_refuses_over_limit() {
+    let mut editor = Composer::new();
+    typing(&mut editor, "first");
+    press(&mut editor, "enter");
+    typing(&mut editor, "second");
+
+    // An unchanged replace leaves undo alone.
+    editor.replace("first\nsecond".into()).unwrap();
+    // Over-limit replace fails without touching text or undo.
+    let over = "x".repeat(PROMPT_LIMIT + 1);
+    assert_eq!(editor.replace(over), Err(Refused::PromptLimit));
+    assert_eq!(editor.text(), "first\nsecond");
+
+    editor.replace("from editor".into()).unwrap();
+    assert_eq!(editor.text(), "from editor");
+
+    press(&mut editor, "ctrl+z");
+    assert_eq!(editor.text(), "first\nsecond");
+    press(&mut editor, "ctrl+z");
+    assert_eq!(editor.text(), "first\n");
+    press(&mut editor, "ctrl+shift+z");
+    assert_eq!(editor.text(), "first\nsecond");
+    press(&mut editor, "ctrl+shift+z");
+    assert_eq!(editor.text(), "from editor");
 }
