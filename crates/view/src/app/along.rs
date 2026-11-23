@@ -10,7 +10,7 @@
 //! begins so is text, as it is where no mount gives a file.
 use super::{
     App, Intent,
-    menus::{self, Choice, Stage},
+    menus::{self, Choice, Stage, StageKind},
 };
 use crate::{command::Action, menu::Menu};
 use lh_session::protocol::{Loadable, Up};
@@ -83,7 +83,7 @@ impl App {
         // be mentioned.
         self.along.files = files.into_iter().filter(Loadable::spelled).collect();
 
-        let asks = |stage: &&mut Stage| stage.text == Some(Action::Load);
+        let asks = |stage: &&mut Stage| matches!(stage.kind, StageKind::Load);
 
         if let Some(stage) = self.menus.iter_mut().find(asks) {
             stage.menu.relist(
@@ -119,10 +119,7 @@ impl App {
 
         self.menus.push(Stage {
             menu: Menu::new("send along · a file of a mount", items(&self.along.files)),
-            text: Some(Action::Load),
-            held: None,
-            sessions: false,
-            search: None,
+            kind: StageKind::Load,
         });
 
         // What is listed is what there was: the next look is at what

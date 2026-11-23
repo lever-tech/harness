@@ -9,7 +9,7 @@
 //! while the menu is open, and listed as it comes.
 use super::{
     App,
-    menus::{Choice, Stage, item},
+    menus::{Choice, Stage, StageKind, item},
 };
 use crate::{
     command::{Focus, Way},
@@ -29,10 +29,7 @@ impl App {
 
         Stage {
             menu: Menu::new(&title(first), self.lines()),
-            text: None,
-            held: None,
-            sessions: false,
-            search: Some(first),
+            kind: StageKind::Search { listed: first },
         }
     }
 
@@ -40,13 +37,19 @@ impl App {
     /// all of it, and lists anew each time there is twice as much: so a
     /// long session is listed a few times, not once a page.
     pub(super) fn searched(&mut self) {
-        let Some(at) = self.menus.iter().position(|stage| stage.search.is_some()) else {
+        let Some(at) = self
+            .menus
+            .iter()
+            .position(|stage| matches!(stage.kind, StageKind::Search { .. }))
+        else {
             return;
         };
         let first = self.view.mirror.history().first();
         self.view.further = first > 0;
 
-        let listed = self.menus[at].search.unwrap_or(0);
+        let StageKind::Search { listed } = self.menus[at].kind else {
+            return;
+        };
         if listed == 0 || first > listed / 2 {
             return;
         }
@@ -54,7 +57,7 @@ impl App {
         let items = self.lines();
         let stage = &mut self.menus[at];
 
-        stage.search = Some(first);
+        stage.kind = StageKind::Search { listed: first };
         stage.menu.retitle(&title(first));
         stage.menu.relist(items, |a, b| match (a, b) {
             (Choice::Line { key: a, line: m }, Choice::Line { key: b, line: n }) => {

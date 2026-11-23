@@ -815,4 +815,53 @@ fn an_unknown_session_on_a_pty_fails_before_changing_terminal_modes() {
     assert!(provider.finish().is_empty());
 }
 
+#[test]
+fn attach_rejects_invalid_keys_before_creating_a_daemon_session() {
+    let provider = Peer::start(vec![]);
+    let root = fixture(&provider);
+    let path = root.path().join("config.json");
+    let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    config
+        .as_object_mut()
+        .unwrap()
+        .insert("keys".into(), json!({"ctrl+i": "stop"}));
+    write(&path, config);
+
+    let (mut owner, mut connection) = Owner::start(root.path());
+    let mut tty = Pty::attach(root.path(), &owner.state, None);
+    let mut status = None;
+    tty.until("invalid-key exit", |tty| {
+        status = tty.child.try_wait().unwrap();
+        status.is_some()
+    });
+    tty.read();
+
+    assert!(!status.unwrap().success());
+    let output = String::from_utf8_lossy(&tty.output);
+    assert!(
+        output.contains("InvalidKey") && output.contains("ctrl+i"),
+        "{output:?}"
+    );
+    assert!(
+        !output.contains("\x1b[?1049h"),
+        "must not enter the alternate screen: {output:?}"
+    );
+
+    // Confirm no session was created in the daemon.
+    connection.send(&Up::Watch).unwrap();
+    let briefs = loop {
+        if let Ok(Down::Briefs { briefs }) = connection.events.recv_timeout(HANG) {
+            break briefs;
+        }
+    };
+    assert!(
+        briefs.is_empty(),
+        "attach created a session before validating keys: {briefs:?}"
+    );
+
+    drop(connection);
+    owner.stop(libc::SIGTERM);
+    assert!(provider.finish().is_empty());
+}
+
 include!("sessions_tty.rs");
