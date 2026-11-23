@@ -193,7 +193,7 @@ impl TryFrom<McpWire> for McpServer {
                     }) || oauth.scopes.len() > 32
                         || oauth.scopes.iter().any(|s| !mcp_scope(s))
                     {
-                        return Err(Error::new("InvalidMcpOAuth"));
+                        return Err(Error::new("InvalidMcpOAuth").field("oauth"));
                     }
                 }
                 McpTransport::Http(RemoteMcp {

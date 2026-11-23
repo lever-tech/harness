@@ -6,7 +6,10 @@ use crate::{
     },
     prompts::Prompts,
     schema::{self, Record},
-    settings::{COMPACT_RESERVE_DEFAULT, Config, Profile},
+    settings::{
+        COMPACT_RESERVE_DEFAULT, Config, MAX_RUNNING_AGENTS_DEFAULT, Profile,
+        RETRY_BUDGET_S_DEFAULT, RETRY_BUDGET_S_LIMIT,
+    },
     tree::{At, Found, Tree, scalar},
 };
 use lh_core::{
@@ -297,7 +300,9 @@ fn resolved(
         compact_threshold: p.typed("compact_threshold")?.or(room),
         compact_reserve,
         compaction: p.typed("compaction")?.unwrap_or_default(),
-        max_running_agents: p.typed("max_running_agents")?.unwrap_or(Int(32)),
+        max_running_agents: p
+            .typed("max_running_agents")?
+            .unwrap_or(Int(MAX_RUNNING_AGENTS_DEFAULT)),
         tool_descriptions: tools(p, &mut paths)?,
         shells,
         hidden: p.typed("hidden")?.unwrap_or(false),
@@ -311,9 +316,8 @@ fn resolved(
         allow_http: provider.typed("allow_http")?.unwrap_or(false),
         proxy_env: provider.typed("proxy_env")?.unwrap_or(false),
         retry_budget_s: p
-            .typed::<Int<0, 1800>>("retry_budget_s")?
-            .unwrap_or(Int(300))
-            .0,
+            .typed("retry_budget_s")?
+            .unwrap_or(Int(RETRY_BUDGET_S_DEFAULT)),
         mcp_servers: selected.definitions,
         absent_servers: selected.absent,
         confined: paths.confined,
@@ -334,17 +338,12 @@ fn resolved(
         auto: false,
     };
     cfg.validate().map_err(|error| {
-        let field = error.facts().iter().find_map(|fact| match fact {
-            Fact::Field(name) => Some(*name),
-            _ => None,
-        });
-        match field {
-            Some("endpoint" | "api_key_command") => provider.locate(error),
-            Some("id" | "max_tokens" | "cache_ttl" | "efforts" | "cost" | "media") => {
-                m.locate(error)
-            }
-            None if error.name() == "InvalidExtraBody" => m.locate(error),
-            _ => p.locate(error),
+        if provider.owns(&error) {
+            provider.locate(error)
+        } else if m.owns(&error) {
+            m.locate(error)
+        } else {
+            p.locate(error)
         }
     })?;
     Ok(cfg)
@@ -372,7 +371,7 @@ pub(crate) fn authentication(
     let ca = paths.optional(&provider, "ca_file")?;
     let _: Option<bool> = provider.typed("allow_http")?;
     let proxy = provider.typed("proxy_env")?.unwrap_or(false);
-    let _: Option<Int<0, 1800>> = p.typed("retry_budget_s")?;
+    let _: Option<Int<0, RETRY_BUDGET_S_LIMIT>> = p.typed("retry_budget_s")?;
     confined(&paths.confined)?;
     Ok((ca, proxy))
 }
@@ -466,8 +465,8 @@ fn shells(p: &Record<'_>, paths: &mut Paths) -> Result<Vec<ShellSpec>> {
     }
 
     if shells.len() > argv::SHELL_LIMIT {
-        let reason = "a profile has at most 16 shells";
-        return Err(p.tree.fail(at, "InvalidConfig", reason).field("shells"));
+        let reason = format!("a profile has at most {} shells", argv::SHELL_LIMIT);
+        return Err(p.tree.fail(at, "InvalidConfig", &reason).field("shells"));
     }
 
     Ok(shells)
@@ -491,8 +490,11 @@ fn launcher(tree: &Tree, record: &Record<'_>, paths: &mut Paths) -> Result<Argv>
     let mut argv: Argv = tree.typed(at)?;
     resolve_program(tree, at, &mut argv, paths)?;
     if argv.shell().is_err() {
-        let reason = "a shell's command is at most 4096 bytes, and a program written by path is absolute and plain";
-        return Err(tree.fail(at, "InvalidConfig", reason).field("command"));
+        let reason = format!(
+            "a shell's command is at most {} bytes, and a program written by path is absolute and plain",
+            argv::LAUNCHER_LIMIT
+        );
+        return Err(tree.fail(at, "InvalidConfig", &reason).field("command"));
     }
 
     Ok(argv)
@@ -533,8 +535,11 @@ fn shell_text(tree: &Tree, at: At<'_>, value: &str, takes: &str, nonempty: bool)
     let empty = nonempty && value.is_empty();
     if empty || value.contains('\0') || value.len() > argv::LAUNCHER_LIMIT {
         let reason = match nonempty {
-            true => format!("{takes}, 1 to 4096 bytes without NUL"),
-            false => format!("{takes}, at most 4096 bytes without NUL"),
+            true => format!("{takes}, 1 to {} bytes without NUL", argv::LAUNCHER_LIMIT),
+            false => format!(
+                "{takes}, at most {} bytes without NUL",
+                argv::LAUNCHER_LIMIT
+            ),
         };
         return Err(tree.fail(at, "InvalidConfig", &reason));
     }
@@ -548,9 +553,13 @@ fn env(tree: &Tree, record: &Record<'_>) -> Result<BTreeMap<String, String>> {
         return Ok(BTreeMap::new());
     };
     if !argv::env_kept(&env) {
-        let reason = "a shell's env is at most 64 variables and 16384 bytes, without an empty name or one with `=` or NUL";
+        let reason = format!(
+            "a shell's env is at most {} variables and {} bytes, without an empty name or one with `=` or NUL",
+            argv::ENV_LIMIT,
+            argv::ENV_BYTES_LIMIT
+        );
         return Err(tree
-            .fail(record.need("env")?, "InvalidConfig", reason)
+            .fail(record.need("env")?, "InvalidConfig", &reason)
             .field("env"));
     }
 

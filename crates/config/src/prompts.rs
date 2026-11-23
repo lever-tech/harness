@@ -42,11 +42,11 @@ impl Prompts {
         let own = [
             ("rules", &self.instructions),
             ("compact", &self.compact),
-            ("mcp", &self.mcp),
-            ("agent", &self.agent),
+            ("tool_descriptions", &self.mcp),
+            ("tool_descriptions", &self.agent),
             ("mounts", &self.mounts),
         ];
-        let shells = self.shells.values().map(|text| ("tool_descriptions", text));
+        let shells = self.shells.values().map(|text| ("shells", text));
 
         for (field, text) in own.into_iter().chain(shells) {
             if text.len() > PROMPT_LIMIT || text.contains('\0') {
