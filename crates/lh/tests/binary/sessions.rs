@@ -595,6 +595,20 @@ fn fork_applies_profile_name_and_effort_to_the_copy() {
     let requests = provider.finish();
     assert_eq!(lh_testkit::body(&requests[1])["model"], "second-model");
 
+    // A failed settle on fork deletes the copy so no orphan remains.
+    let before = String::from_utf8(lh(&["sessions", "--json"]).stdout)
+        .unwrap()
+        .lines()
+        .count();
+    let failed = lh(&["fork", "--profile", "nosuch", &session]);
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(failed.stdout.is_empty());
+    let after = String::from_utf8(lh(&["sessions", "--json"]).stdout)
+        .unwrap()
+        .lines()
+        .count();
+    assert_eq!(after, before);
+
     // Invalid positional session IDs fail at parse time with exit 2.
     let bad = lh(&["fork", "../bad"]);
     assert_eq!(bad.status.code(), Some(2));

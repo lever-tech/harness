@@ -117,9 +117,14 @@ fn paths_prints_the_configuration_state_socket_log_and_login() {
         })
     );
 
-    // An unknown path name is a usage error (exit 2).
+    // An unknown path name is a usage error (exit 2) and lists valid names.
     let unknown = run(dir, &["paths", "nope"]);
     assert_eq!(unknown.status.code(), Some(2));
+    assert!(
+        error(&unknown).contains("names: config, state, socket, log, auth"),
+        "{}",
+        error(&unknown)
+    );
 }
 
 #[test]
@@ -146,6 +151,8 @@ fn client_commands_without_a_configuration_refuse_without_starting_a_daemon() {
         &["next"][..],
         &["fork", "ab"][..],
         &["archive", "ab"][..],
+        &["pipe"][..],
+        &["serve"][..],
     ] {
         let root = lh_testkit::tempdir();
         let dir = root.path();

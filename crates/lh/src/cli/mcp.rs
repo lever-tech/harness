@@ -76,36 +76,32 @@ pub(super) fn tools(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<
     if cfgs.is_empty() {
         return Err(Error::new("MissingProfile"));
     }
-    let offering = |name: &str| {
-        cfgs.iter()
-            .find(|cfg| cfg.profile.servers().contains(&name))
-    };
     let mut offered = std::collections::BTreeMap::new();
     for cfg in &cfgs {
+        let names = cfg.profile.servers();
         for (name, server) in &cfg.profile.mcp_servers {
-            if cfg.profile.servers().contains(&&**name) {
-                offered.entry(name).or_insert(server);
+            if names.contains(&&**name) {
+                offered.entry(name).or_insert((cfg, server));
             }
         }
     }
-    let wanted = invocation.values.first();
+    let wanted = invocation.values.first().copied();
     if let Some(name) = wanted
-        && offering(name).is_none()
+        && !offered.keys().any(|key| &***key == name)
     {
         let names = offered.keys().map(|name| name.to_string());
         let names = Fact::Detail("servers", names.collect::<Vec<_>>().join(", "));
-        let server = Fact::Detail("server", (*name).into());
+        let server = Fact::Detail("server", name.into());
         return Err(Error::new("UnknownServer").with(server).with(names));
     }
     let servers: Vec<_> = offered
         .into_iter()
-        .filter(|(name, _)| wanted.is_none_or(|wanted| **wanted == ***name))
+        .filter(|(name, _)| wanted.is_none_or(|wanted| wanted == &***name))
         .collect();
     let json_mode = invocation.has("json");
     let _signals = Signals::install()?;
     let clock = Clock::from_env();
-    for (name, server) in servers {
-        let cfg = offering(name).expect("offered");
+    for (name, (cfg, server)) in servers {
         let running = Servers::configured(clock.clone(), cfg);
         let launch = match &server.transport {
             lh_config::layer::McpTransport::Stdio(command) => Some(Launch {

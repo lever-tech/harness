@@ -75,7 +75,7 @@ pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u
     // The names this owner holds, watched so that one taken away or
     // replaced ends the owner instead of leaving it under another's name.
     let watch = server.watch()?;
-    let log = directory.file("daemon.log", Open::Either)?;
+    let log = directory.file(lh_daemon::socket::LOG, Open::Either)?;
     // SAFETY: only live owned descriptors; subsequent stdout/stderr, including
     // main's error path, go to this private append-only diagnostic file.
     unsafe {

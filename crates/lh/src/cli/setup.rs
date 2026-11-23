@@ -68,6 +68,16 @@ impl Target {
     }
 }
 
+/// Connects to the owner's socket, refusing to start one when the
+/// configuration it would start with is missing.
+pub(super) fn socket(state: &Path, launch: &Launch) -> Result<std::os::unix::net::UnixStream> {
+    let socket = state.join(lh_daemon::socket::NAME);
+    if !listening(&socket) {
+        ensure_config(launch.config.as_deref())?;
+    }
+    client::socket(state, launch)
+}
+
 /// The connection of every client command: to the owner the command of
 /// `--host` reaches, with nothing started and no state read here, or to
 /// the one that holds the state here, started if there is none. `client`
@@ -97,7 +107,7 @@ fn ensure_config(explicit: Option<&Path>) -> Result<()> {
         return Ok(());
     }
     if explicit.is_some() {
-        return Err(Error::new(Error::FILE_NOT_FOUND));
+        return Err(Error::new(Error::FILE_NOT_FOUND).with(Fact::Path(lh_host::error::home(&path))));
     }
     Err(missing_config(&path))
 }

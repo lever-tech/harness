@@ -63,21 +63,41 @@ fn is_session_id(meta: &str) -> bool {
     matches!(meta, "SESSION" | "ID" | "ID|new")
 }
 
+/// Whether `id` is a syntactically valid session identifier on the command line.
+fn valid_session_id(id: &str) -> bool {
+    lh_host::session::id::valid_id(id) && !id.starts_with("~/")
+}
+
 /// A usage line's values that follow no option, and whether each is required.
-fn positionals(usage: &str) -> Vec<(&str, bool)> {
-    let tokens: Vec<&str> = usage.split(' ').collect();
-    let option = |token: &str| {
-        let word = token.trim_start_matches(['[', '(']);
-        word.starts_with("--") && !word.ends_with([']', ')'])
-    };
-    (tokens.iter().enumerate())
-        .filter_map(|(at, token)| {
-            let bare = token.trim_matches(['[', ']', '(', ')']);
-            let capitals = !bare.is_empty() && bare.bytes().all(|b| b.is_ascii_uppercase());
-            let value = at > 0 && option(tokens[at - 1]);
-            (capitals && !value).then_some((bare, !token.starts_with('[')))
-        })
-        .collect()
+pub(super) fn positionals(usage: &str) -> Vec<(&str, bool)> {
+    let mut found = Vec::new();
+    let mut inside = false;
+    let mut after_bare_option = false;
+
+    for token in usage.split(' ') {
+        let trimmed = token.strip_suffix("...").unwrap_or(token);
+        let word = trimmed.trim_start_matches(['[', '(']);
+        let bare = word.trim_end_matches([']', ')']);
+        let (opened, closed) = (word.len() < trimmed.len(), bare.len() < word.len());
+
+        let is_opt = bare.starts_with("--");
+        if is_opt {
+            inside = (inside || opened) && !closed;
+            after_bare_option = !opened && !closed;
+            continue;
+        }
+
+        let is_meta = bare == "ID|new"
+            || (!bare.is_empty() && bare.bytes().all(|b| b.is_ascii_uppercase() || b == b'|'));
+        if !inside && !after_bare_option && is_meta {
+            found.push((bare, !trimmed.starts_with('[')));
+        }
+
+        inside = (inside || opened) && !closed;
+        after_bare_option = false;
+    }
+
+    found
 }
 
 pub(super) struct Invocation<'a> {
@@ -115,7 +135,7 @@ impl<'a> Invocation<'a> {
             for (name, meta) in options {
                 if meta.is_some_and(is_session_id) {
                     for id in self.all(name) {
-                        if !lh_host::session::id::valid_id(id) || id.starts_with("~/") {
+                        if !valid_session_id(id) {
                             return Err(invalid(&format!("--{name} {id}"), Some(self.spec)));
                         }
                     }
@@ -123,9 +143,7 @@ impl<'a> Invocation<'a> {
             }
         }
         for (value, (meta, _)) in self.values.iter().zip(positionals) {
-            if is_session_id(meta)
-                && (!lh_host::session::id::valid_id(value) || value.starts_with("~/"))
-            {
+            if is_session_id(meta) && !valid_session_id(value) {
                 return Err(invalid(value, Some(self.spec)));
             }
         }

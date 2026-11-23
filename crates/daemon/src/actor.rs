@@ -780,11 +780,24 @@ impl<W: Workers> Actor<W> {
         }
 
         if let Some((name, words)) = &change.shell {
-            let current = state.shell(name).and_then(|shell| shell.cwd.as_deref());
-            let previous = (self.previous_cwd.get(name)).map(PathBuf::as_path);
-            let resolved = self.workers.launch(name, words, current, previous, state)?;
+            let target = if name.is_empty() {
+                let first = change
+                    .shells
+                    .as_deref()
+                    .unwrap_or_else(|| state.shells())
+                    .first()
+                    .map(|shell| shell.name.clone());
+                first.ok_or(Error::new("UnknownShell"))?
+            } else {
+                name.clone()
+            };
+            let current = state.shell(&target).and_then(|shell| shell.cwd.as_deref());
+            let previous = (self.previous_cwd.get(&target)).map(PathBuf::as_path);
+            let resolved = self
+                .workers
+                .launch(&target, words, current, previous, state)?;
             let shells = change.shells.get_or_insert_with(|| state.shells().to_vec());
-            let named = |shell: &&mut Shell| shell.name == *name;
+            let named = |shell: &&mut Shell| shell.name == target;
             let shell = shells.iter_mut().find(named);
 
             *shell.ok_or(Error::new("UnknownShell"))? = resolved;
