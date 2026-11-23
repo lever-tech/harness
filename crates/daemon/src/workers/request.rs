@@ -477,10 +477,10 @@ mod tests {
         let config_path = dir.path().join("config.json");
         lh_testkit::write(
             &config_path,
-            lh_testkit::config(json!({
-                "endpoint": "https://chatgpt.com/backend-api/codex/responses",
-                "model": "gpt-5"
-            })),
+            lh_testkit::single(lh_testkit::profile(
+                "gpt-5",
+                "https://chatgpt.com/backend-api/codex/responses",
+            )),
         );
         let config = Config::load(&config_path, None).unwrap();
         let clock = Clock::test(None);

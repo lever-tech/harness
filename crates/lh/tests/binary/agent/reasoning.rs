@@ -49,7 +49,7 @@ fn claude_over_openrouter_sends_the_cache_marker_logs_its_counts_and_signed_thin
     ]) + "data: [DONE]\n\n";
     let cache = json!({"cache_control":{"type":"ephemeral","ttl":"1h"}});
     let replies = vec![response(&first), response(&chat(None))];
-    let (tmp, peer) = fixture(replies, json!({"extra_body":cache}));
+    let (tmp, peer) = fixture(replies, json!({"model":{"extra_body":cache}}));
     lh_testkit::succeeded(&run_in(tmp.path()));
     let requests = peer.finish();
     assert_eq!(requests.len(), 2);

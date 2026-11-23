@@ -7,7 +7,10 @@ use lh_session::{
     protocol::{Down, Event, Launch, Mirror, Up},
     record::Outcome,
 };
-use lh_testkit::{Captured, Peer, body, call, chat, config, response, sh, tempdir, write};
+use lh_testkit::{
+    Captured, Peer, body, call, chat, default_shell, profile, response, sh, shell_entry, tempdir,
+    write,
+};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
@@ -103,15 +106,13 @@ fn a_profile_and_a_shell_asked_for_together_run_through_the_new_profiles_shell()
     // runs, and the word the person names is its target.
     let line = lh_testkit::shell(&json!(["echo", "$target"]));
 
+    let mut fixture = profile("m", "http://127.0.0.1:1");
+    fixture["shells"] = default_shell(sh());
+    let mut other = profile("n", "http://127.0.0.1:1");
+    other["shells"] = default_shell(line);
     write(
         &root.path().join("config.json"),
-        config(json!({
-            "endpoint": "http://127.0.0.1:1", "wire": "chat_completions",
-            "profiles": {
-                "fixture": {"model": "m", "shell": sh()},
-                "other": {"model": "n", "shell": line},
-            }
-        })),
+        json!({"default": "fixture", "profiles": {"fixture": fixture, "other": other}}),
     );
     let (mut owner, mut client) = Owner::start(root.path());
     let session = daemon::create(&mut client, true);
@@ -176,15 +177,14 @@ fn a_command_line_changes_the_session_before_its_prompt_or_sends_nothing() {
     let provider = Peer::start(vec![response(&chat(None))]);
     let root = tempdir();
 
+    let mut fixture = profile("m", &provider.url);
+    fixture["shells"] = default_shell(sh());
+    let mut other = profile("n", &provider.url);
+    other["shells"] = default_shell(sh());
+    other["effort"] = json!("high");
     write(
         &root.path().join("config.json"),
-        config(json!({
-            "endpoint": provider.url, "wire": "chat_completions", "shell": sh(),
-            "profiles": {
-                "fixture": {"model": "m"},
-                "other": {"model": "n", "reasoning_effort": "high"},
-            }
-        })),
+        json!({"default": "fixture", "profiles": {"fixture": fixture, "other": other}}),
     );
     let (mut owner, mut client) = Owner::start(root.path());
     let session = daemon::create(&mut client, true);
@@ -241,15 +241,14 @@ fn a_session_goes_on_as_another_profile_and_through_another_shell() {
     let elsewhere = elsewhere.canonicalize().unwrap();
     let elsewhere = elsewhere.to_str().unwrap();
 
+    let mut fixture = profile("m", &provider.url);
+    fixture["shells"] = default_shell(sh());
+    let mut other = profile("n", &provider.url);
+    other["shells"] = default_shell(sh());
+    other["effort"] = json!("high");
     write(
         &root.path().join("config.json"),
-        config(json!({
-            "endpoint": provider.url, "wire": "chat_completions", "shell": sh(),
-            "profiles": {
-                "fixture": {"model": "m"},
-                "other": {"model": "n", "reasoning_effort": "high"},
-            }
-        })),
+        json!({"default": "fixture", "profiles": {"fixture": fixture, "other": other}}),
     );
     let (mut owner, mut client) = Owner::start(root.path());
     let session = daemon::create(&mut client, true);
@@ -325,15 +324,13 @@ fn a_session_goes_on_as_another_profile_and_through_another_shell() {
     drop(client);
     owner.stop(libc::SIGTERM);
     let line = lh_testkit::shell(&json!(["echo", "query:"]));
+    let mut fixture = profile("m", &provider.url);
+    fixture["shells"] = default_shell(sh());
+    let mut other = profile("n", &provider.url);
+    other["shells"] = json!([shell_entry("db", line), shell_entry("shell", sh())]);
     write(
         &root.path().join("config.json"),
-        config(json!({
-            "endpoint": provider.url, "wire": "chat_completions",
-            "profiles": {
-                "fixture": {"model": "m", "shell": sh()},
-                "other": {"model": "n", "shells": {"db": line, "shell": sh()}},
-            }
-        })),
+        json!({"default": "fixture", "profiles": {"fixture": fixture, "other": other}}),
     );
     let (mut owner, mut client) = Owner::start(root.path());
     let mut mirror = follow(&mut client, &session);

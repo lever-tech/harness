@@ -58,16 +58,21 @@ fn mcp_tools_says_what_each_profile_does_with_each_tool() {
     let note = format!("env > '{}'; exec \"$@\"", seen.display());
     let shell = ["/bin/sh", "-c", &note, "sh"].map(String::from);
     let command = [shell.to_vec(), fake].concat();
-    let profile = |mcp| json!({"endpoint":"http://127.0.0.1:9","model":"fixture","mcp":mcp});
-    // `b` replaces the file's policy whole; `a` shows only some tools.
-    let mut b = profile(json!(["fake"]));
+    let make_profile = |mcp: Value| {
+        let mut p = lh_testkit::profile("fixture", "http://127.0.0.1:9");
+        p["model"]["provider"]["allow_http"] = json!(true);
+        p["model"]["provider"]["api_key_command"] = json!("printf synthetic-held");
+        p["mcp"] = mcp;
+        p
+    };
+    let mut a = make_profile(json!([{"server": "servers/fake", "tools": ["e*", "structured"]}]));
+    a["policy"] = json!({"mcp": {"fake echo": "allow", "fake s.*": ["./judge"]}});
+    // `a` shows only some tools; `b` exposes all tools under its own policy.
+    let mut b = make_profile(json!(["servers/fake"]));
     b["policy"] = json!({"mcp": {"fake (echo|env)": "allow", "fake fail": "deny"}});
     // No profile offers `idle`, so it never starts: it would fail.
-    let servers = json!({"fake":{"command":command},"idle":{"command":["/nonexistent/idle"]}});
-    let config = json!({"default":"a","allow_http":true,"mcp_servers":servers,
-        "api_key_command":"printf synthetic-held",
-        "policy":{"mcp":{"fake echo":"allow","fake s.*":["./judge"]}},
-        "profiles":{"a":profile(json!(["fake e*","fake structured"])),"b":b}});
+    let servers = json!({"fake": {"command": command}, "idle": {"command": ["/nonexistent/idle"]}});
+    let config = json!({"default": "a", "servers": servers, "profiles": {"a": a, "b": b}});
     write(&dir.join("config"), config);
     let tools = |args: &[&str]| {
         let mut command = lh(dir);
@@ -121,11 +126,11 @@ fn checking_an_mcp_tool_takes_from_the_calls_time_limit() {
     let (log, command) = fake_mcp(dir);
     let peer = Peer::start(replies);
     let server = json!({"command":command});
-    configure(
-        dir,
-        json!({"endpoint":peer.url,"model":"fixture","allow_http":true,
-            "mcp":["fake"],"mcp_servers":{"fake":server},"policy":{"mcp":{"fake echo":"allow"}}}),
-    );
+    let mut profile = lh_testkit::profile("fixture", &peer.url);
+    profile["model"]["provider"]["allow_http"] = json!(true);
+    profile["mcp"] = json!(["servers/fake"]);
+    profile["policy"] = json!({"mcp": {"fake echo": "allow"}});
+    configure_servers(dir, profile, json!({"fake": server}));
     // Listing, to check the tool, takes 40 of the call's 30 seconds: 20
     // for each of its two pages.
     let mut command = turned(dir, "go");
@@ -163,11 +168,11 @@ fn a_call_runs_when_the_server_cannot_list_and_a_dead_server_says_why() {
         "fake": {"command":command},
         "dead": {"command":["/nonexistent/server"]},
     });
-    configure(
-        dir,
-        json!({"endpoint":peer.url,"model":"fixture","allow_http":true,
-            "mcp":["fake","dead"],"mcp_servers":servers,"policy":{"mcp":"allow"}}),
-    );
+    let mut profile = lh_testkit::profile("fixture", &peer.url);
+    profile["model"]["provider"]["allow_http"] = json!(true);
+    profile["mcp"] = json!(["servers/fake", "servers/dead"]);
+    profile["policy"] = json!({"mcp": "allow"});
+    configure_servers(dir, profile, servers);
     let mut run = turned(dir, "go");
     run.env("LH_TEST_MCP_LIST_FAIL", "1");
     lh_testkit::succeeded(&crate::command::output(&mut run));
@@ -196,10 +201,11 @@ fn mcp_tools_says_when_a_servers_list_is_past_the_size_lh_keeps() {
     let tmp = lh_testkit::tempdir();
     let dir = tmp.path();
     let (_, fake) = fake_mcp(dir);
-    let profile = json!({"endpoint":"http://127.0.0.1:9","model":"fixture","mcp":["fake"]});
-    let server = json!({"command":fake});
-    let config = json!({"default":"a","allow_http":true,
-        "mcp_servers":{"fake":server},"profiles":{"a":profile}});
+    let mut profile = lh_testkit::profile("fixture", "http://127.0.0.1:9");
+    profile["model"]["provider"]["allow_http"] = json!(true);
+    profile["mcp"] = json!(["servers/fake"]);
+    let server = json!({"command": fake});
+    let config = json!({"default": "a", "servers": {"fake": server}, "profiles": {"a": profile}});
     write(&dir.join("config"), config);
     let mut command = lh(dir);
     // 1100 tools of 16 KiB are one line of 18 MB: past what lh reads.
@@ -219,10 +225,11 @@ fn mcp_tools_says_how_many_tools_it_left_out() {
     let tmp = lh_testkit::tempdir();
     let dir = tmp.path();
     let (_, fake) = fake_mcp(dir);
-    let profile = json!({"endpoint":"http://127.0.0.1:9","model":"fixture","mcp":["fake"]});
-    let server = json!({"command":fake});
-    let config = json!({"default":"a","allow_http":true,
-        "mcp_servers":{"fake":server},"profiles":{"a":profile}});
+    let mut profile = lh_testkit::profile("fixture", "http://127.0.0.1:9");
+    profile["model"]["provider"]["allow_http"] = json!(true);
+    profile["mcp"] = json!(["servers/fake"]);
+    let server = json!({"command": fake});
+    let config = json!({"default": "a", "servers": {"fake": server}, "profiles": {"a": profile}});
     write(&dir.join("config"), config);
     let mut command = lh(dir);
     // 600 tools of 16 KiB are one line of 9.4 MiB, which lh reads, and
@@ -247,10 +254,11 @@ fn mcp_tools_lists_for_the_servers_own_timeout() {
     let tmp = lh_testkit::tempdir();
     let dir = tmp.path();
     let (_, fake) = fake_mcp(dir);
-    let profile = json!({"endpoint":"http://127.0.0.1:9","model":"fixture","mcp":["fake"]});
-    let server = json!({"command":fake,"timeout_s":1});
-    let config = json!({"default":"a","allow_http":true,
-        "mcp_servers":{"fake":server},"profiles":{"a":profile}});
+    let mut profile = lh_testkit::profile("fixture", "http://127.0.0.1:9");
+    profile["model"]["provider"]["allow_http"] = json!(true);
+    profile["mcp"] = json!(["servers/fake"]);
+    let server = json!({"command": fake, "timeout_s": 1});
+    let config = json!({"default": "a", "servers": {"fake": server}, "profiles": {"a": profile}});
     write(&dir.join("config"), config);
     let mut command = lh(dir);
     // Listing moves the clock 5 s, past the server's own 1 s deadline.
@@ -278,11 +286,11 @@ fn a_tool_the_catalog_left_out_is_not_refused() {
     let peer = Peer::start(vec![response(&chat(Some(calls))), finished()]);
     let server = json!({"command":command});
 
-    configure(
-        dir,
-        json!({"endpoint":peer.url,"model":"fixture","allow_http":true,
-            "mcp":["fake"],"mcp_servers":{"fake":server},"policy":{"mcp":"allow"}}),
-    );
+    let mut profile = lh_testkit::profile("fixture", &peer.url);
+    profile["model"]["provider"]["allow_http"] = json!(true);
+    profile["mcp"] = json!(["servers/fake"]);
+    profile["policy"] = json!({"mcp": "allow"});
+    configure_servers(dir, profile, json!({"fake": server}));
     let mut run = turned(dir, "go");
     // 600 tools of 16 KiB: the catalog keeps about 510, so `t0_599` is one
     // it left out, and the catalog is no evidence against calling it.
@@ -343,17 +351,21 @@ fn mcp_tools_supports_profile_including_hidden_and_json() {
     let tmp = lh_testkit::tempdir();
     let dir = tmp.path();
     let (_, fake) = fake_mcp(dir);
-    let profile = |mcp| json!({"endpoint":"http://127.0.0.1:9","model":"fixture","mcp":mcp});
-    let mut secret = profile(json!(["fake echo", "fake fail"]));
+    let make_profile = |mcp: Value| {
+        let mut p = lh_testkit::profile("fixture", "http://127.0.0.1:9");
+        p["model"]["provider"]["allow_http"] = json!(true);
+        p["mcp"] = mcp;
+        p
+    };
+    let mut secret = make_profile(json!([{"server": "servers/fake", "tools": ["echo", "fail"]}]));
     secret["hidden"] = json!(true);
     secret["policy"] = json!({"mcp": {"fake echo": "allow", "fake fail": "deny"}});
-    let servers = json!({"fake":{"command":fake}});
+    let servers = json!({"fake": {"command": fake}});
     let config = json!({
         "default": "shown",
-        "allow_http": true,
-        "mcp_servers": servers,
+        "servers": servers,
         "profiles": {
-            "shown": profile(json!([])),
+            "shown": make_profile(json!([])),
             "secret": secret,
         },
     });

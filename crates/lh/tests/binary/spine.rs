@@ -1,6 +1,8 @@
 //! A headless client of the daemon keeps a shell turn and comes back to its exact context.
 use crate::command::output;
-use lh_testkit::{Peer, body, call, chat, config, response, sh, succeeded, tempdir, write};
+use lh_testkit::{
+    Peer, body, call, chat, default_shell, profile, response, sh, single, succeeded, tempdir, write,
+};
 use serde_json::json;
 
 /// Two invocations, one session: the second sees the first turn, tools included.
@@ -12,12 +14,9 @@ fn shell_turn_then_resume_has_first_turn_context() {
         response(&chat(None)),
         response(&chat(None)),
     ]);
-    write(
-        &root.path().join("config.json"),
-        config(json!({
-            "endpoint":peer.url,"model":"m","wire":"chat_completions","shell":sh()
-        })),
-    );
+    let mut p = profile("m", &peer.url);
+    p["shells"] = default_shell(sh());
+    write(&root.path().join("config.json"), single(p));
     let (owner, _connection) = crate::daemon::Owner::start(root.path());
     let mut session = String::from("new");
 

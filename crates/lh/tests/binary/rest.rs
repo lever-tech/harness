@@ -7,7 +7,7 @@ use lh_session::{
     protocol::{Down, Event, Up},
     record::{Outcome, Record},
 };
-use lh_testkit::{HANG, Peer, body, chat, config, response, tempdir, write};
+use lh_testkit::{HANG, Peer, body, chat, profile, response, tempdir, write};
 use serde_json::json;
 use std::{
     fs,
@@ -96,14 +96,19 @@ fn resting_run(stopped: bool) {
                 .unwrap();
         }
     });
-    let mut settings = config(
-        json!({"endpoint":lead.url,"model":"lead","agents":["worker"],"policy":{"agent":"allow"}}),
+    let mut lead_profile = profile("lead", &lead.url);
+    lead_profile["agents"] = json!(["worker"]);
+    lead_profile["policy"] = json!({"agent": "allow"});
+    let mut worker_profile = lead_profile.clone();
+    worker_profile["model"]["provider"]["endpoint"] = json!(worker.url);
+    worker_profile["agents"] = json!([]);
+    write(
+        &root.path().join("config.json"),
+        json!({
+            "default": "fixture",
+            "profiles": {"fixture": lead_profile, "worker": worker_profile},
+        }),
     );
-    settings["default"] = json!("fixture");
-    settings["profiles"]["worker"] = settings["profiles"]["fixture"].clone();
-    settings["profiles"]["worker"]["endpoint"] = json!(worker.url);
-    settings["profiles"]["worker"]["agents"] = json!([]);
-    write(&root.path().join("config.json"), settings);
     let (mut owner, mut connection) = Owner::start(root.path());
     let mut command = crate::lh(root.path());
     command

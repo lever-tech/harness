@@ -140,8 +140,8 @@ fn mounts_list_their_skills_and_refuse_what_they_cannot_bound() {
     let mut file = profile(json!({}));
     // A user-only mount is not even scanned: neither invalid skills nor a missing
     // directory in one prevents loading this configuration.
-    file["mounts"] = json!({"skills": "skills", "notes": "skills/notes"});
-    file["private_mounts"] = json!({"private": "does-not-exist"});
+    file["profiles"]["a"]["mounts"] = json!({"skills": "skills", "notes": "skills/notes"});
+    file["profiles"]["a"]["private_mounts"] = json!({"private": "does-not-exist"});
     put(&path, &file);
     let cfg = Config::load(&path, None).unwrap();
     assert_eq!(cfg.profile.mounts["skills"].dir, root);
@@ -161,7 +161,7 @@ fn mounts_list_their_skills_and_refuse_what_they_cannot_bound() {
     });
     assert!(!plain.unwrap()["description"].to_string().contains("Mounts"));
     let mut refused = |mounts: Value, name: &str, text: &str| {
-        file["mounts"] = mounts;
+        file["profiles"]["a"]["mounts"] = mounts;
         put(&path, &file);
         let error = fails(Config::load(&path, None), name, text);
         assert!(error.report(false).contains("field `mounts`"), "{error}");
@@ -226,7 +226,7 @@ fn mounts_list_their_skills_and_refuse_what_they_cannot_bound() {
         std::fs::File::create(many.join(n.to_string())).unwrap();
     }
     let mut boundary = profile(json!({}));
-    boundary["mounts"] = json!({"many":"many"});
+    boundary["profiles"]["a"]["mounts"] = json!({"many":"many"});
     put(&path, &boundary);
     assert_eq!(
         Config::load(&path, None).unwrap().prompts.mounts,
@@ -242,7 +242,7 @@ fn flat_files_without_descriptions_are_not_skills_but_directories_stay_strict() 
     let root = tmp.path().join("skills");
     std::fs::create_dir(&root).unwrap();
     let mut file = profile(json!({}));
-    file["mounts"] = json!({"skills":"skills"});
+    file["profiles"]["a"]["mounts"] = json!({"skills":"skills"});
     put(&path, &file);
     for (n, text) in [
         "---",
@@ -289,17 +289,17 @@ fn flat_files_without_descriptions_are_not_skills_but_directories_stay_strict() 
 #[test]
 fn a_bad_rule_or_missing_file_names_where() {
     let mut file = profile(json!({}));
-    file["policy"] = json!({"shell": {"git push": "deny", "ls (": "deny"}});
+    file["profiles"]["a"]["policy"] = json!({"shell": {"git push": "deny", "ls (": "deny"}});
     let (tmp, path) = dir(&file);
     let shown = crate::error::home(&path);
     let error = Config::load(&path, None).err().unwrap();
     assert!(error.to_string().contains("InvalidRule"), "{error}");
     let many = (0..=lh_core::policy::RULES).map(|n| (format!("ls {n}"), json!("deny")));
-    file["policy"] = json!({"shell": many.collect::<serde_json::Map<_, _>>()});
+    file["profiles"]["a"]["policy"] = json!({"shell": many.collect::<serde_json::Map<_, _>>()});
     put(&path, &file);
     let error = Config::load(&path, None).err().unwrap();
     assert!(error.to_string().contains("RuleLimit"), "{error}");
-    file["policy"] = json!({"shell": "deny"});
+    file["profiles"]["a"]["policy"] = json!({"shell": "deny"});
     file["profiles"]["a"]["rules"] = json!(["gone.md"]);
     put(&path, &file);
     let gone = crate::error::home(&tmp.path().join("gone.md"));

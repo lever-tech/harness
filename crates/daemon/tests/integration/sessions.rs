@@ -12,7 +12,10 @@ use lh_session::{
     protocol::{Event, Glance},
     record::{Outcome, Record},
 };
-use lh_testkit::{Peer, body, chat, events, response, sh, tempdir, write};
+use lh_testkit::{
+    Peer, body, chat, default_shell, events, merge_profile, profile, response, sh, shell_entry,
+    tempdir, write,
+};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -21,6 +24,12 @@ use std::{
     sync::mpsc::{self, Receiver, Sender},
     thread::JoinHandle,
 };
+
+fn prof(model: &str, endpoint: &str, extra: Value) -> Value {
+    let mut p = profile(model, endpoint);
+    merge_profile(&mut p, extra);
+    p
+}
 
 struct Running {
     inbox: Sender<Post>,
@@ -162,8 +171,13 @@ fn send_and_wait_put_child_answer_in_parent_context() {
     write(
         &config,
         json!({"profiles":{
-            "parent":{"endpoint":parent.url,"wire":"chat_completions","model":"parent-model","shell":sh(),"agents":["reviewer"]},
-            "reviewer":{"endpoint":child.url,"wire":"chat_completions","model":"child-model","shells":{"box":sh()}}
+            "parent": prof("parent-model", &parent.url, json!({
+                "shells": default_shell(sh()),
+                "agents": ["reviewer"],
+            })),
+            "reviewer": prof("child-model", &child.url, json!({
+                "shells": [shell_entry("box", sh())],
+            })),
         }}),
     );
     let running = Running::new(root.path(), &config);
@@ -280,8 +294,11 @@ fn stop_parent_releases_agent_wait_without_waiting_for_child() {
     write(
         &config,
         json!({"profiles":{
-            "parent":{"endpoint":parent.url,"wire":"chat_completions","model":"m","shell":sh(),"agents":["reviewer"]},
-            "reviewer":{"endpoint":child.url,"wire":"chat_completions","model":"m"}
+            "parent": prof("m", &parent.url, json!({
+                "shells": default_shell(sh()),
+                "agents": ["reviewer"],
+            })),
+            "reviewer": profile("m", &child.url),
         }}),
     );
     let running = Running::new(root.path(), &config);
@@ -335,9 +352,12 @@ fn denied_profile_is_a_tool_error() {
         write(
             &config,
             json!({"profiles":{
-                "parent":{"endpoint":parent.url,"wire":"chat_completions","model":"m","shell":sh(),"agents":["reviewer"]},
-                "reviewer":{"endpoint":"http://127.0.0.1:1","wire":"chat_completions","model":"m"},
-                "blocked":{"endpoint":"http://127.0.0.1:1","wire":"chat_completions","model":"m"}
+                "parent": prof("m", &parent.url, json!({
+                    "shells": default_shell(sh()),
+                    "agents": ["reviewer"],
+                })),
+                "reviewer": lh_testkit::profile("m", "http://127.0.0.1:1"),
+                "blocked": lh_testkit::profile("m", "http://127.0.0.1:1"),
             }}),
         );
         let running = Running::new(root.path(), &config);
@@ -378,8 +398,11 @@ fn addressed_agent_load_is_appended_to_the_child_prompt() {
     write(
         &config,
         json!({"profiles":{
-            "parent":{"endpoint":parent.url,"wire":"chat_completions","model":"m","shell":sh(),"agents":["reviewer"]},
-            "reviewer":{"endpoint":child.url,"wire":"chat_completions","model":"m"}
+            "parent": prof("m", &parent.url, json!({
+                "shells": default_shell(sh()),
+                "agents": ["reviewer"],
+            })),
+            "reviewer": profile("m", &child.url),
         }}),
     );
     let running = Running::new(root.path(), &config);
@@ -422,8 +445,11 @@ fn oversized_agent_prompt_is_a_clear_error_and_never_starts_a_child() {
     write(
         &config,
         json!({"profiles":{
-            "parent":{"endpoint":parent.url,"wire":"chat_completions","model":"m","shell":sh(),"agents":["reviewer"]},
-            "reviewer":{"endpoint":"http://127.0.0.1:1","wire":"chat_completions","model":"m"}
+            "parent": prof("m", &parent.url, json!({
+                "shells": default_shell(sh()),
+                "agents": ["reviewer"],
+            })),
+            "reviewer": profile("m", "http://127.0.0.1:1"),
         }}),
     );
     let running = Running::new(root.path(), &config);
@@ -490,12 +516,9 @@ fn oversized_agent_prompt_is_a_clear_error_and_never_starts_a_child() {
 fn shells_only(config: &Path, shells: Value) {
     write(
         config,
-        json!({"profiles": {"parent": {
-            "endpoint": "http://127.0.0.1:1",
-            "wire": "chat_completions",
-            "model": "m",
+        json!({"profiles": {"parent": prof("m", "http://127.0.0.1:1", json!({
             "shells": shells,
-        }}}),
+        }))}}),
     );
 }
 
@@ -523,7 +546,10 @@ fn a_session_begins_where_each_shell_override_says_it_runs() {
     let other = root.path().join("other");
     fs::create_dir_all(&other).unwrap();
     let config = root.path().join("config.json");
-    shells_only(&config, json!({"shell": sh(), "box": sh()}));
+    shells_only(
+        &config,
+        json!([shell_entry("shell", sh()), shell_entry("box", sh())]),
+    );
     let running = Running::new(root.path(), &config);
     drop(running.begin(
         vec![(Some("box".to_owned()), "other".into())],
@@ -541,7 +567,7 @@ fn a_session_begins_where_each_shell_override_says_it_runs() {
     let work = root.path().join("work");
     fs::create_dir_all(&work).unwrap();
     let config = root.path().join("config.json");
-    shells_only(&config, json!({"shell": sh()}));
+    shells_only(&config, default_shell(sh()));
     let running = Running::new(root.path(), &config);
     drop(running.begin(vec![(None, "work".into())], Some(root.path().into())));
 
@@ -557,7 +583,7 @@ fn a_shell_moves_from_where_it_runs_and_back_to_where_it_ran() {
     fs::create_dir_all(&work).unwrap();
     fs::create_dir_all(&other).unwrap();
     let config = root.path().join("config.json");
-    shells_only(&config, json!({"shell": sh()}));
+    shells_only(&config, default_shell(sh()));
     let running = Running::new(root.path(), &config);
     drop(running.begin(Vec::new(), Some(work.clone())));
 
@@ -626,8 +652,13 @@ fn oversized_unstored_child_answer_is_middle_cut_and_loadable_by_number() {
     write(
         &config,
         json!({"profiles":{
-            "parent":{"endpoint":parent.url,"wire":"chat_completions","model":"parent-model","shell":sh(),"agents":["reviewer"]},
-            "reviewer":{"endpoint":child.url,"wire":"chat_completions","model":"child-model","shells":{"box":sh()}}
+            "parent": prof("parent-model", &parent.url, json!({
+                "shells": default_shell(sh()),
+                "agents": ["reviewer"],
+            })),
+            "reviewer": prof("child-model", &child.url, json!({
+                "shells": [shell_entry("box", sh())],
+            })),
         }}),
     );
     let running = Running::new(root.path(), &config);
@@ -755,9 +786,16 @@ fn multi_child_wait_exposes_parts_and_respects_known_given() {
     write(
         &config,
         json!({"profiles":{
-            "parent":{"endpoint":parent.url,"wire":"chat_completions","model":"parent-model","shell":sh(),"agents":["a_prof","b_prof"]},
-            "a_prof":{"endpoint":alpha_peer.url,"wire":"chat_completions","model":"child-model","shells":{"box":sh()}},
-            "b_prof":{"endpoint":beta_peer.url,"wire":"chat_completions","model":"child-model","shells":{"box":sh()}}
+            "parent": prof("parent-model", &parent.url, json!({
+                "shells": default_shell(sh()),
+                "agents": ["a_prof", "b_prof"],
+            })),
+            "a_prof": prof("child-model", &alpha_peer.url, json!({
+                "shells": [shell_entry("box", sh())],
+            })),
+            "b_prof": prof("child-model", &beta_peer.url, json!({
+                "shells": [shell_entry("box", sh())],
+            })),
         }}),
     );
 
@@ -930,8 +968,11 @@ fn wait_store_on_oversized_child_answer_shows_cut_guidance_and_stores_exact_byte
     write(
         &config,
         json!({"profiles":{
-            "parent":{"endpoint":parent.url,"wire":"chat_completions","model":"parent-model","shell":sh(),"agents":["reviewer"]},
-            "reviewer":{"endpoint":child.url,"wire":"chat_completions","model":"child-model"}
+            "parent": prof("parent-model", &parent.url, json!({
+                "shells": default_shell(sh()),
+                "agents": ["reviewer"],
+            })),
+            "reviewer": profile("child-model", &child.url),
         }}),
     );
     let running = Running::new(root.path(), &config);
@@ -1043,8 +1084,11 @@ fn wait_store_without_value_leaves_name_unbound_and_refuses_later_load() {
     write(
         &config,
         json!({"profiles":{
-            "parent":{"endpoint":parent.url,"wire":"chat_completions","model":"parent-model","shell":sh(),"agents":["reviewer"]},
-            "reviewer":{"endpoint":child.url,"wire":"chat_completions","model":"child-model"}
+            "parent": prof("parent-model", &parent.url, json!({
+                "shells": default_shell(sh()),
+                "agents": ["reviewer"],
+            })),
+            "reviewer": profile("child-model", &child.url),
         }}),
     );
     let running = Running::new(root.path(), &config);
@@ -1157,9 +1201,12 @@ fn multi_child_wait_with_preface_exposes_only_finished_child_part() {
     write(
         &config,
         json!({"profiles":{
-            "parent":{"endpoint":parent.url,"wire":"chat_completions","model":"parent-model","shell":sh(),"agents":["a_prof","b_prof"]},
-            "a_prof":{"endpoint":alpha_peer.url,"wire":"chat_completions","model":"child-model"},
-            "b_prof":{"endpoint":beta_peer.url,"wire":"chat_completions","model":"child-model"}
+            "parent": prof("parent-model", &parent.url, json!({
+                "shells": default_shell(sh()),
+                "agents": ["a_prof", "b_prof"],
+            })),
+            "a_prof": profile("child-model", &alpha_peer.url),
+            "b_prof": profile("child-model", &beta_peer.url),
         }}),
     );
 
@@ -1289,12 +1336,9 @@ fn editing_session_profile_takes_effect_on_next_turn() {
     write(
         &config,
         json!({"profiles": {
-            "parent": {
-                "endpoint": peer.url,
-                "wire": "chat_completions",
-                "model": "model-v1",
+            "parent": prof("model-v1", &peer.url, json!({
                 "rules": [rules.to_str().unwrap()],
-            }
+            }))
         }}),
     );
 
@@ -1309,12 +1353,9 @@ fn editing_session_profile_takes_effect_on_next_turn() {
     write(
         &config,
         json!({"profiles": {
-            "parent": {
-                "endpoint": peer.url,
-                "wire": "chat_completions",
-                "model": "model-v2-updated",
+            "parent": prof("model-v2-updated", &peer.url, json!({
                 "rules": [rules.to_str().unwrap()],
-            }
+            }))
         }}),
     );
 
@@ -1425,17 +1466,10 @@ fn editing_config_does_not_affect_child_sessions() {
     write(
         &config,
         json!({"profiles": {
-            "parent": {
-                "endpoint": parent_peer.url,
-                "wire": "chat_completions",
-                "model": "parent-model",
+            "parent": prof("parent-model", &parent_peer.url, json!({
                 "agents": ["reviewer"],
-            },
-            "reviewer": {
-                "endpoint": child_peer.url,
-                "wire": "chat_completions",
-                "model": "child-v1",
-            }
+            })),
+            "reviewer": profile("child-v1", &child_peer.url),
         }}),
     );
 
@@ -1448,17 +1482,10 @@ fn editing_config_does_not_affect_child_sessions() {
     write(
         &config,
         json!({"profiles": {
-            "parent": {
-                "endpoint": parent_peer.url,
-                "wire": "chat_completions",
-                "model": "parent-model",
+            "parent": prof("parent-model", &parent_peer.url, json!({
                 "agents": ["reviewer"],
-            },
-            "reviewer": {
-                "endpoint": child_peer.url,
-                "wire": "chat_completions",
-                "model": "child-v2-edited",
-            }
+            })),
+            "reviewer": profile("child-v2-edited", &child_peer.url),
         }}),
     );
 
@@ -1490,11 +1517,7 @@ fn invalid_edited_config_refuses_turn_cleanly_and_recovers_after_fix() {
     write(
         &config,
         json!({"profiles": {
-            "parent": {
-                "endpoint": peer.url,
-                "wire": "chat_completions",
-                "model": "model-v1",
-            }
+            "parent": profile("model-v1", &peer.url),
         }}),
     );
 
@@ -1512,11 +1535,7 @@ fn invalid_edited_config_refuses_turn_cleanly_and_recovers_after_fix() {
     write(
         &config,
         json!({"profiles": {
-            "parent": {
-                "endpoint": peer.url,
-                "wire": "chat_completions",
-                "model": "model-recovered",
-            }
+            "parent": profile("model-recovered", &peer.url),
         }}),
     );
     assert_eq!(running.submit_prompt(3, "after fix"), Ok(()));
@@ -1657,14 +1676,11 @@ fn in_session_effort_and_shell_overrides_survive_repeated_config_refreshes() {
     write(
         &config,
         json!({"profiles": {
-            "parent": {
-                "endpoint": peer.url,
-                "wire": "chat_completions",
-                "model": "model-v1",
+            "parent": prof("model-v1", &peer.url, json!({
                 "effort": "low",
-                "shell": sh(),
+                "shells": default_shell(sh()),
                 "rules": [rules.to_str().unwrap()],
-            }
+            }))
         }}),
     );
 
@@ -1724,11 +1740,7 @@ fn warm_skips_refresh_on_draft_and_handles_broken_and_fixed_config() {
     write(
         &config,
         json!({"profiles": {
-            "parent": {
-                "endpoint": peer.url,
-                "wire": "chat_completions",
-                "model": "model-v1",
-            }
+            "parent": profile("model-v1", &peer.url),
         }}),
     );
 
@@ -1739,11 +1751,7 @@ fn warm_skips_refresh_on_draft_and_handles_broken_and_fixed_config() {
     write(
         &config,
         json!({"profiles": {
-            "parent": {
-                "endpoint": peer.url,
-                "wire": "chat_completions",
-                "model": "model-v2",
-            }
+            "parent": profile("model-v2", &peer.url),
         }}),
     );
     let refused = running.warm(1);
@@ -1771,11 +1779,7 @@ fn warm_skips_refresh_on_draft_and_handles_broken_and_fixed_config() {
     write(
         &config,
         json!({"profiles": {
-            "parent": {
-                "endpoint": peer.url,
-                "wire": "chat_completions",
-                "model": "model-warmed",
-            }
+            "parent": profile("model-warmed", &peer.url),
         }}),
     );
     assert_eq!(running.warm(4), Ok(()));
@@ -1809,12 +1813,9 @@ fn non_frame_profile_edit_takes_effect_without_frame_churn() {
     write(
         &config,
         json!({"profiles": {
-            "parent": {
-                "endpoint": peer.url,
-                "wire": "chat_completions",
-                "model": "model-v1",
-                "shell": sh(),
-            }
+            "parent": prof("model-v1", &peer.url, json!({
+                "shells": default_shell(sh()),
+            }))
         }}),
     );
 
@@ -1827,13 +1828,10 @@ fn non_frame_profile_edit_takes_effect_without_frame_churn() {
     write(
         &config,
         json!({"profiles": {
-            "parent": {
-                "endpoint": peer.url,
-                "wire": "chat_completions",
-                "model": "model-v1",
-                "shell": sh(),
+            "parent": prof("model-v1", &peer.url, json!({
+                "shells": default_shell(sh()),
                 "policy": {"shell": "deny"},
-            }
+            }))
         }}),
     );
     assert_eq!(running.submit_prompt(2, "turn 2"), Ok(()));
@@ -1884,11 +1882,7 @@ fn editing_config_while_busy_defers_refresh_until_next_idle_turn() {
     write(
         &config,
         json!({"profiles": {
-            "parent": {
-                "endpoint": peer.url,
-                "wire": "chat_completions",
-                "model": "model-v1",
-            }
+            "parent": profile("model-v1", &peer.url),
         }}),
     );
 
@@ -1901,11 +1895,7 @@ fn editing_config_while_busy_defers_refresh_until_next_idle_turn() {
     write(
         &config,
         json!({"profiles": {
-            "parent": {
-                "endpoint": peer.url,
-                "wire": "chat_completions",
-                "model": "model-v2-after-busy",
-            }
+            "parent": profile("model-v2-after-busy", &peer.url),
         }}),
     );
     assert_eq!(running.submit_prompt(2, "queued while busy"), Ok(()));
@@ -1934,19 +1924,13 @@ fn editing_agent_description_and_profile_effort_refreshes_on_next_turn() {
     write(
         &config,
         json!({"profiles": {
-            "parent": {
-                "endpoint": peer.url,
-                "wire": "chat_completions",
-                "model": "model-v1",
+            "parent": prof("model-v1", &peer.url, json!({
                 "effort": "low",
                 "agents": ["worker"],
-            },
-            "worker": {
-                "endpoint": peer.url,
-                "wire": "chat_completions",
-                "model": "worker-model",
+            })),
+            "worker": prof("worker-model", &peer.url, json!({
                 "description": "Initial triage",
-            }
+            }))
         }}),
     );
 
@@ -1958,19 +1942,13 @@ fn editing_agent_description_and_profile_effort_refreshes_on_next_turn() {
     write(
         &config,
         json!({"profiles": {
-            "parent": {
-                "endpoint": peer.url,
-                "wire": "chat_completions",
-                "model": "model-v1",
+            "parent": prof("model-v1", &peer.url, json!({
                 "effort": "high",
                 "agents": ["worker"],
-            },
-            "worker": {
-                "endpoint": peer.url,
-                "wire": "chat_completions",
-                "model": "worker-model",
+            })),
+            "worker": prof("worker-model", &peer.url, json!({
                 "description": "Updated deep analysis",
-            }
+            }))
         }}),
     );
 
