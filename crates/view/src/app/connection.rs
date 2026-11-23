@@ -33,7 +33,6 @@ impl App {
         // A `Done` that answers the delete asked for is gone with the
         // connection: nothing is promised about it from here.
         self.deleting = None;
-        self.warming = None;
         self.along.lose();
     }
 
