@@ -145,7 +145,7 @@ fn burst(path: &std::path::Path) -> (std::sync::mpsc::Receiver<()>, thread::Join
                 "{}",
                 serde_json::to_string(&Down::Failed {
                     tag,
-                    error: "test".into()
+                    error: lh_session::protocol::WireError::from(&lh_core::Error::new("test"))
                 })
                 .unwrap()
             )

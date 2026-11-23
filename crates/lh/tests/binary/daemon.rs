@@ -184,13 +184,14 @@ pub(super) fn create(connection: &mut Connection, auto: bool) -> String {
     let session = loop {
         match next(connection) {
             Down::Created { session, .. } => break session,
-            Down::Event { .. } => {}
+            Down::Event { .. } | Down::Done { .. } => {}
             other => panic!("create failed: {other:?}"),
         }
     };
     connection
         .send(&Up::Subscribe {
             session: session.clone(),
+            after: None,
         })
         .unwrap();
     assert!(matches!(
@@ -208,8 +209,8 @@ pub(super) fn create(connection: &mut Connection, auto: bool) -> String {
 fn save(connection: &mut Connection, session: &str) {
     connection
         .send(&Up::Set {
+            tag: 0,
             session: session.into(),
-            key: 0,
             name: Some("saved".into()),
             effort: None,
             profile: None,
@@ -218,11 +219,7 @@ fn save(connection: &mut Connection, session: &str) {
         })
         .unwrap();
     loop {
-        if let Down::Event {
-            event: Event::Taken { key: 0, .. },
-            ..
-        } = next(connection)
-        {
+        if let Down::Done { tag: 0 } = next(connection) {
             return;
         }
     }
@@ -231,6 +228,7 @@ fn save(connection: &mut Connection, session: &str) {
 pub(super) fn prompt(connection: &mut Connection, session: &str, key: u64) {
     connection
         .send(&Up::Prompt {
+            tag: key,
             session: session.into(),
             key,
             text: "go".into(),
@@ -249,7 +247,7 @@ pub(super) fn done(connection: &Connection, mirror: &mut Mirror) -> Outcome {
                 Record::Done(done) => Some(done.outcome),
                 _ => None,
             },
-            Event::Fault(error) | Event::Refused { error, .. } => panic!("{error}"),
+            Event::Fault(error) => panic!("{error}"),
             _ => None,
         };
         mirror.apply(event);
@@ -304,6 +302,7 @@ fn detach_mid_turn_then_head_and_pages_join_the_done_window() {
     second
         .send(&Up::Subscribe {
             session: session.clone(),
+            after: None,
         })
         .unwrap();
     let mut mirror = Mirror::new(PAGE_RECORDS);
@@ -317,12 +316,12 @@ fn detach_mid_turn_then_head_and_pages_join_the_done_window() {
     mirror.apply(head);
     release.send(()).unwrap();
     assert_eq!(done(&second, &mut mirror), Outcome::Completed);
-    while let Some(Want::Read { from, limit }) = mirror.want(true) {
+    while let Some(Want::Read { before, limit }) = mirror.want(true) {
         second
             .send(&Up::Read {
                 tag: 2,
                 session: session.clone(),
-                from,
+                before,
                 limit,
             })
             .unwrap();
@@ -361,15 +360,14 @@ fn second_daemon_fails_plainly_and_missing_session_prompt_is_refused() {
     assert!(String::from_utf8_lossy(&duplicate.stderr).contains("DaemonAlreadyRunning"));
     connection
         .send(&Up::Prompt {
+            tag: 42,
             session: "missing".into(),
             key: 42,
             text: "must not vanish".into(),
             load: Vec::new(),
         })
         .unwrap();
-    assert!(
-        matches!(next(&connection), Down::Event { event: Event::Refused { key: 42, client, .. }, .. } if client == connection.identity())
-    );
+    assert!(matches!(next(&connection), Down::Failed { tag: 42, .. }));
     connection.send(&Up::Watch).unwrap();
     assert!(matches!(next(&connection), Down::Briefs { .. }));
     drop(connection);
@@ -447,6 +445,7 @@ fn a_reopened_session_goes_on_with_its_profile_as_it_is_now() {
     connection
         .send(&Up::Subscribe {
             session: session.clone(),
+            after: None,
         })
         .unwrap();
     prompt(&mut connection, &session, 2);
@@ -500,6 +499,7 @@ fn reopened_root_keeps_the_saved_attended_tree() {
     connection
         .send(&Up::Subscribe {
             session: session.clone(),
+            after: None,
         })
         .unwrap();
     assert!(matches!(
@@ -741,6 +741,7 @@ fn a_client_that_never_reads_cannot_delay_another_turn() {
     let session = create(&mut connection, true);
     connection
         .send(&Up::Prompt {
+            tag: 1,
             session: session.clone(),
             key: 1,
             text: "x".repeat(PROMPT_LIMIT),
@@ -774,7 +775,7 @@ fn a_client_that_never_reads_cannot_delay_another_turn() {
             .send(&Up::Read {
                 tag: 8,
                 session: session.clone(),
-                from,
+                before: from + 1,
                 limit: PAGE_RECORDS,
             })
             .is_err()
@@ -889,10 +890,15 @@ fn a_foreign_version_with_a_torn_tail_is_refused_without_changing_bytes() {
     fs::write(&path, &foreign).unwrap();
 
     let (mut owner, mut connection) = Owner::start(root.path());
-    connection.send(&Up::Subscribe { session }).unwrap();
+    connection
+        .send(&Up::Subscribe {
+            session,
+            after: None,
+        })
+        .unwrap();
     let refused = next(&connection);
     assert!(
-        matches!(refused, Down::Event { event: Event::Fault(ref error), .. } if error == "InvalidRecord"),
+        matches!(refused, Down::Event { event: Event::Fault(ref error), .. } if error.code == "InvalidRecord"),
         "{refused:?}"
     );
     assert_eq!(fs::read(&path).unwrap(), foreign);
@@ -972,6 +978,7 @@ fn startup_caps_oversized_logs_and_serves_cached_roster_immediately() {
     let session = create(&mut connection, true);
     connection
         .send(&Up::Prompt {
+            tag: 1,
             session: session.clone(),
             key: 1,
             text: "first prompt".into(),
@@ -995,6 +1002,7 @@ fn startup_caps_oversized_logs_and_serves_cached_roster_immediately() {
         big_journal.extend_from_slice(padding.as_bytes());
     }
     let kept_prompt = Up::Prompt {
+        tag: 1,
         session: session.clone(),
         key: 2,
         text: "kept across cap".into(),
@@ -1029,8 +1037,8 @@ fn startup_caps_oversized_logs_and_serves_cached_roster_immediately() {
 
     // Journal was compacted to <= TAIL and retained the newest prompt.
     assert!(fs::metadata(&journal_path).unwrap().len() <= lh_daemon::journal::TAIL);
-    connection.send(&Up::Recall).unwrap();
-    let Down::Recall { prompts } = next(&connection) else {
+    connection.send(&Up::Recall { tag: 99 }).unwrap();
+    let Down::Recall { prompts, .. } = next(&connection) else {
         panic!("expected recall");
     };
     assert_eq!(prompts.first().map(String::as_str), Some("kept across cap"));

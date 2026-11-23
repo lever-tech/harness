@@ -13,7 +13,7 @@ use crate::{
 use lh_core::{argv::Shell, conversation::Message};
 use lh_front::Line;
 use lh_session::{
-    protocol::{Event, Mirror, Up, Want},
+    protocol::{Event, Mirror, PAGE_RECORDS, Up, Want, WireError},
     record::{Record, Seq},
 };
 use std::{
@@ -22,7 +22,7 @@ use std::{
 };
 
 /// Records read back at a time: the most the owner gives in one page.
-const PAGE: usize = 4;
+const PAGE: usize = PAGE_RECORDS;
 
 /// Why this view is asking the owner for earlier records.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -85,6 +85,7 @@ pub(super) struct View {
 
 /// A prompt as it left: the draft, and the files it names.
 pub(super) struct Sent {
+    pub(super) tag: u64,
     pub(super) key: u64,
     pub(super) text: String,
     pub(super) load: Vec<String>,
@@ -94,6 +95,7 @@ impl Sent {
     /// What is sent to `session`, the first time and any other.
     pub(super) fn prompt(&self, session: &str) -> Up {
         Up::Prompt {
+            tag: self.tag,
             session: session.into(),
             key: self.key,
             text: self.text.clone(),
@@ -137,22 +139,24 @@ impl View {
     }
 
     /// Takes what the owner says of the session, at `now_ms`. What comes
-    /// back is for the person to read: something of `client`'s was refused.
+    /// back is for the person to read.
     pub(super) fn event(&mut self, event: Event, client: &str, now_ms: u64) -> Option<String> {
-        let told = match &event {
-            Event::Refused {
-                client: from,
-                key,
-                error,
-            } if from == client => Some(self.refused(*key, error)),
-
-            _ => None,
-        };
-
-        if matches!(event, Event::Head { .. }) {
+        if let Event::Head { catchup, .. } = &event {
             self.subscribing = false;
+            for record in catchup {
+                if let Record::Input(input) = &**record
+                    && input.client == client
+                {
+                    self.sent.take_if(|sent| sent.key == input.key);
+                }
+                if matches!(**record, Record::Rewind { .. })
+                    && let Some((_, draft)) = self.rewinding.take()
+                {
+                    self.restore(draft);
+                }
+            }
         }
-        if matches!(event, Event::Head { .. } | Event::Status(_)) {
+        if matches!(event, Event::Head { .. } | Event::Status { .. }) {
             self.status_ms = now_ms;
         }
 
@@ -203,12 +207,12 @@ impl View {
                                 }
                             })
                         }
-                        None => told,
+                        None => None,
                     }
                 }
-                _ => told,
+                _ => None,
             },
-            _ => told,
+            _ => None,
         };
 
         let live = matches!(event, Event::Record { .. });
@@ -271,20 +275,28 @@ impl View {
         (!texts.is_empty()).then(|| texts.join("\n\n"))
     }
 
-    /// The session did not take what was sent under `key`. A prompt comes
-    /// back to the person.
-    fn refused(&mut self, key: u64, error: &str) -> String {
-        self.rewinding.take_if(|(asked, _)| *asked == key);
+    /// The session accepted what was sent under `tag`: no need to resend it.
+    pub(super) fn sent_done(&mut self, tag: u64) {
+        self.sent.take_if(|sent| sent.tag == tag);
+    }
 
+    /// The session did not take what was sent under `tag`. A prompt comes
+    /// back to the person.
+    pub(super) fn refused(&mut self, tag: u64, error: &WireError) -> Option<String> {
         let why = worded(error);
 
-        match self.sent.take_if(|sent| sent.key == key) {
-            Some(sent) => {
-                self.restore(sent.text);
-                format!("not sent: {why}")
-            }
-            None => format!("not done: {why}"),
+        if let Some(sent) = self.sent.take_if(|sent| sent.tag == tag) {
+            self.restore(sent.text);
+            return Some(format!("not sent: {why}"));
         }
+        if self.rewinding.take_if(|(asked, _)| *asked == tag).is_some() {
+            return Some(format!("not done: {why}"));
+        }
+        if self.warmed(tag) {
+            return Some(why);
+        }
+
+        None
     }
 
     /// Gives a prompt back to the draft, unless another was begun or it does not fit.
@@ -340,7 +352,7 @@ impl View {
     /// Whether the mirror is told what happens in the session: not before
     /// its subscription begins, nor after a record was missed.
     pub(super) fn follows(&self) -> bool {
-        !matches!(self.mirror.want(false), Some(Want::Subscribe))
+        !matches!(self.mirror.want(false), Some(Want::Subscribe { .. }))
     }
 
     /// Takes the records asked for with `tag`. Returns whether `tag` was
@@ -385,20 +397,21 @@ impl View {
         }
 
         match self.mirror.want(self.fetch != Fetch::None) {
-            Some(Want::Subscribe) if !self.subscribing => {
+            Some(Want::Subscribe { after }) if !self.subscribing => {
                 self.subscribing = true;
                 intents.push(Intent::Send(Up::Subscribe {
                     session: self.session.clone(),
+                    after,
                 }));
             }
 
-            Some(Want::Read { from, limit }) if self.reading.is_none() => {
+            Some(Want::Read { before, limit }) if self.reading.is_none() => {
                 *tag += 1;
                 self.reading = Some(*tag);
                 intents.push(Intent::Send(Up::Read {
                     tag: *tag,
                     session: self.session.clone(),
-                    from,
+                    before,
                     limit,
                 }));
             }
@@ -409,22 +422,15 @@ impl View {
 }
 
 /// A refusal a person meets in the course of work, in words; any other by
-/// its name and what it says besides, in one line.
-pub(super) fn worded(error: &str) -> String {
-    let words = match error {
-        "SessionBusy" => "the session is at work",
-        "NothingToContinue" => "nothing to go on with: the last answer was finished",
-        "NothingToRewind" => "that is where the session is",
-        "NothingToWarm" => "nothing to warm: the conversation has not begun",
-
-        _ => {
-            let lines: Vec<&str> = error.lines().map(str::trim).collect();
-
-            return lines.join(" · ");
-        }
-    };
-
-    words.into()
+/// its bounded single-line summary.
+pub(super) fn worded(error: &WireError) -> String {
+    match error.code.as_str() {
+        "SessionBusy" => "the session is at work".into(),
+        "NothingToContinue" => "nothing to go on with: the last answer was finished".into(),
+        "NothingToRewind" => "that is where the session is".into(),
+        "NothingToWarm" => "nothing to warm: the conversation has not begun".into(),
+        _ => error.summary.clone(),
+    }
 }
 
 /// What is off, by the tool it is of.

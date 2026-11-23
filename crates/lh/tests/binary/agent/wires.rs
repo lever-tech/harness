@@ -52,7 +52,7 @@ fn each_wire_executes_and_continues_with_recorded_output() {
             .lines()
             .map(|line| serde_json::from_str::<Value>(line).unwrap())
             .filter_map(|down| match down["event"]["type"].as_str() {
-                Some("status") => down["event"]["data"]["phase"]
+                Some("status") => down["event"]["data"]["status"]["phase"]
                     .as_str()
                     .filter(|phase| ["requested", "generating"].contains(phase))
                     .map(str::to_owned),

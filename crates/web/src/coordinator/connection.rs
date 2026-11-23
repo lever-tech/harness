@@ -4,10 +4,10 @@
 //! greeting the owner, taking the roster, and the way a session that leaves
 //! strands a prompt whose fate nothing can settle.
 
-use super::{Connection, Coordinator, Hello, Pending, one_line};
+use super::{Connection, Coordinator, Hello, Pending};
 use crate::{action::valid_client, state::Recovered};
 use lh_session::{
-    protocol::{Up, VERSION},
+    protocol::{Up, VERSION, WireError},
     roster::Brief,
 };
 use std::collections::BTreeMap;
@@ -232,7 +232,7 @@ impl Coordinator {
         self.show(Some(session));
     }
 
-    pub(super) fn on_replied(&mut self, tag: u64, error: Option<String>) {
+    pub(super) fn on_replied(&mut self, tag: u64, error: Option<WireError>) {
         if self
             .reading
             .as_ref()
@@ -249,13 +249,16 @@ impl Coordinator {
             self.profiles_tag = None;
         }
         let Some(error) = error else {
+            self.pending.take_if(|pending| pending.tag == tag);
             return;
         };
-        let why = one_line(&error);
+        if self.refused_prompt(tag, &error) {
+            return;
+        }
 
         self.notice = Some(match making {
-            true => format!("the session was not made: {why}"),
-            false => format!("not done: {why}"),
+            true => format!("the session was not made: {}", error.summary),
+            false => format!("not done: {}", error.summary),
         });
     }
 

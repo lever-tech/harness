@@ -206,7 +206,7 @@ fn all_of_the_session_is_searched_as_it_is_read_back() {
     };
     let read = |intents: &[Intent]| {
         intents.iter().find_map(|intent| match intent {
-            Intent::Send(Up::Read { tag, from, .. }) => Some((*tag, *from)),
+            Intent::Send(Up::Read { tag, before, .. }) => Some((*tag, *before)),
             _ => None,
         })
     };
@@ -225,16 +225,16 @@ fn all_of_the_session_is_searched_as_it_is_read_back() {
     // shows one whole: the second.
     let mut app = app();
     app.open();
-    let (tag, from) = read(&app.handle(head(8), 0)).expect("a turn is asked for");
-    assert_eq!(from, 4);
+    let (tag, before) = read(&app.handle(head(8), 0)).expect("a turn is asked for");
+    assert_eq!(before, 8);
     assert_eq!(
         read(&page(&mut app, tag, 4, turn(2, "two", "second"))),
         None
     );
 
     // Opening the search asks for what is before that.
-    let (tag, from) = read(&press(&mut app, control('r'))).expect("the rest is asked for");
-    assert_eq!(from, 0);
+    let (tag, before) = read(&press(&mut app, control('r'))).expect("the rest is asked for");
+    assert_eq!(before, 4);
     assert!(border(&mut app).starts_with("─ search · reading back, at record 4 ─"));
     assert_eq!(listed(&mut app), ["answer  second", "you     two"]);
 

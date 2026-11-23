@@ -22,7 +22,7 @@ fn ended(connection: &Connection, session: &str) -> Outcome {
                         return done.outcome;
                     }
                 }
-                Event::Fault(error) | Event::Refused { error, .. } => panic!("{error}"),
+                Event::Fault(error) => panic!("{error}"),
                 _ => {}
             },
             Down::Failed { error, .. } => panic!("{error}"),
@@ -46,11 +46,12 @@ fn a_failed_turn_goes_on_over_the_socket_and_an_answer_has_nothing_to_go_on_with
     let (mut owner, mut client) = Owner::start(root.path());
     let session = daemon::create(&mut client, false);
     let going = |key| Up::Continue {
+        tag: key,
         session: session.clone(),
-        key,
     };
 
     let prompt = Up::Prompt {
+        tag: 1,
         session: session.clone(),
         key: 1,
         text: "only-prompt".into(),
@@ -69,16 +70,9 @@ fn a_failed_turn_goes_on_over_the_socket_and_an_answer_has_nothing_to_go_on_with
 
     client.send(&going(3)).unwrap();
     loop {
-        match daemon::next(&client) {
-            Down::Event {
-                event: Event::Refused { key, error, .. },
-                ..
-            } => {
-                assert_eq!((key, error.as_str()), (3, "NothingToContinue"));
-                break;
-            }
-            Down::Failed { error, .. } => panic!("{error}"),
-            _ => {}
+        if let Down::Failed { tag, error } = daemon::next(&client) {
+            assert_eq!((tag, error.code.as_str()), (3, "NothingToContinue"));
+            break;
         }
     }
 

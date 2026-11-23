@@ -9,15 +9,9 @@ use lh_session::{
     record::{Outcome, Record},
 };
 
-const KEY: u64 = 70;
-
 fn go_on(session: &mut Session) {
     session.effects.clear();
-    session.feed(Input::Continue {
-        attended: false,
-        client: CLIENT.into(),
-        key: KEY,
-    });
+    session.feed(Input::Continue { attended: false });
 }
 
 /// What the request that is out sends, message by message.
@@ -33,9 +27,7 @@ fn sent(session: &Session) -> Vec<String> {
 
 fn refusal(session: &mut Session) -> Option<&'static str> {
     session.effects.iter().find_map(|effect| match effect {
-        Effect::Refused {
-            key: KEY, error, ..
-        } => Some(error.name()),
+        Effect::Refused(error) => Some(error.name()),
         _ => None,
     })
 }
@@ -170,8 +162,6 @@ fn a_rewind_to_a_prompt_and_going_on_asks_for_the_answer_again() {
         matches!(record, Record::Message { message, .. } if message.content.as_deref() == Some("two"))
     });
     session.feed(Input::Rewind {
-        client: CLIENT.into(),
-        key: KEY - 1,
         to: two.unwrap() as u64,
     });
     go_on(&mut session);
@@ -335,11 +325,7 @@ fn continuing_with_attended_during_backoff_promotes_grant() {
     assert!(session.machine.deadline().is_some());
 
     session.effects.clear();
-    session.feed(Input::Continue {
-        attended: true,
-        client: CLIENT.into(),
-        key: KEY,
-    });
+    session.feed(Input::Continue { attended: true });
 
     assert!(session.machine.state().grant().unwrap().tree.attended);
     assert!(session.machine.deadline().is_none());
@@ -393,4 +379,46 @@ fn continuing_during_retry_after_backoff_still_refuses_with_session_busy() {
     assert_eq!(refusal(&mut session), Some("SessionBusy"));
     assert!(session.machine.deadline().is_some());
     assert!(!session.has(|effect| matches!(effect, Effect::Request { .. })));
+}
+
+#[test]
+fn runtime_can_continue_reflects_failed_compact_rewind_and_approval_required() {
+    let mut session = Session::new(auto());
+
+    session.prompt("one");
+    session.reply(answer("first"));
+    assert!(!session.machine.runtime().can_continue);
+    assert!(session.machine.runtime().can_compact);
+
+    // A failed manual compaction leaves an unbroken assistant answer at the
+    // tail, so there is nothing to continue even though the last outcome was
+    // Failed.
+    session.feed(Input::Compact { focus: None });
+    session.reply(failed("HttpStatus", 400));
+    assert_eq!(outcome(&session), Outcome::Failed);
+    assert!(!session.machine.runtime().can_continue);
+    assert!(session.machine.runtime().can_compact);
+
+    // Rewinding back to a user prompt makes the context resumable even though
+    // no failed turn followed it.
+    let prompt_seq = session
+        .log
+        .iter()
+        .position(|record| {
+            matches!(record, Record::Message { message, .. } if message.content.as_deref() == Some("one"))
+        })
+        .unwrap() as u64;
+    session.feed(Input::Rewind { to: prompt_seq });
+    assert!(session.machine.runtime().can_continue);
+
+    // Continuing into an unattended approval-required turn leaves tool results
+    // waiting for the model, so the user can continue after granting approval.
+    let mut unattended = auto();
+    unattended.grant.tree.attended = false;
+    unattended.grant.tree.auto = false;
+    let mut gated = Session::new(unattended);
+    gated.prompt("run something");
+    gated.reply(calls(&[("c1", "rm -rf /tmp/x")]));
+    assert_eq!(outcome(&gated), Outcome::ApprovalRequired);
+    assert!(gated.machine.runtime().can_continue);
 }

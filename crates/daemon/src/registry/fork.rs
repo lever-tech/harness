@@ -77,8 +77,6 @@ fn unname(id: &str, inbox: &Sender<Post>) {
         ..SettingsChange::default()
     };
     let input = Input::Settings {
-        client: String::new(),
-        key: 0,
         change: Box::new(change),
     };
 

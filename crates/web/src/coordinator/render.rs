@@ -15,8 +15,7 @@ use lh_core::{
     value::{Kind as ValueKind, Load},
 };
 use lh_session::{
-    history::{End, Kind},
-    record::{Outcome, Seq},
+    record::Seq,
     roster::{self, Attention, Brief},
 };
 use lh_view::{
@@ -64,9 +63,9 @@ impl Coordinator {
         ]))
     }
 
-    /// What a Continue must carry to be about the turn the log ended last,
+    /// What a Continue must carry to be about the session as it stands now,
     /// on this connection: nothing runs, no prompt of this page's is in
-    /// flight, and that turn failed or was stopped.
+    /// flight, and the owner's runtime reports `can_continue`.
     pub(super) fn continue_token(&self) -> Option<String> {
         let session = self.selected.as_ref()?;
 
@@ -74,23 +73,8 @@ impl Coordinator {
             || !self.head
             || self.mirror.status.is_some()
             || self.pending.is_some()
+            || !self.mirror.runtime.can_continue
         {
-            return None;
-        }
-        let (seq, id) = self.mirror.history().last_done()?;
-        let node = self
-            .mirror
-            .history()
-            .nodes()
-            .iter()
-            .find(|node| node.id == id)?;
-        let Kind::Turn(turn) = &node.kind else {
-            return None;
-        };
-        let End::Done(done) = &turn.end else {
-            return None;
-        };
-        if !matches!(done.outcome, Outcome::Failed | Outcome::Cancelled) {
             return None;
         }
 
@@ -98,7 +82,7 @@ impl Coordinator {
             "continue",
             &self.generation.to_string(),
             session,
-            &seq.to_string(),
+            &self.mirror.history().next().to_string(),
         ]))
     }
 

@@ -53,6 +53,7 @@ fn next_opens_the_session_that_asks() {
     let asking = daemon::create(&mut connection, false);
     connection
         .send(&Up::Prompt {
+            tag: 1,
             session: asking.clone(),
             key: 1,
             text: "go".into(),

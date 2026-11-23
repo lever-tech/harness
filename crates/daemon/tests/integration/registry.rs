@@ -296,7 +296,7 @@ impl Stage {
             Mail::Input(Input::Rested { key }) => format!("rested {key}"),
             Mail::Input(_) | Mail::Submit { .. } => "input".into(),
             Mail::Warm { .. } => "warm".into(),
-            Mail::Subscribe(_) => "subscribe".into(),
+            Mail::Subscribe { .. } => "subscribe".into(),
             Mail::Read { .. } => "read".into(),
             Mail::Mark(mark) => format!("mark {mark}"),
             Mail::Retire => "retire".into(),
@@ -324,7 +324,10 @@ fn mail_starts_its_session_and_a_view_of_none_is_told() {
     let (view, _events) = sync_channel(8);
     stage.post(Post::Mail {
         id: root.clone(),
-        mail: Mail::Subscribe(view.into()),
+        mail: Mail::Subscribe {
+            after: None,
+            view: view.into(),
+        },
     });
     stage.post(Post::Mail {
         id: root.clone(),
@@ -335,13 +338,16 @@ fn mail_starts_its_session_and_a_view_of_none_is_told() {
     let (view, events) = sync_channel(8);
     stage.post(Post::Mail {
         id: "nobody".into(),
-        mail: Mail::Subscribe(view.into()),
+        mail: Mail::Subscribe {
+            after: None,
+            view: view.into(),
+        },
     });
 
     let Ok(Event::Fault(fault)) = events.try_recv() else {
         panic!("a fault");
     };
-    assert!(fault.contains("UnknownSession"), "{fault}");
+    assert!(fault.code.contains("UnknownSession"), "{fault}");
 
     // A session by a name of the caller's is made once, then only found.
     for _ in 0..2 {
@@ -399,7 +405,9 @@ fn a_send_is_answered_by_the_child_or_for_it_when_it_is_gone() {
     let review = stage.child("review");
     for mail in stage.registry.host().mail[&review].try_iter() {
         if let Mail::Submit { mut taken, .. } = mail {
-            taken.send(Err("NotStartable".into()));
+            taken.send(Err(lh_session::protocol::WireError::from(
+                &lh_core::Error::new("NotStartable"),
+            )));
         }
     }
     assert_eq!(
@@ -736,7 +744,10 @@ fn past_the_budget_the_idle_retire_and_their_mail_waits_for_the_answer() {
     let (view, _events) = sync_channel(8);
     stage.post(Post::Mail {
         id: root.clone(),
-        mail: Mail::Subscribe(view.into()),
+        mail: Mail::Subscribe {
+            after: None,
+            view: view.into(),
+        },
     });
     stage.post(Post::Mail {
         id: root.clone(),
@@ -765,7 +776,10 @@ fn past_the_budget_the_idle_retire_and_their_mail_waits_for_the_answer() {
     let (view, _events) = sync_channel(8);
     stage.post(Post::Mail {
         id: review.clone(),
-        mail: Mail::Subscribe(view.into()),
+        mail: Mail::Subscribe {
+            after: None,
+            view: view.into(),
+        },
     });
 
     let mut viewed = done(1, 6, "fine");

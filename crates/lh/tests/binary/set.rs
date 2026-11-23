@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 /// Sends a prompt and reads the session until its turn ends.
 fn turn(client: &mut Connection, mirror: &mut Mirror, session: &str, key: u64) -> Outcome {
     let prompt = Up::Prompt {
+        tag: key,
         session: session.into(),
         key,
         text: "go".into(),
@@ -29,6 +30,7 @@ pub(super) fn follow(client: &mut Connection, session: &str) -> Mirror {
     let mut mirror = Mirror::new(PAGE_RECORDS);
     let follow = Up::Subscribe {
         session: session.into(),
+        after: None,
     };
     client.send(&follow).unwrap();
 
@@ -50,8 +52,8 @@ fn set(session: &str, key: u64, profile: Option<&str>, word: Option<&str>) -> Up
     });
 
     Up::Set {
+        tag: key,
         session: session.into(),
-        key,
         name: None,
         effort: None,
         profile: profile.map(str::to_owned),
@@ -81,7 +83,7 @@ fn settle(client: &Connection, mirror: &mut Mirror, ready: impl Fn(&Mirror) -> b
         let Down::Event { event, .. } = daemon::next(client) else {
             continue;
         };
-        if let Event::Refused { error, .. } | Event::Fault(error) = &event {
+        if let Event::Fault(error) = &event {
             panic!("{error}");
         }
 
@@ -143,17 +145,16 @@ fn a_profile_and_a_shell_asked_for_together_run_through_the_new_profiles_shell()
         .send(&set(&session, 4, Some("fixture"), Some("nowhere")))
         .unwrap();
     loop {
-        let Down::Event { event, .. } = daemon::next(&client) else {
-            continue;
-        };
-        if let Event::Refused { key, error, .. } = &event {
-            assert_eq!(*key, 4);
-            assert!(error.starts_with("FileNotFound"), "{error}");
-            assert!(error.contains("shell: shell"), "{error}");
-            break;
+        match daemon::next(&client) {
+            Down::Failed { tag, error } => {
+                assert_eq!(tag, 4);
+                assert_eq!(error.code, "FileNotFound");
+                assert!(error.display_detail().contains("shell: shell"), "{error}");
+                break;
+            }
+            Down::Event { event, .. } => mirror.apply(event),
+            _ => {}
         }
-
-        mirror.apply(event);
     }
     assert_eq!(mirror.glance.profile, "other");
 
@@ -265,13 +266,9 @@ fn a_session_goes_on_as_another_profile_and_through_another_shell() {
         .send(&set(&session, 2, Some("nosuch"), None))
         .unwrap();
     loop {
-        if let Down::Event {
-            event: Event::Refused { key, error, .. },
-            ..
-        } = daemon::next(&client)
-        {
-            assert_eq!(key, 2);
-            assert!(error.starts_with("UnknownProfile"), "{error}");
+        if let Down::Failed { tag, error } = daemon::next(&client) {
+            assert_eq!(tag, 2);
+            assert_eq!(error.code, "UnknownProfile");
             break;
         }
     }
@@ -315,13 +312,9 @@ fn a_session_goes_on_as_another_profile_and_through_another_shell() {
         .send(&set(&session, 7, None, Some("nowhere")))
         .unwrap();
     loop {
-        if let Down::Event {
-            event: Event::Refused { key, error, .. },
-            ..
-        } = daemon::next(&client)
-        {
-            assert_eq!(key, 7);
-            assert!(error.starts_with("FileNotFound"), "{error}");
+        if let Down::Failed { tag, error } = daemon::next(&client) {
+            assert_eq!(tag, 7);
+            assert_eq!(error.code, "FileNotFound");
             break;
         }
     }

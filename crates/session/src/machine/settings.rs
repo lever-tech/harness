@@ -86,19 +86,14 @@ impl Machine {
         !self.pending_settings.empty()
     }
 
-    pub(super) fn settings(
-        &mut self,
-        client: String,
-        key: u64,
-        change: SettingsChange,
-    ) -> Result<()> {
+    pub(super) fn settings(&mut self, change: SettingsChange) -> Result<()> {
         let validation = match !self.is_idle() && change.idle_only() {
             true => Err(Error::new("SessionBusy")),
             false => self.settings_plan(&change).map(|_| ()),
         };
 
         if let Err(error) = validation {
-            self.effects.push(Effect::Refused { client, key, error });
+            self.effects.push(Effect::Refused(error));
             return Ok(());
         }
 
