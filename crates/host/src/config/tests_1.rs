@@ -600,3 +600,24 @@ fn a_files_notify_and_keys_are_read_with_their_defaults() {
     assert!(looks.notify);
     assert!(looks.keys.is_empty());
 }
+
+#[test]
+fn a_shell_less_profile_skips_skill_scanning_and_only_lists_mounts() {
+    let dir = tempdir();
+    let docs = dir.path().join("docs");
+    std::fs::create_dir_all(docs.join("broken")).unwrap();
+    // Invalid skill front matter that would fail a profile with a shell.
+    std::fs::write(docs.join("broken/SKILL.md"), "---\ndescription: []\n---\n").unwrap();
+    let path = dir.path().join("config.yaml");
+    std::fs::write(
+        &path,
+        format!(
+            "profiles:\n  a:\n    model: {{id: m, provider: {{endpoint: https://provider.invalid/x}}}}\n    shells: []\n    mounts: {{docs: {}}}\n",
+            docs.display()
+        ),
+    )
+    .unwrap();
+
+    let cfg = Config::load(&path, None).unwrap();
+    assert_eq!(cfg.prompts.mounts, "Mounts for `load` as MOUNT/PATH: docs.");
+}

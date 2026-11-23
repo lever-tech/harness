@@ -536,6 +536,7 @@ pub fn shell_schema(
     timeout: u32,
     media: &[Kind],
     mounted: &str,
+    input: crate::argv::InputMode,
 ) -> Value {
     let seen = format!(
         "The user sees each command and how it ended, not its output. \
@@ -546,10 +547,20 @@ pub fn shell_schema(
         mounted => format!("{}\n\n{mounted}\n\n{seen}", text.trim_end()),
     };
 
-    let load = "A stored output's name or number, an attachment's name, or MOUNT/PATH; \
-                a directory is its list, and `/` the list of all of these. \
-                With command: stdin; without command: return its content. \
-                An earlier call in the reply may store it.";
+    let load = match input {
+        crate::argv::InputMode::Arg => {
+            "A stored output's name or number, an attachment's name, or MOUNT/PATH; \
+             a directory is its list, and `/` the list of all of these. \
+             With command: stdin; without command: return its content. \
+             An earlier call in the reply may store it."
+        }
+        crate::argv::InputMode::Stdin => {
+            "A stored output's name or number, an attachment's name, or MOUNT/PATH; \
+             a directory is its list, and `/` the list of all of these. \
+             Without command only: return its content (commands use stdin). \
+             An earlier call in the reply may store it."
+        }
+    };
     let mut properties = json!({
         "command":{"type":"string","description":"Shell code for one step."},
         "load":{"type":"string","description":load},
@@ -591,6 +602,18 @@ pub fn shell_schema(
 /// run of eight began in the right place and three of five left a file in
 /// the wrong one; with it five of ten began right, one left a file, and a
 /// task took 2.5 requests for 4.1.
+fn shell_how(shown: &str) -> (&'static str, String) {
+    if let Some(clean) = shown.strip_suffix(" (stdin)") {
+        ("on stdin of", clean.to_owned())
+    } else if let Some((before, after)) = shown.rsplit_once(" (stdin) (env: ")
+        && after.ends_with(')')
+    {
+        ("on stdin of", format!("{before} (env: {after}"))
+    } else {
+        ("as the last argument of", shown.to_owned())
+    }
+}
+
 pub fn told(name: &str, before: Option<&str>, now: &str) -> String {
     match (name, before) {
         ("mcp", None) => format!("[`mcp` servers: {now}]"),
@@ -599,11 +622,18 @@ pub fn told(name: &str, before: Option<&str>, now: &str) -> String {
         ("agent", None) => format!("[`agent` profiles: {now}]"),
         ("agent", Some(_)) => format!("[`agent` profiles from now on: {now}]"),
 
-        (_, None) => format!("[`{name}`: commands run as the last argument of `{now}`]"),
-        (_, Some(before)) => format!(
-            "[the tool `{name}` changed: commands ran as the last argument of `{before}` \
-             until now, and run as the last argument of `{now}` from now on]"
-        ),
+        (_, None) => {
+            let (how, shown) = shell_how(now);
+            format!("[`{name}`: commands run {how} `{shown}`]")
+        }
+        (_, Some(before)) => {
+            let (was, before) = shell_how(before);
+            let (how, now) = shell_how(now);
+            format!(
+                "[the tool `{name}` changed: commands ran {was} `{before}` \
+                 until now, and run {how} `{now}` from now on]"
+            )
+        }
     }
 }
 /// The fields every tool shares: `timeout` and `store`. `default` ends the

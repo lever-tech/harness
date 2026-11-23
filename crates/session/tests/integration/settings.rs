@@ -794,9 +794,7 @@ fn the_servers_and_profiles_said_are_those_the_grant_holds_and_a_change_is_said(
         own.servers = (servers.iter())
             .map(|name| ((*name).to_owned(), vec!["*".to_owned()]))
             .collect();
-        own.agents = (agents.iter())
-            .map(|name| ((*name).to_owned(), lh_core::grant::Edge::Carved))
-            .collect();
+        own.agents = agents.iter().map(|name| (*name).to_owned()).collect();
         config
     };
 
@@ -850,7 +848,10 @@ fn a_shell_is_said_where_and_how_it_runs_and_any_change_of_that_is_said_too() {
     session.reply(answer("done"));
     assert_eq!(
         prompts(&session),
-        [&begun("sh -c (cwd: /srv) (stdin)"), "first"]
+        [
+            "[`shell`: commands run on stdin of `sh -c (cwd: /srv)`]\n[`mcp` servers: none]\n[`agent` profiles: none]",
+            "first"
+        ]
     );
 
     // Moving it is a change, said from what was to what is.
@@ -859,9 +860,9 @@ fn a_shell_is_said_where_and_how_it_runs_and_any_change_of_that_is_said_too() {
         running(Some("/srv/app"), InputMode::Stdin, &[]),
     );
     session.prompt("second");
-    let note = "[the tool `shell` changed: commands ran as the last argument of \
-                `sh -c (cwd: /srv) (stdin)` until now, and run as the last \
-                argument of `sh -c (cwd: /srv/app) (stdin)` from now on]";
+    let note = "[the tool `shell` changed: commands ran on stdin of \
+                `sh -c (cwd: /srv)` until now, and run on stdin of \
+                `sh -c (cwd: /srv/app)` from now on]";
     assert_eq!(prompts(&session)[2..], [note, "second"]);
     session.reply(answer("done"));
 
@@ -872,9 +873,9 @@ fn a_shell_is_said_where_and_how_it_runs_and_any_change_of_that_is_said_too() {
         running(Some("/srv/app"), InputMode::Stdin, &[("PGDATABASE", "srv")]),
     );
     session.prompt("third");
-    let note = "[the tool `shell` changed: commands ran as the last argument of \
-                `sh -c (cwd: /srv/app) (stdin)` until now, and run as the last \
-                argument of `sh -c (cwd: /srv/app) (stdin) (env: PGDATABASE)` \
+    let note = "[the tool `shell` changed: commands ran on stdin of \
+                `sh -c (cwd: /srv/app)` until now, and run on stdin of \
+                `sh -c (cwd: /srv/app) (env: PGDATABASE)` \
                 from now on]";
     assert_eq!(prompts(&session)[4..], [note, "third"]);
 
@@ -970,9 +971,7 @@ fn what_the_person_turned_off_is_not_there_for_this_conversation_and_its_grant_i
         own.servers.insert(server.into(), vec!["*".into()]);
     }
     for profile in ["dev", "ops"] {
-        let edge = lh_core::grant::Edge::Carved;
-
-        own.agents.insert(profile.into(), edge);
+        own.agents.insert(profile.into());
     }
 
     let mut session = Session::new(config);
@@ -1226,4 +1225,101 @@ fn profile_switch_inherits_new_default_effort_unless_explicitly_overridden() {
     session.prompt("overridden");
     let (_, request) = session.request_body();
     assert_eq!(request.effort, Some(Effort::High));
+}
+
+#[test]
+fn agent_profile_descriptions_are_advertised_in_notes_and_follow_switches() {
+    let mut cfg = auto();
+    cfg.grant.layers[0].agents = ["cheap".into(), "strong".into()].into();
+    let mut session = Session::new(cfg);
+
+    change(
+        &mut session,
+        SettingsChange {
+            agent_descriptions: Some(
+                [("cheap".into(), "Fast triage".into())]
+                    .into_iter()
+                    .collect(),
+            ),
+            ..SettingsChange::default()
+        },
+    );
+
+    let note = session.machine.state().note().unwrap();
+    assert!(
+        note.contains("[`agent` profiles: cheap (Fast triage), strong]"),
+        "{note}"
+    );
+
+    session.prompt("go");
+    session.reply(answer("done"));
+
+    change(&mut session, switched("agent", "cheap", false));
+    let note = session.machine.state().note().unwrap();
+    assert_eq!(note, "[`agent` profiles from now on: strong]");
+
+    session.prompt("next");
+    session.reply(answer("done"));
+
+    // Turning `cheap` back on restores its description.
+    change(&mut session, switched("agent", "cheap", true));
+    let note = session.machine.state().note().unwrap();
+    assert_eq!(
+        note,
+        "[`agent` profiles from now on: cheap (Fast triage), strong]"
+    );
+
+    session.prompt("updated");
+    session.reply(answer("done"));
+
+    // Updating descriptions mid-session emits a change note.
+    change(
+        &mut session,
+        SettingsChange {
+            agent_descriptions: Some(
+                [
+                    ("cheap".into(), "Fast triage".into()),
+                    ("strong".into(), "Deep reasoning".into()),
+                ]
+                .into_iter()
+                .collect(),
+            ),
+            ..SettingsChange::default()
+        },
+    );
+    let note = session.machine.state().note().unwrap();
+    assert_eq!(
+        note,
+        "[`agent` profiles from now on: cheap (Fast triage), strong (Deep reasoning)]"
+    );
+
+    // A carved child whose grant omits a profile never leaks its description.
+    let mut carved = auto();
+    carved.grant.layers[0].agents = ["cheap".into(), "strong".into()].into();
+    carved.grant.layers.push(lh_core::grant::Layer {
+        profile: "parent".into(),
+        agents: ["strong".into()].into(),
+        ..Default::default()
+    });
+    let mut child = Session::new(carved);
+    change(
+        &mut child,
+        SettingsChange {
+            agent_descriptions: Some(
+                [
+                    ("cheap".into(), "Secret".into()),
+                    ("strong".into(), "Allowed".into()),
+                ]
+                .into_iter()
+                .collect(),
+            ),
+            ..SettingsChange::default()
+        },
+    );
+    let note = child.machine.state().note().unwrap();
+    assert!(
+        note.contains("[`agent` profiles: strong (Allowed)]"),
+        "{note}"
+    );
+    assert!(!note.contains("Secret"), "{note}");
 }

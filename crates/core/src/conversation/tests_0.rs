@@ -45,7 +45,7 @@ fn the_arguments_are_the_command_and_an_optional_timeout() {
     // A caption a recorded schema asks for is taken, and never offered.
     let caption = args(r#"{"command":"ls","description":"list"}"#).unwrap();
     assert_eq!(caption.0.as_deref(), Some("ls"));
-    let schema = shell_schema("shell", SHELL, 60, &[], "");
+    let schema = shell_schema("shell", SHELL, 60, &[], "", crate::argv::InputMode::Arg);
     let parameters = &schema["parameters"];
     assert_eq!(parameters["required"], json!([]));
     assert!(parameters["properties"].get("description").is_none());
@@ -159,7 +159,7 @@ fn view_is_an_argument_only_where_it_was_offered() {
         assert_eq!(args(arguments, view).unwrap_err(), error, "{arguments}");
     }
     let view =
-        |kinds| shell_schema("shell", SHELL, 60, kinds, "")["parameters"]["properties"]["view"].to_string();
+        |kinds| shell_schema("shell", SHELL, 60, kinds, "", crate::argv::InputMode::Arg)["parameters"]["properties"]["view"].to_string();
     let jpeg = view(&[Kind::Jpeg, Kind::Webp]);
     assert!(jpeg.contains("stdout is one JPEG or WebP file for you to see, e.g. `cat chart.jpg`"));
     assert!(jpeg.contains("`magick photo.heic jpg:-`"));
@@ -167,7 +167,7 @@ fn view_is_an_argument_only_where_it_was_offered() {
     let pdf = view(&[Kind::Pdf, Kind::Png]);
     assert!(pdf.contains("stdout is one PDF or PNG file for you to see, e.g. `cat chart.png`"));
     assert!(pdf.contains("pages") && pdf.contains("pixels"));
-    let text = shell_schema("shell", SHELL, 60, &[], "").to_string();
+    let text = shell_schema("shell", SHELL, 60, &[], "", crate::argv::InputMode::Arg).to_string();
     assert!(!text.contains("view") && !text.contains("PNG"), "{text}");
 }
 #[test]
@@ -310,7 +310,7 @@ fn the_tool_texts_are_the_built_in_bytes() {
             terminal, and stdin is empty unless `load` is set: avoid prompts and \
             pagers. Long output is cut in the middle; the result names what to \
             `load` for all of it.";
-    let literal = shell_schema("shell", SHELL, 60, &[], "");
+    let literal = shell_schema("shell", SHELL, 60, &[], "", crate::argv::InputMode::Arg);
     let seen = " The user sees each command and how it ended, not its output. \
             At most 16 calls per reply.";
     assert_eq!(literal["description"], format!("{RULES}{seen}"));
@@ -395,12 +395,46 @@ fn a_conversation_is_told_what_it_works_with_and_no_description_says_it() {
 
     // A shell's description ends with what the user sees, whatever it
     // runs through.
-    let plain = shell_schema("bash", "Run.", 60, &[], "");
+    let plain = shell_schema("bash", "Run.", 60, &[], "", crate::argv::InputMode::Arg);
     assert!(plain["description"].as_str().unwrap().starts_with("Run. The user sees"));
     // Mounts stand in a paragraph of their own, before the facts.
-    let mounted = shell_schema("shell", "Run.", 60, &[], "Mounted: a.\n- a/x/SKILL.md: X.\n");
+    let mounted = shell_schema("shell", "Run.", 60, &[], "Mounted: a.\n- a/x/SKILL.md: X.\n", crate::argv::InputMode::Arg);
     let text = mounted["description"].as_str().unwrap();
     assert!(text.starts_with("Run.\n\nMounted: a.\n- a/x/SKILL.md: X.\n\nThe user sees"));
+
+    // Stdin shells say "on stdin of" and their `load` only promises bare reads.
+    assert_eq!(
+        told("db", None, "psql (cwd: /srv) (stdin)"),
+        "[`db`: commands run on stdin of `psql (cwd: /srv)`]"
+    );
+    assert_eq!(
+        told(
+            "db",
+            Some("psql (stdin)"),
+            "psql (cwd: /srv) (stdin) (env: PGDATABASE)"
+        ),
+        "[the tool `db` changed: commands ran on stdin of `psql` until now, and run on stdin of `psql (cwd: /srv) (env: PGDATABASE)` from now on]"
+    );
+    assert_eq!(
+        told("sh", Some("sh -c"), "sh (stdin)"),
+        "[the tool `sh` changed: commands ran as the last argument of `sh -c` until now, and run on stdin of `sh` from now on]"
+    );
+    // An Arg shell whose cwd contains `" (stdin) "` is not misclassified as stdin.
+    assert_eq!(
+        told("sh", None, "sh -c (cwd: /tmp/a (stdin) b)"),
+        "[`sh`: commands run as the last argument of `sh -c (cwd: /tmp/a (stdin) b)`]"
+    );
+    // A Stdin shell whose cwd also contains `" (stdin) "` strips only the trailing marker.
+    assert_eq!(
+        told("sh", None, "sh (cwd: /tmp/a (stdin) b) (stdin) (env: FOO)"),
+        "[`sh`: commands run on stdin of `sh (cwd: /tmp/a (stdin) b) (env: FOO)`]"
+    );
+    let stdin = shell_schema("db", "Run.", 60, &[], "", crate::argv::InputMode::Stdin);
+    let load = stdin["parameters"]["properties"]["load"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(load.contains("Without command only"), "{load}");
+    assert!(!load.contains("With command: stdin"), "{load}");
 }
 
 #[test]

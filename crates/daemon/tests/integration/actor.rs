@@ -195,6 +195,7 @@ impl Workers for Notes {
             frame,
             config,
             shells: state.shells().to_vec(),
+            agent_descriptions: Default::default(),
         })
     }
 

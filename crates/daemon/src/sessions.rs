@@ -224,11 +224,18 @@ impl RegistryHost for Host {
         let (mut actor, mailbox) = match existing {
             // A session read back goes on with what its profile asks for now.
             Some((log, _, replayed)) => {
-                let frame = opening.into_iter().find_map(|record| match record {
-                    Record::Frame(frame) => Some(frame),
-                    _ => None,
-                });
-                let profile = frame.map(|frame| (frame, shells));
+                let mut frame = None;
+                let mut agent_descriptions = std::collections::BTreeMap::new();
+                for record in opening {
+                    match record {
+                        Record::Frame(found) => frame = Some(found),
+                        Record::Settings(settings) => {
+                            agent_descriptions = settings.agent_descriptions;
+                        }
+                        _ => {}
+                    }
+                }
+                let profile = frame.map(|frame| (frame, shells, agent_descriptions));
 
                 Actor::resume(log, replayed, machine, profile, workers, now)?
             }

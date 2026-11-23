@@ -379,3 +379,87 @@ fn unnamed_shell_on_existing_session_updates_profiles_first_shell_and_rejects_mu
         "{messages:?}"
     );
 }
+
+#[test]
+fn a_stdin_shell_reads_bare_load_directly_without_spawning() {
+    let calls = json!([{
+        "index": 0, "id": "one", "type": "function",
+        "function": {"name": "sh", "arguments": json!({"load": "docs/note.txt"}).to_string()}
+    }]);
+    let provider = Peer::start(vec![response(&chat(Some(calls))), response(&chat(None))]);
+    let root = tempdir();
+    let docs = directory(root.path(), "docs");
+    std::fs::write(docs.join("note.txt"), "hello from mount\n").unwrap();
+    write(
+        &root.path().join("config.json"),
+        config(json!({
+            "endpoint": provider.url, "wire": "chat_completions", "model": "m",
+            "shells": {"sh": {"command": ["/bin/sh"], "input": "stdin"}},
+            "mounts": {"docs": docs},
+            "policy": {"sh": "allow"},
+        })),
+    );
+
+    let mut command = crate::lh(root.path());
+    command.args([
+        "run",
+        "--config",
+        "config.json",
+        "--session",
+        "new",
+        "--prompt",
+        "go",
+    ]);
+    lh_testkit::succeeded(&crate::command::output(&mut command));
+
+    let requests = provider.finish();
+    assert_eq!(tool_said(&requests[1]), "exit 0\n\nhello from mount\n");
+}
+
+#[test]
+fn a_shell_less_profile_omits_skills_and_root_and_advertises_agent_descriptions() {
+    let provider = Peer::start(vec![response(&chat(None))]);
+    let root = tempdir();
+    let docs = directory(root.path(), "docs");
+    std::fs::create_dir(docs.join("skill")).unwrap();
+    std::fs::write(
+        docs.join("skill/SKILL.md"),
+        "---\ndescription: A skill.\n---\n",
+    )
+    .unwrap();
+    let cfg = format!(
+        "profiles:\n  lead:\n    model: {{id: m, provider: {{endpoint: {}, allow_http: true}}}}\n    shells: []\n    mounts: {{docs: {}}}\n    agents: [quiet]\n  quiet:\n    model: {{id: m, provider: {{endpoint: {}, allow_http: true}}}}\n    description: Quiet helper\n",
+        provider.url,
+        docs.display(),
+        provider.url,
+    );
+    std::fs::write(root.path().join("config.yaml"), cfg).unwrap();
+
+    let mut command = crate::lh(root.path());
+    command.args([
+        "run",
+        "--config",
+        "config.yaml",
+        "--session",
+        "new",
+        "--profile",
+        "lead",
+        "--prompt",
+        "go",
+    ]);
+    lh_testkit::succeeded(&crate::command::output(&mut command));
+
+    let requests = provider.finish();
+    let req = body(&requests[0]);
+    let tools = req["tools"].to_string();
+    assert!(
+        tools.contains("Mounts for `load` as MOUNT/PATH: docs."),
+        "{tools}"
+    );
+    assert!(!tools.contains("SKILL.md"), "{tools}");
+    assert!(!tools.contains("`load` with `/`"), "{tools}");
+    assert_eq!(
+        said(&requests[0]),
+        ["[`agent` profiles: quiet (Quiet helper)]", "go"]
+    );
+}

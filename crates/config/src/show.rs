@@ -87,6 +87,7 @@ pub fn show(cfg: &Config, tree: &Tree, home: impl Fn(&Path) -> String) -> Result
             .collect::<Vec<_>>()
     });
     let values = json!({
+        "description": profile.description,
         "effort": profile.effort,
         "rules": rules,
         "compact": compact,

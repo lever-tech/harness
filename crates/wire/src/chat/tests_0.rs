@@ -25,7 +25,7 @@ fn body(messages: &[Message]) -> Value {
 }
 fn shell(timeout: u32) -> Vec<Value> {
     let prompt = include_str!("../../../config/src/prompts/shell.md");
-    vec![conversation::shell_schema("shell", prompt, timeout, &[], "")]
+    vec![conversation::shell_schema("shell", prompt, timeout, &[], "", lh_core::argv::InputMode::Arg)]
 }
 fn tool() -> Vec<Value> {
     shell(60)
