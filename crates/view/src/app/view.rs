@@ -141,8 +141,6 @@ impl View {
     /// Takes what the owner says of the session, at `now_ms`. What comes
     /// back is for the person to read.
     pub(super) fn event(&mut self, event: Event, client: &str, now_ms: u64) -> Option<String> {
-        let told = None;
-
         if let Event::Head { catchup, .. } = &event {
             self.subscribing = false;
             for record in catchup {
@@ -209,12 +207,12 @@ impl View {
                                 }
                             })
                         }
-                        None => told,
+                        None => None,
                     }
                 }
-                _ => told,
+                _ => None,
             },
-            _ => told,
+            _ => None,
         };
 
         let live = matches!(event, Event::Record { .. });
@@ -275,6 +273,11 @@ impl View {
             .collect();
 
         (!texts.is_empty()).then(|| texts.join("\n\n"))
+    }
+
+    /// The session accepted what was sent under `tag`: no need to resend it.
+    pub(super) fn sent_done(&mut self, tag: u64) {
+        self.sent.take_if(|sent| sent.tag == tag);
     }
 
     /// The session did not take what was sent under `tag`. A prompt comes

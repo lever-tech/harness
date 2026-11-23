@@ -249,6 +249,7 @@ impl Coordinator {
             self.profiles_tag = None;
         }
         let Some(error) = error else {
+            self.pending.take_if(|pending| pending.tag == tag);
             return;
         };
         if self.refused_prompt(tag, &error) {

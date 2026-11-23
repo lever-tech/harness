@@ -160,14 +160,6 @@ impl Log {
         Ok(())
     }
 
-    /// Up to `limit` records from `from` on.
-    pub fn read(&self, from: Seq, limit: usize) -> Result<Vec<Record>> {
-        let first = (from as usize).min(self.offsets.len() - 1);
-        let last = first.saturating_add(limit).min(self.offsets.len() - 1);
-
-        self.read_range(first, last)
-    }
-
     /// Up to `limit` records ending at `before`, bounded by `max_bytes`.
     /// Always takes at least one record when `before > 0` and `limit > 0`,
     /// checking each subsequent record's byte size before adding it so a

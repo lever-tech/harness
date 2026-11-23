@@ -1598,3 +1598,37 @@ fn web_blocks_include_attached_media_labels() {
         "{user_block}"
     );
 }
+
+#[test]
+fn done_settles_replayed_prompt_pending_state() {
+    let mut page = Page::new();
+    reach_selected(&mut page);
+    page.act(json!({"type": "send", "session": SESSION, "text": "idempotent"}));
+
+    // Lose the connection before Event::Record arrives, then reconnect to a
+    // head with empty catchup so the prompt is replayed under a new tag.
+    page.act(json!({"type": "lost"}));
+    page.act(json!({"type": "connect", "client": CLIENT}));
+    page.down(&hello());
+    page.down(&briefs(vec![brief(SESSION)]));
+
+    let answer = page.down(&head_of(SESSION, 5));
+    assert_eq!(answer["state"]["pending"]["uncertain"], json!(true));
+    let answer = page.act(json!({"type": "retry_prompt"}));
+    let prompts = sent(&answer, "prompt");
+    assert_eq!(prompts.len(), 1);
+    let replay_tag = prompts[0]["tag"].as_u64().expect("replay tag");
+    assert!(answer["state"]["pending"].is_object());
+
+    // Daemon deduplicates the replay and replies Down::Done { tag }.
+    let answer = page.down(&Down::Done { tag: replay_tag });
+    assert_eq!(
+        answer["state"]["pending"],
+        Value::Null,
+        "Down::Done must clear pending on deduplicated replay"
+    );
+
+    // Sending a new prompt is no longer blocked.
+    let answer = page.act(json!({"type": "send", "session": SESSION, "text": "next"}));
+    assert_eq!(sent(&answer, "prompt").len(), 1);
+}

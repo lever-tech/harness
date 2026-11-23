@@ -505,6 +505,7 @@ impl<W: Workers> Actor<W> {
         let (machine, first) = Machine::new(config, state)?;
         let (mut actor, mailbox) = Self::around(machine, log, workers);
         actor.perform(first)?;
+        actor.shown = Shown::of(&None, actor.machine.runtime());
 
         Ok((actor, mailbox))
     }
@@ -546,6 +547,7 @@ impl<W: Workers> Actor<W> {
 
         let effects = actor.machine.recover(now);
         actor.perform(effects)?;
+        actor.shown = Shown::of(&actor.machine.status(now.at), actor.machine.runtime());
 
         Ok((actor, mailbox))
     }
@@ -656,13 +658,22 @@ impl<W: Workers> Actor<W> {
                         .collect(),
                     None => Vec::new(),
                 };
-                let mut events = vec![Event::Head {
+                let mut head = Event::Head {
                     next: self.log.len(),
                     glance: Box::new(self.machine.state().glance().clone()),
                     status: self.machine.status(now.at),
                     runtime: self.machine.runtime(),
                     catchup,
-                }];
+                };
+                if let Event::Head { catchup, .. } = &head
+                    && !catchup.is_empty()
+                    && Self::encode_event(self.session.as_deref().unwrap_or(""), &head).is_none()
+                    && let Event::Head { catchup, .. } = &mut head
+                {
+                    catchup.clear();
+                }
+
+                let mut events = vec![head];
 
                 events.extend(self.stream.events().into_iter().map(Event::Live));
 
@@ -1100,28 +1111,30 @@ impl<W: Workers> Actor<W> {
         });
     }
 
+    fn encode_event(session: &str, event: &Event) -> Option<Arc<[u8]>> {
+        #[derive(Serialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum Wire<'a> {
+            Event { session: &'a str, event: &'a Event },
+        }
+
+        crate::transport::encode(
+            &Wire::Event { session, event },
+            crate::transport::LINE_LIMIT,
+        )
+        .ok()
+        .map(Arc::from)
+    }
+
     fn publish(&mut self, event: Event) {
         if self.subscribers.is_empty() {
             return;
         }
 
-        let bytes = self.session.as_deref().and_then(|session| {
-            #[derive(Serialize)]
-            #[serde(tag = "type", rename_all = "snake_case")]
-            enum Wire<'a> {
-                Event { session: &'a str, event: &'a Event },
-            }
-
-            crate::transport::encode(
-                &Wire::Event {
-                    session,
-                    event: &event,
-                },
-                crate::transport::LINE_LIMIT,
-            )
-            .ok()
-            .map(Arc::from)
-        });
+        let bytes = self
+            .session
+            .as_deref()
+            .and_then(|session| Self::encode_event(session, &event));
 
         self.subscribers
             .retain_mut(|view| view.send_encoded(&event, bytes.as_ref()));

@@ -751,6 +751,10 @@ impl App {
             // known to be finished. Another client's delete is not this
             // client's to call done.
             Down::Done { tag } => {
+                for view in self.views() {
+                    view.sent_done(tag);
+                }
+
                 if let Some((_, label)) = self.deleting.take_if(|asked| asked.0 == tag) {
                     self.tell(format!("{label} deleted: its files are gone"));
                 } else {

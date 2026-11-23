@@ -774,6 +774,12 @@ impl Mirror {
         &self.history
     }
 
+    /// Whether an `Event::Head` at `next` with `catchup_len` records joins
+    /// cleanly onto the history already held by this mirror.
+    pub fn joins(&self, next: Seq, catchup_len: usize) -> bool {
+        self.has_head && self.history.next().checked_add(catchup_len as Seq) == Some(next)
+    }
+
     pub fn apply(&mut self, event: Event) {
         match event {
             Event::Head {
@@ -787,8 +793,7 @@ impl Mirror {
                 // `catchup` bridges `self.history.next()..next` cleanly.
                 // `glance` is already at `next`, so `catchup` is never
                 // re-applied to `self.glance`.
-                let joins = self.has_head
-                    && self.history.next().checked_add(catchup.len() as Seq) == Some(next);
+                let joins = self.joins(next, catchup.len());
                 if joins {
                     for record in catchup {
                         self.history.push(&record);

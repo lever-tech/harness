@@ -127,12 +127,7 @@ impl Coordinator {
         catchup: &[Arc<Record>],
         wire_bytes: usize,
     ) {
-        let joins = self
-            .mirror
-            .history()
-            .next()
-            .checked_add(catchup.len() as Seq)
-            == Some(next);
+        let joins = self.mirror.joins(next, catchup.len());
         if joins {
             if !catchup.is_empty() {
                 self.window_bytes.add(next - 1, wire_bytes);
