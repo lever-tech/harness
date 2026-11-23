@@ -90,19 +90,18 @@ impl Servers {
         }
         if held.is_none() {
             let started = match launch {
-                Target::Stdio(_) => {
-                    launch.start(name, until, &self.clock, self.context.as_ref(), None)
-                }
-                Target::Http(_) => self
+                Target::Stdio(launch) => Server::start(name, launch, until, &self.clock),
+                Target::Http(remote) => self
                     .client()
                     .map_err(|_| http::protocol("HTTP setup failed"))
                     .and_then(|client| {
-                        launch.start(
+                        Server::remote(
+                            remote,
                             name,
+                            self.context.as_ref(),
+                            client,
                             until,
                             &self.clock,
-                            self.context.as_ref(),
-                            Some(client),
                         )
                     }),
             };

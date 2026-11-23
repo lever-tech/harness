@@ -130,3 +130,36 @@ fn oauth_login_required_names_lh_mcp_login_command() {
         Err(Failure::Failed("sign in: run `lh mcp login slack`".into()))
     );
 }
+
+#[test]
+fn mcp_login_uses_profile_ca_file_before_opening_callback() {
+    let dir = lh_testkit::tempdir();
+    let config_path = dir.path().join("config.json");
+    let bad_ca = dir.path().join("missing-ca.pem");
+    lh_testkit::write(
+        &config_path,
+        lh_testkit::config(serde_json::json!({
+            "endpoint": "https://provider.invalid/v1",
+            "model": "m",
+            "ca_file": bad_ca.to_str().unwrap(),
+            "mcp_servers": {
+                "slack": {
+                    "url": "https://resource.invalid/mcp",
+                    "oauth": {"issuer": "https://issuer.invalid", "client_id": "registered"}
+                }
+            },
+            "mcp": ["slack"]
+        })),
+    );
+    let mut cfg = crate::config::Config::load(&config_path, None).unwrap();
+    cfg.variables = std::sync::Arc::new(crate::executor::Variables::new(vec![(
+        "XDG_STATE_HOME".into(),
+        dir.path().as_os_str().to_os_string(),
+    )]));
+    let clock = Clock::test(None);
+    let flag = Flag::new(false);
+    let until = (clock.now() + Duration::from_secs(5), &flag);
+    let error = crate::mcp::login(&cfg, "slack", &clock, until, &mut std::io::sink())
+        .expect_err("missing ca_file must fail mcp::login");
+    assert_ne!(error.name(), "OAuthCallbackUnavailable");
+}

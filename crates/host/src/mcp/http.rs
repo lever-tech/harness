@@ -346,9 +346,10 @@ impl Http {
                 .get("message")
                 .and_then(Value::as_str)
                 .map(str::trim)
-                .filter(|words| !words.is_empty());
+                .filter(|words| !words.is_empty())
+                .map(|words| text::escape(text::prefix(words, 1024), &[]));
             let detail = match words {
-                Some(words) => format!("RPC error {code}: {}", text::prefix(words, 1024)),
+                Some(words) => format!("RPC error {code}: {}", text::prefix(&words, 1024)),
                 None => format!("RPC error {code}"),
             };
             return Err(protocol(&detail));
