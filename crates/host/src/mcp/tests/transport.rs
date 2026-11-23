@@ -227,13 +227,13 @@ fn a_call_cancelled_after_send_is_not_replayed() {
     memory.cancel = Some(flag.clone());
     let sent = memory.sent.clone();
     install(&fake.servers, "memory", memory, &fake.launch());
-    let result = fake.servers.call(
+    let result = fake.servers.call_raw(
         "memory",
         &fake.launch(),
         ("echo", &Map::new()),
         (fake.until(), &flag),
     );
-    assert_eq!(result, Err(Failure::Cancelled));
+    assert_eq!(result.unwrap_err(), Failure::Cancelled);
     let sent = sent.lock().unwrap();
     assert_eq!(
         sent.iter()
@@ -266,7 +266,7 @@ fn a_slow_server_does_not_delay_another_server() {
     thread::scope(|scope| {
         scope.spawn(|| {
             fake.servers
-                .call(
+                .call_raw(
                     "slow",
                     &fake.launch(),
                     ("echo", &Map::new()),
@@ -278,7 +278,7 @@ fn a_slow_server_does_not_delay_another_server() {
         let (done, result) = channel();
         let fake = &fake;
         scope.spawn(move || {
-            done.send(fake.servers.call(
+            done.send(fake.servers.call_raw(
                 "fast",
                 &fake.launch(),
                 ("echo", &Map::new()),
@@ -288,7 +288,7 @@ fn a_slow_server_does_not_delay_another_server() {
         });
         let result = result.recv_timeout(lh_testkit::HANG);
         release.send(()).unwrap();
-        assert_eq!(result.unwrap().unwrap(), json!({}));
+        assert_eq!(result.unwrap().unwrap().get(), "{}");
     });
 }
 

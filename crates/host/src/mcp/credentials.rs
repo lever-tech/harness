@@ -1,6 +1,6 @@
 //! Static, argv or OAuth proofs. Only headers cross into the HTTP transport.
 use super::{Credentials, Failure, Until, oauth, store::Store};
-use crate::{clock::Clock, executor};
+use crate::{clock::Clock, executor, http::Client};
 use lh_config::layer::RemoteMcp;
 use lh_core::{
     argv::Argv,
@@ -10,6 +10,7 @@ use std::{
     ffi::OsString,
     path::{Path, PathBuf},
     process::Command,
+    sync::Arc,
 };
 
 /// Host bindings copied as data; constructing them never fetches a credential.
@@ -18,6 +19,8 @@ pub(super) struct Context {
     state: Option<PathBuf>,
     directory: PathBuf,
     environment: Vec<(OsString, OsString)>,
+    ca_file: Option<PathBuf>,
+    proxy_env: bool,
 }
 impl Context {
     pub(super) fn from_config(config: &crate::config::Config) -> Self {
@@ -36,7 +39,18 @@ impl Context {
             state,
             directory: config.path.parent().unwrap_or(Path::new("/")).into(),
             environment,
+            ca_file: config.profile.ca_file.clone(),
+            proxy_env: config.profile.proxy_env,
         }
+    }
+
+    pub(super) fn client(&self, clock: &Clock) -> Result<Arc<Client>> {
+        Ok(Arc::new(Client::with_environment(
+            self.ca_file.as_deref(),
+            self.proxy_env,
+            &self.environment,
+            clock.clone(),
+        )?))
     }
 }
 
@@ -54,6 +68,7 @@ impl Credentials for Static {
 struct Native {
     static_headers: Vec<(String, String)>,
     source: Source,
+    oauth_server: Option<String>,
     clock: Clock,
     #[cfg(test)]
     printed: Option<std::collections::VecDeque<Result<Vec<u8>>>>,
@@ -94,8 +109,8 @@ impl Credentials for Native {
                 Source::OAuth(oauth) => oauth.token(until),
             }
         })()
-        .map_err(failure)?;
-        check(&self.clock, until).map_err(failure)?;
+        .map_err(|error| failure(error, self.oauth_server.as_deref()))?;
+        check(&self.clock, until).map_err(|error| failure(error, self.oauth_server.as_deref()))?;
         let mut headers = self.static_headers.clone();
         headers.push(("authorization".into(), format!("Bearer {token}")));
         Ok(headers)
@@ -112,6 +127,7 @@ pub(super) fn make(
     remote: &RemoteMcp,
     context: Option<&Context>,
     name: &str,
+    client: Arc<Client>,
     clock: &Clock,
 ) -> Result<Box<dyn Credentials>> {
     let headers: Vec<_> = remote
@@ -119,29 +135,37 @@ pub(super) fn make(
         .iter()
         .map(|(n, v)| (n.clone(), v.clone()))
         .collect();
-    let source = if let Some(command) = &remote.credential_command {
-        Source::Command {
-            command: command.clone(),
-            context: context
-                .ok_or(Error::new("CredentialContextUnavailable"))?
-                .clone(),
-            cached: None,
-        }
+    let (source, oauth_server) = if let Some(command) = &remote.credential_command {
+        (
+            Source::Command {
+                command: command.clone(),
+                context: context
+                    .ok_or(Error::new("CredentialContextUnavailable"))?
+                    .clone(),
+                cached: None,
+            },
+            None,
+        )
     } else if remote.oauth.is_some() {
         let state = context
             .and_then(|c| c.state.as_ref())
             .ok_or(Error::new("StatePathUnavailable"))?;
-        Source::OAuth(Box::new(oauth::OAuth::new(
-            remote,
-            Store::new(state, name, remote)?,
-            clock,
-        )?))
+        (
+            Source::OAuth(Box::new(oauth::OAuth::new(
+                remote,
+                Store::new(state, name, remote)?,
+                client,
+                clock,
+            ))),
+            Some(name.into()),
+        )
     } else {
         return Ok(Box::new(Static(headers)));
     };
     Ok(Box::new(Native {
         static_headers: headers,
         source,
+        oauth_server,
         clock: clock.clone(),
         #[cfg(test)]
         printed: None,
@@ -215,11 +239,17 @@ pub(super) fn check(clock: &Clock, until: Until<'_>) -> Result<()> {
 fn safe(error: Error) -> Error {
     Error::new(error.name())
 }
-pub(super) fn failure(error: Error) -> Failure {
+pub(super) fn sign_in(oauth_server: Option<&str>) -> Failure {
+    match oauth_server {
+        Some(name) => Failure::Failed(format!("sign in: run `lh mcp login {name}`")),
+        None => Failure::Failed("sign in".into()),
+    }
+}
+pub(super) fn failure(error: Error, oauth_server: Option<&str>) -> Failure {
     match error.name() {
         Error::CANCELLED => Failure::Cancelled,
         "RequestTimeout" => Failure::Timeout,
-        "LoginRequired" => Failure::Failed("sign in".into()),
+        "LoginRequired" => sign_in(oauth_server),
         _ => Failure::Failed("MCP credentials unavailable".into()),
     }
 }
@@ -236,7 +266,8 @@ pub(super) fn login(
         .state
         .as_ref()
         .ok_or(Error::new("StatePathUnavailable"))?;
-    oauth::OAuth::new(remote, Store::new(state, name, remote)?, clock)?
+    let client = context.client(clock)?;
+    oauth::OAuth::new(remote, Store::new(state, name, remote)?, client, clock)
         .login(until, out)
         .map_err(safe)
 }

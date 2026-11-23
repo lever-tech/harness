@@ -27,7 +27,7 @@ use std::{
     io::Read,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
-        Arc,
+        Arc, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -168,12 +168,17 @@ fn perform(
         .map(|command| auth::api_key(config, command, flag, &settings.clock))
         .transpose()?;
     let backend = backend_host(&request.frame.endpoint);
+    let affinity = settings
+        .affinity
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
     let headers = inference::headers(
         request.frame.wire,
         backend.as_deref(),
         secret.as_deref(),
         key,
-        None,
+        affinity.as_deref(),
     );
     let client = settings.client()?;
     let started = settings.clock.moment();
@@ -231,6 +236,14 @@ fn perform(
     evidence.output_ms = decoded.output_ms;
     evidence.answer_ms = decoded.answer_ms;
     evidence.request_id = decoded.request_id;
+    if backend.as_deref() == Some("chatgpt.com")
+        && let Some(affinity) = decoded.affinity
+    {
+        *settings
+            .affinity
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(affinity);
+    }
 
     // Only Claude is asked to keep a prompt, and charges for keeping it.
     let frame = &request.frame;
@@ -314,7 +327,7 @@ impl Reply for Response<'_, '_> {
             event_stream: self.response.event_stream,
             retry_after: self.response.retry_after,
             request_id: self.response.request_id.clone(),
-            affinity: None,
+            affinity: self.response.codex_turn_state.clone(),
         }
     }
     /// Reports transport bytes actually read, not decoded text length.

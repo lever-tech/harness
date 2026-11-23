@@ -186,3 +186,139 @@ fn a_signature_says_what_a_schema_says_in_one_line() {
     };
     assert!(describe(&dropped).contains("too large to show"));
 }
+
+#[test]
+fn a_signature_handles_unions_and_bounded_inline_objects() {
+    let one = |properties: Value, required: Value| {
+        signature(&json!({"type": "object", "properties": properties, "required": required}))
+    };
+    // FastMCP / Pydantic / Zod nullable fields via anyOf / oneOf.
+    assert_eq!(
+        one(
+            json!({
+                "cursor": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                "after": {"anyOf": [{"type": "string", "format": "date-time"}, {"type": "null"}]},
+                "id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}
+            }),
+            json!(["id"])
+        )
+        .unwrap(),
+        "{after?: string(date-time) | null, cursor?: string | null, id: integer | string}"
+    );
+    // Array of union wraps the element type for clarity.
+    assert_eq!(
+        one(
+            json!({"items": {"type": "array", "items": {"anyOf": [{"type": "string"}, {"type": "number"}]}}}),
+            json!([])
+        )
+        .unwrap(),
+        "{items?: (string | number)[]}"
+    );
+    // Inline objects expand up to depth 2 and 6 fields; deeper or wider collapse to `{ … }`.
+    assert_eq!(
+        one(
+            json!({
+                "filter": {
+                    "type": "object",
+                    "properties": {
+                        "range": {
+                            "type": "object",
+                            "properties": {
+                                "from": {"type": "string"},
+                                "deeper": {
+                                    "type": "object",
+                                    "properties": {"x": {"type": "number"}}
+                                }
+                            },
+                            "required": ["from"]
+                        }
+                    },
+                    "required": ["range"],
+                    "additionalProperties": false
+                }
+            }),
+            json!([])
+        )
+        .unwrap(),
+        "{filter?: {range: {deeper?: { … }, from: string}} closed}"
+    );
+    // 6 inline fields expand; 7 collapse to `{ … }`.
+    let six_fields = json!({
+        "a": {"type": "string"}, "b": {"type": "string"}, "c": {"type": "string"},
+        "d": {"type": "string"}, "e": {"type": "string"}, "f": {"type": "string"}
+    });
+    assert!(
+        one(
+            json!({"obj": {"type": "object", "properties": six_fields}}),
+            json!([])
+        )
+        .unwrap()
+        .contains("f?: string")
+    );
+    let seven_fields = json!({
+        "a": {"type": "string"}, "b": {"type": "string"}, "c": {"type": "string"},
+        "d": {"type": "string"}, "e": {"type": "string"}, "f": {"type": "string"},
+        "g": {"type": "string"}
+    });
+    assert_eq!(
+        one(
+            json!({"obj": {"type": "object", "properties": seven_fields}}),
+            json!([])
+        )
+        .unwrap(),
+        "{obj?: { … }}"
+    );
+    // Array of inline objects and nullable inline object.
+    assert_eq!(
+        one(
+            json!({
+                "rows": {"type": "array", "items": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}},
+                "meta": {"anyOf": [{"type": "object", "properties": {"tag": {"type": "string"}}}, {"type": "null"}]}
+            }),
+            json!([])
+        )
+        .unwrap(),
+        "{meta?: {tag?: string} | null, rows?: {id: string}[]}"
+    );
+    // Bounds and unspoken combinations still fall back to JSON (`None`).
+    let six_branches: Vec<Value> = (0..6).map(|i| json!({"const": i})).collect();
+    assert!(one(json!({"x": {"anyOf": six_branches}}), json!([])).is_some());
+    let seven_branches: Vec<Value> = (0..7).map(|i| json!({"const": i})).collect();
+    assert_eq!(
+        one(json!({"x": {"anyOf": seven_branches}}), json!([])),
+        None
+    );
+    assert_eq!(one(json!({"x": {"anyOf": []}}), json!([])), None);
+    assert_eq!(
+        one(
+            json!({"x": {"type": "string", "anyOf": [{"type": "string"}]}}),
+            json!([])
+        ),
+        None
+    );
+    assert_eq!(
+        one(
+            json!({"x": {"anyOf": [{"type": "string"}], "oneOf": [{"type": "number"}]}}),
+            json!([])
+        ),
+        None
+    );
+    assert_eq!(
+        signature(&json!({"anyOf": [{"type": "object"}, {"type": "null"}]})),
+        None
+    );
+    // Inline object with an unspoken `$ref` child falls back to JSON, never hiding it.
+    assert_eq!(
+        one(
+            json!({"obj": {"type": "object", "properties": {"bad": {"$ref": "#/$defs/x"}}}}),
+            json!([])
+        ),
+        None
+    );
+    // Deeply nested arrays hit the recursion cap cleanly.
+    let mut nested = json!({"type": "string"});
+    for _ in 0..12 {
+        nested = json!({"type": "array", "items": nested});
+    }
+    assert_eq!(one(json!({"deep": nested}), json!([])), None);
+}

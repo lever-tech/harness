@@ -9,14 +9,14 @@ use super::{
     credentials::check,
     store::{Store, Token},
 };
-use crate::{clock::Clock, file};
+use crate::{clock::Clock, file, http::Client};
 use lh_config::layer::RemoteMcp;
 use lh_core::{
     base64,
     error::{Error, Result},
     url::form,
 };
-use std::{io::Write, net::TcpListener, time::Duration};
+use std::{io::Write, net::TcpListener, sync::Arc, time::Duration};
 
 pub(super) struct OAuth {
     remote: RemoteMcp,
@@ -25,13 +25,18 @@ pub(super) struct OAuth {
     generation: Option<String>,
 }
 impl OAuth {
-    pub(super) fn new(remote: &RemoteMcp, store: Store, clock: &Clock) -> Result<Self> {
-        Ok(Self {
+    pub(super) fn new(
+        remote: &RemoteMcp,
+        store: Store,
+        client: Arc<Client>,
+        clock: &Clock,
+    ) -> Self {
+        Self {
             remote: remote.clone(),
             store,
-            net: net::Network::new(clock)?,
+            net: net::Network::new(client, clock),
             generation: None,
-        })
+        }
     }
 
     pub(super) fn token(&mut self, until: Until<'_>) -> Result<String> {

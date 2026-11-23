@@ -35,7 +35,7 @@ use std::{
     path::{Path, PathBuf},
     sync::mpsc::Sender,
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     thread::JoinHandle,
@@ -63,23 +63,13 @@ struct Settings {
     key: String,
     clock: Clock,
     servers: Servers,
-    /// Shared HTTP client so consecutive requests reuse kept-alive connections.
-    client: Mutex<Option<Arc<Client>>>,
+    /// Private, transient ChatGPT routing state. Never logged or persisted.
+    affinity: Mutex<Option<String>>,
 }
 
 impl Settings {
     fn client(&self) -> Result<Arc<Client>> {
-        let mut slot = self.client.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(client) = slot.as_ref() {
-            return Ok(client.clone());
-        }
-        let client = Arc::new(Client::new(
-            self.config.profile.ca_file.as_deref(),
-            self.config.profile.proxy_env,
-            self.clock.clone(),
-        )?);
-        *slot = Some(client.clone());
-        Ok(client)
+        self.servers.client()
     }
 }
 
@@ -102,7 +92,7 @@ impl Host {
                 key: request::key(born),
                 servers,
                 clock,
-                client: Mutex::new(None),
+                affinity: Mutex::new(None),
             }),
             remade: None,
             request: None,
@@ -304,7 +294,7 @@ impl Workers for Host {
             key: old.key.clone(),
             clock: old.clock.clone(),
             servers,
-            client: Mutex::new(None),
+            affinity: Mutex::new(None),
         }));
 
         Ok(Remade {

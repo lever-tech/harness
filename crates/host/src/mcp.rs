@@ -111,10 +111,18 @@ impl Target<'_> {
         until: Until<'_>,
         clock: &Clock,
         context: Option<&credentials::Context>,
+        client: Option<Arc<crate::http::Client>>,
     ) -> Result<Server, Failure> {
         match self {
             Self::Stdio(launch) => Server::start(name, launch, until, clock),
-            Self::Http(remote) => Server::remote(remote, name, context, until, clock),
+            Self::Http(remote) => Server::remote(
+                remote,
+                name,
+                context,
+                client.expect("HTTP client"),
+                until,
+                clock,
+            ),
         }
     }
 }
@@ -204,6 +212,7 @@ pub(crate) trait Credentials: Send {
 pub struct Servers {
     clock: Clock,
     context: Option<credentials::Context>,
+    client: Mutex<Option<Arc<crate::http::Client>>>,
     running: Mutex<BTreeMap<String, Arc<Mutex<Option<Server>>>>>,
 }
 
@@ -218,10 +227,6 @@ struct Server {
     healthy: bool,
     #[cfg(test)]
     stdio: Option<Arc<Mutex<stdio::Stdio>>>,
-}
-/// The legacy runtime's model view of a result.
-pub fn content(result: &Value) -> (String, bool) {
-    describe::content(result)
 }
 /// The model-facing tool catalog.
 pub fn listing<'a>(tools: impl IntoIterator<Item = &'a Tool>, dropped: usize) -> String {
