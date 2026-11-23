@@ -24,6 +24,7 @@ pub(super) struct Compacting {
     pub(super) frame: Frame,
     pub(super) messages: Vec<Message>,
     manual: bool,
+    forced: bool,
     reduced: bool,
 }
 
@@ -84,7 +85,7 @@ impl Machine {
     /// New work has a source after the latest checkpoint. A retained tail
     /// predates that checkpoint and must not trigger summaries of itself;
     /// nor is a note work.
-    fn has_new_work(&self) -> bool {
+    pub(super) fn has_new_work(&self) -> bool {
         let context = self.state.context();
         let checkpoints = context
             .iter()
@@ -132,7 +133,7 @@ impl Machine {
         }
 
         self.start_turn(now)?;
-        self.start_compact(focus, true, now)
+        self.start_compact(focus, true, false, now)
     }
 
     /// Freezes the policy and source selection, then asks for a summary.
@@ -141,9 +142,10 @@ impl Machine {
         &mut self,
         focus: Option<String>,
         manual: bool,
+        forced: bool,
         now: Now,
     ) -> Result<()> {
-        let prepared = self.prepare_compact(focus, manual);
+        let prepared = self.prepare_compact(focus, manual, forced);
 
         match prepared {
             Ok(compacting) => self.compacting = Some(compacting),
@@ -151,7 +153,7 @@ impl Machine {
             Err(_) => {
                 self.summary_failed = true;
 
-                if !self.fits() {
+                if forced || !self.fits() {
                     return self.finish(Outcome::Failed, Some(paused()), now);
                 }
 
@@ -168,7 +170,12 @@ impl Machine {
 
     /// Adds focus to the instruction and selects stable sources to retain.
     /// The synthetic system entry serves the policy, not the stored context.
-    fn prepare_compact(&self, focus: Option<String>, manual: bool) -> Result<Compacting> {
+    fn prepare_compact(
+        &self,
+        focus: Option<String>,
+        manual: bool,
+        forced: bool,
+    ) -> Result<Compacting> {
         let policy = self.config.compaction.clone();
         policy.check()?;
 
@@ -215,6 +222,7 @@ impl Machine {
             frame,
             messages: Vec::new(),
             manual,
+            forced,
             reduced: false,
         })
     }
@@ -265,6 +273,7 @@ impl Machine {
     pub(super) fn compact_failed(&mut self, error: Error, now: Now) -> Result<()> {
         let compacting = self.compacting.as_ref();
         let manual = compacting.is_none_or(|compact| compact.manual);
+        let forced = compacting.is_some_and(|compact| compact.forced);
         let reduced = compacting.is_some_and(|compact| compact.reduced);
 
         if overflow(&error) && self.compacting.is_some() && !reduced {
@@ -278,8 +287,12 @@ impl Machine {
         self.compacting = None;
         self.summary_failed = true;
 
-        if manual || reduced || !self.fits() {
-            let error = if !self.fits() { paused() } else { error };
+        if manual || forced || reduced || !self.fits() {
+            let error = if forced || !self.fits() {
+                paused()
+            } else {
+                error
+            };
 
             return self.finish(Outcome::Failed, Some(error), now);
         }
@@ -342,7 +355,7 @@ pub(super) fn paused() -> Error {
 }
 
 /// Recognizes explicit context errors and provider explanations of overflow.
-fn overflow(error: &Error) -> bool {
+pub(super) fn overflow(error: &Error) -> bool {
     if matches!(error.name(), "ContextTooLarge" | "ContextLengthExceeded") {
         return true;
     }
