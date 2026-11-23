@@ -1,293 +1,246 @@
-//! Every command a person has, and what a page does for it.
+//! Compile-checked command parity between the terminal and the browser page.
 //!
-//! The inventory is taken from [`lh_view::command::COMMANDS`], which is
-//! everything a person can do in either client: one entry here per distinct
-//! action there, and none twice. A page does not advertise what it has not
-//! got, so each entry says what the page does and from which milestone.
-//!
-//! `A` is the vertical slice this crate is the state of: the list and a
-//! conversation, reading and paging, sending and streaming, status, stop,
-//! switching, and answering what a turn asks. `B` is everyday control and
-//! `C` is parity, where no entry may be left undone.
-//!
-//! Terminal motion is not a page's work: real scrolling, real focus and the
-//! tab's own close replace a cursor, a page of rows and a quit key. Those say
-//! so, rather than claiming a page button nothing would press.
-use lh_view::command::Action;
-
-/// One command, what a page does for it, and when.
-struct Entry {
-    action: Action,
-    /// What a person does in the page for it.
-    mapping: &'static str,
-    /// The milestone it is reachable in: `A`, `B` or `C`.
-    milestone: char,
-}
-
-const fn done(action: Action, mapping: &'static str, milestone: char) -> Entry {
-    Entry {
-        action,
-        mapping,
-        milestone,
-    }
-}
-
-use Action::{
-    Again, Allow, Archive, Back, Before, Choose, Clear, Close, Compact, Complete, Continue, Copy,
-    Delete, Deny, Edit, Effort, Explain, Focus, Fork, Help, Later, Load, Move, Name, New, Newline,
-    Open, Palette, Profile, Prompt, Quit, Read, Recall, Review, Rewind, Scroll, Search, Send,
-    Sessions, Shell, Step, Stop, Switch, Toggle, Tree, Waiting, Warm, Withdraw, Zoom,
-};
+//! Every [`lh_view::command::Action`] variant is matched exhaustively: either
+//! it is backed by a typed [`crate::action::Action`] that [`Coordinator`]
+//! handles, or it is explicitly classified as browser-native UI behavior
+//! (editing, scrolling, focus, selection, clipboard, dialog, tab close).
+use crate::action::{Action as WebAction, ZoomMode};
+use lh_core::{model::Effort, record::Switch};
+use lh_session::protocol::Launch;
 use lh_view::{
-    command::{Focus as F, Scroll as S, Way, Zooming},
+    command::{Action, Focus, Scroll, Way, Zooming},
     outline,
     page::Zoom as Level,
 };
 
-/// What a page does for every command there is.
-static WEB_PARITY: &[Entry] = &[
-    // The conversation.
-    done(Send, "the composer's send: one prompt, one keyed line", 'A'),
-    done(
-        Newline,
-        "the browser's own editing: a line break in the composer",
-        'A',
-    ),
-    done(
-        Clear,
-        "the page's own editing: select the draft and delete it",
-        'B',
-    ),
-    done(
-        Edit,
-        "native editing and selection; no external editor",
-        'B',
-    ),
-    done(
-        Stop,
-        "stop in the conversation's chrome, armed by its stop token",
-        'A',
-    ),
-    done(
-        Continue,
-        "continue the turn that failed or was stopped",
-        'A',
-    ),
-    done(
-        Warm,
-        "warm the provider's cache for this conversation's prefix",
-        'C',
-    ),
-    done(Withdraw, "take a queued prompt back into the draft", 'C'),
-    done(Compact, "compact the context, with a focus", 'C'),
-    done(Rewind, "rewind to a point of the history", 'C'),
-    done(Name, "name the conversation", 'C'),
-    done(Effort, "choose the effort", 'C'),
-    done(Profile, "go on as another profile", 'C'),
-    done(
-        Shell,
-        "change what the shell's commands run through, from the draft",
-        'C',
-    ),
-    done(
-        Switch("mcp"),
-        "turn one MCP server off for this conversation, or on",
-        'C',
-    ),
-    done(
-        Switch("agent"),
-        "turn one agent profile off for this conversation, or on",
-        'C',
-    ),
-    done(
-        Load,
-        "name a configured file in the draft, to send along",
-        'B',
-    ),
-    done(Recall, "put a prompt written before back in the draft", 'B'),
-    // The sessions.
-    done(
-        Sessions,
-        "the list beside the conversation, and back to it when narrow",
-        'A',
-    ),
-    done(New, "a new session: a profile and a directory", 'A'),
-    done(Fork, "copy the conversation beside itself", 'C'),
-    done(Before, "the conversation shown before this one", 'B'),
-    done(
-        Waiting(Way::On),
-        "the next conversation that needs you",
-        'B',
-    ),
-    done(Waiting(Way::Back), "the one before it that needs you", 'B'),
-    done(Archive { listed: false }, "put this conversation away", 'C'),
-    done(
-        Archive { listed: true },
-        "put the one picked in the list away",
-        'C',
-    ),
-    done(
-        Delete { listed: false },
-        "delete this conversation and its files",
-        'C',
-    ),
-    done(
-        Delete { listed: true },
-        "delete the one picked in the list",
-        'C',
-    ),
-    // Where the keys go.
-    done(
-        Palette,
-        "the page's own command list, from the same table",
-        'C',
-    ),
-    done(Help, "the page's own help: one effective action list", 'C'),
-    done(
-        Focus(F::Composer),
-        "focus moves between the draft and the transcript natively",
-        'A',
-    ),
-    done(
-        Focus(F::History),
-        "focus moves between the draft and the transcript natively",
-        'A',
-    ),
-    done(Quit, "closing the tab; the daemon goes on without it", 'A'),
-    // The history.
-    done(
-        Copy,
-        "select and copy with the browser's own selection",
-        'B',
-    ),
-    done(
-        Read,
-        "the block is opened whole in the page; there is no editor",
-        'C',
-    ),
-    done(
-        Search,
-        "the transcript is searched by the page's own find, and by its search",
-        'B',
-    ),
-    done(
-        Again(Way::On),
-        "the next block holding what was searched for",
-        'B',
-    ),
-    done(Again(Way::Back), "the block before it", 'B'),
-    done(
-        Step(outline::Step::Up),
-        "the browser's scrolling and focus replace a block cursor",
-        'A',
-    ),
-    done(
-        Step(outline::Step::Down),
-        "the browser's scrolling and focus replace a block cursor",
-        'A',
-    ),
-    done(
-        Step(outline::Step::First),
-        "the top of the transcript: scrolling there reads older records",
-        'A',
-    ),
-    done(
-        Step(outline::Step::Last),
-        "the end of the transcript, which is where following rests",
-        'A',
-    ),
-    done(Scroll(S::Line(Way::On)), "native scrolling: one line", 'A'),
-    done(
-        Scroll(S::Line(Way::Back)),
-        "native scrolling: one line back",
-        'A',
-    ),
-    done(
-        Scroll(S::Half(Way::On)),
-        "native scrolling: half a screen",
-        'A',
-    ),
-    done(
-        Scroll(S::Half(Way::Back)),
-        "native scrolling: half a screen back",
-        'A',
-    ),
-    done(
-        Scroll(S::Page(Way::On)),
-        "native scrolling: a screen, which also asks for older records",
-        'A',
-    ),
-    done(
-        Scroll(S::Page(Way::Back)),
-        "native scrolling: a screen back, which reads older records",
-        'A',
-    ),
-    done(Prompt(Way::On), "the next prompt of the conversation", 'B'),
-    done(Prompt(Way::Back), "the prompt before it", 'B'),
-    done(Open, "unfold the block in the conversation", 'B'),
-    done(Close, "fold it again, or step out of its group", 'B'),
-    done(Toggle, "fold or unfold whatever is on the block", 'B'),
-    done(
-        Zoom(Zooming::Next),
-        "the next of the shared levels, around",
-        'B',
-    ),
-    done(
-        Zoom(Zooming::Step(Way::Back)),
-        "one level towards the story",
-        'B',
-    ),
-    done(
-        Zoom(Zooming::Step(Way::On)),
-        "one level towards everything",
-        'B',
-    ),
-    done(Zoom(Zooming::To(Level::Story)), "the story level", 'B'),
-    done(Zoom(Zooming::To(Level::All)), "the everything level", 'B'),
-    // Choosing from a list.
-    done(Move(Way::On), "native focus moves down a list", 'B'),
-    done(Move(Way::Back), "native focus moves up a list", 'B'),
-    done(
-        Tree(Way::Back),
-        "use the list's disclosure control to close a branch",
-        'B',
-    ),
-    done(
-        Tree(Way::On),
-        "use the list's disclosure control to open a branch",
-        'B',
-    ),
-    done(Choose, "enter on the item in focus", 'B'),
-    done(Complete, "the item in focus, completed", 'B'),
-    done(Back, "escape closes what is open on top", 'B'),
-    // A question.
-    done(
-        Allow,
-        "allow once, in the conversation, with the call, reason and loads shown",
-        'A',
-    ),
-    done(Deny, "deny it, in the conversation", 'A'),
-    done(
-        Explain,
-        "the question's reason and every input it would be given",
-        'A',
-    ),
-    done(
-        Later,
-        "leave the question standing and come back to it",
-        'A',
-    ),
-    done(
-        Review,
-        "the approval card: the tool, its arguments, the reason and every input",
-        'A',
-    ),
-];
+/// How the web client satisfies one terminal command.
+pub(crate) enum Parity {
+    /// Browser-native UI behavior (scrolling, focus, selection, clipboard,
+    /// editing, dialog/disclosure, or closing the tab).
+    Native(&'static str),
+    /// Coordinator/protocol action constructed and verified against
+    /// [`crate::coordinator::Coordinator::apply`].
+    Action(fn() -> WebAction),
+}
+
+/// Exhaustive compile-checked mapping from every [`lh_view::command::Action`]
+/// to its web implementation.
+pub(crate) fn parity(action: Action) -> Parity {
+    match action {
+        // The conversation.
+        Action::Send => Parity::Action(|| WebAction::Send {
+            session: "s".into(),
+            text: "hi".into(),
+        }),
+        Action::Newline => Parity::Native("browser editing: line break in the composer"),
+        Action::Clear => Parity::Native("browser editing: select draft and delete"),
+        Action::Edit => Parity::Native("native textarea editing; no external editor"),
+        Action::Stop => Parity::Action(|| WebAction::Stop {
+            session: "s".into(),
+            token: "t".into(),
+        }),
+        Action::Continue => Parity::Action(|| WebAction::Continue {
+            session: "s".into(),
+            token: "t".into(),
+        }),
+        Action::Warm => Parity::Action(|| WebAction::Warm {
+            session: "s".into(),
+        }),
+        Action::Withdraw => Parity::Action(|| WebAction::Withdraw {
+            session: "s".into(),
+            inputs: Vec::new(),
+        }),
+        Action::Compact => Parity::Action(|| WebAction::Compact {
+            session: "s".into(),
+            focus: None,
+        }),
+        Action::Rewind => Parity::Action(|| WebAction::Rewind {
+            session: "s".into(),
+            to: "0".into(),
+        }),
+        Action::Name => Parity::Action(|| WebAction::Set {
+            session: "s".into(),
+            name: Some("renamed".into()),
+            effort: None,
+            profile: None,
+            shell: None,
+            switch: None,
+        }),
+        Action::Effort => Parity::Action(|| WebAction::Set {
+            session: "s".into(),
+            name: None,
+            effort: Some(Effort::Medium),
+            profile: None,
+            shell: None,
+            switch: None,
+        }),
+        Action::Profile => Parity::Action(|| WebAction::Set {
+            session: "s".into(),
+            name: None,
+            effort: None,
+            profile: Some("default".into()),
+            shell: None,
+            switch: None,
+        }),
+        Action::Shell => Parity::Action(|| WebAction::Set {
+            session: "s".into(),
+            name: None,
+            effort: None,
+            profile: None,
+            shell: Some(Launch {
+                name: "sh".into(),
+                words: Vec::new(),
+            }),
+            switch: None,
+        }),
+        Action::Switch("mcp") => Parity::Action(|| WebAction::Set {
+            session: "s".into(),
+            name: None,
+            effort: None,
+            profile: None,
+            shell: None,
+            switch: Some(Switch {
+                tool: "mcp".into(),
+                name: "server".into(),
+                on: false,
+            }),
+        }),
+        Action::Switch("agent") => Parity::Action(|| WebAction::Set {
+            session: "s".into(),
+            name: None,
+            effort: None,
+            profile: None,
+            shell: None,
+            switch: Some(Switch {
+                tool: "agent".into(),
+                name: "helper".into(),
+                on: false,
+            }),
+        }),
+        Action::Switch(_) => Parity::Action(|| WebAction::Set {
+            session: "s".into(),
+            name: None,
+            effort: None,
+            profile: None,
+            shell: None,
+            switch: Some(Switch {
+                tool: "mcp".into(),
+                name: "other".into(),
+                on: true,
+            }),
+        }),
+        Action::Load => Parity::Action(|| WebAction::Loadable { profile: None }),
+        Action::Recall => Parity::Action(|| WebAction::Recall),
+
+        // The sessions.
+        Action::Sessions => Parity::Action(|| WebAction::Select { session: None }),
+        Action::New => Parity::Action(|| WebAction::Create {
+            profile: String::new(),
+            directory: String::new(),
+        }),
+        Action::Fork => Parity::Action(|| WebAction::Fork {
+            session: "s".into(),
+        }),
+        Action::Before => Parity::Action(|| WebAction::Before),
+        Action::Waiting(Way::On) => Parity::Action(|| WebAction::NextWaiting { back: false }),
+        Action::Waiting(Way::Back) => Parity::Action(|| WebAction::NextWaiting { back: true }),
+        Action::Archive {
+            listed: false | true,
+        } => Parity::Action(|| WebAction::Archive {
+            session: "s".into(),
+        }),
+        Action::Delete {
+            listed: false | true,
+        } => Parity::Action(|| WebAction::Delete {
+            session: "s".into(),
+        }),
+
+        // Where the keys go.
+        Action::Palette => Parity::Native("on-demand <dialog> command palette"),
+        Action::Help => Parity::Native("on-demand <dialog> command palette lists commands"),
+        Action::Focus(Focus::Composer | Focus::History | Focus::Menu | Focus::Question) => {
+            Parity::Native("native browser focus between draft, transcript, and dialogs")
+        }
+        Action::Quit => Parity::Native("closing the browser tab; daemon continues"),
+
+        // The history.
+        Action::Copy => Parity::Native("native browser text selection and clipboard"),
+        Action::Read => Parity::Native("native expandable block detail in the page"),
+        Action::Search => Parity::Native("native browser find in transcript"),
+        Action::Again(Way::On | Way::Back) => Parity::Native("native browser find next/previous"),
+        Action::Step(
+            outline::Step::Up
+            | outline::Step::Down
+            | outline::Step::First
+            | outline::Step::Last
+            | outline::Step::Out,
+        ) => Parity::Native("native browser scrolling and focus replace a block cursor"),
+        Action::Scroll(
+            Scroll::Line(Way::On | Way::Back)
+            | Scroll::Half(Way::On | Way::Back)
+            | Scroll::Page(Way::On | Way::Back),
+        ) => Parity::Native("native browser scrolling and auto-loading earlier records"),
+        Action::Prompt(Way::On | Way::Back) => {
+            Parity::Native("native transcript scrolling between prompts")
+        }
+        Action::Open | Action::Close | Action::Toggle => {
+            Parity::Native("native <details> disclosure controls on transcript blocks")
+        }
+        Action::Zoom(Zooming::Next) => Parity::Action(|| WebAction::Zoom {
+            mode: ZoomMode::Next,
+        }),
+        Action::Zoom(Zooming::Step(Way::Back)) => Parity::Action(|| WebAction::Zoom {
+            mode: ZoomMode::Less,
+        }),
+        Action::Zoom(Zooming::Step(Way::On)) => Parity::Action(|| WebAction::Zoom {
+            mode: ZoomMode::More,
+        }),
+        Action::Zoom(Zooming::To(Level::Story)) => Parity::Action(|| WebAction::Zoom {
+            mode: ZoomMode::Story,
+        }),
+        Action::Zoom(Zooming::To(Level::Steps)) => Parity::Action(|| WebAction::Zoom {
+            mode: ZoomMode::Steps,
+        }),
+        Action::Zoom(Zooming::To(Level::All)) => Parity::Action(|| WebAction::Zoom {
+            mode: ZoomMode::All,
+        }),
+
+        // Choosing from a list.
+        Action::Move(Way::On | Way::Back) => Parity::Native("native focus moves through list"),
+        Action::Tree(Way::On | Way::Back) => Parity::Native("native disclosure controls"),
+        Action::Choose | Action::Complete => Parity::Native("native Enter/Tab on focused item"),
+        Action::Back => Parity::Native("native Escape closes open dialog"),
+
+        // A question.
+        Action::Allow => Parity::Action(|| WebAction::Answer {
+            session: "s".into(),
+            token: "t".into(),
+            allow: true,
+            note: None,
+        }),
+        Action::Deny => Parity::Action(|| WebAction::Answer {
+            session: "s".into(),
+            token: "t".into(),
+            allow: false,
+            note: None,
+        }),
+        Action::Explain => Parity::Action(|| WebAction::Answer {
+            session: "s".into(),
+            token: "t".into(),
+            allow: false,
+            note: Some("try another way".into()),
+        }),
+        Action::Later => Parity::Native("approval card remains visible until answered"),
+        Action::Review => Parity::Native("approval card shows tool, arguments, reason, and loads"),
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::coordinator::Coordinator;
     use lh_view::command::COMMANDS;
+    use serde_json::Value;
 
     /// Each value of `Action` the commands hold, once each.
     fn actions() -> Vec<Action> {
@@ -303,29 +256,57 @@ mod tests {
     }
 
     #[test]
-    fn every_command_is_listed_once_and_nothing_else_is() {
+    fn every_command_is_covered_and_actions_round_trip_through_coordinator() {
         let actions = actions();
-
-        for action in &actions {
-            let listed = WEB_PARITY.iter().filter(|entry| entry.action == *action);
-            let count = listed.count();
-
-            assert_eq!(count, 1, "{action:?} is listed {count} times");
-        }
-        for entry in WEB_PARITY {
-            assert!(
-                actions.contains(&entry.action),
-                "{:?} is no command of the terminal's",
-                entry.action
-            );
-            assert!(
-                matches!(entry.milestone, 'A' | 'B' | 'C'),
-                "{:?} is of no milestone",
-                entry.action
-            );
-            assert!(!entry.mapping.is_empty(), "{:?} says nothing", entry.action);
-        }
-        assert_eq!(WEB_PARITY.len(), actions.len());
         assert_eq!(actions.len(), 70, "the terminal's commands changed");
+
+        let mut action_count = 0usize;
+        let mut native_count = 0usize;
+
+        for command in actions {
+            match parity(command) {
+                Parity::Native(description) => {
+                    assert!(
+                        !description.is_empty(),
+                        "{command:?} has empty native description"
+                    );
+                    native_count += 1;
+                }
+                Parity::Action(make) => {
+                    action_count += 1;
+                    let web_action = make();
+
+                    // 1. Direct Coordinator::apply round-trip without panicking.
+                    let mut coord = Coordinator::new();
+                    let raw = coord.apply(web_action.clone());
+                    let parsed: Value = serde_json::from_slice(&raw)
+                        .expect("Coordinator::apply must return valid JSON");
+                    assert!(
+                        parsed.get("state").is_some(),
+                        "{command:?} answer missing state"
+                    );
+
+                    // 2. Wire `!{...}` Coordinator::take round-trip (must not reject).
+                    let mut framed = b"!".to_vec();
+                    framed.extend_from_slice(
+                        &serde_json::to_vec(&web_action).expect("web action serializes"),
+                    );
+                    let mut coord2 = Coordinator::new();
+                    let taken = coord2
+                        .take(&framed)
+                        .unwrap_or_else(|| panic!("{command:?} rejected by Coordinator::take"));
+                    let parsed2: Value = serde_json::from_slice(&taken)
+                        .expect("Coordinator::take must return valid JSON");
+                    assert!(parsed2.get("state").is_some());
+                }
+            }
+        }
+
+        assert!(
+            action_count >= 25,
+            "expected substantial coordinator action coverage"
+        );
+        assert!(native_count > 0);
+        assert_eq!(action_count + native_count, 70);
     }
 }

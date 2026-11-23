@@ -80,6 +80,19 @@ const el = {
   create: byId('create-submit'),
   back: byId('back'),
   name: byId('conversation-heading'),
+  sessionMeta: byId('session-meta'),
+  paletteOpen: byId('palette-open'),
+  palette: byId('palette'),
+  paletteNotify: byId('palette-notify'),
+  paletteClose: byId('palette-close'),
+  paletteQuery: byId('palette-query'),
+  paletteList: byId('palette-list'),
+  paletteForm: byId('palette-form'),
+  palettePrompt: byId('palette-prompt'),
+  paletteInput: byId('palette-input'),
+  paletteChoices: byId('palette-choices'),
+  paletteBack: byId('palette-back'),
+  paletteConfirm: byId('palette-confirm'),
   stop: byId('stop'),
   continue: byId('continue'),
   empty: byId('empty'),
@@ -285,11 +298,26 @@ function give(input, sent = null) {
 }
 
 function apply(answer, sent = null) {
-  const before = state?.selected ?? null;
-  const wasCreating = state?.creating === true;
-  const wasOnline = online(state);
+  const prev = state;
+  const before = prev?.selected ?? null;
+  const wasCreating = prev?.creating === true;
+  const wasOnline = online(prev);
+  const next = answer.state;
 
-  state = answer.state;
+  if (prev) {
+    if (next.sessions === undefined) next.sessions = prev.sessions;
+    if (next.known === undefined) next.known = prev.known;
+    if (next.blocks === undefined) next.blocks = prev.blocks;
+    if (next.profiles === undefined) next.profiles = prev.profiles;
+    if (next.loadable === undefined) next.loadable = prev.loadable;
+    if (next.recall === undefined) next.recall = prev.recall;
+    if (next.commands === undefined) next.commands = prev.commands;
+  }
+
+  state = next;
+
+  if (typeof answer.notify === 'string' && answer.notify !== '') maybeNotify(answer.notify);
+  if (el.palette.open && (paletteMode === 'load' || paletteMode === 'recall')) renderPalette();
 
   if (answer.submitted === true && sent !== null) settleSubmitted(sent);
   if (answer.refused) settleRefused(sent, answer.refused);
@@ -891,6 +919,7 @@ function drawConversation(s) {
   const name = session?.name ?? (s?.selected ? 'New session' : 'Conversation');
 
   el.name.textContent = name;
+  drawMeta(s);
   const waiting = (s?.sessions ?? []).filter((entry) => WAITING_ATTENTION.has(entry.attention)).length;
   const baseTitle = s?.selected ? `${name} · lh` : 'lh';
 
@@ -1503,6 +1532,7 @@ function syncSight(force) {
   if (session !== null) action.session = session;
   if (seq !== null) action.seq = seq;
   action.now_ms = now;
+  action.wall_ms = Date.now();
   dispatch(action);
 }
 
@@ -2123,6 +2153,406 @@ window.addEventListener('hashchange', () => {
   if (Array.isArray(state?.known) && state.known.includes(target)) choose(target);
 });
 
+// --- session metadata strip, notifications, and on-demand command palette
+
+const EFFORT_CHOICES = ['default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+
+let paletteMode = 'commands';
+let palettePending = null;
+let paletteSelected = 0;
+
+function formatTokens(n) {
+  if (typeof n !== 'number' || !Number.isFinite(n)) return '';
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1_000) return `${Math.round(n / 1_000)}k`;
+  return String(n);
+}
+
+function drawMeta(s) {
+  const meta = s?.meta ?? null;
+
+  if (!s?.selected || !meta) {
+    el.sessionMeta.hidden = true;
+    el.sessionMeta.textContent = '';
+    return;
+  }
+
+  const parts = [];
+
+  if (meta.profile) parts.push(meta.profile);
+  if (meta.model) parts.push(meta.model);
+  if (meta.effort) parts.push(meta.effort);
+  if (meta.cost) parts.push(meta.cost);
+  if (typeof meta.context_used === 'number') {
+    const used = formatTokens(meta.context_used);
+    const total = typeof meta.context_tokens === 'number' ? `/${formatTokens(meta.context_tokens)}` : '';
+    parts.push(`${used}${total}`);
+  }
+  if (meta.cache_warmth) parts.push(meta.cache_warmth);
+  if (s.zoom && s.zoom !== 'steps') parts.push(s.zoom);
+  if (meta.pending_settings) parts.push('settings pending');
+
+  const line = parts.join(' · ');
+  el.sessionMeta.textContent = line;
+  el.sessionMeta.hidden = line === '';
+}
+
+function maybeNotify(text) {
+  if (!document.hidden) return;
+  if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
+  try {
+    new Notification('lh', { body: text });
+  } catch {
+    // Ignore notification delivery errors in restricted contexts.
+  }
+}
+
+function syncNotifyButton() {
+  const canAsk = typeof Notification !== 'undefined' && Notification.permission === 'default';
+  el.paletteNotify.hidden = !canAsk;
+}
+
+function openPalette() {
+  if (!bridge || fatal !== '') return;
+  paletteMode = 'commands';
+  palettePending = null;
+  paletteSelected = 0;
+  el.paletteQuery.value = '';
+  syncNotifyButton();
+  renderPalette();
+  if (!el.palette.open) el.palette.showModal();
+  el.paletteQuery.focus();
+}
+
+function closePalette() {
+  palettePending = null;
+  paletteMode = 'commands';
+  if (el.palette.open) el.palette.close();
+}
+
+function paletteItems() {
+  const query = el.paletteQuery.value.trim().toLowerCase();
+
+  if (paletteMode === 'load') {
+    const files = Array.isArray(state?.loadable) ? state.loadable : [];
+    return files
+      .filter((file) => !query || file.name.toLowerCase().includes(query) || file.about.toLowerCase().includes(query))
+      .map((file) => ({ name: `@${file.name}`, about: file.about || 'Attach file to prompt', kind: 'load', value: file.name }));
+  }
+
+  if (paletteMode === 'recall') {
+    const prompts = Array.isArray(state?.recall) ? state.recall : [];
+    return prompts
+      .filter((text) => !query || text.toLowerCase().includes(query))
+      .map((text) => ({ name: text.slice(0, 80), about: 'Insert into draft', kind: 'recall', value: text }));
+  }
+
+  const commands = Array.isArray(state?.commands) ? state.commands : [];
+  return commands
+    .filter((cmd) => !query || cmd.name.toLowerCase().includes(query) || cmd.about.toLowerCase().includes(query))
+    .map((cmd) => ({ name: cmd.name, about: cmd.about, argument: cmd.argument, kind: 'command' }));
+}
+
+function renderPalette() {
+  if (palettePending !== null) {
+    el.paletteQuery.hidden = true;
+    el.paletteList.hidden = true;
+    el.paletteForm.hidden = false;
+    el.palettePrompt.textContent = palettePending.prompt;
+    el.paletteInput.hidden = !palettePending.text;
+    el.paletteInput.placeholder = palettePending.placeholder ?? '';
+    el.paletteChoices.hidden = !palettePending.choices;
+    el.paletteConfirm.textContent = palettePending.confirmLabel ?? 'Run';
+    el.paletteConfirm.hidden = Boolean(palettePending.choices);
+
+    el.paletteChoices.replaceChildren();
+    if (palettePending.choices) {
+      for (const choice of palettePending.choices) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.textContent = choice;
+        button.addEventListener('click', () => {
+          const run = palettePending.run;
+          closePalette();
+          run(choice);
+        });
+        el.paletteChoices.append(button);
+      }
+    }
+    if (palettePending.text) el.paletteInput.focus();
+    else if (palettePending.choices) el.paletteChoices.querySelector('button')?.focus();
+    else el.paletteConfirm.focus();
+    return;
+  }
+
+  el.paletteForm.hidden = true;
+  el.paletteQuery.hidden = false;
+  el.paletteList.hidden = false;
+  el.paletteList.replaceChildren();
+
+  const items = paletteItems();
+  if (paletteSelected >= items.length) paletteSelected = Math.max(0, items.length - 1);
+
+  items.forEach((item, index) => {
+    const li = document.createElement('li');
+    const button = document.createElement('button');
+    const nameSpan = document.createElement('span');
+    const aboutSpan = document.createElement('span');
+
+    button.type = 'button';
+    button.className = 'palette-item';
+    button.setAttribute('role', 'option');
+    button.setAttribute('aria-selected', index === paletteSelected ? 'true' : 'false');
+    nameSpan.className = 'palette-item-name';
+    nameSpan.textContent = item.name;
+    aboutSpan.className = 'palette-item-about';
+    aboutSpan.textContent = item.about;
+    button.append(nameSpan, aboutSpan);
+    button.addEventListener('click', () => activatePaletteItem(item));
+    li.append(button);
+    el.paletteList.append(li);
+  });
+}
+
+function insertIntoDraft(text) {
+  if (!state?.selected) return;
+  const start = el.draft.selectionStart ?? el.draft.value.length;
+  const end = el.draft.selectionEnd ?? el.draft.value.length;
+  el.draft.value = el.draft.value.slice(0, start) + text + el.draft.value.slice(end);
+  const pos = start + text.length;
+  el.draft.setSelectionRange(pos, pos);
+  updateDraft();
+  el.draft.focus();
+}
+
+function activatePaletteItem(item) {
+  if (item.kind === 'load') {
+    closePalette();
+    insertIntoDraft(`@${item.value} `);
+    return;
+  }
+  if (item.kind === 'recall') {
+    closePalette();
+    insertIntoDraft(item.value);
+    return;
+  }
+
+  const session = state?.selected ?? null;
+
+  switch (item.name) {
+    case 'stop':
+      closePalette();
+      stopRun();
+      return;
+    case 'continue':
+      closePalette();
+      continueTurn();
+      return;
+    case 'warm':
+      closePalette();
+      if (session) dispatch({ type: 'warm', session });
+      return;
+    case 'withdraw':
+      closePalette();
+      if (session) dispatch({ type: 'withdraw', session });
+      return;
+    case 'fork':
+      closePalette();
+      if (session) dispatch({ type: 'fork', session });
+      return;
+    case 'before':
+      closePalette();
+      dispatch({ type: 'before' });
+      return;
+    case 'archive':
+      closePalette();
+      if (session) dispatch({ type: 'archive', session });
+      return;
+    case 'zoom':
+      closePalette();
+      dispatch({ type: 'zoom', mode: 'next' });
+      return;
+    case 'sessions':
+      closePalette();
+      dispatch({ type: 'select', session: null });
+      return;
+    case 'new':
+      closePalette();
+      el.createPanel.open = true;
+      readOpenProfiles();
+      el.profile.focus();
+      return;
+    case 'load':
+      paletteMode = 'load';
+      paletteSelected = 0;
+      el.paletteQuery.value = '';
+      dispatch({ type: 'loadable' });
+      renderPalette();
+      el.paletteQuery.focus();
+      return;
+    case 'recall':
+      paletteMode = 'recall';
+      paletteSelected = 0;
+      el.paletteQuery.value = '';
+      dispatch({ type: 'recall' });
+      renderPalette();
+      el.paletteQuery.focus();
+      return;
+    case 'review approval':
+      closePalette();
+      if (!el.approval.hidden) el.approval.focus();
+      return;
+    case 'search':
+      closePalette();
+      el.transcript.focus();
+      return;
+    case 'help':
+      el.paletteQuery.value = '';
+      renderPalette();
+      return;
+    case 'name':
+      if (!session) return closePalette();
+      el.paletteInput.value = '';
+      palettePending = {
+        prompt: 'Rename this session (leave empty to clear):',
+        text: true,
+        placeholder: 'Session name',
+        confirmLabel: 'Save',
+        run: (value) => dispatch({ type: 'set', session, name: value }),
+      };
+      renderPalette();
+      return;
+    case 'compact':
+      if (!session) return closePalette();
+      el.paletteInput.value = '';
+      palettePending = {
+        prompt: 'Compact context (optional focus):',
+        text: true,
+        placeholder: 'Focus (optional)',
+        confirmLabel: 'Compact',
+        run: (value) => dispatch({ type: 'compact', session, focus: value || null }),
+      };
+      renderPalette();
+      return;
+    case 'effort':
+      if (!session) return closePalette();
+      palettePending = {
+        prompt: 'Choose reasoning effort:',
+        choices: EFFORT_CHOICES,
+        run: (effort) => dispatch({ type: 'set', session, effort }),
+      };
+      renderPalette();
+      return;
+    case 'profile':
+      if (!session) return closePalette();
+      if (Array.isArray(state?.profiles) && state.profiles.length > 0) {
+        palettePending = {
+          prompt: 'Switch session profile:',
+          choices: state.profiles,
+          run: (profile) => dispatch({ type: 'set', session, profile }),
+        };
+      } else {
+        el.paletteInput.value = '';
+        palettePending = {
+          prompt: 'Switch session profile:',
+          text: true,
+          placeholder: 'Profile name',
+          confirmLabel: 'Switch',
+          run: (profile) => dispatch({ type: 'set', session, profile }),
+        };
+      }
+      renderPalette();
+      return;
+    case 'rewind':
+      if (!session) return closePalette();
+      el.paletteInput.value = '';
+      palettePending = {
+        prompt: 'Rewind context to record number (confirming discards later turns from context):',
+        text: true,
+        placeholder: 'Record sequence number',
+        confirmLabel: 'Confirm rewind',
+        run: (to) => {
+          if (to.trim() !== '') dispatch({ type: 'rewind', session, to: to.trim() });
+        },
+      };
+      renderPalette();
+      return;
+    case 'delete':
+      if (!session) return closePalette();
+      palettePending = {
+        prompt: `Delete session ${session} and all of its files? This cannot be undone.`,
+        text: false,
+        confirmLabel: 'Delete session',
+        run: () => dispatch({ type: 'delete', session }),
+      };
+      renderPalette();
+      return;
+    default:
+      closePalette();
+  }
+}
+
+el.paletteOpen.addEventListener('click', () => openPalette());
+el.paletteClose.addEventListener('click', () => closePalette());
+el.paletteNotify.addEventListener('click', async () => {
+  if (typeof Notification === 'undefined') return;
+  try {
+    await Notification.requestPermission();
+  } finally {
+    syncNotifyButton();
+  }
+});
+
+el.paletteQuery.addEventListener('input', () => {
+  paletteSelected = 0;
+  renderPalette();
+});
+
+el.paletteQuery.addEventListener('keydown', (event) => {
+  const items = paletteItems();
+  if (event.key === 'ArrowDown') {
+    event.preventDefault();
+    if (items.length > 0) {
+      paletteSelected = (paletteSelected + 1) % items.length;
+      renderPalette();
+    }
+  } else if (event.key === 'ArrowUp') {
+    event.preventDefault();
+    if (items.length > 0) {
+      paletteSelected = (paletteSelected + items.length - 1) % items.length;
+      renderPalette();
+    }
+  } else if (event.key === 'Enter') {
+    event.preventDefault();
+    const chosen = items[paletteSelected];
+    if (chosen) activatePaletteItem(chosen);
+  }
+});
+
+el.paletteBack.addEventListener('click', () => {
+  palettePending = null;
+  paletteMode = 'commands';
+  renderPalette();
+  el.paletteQuery.focus();
+});
+
+el.paletteForm.addEventListener('submit', (event) => {
+  event.preventDefault();
+  if (!palettePending) return;
+  const run = palettePending.run;
+  const value = el.paletteInput.value;
+  closePalette();
+  run(value);
+});
+
+document.addEventListener('keydown', (event) => {
+  if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+    event.preventDefault();
+    if (el.palette.open) closePalette();
+    else openPalette();
+  }
+});
+
 // --- the start: the module, then the stream
 
 async function boot() {
@@ -2163,6 +2593,7 @@ async function boot() {
           type: 'connect',
           client: clientId,
           utc_offset_seconds: -new Date().getTimezoneOffset() * 60 || 0,
+          wall_ms: Date.now(),
         });
       },
       onLine: (bytes) => feedLine(bytes),
