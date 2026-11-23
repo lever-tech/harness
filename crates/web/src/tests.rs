@@ -646,11 +646,17 @@ fn an_approval_is_answered_once_and_a_control_from_before_is_no_consent() {
         Value::Null,
         "no call is asked about yet"
     );
-    assert_eq!(answer["state"]["approval_waiting"], true);
+    assert_eq!(
+        answer["state"]["phase"],
+        json!({"label": "Approval details unavailable", "active": false})
+    );
 
     let answer = page.down(&asked("unavailable"));
     assert!(answer["state"]["question"].is_null());
-    assert_eq!(answer["state"]["approval_waiting"], true);
+    assert_eq!(
+        answer["state"]["phase"],
+        json!({"label": "Approval details unavailable", "active": false})
+    );
 
     let answer = page.down(&asked("c1"));
     let question = &answer["state"]["question"];
@@ -685,7 +691,7 @@ fn an_approval_is_answered_once_and_a_control_from_before_is_no_consent() {
     assert_eq!(answered[0]["call"], "c1");
     assert_eq!(answered[0]["approval"], "allow_once");
     assert_eq!(answer["state"]["question"], Value::Null, "answered once");
-    assert_eq!(answer["state"]["approval_waiting"], false);
+    assert_eq!(answer["state"]["phase"], Value::Null);
 
     // Another connection asks again, and the control from before is stale.
     page.act(json!({"type": "lost"}));
@@ -1882,4 +1888,193 @@ fn calling_preview_uses_shared_statement_without_web_override() {
         .find(|b| b["id"] == "calling")
         .expect("calling block");
     assert_eq!(calling["head"], "call");
+}
+
+#[test]
+fn lost_and_reconnect_with_multiple_hot_mirrors_and_background_pending() {
+    let mut page = Page::new();
+    reach_selected_among(&mut page, &["other"]);
+
+    // Send a prompt on SESSION, then switch to "other" while it is still pending.
+    page.act(json!({"type": "send", "session": SESSION, "text": "in flight"}));
+    page.act(json!({"type": "select", "session": "other"}));
+    page.down(&head_of("other", 0));
+
+    // Connection drops: both hot mirrors lose live state and pending becomes uncertain.
+    let lost = page.act(json!({"type": "lost"}));
+    assert_eq!(lost["state"]["pending"]["session"], SESSION);
+    assert_eq!(lost["state"]["pending"]["uncertain"], json!(true));
+
+    // Reconnect: "other" re-subscribes automatically; SESSION waits until selected.
+    page.act(json!({"type": "connect", "client": CLIENT}));
+    page.down(&hello());
+    let online = page.down(&briefs(vec![brief(SESSION), brief("other")]));
+    assert_eq!(sent(&online, "subscribe").len(), 1);
+    assert_eq!(sent(&online, "subscribe")[0]["session"], "other");
+    page.down(&head_of("other", 0));
+
+    // Switch back to SESSION: it subscribes with `after`, catches up, and replays.
+    let back = page.act(json!({"type": "select", "session": SESSION}));
+    let subs = sent(&back, "subscribe");
+    assert_eq!(subs.len(), 1);
+    assert_eq!(subs[0]["session"], SESSION);
+    assert_eq!(subs[0]["after"], json!(1));
+
+    let replayed = page.down(&head_of(SESSION, 1));
+    let prompts = sent(&replayed, "prompt");
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(prompts[0]["session"], SESSION);
+    assert_eq!(prompts[0]["text"], "in flight");
+}
+
+#[test]
+fn gone_and_deleted_on_background_hot_mirror_leaves_and_strands_pending() {
+    let mut page = Page::new();
+    reach_selected_among(&mut page, &["other", "third"]);
+
+    // Populate "other" and send a prompt on SESSION, then switch to "other".
+    page.act(json!({"type": "send", "session": SESSION, "text": "stranded bg"}));
+    page.act(json!({"type": "select", "session": "other"}));
+    page.down(&head_of("other", 0));
+
+    // SESSION departs via Gone while "other" is selected.
+    let gone = page.down(&Down::Gone {
+        sessions: vec![SESSION.into()],
+    });
+    assert_eq!(gone["state"]["selected"], "other", "selected stays intact");
+    assert_eq!(sent(&gone, "leave")[0]["session"], SESSION);
+    assert_eq!(gone["state"]["pending"], Value::Null);
+    assert_eq!(gone["state"]["recovered"]["session"], SESSION);
+    assert_eq!(gone["state"]["recovered"]["text"], "stranded bg");
+
+    // Populate "third", switch back to "other", and delete "third" in the background.
+    page.act(json!({"type": "select", "session": "third"}));
+    page.down(&head_of("third", 0));
+    page.act(json!({"type": "select", "session": "other"}));
+
+    let deleted = page.down(&Down::Deleted {
+        sessions: vec!["third".into()],
+    });
+    assert_eq!(deleted["state"]["selected"], "other");
+    assert_eq!(sent(&deleted, "leave")[0]["session"], "third");
+}
+
+#[test]
+fn withdrawn_on_background_hot_mirror_and_on_gap() {
+    let mut page = Page::new();
+    reach_selected_among(&mut page, &["other"]);
+
+    // Queue a prompt on SESSION, then switch to "other".
+    page.down(&Down::Event {
+        session: SESSION.into(),
+        event: Event::Record {
+            seq: 1,
+            record: Arc::new(input(CLIENT, 1, "bg prompt")),
+        },
+    });
+    page.act(json!({"type": "select", "session": "other"}));
+    page.down(&head_of("other", 0));
+
+    // Out-of-order Record::Withdrawn (Gap) must NOT emit withdrawn or notice.
+    let gap = page.down(&Down::Event {
+        session: SESSION.into(),
+        event: Event::Record {
+            seq: 99,
+            record: Arc::new(Record::Withdrawn { inputs: vec![1] }),
+        },
+    });
+    assert_eq!(gap["state"]["withdrawn"], Value::Null);
+    assert_eq!(gap["state"]["notice"], Value::Null);
+
+    // Re-subscribe SESSION cleanly by switching to it and back, then withdraw in-order in background.
+    page.act(json!({"type": "select", "session": SESSION}));
+    page.down(&head_of(SESSION, 1));
+    page.down(&Down::Event {
+        session: SESSION.into(),
+        event: Event::Record {
+            seq: 1,
+            record: Arc::new(input(CLIENT, 2, "bg prompt 2")),
+        },
+    });
+    page.act(json!({"type": "select", "session": "other"}));
+
+    let bg = page.down(&Down::Event {
+        session: SESSION.into(),
+        event: Event::Record {
+            seq: 2,
+            record: Arc::new(Record::Withdrawn { inputs: vec![2] }),
+        },
+    });
+    assert_eq!(
+        bg["state"]["withdrawn"],
+        json!({"session": SESSION, "text": "bg prompt 2"})
+    );
+    assert!(
+        bg["state"]["notice"]
+            .as_str()
+            .is_some_and(|n| n.starts_with(&format!("{SESSION}: "))),
+        "background withdrawal notice must name its session: {:?}",
+        bg["state"]["notice"]
+    );
+}
+
+#[test]
+fn pooled_window_bytes_trims_inactive_pending_mirror_instead_of_evicting() {
+    let mut coordinator = crate::coordinator::Coordinator::with_pool_bytes(1_200);
+    let act = |c: &mut crate::coordinator::Coordinator, value: Value| -> Value {
+        let mut framed = vec![b'!'];
+        framed.extend_from_slice(value.to_string().as_bytes());
+        let out = c.take(&framed).expect("answer");
+        serde_json::from_slice(&out).expect("json")
+    };
+    let down = |c: &mut crate::coordinator::Coordinator, msg: &Down| -> Value {
+        let mut framed = vec![b'+'];
+        framed.extend_from_slice(&serde_json::to_vec(msg).expect("encode"));
+        let out = c.take(&framed).expect("answer");
+        serde_json::from_slice(&out).expect("json")
+    };
+
+    act(
+        &mut coordinator,
+        json!({"type": "connect", "client": CLIENT}),
+    );
+    down(&mut coordinator, &hello());
+    down(&mut coordinator, &briefs(vec![brief("s1"), brief("s2")]));
+
+    // Fill s1 with ~600 bytes AND leave a pending prompt on s1.
+    act(&mut coordinator, json!({"type": "select", "session": "s1"}));
+    down(&mut coordinator, &head_of("s1", 0));
+    down(
+        &mut coordinator,
+        &Down::Event {
+            session: "s1".into(),
+            event: Event::Record {
+                seq: 0,
+                record: Arc::new(said(&"a".repeat(500))),
+            },
+        },
+    );
+    act(
+        &mut coordinator,
+        json!({"type": "send", "session": "s1", "text": "hold me"}),
+    );
+
+    // Switch to s2 and push total bytes past 1200.
+    act(&mut coordinator, json!({"type": "select", "session": "s2"}));
+    down(&mut coordinator, &head_of("s2", 0));
+    let answer = down(
+        &mut coordinator,
+        &Down::Event {
+            session: "s2".into(),
+            event: Event::Record {
+                seq: 0,
+                record: Arc::new(said(&"b".repeat(800))),
+            },
+        },
+    );
+
+    // s1 must NOT be evicted (no Up::Leave), and its pending prompt stays alive.
+    assert_eq!(sent(&answer, "leave").len(), 0);
+    assert_eq!(answer["state"]["pending"]["session"], "s1");
+    assert_eq!(answer["state"]["partial"], json!(false));
 }

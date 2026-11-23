@@ -3,11 +3,11 @@ use lh_daemon::{
     actor::{Broadcast, Mail, Sink},
     connection::{Connection, House, PAGE_RECORDS, SUBSCRIPTIONS},
     journal::Journal,
-    registry::{PARENT, Post, Registry},
+    registry::{Post, Registry},
 };
 use lh_session::{
     machine::Input,
-    protocol::{Down, Event, Launch, Mirror, Up, VERSION, Want},
+    protocol::{Down, Event, Launch, Mirror, PARENT_CLIENT, Up, VERSION, Want},
     record::Record,
 };
 use std::{
@@ -126,7 +126,7 @@ impl Stage {
 #[test]
 fn hello_is_first_and_agrees_on_version_and_client_identity() {
     for client in [
-        PARENT,
+        PARENT_CLIENT,
         "",
         "aa",
         "00000000000000AA",

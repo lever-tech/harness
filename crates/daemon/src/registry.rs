@@ -55,9 +55,6 @@ pub mod scan;
 /// The file beside a log that holds the last `done` record somebody saw.
 pub const SEEN: &str = ".seen";
 
-/// Who a child's prompts are from, in its log: the client no view is.
-pub const PARENT: &str = "0000000000000000";
-
 /// Who tells a parent, in its log, that agents it started ended a turn.
 pub const CHILDREN: &str = "0000000000000001";
 

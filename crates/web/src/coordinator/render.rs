@@ -225,7 +225,6 @@ impl Coordinator {
             stop_token: self.stop_token(),
             continue_token: self.continue_token(),
             question,
-            approval_waiting,
             older: self.older(),
             earlier_ready: self.older() && !reading && !cut && self.earlier_fits(),
             partial: cut || trimmed || !self.earlier_fits() || (capped && !whole),
