@@ -45,7 +45,7 @@ fn listed(list: &Receiver<Down>) -> Vec<Brief> {
 pub(super) fn reply() -> (Reply, Receiver<std::result::Result<String, String>>) {
     let (sender, receiver) = channel();
     let reply: Reply = Box::new(move |text| {
-        let _ = sender.send(text.map(|answer| answer.text));
+        let _ = sender.send(text.map(|answer| answer.text()));
     });
 
     (reply, receiver)
