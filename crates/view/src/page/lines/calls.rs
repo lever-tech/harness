@@ -434,7 +434,13 @@ pub(super) fn review(called: &Called) -> String {
 
                 format!("{head}\n{prompt}")
             }
-            action => {
+            AgentAction::Wait { names, timeout } => {
+                let what = conversation::agent_text(&AgentAction::Wait { names, timeout });
+                let asks = output(args.store.as_deref(), false, timeout);
+
+                what + &asks
+            }
+            action @ AgentAction::Stop { .. } => {
                 let (what, asks) = agent(&AgentArguments {
                     action,
                     store: args.store,

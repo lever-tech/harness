@@ -129,66 +129,56 @@ impl<'a> Live<'a> {
         Some(Fact::new(Weight::Wrong, lines))
     }
 
-    /// The whole of what waits on the person: the call as it was recorded,
-    /// with its arguments as they were written, why it is asked, and every
-    /// input it would be given. A call whose record is not here yet says so
-    /// rather than nothing: what is not read is not what was asked.
-    pub(crate) fn review(mirror: &Mirror, width: usize) -> Vec<Line> {
-        let Some(question) = &mirror.question else {
-            return Vec::new();
-        };
-
-        let asked = mirror.history().waiting(&question.call);
-        let title = match asked {
-            Some(called) => format!("tool · {}", called.call().function.name),
-            None => format!("approval · {}", question.call),
-        };
-        let mut lines = format::text(&title, Style::Ask, width);
-
-        lines.extend(format::text(&question.why, Style::Muted, width));
-
-        match asked {
-            Some(called) => {
-                lines.extend(format::text(&calls::review(called), Style::Text, width));
-            }
-
-            // Nothing recorded yet: the request itself will stand here when
-            // the session writes it, and is not guessed at before.
-            None => lines.extend(format::text(
-                "the request is not in the session's records yet",
-                Style::Muted,
-                width,
-            )),
-        }
-
-        for load in &question.loads {
-            lines.extend(format::text(&given(load), Style::Muted, width));
-        }
-
-        lines
-    }
-
-    /// The whole of what waits on the person as plain text, for reading in an
-    /// external editor.
-    pub(crate) fn review_text(mirror: &Mirror) -> Option<String> {
+    /// The pieces of a waiting request in display order, each with its style.
+    fn review_parts(mirror: &Mirror) -> Option<Vec<(Style, String)>> {
         let question = mirror.question.as_ref()?;
         let asked = mirror.history().waiting(&question.call);
         let title = match asked {
             Some(called) => format!("tool · {}", called.call().function.name),
             None => format!("approval · {}", question.call),
         };
-        let mut parts = vec![title, question.why.clone()];
+        let mut parts = vec![(Style::Ask, title), (Style::Muted, question.why.clone())];
 
         match asked {
-            Some(called) => parts.push(calls::review(called)),
-            None => parts.push("the request is not in the session's records yet".into()),
+            Some(called) => parts.push((Style::Text, calls::review(called))),
+
+            // Nothing recorded yet: the request itself will stand here when
+            // the session writes it, and is not guessed at before.
+            None => parts.push((
+                Style::Muted,
+                "the request is not in the session's records yet".into(),
+            )),
         }
 
         for load in &question.loads {
-            parts.push(given(load));
+            parts.push((Style::Muted, given(load)));
         }
 
-        Some(parts.join("\n"))
+        Some(parts)
+    }
+
+    /// The whole of what waits on the person: the call as it was recorded,
+    /// formatted for reading, why it is asked, and every input it would be
+    /// given. A call whose record is not here yet says so rather than nothing:
+    /// what is not read is not what was asked.
+    pub(crate) fn review(mirror: &Mirror, width: usize) -> Vec<Line> {
+        let Some(parts) = Self::review_parts(mirror) else {
+            return Vec::new();
+        };
+
+        parts
+            .into_iter()
+            .flat_map(|(style, text)| format::text(&text, style, width))
+            .collect()
+    }
+
+    /// The whole of what waits on the person as plain text, for reading in an
+    /// external editor.
+    pub(crate) fn review_text(mirror: &Mirror) -> Option<String> {
+        let parts = Self::review_parts(mirror)?;
+        let lines: Vec<String> = parts.into_iter().map(|(_, text)| text).collect();
+
+        Some(lines.join("\n"))
     }
 
     /// The phase in the composer border. Approval already has its own controls.

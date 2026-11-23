@@ -37,6 +37,7 @@ impl App {
                 Focus::Composer
                     if key == Key::new(Code::Char('/')) && self.view.composer.is_empty() =>
                 {
+                    self.view.fetch = Fetch::None;
                     self.menus.push(self.palette());
                 }
                 // And a file to send along as `@name`, where a word begins.
@@ -64,6 +65,7 @@ impl App {
 
         // What a command needs first, the menu asks for.
         if let Some(stage) = self.argument(command) {
+            self.view.fetch = Fetch::None;
             self.menus.push(stage);
 
             // The owner knows which profiles there are. Until it has said, and
@@ -164,8 +166,14 @@ impl App {
                 self.view.base = focus;
             }
 
-            Action::Palette => self.menus.push(self.palette()),
-            Action::Help => self.menus.push(self.help()),
+            Action::Palette => {
+                self.view.fetch = Fetch::None;
+                self.menus.push(self.palette());
+            }
+            Action::Help => {
+                self.view.fetch = Fetch::None;
+                self.menus.push(self.help());
+            }
 
             Action::Move(way) => {
                 if let Some(stage) = self.menus.last_mut() {
@@ -225,7 +233,7 @@ impl App {
             }
 
             // A request read whole is what scrolling moves, while it is read.
-            Action::Scroll(scroll) if self.review.is_some() => {
+            Action::Scroll(scroll) if self.review.is_some() && self.menus.is_empty() => {
                 let rows = self.review.as_ref().map_or(1, Review::rows);
                 let (lines, way) = match scroll {
                     Scroll::Line(way) => (1, way),
@@ -240,6 +248,11 @@ impl App {
 
                 self.scroll_review(signed);
             }
+
+            // Without an open review, only PageUp/PageDown scroll history
+            // behind a question; line and half-page keys belong to review.
+            Action::Scroll(Scroll::Line(_) | Scroll::Half(_))
+                if self.focus() == Focus::Question || !self.menus.is_empty() => {}
 
             // The draft's own line scroll moves what it shows, leaving the
             // caret where it is; the history's line scroll is below.
@@ -319,7 +332,10 @@ impl App {
             Action::Warm => self.warm(intents),
             Action::Withdraw => self.withdraw(intents),
 
-            Action::Sessions => self.menus.push(self.sessions()),
+            Action::Sessions => {
+                self.view.fetch = Fetch::None;
+                self.menus.push(self.sessions());
+            }
             Action::Fork => self.fork(intents),
             Action::Before => self.before(),
             Action::Archive { listed } => self.archive(listed, intents),
