@@ -6,7 +6,7 @@
 //! unless its end stayed in sight: passing through marks nothing.
 use super::{
     App, Intent,
-    menus::{Choice, Stage, confirm, item},
+    menus::{Choice, Stage, StageKind, confirm, item},
     view::View,
 };
 use crate::{
@@ -96,10 +96,12 @@ impl App {
         match (listed, self.menus.last()) {
             (false, _) => Some(self.view.session.clone()),
 
-            (true, Some(stage)) if stage.sessions => match stage.menu.chosen() {
-                Some(Choice::Session(session)) => Some(session.clone()),
-                _ => None,
-            },
+            (true, Some(stage)) if matches!(stage.kind, StageKind::Sessions) => {
+                match stage.menu.chosen() {
+                    Some(Choice::Session(session)) => Some(session.clone()),
+                    _ => None,
+                }
+            }
 
             // The key is the list's: in another menu it does nothing.
             (true, _) => None,
@@ -214,7 +216,8 @@ impl App {
 
         if sessions.contains(&self.view.session) && !self.orphan {
             self.orphan = true;
-            self.menus.retain(|stage| stage.sessions);
+            self.menus
+                .retain(|stage| matches!(stage.kind, StageKind::Sessions));
 
             let listed = lh_session::roster::list(self.briefs.values(), None);
             let first = listed.first().map(|(_, brief)| brief.id.clone());
@@ -312,17 +315,18 @@ impl App {
     pub(super) fn sessions(&self) -> Stage {
         Stage {
             menu: Menu::new("sessions", self.listing()),
-            text: None,
-            sessions: true,
-            search: None,
-            held: None,
+            kind: StageKind::Sessions,
         }
     }
 
     /// Brings an open list of sessions up to what is known now. The cursor
     /// stays on its session, wherever that has moved.
     pub(super) fn relist(&mut self) {
-        let Some(at) = self.menus.iter().position(|stage| stage.sessions) else {
+        let Some(at) = self
+            .menus
+            .iter()
+            .position(|stage| matches!(stage.kind, StageKind::Sessions))
+        else {
             return;
         };
         let items = self.listing();

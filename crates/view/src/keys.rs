@@ -11,6 +11,20 @@ use lh_core::error::{Error, Fact};
 use lh_front::keys::{Code, Key};
 use std::collections::BTreeMap;
 
+/// Legacy terminals send Ctrl-I, Ctrl-M and Ctrl-H as Tab, Enter and
+/// Backspace, and cannot distinguish Ctrl on Esc, Enter, Tab or Backspace.
+fn legacy_control_alias(key: &Key) -> bool {
+    key.control
+        && matches!(
+            key.code,
+            Code::Char('i' | 'I' | 'm' | 'M' | 'h' | 'H')
+                | Code::Esc
+                | Code::Enter
+                | Code::Tab
+                | Code::Backspace
+        )
+}
+
 /// The keys of a binding written as `ctrl+p`, `g g` or `shift+enter`: keys
 /// apart by spaces, modifiers joined by `+`, a character as itself.
 pub fn parse(binding: &str) -> Option<Vec<Key>> {
@@ -112,7 +126,9 @@ impl Keymap {
 
         for command in COMMANDS {
             for (focus, binding) in command.keys {
-                let keys = parse(binding).ok_or_else(|| Fault::Unreadable((*binding).into()))?;
+                let keys = parse(binding)
+                    .filter(|keys| !keys.iter().any(legacy_control_alias))
+                    .ok_or_else(|| Fault::Unreadable((*binding).into()))?;
 
                 if *focus == Focus::Composer && keys.first().is_some_and(typed) {
                     return Err(Fault::Untypable((*binding).into()));
@@ -140,7 +156,9 @@ impl Keymap {
             let command = (COMMANDS.iter())
                 .find(|command| !command.name.is_empty() && command.name == name.as_str())
                 .ok_or_else(|| Fault::Unknown(name.clone()))?;
-            let keys = parse(binding).ok_or_else(|| Fault::Unreadable(binding.clone()))?;
+            let keys = parse(binding)
+                .filter(|keys| !keys.iter().any(legacy_control_alias))
+                .ok_or_else(|| Fault::Unreadable(binding.clone()))?;
 
             if keys.first().is_some_and(typed) {
                 return Err(Fault::Untypable(binding.clone()).into());
@@ -322,5 +340,67 @@ mod tests {
         };
 
         assert_eq!(error.name(), "UntypableKey");
+    }
+
+    #[test]
+    fn valid_chord_and_modifier_overrides_are_accepted() {
+        assert_eq!(
+            parse("ctrl+x s"),
+            Some(vec![Key::control('x'), Key::new(Code::Char('s'))])
+        );
+
+        let map = Keymap::with_overrides(&overrides(&[
+            ("ctrl+b s", "stop"),
+            ("alt+g g", "rewind"),
+            ("alt+space", "help"),
+            ("alt+S", "sessions"),
+        ]))
+        .unwrap();
+
+        let mut pending = Pending::default();
+        assert!(matches!(
+            map.press(&mut pending, Focus::Composer, Key::control('b')),
+            Press::More
+        ));
+        assert!(matches!(
+            map.press(&mut pending, Focus::Composer, Key::new(Code::Char('s'))),
+            Press::Run { command, .. } if command.action == Action::Stop
+        ));
+        assert!(matches!(
+            map.press(&mut pending, Focus::Composer, alt('g')),
+            Press::More
+        ));
+        assert!(matches!(
+            map.press(&mut pending, Focus::Composer, Key::new(Code::Char('g'))),
+            Press::Run { command, .. } if command.action == Action::Rewind
+        ));
+        assert_eq!(ran(&map, Focus::Composer, alt(' ')), Some(Action::Help));
+        assert_eq!(ran(&map, Focus::Composer, alt('S')), Some(Action::Sessions));
+    }
+
+    #[test]
+    fn untypable_legacy_control_aliases_are_refused() {
+        let refused = [
+            "ctrl+i",
+            "ctrl+m",
+            "ctrl+h",
+            "ctrl+esc",
+            "ctrl+enter",
+            "ctrl+tab",
+            "ctrl+backspace",
+            "ctrl+x ctrl+i",
+            "ctrl+I",
+            "ctrl+M",
+            "ctrl+H",
+        ];
+
+        for binding in refused {
+            let error = match Keymap::with_overrides(&overrides(&[(binding, "stop")])) {
+                Ok(_) => panic!("{binding:?} was accepted"),
+                Err(error) => error,
+            };
+
+            assert_eq!(error.name(), "InvalidKey", "{binding:?}");
+        }
     }
 }
