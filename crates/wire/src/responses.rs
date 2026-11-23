@@ -1,7 +1,7 @@
 //! Responses owns its opaque continuation; it is never converted to another wire.
 use super::{
     Decode, Effort, ModelResult, REPLAY_LIMIT, Replaced, Streamed, Wire, append, bounded,
-    state_bytes,
+    ensure_non_empty, media_parts, state_bytes, typed_event,
 };
 use crate::{
     conversation::{self, Call, CallKind, Function, Message, Replay, Role},
@@ -40,12 +40,8 @@ pub struct Decoder {
 impl Decode for Decoder {
     const LIMIT: usize = REPLAY_LIMIT;
     fn event(&mut self, event: sse::Event) -> Result<bool> {
-        let value = json::value(&event.data)?;
-        let name = text(&value, "type")?;
-        if !matches!(event.name.as_str(), "" | "message") && event.name != name {
-            return Err(Error::new("InvalidStream"));
-        }
-        self.data(&value, name)?;
+        let (value, name) = typed_event(&event)?;
+        self.data(&value, &name)?;
         Ok(self.terminal())
     }
     fn terminal(&self) -> bool {
@@ -69,14 +65,7 @@ impl Decode for Decoder {
         let (message, replaced) = self.reply.clone().ok_or(Error::new("IncompleteStream"))?;
         // Fresh replies must answer or call a tool. Replay assembly keeps the
         // historical rule so already-recorded whitespace answers still load.
-        if message
-            .content
-            .as_deref()
-            .is_some_and(|text| text.trim().is_empty())
-            && message.tool_calls.is_empty()
-        {
-            return Err(Error::new(Error::EMPTY_RESPONSE));
-        }
+        ensure_non_empty(&message)?;
         Ok(ModelResult {
             message,
             usage: self.usage,
@@ -439,20 +428,16 @@ pub(crate) fn request(
 
 /// Content parts: the text, then each file, after its label if `labeled`.
 fn parts(text: Option<&str>, files: &[Media], urls: &mut Urls, labeled: bool) -> Vec<Value> {
-    let part = |text: &str| json!({"type":"input_text","text":text});
-    let text = text.filter(|text| !text.is_empty());
-    let mut parts: Vec<_> = text.map(part).into_iter().collect();
-    for file in files {
-        if labeled {
-            parts.push(part(&file.label()));
-        }
-        let url = urls.url(&file.sha256);
-        parts.push(match file.kind.pixels() {
+    media_parts(
+        "input_text",
+        text.filter(|text| !text.is_empty()),
+        files.iter().map(|file| (labeled.then(String::new), file)),
+        urls,
+        |file, url| match file.kind.pixels() {
             true => json!({"type":"input_image","image_url":url}),
             false => json!({"type":"input_file","filename":file.filename(),"file_data":url}),
-        });
-    }
-    parts
+        },
+    )
 }
 
 /// A reply's state is the provider's items, which must say exactly what the

@@ -13,6 +13,7 @@ use crate::{
     cancel::{self, Flag},
     clock::Clock,
 };
+pub(crate) use body::LINE_LIMIT;
 use body::{Body, Head, token};
 use lh_core::error::{Error, Fact, Result};
 use lh_core::url::Url;
@@ -84,18 +85,8 @@ pub struct Unsent<'a> {
 }
 pub struct Response<'a> {
     pub status: u16,
-    /// Seconds the server asks a client to wait before it tries again.
-    pub retry_after: Option<u64>,
-    /// The provider's ID for this request, for its support.
-    pub request_id: Option<String>,
-    /// Private, transient ChatGPT routing state. Never log or persist it.
-    pub codex_turn_state: Option<String>,
-    /// Whether the body may be an event stream, by its `content-type`.
-    pub event_stream: bool,
     pub bytes: usize,
-    pub(crate) content_type: Option<String>,
-    pub(crate) www_authenticate: Vec<String>,
-    mcp_session_id: Result<Option<String>>,
+    headers: Vec<(String, Vec<u8>)>,
     body: Body<BufReader<Stream<'a>>>,
     limit: usize,
     /// Where the connection goes back once the body ended cleanly.
@@ -429,24 +420,17 @@ impl<'a> Unsent<'a> {
         let mut reader = BufReader::new(self.stream);
         let head = Head::read(&mut reader)?;
         reader.get_ref().check()?;
+        let framing = head.framing()?;
+        let keep_alive = head.keep_alive();
         Ok(Response {
-            content_type: head.content_type(),
-            www_authenticate: head.www_authenticate(),
-            mcp_session_id: head.mcp_session_id(),
             status: head.status,
-            retry_after: head.retry_after(),
-            request_id: head.request_id(),
-            codex_turn_state: head.codex_turn_state(),
-            event_stream: head.event_stream(),
             bytes: 0,
-            body: Body {
-                framing: head.framing()?,
-                reader,
-            },
+            headers: head.headers,
+            body: Body { framing, reader },
             limit: self.limit,
             client: self.client,
             key: self.key,
-            keep_alive: head.keep_alive(),
+            keep_alive,
         })
     }
 }
@@ -495,9 +479,28 @@ fn tunnel<'a>(mut stream: Stream<'a>, url: &Url) -> Result<Stream<'a>> {
     }
     Ok(reader.into_inner())
 }
+fn headers_iter<'a, 'b>(
+    headers: &'a [(String, Vec<u8>)],
+    name: &'b str,
+) -> impl Iterator<Item = &'a [u8]> + use<'a, 'b> {
+    headers
+        .iter()
+        .filter(move |(n, _)| n.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_slice())
+}
+
 impl Response<'_> {
-    pub(crate) fn take_mcp_session_id(&mut self) -> Result<Option<String>> {
-        std::mem::replace(&mut self.mcp_session_id, Ok(None))
+    /// First value of header `name` (ASCII case-insensitive).
+    pub fn header(&self, name: &str) -> Option<&[u8]> {
+        self.headers(name).next()
+    }
+
+    /// All values of header `name` (ASCII case-insensitive), in wire order.
+    pub fn headers<'a, 'b>(
+        &'a self,
+        name: &'b str,
+    ) -> impl Iterator<Item = &'a [u8]> + use<'a, 'b> {
+        headers_iter(&self.headers, name)
     }
 
     /// The whole body of a 200 reply; any other status is `HttpStatus`.
@@ -557,21 +560,42 @@ pub(crate) fn tls_acceptor(certificate: &str) -> Arc<rustls::ServerConfig> {
 }
 
 #[cfg(test)]
-type McpFixture<R> = (u16, Option<String>, Vec<String>, Option<String>, R);
+pub(crate) struct Fixture<R> {
+    pub status: u16,
+    headers: Vec<(String, Vec<u8>)>,
+    body: Body<R>,
+}
 
 #[cfg(test)]
-pub(crate) fn mcp_fixture<R: std::io::BufRead>(mut reader: R) -> Result<McpFixture<impl Read>> {
+impl<R> Fixture<R> {
+    pub(crate) fn header(&self, name: &str) -> Option<&[u8]> {
+        self.headers(name).next()
+    }
+
+    pub(crate) fn headers<'a, 'b>(
+        &'a self,
+        name: &'b str,
+    ) -> impl Iterator<Item = &'a [u8]> + use<'a, 'b, R> {
+        headers_iter(&self.headers, name)
+    }
+}
+
+#[cfg(test)]
+impl<R: std::io::BufRead> Read for Fixture<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.body.read(buf)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn fixture<R: std::io::BufRead>(mut reader: R) -> Result<Fixture<R>> {
     let head = Head::read(&mut reader)?;
-    Ok((
-        head.status,
-        head.content_type(),
-        head.www_authenticate(),
-        head.mcp_session_id()?,
-        Body {
-            framing: head.framing()?,
-            reader,
-        },
-    ))
+    let framing = head.framing()?;
+    Ok(Fixture {
+        status: head.status,
+        headers: head.headers,
+        body: Body { framing, reader },
+    })
 }
 
 #[cfg(test)]

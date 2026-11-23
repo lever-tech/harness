@@ -177,9 +177,8 @@ fn perform(
         flag,
     )?;
     evidence.status = response.status;
-    evidence.request_id = response.request_id.clone();
-    evidence.retry_after_ms = response
-        .retry_after
+    evidence.request_id = inference::request_id(&response);
+    evidence.retry_after_ms = inference::retry_after(&response)
         .filter(|_| matches!(response.status, 429 | 500..=599))
         .map(|seconds| seconds.saturating_mul(1000));
     let mut reply = Response {
@@ -344,10 +343,10 @@ impl Reply for Response<'_, '_> {
     fn head(&self) -> Head {
         Head {
             status: self.response.status,
-            event_stream: self.response.event_stream,
-            retry_after: self.response.retry_after,
-            request_id: self.response.request_id.clone(),
-            affinity: self.response.codex_turn_state.clone(),
+            event_stream: inference::event_stream(&self.response),
+            retry_after: inference::retry_after(&self.response),
+            request_id: inference::request_id(&self.response),
+            affinity: inference::codex_turn_state(&self.response),
         }
     }
     /// Reports transport bytes actually read, not decoded text length.

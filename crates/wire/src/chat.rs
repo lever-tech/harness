@@ -1,6 +1,6 @@
 use super::{
     Decode, Effort, ITEM_LIMIT, ModelResult, Prefix, REPLAY_LIMIT, Reasoning, Request, Streamed,
-    Target, Wire, append, bounded,
+    Target, ToolBatch, Wire, append, bounded, ensure_non_empty, media_parts,
 };
 use crate::{
     conversation::{self, Call, Function, Message, Replay, Role},
@@ -99,9 +99,7 @@ impl Decode for Decoder {
             return Err(Error::new("InconsistentFinish"));
         }
         conversation::validate_calls(&message.tool_calls)?;
-        if self.out.content.trim().is_empty() && message.tool_calls.is_empty() {
-            return Err(Error::new(Error::EMPTY_RESPONSE));
-        }
+        ensure_non_empty(&message)?;
 
         let mut output = self.details.clone();
         for (id, extra) in extras {
@@ -485,7 +483,7 @@ pub(crate) fn request(
     // Tool messages are text only: the files of a batch of calls follow it
     // in one user message.
     let mut wired = Vec::new();
-    let mut viewed = Vec::new();
+    let mut batch = ToolBatch::default();
     let mut unsent = 0;
     for (index, message) in messages.iter().enumerate() {
         let mut value = wire(message, urls);
@@ -534,20 +532,11 @@ pub(crate) fn request(
         wired.push(value);
         if message.role == Role::Tool {
             let id = message.tool_call_id.as_deref().unwrap_or_default();
-            viewed.extend(
-                message
-                    .files
-                    .iter()
-                    .map(|file| (format!("call {id}: "), file)),
-            );
+            batch.push_files(id, &message.files);
         }
-        let next = messages.get(index + 1);
-        if next.is_none_or(|m| m.role != Role::Tool) && !viewed.is_empty() {
-            let content = parts("", viewed.drain(..), urls);
-            let value = json!({"role":"user","content":content});
-            prefix.add(&value);
-            wired.push(value);
-        }
+        batch.flush_if_end(messages, index, &mut prefix, &mut wired, |files| {
+            parts("", files, urls)
+        });
     }
     let messages = wired;
     let mut request = json!({"model":model,"messages":messages,"stream":true,"stream_options":{"include_usage":true},
@@ -593,17 +582,16 @@ fn parts<'a>(
     files: impl Iterator<Item = (String, &'a Media)>,
     urls: &mut Urls,
 ) -> Vec<Value> {
-    let part = |text: &str| json!({"type":"text","text":text});
-    let mut parts: Vec<_> = (!text.is_empty()).then(|| part(text)).into_iter().collect();
-    for (prefix, file) in files {
-        parts.push(part(&(prefix + &file.label())));
-        let url = urls.url(&file.sha256);
-        parts.push(match file.kind.pixels() {
+    media_parts(
+        "text",
+        (!text.is_empty()).then_some(text),
+        files.map(|(prefix, file)| (Some(prefix), file)),
+        urls,
+        |file, url| match file.kind.pixels() {
             true => json!({"type":"image_url","image_url":{"url":url}}),
             false => json!({"type":"file","file":{"filename":file.filename(),"file_data":url}}),
-        });
-    }
-    parts
+        },
+    )
 }
 
 #[cfg(test)]
