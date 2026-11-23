@@ -1124,3 +1124,19 @@ fn a_wait_in_the_same_batch_sees_the_child_created_by_its_send() {
         matches!(&request.arguments.action, AgentAction::Wait { names, .. } if names == &["worker"])
     );
 }
+
+#[test]
+fn duplicate_wait_names_are_deduplicated_in_order() {
+    let mut session = parent(offered(json!({})));
+    session.prompt("wait");
+    batch(
+        &mut session,
+        vec![call("wait", "agent", json!({"wait": ["worker", "worker"]}))],
+    );
+    let ToolRequest::Agent(request) = running(&session, "wait") else {
+        panic!("agent request")
+    };
+    assert!(
+        matches!(&request.arguments.action, AgentAction::Wait { names, .. } if names == &["worker"])
+    );
+}

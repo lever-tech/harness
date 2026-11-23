@@ -307,6 +307,9 @@ impl Machine {
                         if names.is_empty() {
                             let known = self.state.children().keys();
                             *names = known.cloned().collect();
+                        } else {
+                            let mut seen = std::collections::BTreeSet::new();
+                            names.retain(|name| seen.insert(name.clone()));
                         }
                     }
                     AgentAction::Stop { name } => self.known_child(name)?,

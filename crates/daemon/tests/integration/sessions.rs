@@ -184,13 +184,25 @@ fn send_and_wait_put_child_answer_in_parent_context() {
     drop(running);
     let requests = parent.finish();
     let messages = body(&requests[3])["messages"].as_array().unwrap().clone();
-    assert!(messages.iter().any(|message| {
-        message["role"] == "tool"
-            && message["content"]
-                .as_str()
-                .unwrap()
-                .contains("child answer")
-    }));
+    let wait_message = messages
+        .iter()
+        .find(|message| message["tool_call_id"] == "wait")
+        .unwrap();
+    let wait_content = wait_message["content"].as_str().unwrap();
+    assert!(wait_content.starts_with("review (reviewer): done · 1 turn\n"));
+    assert!(wait_content.contains("stored as \"answer\": 12 bytes, 0 lines"));
+    assert!(!wait_content.contains("child answer"));
+
+    let loaded_message = messages
+        .iter()
+        .find(|message| message["tool_call_id"] == "loaded")
+        .unwrap();
+    assert!(
+        loaded_message["content"]
+            .as_str()
+            .unwrap()
+            .contains("child answer")
+    );
     let parent_records = lh_testkit::records(&root.path().join("parent/log.jsonl"));
     let child_records = lh_testkit::records(&root.path().join("parent/agents/review/log.jsonl"));
 
@@ -451,6 +463,7 @@ fn oversized_agent_prompt_is_a_clear_error_and_never_starts_a_child() {
             },
             reply: Box::new(move |text| {
                 let _ = reply.send(text);
+                true
             }),
         })
         .unwrap();
@@ -564,4 +577,657 @@ fn a_shell_moves_from_where_it_runs_and_back_to_where_it_ran() {
 
     assert_eq!(running.change(4, move_to("-")), Ok(()));
     assert_eq!(shell(&running), Some(there));
+}
+
+/// An oversized unstored child answer is middle-cut under its status header and loadable by ordinal.
+#[test]
+fn oversized_unstored_child_answer_is_middle_cut_and_loadable_by_number() {
+    let root = tempdir();
+    let mut big = String::from("START_MARKER\n");
+    for i in 0..400 {
+        big.push_str(&format!(
+            "café 🚀 line {i:04}: résumé naïve über 0123456789abcdef0123456789abcdef\n"
+        ));
+    }
+    big.push_str("MIDDLE_MARKER\n");
+    for i in 400..800 {
+        big.push_str(&format!(
+            "café 🚀 line {i:04}: résumé naïve über 0123456789abcdef0123456789abcdef\n"
+        ));
+    }
+    big.push_str("END_MARKER\n");
+    assert!(big.len() > lh_core::argv::SHELL_OUTPUT_BYTES as usize);
+
+    let parent = Peer::start(vec![
+        agent(
+            "send",
+            json!({"name":"review","profile":"reviewer","prompt":"review it"}),
+        ),
+        agent("wait", json!({"wait":["review"]})),
+        response(&chat(Some(json!([{
+            "index": 0,
+            "id": "loaded",
+            "type": "function",
+            "function": {
+                "name": "shell",
+                "arguments": json!({"command": "grep -c MIDDLE_MARKER", "load": "1"}).to_string()
+            }
+        }])))),
+        response(&chat(None)),
+    ]);
+    let answer =
+        events(&[json!({"choices":[{"index":0,"delta":{"content":big},"finish_reason":"stop"}]})])
+            + "data: [DONE]\n\n";
+    let child = Peer::start(vec![response(&answer)]);
+    let config = root.path().join("config.json");
+    write(
+        &config,
+        json!({"profiles":{
+            "parent":{"endpoint":parent.url,"wire":"chat_completions","model":"parent-model","shell":sh(),"agents":["reviewer"]},
+            "reviewer":{"endpoint":child.url,"wire":"chat_completions","model":"child-model","shells":{"box":sh()}}
+        }}),
+    );
+    let running = Running::new(root.path(), &config);
+    let events = running.prompt();
+    loop {
+        match events
+            .recv_timeout(lh_testkit::HANG)
+            .expect("parent did not finish")
+        {
+            Event::Record { record, .. } => {
+                if let Record::Done(done) = record.as_ref() {
+                    assert_eq!(done.outcome, Outcome::Completed);
+                    break;
+                }
+            }
+            Event::Fault(error) => panic!("{error}"),
+            _ => {}
+        }
+    }
+    drop(running);
+    let requests = parent.finish();
+    let messages = body(&requests[3])["messages"].as_array().unwrap().clone();
+
+    let wait_content = messages
+        .iter()
+        .find(|message| message["tool_call_id"] == "wait")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(wait_content.starts_with("review (reviewer): done · 1 turn\n"));
+    assert!(wait_content.contains("START_MARKER"));
+    assert!(wait_content.contains("END_MARKER"));
+    assert!(!wait_content.contains("MIDDLE_MARKER"));
+    assert!(wait_content.contains("omitted; \"1\" holds the whole output"));
+    assert!(!wait_content.contains('\u{FFFD}'));
+
+    let loaded_content = messages
+        .iter()
+        .find(|message| message["tool_call_id"] == "loaded")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(loaded_content.contains("\n1\n"));
+
+    let parent_records = lh_testkit::records(&root.path().join("parent/log.jsonl"));
+    let wait_record = parent_records
+        .iter()
+        .find(|record| record["message"]["tool_call_id"] == "wait")
+        .unwrap();
+    let value: lh_core::value::Ref =
+        serde_json::from_value(wait_record["message"]["result"]["value"].clone()).unwrap();
+    let objects = lh_host::objects::Objects::open(&root.path().join("parent")).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(objects.path(&value.id)).unwrap(),
+        big
+    );
+    assert_eq!(child.finish().len(), 1);
+}
+
+/// Multi-child wait stores each newly-given idle child answer as `{number}/{child}` parts,
+/// bounds oversized bodies with `{number}/{child}`, and suppresses parts when already given.
+#[test]
+fn multi_child_wait_exposes_parts_and_respects_known_given() {
+    use std::io::Write;
+
+    let root = tempdir();
+    let mut big_beta = String::from("BETA_START\n");
+    for i in 0..800 {
+        big_beta.push_str(&format!(
+            "beta line {i:04}: 0123456789abcdef0123456789abcdef0123456789abcdef\n"
+        ));
+    }
+    big_beta.push_str("BETA_END\n");
+    assert!(big_beta.len() > lh_core::argv::SHELL_OUTPUT_BYTES as usize);
+
+    let (both_done_tx, both_done_rx) = mpsc::channel();
+    let replies = [
+        agent(
+            "send_a",
+            json!({"name":"alpha","profile":"a_prof","prompt":"check alpha"}),
+        ),
+        agent(
+            "send_b",
+            json!({"name":"beta","profile":"b_prof","prompt":"check beta"}),
+        ),
+        agent("wait_both", json!({"wait":["alpha","beta"]})),
+        response(&chat(Some(json!([{
+            "index": 0,
+            "id": "load_a",
+            "type": "function",
+            "function": {
+                "name": "shell",
+                "arguments": json!({"command": "cat", "load": "2/alpha"}).to_string()
+            }
+        }])))),
+        response(&chat(Some(json!([{
+            "index": 0,
+            "id": "load_b",
+            "type": "function",
+            "function": {
+                "name": "shell",
+                "arguments": json!({"command": "grep -c BETA_END", "load": "2/beta"}).to_string()
+            }
+        }])))),
+        agent("wait_again", json!({"wait":["alpha","beta"]})),
+        agent("stop_idle", json!({"name":"alpha","stop":true})),
+        response(&chat(None)),
+    ];
+    let parent = Peer::serve(replies.len(), move |n, stream| {
+        if n == 2 {
+            both_done_rx.recv_timeout(lh_testkit::HANG).unwrap();
+        }
+        stream.write_all(&replies[n]).unwrap();
+    });
+
+    let alpha_answer = events(&[
+        json!({"choices":[{"index":0,"delta":{"content":"alpha exact answer"},"finish_reason":"stop"}]}),
+    ]) + "data: [DONE]\n\n";
+    let beta_answer = events(&[
+        json!({"choices":[{"index":0,"delta":{"content":big_beta},"finish_reason":"stop"}]}),
+    ]) + "data: [DONE]\n\n";
+    let alpha_peer = Peer::start(vec![response(&alpha_answer)]);
+    let beta_peer = Peer::start(vec![response(&beta_answer)]);
+    let config = root.path().join("config.json");
+    write(
+        &config,
+        json!({"profiles":{
+            "parent":{"endpoint":parent.url,"wire":"chat_completions","model":"parent-model","shell":sh(),"agents":["a_prof","b_prof"]},
+            "a_prof":{"endpoint":alpha_peer.url,"wire":"chat_completions","model":"child-model","shells":{"box":sh()}},
+            "b_prof":{"endpoint":beta_peer.url,"wire":"chat_completions","model":"child-model","shells":{"box":sh()}}
+        }}),
+    );
+
+    let running = Running::new(root.path(), &config);
+    let mut done_children = std::collections::BTreeSet::new();
+    let watch = lh_daemon::actor::Sink::new(move |down: lh_session::protocol::Down| {
+        if let lh_session::protocol::Down::Briefs { briefs } = down {
+            for brief in briefs {
+                if matches!(brief.id.as_str(), "parent/alpha" | "parent/beta")
+                    && brief.ended.is_some()
+                    && brief.phase.is_none()
+                {
+                    done_children.insert(brief.id);
+                }
+            }
+            if done_children.len() == 2 {
+                let _ = both_done_tx.send(());
+                return false;
+            }
+        }
+        true
+    });
+    running.inbox.send(Post::Watch(watch)).unwrap();
+
+    let events = running.prompt();
+    loop {
+        match events
+            .recv_timeout(lh_testkit::HANG)
+            .expect("parent did not finish")
+        {
+            Event::Record { record, .. } => {
+                if let Record::Done(done) = record.as_ref() {
+                    assert_eq!(done.outcome, Outcome::Completed);
+                    break;
+                }
+            }
+            Event::Fault(error) => panic!("{error}"),
+            _ => {}
+        }
+    }
+    drop(running);
+    let requests = parent.finish();
+    let messages = body(requests.last().unwrap())["messages"]
+        .as_array()
+        .unwrap()
+        .clone();
+
+    let wait_both = messages
+        .iter()
+        .find(|message| message["tool_call_id"] == "wait_both")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(wait_both.contains("alpha (a_prof): done · 1 turn\nalpha exact answer"));
+    assert!(wait_both.contains("beta (b_prof): done · 1 turn\nBETA_START"));
+    assert!(wait_both.contains("omitted; \"2/beta\" holds the whole output"));
+
+    let load_a = messages
+        .iter()
+        .find(|message| message["tool_call_id"] == "load_a")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(load_a.contains("alpha exact answer"));
+
+    let load_b = messages
+        .iter()
+        .find(|message| message["tool_call_id"] == "load_b")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(load_b.contains("\n1\n"));
+
+    let wait_again = messages
+        .iter()
+        .find(|message| message["tool_call_id"] == "wait_again")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(wait_again.contains("answer given before; {\"wait\": [\"alpha\"]} repeats it"));
+    assert!(wait_again.contains("answer given before; {\"wait\": [\"beta\"]} repeats it"));
+
+    let stop_idle = messages
+        .iter()
+        .find(|message| message["tool_call_id"] == "stop_idle")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(stop_idle.contains("alpha is idle: nothing to stop"));
+
+    let parent_records = lh_testkit::records(&root.path().join("parent/log.jsonl"));
+    let wait_both_rec = parent_records
+        .iter()
+        .find(|record| record["message"]["tool_call_id"] == "wait_both")
+        .unwrap();
+    assert!(wait_both_rec["message"]["result"]["value"].is_null());
+    let parts = wait_both_rec["message"]["result"]["parts"]
+        .as_array()
+        .unwrap();
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0]["name"], "alpha");
+    assert_eq!(parts[1]["name"], "beta");
+    let expected_bytes = "alpha exact answer".len() + big_beta.len();
+    assert_eq!(
+        wait_both_rec["message"]["result"]["output_bytes"].as_u64(),
+        Some(expected_bytes as u64)
+    );
+
+    let wait_again_rec = parent_records
+        .iter()
+        .find(|record| record["message"]["tool_call_id"] == "wait_again")
+        .unwrap();
+    assert!(wait_again_rec["message"]["result"]["value"].is_null());
+    assert!(
+        wait_again_rec["message"]["result"]["parts"]
+            .as_array()
+            .is_none_or(Vec::is_empty)
+    );
+
+    let stop_rec = parent_records
+        .iter()
+        .find(|record| record["message"]["tool_call_id"] == "stop_idle")
+        .unwrap();
+    assert!(stop_rec["message"]["result"]["value"].is_null());
+    assert!(
+        stop_rec["message"]["result"]["parts"]
+            .as_array()
+            .is_none_or(Vec::is_empty)
+    );
+    assert_eq!(alpha_peer.finish().len(), 1);
+    assert_eq!(beta_peer.finish().len(), 1);
+}
+
+/// `wait { store }` on an oversized child answer omits the body, prints cut-load guidance,
+/// and stores the exact bytes on disk for `load`.
+#[test]
+fn wait_store_on_oversized_child_answer_shows_cut_guidance_and_stores_exact_bytes() {
+    let root = tempdir();
+    let mut big = String::from("OVERSIZED_STORE_START\n");
+    for i in 0..800 {
+        big.push_str(&format!(
+            "café 🚀 stored line {i:04}: 0123456789abcdef0123456789abcdef\n"
+        ));
+    }
+    big.push_str("OVERSIZED_STORE_END\n");
+    assert!(big.len() > lh_core::argv::SHELL_OUTPUT_BYTES as usize);
+
+    let parent = Peer::start(vec![
+        agent(
+            "send",
+            json!({"name":"review","profile":"reviewer","prompt":"review it"}),
+        ),
+        agent("wait", json!({"wait":["review"],"store":"big"})),
+        response(&chat(Some(json!([{
+            "index": 0,
+            "id": "loaded",
+            "type": "function",
+            "function": {
+                "name": "shell",
+                "arguments": json!({"command": "grep -c OVERSIZED_STORE_END", "load": "big"}).to_string()
+            }
+        }])))),
+        response(&chat(None)),
+    ]);
+    let answer =
+        events(&[json!({"choices":[{"index":0,"delta":{"content":big},"finish_reason":"stop"}]})])
+            + "data: [DONE]\n\n";
+    let child = Peer::start(vec![response(&answer)]);
+    let config = root.path().join("config.json");
+    write(
+        &config,
+        json!({"profiles":{
+            "parent":{"endpoint":parent.url,"wire":"chat_completions","model":"parent-model","shell":sh(),"agents":["reviewer"]},
+            "reviewer":{"endpoint":child.url,"wire":"chat_completions","model":"child-model"}
+        }}),
+    );
+    let running = Running::new(root.path(), &config);
+    let events = running.prompt();
+    loop {
+        match events
+            .recv_timeout(lh_testkit::HANG)
+            .expect("parent did not finish")
+        {
+            Event::Record { record, .. } => {
+                if let Record::Done(done) = record.as_ref() {
+                    assert_eq!(done.outcome, Outcome::Completed);
+                    break;
+                }
+            }
+            Event::Fault(error) => panic!("{error}"),
+            _ => {}
+        }
+    }
+    drop(running);
+    let requests = parent.finish();
+    let messages = body(&requests[3])["messages"].as_array().unwrap().clone();
+
+    let wait_content = messages
+        .iter()
+        .find(|message| message["tool_call_id"] == "wait")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(wait_content.starts_with("review (reviewer): done · 1 turn\n"));
+    assert!(wait_content.contains("stored as \"big\":"));
+    assert!(wait_content.contains("a load without a command shows it cut:"));
+    assert!(!wait_content.contains("OVERSIZED_STORE_START"));
+    assert!(!wait_content.contains("OVERSIZED_STORE_END"));
+
+    let loaded_content = messages
+        .iter()
+        .find(|message| message["tool_call_id"] == "loaded")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(loaded_content.contains("\n1\n"));
+
+    let parent_records = lh_testkit::records(&root.path().join("parent/log.jsonl"));
+    let wait_record = parent_records
+        .iter()
+        .find(|record| record["message"]["tool_call_id"] == "wait")
+        .unwrap();
+    assert_eq!(wait_record["message"]["result"]["bound"], "big");
+    let value: lh_core::value::Ref =
+        serde_json::from_value(wait_record["message"]["result"]["value"].clone()).unwrap();
+    let objects = lh_host::objects::Objects::open(&root.path().join("parent")).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(objects.path(&value.id)).unwrap(),
+        big
+    );
+    assert_eq!(child.finish().len(), 1);
+}
+
+/// `wait { store, timeout: 0 }` on a still-running child produces no value or binding,
+/// and a subsequent `load` of that store name in the same reply is refused.
+#[test]
+fn wait_store_without_value_leaves_name_unbound_and_refuses_later_load() {
+    use std::io::Write;
+
+    let root = tempdir();
+    let (started, connected) = mpsc::channel();
+    let (release, held) = mpsc::channel();
+    let child_reply = response(
+        &(events(&[
+            json!({"choices":[{"index":0,"delta":{"content":"late answer"},"finish_reason":"stop"}]}),
+        ]) + "data: [DONE]\n\n"),
+    );
+    let child = Peer::serve(1, move |_, stream| {
+        started.send(()).unwrap();
+        held.recv_timeout(lh_testkit::HANG).unwrap();
+        let _ = stream.write_all(&child_reply);
+    });
+
+    let parent = Peer::start(vec![
+        agent(
+            "send",
+            json!({"name":"review","profile":"reviewer","prompt":"work"}),
+        ),
+        response(&chat(Some(json!([
+            {
+                "index": 0,
+                "id": "wait_now",
+                "type": "function",
+                "function": {
+                    "name": "agent",
+                    "arguments": json!({"wait": ["review"], "timeout": 0, "store": "pending"}).to_string()
+                }
+            },
+            {
+                "index": 1,
+                "id": "load_pending",
+                "type": "function",
+                "function": {
+                    "name": "shell",
+                    "arguments": json!({"command": "cat", "load": "pending"}).to_string()
+                }
+            }
+        ])))),
+        agent("stop_child", json!({"name":"review","stop":true})),
+        response(&chat(None)),
+    ]);
+    let config = root.path().join("config.json");
+    write(
+        &config,
+        json!({"profiles":{
+            "parent":{"endpoint":parent.url,"wire":"chat_completions","model":"parent-model","shell":sh(),"agents":["reviewer"]},
+            "reviewer":{"endpoint":child.url,"wire":"chat_completions","model":"child-model"}
+        }}),
+    );
+    let running = Running::new(root.path(), &config);
+    let events = running.prompt();
+    connected.recv_timeout(lh_testkit::HANG).unwrap();
+
+    let mut released = false;
+    loop {
+        match events
+            .recv_timeout(lh_testkit::HANG)
+            .expect("parent did not finish")
+        {
+            Event::Record { record, .. } => match record.as_ref() {
+                Record::Message { message, .. }
+                    if !released && message.tool_call_id.as_deref() == Some("stop_child") =>
+                {
+                    let _ = release.send(());
+                    released = true;
+                }
+                Record::Done(done) => {
+                    assert_eq!(done.outcome, Outcome::Completed);
+                    break;
+                }
+                _ => {}
+            },
+            Event::Fault(error) => panic!("{error}"),
+            _ => {}
+        }
+    }
+    if !released {
+        let _ = release.send(());
+    }
+    drop(running);
+    let _ = parent.finish();
+
+    let parent_records = lh_testkit::records(&root.path().join("parent/log.jsonl"));
+    let wait_rec = parent_records
+        .iter()
+        .find(|record| record["message"]["tool_call_id"] == "wait_now")
+        .unwrap();
+    assert!(wait_rec["message"]["result"]["value"].is_null());
+    assert!(wait_rec["message"]["result"]["bound"].is_null());
+    let wait_content = wait_rec["message"]["content"].as_str().unwrap();
+    assert!(wait_content.contains("review (reviewer): running"));
+    assert!(!wait_content.contains("stored as"));
+
+    let load_rec = parent_records
+        .iter()
+        .find(|record| record["message"]["tool_call_id"] == "load_pending")
+        .unwrap();
+    assert_eq!(load_rec["message"]["result"]["status"], "skipped");
+    let _ = child.finish();
+}
+
+/// Multi-child `wait` when one child finishes while another still runs emits the preface,
+/// exposes only the finished child as `{number}/{child}`, and lets the parent load it.
+#[test]
+fn multi_child_wait_with_preface_exposes_only_finished_child_part() {
+    use std::io::Write;
+
+    let root = tempdir();
+    let (beta_started, beta_connected) = mpsc::channel();
+    let (release_beta, beta_held) = mpsc::channel();
+    let beta_reply = response(
+        &(events(&[
+            json!({"choices":[{"index":0,"delta":{"content":"beta late"},"finish_reason":"stop"}]}),
+        ]) + "data: [DONE]\n\n"),
+    );
+    let beta_peer = Peer::serve(1, move |_, stream| {
+        beta_started.send(()).unwrap();
+        beta_held.recv_timeout(lh_testkit::HANG).unwrap();
+        let _ = stream.write_all(&beta_reply);
+    });
+
+    let alpha_answer = events(&[
+        json!({"choices":[{"index":0,"delta":{"content":"alpha done first"},"finish_reason":"stop"}]}),
+    ]) + "data: [DONE]\n\n";
+    let alpha_peer = Peer::start(vec![response(&alpha_answer)]);
+
+    let replies = [
+        agent(
+            "send_a",
+            json!({"name":"alpha","profile":"a_prof","prompt":"go alpha"}),
+        ),
+        agent(
+            "send_b",
+            json!({"name":"beta","profile":"b_prof","prompt":"go beta"}),
+        ),
+        agent("wait_one", json!({"wait":["alpha","beta"]})),
+        response(&chat(Some(json!([{
+            "index": 0,
+            "id": "load_a",
+            "type": "function",
+            "function": {
+                "name": "shell",
+                "arguments": json!({"command": "cat", "load": "2/alpha"}).to_string()
+            }
+        }])))),
+        agent("stop_b", json!({"name":"beta","stop":true})),
+        response(&chat(None)),
+    ];
+    let parent = Peer::serve(replies.len(), move |n, stream| {
+        if n == 2 {
+            beta_connected.recv_timeout(lh_testkit::HANG).unwrap();
+        }
+        stream.write_all(&replies[n]).unwrap();
+    });
+
+    let config = root.path().join("config.json");
+    write(
+        &config,
+        json!({"profiles":{
+            "parent":{"endpoint":parent.url,"wire":"chat_completions","model":"parent-model","shell":sh(),"agents":["a_prof","b_prof"]},
+            "a_prof":{"endpoint":alpha_peer.url,"wire":"chat_completions","model":"child-model"},
+            "b_prof":{"endpoint":beta_peer.url,"wire":"chat_completions","model":"child-model"}
+        }}),
+    );
+
+    let running = Running::new(root.path(), &config);
+    let events = running.prompt();
+    let mut released = false;
+    loop {
+        match events
+            .recv_timeout(lh_testkit::HANG)
+            .expect("parent did not finish")
+        {
+            Event::Record { record, .. } => match record.as_ref() {
+                Record::Message { message, .. }
+                    if !released && message.tool_call_id.as_deref() == Some("stop_b") =>
+                {
+                    let _ = release_beta.send(());
+                    released = true;
+                }
+                Record::Done(done) => {
+                    assert_eq!(done.outcome, Outcome::Completed);
+                    break;
+                }
+                _ => {}
+            },
+            Event::Fault(error) => panic!("{error}"),
+            _ => {}
+        }
+    }
+    if !released {
+        let _ = release_beta.send(());
+    }
+    drop(running);
+    let requests = parent.finish();
+    let messages = body(requests.last().unwrap())["messages"]
+        .as_array()
+        .unwrap()
+        .clone();
+
+    let wait_one = messages
+        .iter()
+        .find(|message| message["tool_call_id"] == "wait_one")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(wait_one.starts_with(
+        "alpha is done; the others still run: {\"wait\": [\"beta\"]} waits for them\n\n"
+    ));
+    assert!(wait_one.contains("alpha (a_prof): done · 1 turn\nalpha done first"));
+    assert!(wait_one.contains("beta (b_prof): running"));
+
+    let load_a = messages
+        .iter()
+        .find(|message| message["tool_call_id"] == "load_a")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(load_a.contains("alpha done first"));
+
+    let parent_records = lh_testkit::records(&root.path().join("parent/log.jsonl"));
+    let wait_rec = parent_records
+        .iter()
+        .find(|record| record["message"]["tool_call_id"] == "wait_one")
+        .unwrap();
+    assert!(wait_rec["message"]["result"]["value"].is_null());
+    let parts = wait_rec["message"]["result"]["parts"].as_array().unwrap();
+    assert_eq!(parts.len(), 1);
+    assert_eq!(parts[0]["name"], "alpha");
+    assert_eq!(
+        wait_rec["message"]["result"]["output_bytes"].as_u64(),
+        Some("alpha done first".len() as u64)
+    );
+    assert_eq!(alpha_peer.finish().len(), 1);
+    let _ = beta_peer.finish();
 }

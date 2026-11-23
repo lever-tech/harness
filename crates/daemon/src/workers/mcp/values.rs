@@ -127,7 +127,7 @@ fn render(
 ) -> String {
     let joined = texts.join("\n");
     let mut content = result.headline();
-    let keep = output::MCP_OUTPUT_BYTES;
+    let keep = output::OUTPUT_BYTES;
     let shown = if let Some(store) = call
         .arguments
         .store
@@ -143,7 +143,7 @@ fn render(
         match structured {
             Some(structured) if texts.is_empty() => {
                 let pretty = mcp::raw::pretty(structured);
-                view(&pretty, keep, &number.to_string())
+                output::view(&pretty, keep, &number.to_string())
             }
             structured => {
                 if structured.is_some() {
@@ -155,7 +155,7 @@ fn render(
                         ),
                     );
                 }
-                view(&joined, keep, &number.to_string())
+                output::view(&joined, keep, &number.to_string())
             }
         }
     };
@@ -173,15 +173,6 @@ fn render(
         content += note;
     }
     content
-}
-
-fn view(text: &str, keep: usize, reference: &str) -> String {
-    executor::Run::of(
-        (Status::Exited, None, None),
-        text.as_bytes(),
-        (text.len(), keep),
-    )
-    .view(reference)
 }
 
 fn text(block: &Value) -> Option<&str> {
