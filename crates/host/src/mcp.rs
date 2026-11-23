@@ -104,27 +104,6 @@ impl Target<'_> {
             Self::Http(remote) => Settings::Http(remote.clone()),
         }
     }
-
-    fn start(
-        self,
-        name: &str,
-        until: Until<'_>,
-        clock: &Clock,
-        context: Option<&credentials::Context>,
-        client: Option<Arc<crate::http::Client>>,
-    ) -> Result<Server, Failure> {
-        match self {
-            Self::Stdio(launch) => Server::start(name, launch, until, clock),
-            Self::Http(remote) => Server::remote(
-                remote,
-                name,
-                context,
-                client.expect("HTTP client"),
-                until,
-                clock,
-            ),
-        }
-    }
 }
 impl Launch<'_> {
     fn settings(&self) -> Settings {

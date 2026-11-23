@@ -9,6 +9,10 @@ const INLINE_OBJECT_DEPTH: usize = 2;
 const INLINE_OBJECT_FIELDS: usize = 6;
 /// Maximum branches in `anyOf`/`oneOf` or values in `enum`.
 const UNION_LIMIT: usize = 6;
+/// Maximum schema nodes visited when building one signature.
+const NODE_LIMIT: usize = 64;
+/// Maximum rendered bytes for a one-line signature; larger schemas fall back to JSON.
+const SIGNATURE_LIMIT: usize = 4096;
 
 /// One bounded rendering buffer for pretty-printed values and schemas.
 /// Keep at most four bytes past capture's limit: enough to retain
@@ -112,15 +116,27 @@ pub(super) fn signature(schema: &Value) -> Option<String> {
     if uses_top(schema) || !object(schema) {
         return None;
     }
-    object_fields(schema, 0, 0)
+    let mut budget = NODE_LIMIT;
+    let out = object_fields(schema, 0, 0, &mut budget)?;
+    (out.len() <= SIGNATURE_LIMIT).then_some(out)
 }
 /// Formats an object schema's `properties` as `{a: string, b?: number}` (plus
 /// ` closed` when `additionalProperties` is `false`).
-fn object_fields(schema: &Map<String, Value>, object_depth: usize, depth: usize) -> Option<String> {
+fn object_fields(
+    schema: &Map<String, Value>,
+    object_depth: usize,
+    depth: usize,
+    budget: &mut usize,
+) -> Option<String> {
+    if *budget == 0 {
+        return None;
+    }
+    *budget -= 1;
     let required: BTreeSet<&str> = (schema.get("required").and_then(Value::as_array))
         .map(|names| names.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
     let mut fields = Vec::new();
+    let mut bytes = 2usize;
     for (name, field) in (schema.get("properties").and_then(Value::as_object))
         .into_iter()
         .flatten()
@@ -129,16 +145,19 @@ fn object_fields(schema: &Map<String, Value>, object_depth: usize, depth: usize)
             true => "",
             false => "?",
         };
-        fields.push(format!(
-            "{name}{mark}: {}",
-            kind(field, object_depth, depth + 1)?
-        ));
+        let (rendered, _) = kind(field, object_depth, depth + 1, budget)?;
+        let entry = format!("{name}{mark}: {rendered}");
+        bytes = bytes.saturating_add(entry.len() + 2);
+        if bytes > SIGNATURE_LIMIT {
+            return None;
+        }
+        fields.push(entry);
     }
     let mut out = format!("{{{}}}", fields.join(", "));
     if schema.get("additionalProperties") == Some(&Value::Bool(false)) {
         out.push_str(" closed");
     }
-    Some(out)
+    (out.len() <= SIGNATURE_LIMIT).then_some(out)
 }
 /// Whether `schema` could describe an object: its `type` is absent, `object`,
 /// or `object` with `null`. Another type beside `object` is not: its form
@@ -156,11 +175,18 @@ fn object(schema: &Map<String, Value>) -> bool {
         names.contains(&"object") && (names.iter()).all(|name| matches!(*name, "object" | "null"))
     })
 }
-/// The type of one field, as one line; `None` when one line cannot say it.
-fn kind(schema: &Value, object_depth: usize, depth: usize) -> Option<String> {
-    if depth > MAX_DEPTH {
+/// The type of one field, as one line, plus whether its top-level form needs
+/// parentheses when placed inside `[]`; `None` when one line cannot say it.
+fn kind(
+    schema: &Value,
+    object_depth: usize,
+    depth: usize,
+    budget: &mut usize,
+) -> Option<(String, bool)> {
+    if depth > MAX_DEPTH || *budget == 0 {
         return None;
     }
+    *budget -= 1;
     let Value::Object(schema) = schema else {
         return None;
     };
@@ -173,34 +199,54 @@ fn kind(schema: &Value, object_depth: usize, depth: usize) -> Option<String> {
         (None, None) => None,
     };
     if let Some(branches) = union {
-        if ["type", "enum", "const", "properties", "items"]
-            .iter()
-            .any(|key| schema.contains_key(*key))
-        {
+        const SIBLINGS: [&str; 8] = [
+            "type",
+            "enum",
+            "const",
+            "properties",
+            "items",
+            "required",
+            "additionalProperties",
+            "format",
+        ];
+        if SIBLINGS.iter().any(|key| schema.contains_key(*key)) {
             return None;
         }
         let branches = branches.as_array()?;
         if branches.is_empty() || branches.len() > UNION_LIMIT {
             return None;
         }
-        let parts = branches
-            .iter()
-            .map(|branch| kind(branch, object_depth, depth + 1))
-            .collect::<Option<Vec<_>>>()?;
-        return Some(parts.join(" | "));
+        let mut parts = Vec::with_capacity(branches.len());
+        let mut single_group = false;
+        let mut bytes = 0usize;
+        for branch in branches {
+            let (part, group) = kind(branch, object_depth, depth + 1, budget)?;
+            bytes = bytes.saturating_add(part.len() + 3);
+            if bytes > SIGNATURE_LIMIT {
+                return None;
+            }
+            single_group = group;
+            parts.push(part);
+        }
+        let group = parts.len() > 1 || single_group;
+        let out = parts.join(" | ");
+        return (out.len() <= SIGNATURE_LIMIT).then_some((out, group));
     }
     if let Some(values) = schema.get("enum").and_then(Value::as_array) {
         let shown = (values.iter())
             .take(UNION_LIMIT)
             .map(|value| serde_json::to_string(value).ok())
             .collect::<Option<Vec<_>>>()?;
-        return Some(match values.len() > UNION_LIMIT {
+        let out = match values.len() > UNION_LIMIT {
             true => format!("{} | …", shown.join(" | ")),
             false => shown.join(" | "),
-        });
+        };
+        let group = values.len() > 1;
+        return (out.len() <= SIGNATURE_LIMIT).then_some((out, group));
     }
     if let Some(value) = schema.get("const") {
-        return serde_json::to_string(value).ok();
+        let out = serde_json::to_string(value).ok()?;
+        return (out.len() <= SIGNATURE_LIMIT).then_some((out, false));
     }
     let types = match schema.get("type")? {
         Value::String(one) => vec![one.as_str()],
@@ -209,40 +255,51 @@ fn kind(schema: &Value, object_depth: usize, depth: usize) -> Option<String> {
             .collect::<Option<Vec<_>>>()?,
         _ => return None,
     };
-    let shown = match types.as_slice() {
+    let (shown, group) = match types.as_slice() {
         ["array"] => {
-            let item = kind(schema.get("items")?, object_depth, depth + 1)?;
-            if item.contains(" | ") {
-                format!("({item})[]")
-            } else {
-                format!("{item}[]")
-            }
+            let (item, group) = kind(schema.get("items")?, object_depth, depth + 1, budget)?;
+            let out = match group {
+                true => format!("({item})[]"),
+                false => format!("{item}[]"),
+            };
+            (out, false)
         }
         ["object"] => {
+            let closed = schema.get("additionalProperties") == Some(&Value::Bool(false));
+            let props = schema.get("properties").and_then(Value::as_object);
             let inline = object_depth < INLINE_OBJECT_DEPTH
-                && schema
-                    .get("properties")
-                    .and_then(Value::as_object)
-                    .is_some_and(|props| !props.is_empty() && props.len() <= INLINE_OBJECT_FIELDS);
+                && match props {
+                    Some(props) => {
+                        props.len() <= INLINE_OBJECT_FIELDS && (!props.is_empty() || closed)
+                    }
+                    None => closed,
+                };
             if inline {
-                object_fields(schema, object_depth + 1, depth)?
+                (
+                    object_fields(schema, object_depth + 1, depth, budget)?,
+                    closed,
+                )
             } else {
-                "{ … }".into()
+                ("{ … }".into(), false)
             }
         }
-        types => (types.iter())
-            .map(|name| name.to_string())
-            .collect::<Vec<_>>()
-            .join(" | "),
+        types => (
+            (types.iter())
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>()
+                .join(" | "),
+            types.len() > 1,
+        ),
     };
     // A format narrows a scalar further, as `string(date-time)`. An array or
     // an object has its shape already: a format there is no one-line fact.
     let format = schema.get("format").and_then(Value::as_str);
     let plain = !types.iter().any(|name| matches!(*name, "array" | "object"));
-    Some(match (format, plain) {
+    let out = match (format, plain) {
         (Some(format), true) => format!("{shown}({format})"),
         _ => shown,
-    })
+    };
+    (out.len() <= SIGNATURE_LIMIT).then_some((out, group))
 }
 /// Whether `schema` uses a construct one line can never show.
 fn uses(schema: &Map<String, Value>) -> bool {

@@ -816,3 +816,68 @@ fn remote_mcp_uses_configured_proxy_ca_and_reuses_connection_across_dialect_fall
         protocol("HTTP setup failed")
     );
 }
+
+#[test]
+fn rpc_error_message_is_sanitized_and_withheld_when_echoing_bearer_secret() {
+    let config = remote(Some(McpDialect::Current));
+    // Control, newline, ANSI escape, and bidi override characters are escaped.
+    let dirty = response(
+        200,
+        "application/json",
+        "",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32602,\"message\":\"bad\\n\\r\\u001b[31m\\u202efield\"}}",
+    );
+    let (servers, _) = install(&config, vec![vec![discover(), listed(2), dirty]]);
+    let Failure::Failed(reason) = call(&servers, &config, Map::new()).unwrap_err() else {
+        panic!("expected Failure::Failed");
+    };
+    assert!(reason.starts_with("MCP: RPC error -32602: "), "{reason}");
+    assert!(!reason.chars().any(text::moves), "unsanitized: {reason:?}");
+    assert!(
+        reason.contains("\\u{a}") && reason.contains("\\u{1b}") && reason.contains("\\u{202e}")
+    );
+
+    // An RPC error["message"] echoing the pinned Bearer token is withheld by guard::check
+    // and never leaks through after_dispatch.
+    let secret = "secret-bearer-token-echo-test";
+    let clock = Clock::test(None);
+    let sent = Arc::default();
+    let echoed = response(
+        200,
+        "application/json",
+        "",
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":3,"error":{{"code":-32000,"message":"denied {secret}"}}}}"#
+        ),
+    );
+    let until = (clock.now() + Duration::from_secs(60), &Flag::new(false));
+    let server = Server::remote_with(&config, until, &clock, |dialect| {
+        let mut http = wire(
+            &config,
+            dialect,
+            &clock,
+            vec![discover(), listed(2), echoed.clone()],
+            &sent,
+        );
+        http.credentials(Box::new(credentials::Static(vec![(
+            "authorization".into(),
+            format!("Bearer {secret}"),
+        )])));
+        Ok(Box::new(http))
+    })
+    .unwrap();
+    let servers = Servers::new(clock);
+    servers
+        .running
+        .lock()
+        .unwrap()
+        .insert("remote".into(), Arc::new(Mutex::new(Some(server))));
+    let Failure::Failed(reason) = call(&servers, &config, Map::new()).unwrap_err() else {
+        panic!("expected Failure::Failed");
+    };
+    assert!(!reason.contains(secret), "secret leaked: {reason}");
+    assert_eq!(
+        reason,
+        "MCP: call failed after dispatch; remote outcome unknown; not replayed"
+    );
+}

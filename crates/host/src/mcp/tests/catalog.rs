@@ -322,3 +322,88 @@ fn a_signature_handles_unions_and_bounded_inline_objects() {
     }
     assert_eq!(one(json!({"deep": nested}), json!([])), None);
 }
+
+#[test]
+fn a_signature_groups_arrays_structurally_bounds_width_and_handles_empty_closed_objects() {
+    let one = |properties: Value, required: Value| {
+        signature(&json!({"type": "object", "properties": properties, "required": required}))
+    };
+    // Finding #1: array of inline object containing a union does NOT get spurious parens;
+    // array of const string containing " | " does NOT get spurious parens;
+    // array of closed inline object DOES get parens.
+    assert_eq!(
+        one(
+            json!({
+                "items": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "a": {"anyOf": [{"type": "string"}, {"type": "null"}]}
+                        }
+                    }
+                },
+                "lit": {"type": "array", "items": {"const": "a | b"}},
+                "closed_items": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {"id": {"type": "string"}},
+                        "required": ["id"],
+                        "additionalProperties": false
+                    }
+                }
+            }),
+            json!([])
+        )
+        .unwrap(),
+        r#"{closed_items?: ({id: string} closed)[], items?: {a?: string | null}[], lit?: "a | b"[]}"#
+    );
+    // Finding #2: sibling constraints (required, additionalProperties, format) on anyOf/oneOf fall back to None.
+    assert_eq!(
+        one(
+            json!({"x": {"required": ["id"], "oneOf": [{"type": "object"}, {"type": "null"}]}}),
+            json!([])
+        ),
+        None
+    );
+    assert_eq!(
+        one(
+            json!({"x": {"additionalProperties": false, "anyOf": [{"type": "object"}]}}),
+            json!([])
+        ),
+        None
+    );
+    assert_eq!(
+        one(
+            json!({"x": {"format": "date-time", "anyOf": [{"type": "string"}, {"type": "null"}]}}),
+            json!([])
+        ),
+        None
+    );
+    // Finding #4: empty closed inline object renders as `{} closed`, not `{ … }`.
+    assert_eq!(
+        one(
+            json!({
+                "unit": {"anyOf": [
+                    {"type": "object", "properties": {}, "additionalProperties": false},
+                    {"type": "string"}
+                ]}
+            }),
+            json!([])
+        )
+        .unwrap(),
+        "{unit?: {} closed | string}"
+    );
+    // Finding #3: node budget caps wide nested unions / inline objects.
+    let leaf = json!({"type": "object", "properties": {
+        "a": {"type": "string"}, "b": {"type": "string"}, "c": {"type": "string"},
+        "d": {"type": "string"}, "e": {"type": "string"}, "f": {"type": "string"}
+    }});
+    let wide = json!({"anyOf": [leaf, leaf, leaf, leaf, leaf, leaf]});
+    let wide_union_of_unions = json!({"anyOf": [wide, wide, wide, wide, wide, wide]});
+    assert_eq!(one(json!({"huge": wide_union_of_unions}), json!([])), None);
+    // Finding #3: byte-length cap bounds oversized signatures.
+    let huge_const = "x".repeat(5000);
+    assert_eq!(one(json!({"big": {"const": huge_const}}), json!([])), None);
+}
