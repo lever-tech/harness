@@ -16,6 +16,13 @@ const INSTRUCTION: &str = concat!(
     "Be concise and concrete; do not continue the task.",
 );
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CompactMode {
+    Auto,
+    Forced,
+    Manual,
+}
+
 pub(super) struct Compacting {
     policy: Policy,
     original: Vec<Message>,
@@ -23,8 +30,7 @@ pub(super) struct Compacting {
     prompt: Message,
     pub(super) frame: Frame,
     pub(super) messages: Vec<Message>,
-    manual: bool,
-    forced: bool,
+    mode: CompactMode,
     reduced: bool,
 }
 
@@ -133,7 +139,7 @@ impl Machine {
         }
 
         self.start_turn(now)?;
-        self.start_compact(focus, true, false, now)
+        self.start_compact(focus, CompactMode::Manual, now)
     }
 
     /// Freezes the policy and source selection, then asks for a summary.
@@ -141,19 +147,20 @@ impl Machine {
     pub(super) fn start_compact(
         &mut self,
         focus: Option<String>,
-        manual: bool,
-        forced: bool,
+        mode: CompactMode,
         now: Now,
     ) -> Result<()> {
-        let prepared = self.prepare_compact(focus, manual, forced);
+        let prepared = self.prepare_compact(focus, mode);
 
         match prepared {
             Ok(compacting) => self.compacting = Some(compacting),
-            Err(error) if manual => return self.finish(Outcome::Failed, Some(error), now),
+            Err(error) if mode == CompactMode::Manual => {
+                return self.finish(Outcome::Failed, Some(error), now);
+            }
             Err(_) => {
                 self.summary_failed = true;
 
-                if forced || !self.fits() {
+                if mode == CompactMode::Forced || !self.fits() {
                     return self.finish(Outcome::Failed, Some(paused()), now);
                 }
 
@@ -161,7 +168,15 @@ impl Machine {
             }
         }
 
-        if let Err(error) = self.summary_input(false) {
+        // After a reply already overflowed the same model without output masking,
+        // an unreduced summary adds the instruction and cannot fit; start reduced.
+        let start_reduced = mode == CompactMode::Forced
+            && self
+                .compacting
+                .as_ref()
+                .is_some_and(|c| c.policy.summary_model.is_none() && !c.policy.mask_outputs);
+
+        if let Err(error) = self.summary_input(start_reduced) {
             return self.compact_failed(error, now);
         }
 
@@ -170,12 +185,7 @@ impl Machine {
 
     /// Adds focus to the instruction and selects stable sources to retain.
     /// The synthetic system entry serves the policy, not the stored context.
-    fn prepare_compact(
-        &self,
-        focus: Option<String>,
-        manual: bool,
-        forced: bool,
-    ) -> Result<Compacting> {
+    fn prepare_compact(&self, focus: Option<String>, mode: CompactMode) -> Result<Compacting> {
         let policy = self.config.compaction.clone();
         policy.check()?;
 
@@ -221,8 +231,7 @@ impl Machine {
             prompt,
             frame,
             messages: Vec::new(),
-            manual,
-            forced,
+            mode,
             reduced: false,
         })
     }
@@ -272,8 +281,7 @@ impl Machine {
     /// Only an unreduced automatic failure may continue with fitting context.
     pub(super) fn compact_failed(&mut self, error: Error, now: Now) -> Result<()> {
         let compacting = self.compacting.as_ref();
-        let manual = compacting.is_none_or(|compact| compact.manual);
-        let forced = compacting.is_some_and(|compact| compact.forced);
+        let mode = compacting.map_or(CompactMode::Manual, |compact| compact.mode);
         let reduced = compacting.is_some_and(|compact| compact.reduced);
 
         if overflow(&error) && self.compacting.is_some() && !reduced {
@@ -287,8 +295,8 @@ impl Machine {
         self.compacting = None;
         self.summary_failed = true;
 
-        if manual || forced || reduced || !self.fits() {
-            let error = if forced || !self.fits() {
+        if mode != CompactMode::Auto || reduced || !self.fits() {
+            let error = if mode == CompactMode::Forced || !self.fits() {
                 paused()
             } else {
                 error
@@ -338,7 +346,7 @@ impl Machine {
         };
         self.append(Record::Edit(edit))?;
 
-        if compacting.manual {
+        if compacting.mode == CompactMode::Manual {
             self.finish(Outcome::Completed, None, now)
         } else {
             self.step(now)

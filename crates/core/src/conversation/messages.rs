@@ -161,7 +161,7 @@ pub struct ToolResult {
     pub exit_code: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signal: Option<i32>,
-    /// Bytes of output, all kept in `artifact`.
+    /// Bytes of output the call produced.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub output_bytes: usize,
     /// Wall-clock milliseconds the call took, when it ran.
