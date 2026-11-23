@@ -28,14 +28,9 @@ impl Machine {
         now: Now,
     ) -> Result<()> {
         if let Stage::Backoff(backoff) = self.stage
-            && backoff.asked_ms.is_none()
+            && !backoff.retry_after
         {
-            if attended && !self.grant().tree.attended {
-                let mut grant = (**self.grant()).clone();
-
-                grant.tree.attended = true;
-                self.adopt(grant)?;
-            }
+            self.attend(attended)?;
 
             return self.request(backoff.attempt, backoff.retries, now);
         }
@@ -45,12 +40,7 @@ impl Machine {
             None => Error::new("NothingToContinue"),
 
             Some(back) => {
-                if attended && !self.grant().tree.attended {
-                    let mut grant = (**self.grant()).clone();
-
-                    grant.tree.attended = true;
-                    self.adopt(grant)?;
-                }
+                self.attend(attended)?;
 
                 if let Some(to) = back {
                     self.append(Record::Rewind { to })?;
@@ -61,6 +51,17 @@ impl Machine {
         };
 
         self.effects.push(Effect::Refused { client, key, error });
+        Ok(())
+    }
+
+    fn attend(&mut self, attended: bool) -> Result<()> {
+        if attended && !self.grant().tree.attended {
+            let mut grant = (**self.grant()).clone();
+
+            grant.tree.attended = true;
+            self.adopt(grant)?;
+        }
+
         Ok(())
     }
 

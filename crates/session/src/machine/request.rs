@@ -33,7 +33,7 @@ pub(super) struct Backoff {
     pub(super) attempt: u32,
     pub(super) retries: Retries,
     pub(super) until: Moment,
-    pub(super) asked_ms: Option<u64>,
+    pub(super) retry_after: bool,
 }
 
 impl Machine {
@@ -286,7 +286,7 @@ impl Machine {
                     attempt,
                     retries,
                     until: now.at.after(wait),
-                    asked_ms: retry_after_ms,
+                    retry_after: retry_after_ms.is_some_and(|ms| ms > 0),
                 });
 
                 Ok(())
