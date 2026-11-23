@@ -42,6 +42,10 @@ pub(super) struct View {
     /// A rewind asked for under this key, and the prompt that comes back
     /// to the draft once the session has gone back.
     pub(super) rewinding: Option<(u64, String)>,
+    /// The warm asked for this session and not answered yet.
+    pub(super) warming: Option<u64>,
+    /// The queued prompts this client asked to take back.
+    pub(super) withdrawing: BTreeSet<u64>,
     /// The rows the history had on the last screen: what a page of
     /// scrolling is.
     pub(super) rows: usize,
@@ -96,6 +100,8 @@ impl View {
             deferred: None,
             answered: None,
             rewinding: None,
+            warming: None,
+            withdrawing: BTreeSet::new(),
             rows: 0,
             subscribing: false,
             reading: None,
@@ -152,15 +158,43 @@ impl View {
             self.restore(draft);
         }
 
-        // Prompts that waited were given back: this client's are the
-        // person's to send again.
-        let told = match self.given_back(&event, client) {
-            Some(text) if self.composer.is_empty() => {
-                self.restore(text);
-                Some("not sent, the turn did not end well: back in the draft".into())
-            }
-            Some(_) => Some("not sent, the turn did not end well: recall has it".into()),
-            None => told,
+        // Prompts that waited were given back: this client's, or any this
+        // client asked to withdraw, are the person's to send again.
+        let told = match &event {
+            Event::Record { record, .. } => match &**record {
+                Record::Withdrawn { inputs } => {
+                    let mut asked = BTreeSet::new();
+                    for id in inputs {
+                        if self.withdrawing.remove(id) {
+                            asked.insert(*id);
+                        }
+                    }
+
+                    // A failed or stopped turn appends `Done` (clearing `status`)
+                    // before withdrawing waiting prompts; withdrawal while a turn
+                    // is still running is manual, whether by this client or another.
+                    let manual = !asked.is_empty() || self.mirror.status.is_some();
+
+                    match self.given_back(inputs, client, &asked) {
+                        Some(text) => {
+                            let restored = self.restore(text);
+                            Some(match (manual, restored) {
+                                (true, true) => "withdrawn: back in the draft".into(),
+                                (true, false) => "withdrawn".into(),
+                                (false, true) => {
+                                    "not sent, the turn did not end well: back in the draft".into()
+                                }
+                                (false, false) => {
+                                    "not sent, the turn did not end well: recall has it".into()
+                                }
+                            })
+                        }
+                        None => told,
+                    }
+                }
+                _ => told,
+            },
+            _ => told,
         };
 
         let live = matches!(event, Event::Record { .. });
@@ -171,6 +205,10 @@ impl View {
         let live_reply = !self.mirror.stream.is_empty();
         let recorded = page::recorded(&self.mirror, &event);
         self.mirror.apply(event);
+
+        let queue = &self.mirror.glance.queue;
+        self.withdrawing
+            .retain(|id| queue.iter().any(|input| input.id == *id));
 
         if live_reply && self.mirror.stream.is_empty() {
             self.finish_reply(&recorded);
@@ -206,17 +244,12 @@ impl View {
         told
     }
 
-    /// What `client` wrote of the queued prompts `event` gives back.
-    fn given_back(&self, event: &Event, client: &str) -> Option<String> {
-        let Event::Record { record, .. } = event else {
-            return None;
-        };
-        let Record::Withdrawn { inputs } = &**record else {
-            return None;
-        };
-
+    /// What `client` wrote (or asked to withdraw) of the queued prompts `inputs` gives back.
+    fn given_back(&self, inputs: &[u64], client: &str, asked: &BTreeSet<u64>) -> Option<String> {
         let queue = self.mirror.glance.queue.iter();
-        let own = queue.filter(|input| input.client == client && inputs.contains(&input.id));
+        let own = queue.filter(|input| {
+            (input.client == client || asked.contains(&input.id)) && inputs.contains(&input.id)
+        });
         let texts: Vec<&str> = own
             .map(|input| Message::written(&input.text, input.own))
             .collect();
@@ -240,11 +273,14 @@ impl View {
         }
     }
 
-    /// Gives a prompt back to the draft, unless another was begun.
-    fn restore(&mut self, text: String) {
+    /// Gives a prompt back to the draft, unless another was begun or it does not fit.
+    fn restore(&mut self, text: String) -> bool {
         if self.composer.is_empty() && self.composer.set(text).is_ok() {
             self.base = Focus::Composer;
+            return true;
         }
+
+        false
     }
 
     fn finish_reply(&mut self, recorded: &[(Key, Key)]) {
@@ -268,6 +304,8 @@ impl View {
         self.subscribing = false;
         self.reading = None;
         self.answered = None;
+        self.warming = None;
+        self.withdrawing.clear();
     }
 
     /// Whether the owner is asked about the session at all.
@@ -308,6 +346,11 @@ impl View {
         own
     }
 
+    /// Whether `tag` was this view's warm request, which is then answered.
+    pub(super) fn warmed(&mut self, tag: u64) -> bool {
+        self.warming.take_if(|asked| *asked == tag).is_some()
+    }
+
     /// Asks the owner for what the mirror lacks, one request at a time,
     /// under the next of the client's tags.
     pub(super) fn want(&mut self, tag: &mut u64, intents: &mut Vec<Intent>) {
@@ -341,11 +384,12 @@ impl View {
 
 /// A refusal a person meets in the course of work, in words; any other by
 /// its name and what it says besides, in one line.
-fn worded(error: &str) -> String {
+pub(super) fn worded(error: &str) -> String {
     let words = match error {
         "SessionBusy" => "the session is at work",
         "NothingToContinue" => "nothing to go on with: the last answer was finished",
         "NothingToRewind" => "that is where the session is",
+        "NothingToWarm" => "nothing to warm: the conversation has not begun",
 
         _ => {
             let lines: Vec<&str> = error.lines().map(str::trim).collect();

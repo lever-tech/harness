@@ -36,7 +36,7 @@ use Action::{
     Again, Allow, Archive, Back, Before, Choose, Clear, Close, Compact, Complete, Continue, Copy,
     Delete, Deny, Edit, Effort, Explain, Focus, Fork, Help, Later, Load, Move, Name, New, Newline,
     Open, Palette, Profile, Prompt, Quit, Read, Recall, Review, Rewind, Scroll, Search, Send,
-    Sessions, Shell, Step, Stop, Switch, Toggle, Tree, Waiting, Zoom,
+    Sessions, Shell, Step, Stop, Switch, Toggle, Tree, Waiting, Warm, Withdraw, Zoom,
 };
 use lh_view::{
     command::{Focus as F, Scroll as S, Way, Zooming},
@@ -73,6 +73,12 @@ static WEB_PARITY: &[Entry] = &[
         "continue the turn that failed or was stopped",
         'A',
     ),
+    done(
+        Warm,
+        "warm the provider's cache for this conversation's prefix",
+        'C',
+    ),
+    done(Withdraw, "take a queued prompt back into the draft", 'C'),
     done(Compact, "compact the context, with a focus", 'C'),
     done(Rewind, "rewind to a point of the history", 'C'),
     done(Name, "name the conversation", 'C'),
@@ -320,6 +326,6 @@ mod tests {
             assert!(!entry.mapping.is_empty(), "{:?} says nothing", entry.action);
         }
         assert_eq!(WEB_PARITY.len(), actions.len());
-        assert_eq!(actions.len(), 68, "the terminal's commands changed");
+        assert_eq!(actions.len(), 70, "the terminal's commands changed");
     }
 }
