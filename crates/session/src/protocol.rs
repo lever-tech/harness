@@ -49,6 +49,8 @@ pub const PAGE_RECORDS: usize = 128;
 pub const PAGE_BYTES: usize = 2 * 1024 * 1024;
 /// The most bytes of one line the owner sends, excluding the line feed.
 pub const LINE_LIMIT: usize = RECORD_LIMIT + 64 * 1024;
+/// The most files a single `Up::Prompt` may name in `load`.
+pub const LOAD_LIMIT: usize = 64;
 
 /// Maximum UTF-8 bytes of a [`WireError`] code.
 pub const ERROR_CODE_LIMIT: usize = 64;

@@ -7,12 +7,12 @@ use crate::{
 };
 use lh_core::{
     argv::LAUNCHER_LIMIT,
-    error::{Error, Result},
+    error::{Error, Fact, Result},
     record::InputOrigin,
 };
 use lh_session::{
     machine::{Input, settings::SettingsChange},
-    protocol::{Down, Event, Greeting, Launch, Up, VERSION, WireError, valid_client},
+    protocol::{Down, Event, Greeting, LOAD_LIMIT, Launch, Up, VERSION, WireError, valid_client},
     record::{Record, Seq},
 };
 use std::{
@@ -428,6 +428,17 @@ impl Connection {
                 text,
                 load,
             } => {
+                if load.len() > LOAD_LIMIT {
+                    let error = Error::new("InvalidPrompt").with(Fact::Reason(format!(
+                        "at most {LOAD_LIMIT} files can be loaded with a prompt"
+                    )));
+                    self.output.send(Down::Failed {
+                        tag,
+                        error: WireError::from(&error),
+                    });
+                    return;
+                }
+
                 let input = Input::Prompt {
                     own: None,
                     files: Vec::new(),
