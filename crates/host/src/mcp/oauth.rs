@@ -39,7 +39,21 @@ impl OAuth {
         }
     }
 
-    pub(super) fn token(&mut self, until: Until<'_>) -> Result<String> {
+    fn identity_for(
+        &self,
+        issuer: &str,
+        client_id: String,
+        login_id: Option<String>,
+    ) -> Option<super::Identity> {
+        login_id.map(|login_id| super::Identity {
+            binding: self.store.binding.clone(),
+            issuer: issuer.into(),
+            client_id,
+            login_id,
+        })
+    }
+
+    pub(super) fn token(&mut self, until: Until<'_>) -> Result<(String, Option<super::Identity>)> {
         let held = self.store.lock(&self.net.clock, until)?;
         let record = held.read()?.ok_or(Error::new("LoginRequired"))?;
         let old = record.token.ok_or(Error::new("LoginRequired"))?;
@@ -62,16 +76,44 @@ impl OAuth {
             return Err(Error::new("LoginRequired"));
         }
         if old.refresh_at_ms > self.net.clock.wall_ms() {
+            let identity = self.identity_for(&oauth.issuer, old.client_id, old.login_id);
             self.generation = Some(record.generation);
-            return Ok(old.access_token);
+            return Ok((old.access_token, identity));
         }
         if old.refresh_token.is_none() {
             return Err(Error::new("LoginRequired"));
         }
-        let meta = discovery::discover(&self.remote, oauth, &mut self.net, until)?;
-        // Serialize, reread, then durably tombstone before the single-use refresh.
-        let pending = held.put(None, Some(&record.generation))?;
-        let next = token::refresh(&mut self.net, &self.remote, &meta, old, until)?;
+        let (pending, endpoint) = if let Some(endpoint) = old.token_endpoint.as_deref() {
+            // Serialize, reread, then durably tombstone before the single-use refresh.
+            let pending = held.put(None, Some(&record.generation))?;
+            if let Some(next) = token::refresh(&mut self.net, &self.remote, endpoint, &old, until)?
+            {
+                return self.save(&held, next, &pending, until);
+            }
+            // 404/405: cached endpoint did not exist, so the refresh token was not consumed.
+            let meta = match discovery::discover(&self.remote, oauth, &mut self.net, until) {
+                Ok(meta) => meta,
+                Err(error) => {
+                    let restored = Token {
+                        token_endpoint: None,
+                        ..old
+                    };
+                    let _ = held.put(Some(restored), Some(&pending));
+                    return Err(error);
+                }
+            };
+            if meta.token_endpoint == endpoint {
+                return Err(Error::new("LoginRequired"));
+            }
+            (pending, meta.token_endpoint)
+        } else {
+            let meta = discovery::discover(&self.remote, oauth, &mut self.net, until)?;
+            // Serialize, reread, then durably tombstone before the single-use refresh.
+            let pending = held.put(None, Some(&record.generation))?;
+            (pending, meta.token_endpoint)
+        };
+        let next = token::refresh(&mut self.net, &self.remote, &endpoint, &old, until)?
+            .ok_or(Error::new("LoginRequired"))?;
         self.save(&held, next, &pending, until)
     }
 
@@ -81,16 +123,25 @@ impl OAuth {
         next: Token,
         expected: &str,
         until: Until<'_>,
-    ) -> Result<String> {
+    ) -> Result<(String, Option<super::Identity>)> {
         check(&self.net.clock, until)?;
+        let issuer = self
+            .remote
+            .oauth
+            .as_ref()
+            .ok_or(Error::new("McpOAuthNotConfigured"))?
+            .issuer
+            .clone();
         let access = next.access_token.clone();
+        let identity = self.identity_for(&issuer, next.client_id.clone(), next.login_id.clone());
         let refresh_at = next.refresh_at_ms;
-        self.generation = Some(held.put(Some(next), Some(expected))?);
+        let generation = held.put(Some(next), Some(expected))?;
         check(&self.net.clock, until)?;
         if refresh_at <= self.net.clock.wall_ms() {
             return Err(Error::new("LoginRequired"));
         }
-        Ok(access)
+        self.generation = Some(generation);
+        Ok((access, identity))
     }
 
     pub(super) fn refused(&mut self) {
@@ -159,6 +210,7 @@ impl OAuth {
         if held.read()?.as_ref().map(|r| r.generation.as_str()) != Some(initial.as_str()) {
             return Err(Error::new("OAuthLoginSuperseded"));
         }
+        let login_id = file::random()?;
         let next = token::grant(
             &mut self.net,
             &meta.token_endpoint,
@@ -166,6 +218,7 @@ impl OAuth {
             &client_id,
             None,
             &meta.scopes,
+            Some(login_id),
             until,
         )?;
         self.save(&held, next, &initial, until)?;
@@ -199,6 +252,13 @@ fn authorization(
 }
 fn safe(error: Error) -> Error {
     Error::new(error.name())
+}
+
+#[cfg(test)]
+impl OAuth {
+    pub(crate) fn script_net(&mut self, replies: Vec<Vec<u8>>) -> tests::Sent {
+        tests::script(&mut self.net, replies)
+    }
 }
 
 #[cfg(test)]

@@ -181,10 +181,25 @@ pub(crate) trait Transport: Send {
     fn close(&mut self);
 }
 
+/// Stable cryptographic identity for same-principal OAuth token rotation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Identity {
+    pub binding: String,
+    pub issuer: String,
+    pub client_id: String,
+    pub login_id: String,
+}
+
+pub(crate) type Headers = Vec<(String, String)>;
+
 /// What proves us to one server. Knows credentials, not messages.
 pub(crate) trait Credentials: Send {
-    fn headers(&mut self, until: Until<'_>) -> Result<Vec<(String, String)>, Failure>;
+    fn headers(&mut self, until: Until<'_>) -> Result<Headers, Failure>;
     fn refused(&mut self, challenge: &str);
+    fn acquire(&mut self, until: Until<'_>) -> Result<(Headers, Option<Identity>), Failure> {
+        let headers = self.headers(until)?;
+        Ok((headers, None))
+    }
 }
 
 /// The lazy servers owned by one host, serialized individually, never across I/O.
