@@ -51,7 +51,7 @@ fields!(MODEL {
 fields!(PROVIDER {
     endpoint: "URL" => "Required endpoint; plain HTTP requires loopback or allow_http.",
     wire: "chat_completions | openai_responses | anthropic_messages" => "Request format; default chat_completions.",
-    api_key_command: "text" => "Command printing a key, at most 8192 bytes; runs only at a request.",
+    api_key_command: "text" => "Command printing a key, at most 4096 bytes; runs only at a request.",
     ca_file: "PATH" => "CA roots replacing the system roots.",
     allow_http: "boolean" => "Allow plaintext to non-loopback hosts; default false.",
     proxy_env: "boolean" => "Use proxy environment variables; default false.",
@@ -64,7 +64,7 @@ fields!(SERVER {
     dialect: "current | legacy" => "Protocol dialect; unset discovers it.",
     credential_command: "[PROGRAM, ARG...]" => "Lazy HTTP credential command, redacted in show.",
     oauth: "{issuer, client_id, scopes, callback_port}" => "Pinned HTTPS public-client OAuth settings.",
-    timeout_s: "1 to 1800" => "Server operation deadline.",
+    timeout_s: "1 to 1800" => "Server operation deadline; default 60 seconds.",
 });
 fields!(POLICY {
     SHELL: "rules or action" => "The whole-call regex rules of the shell of this name, in written order; last match wins.",
@@ -140,10 +140,11 @@ pub(crate) const RECORDS: &[(&str, &[Field])] = &[
 pub(crate) struct Record<'a> {
     pub(crate) tree: &'a Tree,
     pub(crate) at: At<'a>,
+    schema: &'static [Field],
     fields: BTreeMap<&'a str, At<'a>>,
 }
 impl<'a> Record<'a> {
-    pub(crate) fn read(tree: &'a Tree, at: At<'a>, fields: &[Field]) -> Result<Self> {
+    pub(crate) fn read(tree: &'a Tree, at: At<'a>, fields: &'static [Field]) -> Result<Self> {
         Self::open(tree, at, fields, fields, |_| false)
     }
     /// As `read`, of a record whose keys are also names the file gives:
@@ -151,7 +152,7 @@ impl<'a> Record<'a> {
     pub(crate) fn keyed(
         tree: &'a Tree,
         at: At<'a>,
-        fields: &[Field],
+        fields: &'static [Field],
         named: impl Fn(&str) -> bool,
     ) -> Result<Self> {
         Self::open(tree, at, fields, &fields[1..], named)
@@ -161,7 +162,7 @@ impl<'a> Record<'a> {
     fn open(
         tree: &'a Tree,
         at: At<'a>,
-        fields: &[Field],
+        fields: &'static [Field],
         own: &[Field],
         named: impl Fn(&str) -> bool,
     ) -> Result<Self> {
@@ -212,6 +213,7 @@ impl<'a> Record<'a> {
         Ok(Self {
             tree,
             at,
+            schema: fields,
             fields: values,
         })
     }
@@ -234,20 +236,15 @@ impl<'a> Record<'a> {
     pub(crate) fn typed<T: DeserializeOwned>(&self, name: &'static str) -> Result<Option<T>> {
         self.get(name).map(|at| self.tree.typed(at)).transpose()
     }
+    pub(crate) fn owns(&self, error: &Error) -> bool {
+        error_field(error).is_some_and(|name| self.schema.iter().any(|field| field.name == name))
+    }
     pub(crate) fn locate(&self, error: Error) -> Error {
-        let field = error.facts().iter().find_map(|fact| match fact {
-            Fact::Field(name) => Some(*name),
-            _ => None,
-        });
-        let name = match field {
-            Some("reasoning_effort") => "effort",
-            Some("reasoning_efforts") => "efforts",
-            Some("model") => "id",
-            Some(name) => name,
-            None if error.name() == "InvalidExtraBody" => "extra_body",
-            None => "",
-        };
-        let at = self.get(name).unwrap_or(self.at);
+        let name = error_field(&error).unwrap_or("");
+        let at = self
+            .get(name)
+            .map(|at| self.tree.input(at).unwrap_or(at))
+            .unwrap_or(self.at);
         let location = self.tree.fail(at, error.name(), "");
         let mut error = error;
         for fact in location.facts() {
@@ -257,4 +254,11 @@ impl<'a> Record<'a> {
         }
         error
     }
+}
+
+fn error_field(error: &Error) -> Option<&'static str> {
+    error.facts().iter().find_map(|fact| match fact {
+        Fact::Field(name) => Some(*name),
+        _ => None,
+    })
 }

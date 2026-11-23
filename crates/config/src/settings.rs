@@ -29,6 +29,22 @@ pub const IDLE_TIMEOUT_S: u32 = 120;
 /// The `mcp` tool's call limit when neither the call nor the server names
 /// one, in seconds.
 pub const MCP_TIMEOUT_S: u32 = 60;
+/// Longest `api_key_command` allowed, in bytes.
+pub const API_KEY_COMMAND_LIMIT: usize = 4096;
+/// Tokens kept free at compaction when `compact_reserve` is unset.
+pub const COMPACT_RESERVE_DEFAULT: u32 = 32000;
+/// Agents of one session's whole tree allowed to run at once when unset.
+pub const MAX_RUNNING_AGENTS_DEFAULT: u32 = 32;
+/// Maximum value of `max_running_agents`.
+pub const MAX_RUNNING_AGENTS_LIMIT: u32 = 1024;
+/// Elapsed retry budget when `retry_budget_s` is unset, in seconds.
+pub const RETRY_BUDGET_S_DEFAULT: u32 = 300;
+/// Maximum value of `retry_budget_s`, in seconds.
+pub const RETRY_BUDGET_S_LIMIT: u32 = 1800;
+/// Longest `model.id` allowed, in bytes.
+pub const MODEL_ID_LIMIT: usize = 256;
+/// Longest encoded `extra_body` allowed, in bytes.
+pub const EXTRA_BODY_LIMIT: usize = 4096;
 /// The selected profile, including its resolved model, provider and host paths.
 #[derive(Clone)]
 pub struct Profile {
@@ -45,11 +61,12 @@ pub struct Profile {
     pub cost: Option<Cost>,
     pub context_tokens: Option<Int<1, 1_000_000_000>>,
     pub compact_threshold: Option<Int<1, 1_000_000_000>>,
+    pub compact_reserve: Int<1, 1_000_000_000>,
     pub compaction: lh_core::compaction::Policy,
     pub media: Vec<Kind>,
     pub mcp: Vec<McpEntry>,
     pub agents: Vec<String>,
-    pub max_running_agents: Int<1, 1024>,
+    pub max_running_agents: Int<1, MAX_RUNNING_AGENTS_LIMIT>,
     pub extra_body: Option<Map<String, Value>>,
     /// The shells in the order written, each a tool of its name.
     pub shells: Vec<ShellSpec>,
@@ -68,7 +85,7 @@ pub struct Profile {
     pub ca_file: Option<PathBuf>,
     pub allow_http: bool,
     pub proxy_env: bool,
-    pub retry_budget_s: u32,
+    pub retry_budget_s: Int<0, RETRY_BUDGET_S_LIMIT>,
     /// `hidden: true`: left out of the listing, while its name and an
     /// `agents` entry still reach it.
     pub hidden: bool,
@@ -119,10 +136,10 @@ impl Profile {
         }
         let offered = |effort: &Effort| self.wire.efforts().contains(effort);
         if !self.effort.iter().all(offered) {
-            return Err(Error::new("InvalidConfig").field("reasoning_effort"));
+            return Err(Error::new("InvalidConfig").field("effort"));
         }
         if !self.efforts.iter().flatten().all(offered) {
-            return Err(Error::new("InvalidConfig").field("reasoning_efforts"));
+            return Err(Error::new("InvalidConfig").field("efforts"));
         }
 
         Ok(())
@@ -132,15 +149,15 @@ impl Profile {
     fn validate(&self) -> Result<()> {
         let efforts = self.efforts.as_deref();
         let invalid = |field| Err(Error::new("InvalidConfig").field(field));
-        if !text::valid(&self.id, 256) {
-            return invalid("model");
+        if !text::valid(&self.id, MODEL_ID_LIMIT) {
+            return invalid("id");
         }
         // The default config's ChatGPT profile ships without a model: one
         // the provider would refuse is refused here, before any request.
         if self.id == "MODEL" {
-            let fix = "set model to the provider's model id".into();
+            let fix = "set id to the provider's model id".into();
             return Err(Error::new("InvalidConfig")
-                .field("model")
+                .field("id")
                 .with(Fact::Detail("fix", fix)));
         }
         // A reply as long as the window leaves no room for the prompt.
@@ -150,7 +167,7 @@ impl Profile {
             return invalid("max_tokens");
         }
         if !efforts.is_none_or(|efforts| valid_efforts(efforts, self.effort)) {
-            return invalid("reasoning_efforts");
+            return invalid("efforts");
         }
         if !self.cost.is_none_or(|cost| cost.valid()) {
             return invalid("cost");
@@ -165,7 +182,7 @@ impl Profile {
             return Err(Error::new("InvalidTransport").field("endpoint"));
         }
         let command = self.api_key_command.as_deref();
-        if !command.is_none_or(|command| text::valid(command, 4096)) {
+        if !command.is_none_or(|command| text::valid(command, API_KEY_COMMAND_LIMIT)) {
             return Err(Error::new("InvalidCredentialSource").field("api_key_command"));
         }
         Ok(())
@@ -199,7 +216,7 @@ pub struct Config {
     pub profiles: Vec<String>,
     pub profile: Profile,
     /// The effort chosen over the profile's default, saved in session settings.
-    /// [`Config::reasoning_effort`] is the one sent.
+    /// [`Config::effort`] is the one sent.
     pub effort: Option<Effort>,
     pub prompts: Prompts,
     /// The configuration file, which an error names.
@@ -269,9 +286,9 @@ impl Config {
         let bad_key =
             |key: &String| key.is_empty() || key.len() > 64 || lh_wire::reserved(profile.wire, key);
         if let Some(extra) = &profile.extra_body
-            && (json::encode(extra, 4096).is_err() || extra.keys().any(bad_key))
+            && (json::encode(extra, EXTRA_BODY_LIMIT).is_err() || extra.keys().any(bad_key))
         {
-            return Err(Error::new("InvalidExtraBody"));
+            return Err(Error::new("InvalidExtraBody").field("extra_body"));
         }
         Ok(())
     }
@@ -296,7 +313,7 @@ impl Config {
     }
 
     /// The effort requests carry: the override, else the profile's.
-    pub fn reasoning_effort(&self) -> Option<Effort> {
+    pub fn effort(&self) -> Option<Effort> {
         self.effort.or(self.profile.effort)
     }
 }
@@ -377,7 +394,7 @@ pub(crate) fn frame_with_tools(cfg: &Config, used_mcp: bool, used_agent: bool) -
         endpoint: profile.endpoint.clone(),
         wire: profile.wire,
         model: profile.id.clone(),
-        effort: cfg.reasoning_effort(),
+        effort: cfg.effort(),
         max_tokens: profile.max_tokens.map(|n| n.0),
         instructions: cfg.prompts.instructions.clone(),
 

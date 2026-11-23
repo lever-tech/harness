@@ -56,7 +56,7 @@ pub(crate) fn framed(config: &Config, id: &str) -> (Frame, machine::Config) {
         shells: (config.profile.shells.iter()).map(limits).collect(),
         view: !config.profile.media.is_empty(),
         retry: Budget {
-            elapsed_ms: u64::from(config.profile.retry_budget_s) * 1000,
+            elapsed_ms: u64::from(config.profile.retry_budget_s.0) * 1000,
             seed: seed(id),
             ..Budget::default()
         },
