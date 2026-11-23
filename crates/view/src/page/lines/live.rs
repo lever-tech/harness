@@ -149,9 +149,7 @@ impl<'a> Live<'a> {
 
         match asked {
             Some(called) => {
-                let arguments = &called.call().function.arguments;
-
-                lines.extend(format::text(arguments, Style::Text, width));
+                lines.extend(format::text(&calls::review(called), Style::Text, width));
             }
 
             // Nothing recorded yet: the request itself will stand here when
@@ -168,6 +166,29 @@ impl<'a> Live<'a> {
         }
 
         lines
+    }
+
+    /// The whole of what waits on the person as plain text, for reading in an
+    /// external editor.
+    pub(crate) fn review_text(mirror: &Mirror) -> Option<String> {
+        let question = mirror.question.as_ref()?;
+        let asked = mirror.history().waiting(&question.call);
+        let title = match asked {
+            Some(called) => format!("tool · {}", called.call().function.name),
+            None => format!("approval · {}", question.call),
+        };
+        let mut parts = vec![title, question.why.clone()];
+
+        match asked {
+            Some(called) => parts.push(calls::review(called)),
+            None => parts.push("the request is not in the session's records yet".into()),
+        }
+
+        for load in &question.loads {
+            parts.push(given(load));
+        }
+
+        Some(parts.join("\n"))
     }
 
     /// The phase in the composer border. Approval already has its own controls.

@@ -24,6 +24,20 @@ use std::{
 /// Records read back at a time: the most the owner gives in one page.
 const PAGE: usize = 4;
 
+/// Why this view is asking the owner for earlier records.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Fetch {
+    /// No extra page requested beyond the initial window.
+    #[default]
+    None,
+    /// Fetch one more page (scroll near top, step up near top, or search).
+    Page,
+    /// Keep fetching until record 0 arrives (`g g`).
+    First,
+    /// Keep fetching until a prompt before the cursor arrives (`[ [`).
+    PrevPrompt,
+}
+
 pub(super) struct View {
     pub(super) session: String,
     pub(super) mirror: Mirror,
@@ -53,8 +67,8 @@ pub(super) struct View {
     subscribing: bool,
     /// The page asked for and not answered yet.
     reading: Option<u64>,
-    /// The person wants to see further back than the window goes.
-    pub(super) further: bool,
+    /// Why the person wants to see further back than the window goes.
+    pub(super) fetch: Fetch,
     /// The last prompt sent, until the session has it: to give back if
     /// the session refuses it, and to send again if the connection went.
     pub(super) sent: Option<Sent>,
@@ -105,7 +119,7 @@ impl View {
             rows: 0,
             subscribing: false,
             reading: None,
-            further: false,
+            fetch: Fetch::None,
             sent: None,
             status_ms: 0,
             seen: None,
@@ -303,6 +317,7 @@ impl View {
         self.mirror.lose();
         self.subscribing = false;
         self.reading = None;
+        self.fetch = Fetch::None;
         self.answered = None;
         self.warming = None;
         self.withdrawing.clear();
@@ -328,11 +343,22 @@ impl View {
         !matches!(self.mirror.want(false), Some(Want::Subscribe))
     }
 
-    /// Takes the records asked for with `tag`.
-    pub(super) fn page(&mut self, tag: u64, from: Seq, records: Vec<Arc<Record>>) {
-        if self.settle(tag) {
-            self.mirror.page(from, records);
+    /// Takes the records asked for with `tag`. Returns whether `tag` was
+    /// this view's request.
+    pub(super) fn page(&mut self, tag: u64, from: Seq, records: Vec<Arc<Record>>) -> bool {
+        if self.reading != Some(tag) {
+            return false;
         }
+        self.reading = None;
+
+        let before = self.mirror.history().first();
+        self.mirror.page(from, records);
+        let after = self.mirror.history().first();
+
+        if self.fetch == Fetch::Page || after == before {
+            self.fetch = Fetch::None;
+        }
+        true
     }
 
     /// Whether `tag` was this view's request, which is then answered.
@@ -341,7 +367,7 @@ impl View {
 
         if own {
             self.reading = None;
-            self.further = false;
+            self.fetch = Fetch::None;
         }
         own
     }
@@ -358,7 +384,7 @@ impl View {
             return;
         }
 
-        match self.mirror.want(self.further) {
+        match self.mirror.want(self.fetch != Fetch::None) {
             Some(Want::Subscribe) if !self.subscribing => {
                 self.subscribing = true;
                 intents.push(Intent::Send(Up::Subscribe {
