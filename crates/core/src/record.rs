@@ -105,9 +105,10 @@ pub struct McpRecord {
     pub load: Option<String>,
 }
 
-/// What a turn runs with and the request never carries: the session's name,
-/// the profile and explicit effort that answer, optionally the shells, all
-/// of them, in place of the header's, and what the person turned off.
+/// What a turn runs with besides the frame: the session's name, the profile
+/// and effort (profile default or override) that answer, optionally the
+/// shells, all of them, in place of the header's, and what the person turned
+/// off.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
@@ -225,12 +226,6 @@ impl Frame {
         })
     }
 }
-/// One HTTP exchange with the model, as raw facts: never content, a key, or
-/// a header. `retry_ms` is set when another attempt follows. `output_ms` is
-/// when the stream's output first and last grew, since the attempt began, and
-/// `answer_ms` the same for the answer alone. `body_sha256` is a short hash
-/// of the request body: two requests that share a prefix share it, so a
-/// cache hit or a prefix break is auditable.
 /// Whether a request answers the user, prepares a context checkpoint, or
 /// keeps the prefix a provider caches.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -248,6 +243,12 @@ impl Purpose {
     }
 }
 
+/// One HTTP exchange with the model, as raw facts: never content, a key, or
+/// a header. `retry_ms` is set when another attempt follows. `output_ms` is
+/// when the stream's output first and last grew, since the attempt began, and
+/// `answer_ms` the same for the answer alone. `body_sha256` is a short hash
+/// of the request body: two requests that share a prefix share it, so a
+/// cache hit or a prefix break is auditable.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Attempt {
@@ -441,5 +442,32 @@ mod tests {
             assert_eq!(total.prompt, if metered { 100 } else { 0 });
             assert_eq!(total.completion, u64::from(metered));
         }
+    }
+
+    #[test]
+    fn attempt_purpose_serde_and_legacy_field_rejection() {
+        let reply = Attempt::default();
+        let encoded = serde_json::to_value(&reply).unwrap();
+        assert!(encoded.get("purpose").is_none());
+        let decoded: Attempt = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.purpose, Purpose::Reply);
+
+        for (purpose, wire) in [(Purpose::Summary, "summary"), (Purpose::Warm, "warm")] {
+            let attempt = Attempt {
+                purpose,
+                ..Attempt::default()
+            };
+            let encoded = serde_json::to_value(&attempt).unwrap();
+            assert_eq!(encoded["purpose"], wire);
+            let decoded: Attempt = serde_json::from_value(encoded).unwrap();
+            assert_eq!(decoded.purpose, purpose);
+        }
+
+        let mut legacy = serde_json::to_value(Attempt::default()).unwrap();
+        legacy["summary"] = json!(true);
+        assert!(serde_json::from_value::<Attempt>(legacy).is_err());
+
+        let legacy_result = json!({"status": "exited", "artifact": "old"});
+        assert!(serde_json::from_value::<crate::conversation::ToolResult>(legacy_result).is_err());
     }
 }

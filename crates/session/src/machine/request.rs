@@ -119,11 +119,10 @@ impl Machine {
             started: now.at,
         });
 
-        let effort = self
-            .state
-            .settings()
-            .and_then(|settings| settings.effort)
-            .or(self.config.default_effort);
+        let effort = match self.state.settings() {
+            Some(settings) => settings.effort,
+            None => self.config.default_effort,
+        };
         let request = Request {
             purpose,
             frame,
@@ -323,7 +322,7 @@ impl Machine {
             None => match requesting.mode {
                 // A reply the budget cut is what a warm asked for: the
                 // provider kept the prompt either way.
-                RequestMode::Warm if cut(&error) => self.warmed(None, now),
+                RequestMode::Warm if cut_warm => self.warmed(None, now),
                 RequestMode::Warm => self.warmed(Some(error), now),
                 _ if cancelled => self.finish(Outcome::Cancelled, None, now),
                 RequestMode::Reply

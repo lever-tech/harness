@@ -1141,3 +1141,89 @@ fn toggling_effort_preserves_measurement_writes_no_frame_and_keeps_default_effor
     let (_, request) = resumed.request_body();
     assert_eq!(request.effort, Some(Effort::High));
 }
+
+#[test]
+fn clearing_effort_does_not_resurrect_profile_default_and_rename_preserves_it() {
+    let mut cfg = auto();
+    cfg.default_effort = Some(Effort::Low);
+    let mut session = Session::new(cfg);
+
+    // Renaming before any Settings record exists preserves the profile default effort.
+    change(&mut session, named("renamed"));
+    assert_eq!(settings(&session).effort, Some(Effort::Low));
+    assert_eq!(session.machine.state().glance().effort, Some(Effort::Low));
+
+    session.prompt("first");
+    let (id, request) = session.request_body();
+    assert_eq!(request.effort, Some(Effort::Low));
+    session.feed(Input::Replied {
+        request: id,
+        exchange: Box::new(answer("done")),
+    });
+
+    // Clearing effort to None stays None on Glance and subsequent requests.
+    change(&mut session, effort(None));
+    assert_eq!(settings(&session).effort, None);
+    assert_eq!(session.machine.state().glance().effort, None);
+
+    session.prompt("second");
+    let (_, request) = session.request_body();
+    assert_eq!(request.effort, None);
+}
+
+#[test]
+fn profile_switch_inherits_new_default_effort_unless_explicitly_overridden() {
+    let mut session = Session::new(auto());
+    let mut frame = session.machine.state().frame().unwrap().clone();
+    frame.model = "other-model".into();
+
+    let mut other_cfg = config(serde_json::json!({}));
+    other_cfg.grant.layers[0].profile = "other".into();
+    other_cfg.default_effort = Some(Effort::Medium);
+
+    change(
+        &mut session,
+        SettingsChange {
+            profile: Some("other".into()),
+            effort: Some(other_cfg.default_effort),
+            frame: Some(frame.clone()),
+            config: Some(other_cfg.clone()),
+            ..SettingsChange::default()
+        },
+    );
+    assert_eq!(settings(&session).effort, Some(Effort::Medium));
+    assert_eq!(
+        session.machine.state().glance().effort,
+        Some(Effort::Medium)
+    );
+
+    session.prompt("inherited");
+    let (id, request) = session.request_body();
+    assert_eq!(request.effort, Some(Effort::Medium));
+    session.feed(Input::Replied {
+        request: id,
+        exchange: Box::new(answer("done")),
+    });
+
+    // Switching with an explicit effort override keeps the override instead of the default.
+    let mut third_cfg = other_cfg;
+    third_cfg.grant.layers[0].profile = "third".into();
+    third_cfg.default_effort = Some(Effort::Low);
+
+    change(
+        &mut session,
+        SettingsChange {
+            profile: Some("third".into()),
+            effort: Some(Some(Effort::High)),
+            frame: Some(frame),
+            config: Some(third_cfg),
+            ..SettingsChange::default()
+        },
+    );
+    assert_eq!(settings(&session).effort, Some(Effort::High));
+    assert_eq!(session.machine.state().glance().effort, Some(Effort::High));
+
+    session.prompt("overridden");
+    let (_, request) = session.request_body();
+    assert_eq!(request.effort, Some(Effort::High));
+}

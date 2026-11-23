@@ -455,7 +455,7 @@ impl History {
 
         if let Some((turn, _)) = self.turn() {
             turn.usage.count(attempt);
-            if !summary && turn.first_output_ms.is_none() {
+            if attempt.purpose == Purpose::Reply && turn.first_output_ms.is_none() {
                 turn.first_output_ms = attempt.output_ms.map(|[first, _]| first);
             }
         }
@@ -492,7 +492,11 @@ impl History {
         let Some(usage) = attempt.usage.filter(|_| !summary) else {
             return;
         };
-        let tokens = usage.prompt_tokens + usage.completion_tokens;
+        // A warm's reply is discarded and never enters the context.
+        let tokens = match attempt.purpose {
+            Purpose::Warm => usage.prompt_tokens,
+            Purpose::Reply | Purpose::Summary => usage.prompt_tokens + usage.completion_tokens,
+        };
         self.measured = Some(tokens);
 
         if let Some(id) = self.unmeasured.take()
