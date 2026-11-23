@@ -421,4 +421,41 @@ mod tests {
         assert!(text.contains("HEAD_🚀_MARKER"));
         assert!(text.contains("TAIL_🚀_MARKER"));
     }
+
+    #[test]
+    fn input_rejects_load_over_value_limit() {
+        let dir = lh_testkit::tempdir();
+        let config_path = dir.path().join("config");
+        lh_testkit::write(
+            &config_path,
+            lh_testkit::config(serde_json::json!({
+                "endpoint": "https://fixture.invalid/model",
+                "model": "fixture",
+            })),
+        );
+        let config = lh_host::config::Config::load(&config_path, None).unwrap();
+        let clock = lh_host::clock::Clock::test(None);
+        let settings = Settings {
+            servers: lh_host::mcp::Servers::configured(clock.clone(), &config),
+            config,
+            clock,
+            directory: dir.path().into(),
+            key: String::new(),
+            affinity: std::sync::Mutex::new(None),
+        };
+        let oversized = Load {
+            slot: "stdin".into(),
+            name: "huge.png".into(),
+            value: Ref {
+                id: lh_core::value::Id::of(&[0xaa; 32]),
+                kind: Kind::Bytes,
+                bytes: VALUE_LIMIT + 1,
+                media: Some("image/png".into()),
+                partial: false,
+                lines: None,
+            },
+        };
+        let err = input(&settings, &[oversized], "stdin").unwrap_err();
+        assert_eq!(err.name(), "ValueLimit");
+    }
 }

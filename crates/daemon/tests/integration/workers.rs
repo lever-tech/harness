@@ -885,3 +885,67 @@ fn non_utf8_media_files_attach_to_objects_with_basename_and_enforce_limits() {
         .report(false);
     assert!(err.contains("is GIF; this model takes"), "{err}");
 }
+
+#[test]
+fn along_refuses_disallowed_media_and_avoids_orphan_objects_on_preflight_failure() {
+    use lh_core::media::FILES_LIMIT;
+
+    let root = tempdir();
+    let at = |name: &str| root.path().join(name);
+    fs::create_dir_all(at("docs")).unwrap();
+    let png = tiny_png();
+    fs::write(at("docs/shot.png"), &png).unwrap();
+    fs::write(at("docs/doc.pdf"), b"%PDF-1.7\nbody\n%%EOF").unwrap();
+
+    // Empty `profile.media` refuses non-UTF-8 PNG as "is not text" and creates no objects/.
+    let mut no_media = Session::configured(
+        "http://127.0.0.1:1",
+        "chat_completions",
+        json!({"mounts": {"docs": at("docs")}}),
+    );
+    let mut prompt = "look".to_owned();
+    let mut files = Vec::new();
+    let err = no_media
+        .actor
+        .workers()
+        .loaded(&mut prompt, &mut files, &["docs/shot.png".into()])
+        .unwrap_err()
+        .report(false);
+    assert!(err.contains("is not text"), "{err}");
+    assert!(!no_media.root.path().join("objects").exists());
+
+    // PNG-only profile refuses PDF without writing any objects.
+    let mut png_only = Session::configured(
+        "http://127.0.0.1:1",
+        "chat_completions",
+        json!({"mounts": {"docs": at("docs")}, "media": ["image/png"]}),
+    );
+    let mut prompt = "look".to_owned();
+    let mut files = Vec::new();
+    let err = png_only
+        .actor
+        .workers()
+        .loaded(
+            &mut prompt,
+            &mut files,
+            &["docs/shot.png".into(), "docs/doc.pdf".into()],
+        )
+        .unwrap_err()
+        .report(false);
+    assert!(err.contains("is PDF; this model takes PNG"), "{err}");
+    assert!(
+        !png_only.root.path().join("objects").exists(),
+        "failed preflight must not leave orphan objects from earlier entries"
+    );
+
+    // 17 PNGs refused in preflight before writing any objects.
+    let too_many: Vec<String> = (0..=FILES_LIMIT).map(|_| "docs/shot.png".into()).collect();
+    let err = png_only
+        .actor
+        .workers()
+        .loaded(&mut prompt, &mut files, &too_many)
+        .unwrap_err()
+        .report(false);
+    assert!(err.contains("at most 16 files"), "{err}");
+    assert!(!png_only.root.path().join("objects").exists());
+}

@@ -1,6 +1,6 @@
 //! MCP values preserve the wire's JSON; model text is a separate bounded view.
 use super::*;
-use lh_core::media::{FILE_LIMIT, FILES_LIMIT, Media};
+use lh_core::media::{FILES_LIMIT, Media};
 use lh_core::value::{Kind, PARTS_LIMIT, Part, Ref, VALUE_LIMIT};
 use lh_host::{executor, media};
 use serde_json::value::RawValue;
@@ -263,13 +263,16 @@ fn block_value(
             if !value.valid() {
                 value.media = None;
             }
+            // MCP transports cap responses at `OUTPUT_LIMIT` (== `VALUE_LIMIT`),
+            // so `value` already holds the unclipped object in `objects/`.
             let attached = if attachable
-                && bytes.len() <= FILE_LIMIT
+                && !value.partial
+                && bytes.len() as u64 <= VALUE_LIMIT
                 && let Some(allowed) = allowed_media
                 && let Ok(detected) = media::detect(&bytes, allowed, kind.unwrap_or("block"))
             {
-                if bytes.len() as u64 > VALUE_LIMIT {
-                    objects.put(&bytes, FILE_LIMIT as u64, Kind::Bytes)?;
+                if value.media.is_none() {
+                    value.media = Some(detected.kind.mime().into());
                 }
                 Some(detected)
             } else {
