@@ -505,7 +505,6 @@ impl App {
         if priced {
             said.push((Style::Muted, format!("· {} ", dollars(spent))));
         }
-        let _ = own;
         if let Some(context) = self.context() {
             said.push((Style::Muted, format!("· {context} ")));
         }

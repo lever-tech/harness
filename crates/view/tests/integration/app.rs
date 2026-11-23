@@ -712,6 +712,44 @@ fn the_border_counts_the_agents_at_work_and_the_history_names_none_of_them() {
     assert!(!shown.contains("other"));
 }
 
+#[test]
+fn done_settles_replayed_prompt_so_it_is_not_sent_again() {
+    let mut app = following();
+    kind(&mut app, "replay me");
+    let first = enter(&mut app);
+    assert!(
+        first
+            .iter()
+            .any(|intent| matches!(intent, Intent::Send(Up::Prompt { key: 1, .. })))
+    );
+
+    // Lose the connection before the input record arrives, then reconnect to a
+    // session whose head has no catchup (e.g. turn finished while offline).
+    app.handle(Occurrence::Lost(None), 1);
+    let replayed = asked(app.handle(Occurrence::Found, 2));
+    app.handle(head(5), 3);
+    let replay_tag = replayed
+        .iter()
+        .find_map(|intent| match intent {
+            Intent::Send(Up::Prompt { tag, key: 1, .. }) => Some(*tag),
+            _ => None,
+        })
+        .expect("replayed prompt after reconnect");
+
+    // Daemon deduplicates the replay and replies Down::Done { tag }.
+    app.handle(Occurrence::Down(Down::Done { tag: replay_tag }), 4);
+
+    // A subsequent disconnect + reconnect must not replay the settled prompt.
+    app.handle(Occurrence::Lost(None), 5);
+    let second = asked(app.handle(Occurrence::Found, 6));
+    assert!(
+        !second
+            .iter()
+            .any(|intent| matches!(intent, Intent::Send(Up::Prompt { .. }))),
+        "settled prompt must not be re-sent: {second:?}"
+    );
+}
+
 /// An app that follows a session of two turns: records 0 to 7.
 fn talked() -> App {
     let mut app = following();

@@ -692,12 +692,11 @@ fn a_profile_is_read_by_the_workers_and_taken_up_only_once_the_session_has_it() 
     let dir = Dir::new();
     let mut actor = create(&dir);
     let (taken, events) = channel();
-    let profile = |key, name: &str| {
+    let profile = |name: &str| {
         let change = SettingsChange {
             profile: Some(name.into()),
             ..SettingsChange::default()
         };
-        let _ = key;
         let input = Input::Settings {
             change: Box::new(change),
         };
@@ -708,13 +707,12 @@ fn a_profile_is_read_by_the_workers_and_taken_up_only_once_the_session_has_it() 
             taken: taken.clone().into(),
         }
     };
-    let shell = |key, name: &str, words: &[&str]| {
+    let shell = |name: &str, words: &[&str]| {
         let words = words.iter().map(|word| (*word).to_owned()).collect();
         let change = SettingsChange {
             shell: Some((name.into(), words)),
             ..SettingsChange::default()
         };
-        let _ = key;
         let input = Input::Settings {
             change: Box::new(change),
         };
@@ -734,26 +732,26 @@ fn a_profile_is_read_by_the_workers_and_taken_up_only_once_the_session_has_it() 
     // A session at work is refused before anything is read.
     actor.deliver(prompt(1, "hello"), now(1_000));
     asked(&mut actor);
-    actor.deliver(profile(2, "other"), now(1_100));
+    actor.deliver(profile("other"), now(1_100));
     assert_eq!(asked(&mut actor), [Asked::Adopt(false)]);
     assert_eq!(refused(&events).as_deref(), Some("SessionBusy"));
     actor.deliver(replied(1, answer("hi")), now(1_500));
 
     // What the workers cannot read is refused in their words.
-    actor.deliver(profile(3, "nosuch"), now(2_000));
+    actor.deliver(profile("nosuch"), now(2_000));
     let nosuch = [Asked::Remake("nosuch".into()), Asked::Adopt(false)];
     assert_eq!(asked(&mut actor), nosuch);
     assert_eq!(refused(&events).as_deref(), Some("UnknownProfile"));
 
     // What the session does not take, the workers do not take up.
     let end = lines(&dir.log());
-    actor.deliver(profile(4, "broken"), now(2_100));
+    actor.deliver(profile("broken"), now(2_100));
     let broken = [Asked::Remake("broken".into()), Asked::Adopt(false)];
     assert_eq!(asked(&mut actor), broken);
     assert_eq!(refused(&events).as_deref(), Some("InvalidRecord"));
     assert_eq!(lines(&dir.log()), end);
 
-    actor.deliver(profile(5, "other"), now(2_200));
+    actor.deliver(profile("other"), now(2_200));
     let taken = [Asked::Remake("other".into()), Asked::Adopt(true)];
     assert_eq!(asked(&mut actor), taken);
     assert_eq!(refused(&events), None);
@@ -786,20 +784,20 @@ fn a_profile_is_read_by_the_workers_and_taken_up_only_once_the_session_has_it() 
         shell.cwd.clone()
     };
 
-    actor.deliver(shell(6, "shell", &["/srv"]), now(2_300));
+    actor.deliver(shell("shell", &["/srv"]), now(2_300));
     assert_eq!(asked(&mut actor), launched("shell", (None, None), true));
     assert_eq!(refused(&events), None);
     assert_eq!(cwd(&actor), Some(PathBuf::from("/srv")));
 
     // A shell that moved keeps the directory it ran in before, which is
     // where a target of `-` goes back to.
-    actor.deliver(shell(7, "shell", &["/opt"]), now(2_400));
+    actor.deliver(shell("shell", &["/opt"]), now(2_400));
     let moved = (Some("/srv"), None);
     assert_eq!(asked(&mut actor), launched("shell", moved, true));
     assert_eq!(refused(&events), None);
     assert_eq!(cwd(&actor), Some(PathBuf::from("/opt")));
 
-    actor.deliver(shell(8, "shell", &["-"]), now(2_500));
+    actor.deliver(shell("shell", &["-"]), now(2_500));
     let back = (Some("/opt"), Some("/srv"));
     assert_eq!(asked(&mut actor), launched("shell", back, true));
     assert_eq!(refused(&events), None);
@@ -807,7 +805,7 @@ fn a_profile_is_read_by_the_workers_and_taken_up_only_once_the_session_has_it() 
 
     // A shell the session lacks changes nothing.
     let end = lines_of(&dir);
-    actor.deliver(shell(9, "db", &["psql"]), now(2_600));
+    actor.deliver(shell("db", &["psql"]), now(2_600));
     assert_eq!(asked(&mut actor), launched("db", (None, None), false));
     assert_eq!(refused(&events).as_deref(), Some("UnknownShell"));
     assert_eq!(lines_of(&dir), end);
@@ -976,10 +974,8 @@ fn profile_and_shell_switches_during_a_warm_are_refused_before_reading() {
 
 #[test]
 fn two_hundred_records_page_in_two_round_trips() {
-    use lh_core::conversation::{Message, Role};
     use lh_session::protocol::PAGE_RECORDS;
 
-    let _ = (Message::note, Role::User);
     let dir = Dir::new();
     let mut actor = create(&dir);
     let mut turn = 1u64;
@@ -1182,4 +1178,142 @@ fn reconnect_subscribe_catchup_preserves_usage_glance_and_history_and_resets_whe
     }
     assert!(mirror.history().nodes().is_empty());
     assert!(matches!(mirror.want(false), Some(Want::Read { .. })));
+}
+
+#[test]
+fn log_read_before_limit_zero_and_read_after_bounds() {
+    use lh_daemon::log::Log;
+    use lh_session::protocol::{PAGE_BYTES, PAGE_RECORDS};
+
+    let dir = Dir::new();
+    let mut log = Log::create(&dir.0).unwrap();
+
+    // Write 3 records totaling > PAGE_BYTES while well under PAGE_RECORDS.
+    let big = "a".repeat(PAGE_BYTES / 2 + 1024);
+    for i in 0..3u64 {
+        log.append(&Record::Message {
+            message: Box::new(lh_core::conversation::Message::text(
+                lh_core::conversation::Role::User,
+                format!("{i}:{big}"),
+            )),
+            input: None,
+        })
+        .unwrap();
+    }
+    let len = log.len();
+    assert_eq!(len, 3);
+    assert!((len as usize) < PAGE_RECORDS);
+
+    // read_before with limit == 0 returns an empty page anchored at `before`.
+    let (from, page) = log.read_before(len, 0, PAGE_BYTES).unwrap();
+    assert_eq!(from, len);
+    assert!(page.is_empty());
+
+    // read_after with after > len returns Ok(None).
+    assert!(
+        log.read_after(len + 1, PAGE_RECORDS, PAGE_BYTES)
+            .unwrap()
+            .is_none()
+    );
+
+    // read_after with after == len returns Ok(Some(empty)).
+    assert_eq!(
+        log.read_after(len, PAGE_RECORDS, PAGE_BYTES)
+            .unwrap()
+            .map(|records| records.len()),
+        Some(0),
+    );
+
+    // read_after with 3 records (< PAGE_RECORDS) whose bytes exceed PAGE_BYTES returns Ok(None).
+    assert!(
+        log.read_after(0, PAGE_RECORDS, PAGE_BYTES)
+            .unwrap()
+            .is_none()
+    );
+
+    // A single record fits within PAGE_BYTES and is returned.
+    let tail = log.read_after(len - 1, PAGE_RECORDS, PAGE_BYTES).unwrap();
+    assert_eq!(tail.map(|records| records.len()), Some(1));
+}
+
+#[test]
+fn event_status_publishes_runtime_transitions_for_pending_settings_rewind_and_compact() {
+    use lh_core::model::Effort;
+
+    let dir = Dir::new();
+    let mut actor = create(&dir);
+    let events = subscribe(&mut actor, 64);
+    let _head: Vec<_> = events.try_iter().collect();
+
+    let statuses = |events: &std::sync::mpsc::Receiver<Event>| {
+        events
+            .try_iter()
+            .filter_map(|event| match event {
+                Event::Status { runtime, .. } => Some(runtime),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+
+    // Start turn 1 and change effort mid-turn: pending_settings flips true.
+    actor.deliver(prompt(1, "first"), now(1_000));
+    let _ = statuses(&events);
+
+    actor.deliver(
+        Mail::Input(Input::Settings {
+            change: Box::new(SettingsChange {
+                effort: Some(Some(Effort::High)),
+                ..SettingsChange::default()
+            }),
+        }),
+        now(1_100),
+    );
+    let mid = statuses(&events);
+    assert!(
+        mid.iter().any(|rt| rt.pending_settings),
+        "mid-turn settings change must publish pending_settings = true: {mid:?}"
+    );
+
+    // Finish turn 1: pending_settings clears and can_compact becomes true.
+    actor.deliver(replied(1, answer("done")), now(1_500));
+    let end = statuses(&events);
+    let last = end.last().expect("status after turn end");
+    assert!(!last.pending_settings);
+    assert!(last.can_compact);
+    assert!(!last.can_continue);
+    let after_turn_1 = actor.machine().state().next() - 1;
+
+    // Compact while idle: once compaction replies, can_compact flips false.
+    actor.deliver(Mail::Input(Input::Compact { focus: None }), now(2_000));
+    let _ = statuses(&events);
+    actor.deliver(replied(2, answer("summary")), now(2_500));
+    let after_compact = statuses(&events);
+    let last = after_compact.last().expect("status after compact");
+    assert!(
+        !last.can_compact,
+        "after compaction completes, can_compact must flip false: {last:?}"
+    );
+
+    // Start turn 2 and stop it: once the aborted request settles, can_continue flips true.
+    actor.deliver(prompt(2, "second"), now(3_000));
+    let _ = statuses(&events);
+    actor.deliver(Mail::Input(Input::Stop), now(3_100));
+    let mut cancelled = answer("");
+    cancelled.result = Err(lh_core::Error::new(lh_core::Error::CANCELLED));
+    actor.deliver(replied(3, cancelled), now(3_200));
+    let after_stop = statuses(&events);
+    let last = after_stop.last().expect("status after stop");
+    assert!(
+        last.can_continue,
+        "after stopping a turn, can_continue must flip true: {last:?}"
+    );
+
+    // Rewind back to turn 1: can_continue flips false.
+    actor.deliver(Mail::Input(Input::Rewind { to: after_turn_1 }), now(3_500));
+    let after_rewind = statuses(&events);
+    let last = after_rewind.last().expect("status after rewind");
+    assert!(
+        !last.can_continue,
+        "after rewinding to a completed turn, can_continue must flip false: {last:?}"
+    );
 }
