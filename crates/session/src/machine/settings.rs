@@ -86,7 +86,7 @@ impl Machine {
         key: u64,
         change: SettingsChange,
     ) -> Result<()> {
-        let validation = match self.state.turn().is_some() && change.idle_only() {
+        let validation = match !self.is_idle() && change.idle_only() {
             true => Err(Error::new("SessionBusy")),
             false => self.settings_plan(&change).map(|_| ()),
         };
@@ -96,7 +96,7 @@ impl Machine {
             return Ok(());
         }
 
-        if self.state.turn().is_some() {
+        if !self.is_idle() {
             self.pending_settings.merge(change);
             return Ok(());
         }

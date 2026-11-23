@@ -881,3 +881,72 @@ fn a_prompt_sent_with_files_is_kept_with_their_text_or_refused() {
     let whole = ("hello\n\na/b\n\nc/d", Some(5));
     assert_eq!(texts, [whole, whole]);
 }
+
+#[test]
+fn profile_and_shell_switches_during_a_warm_are_refused_before_reading() {
+    let dir = Dir::new();
+    let mut actor = create(&dir);
+    let (taken, events) = channel();
+    let (warm_done, _warm_events) = channel();
+
+    // Complete one turn so the session has a prefix to warm.
+    actor.deliver(prompt(1, "hello"), now(1_000));
+    actor.deliver(replied(1, answer("hi")), now(1_500));
+
+    // Start a warm request; the session is now busy with no active turn.
+    actor.deliver(
+        Mail::Warm {
+            input: Input::Warm {
+                client: CLIENT.into(),
+                key: 2,
+            },
+            done: warm_done.into(),
+        },
+        now(2_000),
+    );
+    actor.workers().asked.clear();
+
+    let profile = Mail::Submit {
+        input: Input::Settings {
+            client: CLIENT.into(),
+            key: 3,
+            change: Box::new(SettingsChange {
+                profile: Some("other".into()),
+                ..SettingsChange::default()
+            }),
+        },
+        load: Vec::new(),
+        taken: taken.clone().into(),
+    };
+    actor.deliver(profile, now(2_100));
+    assert_eq!(
+        std::mem::take(&mut actor.workers().asked),
+        [Asked::Adopt(false)],
+    );
+    assert_eq!(
+        events.try_recv().unwrap().err().as_deref(),
+        Some("SessionBusy"),
+    );
+
+    let shell = Mail::Submit {
+        input: Input::Settings {
+            client: CLIENT.into(),
+            key: 4,
+            change: Box::new(SettingsChange {
+                shell: Some(("shell".into(), vec!["bash".into(), "-c".into()])),
+                ..SettingsChange::default()
+            }),
+        },
+        load: Vec::new(),
+        taken: taken.into(),
+    };
+    actor.deliver(shell, now(2_200));
+    assert_eq!(
+        std::mem::take(&mut actor.workers().asked),
+        [Asked::Adopt(false)],
+    );
+    assert_eq!(
+        events.try_recv().unwrap().err().as_deref(),
+        Some("SessionBusy"),
+    );
+}

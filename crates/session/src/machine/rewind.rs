@@ -1,5 +1,5 @@
 //! Going back: the context becomes what it was at an earlier record.
-use super::{Effect, Machine, Stage};
+use super::{Effect, Machine};
 use crate::record::{Record, Seq};
 use lh_core::error::{Error, Result};
 
@@ -14,7 +14,7 @@ impl Machine {
     /// written.
     pub(super) fn rewind(&mut self, client: String, key: u64, to: Seq) -> Result<()> {
         let error = match self.rewind_point(to) {
-            _ if !matches!(self.stage, Stage::Idle) => Error::new("SessionBusy"),
+            _ if !self.is_idle() => Error::new("SessionBusy"),
             None => Error::new("NothingToRewind"),
 
             Some(to) => {
