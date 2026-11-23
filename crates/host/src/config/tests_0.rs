@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 fn from_source(path: &Path, profile: Option<&str>, source: Arc<str>) -> Result<Config> {
     let source = fixture(source.to_string());
     let tree = Tree::load(path, &mut |path| Ok(Source { path: path.to_owned(), label: crate::error::home(path), text: source.clone() }))?;
-    Config::parse(path, profile, &tree)
+    Config::parse(path, profile, &tree, LoadedFiles::default())
 }
 fn config(value: Value) -> Result<Config> {
     from_source(

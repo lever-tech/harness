@@ -37,6 +37,54 @@ pub struct Looks {
     pub keys: BTreeMap<String, String>,
 }
 
+/// File metadata of one loaded configuration file, used to detect edits on disk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileStamp {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+}
+
+impl FileStamp {
+    fn of(path: &Path) -> std::io::Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+
+        let meta = std::fs::metadata(path)?;
+        Ok(Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            size: meta.size(),
+            mtime: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+        })
+    }
+}
+
+/// The files read when a configuration was loaded, with their metadata at load
+/// time, so a live session can tell whether any of them changed on disk.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LoadedFiles {
+    entries: BTreeMap<PathBuf, FileStamp>,
+}
+
+impl LoadedFiles {
+    fn record(&mut self, path: &Path) {
+        if let Ok(stamp) = FileStamp::of(path) {
+            self.entries.insert(path.to_owned(), stamp);
+        }
+    }
+
+    /// True when any recorded file is missing, unreadable, or has different
+    /// metadata on disk than when it was loaded.
+    pub fn changed(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|(path, stamp)| FileStamp::of(path).ok().as_ref() != Some(stamp))
+    }
+}
+
 /// One selected profile and the shared settings, as `lh-config` resolved them
 /// from the files read here, with the host's variables beside them.
 #[derive(Clone)]
@@ -44,6 +92,8 @@ pub struct Config {
     settings: settings::Config,
     /// The host's variables, which every child process gets whole.
     pub variables: Arc<Variables>,
+    /// The configuration and prompt files read to build this configuration.
+    files: LoadedFiles,
 }
 /// A configuration is its settings: the host adds only its variables.
 impl Deref for Config {
@@ -62,17 +112,36 @@ impl Config {
     /// picks; any error names the file.
     pub fn load(path: &Path, profile: Option<&str>) -> Result<Self> {
         let path = absolute(path)?;
-        let tree = tree(&path)?;
-        Self::parse(&path, profile, &tree)
+        let (tree, files) = tree_with_files(&path)?;
+        Self::parse(&path, profile, &tree, files)
+    }
+
+    /// The configuration and prompt files read to build this configuration.
+    pub fn loaded_files(&self) -> &LoadedFiles {
+        &self.files
+    }
+
+    /// True when any configuration or prompt file read to build this
+    /// configuration has changed on disk since it was loaded.
+    pub fn changed_on_disk(&self) -> bool {
+        self.files.changed()
     }
 
     /// Resolve settings and prompts, retaining the host environment.
-    fn parse(path: &Path, profile: Option<&str>, tree: &Tree) -> Result<Self> {
-        let settings = settings::Config::parse(path, tree, profile, read_prompts)
-            .map_err(|error| root_place(error, path))?;
+    fn parse(
+        path: &Path,
+        profile: Option<&str>,
+        tree: &Tree,
+        mut files: LoadedFiles,
+    ) -> Result<Self> {
+        let settings = settings::Config::parse(path, tree, profile, |file| {
+            read_prompts_tracked(file, &mut files)
+        })
+        .map_err(|error| root_place(error, path))?;
         Ok(Self {
             settings,
             variables: Arc::new(Variables::new(std::env::vars_os().collect())),
+            files,
         })
     }
 
@@ -86,11 +155,11 @@ impl Config {
     /// Every listed profile from `path`, parsing the configuration tree once.
     pub fn load_listed(path: &Path) -> Result<Vec<Self>> {
         let path = absolute(path)?;
-        let tree = tree(&path)?;
+        let (tree, files) = tree_with_files(&path)?;
         let names = settings::Config::names(&tree).map_err(|error| root_place(error, &path))?;
         names
             .iter()
-            .map(|name| Self::parse(&path, Some(name), &tree))
+            .map(|name| Self::parse(&path, Some(name), &tree, files.clone()))
             .collect()
     }
 
@@ -158,8 +227,8 @@ impl Config {
     /// an inspection view, each field saying where its value comes from.
     pub fn show(path: &Path, profile: Option<&str>) -> Result<String> {
         let path = absolute(path)?;
-        let tree = tree(&path)?;
-        let cfg = Self::parse(&path, profile, &tree)?;
+        let (tree, files) = tree_with_files(&path)?;
+        let cfg = Self::parse(&path, profile, &tree, files)?;
         lh_config::show::show(&cfg, &tree, crate::error::home)
     }
 }
@@ -453,16 +522,23 @@ fn confined(paths: &[(PathBuf, PathBuf)]) -> Result<()> {
 
 /// The prompts the shared settings name, each from its files, else built in.
 fn read_prompts(file: &Profile) -> Result<Prompts> {
+    read_prompts_tracked(file, &mut LoadedFiles::default())
+}
+
+/// As [`read_prompts`], recording each prompt file's metadata before reading it.
+fn read_prompts_tracked(file: &Profile, files: &mut LoadedFiles) -> Result<Prompts> {
     confined(&file.confined)?;
 
-    let joined = |paths: &Option<Vec<PathBuf>>, field, built: &str| match paths {
-        Some(paths) => prompt(paths, field),
+    let read_joined = |paths: &Option<Vec<PathBuf>>,
+                       field: &'static str,
+                       built: &str,
+                       files: &mut LoadedFiles| match paths {
+        Some(paths) => prompt_tracked(paths, field, files),
         None => Ok(built.to_owned()),
     };
     let tools = &file.tool_descriptions;
-    let described = |path: &PathBuf| prompt(std::slice::from_ref(path), "shells");
-    let tool = |path: &Option<PathBuf>, built: &str| match path {
-        Some(path) => prompt(std::slice::from_ref(path), "tool_descriptions"),
+    let read_tool = |path: &Option<PathBuf>, built: &str, files: &mut LoadedFiles| match path {
+        Some(path) => prompt_tracked(std::slice::from_ref(path), "tool_descriptions", files),
         None => Ok(built.to_owned()),
     };
     // A shell describes itself by its record's `description`; the others
@@ -472,14 +548,17 @@ fn read_prompts(file: &Profile) -> Result<Prompts> {
         let Some(path) = &spec.description else {
             continue;
         };
-        shells.insert(spec.name.clone(), described(path)?);
+        shells.insert(
+            spec.name.clone(),
+            prompt_tracked(std::slice::from_ref(path), "shells", files)?,
+        );
     }
     let prompts = Prompts {
-        instructions: joined(&file.rules, "rules", INSTRUCTIONS)?,
-        compact: joined(&file.compact, "compact", COMPACT)?,
+        instructions: read_joined(&file.rules, "rules", INSTRUCTIONS, files)?,
+        compact: read_joined(&file.compact, "compact", COMPACT, files)?,
         shells,
-        mcp: tool(&tools.mcp, MCP)?,
-        agent: tool(&tools.agent, AGENT)?,
+        mcp: read_tool(&tools.mcp, MCP, files)?,
+        agent: read_tool(&tools.agent, AGENT, files)?,
         mounts: mounted(&file.mounts)?,
     };
     prompts.check()?;
@@ -552,10 +631,16 @@ fn mounted(mounts: &BTreeMap<String, lh_config::layer::Mount>) -> Result<String>
     }
     prompts::mounted(&names, &skills).map_err(|error| error.field("mounts"))
 }
-/// The files at `paths`, joined byte for byte.
-fn prompt(paths: &[PathBuf], field: &'static str) -> Result<String> {
+/// The files at `paths`, joined byte for byte, recording each file's metadata
+/// before reading it.
+fn prompt_tracked(
+    paths: &[PathBuf],
+    field: &'static str,
+    files: &mut LoadedFiles,
+) -> Result<String> {
     let mut text = String::new();
     for path in paths {
+        files.record(path);
         text += &read(path, PROMPT_LIMIT).map_err(|error| error.field(field))?;
         if text.len() > PROMPT_LIMIT {
             return Err(Error::new("InvalidPrompt").field(field).path(path));
@@ -618,19 +703,31 @@ impl Paths {
 
 /// The host reader follows links and reports the canonical file identity.
 fn tree(path: &Path) -> Result<Tree> {
-    Tree::load(path, &mut |path| {
-        let path = if path.is_dir() {
+    tree_with_files(path).map(|(tree, _)| tree)
+}
+
+/// As [`tree`], also recording the metadata of every file read in the tree
+/// (including the entry path before canonicalization so symlink retargets are
+/// detected).
+fn tree_with_files(path: &Path) -> Result<(Tree, LoadedFiles)> {
+    let mut files = LoadedFiles::default();
+    let tree = Tree::load(path, &mut |path| {
+        let entry = if path.is_dir() {
             path.join("config.yaml")
         } else {
             path.to_owned()
         };
-        let path = std::fs::canonicalize(&path).map_err(|error| Error::from(error).path(&path))?;
+        let canonical =
+            std::fs::canonicalize(&entry).map_err(|error| Error::from(error).path(&entry))?;
+        files.record(&entry);
+        files.record(&canonical);
         Ok(Source {
-            label: crate::error::home(&path),
-            text: read(&path, LIMIT)?,
-            path,
+            label: crate::error::home(&canonical),
+            text: read(&canonical, LIMIT)?,
+            path: canonical,
         })
-    })
+    })?;
+    Ok((tree, files))
 }
 
 #[cfg(test)]

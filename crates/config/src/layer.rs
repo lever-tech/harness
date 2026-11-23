@@ -58,7 +58,7 @@ impl ShellSpec {
 }
 /// A host directory the person sends files of; the model reads it too
 /// unless it is private.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mount {
     pub dir: PathBuf,
     pub private: bool,
@@ -66,7 +66,7 @@ pub struct Mount {
 /// The files that replace tools' own descriptions, each optional: a
 /// shell's is its record's `description`. lh adds the facts it knows, such
 /// as limits.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ToolDescriptions {
     pub mcp: Option<PathBuf>,
     pub agent: Option<PathBuf>,
@@ -97,13 +97,13 @@ impl std::borrow::Borrow<str> for ServerName {
     }
 }
 /// Exactly one transport, created only when a granted operation runs.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "McpWire")]
 pub struct McpServer {
     pub transport: McpTransport,
     pub timeout_s: Option<Int<1, { lh_core::conversation::TIMEOUT_LIMIT }>>,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum McpTransport {
     Stdio(Argv),
     Http(RemoteMcp),

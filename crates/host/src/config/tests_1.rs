@@ -600,3 +600,79 @@ fn a_files_notify_and_keys_are_read_with_their_defaults() {
     assert!(looks.notify);
     assert!(looks.keys.is_empty());
 }
+
+#[test]
+fn loaded_files_detects_edits_to_root_included_and_prompt_files() {
+    let tmp = tempdir();
+    let rules = tmp.path().join("rules.md");
+    let sub = tmp.path().join("sub.yaml");
+    let root = tmp.path().join("config.yaml");
+
+    std::fs::write(&rules, "be brief").unwrap();
+    std::fs::write(
+        &sub,
+        "provider:
+  endpoint: http://127.0.0.1:9
+  wire: chat_completions
+  allow_http: true
+model:
+  provider: provider
+  id: m1
+",
+    )
+    .unwrap();
+    std::fs::write(
+        &root,
+        "sub:
+  include: ./sub.yaml
+profiles:
+  default:
+    model: sub/model
+    rules: [./rules.md]
+",
+    )
+    .unwrap();
+
+    let cfg = Config::load(&root, None).unwrap();
+    assert!(!cfg.changed_on_disk());
+
+    // Editing a prompt file referenced by the profile invalidates freshness.
+    std::fs::write(&rules, "be brief and clear").unwrap();
+    assert!(cfg.changed_on_disk());
+    let cfg = Config::load(&root, None).unwrap();
+    assert!(!cfg.changed_on_disk());
+
+    // Editing an included YAML file invalidates freshness.
+    std::fs::write(
+        &sub,
+        "provider:
+  endpoint: http://127.0.0.1:9
+  wire: chat_completions
+  allow_http: true
+model:
+  provider: provider
+  id: m2-updated
+",
+    )
+    .unwrap();
+    assert!(cfg.changed_on_disk());
+    let cfg = Config::load(&root, None).unwrap();
+    assert!(!cfg.changed_on_disk());
+
+    // Editing the root config file invalidates freshness.
+    std::fs::write(
+        &root,
+        "theme: dark
+sub:
+  include: ./sub.yaml
+profiles:
+  default:
+    model: sub/model
+    rules: [./rules.md]
+",
+    )
+    .unwrap();
+    assert!(cfg.changed_on_disk());
+    let cfg = Config::load(&root, None).unwrap();
+    assert!(!cfg.changed_on_disk());
+}

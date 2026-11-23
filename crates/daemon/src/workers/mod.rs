@@ -24,7 +24,13 @@ use lh_core::{
     error::{Error, Fact, Result},
     grant::Grant,
 };
-use lh_host::{cancel::Flag, clock::Clock, config::Config, http::Client, mcp::Servers};
+use lh_host::{
+    cancel::Flag,
+    clock::Clock,
+    config::{Config, LoadedFiles},
+    http::Client,
+    mcp::Servers,
+};
 use lh_session::{
     fold::State,
     machine::{Input, Job as CallJob, Outside, Request, ToolRequest},
@@ -43,6 +49,8 @@ use std::{
 
 pub struct Host {
     settings: Arc<Settings>,
+    /// Metadata of the configuration and prompt files last checked or loaded.
+    files: LoadedFiles,
     /// What a change of profile read, until the session has taken it.
     remade: Option<Arc<Settings>>,
     request: Option<Job<u64>>,
@@ -125,6 +133,7 @@ impl Host {
     /// Binds effects to immutable resolved configuration, a session
     /// directory, and the record the session's log begins with.
     pub fn new(config: Config, directory: &Path, born: &Record, clock: Clock) -> Self {
+        let files = config.loaded_files().clone();
         let servers = Servers::configured(clock.clone(), &config);
         Self {
             settings: Arc::new(Settings {
@@ -135,12 +144,67 @@ impl Host {
                 clock,
                 affinity: Mutex::new(None),
             }),
+            files,
             remade: None,
             request: None,
             effect: None,
             agent: None,
             registry: None,
         }
+    }
+
+    fn is_child(&self) -> bool {
+        self.registry
+            .as_ref()
+            .is_some_and(|registry| registry.parent.contains('/'))
+    }
+
+    /// Resolves `config` against the session's current directory, shells, and
+    /// grant without installing it yet.
+    fn resolve(&self, config: &Config, state: &State) -> Result<Remade> {
+        let directory = state.directory().ok_or(Error::new("InvalidSession"))?;
+        // A profile is read again for a session at rest: only the shells
+        // the profile has got since run where its record says, and no
+        // override of the session's start is read again.
+        let shells = lh_host::config::shells(config, state.shells(), &[], directory)?;
+
+        // A profile change is not a new session: its retries keep the
+        // spread of its own id.
+        let id = self
+            .registry
+            .as_ref()
+            .map(|registry| registry.parent.as_str())
+            .unwrap_or_default();
+        let (frame, mut machine) = open::framed(config, id);
+
+        // The tree and whatever binds the session from above stay: only
+        // its own layer is the profile's.
+        let mut grant = state
+            .grant()
+            .ok_or(Error::new("InvalidSession"))?
+            .as_ref()
+            .clone();
+        grant.layers[0] = machine.grant.own().clone();
+        machine.grant = grant;
+
+        Ok(Remade {
+            frame,
+            config: machine,
+            shells,
+        })
+    }
+
+    fn stage(&mut self, config: Config) {
+        let old = &self.settings;
+        let servers = Servers::configured(old.clock.clone(), &config);
+        self.remade = Some(Arc::new(Settings {
+            config,
+            directory: old.directory.clone(),
+            key: old.key.clone(),
+            clock: old.clock.clone(),
+            servers,
+            affinity: Mutex::new(None),
+        }));
     }
     /// Gives asynchronous child calls the registry that owns this session.
     pub fn with_registry(mut self, parent: String, inbox: Sender<Post>) -> Self {
@@ -290,59 +354,63 @@ impl Workers for Host {
     fn remake(&mut self, profile: &str, state: &State) -> Result<Remade> {
         // An agent is carved out of the session that started it, which
         // alone says what profile it is of.
-        let child = |registry: &Registry| registry.parent.contains('/');
-
-        if self.registry.as_ref().is_some_and(child) {
+        if self.is_child() {
             let why = "only a session a person began changes its profile";
             return Err(Error::new("NotARootSession").with(Fact::Reason(why.into())));
         }
 
-        let old = &self.settings;
         let profile = Some(profile).filter(|profile| !profile.is_empty());
+        let mut config = Config::load(&self.settings.config.path, profile)?;
+        config.auto = self.settings.config.auto;
+
+        let remade = self.resolve(&config, state)?;
+        self.stage(config);
+
+        Ok(remade)
+    }
+
+    /// Checks whether any loaded configuration file changed on disk and, if
+    /// this root session's effective configuration changed, stages the updated
+    /// profile for adoption. Editing unrelated profiles, theme, or keys is a
+    /// no-op that keeps live MCP servers and avoids duplicate frames.
+    fn refresh(&mut self, state: &State) -> Result<Option<Remade>> {
+        if self.is_child() || !self.files.changed() {
+            return Ok(None);
+        }
+
+        let old = &self.settings;
+        let profile = state
+            .settings()
+            .map(|settings| settings.profile.as_str())
+            .filter(|profile| !profile.is_empty());
 
         let mut config = Config::load(&old.config.path, profile)?;
         config.auto = old.config.auto;
 
-        let directory = state.directory().ok_or(Error::new("InvalidSession"))?;
-        // A profile is read again for a session at rest: only the shells
-        // the profile has got since run where its record says, and no
-        // override of the session's start is read again.
-        let shells = lh_host::config::shells(&config, state.shells(), &[], directory)?;
+        // Preserve an in-session `/effort` override if the user moved off the
+        // profile's previous effort and the updated profile still offers it.
+        if let Some(effort) = state.settings().and_then(|settings| settings.effort)
+            && old.config.effort() != Some(effort)
+        {
+            let _ = config.set_effort(effort);
+        }
 
-        // A profile change is not a new session: its retries keep the
-        // spread of its own id.
-        let id = self
-            .registry
-            .as_ref()
-            .map(|registry| registry.parent.as_str())
-            .unwrap_or_default();
-        let (frame, mut machine) = open::framed(&config, id);
+        let remade = self.resolve(&config, state)?;
 
-        // The tree and whatever binds the session from above stay: only
-        // its own layer is the profile's.
-        let mut grant = state
-            .grant()
-            .ok_or(Error::new("InvalidSession"))?
-            .as_ref()
-            .clone();
-        grant.layers[0] = machine.grant.own().clone();
-        machine.grant = grant;
+        let same_frame = state.frame() == Some(&remade.frame);
+        let same_grant = state.grant().map(Arc::as_ref) == Some(&remade.config.grant);
+        let same_shells = state.shells() == remade.shells;
+        let same_profile = old.config.name == config.name
+            && old.config.profile == config.profile
+            && old.config.prompts == config.prompts;
 
-        let servers = Servers::configured(old.clock.clone(), &config);
-        self.remade = Some(Arc::new(Settings {
-            config,
-            directory: old.directory.clone(),
-            key: old.key.clone(),
-            clock: old.clock.clone(),
-            servers,
-            affinity: Mutex::new(None),
-        }));
+        if same_frame && same_grant && same_shells && same_profile {
+            self.files = config.loaded_files().clone();
+            return Ok(None);
+        }
 
-        Ok(Remade {
-            frame,
-            config: machine,
-            shells,
-        })
+        self.stage(config);
+        Ok(Some(remade))
     }
 
     /// The shell `name` of the profile, resolved where the session already
@@ -382,6 +450,7 @@ impl Workers for Host {
         if let Some(settings) = self.remade.take()
             && taken
         {
+            self.files = settings.config.loaded_files().clone();
             self.settings = settings;
         }
     }
