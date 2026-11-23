@@ -1074,3 +1074,80 @@ fn a_block_states_itself_and_holds_its_detail_without_a_width() {
         "ended · 1970-01-01 00:00\n0 in · 0 out · 0 cached"
     );
 }
+
+#[test]
+fn attached_media_files_render_labels_on_user_and_tool_blocks() {
+    let media = json!({
+        "type": "image/png",
+        "bytes": 4096,
+        "width": 1600,
+        "height": 900,
+        "sha256": "a".repeat(64),
+        "name": "chart.png",
+    });
+    let tool_media = json!({
+        "type": "application/pdf",
+        "bytes": 3000,
+        "sha256": "b".repeat(64),
+    });
+    let mirror = mirror(vec![
+        started(1),
+        json!({"type": "message", "message": {"role": "user", "content": "look", "files": [media]}}),
+        call("shell", json!({"command": "cat doc.pdf", "view": true})),
+        json!({
+            "type": "message",
+            "message": {
+                "role": "tool",
+                "tool_call_id": "a",
+                "content": "exit 0",
+                "result": {"status": "exited", "exit_code": 0},
+                "files": [tool_media],
+            }
+        }),
+        done(1),
+    ]);
+    let env = Env::default();
+    let lines = Lines::new(&mirror, &env);
+
+    // User message renders Media::label() in both TUI head and Web detail.
+    let user = node(1, Part::User);
+    let head_text: Vec<_> = lines
+        .head(&user, 80)
+        .into_iter()
+        .map(|l| l.text())
+        .collect();
+    assert!(
+        head_text
+            .iter()
+            .any(|l| l == "attached · chart.png, image/png 1600x900, 4 KiB"),
+        "{head_text:?}"
+    );
+    assert!(
+        lines
+            .detail(&user)
+            .contains("attached · chart.png, image/png 1600x900, 4 KiB"),
+        "{}",
+        lines.detail(&user)
+    );
+
+    // Tool call renders Media::label() in both TUI body and Web detail.
+    let called = node(2, Part::Call(0));
+    let body_text: Vec<_> = lines
+        .body(&called, 80)
+        .into_iter()
+        .map(|l| l.text())
+        .collect();
+    assert!(
+        body_text
+            .iter()
+            .any(|l| l == "attached · application/pdf, 3 KiB"),
+        "{body_text:?}"
+    );
+    assert!(
+        lines
+            .detail(&called)
+            .contains("attached · application/pdf, 3 KiB"),
+        "{}",
+        lines.detail(&called)
+    );
+}

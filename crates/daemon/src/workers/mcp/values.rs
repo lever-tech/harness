@@ -1,7 +1,8 @@
 //! MCP values preserve the wire's JSON; model text is a separate bounded view.
 use super::*;
+use lh_core::media::{FILE_LIMIT, FILES_LIMIT, Media};
 use lh_core::value::{Kind, PARTS_LIMIT, Part, Ref, VALUE_LIMIT};
-use lh_host::executor;
+use lh_host::{executor, media};
 use serde_json::value::RawValue;
 use std::collections::BTreeMap;
 
@@ -21,11 +22,13 @@ pub(super) fn finish(
         .transpose()?
         .unwrap_or_default();
     let structured = fields.get("structuredContent");
+    let attach = call.arguments.store.is_none() && !settings.config.profile.media.is_empty();
     let Retained {
         parts,
         texts,
         mut notes,
-    } = retain(objects, &blocks, number)?;
+        files,
+    } = retain(settings, objects, &blocks, number, attach)?;
     let joined = texts.join("\n");
     let value = match structured {
         Some(raw) => Some(objects.put(raw.get().as_bytes(), VALUE_LIMIT, Kind::Json)?),
@@ -60,19 +63,29 @@ pub(super) fn finish(
         &mut notes,
         &result,
     );
-    Ok(Message::tool(call.tool_call_id.clone(), result, content))
+    let mut message = Message::tool(call.tool_call_id.clone(), result, content);
+    message.files = files;
+    Ok(message)
 }
 
 struct Retained {
     parts: Vec<Part>,
     texts: Vec<String>,
     notes: Vec<String>,
+    files: Vec<Media>,
 }
 
-fn retain(objects: &Objects, blocks: &[Box<RawValue>], number: usize) -> Result<Retained> {
+fn retain(
+    settings: &Settings,
+    objects: &Objects,
+    blocks: &[Box<RawValue>],
+    number: usize,
+    attach: bool,
+) -> Result<Retained> {
     let mut texts = Vec::new();
     let mut parts = Vec::new();
     let mut notes = Vec::new();
+    let mut files = Vec::new();
     for (index, block) in blocks.iter().enumerate() {
         let decoded: Value = serde_json::from_str(block.get())?;
         let text = text(&decoded);
@@ -82,7 +95,17 @@ fn retain(objects: &Objects, blocks: &[Box<RawValue>], number: usize) -> Result<
         if index >= PARTS_LIMIT {
             continue;
         }
-        let value = block_value(objects, block, &decoded)?;
+        let can_attach = attach && files.len() < FILES_LIMIT;
+        let (value, attached) = block_value(
+            objects,
+            block,
+            &decoded,
+            can_attach.then_some(settings.config.profile.media.as_slice()),
+        )?;
+        let was_attached = attached.is_some();
+        if let Some(media) = attached {
+            files.push(media);
+        }
         if text.is_none() {
             let kind = decoded
                 .get("type")
@@ -94,10 +117,17 @@ fn retain(objects: &Objects, blocks: &[Box<RawValue>], number: usize) -> Result<
                 .as_ref()
                 .map(|media| format!(", {media}"))
                 .unwrap_or_default();
-            notes.push(format!(
-                "[{index}: {kind}{media}, {} bytes; load \"{number}/{index}\"]",
-                value.bytes
-            ));
+            let note = match was_attached {
+                true => format!(
+                    "[{index}: {kind}{media}, {} bytes; attached; load \"{number}/{index}\"]",
+                    value.bytes
+                ),
+                false => format!(
+                    "[{index}: {kind}{media}, {} bytes; load \"{number}/{index}\"]",
+                    value.bytes
+                ),
+            };
+            notes.push(note);
         }
         parts.push(Part {
             name: index.to_string(),
@@ -114,6 +144,7 @@ fn retain(objects: &Objects, blocks: &[Box<RawValue>], number: usize) -> Result<
         parts,
         texts,
         notes,
+        files,
     })
 }
 
@@ -181,9 +212,17 @@ fn text(block: &Value) -> Option<&str> {
         .flatten()
 }
 
-fn block_value(objects: &Objects, raw: &RawValue, block: &Value) -> Result<Ref> {
+fn block_value(
+    objects: &Objects,
+    raw: &RawValue,
+    block: &Value,
+    allowed_media: Option<&[lh_core::media::Kind]>,
+) -> Result<(Ref, Option<Media>)> {
     if let Some(text) = text(block) {
-        return objects.put(text.as_bytes(), VALUE_LIMIT, Kind::Bytes);
+        return Ok((
+            objects.put(text.as_bytes(), VALUE_LIMIT, Kind::Bytes)?,
+            None,
+        ));
     }
     let kind = block.get("type").and_then(Value::as_str);
     let fields = if kind == Some("resource") {
@@ -191,17 +230,28 @@ fn block_value(objects: &Objects, raw: &RawValue, block: &Value) -> Result<Ref> 
     } else {
         block
     };
-    let media = fields
+    let media_type = fields
         .get("mimeType")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    let bytes = match kind {
-        Some("resource") if fields.get("text").and_then(Value::as_str).is_some() => {
-            Some(fields["text"].as_str().unwrap().as_bytes().to_vec())
-        }
-        Some("resource") => fields.get("blob").and_then(Value::as_str).and_then(decode),
-        Some("image" | "audio") => fields.get("data").and_then(Value::as_str).and_then(decode),
-        _ => None,
+    let (bytes, attachable) = match kind {
+        Some("resource") if fields.get("text").and_then(Value::as_str).is_some() => (
+            Some(fields["text"].as_str().unwrap().as_bytes().to_vec()),
+            false,
+        ),
+        Some("resource") => (
+            fields.get("blob").and_then(Value::as_str).and_then(decode),
+            true,
+        ),
+        Some("image") => (
+            fields.get("data").and_then(Value::as_str).and_then(decode),
+            true,
+        ),
+        Some("audio") => (
+            fields.get("data").and_then(Value::as_str).and_then(decode),
+            false,
+        ),
+        _ => (None, false),
     };
     match bytes {
         Some(bytes) => {
@@ -209,13 +259,28 @@ fn block_value(objects: &Objects, raw: &RawValue, block: &Value) -> Result<Ref> 
             use std::io::Write;
             writer.write_all(&bytes)?;
             // Invalid protocol media is omitted rather than publishing an invalid reference.
-            let mut value = writer.finish(Kind::Bytes, media, false)?;
+            let mut value = writer.finish(Kind::Bytes, media_type, false)?;
             if !value.valid() {
                 value.media = None;
             }
-            Ok(value)
+            let attached = if attachable
+                && bytes.len() <= FILE_LIMIT
+                && let Some(allowed) = allowed_media
+                && let Ok(detected) = media::detect(&bytes, allowed, kind.unwrap_or("block"))
+            {
+                if bytes.len() as u64 > VALUE_LIMIT {
+                    objects.put(&bytes, FILE_LIMIT as u64, Kind::Bytes)?;
+                }
+                Some(detected)
+            } else {
+                None
+            };
+            Ok((value, attached))
         }
-        None => objects.put(raw.get().as_bytes(), VALUE_LIMIT, Kind::Json),
+        None => Ok((
+            objects.put(raw.get().as_bytes(), VALUE_LIMIT, Kind::Json)?,
+            None,
+        )),
     }
 }
 

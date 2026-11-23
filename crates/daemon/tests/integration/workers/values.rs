@@ -281,3 +281,70 @@ fn tool_message(records: &[Record]) -> lh_core::conversation::Message {
 
     *(records.iter()).find_map(found).expect("a shell ran")
 }
+
+#[test]
+fn shell_view_preserves_value_in_objects_for_subsequent_load() {
+    let png = super::tiny_png();
+    let png_path = tempdir();
+    let file_path = png_path.path().join("shot.png");
+    fs::write(&file_path, &png).unwrap();
+
+    let calls = json!([
+        {
+            "index": 0,
+            "id": "view-call",
+            "type": "function",
+            "function": {
+                "name": "shell",
+                "arguments": json!({
+                    "command": format!("cat '{}'", file_path.display()),
+                    "view": true,
+                }).to_string(),
+            }
+        },
+        {
+            "index": 1,
+            "id": "load-call",
+            "type": "function",
+            "function": {
+                "name": "shell",
+                "arguments": json!({
+                    "command": "wc -c | tr -d ' \n'",
+                    "load": "0",
+                }).to_string(),
+            }
+        }
+    ]);
+    let peer = Peer::start(vec![response(&chat(Some(calls))), response(&chat(None))]);
+    let mut session = Session::configured(
+        &peer.url,
+        "chat_completions",
+        json!({"media": ["image/png"]}),
+    );
+    session.prompt();
+    let records = session.finish();
+    let messages: Vec<_> = records
+        .iter()
+        .filter_map(|record| match record {
+            Record::Message { message, .. } if message.role == Role::Tool => Some(message),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(messages.len(), 2);
+
+    // Call 0 (`view: true`) attached the PNG AND preserved `result.value` in `objects/`.
+    assert_eq!(messages[0].files.len(), 1);
+    let value0 = messages[0]
+        .result
+        .as_ref()
+        .unwrap()
+        .value
+        .as_ref()
+        .expect("view: true within VALUE_LIMIT preserves result.value");
+    assert_eq!(bytes(&session, value0), png);
+
+    // Call 1 loaded call 0 by ordinal `"0"` and got the exact PNG byte count.
+    let value1 = messages[1].result.as_ref().unwrap().value.as_ref().unwrap();
+    assert_eq!(bytes(&session, value1), png.len().to_string().as_bytes());
+    peer.finish();
+}

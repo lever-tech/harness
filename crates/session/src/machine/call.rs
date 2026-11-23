@@ -224,9 +224,11 @@ impl Machine {
 
             let value = match self.state.meaning(name) {
                 Some(Meaning::Value(value)) => Some(value),
-                Some(Meaning::Attachment(file)) => {
-                    outside.push(Outside::Attachment(file));
-                    None
+                Some(Meaning::Oversized(bytes)) => {
+                    return Err(format!(
+                        "{name:?} is {bytes} bytes, over the {} MiB load limit",
+                        lh_core::value::VALUE_LIMIT / (1024 * 1024)
+                    ));
                 }
                 Some(Meaning::Listing) => {
                     // The names this reply refused hold nothing, so the list

@@ -35,6 +35,7 @@ use lh_core::{
     },
     error::{Error, Fact, Result},
     grant::Grant,
+    media::Media,
     model::{Effort, ModelResult},
     policy::{self, Action, Approval},
     record::{Dispatch, Failure, Frame, InputOrigin},
@@ -144,6 +145,8 @@ pub enum Input {
         /// The bytes of `text` the sender wrote, when files sent along
         /// follow them.
         own: Option<usize>,
+        /// Media files attached to the prompt, stored in `objects/`.
+        files: Vec<Media>,
         origin: InputOrigin,
         /// The sender's grant, which a parent's prompt must bring: the
         /// session is carved out of it again before the prompt is taken.
@@ -333,8 +336,6 @@ pub enum ToolRequest {
 /// Bytes a call loads that are not a value yet: the host snapshots them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outside {
-    /// An attachment's file in the session directory.
-    Attachment(String),
     /// A file under a mount, as `MOUNT/PATH`, or a directory there, whose
     /// list it is.
     Mounted(String),
@@ -562,6 +563,7 @@ impl Machine {
                 key,
                 text,
                 own,
+                files,
                 origin,
                 grant,
             } => self.prompt(
@@ -571,6 +573,7 @@ impl Machine {
                     key,
                     text,
                     own,
+                    files,
                     at_ms: now.wall.millis(),
                     origin,
                 },
@@ -771,6 +774,7 @@ impl Machine {
         for input in &queued {
             let message = Message {
                 own: input.own,
+                files: input.files.clone(),
                 ..Message::text(Role::User, input.text.clone())
             };
 

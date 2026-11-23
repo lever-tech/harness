@@ -460,8 +460,7 @@ impl Transcript {
             return Err(Error::new("ResponseLimit"));
         }
         let files = match message.role {
-            Role::User => usize::MAX,
-            Role::Tool => 1,
+            Role::User | Role::Tool => crate::media::FILES_LIMIT,
             _ => 0,
         };
         let framed = match message.prompt {

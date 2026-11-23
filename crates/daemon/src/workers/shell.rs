@@ -50,39 +50,53 @@ fn perform(
         return Err(Error::new("MissingLoad"));
     }
     let objects = Objects::open(&settings.directory)?;
-    let mut output = objects.writer(VALUE_LIMIT)?;
+    let mut output = (!call.view)
+        .then(|| objects.writer(VALUE_LIMIT))
+        .transpose()?;
     let mut stderr = Vec::new();
     let mut dropped = false;
     let started = settings.clock.moment();
     // Bytes of its output the model reads: its shell's, as the profile said.
     let keep = call.output_bytes;
     let mut viewed = Vec::new();
-    let sink: &mut dyn std::io::Write = if call.view { &mut viewed } else { &mut output };
+    let mut discard = std::io::sink();
     let ran = match call.command {
-        Some(_) => executor::separate::execute(
-            (call, input.as_ref()),
-            settings.config.variables.as_slice(),
-            (sink, &mut stderr, &mut dropped),
-            (
-                if call.view {
-                    lh_core::media::FILE_LIMIT
-                } else {
-                    conversation::OUTPUT_LIMIT
-                },
-                if call.view { 0 } else { keep },
-                DIAGNOSTIC_LIMIT as usize,
-            ),
-            flag,
-            &settings.clock,
-        ),
-        None => executor::read(
-            input.as_ref().ok_or(Error::new("MissingLoad"))?,
-            &mut output,
-            &mut viewed,
-            call.view,
-            keep,
-            flag,
-        ),
+        Some(_) => {
+            let sink: &mut dyn std::io::Write = match output.as_mut() {
+                Some(writer) => writer,
+                None => &mut viewed,
+            };
+            executor::separate::execute(
+                (call, input.as_ref()),
+                settings.config.variables.as_slice(),
+                (sink, &mut stderr, &mut dropped),
+                (
+                    if call.view {
+                        lh_core::media::FILE_LIMIT
+                    } else {
+                        conversation::OUTPUT_LIMIT
+                    },
+                    if call.view { 0 } else { keep },
+                    DIAGNOSTIC_LIMIT as usize,
+                ),
+                flag,
+                &settings.clock,
+            )
+        }
+        None => {
+            let sink: &mut dyn std::io::Write = match output.as_mut() {
+                Some(writer) => writer,
+                None => &mut discard,
+            };
+            executor::read(
+                input.as_ref().ok_or(Error::new("MissingLoad"))?,
+                sink,
+                &mut viewed,
+                call.view,
+                keep,
+                flag,
+            )
+        }
     };
     let run = match ran {
         Ok(run) => run,
@@ -106,14 +120,14 @@ fn perform(
     let mut files = Vec::new();
     let (mut result, mut text) = if call.view {
         let (result, text, media) =
-            super::media::attach(settings, call, run, &viewed, started, number)?;
+            super::media::attach(settings, &objects, call, run, &viewed, started, number)?;
         files.extend(media);
         (result, text)
     } else {
         super::output::report(
             settings,
             run,
-            output,
+            output.expect("writer opened when not viewing"),
             (started, number),
             (call.store.as_deref(), call.timeout),
             None,

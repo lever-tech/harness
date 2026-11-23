@@ -6,17 +6,16 @@ use lh_core::{
     media::{FILE_LIMIT, Media, Urls},
     time::Moment,
     tool::ShellCall,
+    value::{Kind as ValueKind, Ref, VALUE_LIMIT},
 };
-use lh_host::{
-    executor::Run,
-    file::{self, Directory, Open},
-    media::{self, Store},
-};
+use lh_host::{executor::Run, file, media, objects::Objects};
 use std::collections::HashSet;
 
-/// Publishes a whole, permitted file before returning the message that names it.
+/// Publishes a whole, permitted file into `objects/` before returning the
+/// message that names it. Preserves `result.value` when `<= VALUE_LIMIT`.
 pub(super) fn attach(
     settings: &Settings,
+    objects: &Objects,
     call: &ShellCall,
     mut run: Run,
     bytes: &[u8],
@@ -41,11 +40,15 @@ pub(super) fn attach(
         }
         .into())
     };
-    let (media, refusal, note) = match detected {
+    let (media, value, refusal, note) = match detected {
         Ok(media) => {
-            media.store(&Directory::open(&settings.directory)?, bytes)?;
+            let stored = objects.put(bytes, FILE_LIMIT as u64, ValueKind::Bytes)?;
+            let value = (stored.bytes <= VALUE_LIMIT).then(|| Ref {
+                media: Some(media.kind.mime().into()),
+                ..stored
+            });
             let note = format!("attached: {}", media.label());
-            (Some(media), None, note)
+            (Some(media), value, None, note)
         }
         Err(why) => {
             let preview = if bytes.is_empty() {
@@ -57,7 +60,7 @@ pub(super) fn attach(
                 )
             };
             let note = format!("no file attached: {why}{preview}");
-            (None, success.then_some(why), note)
+            (None, None, success.then_some(why), note)
         }
     };
     run.head.clear();
@@ -68,6 +71,10 @@ pub(super) fn attach(
     let started_ms = settings.clock.wall_ms().saturating_sub(run.elapsed_ms);
     let (mut result, text) = run.report((None, call.timeout), number, Some(&note));
     result.started_ms = Some(started_ms);
+    if let Some(value) = value {
+        result.output_bytes = value.bytes as usize;
+        result.value = Some(value);
+    }
     if refusal.is_some() {
         result.error = refusal;
     }
@@ -80,13 +87,14 @@ pub(super) fn urls(settings: &Settings, messages: &[Message]) -> Result<Urls> {
     let mut seen = HashSet::new();
     let mut opened = Vec::new();
     let mut encoded_size = 0u64;
-    let directory = Directory::open(&settings.directory)?;
+    let objects = Objects::open(&settings.directory)?;
     for media in messages.iter().flat_map(|message| &message.files) {
-        let path = settings.directory.join(media.file());
+        let id = media.id().ok_or_else(|| Error::new("MediaChanged"))?;
+        let path = objects.path(&id);
         if !settings.config.profile.media.contains(&media.kind) {
             return Err(Error::new("UnsupportedMedia").with(Fact::Path(path.display().to_string())));
         }
-        let file = file::missing(directory.file(&media.file(), Open::Read))?.ok_or_else(|| {
+        let file = objects.open_id(&id)?.ok_or_else(|| {
             Error::new("MissingMedia").with(Fact::Path(path.display().to_string()))
         })?;
         let size = file.metadata()?.len();
@@ -221,8 +229,10 @@ mod tests {
         let bytes = vec![b'x'; 5000];
         // Exercise the same result boundary without allocating 384 MiB.
         let run = Run::of((Status::Exited, None, None), &bytes, (4999, 0));
+        let objects = Objects::open(tmp.path()).unwrap();
         let (result, text, media) = attach(
             &settings,
+            &objects,
             &call,
             run,
             &bytes[..4999],
@@ -244,11 +254,13 @@ mod tests {
     fn each_build_verifies_bytes_and_does_not_cache_across_requests() {
         let tmp = lh_testkit::tempdir();
         let mut settings = settings(tmp.path());
+        let objects = Objects::open(tmp.path()).unwrap();
         let bytes = b"%PDF-1.7\nbody\n%%EOF";
         let media = media::detect(bytes, &[lh_core::media::Kind::Pdf], "stdout").unwrap();
-        media
-            .store(&Directory::open(tmp.path()).unwrap(), bytes)
+        objects
+            .put(bytes, FILE_LIMIT as u64, ValueKind::Bytes)
             .unwrap();
+        let id = media.id().unwrap();
         let messages = [message(media.clone())];
         let expected = format!(
             "data:application/pdf;base64,{}",
@@ -259,9 +271,9 @@ mod tests {
             expected
         );
         // Same length, different hash: no metadata-only or request-global cache.
-        fs::write(tmp.path().join(media.file()), b"%PDF-1.7\nBODY\n%%EOF").unwrap();
+        fs::write(objects.path(&id), b"%PDF-1.7\nBODY\n%%EOF").unwrap();
         refused(&settings, &messages, "MediaChanged");
-        fs::remove_file(tmp.path().join(media.file())).unwrap();
+        fs::remove_file(objects.path(&id)).unwrap();
         refused(&settings, &messages, "MissingMedia");
         settings.config.profile.media.clear();
         refused(&settings, &messages, "UnsupportedMedia");
@@ -277,7 +289,8 @@ mod tests {
             "stdout",
         )
         .unwrap();
-        let path = tmp.path().join(media.file());
+        let objects = Objects::open(tmp.path()).unwrap();
+        let path = objects.path(&media.id().unwrap());
         fs::File::create(&path)
             .unwrap()
             .set_len(FILE_LIMIT as u64 + 1)
@@ -289,7 +302,7 @@ mod tests {
             .unwrap();
         let first = message(media.clone());
         media.sha256 = "a".repeat(64);
-        fs::File::create(tmp.path().join(media.file()))
+        fs::File::create(objects.path(&media.id().unwrap()))
             .unwrap()
             .set_len(300 * 1024 * 1024)
             .unwrap();
@@ -300,10 +313,11 @@ mod tests {
     fn a_file_sent_in_two_places_is_read_once_and_given_to_each() {
         let tmp = lh_testkit::tempdir();
         let settings = settings(tmp.path());
+        let objects = Objects::open(tmp.path()).unwrap();
         let bytes = b"%PDF-1.7\nbody\n%%EOF";
         let media = media::detect(bytes, &[lh_core::media::Kind::Pdf], "stdout").unwrap();
-        media
-            .store(&Directory::open(tmp.path()).unwrap(), bytes)
+        objects
+            .put(bytes, FILE_LIMIT as u64, ValueKind::Bytes)
             .unwrap();
 
         let urls = urls(&settings, &[message(media.clone()), message(media.clone())]).unwrap();

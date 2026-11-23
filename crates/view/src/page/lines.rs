@@ -193,9 +193,17 @@ impl<'a> Lines<'a> {
             Kind::Failure(tried) => tried.detail.clone().unwrap_or_default(),
             Kind::Edit(edited) => edited.summary().unwrap_or_default().into(),
             Kind::Thought(said) => said.reasoning.clone().unwrap_or_default(),
-            Kind::User(said) | Kind::Text(said) | Kind::Note(said) => {
-                said.content.clone().unwrap_or_default()
+            Kind::User(said) => {
+                let mut text = said.content.clone().unwrap_or_default();
+                for file in &said.files {
+                    if !text.is_empty() && !text.ends_with('\n') {
+                        text.push('\n');
+                    }
+                    text.push_str(&format!("attached · {}", file.label()));
+                }
+                text
             }
+            Kind::Text(said) | Kind::Note(said) => said.content.clone().unwrap_or_default(),
             Kind::Work | Kind::Rewind { .. } | Kind::Turn(_) => String::new(),
         }
     }
@@ -294,6 +302,10 @@ impl<'a> Lines<'a> {
                     let amount = crate::page::count(along.lines().count(), "line");
                     let note = format!("sent along · {amount}");
 
+                    lines.extend(format::text(&note, Style::Muted, width));
+                }
+                for file in &said.files {
+                    let note = format!("attached · {}", file.label());
                     lines.extend(format::text(&note, Style::Muted, width));
                 }
                 lines

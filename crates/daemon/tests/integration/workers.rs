@@ -107,6 +107,7 @@ impl Session {
             client: "00000000000000aa".into(),
             key: 1,
             text: "work".into(),
+            files: Vec::new(),
             origin: InputOrigin::View,
         }));
     }
@@ -511,15 +512,11 @@ fn outside_files_freeze_to_objects_or_fail_clearly() {
         "chat_completions",
         json!({"mounts": {"docs": root.path()}}),
     );
-    fs::write(session.root.path().join("attachment"), b"attached").unwrap();
     let back = session.actor.handle();
     let grant = session.actor.machine().state().grant().unwrap().clone();
     session.actor.workers().freeze(
         "c".into(),
-        vec![
-            Outside::Attachment("attachment".into()),
-            Outside::Mounted("docs/notes".into()),
-        ],
+        vec![Outside::Mounted("docs/notes".into())],
         grant.clone(),
         back,
     );
@@ -528,14 +525,11 @@ fn outside_files_freeze_to_objects_or_fail_clearly() {
     };
     assert_eq!(call, "c");
     let frozen = frozen.unwrap();
-    assert_eq!(frozen.len(), 2);
-    fs::write(session.root.path().join("attachment"), b"changed").unwrap();
+    assert_eq!(frozen.len(), 1);
     fs::write(root.path().join("notes"), b"changed").unwrap();
     let objects = lh_host::objects::Objects::open(session.root.path()).unwrap();
-    for (value, bytes) in frozen.iter().zip([b"attached".as_slice(), b"mounted"]) {
-        objects.verify(value).unwrap();
-        assert_eq!(fs::read(objects.path(&value.id)).unwrap(), bytes);
-    }
+    objects.verify(&frozen[0]).unwrap();
+    assert_eq!(fs::read(objects.path(&frozen[0].id)).unwrap(), b"mounted");
 
     // A link in a mount is followed while it stays there: the mount shows
     // what is in it, not what something in it points at.
@@ -557,13 +551,13 @@ fn outside_files_freeze_to_objects_or_fail_clearly() {
         panic!("a link inside the mount is read")
     };
 
-    let large = fs::File::create(session.root.path().join("large")).unwrap();
+    let large = fs::File::create(root.path().join("large")).unwrap();
     large.set_len(VALUE_LIMIT + 1).unwrap();
     for (source, expected) in [
-        (Outside::Attachment("missing".into()), "cannot be read"),
+        (Outside::Mounted("docs/missing".into()), "cannot be read"),
         (Outside::Mounted("missing/path".into()), "no mount is named"),
         (Outside::Mounted("docs/key".into()), "PathEscapes"),
-        (Outside::Attachment("large".into()), "ValueLimit"),
+        (Outside::Mounted("docs/large".into()), "ValueLimit"),
     ] {
         let back = session.actor.handle();
         session
@@ -711,8 +705,12 @@ fn a_prompt_ends_with_the_files_a_person_sends_along() {
     );
     let mut loaded = |text: &str, load: &[&str]| {
         let mut prompt = text.to_owned();
+        let mut files = Vec::new();
         let load: Vec<String> = load.iter().map(|name| (*name).to_owned()).collect();
-        let done = session.actor.workers().loaded(&mut prompt, &load);
+        let done = session
+            .actor
+            .workers()
+            .loaded(&mut prompt, &mut files, &load);
 
         (prompt, done.map_err(|error| error.report(false)))
     };
@@ -736,4 +734,154 @@ fn a_prompt_ends_with_the_files_a_person_sends_along() {
         let why = done.unwrap_err();
         assert!(why.contains(expected), "{why}");
     }
+}
+
+/// Valid minimal 1x1 PNG bytes for media attachment tests.
+fn tiny_png() -> Vec<u8> {
+    let chunk = |kind: &[u8], data: &[u8]| -> Vec<u8> {
+        let len = (data.len() as u32).to_be_bytes();
+        [&len[..], kind, data, &[0; 4]].concat()
+    };
+    let ihdr = [
+        &1u32.to_be_bytes()[..],
+        &1u32.to_be_bytes(),
+        &[8, 2, 0, 0, 0],
+    ]
+    .concat();
+    [
+        &b"\x89PNG\r\n\x1a\n"[..],
+        &chunk(b"IHDR", &ihdr),
+        &chunk(b"IDAT", b"\x78\x9c\xff\xd9"),
+        &chunk(b"IEND", b""),
+    ]
+    .concat()
+}
+
+#[test]
+fn non_utf8_media_files_attach_to_objects_with_basename_and_enforce_limits() {
+    use lh_core::media::{FILE_LIMIT, FILES_LIMIT, Kind};
+    use lh_host::objects::Objects;
+
+    let root = tempdir();
+    let at = |name: &str| root.path().join(name);
+    fs::create_dir_all(at("docs/sub")).unwrap();
+    fs::create_dir_all(at("own")).unwrap();
+    let png = tiny_png();
+    let pdf = b"%PDF-1.7\nbody\n%%EOF";
+    fs::write(at("docs/notes"), "plain text").unwrap();
+    fs::write(at("docs/sub/chart.png"), &png).unwrap();
+    fs::write(at("docs/note.pdf"), pdf).unwrap();
+    fs::write(at("own/secret.png"), &png).unwrap();
+    fs::write(
+        at("docs/unsupported.gif"),
+        b"GIF89a\x01\x00\x01\x00\x00\x00\x00\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x00\x3b",
+    )
+    .unwrap();
+    let huge = fs::File::create(at("docs/huge.png")).unwrap();
+    fs::write(at("docs/huge.png"), &png).unwrap();
+    huge.set_len(FILE_LIMIT as u64 + 1).unwrap();
+
+    let mut session = Session::configured(
+        "http://127.0.0.1:1",
+        "chat_completions",
+        json!({
+            "mounts": {"docs": at("docs")},
+            "private_mounts": {"own": at("own")},
+            "media": ["image/png", "application/pdf"],
+        }),
+    );
+
+    // Media-only prompt from both public and private mounts leaves prompt text untouched
+    // and stores bytes in `objects/{sha256}` with `name: Some(basename)`.
+    let mut prompt = "see @docs/sub/chart.png and @own/secret.png and @docs/note.pdf".to_owned();
+    let mut files = Vec::new();
+    let load: Vec<String> = ["docs/sub/chart.png", "own/secret.png", "docs/note.pdf"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    session
+        .actor
+        .workers()
+        .loaded(&mut prompt, &mut files, &load)
+        .unwrap();
+    assert_eq!(
+        prompt,
+        "see @docs/sub/chart.png and @own/secret.png and @docs/note.pdf"
+    );
+    assert_eq!(files.len(), 3);
+    assert_eq!(files[0].name.as_deref(), Some("chart.png"));
+    assert_eq!(files[0].kind, Kind::Png);
+    assert_eq!(files[1].name.as_deref(), Some("secret.png"));
+    assert_eq!(files[1].kind, Kind::Png);
+    assert_eq!(files[2].name.as_deref(), Some("note.pdf"));
+    assert_eq!(files[2].kind, Kind::Pdf);
+    let objects = Objects::open(session.root.path()).unwrap();
+    assert_eq!(
+        fs::read(objects.path(&files[0].id().unwrap())).unwrap(),
+        png
+    );
+    assert_eq!(
+        fs::read(objects.path(&files[2].id().unwrap())).unwrap(),
+        pdf
+    );
+    let legacy: Vec<_> = fs::read_dir(session.root.path())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|path| path.to_string_lossy().contains("/media-"))
+        .collect();
+    assert!(legacy.is_empty(), "no legacy media- files");
+
+    // Mix of text + media appends text and attaches media.
+    let mut mixed_prompt = "check".to_owned();
+    let mut mixed_files = Vec::new();
+    session
+        .actor
+        .workers()
+        .loaded(
+            &mut mixed_prompt,
+            &mut mixed_files,
+            &["docs/notes".into(), "docs/sub/chart.png".into()],
+        )
+        .unwrap();
+    assert_eq!(mixed_prompt, "check\n\nplain text");
+    assert_eq!(mixed_files.len(), 1);
+    assert_eq!(mixed_files[0].name.as_deref(), Some("chart.png"));
+
+    // Over FILES_LIMIT is refused atomically without mutating prompt or files.
+    let mut prompt = "keep".to_owned();
+    let mut files = Vec::new();
+    let too_many: Vec<String> = (0..=FILES_LIMIT)
+        .map(|_| "docs/sub/chart.png".to_owned())
+        .collect();
+    let err = session
+        .actor
+        .workers()
+        .loaded(&mut prompt, &mut files, &too_many)
+        .unwrap_err()
+        .report(false);
+    assert!(err.contains("at most 16 files"), "{err}");
+    assert_eq!(prompt, "keep");
+    assert!(files.is_empty());
+
+    // Over FILE_LIMIT is refused without reading 384 MiB.
+    let mut prompt = "keep".to_owned();
+    let mut files = Vec::new();
+    let err = session
+        .actor
+        .workers()
+        .loaded(&mut prompt, &mut files, &["docs/huge.png".into()])
+        .unwrap_err()
+        .report(false);
+    assert!(err.contains("over 384 MiB"), "{err}");
+
+    // Unsupported media kind is refused cleanly.
+    let mut prompt = "keep".to_owned();
+    let mut files = Vec::new();
+    let err = session
+        .actor
+        .workers()
+        .loaded(&mut prompt, &mut files, &["docs/unsupported.gif".into()])
+        .unwrap_err()
+        .report(false);
+    assert!(err.contains("is GIF; this model takes"), "{err}");
 }

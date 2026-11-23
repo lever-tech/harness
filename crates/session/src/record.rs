@@ -5,6 +5,7 @@ use lh_core::{
     argv::Shell,
     conversation::Message,
     grant::Grant,
+    media::Media,
     record::{Attempt, Dispatch, Failure, Frame, InputOrigin, PolicyRecord, Settings},
     status::Timing,
 };
@@ -12,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::{fmt, path::PathBuf};
 
 /// The log format. A change bumps it; there are no converters.
-pub const VERSION: u32 = 29;
+pub const VERSION: u32 = 30;
 
 /// A record's ordinal in its log. The `session` record is 0.
 pub type Seq = u64;
@@ -146,6 +147,9 @@ pub struct Accepted {
     /// them: what comes back to a sender who takes the prompt back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub own: Option<usize>,
+    /// Media files attached to the prompt, stored in `objects/`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<Media>,
     pub at_ms: u64,
     #[serde(default, skip_serializing_if = "InputOrigin::is_view")]
     pub origin: InputOrigin,

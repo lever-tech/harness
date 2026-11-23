@@ -373,8 +373,13 @@ impl Workers for Host {
         )
     }
 
-    fn loaded(&mut self, prompt: &mut String, load: &[String]) -> Result<()> {
-        load::along(&self.settings, prompt, load)
+    fn loaded(
+        &mut self,
+        prompt: &mut String,
+        files: &mut Vec<lh_core::media::Media>,
+        load: &[String],
+    ) -> Result<()> {
+        load::along(&self.settings, prompt, files, load)
     }
 
     /// Calls and requests that begin from now on are the new profile's.

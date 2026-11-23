@@ -7,6 +7,8 @@ use std::collections::HashMap;
 /// Bytes of one file: the most a 512 MiB request, the largest any provider
 /// takes, can carry in base64.
 pub const FILE_LIMIT: usize = 384 * 1024 * 1024;
+/// The most files one message or prompt carries.
+pub const FILES_LIMIT: usize = 16;
 
 /// A type of file lh can send.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -73,7 +75,7 @@ impl Urls {
     }
 }
 
-/// A file in the conversation, stored once in the session directory by its
+/// A file in the conversation, stored once in the session object store by its
 /// hash.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -96,12 +98,31 @@ fn zero(n: &u32) -> bool {
     *n == 0
 }
 impl Media {
-    pub fn file(&self) -> String {
-        format!("media-{}.{}", self.sha256, self.kind.extension())
+    /// Its object store identifier, when `sha256` is valid hex.
+    pub fn id(&self) -> Option<crate::value::Id> {
+        crate::value::Id::parse(&self.sha256)
     }
-    /// The name a provider gets with a document: the user's, else its file's.
+    /// As a value reference when its size fits within `VALUE_LIMIT`, so `load`
+    /// can read it directly from `objects/` without re-freezing.
+    pub fn value_ref(&self) -> Option<crate::value::Ref> {
+        let bytes = u64::try_from(self.bytes).ok()?;
+        if bytes > crate::value::VALUE_LIMIT {
+            return None;
+        }
+        Some(crate::value::Ref {
+            id: self.id()?,
+            kind: crate::value::Kind::Bytes,
+            bytes,
+            media: Some(self.kind.mime().into()),
+            partial: false,
+            lines: None,
+        })
+    }
+    /// The name a provider gets with a document: the user's, else its digest and extension.
     pub fn filename(&self) -> String {
-        self.name.clone().unwrap_or_else(|| self.file())
+        self.name
+            .clone()
+            .unwrap_or_else(|| format!("{}.{}", self.sha256, self.kind.extension()))
     }
     /// What it is, in a few words: `image/png 1600x900, 812 KiB`, or
     /// `application/pdf, 40 KiB`.
@@ -123,7 +144,7 @@ impl Media {
         format!("{name}{kind}, {size}")
     }
     /// Whether a record's fields could describe a stored file.
-    pub(crate) fn valid(&self) -> bool {
+    pub fn valid(&self) -> bool {
         let hex = |c: char| c.is_ascii_digit() || ('a'..='f').contains(&c);
         (1..=FILE_LIMIT).contains(&self.bytes)
             && (self.width > 0 && self.height > 0) == self.kind.pixels()
@@ -134,7 +155,7 @@ impl Media {
     }
 }
 /// A base name fit to show on one line.
-pub(crate) fn name(name: &str) -> bool {
+pub fn name(name: &str) -> bool {
     text::valid(name, 255) && !name.contains('/') && !name.chars().any(text::moves)
 }
 
@@ -183,20 +204,28 @@ mod tests {
     }
 
     #[test]
-    fn a_media_has_a_file_a_name_and_a_label() {
+    fn a_media_has_a_name_a_label_and_bounded_value_ref() {
         let mut media = image();
-        assert_eq!(media.file(), format!("media-{}.png", media.sha256));
-        assert_eq!(media.filename(), media.file());
+        assert_eq!(media.filename(), format!("{}.png", media.sha256));
         assert_eq!(media.label(), "image/png 1600x900, 4 KiB");
+        let value = media.value_ref().expect("fits within VALUE_LIMIT");
+        assert_eq!(value.id.as_str(), media.sha256);
+        assert_eq!(value.bytes, 4096);
+        assert_eq!(value.media.as_deref(), Some("image/png"));
+        assert!(value.valid());
         media.bytes = 812 * 1024;
         assert_eq!(media.label(), "image/png 1600x900, 812 KiB");
         media.name = Some("chart.png".into());
         media.bytes = 12 * 1024 * 1024;
         assert_eq!(media.label(), "chart.png, image/png 1600x900, 12.0 MiB");
         assert_eq!(media.filename(), "chart.png");
+        media.bytes = crate::value::VALUE_LIMIT as usize;
+        assert!(media.value_ref().is_some());
+        media.bytes = crate::value::VALUE_LIMIT as usize + 1;
+        assert!(media.value_ref().is_none());
         let document = document(3000, "b");
         assert_eq!(document.label(), "application/pdf, 3 KiB");
-        let file = format!("media-{}.pdf", document.sha256);
+        let file = format!("{}.pdf", document.sha256);
         assert_eq!(document.filename(), file);
         // Below 1 KiB the count is bytes, and a missing width is no pixels.
         let mut tiny = image();

@@ -97,7 +97,12 @@ pub trait Workers {
     /// sends along: `MOUNT/PATH` of any mount of the session's profile.
     /// Nothing is added unless all of it is. Workers that know no mounts
     /// have no file to add.
-    fn loaded(&mut self, _prompt: &mut String, load: &[String]) -> Result<()> {
+    fn loaded(
+        &mut self,
+        _prompt: &mut String,
+        _files: &mut Vec<lh_core::media::Media>,
+        load: &[String],
+    ) -> Result<()> {
         let name = load.first().cloned().unwrap_or_default();
         Err(Error::new("UnknownMount").with(Fact::Detail("load", name)))
     }
@@ -659,6 +664,7 @@ impl<W: Workers> Actor<W> {
             key,
             text,
             own,
+            files,
             ..
         } = input
         else {
@@ -675,8 +681,10 @@ impl<W: Workers> Actor<W> {
             error,
         };
 
-        self.workers.loaded(text, load).map_err(refused)?;
-        *own = Some(written);
+        self.workers.loaded(text, files, load).map_err(refused)?;
+        if text.len() > written {
+            *own = Some(written);
+        }
 
         Ok(())
     }

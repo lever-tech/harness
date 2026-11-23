@@ -72,6 +72,7 @@ fn sent(session: &mut Session, key: u64, grant: Option<Grant>) {
         client: "0000000000000000".into(),
         key,
         text: "work".into(),
+        files: Vec::new(),
         origin: InputOrigin::Parent { dispatch },
         grant: grant.map(Box::new),
     });
@@ -414,6 +415,7 @@ fn a_humans_prompt_promotes_before_input_and_a_stale_parent_cannot_demote() {
         client: CLIENT.into(),
         key: 1,
         text: "help".into(),
+        files: Vec::new(),
         origin: InputOrigin::View,
         grant: None,
     });

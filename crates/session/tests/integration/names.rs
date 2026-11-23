@@ -333,6 +333,7 @@ fn an_attachment_is_named_by_the_context_and_a_stored_name_comes_first() {
         ..message.files[0].clone()
     });
 
+    let expected = message.files[1].value_ref().unwrap();
     state.apply(&record(started(2))).unwrap();
     state
         .apply(&Record::Message {
@@ -341,7 +342,6 @@ fn an_attachment_is_named_by_the_context_and_a_stored_name_comes_first() {
         })
         .unwrap();
 
-    let file = format!("media-{}.png", "cd".repeat(32));
-    assert_eq!(state.meaning("shot.png"), Some(Meaning::Attachment(file)));
+    assert_eq!(state.meaning("shot.png"), Some(Meaning::Value(expected)));
     assert_eq!(state.meaning("x"), Some(held(1)));
 }
