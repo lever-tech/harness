@@ -451,12 +451,6 @@ fn read_output(
         escaped: false,
     })
 }
-/// Existence of a previously reserved output, not evidence of issuance.
-pub fn saved(dir: &crate::file::Directory, number: usize) -> Option<String> {
-    let name = conversation::artifact(number);
-    dir.file(&name, crate::file::Open::Read).ok()?;
-    Some(name)
-}
 /// What a supervised child did, and the start and end of its output.
 pub struct Run {
     pub status: Status,
@@ -526,7 +520,6 @@ impl Run {
             signal: self.exit.and_then(|e| e.signal()),
             output_bytes: self.total,
             elapsed_ms: Some(self.elapsed_ms),
-            artifact: Some(lh_core::conversation::artifact(number)),
             error: self.error.map(Into::into),
             ..ToolResult::new(self.status)
         };

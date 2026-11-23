@@ -15,6 +15,13 @@ const INSTRUCTION: &str = concat!(
     "Be concise and concrete; do not continue the task.",
 );
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CompactMode {
+    Auto,
+    Forced,
+    Manual,
+}
+
 pub(super) struct Compacting {
     policy: Policy,
     original: Vec<Message>,
@@ -22,7 +29,7 @@ pub(super) struct Compacting {
     prompt: Message,
     pub(super) frame: Frame,
     pub(super) messages: Vec<Message>,
-    manual: bool,
+    mode: CompactMode,
     reduced: bool,
 }
 
@@ -75,7 +82,7 @@ impl Machine {
     /// New work has a source after the latest checkpoint. A retained tail
     /// predates that checkpoint and must not trigger summaries of itself;
     /// nor is a note work.
-    fn has_new_work(&self) -> bool {
+    pub(super) fn has_new_work(&self) -> bool {
         let context = self.state.context();
         let checkpoints = context
             .iter()
@@ -123,7 +130,7 @@ impl Machine {
         }
 
         self.start_turn(now)?;
-        self.start_compact(focus, true, now)
+        self.start_compact(focus, CompactMode::Manual, now)
     }
 
     /// Freezes the policy and source selection, then asks for a summary.
@@ -131,18 +138,20 @@ impl Machine {
     pub(super) fn start_compact(
         &mut self,
         focus: Option<String>,
-        manual: bool,
+        mode: CompactMode,
         now: Now,
     ) -> Result<()> {
-        let prepared = self.prepare_compact(focus, manual);
+        let prepared = self.prepare_compact(focus, mode);
 
         match prepared {
             Ok(compacting) => self.compacting = Some(compacting),
-            Err(error) if manual => return self.finish(Outcome::Failed, Some(error), now),
+            Err(error) if mode == CompactMode::Manual => {
+                return self.finish(Outcome::Failed, Some(error), now);
+            }
             Err(_) => {
                 self.summary_failed = true;
 
-                if !self.fits() {
+                if mode == CompactMode::Forced || !self.fits() {
                     return self.finish(Outcome::Failed, Some(paused()), now);
                 }
 
@@ -150,7 +159,15 @@ impl Machine {
             }
         }
 
-        if let Err(error) = self.summary_input(false) {
+        // After a reply already overflowed the same model without output masking,
+        // an unreduced summary adds the instruction and cannot fit; start reduced.
+        let start_reduced = mode == CompactMode::Forced
+            && self
+                .compacting
+                .as_ref()
+                .is_some_and(|c| c.policy.summary_model.is_none() && !c.policy.mask_outputs);
+
+        if let Err(error) = self.summary_input(start_reduced) {
             return self.compact_failed(error, now);
         }
 
@@ -159,7 +176,7 @@ impl Machine {
 
     /// Adds focus to the instruction and selects stable sources to retain.
     /// The synthetic system entry serves the policy, not the stored context.
-    fn prepare_compact(&self, focus: Option<String>, manual: bool) -> Result<Compacting> {
+    fn prepare_compact(&self, focus: Option<String>, mode: CompactMode) -> Result<Compacting> {
         let policy = self.config.compaction.clone();
         policy.check()?;
 
@@ -205,7 +222,7 @@ impl Machine {
             prompt,
             frame,
             messages: Vec::new(),
-            manual,
+            mode,
             reduced: false,
         })
     }
@@ -255,7 +272,7 @@ impl Machine {
     /// Only an unreduced automatic failure may continue with fitting context.
     pub(super) fn compact_failed(&mut self, error: Error, now: Now) -> Result<()> {
         let compacting = self.compacting.as_ref();
-        let manual = compacting.is_none_or(|compact| compact.manual);
+        let mode = compacting.map_or(CompactMode::Manual, |compact| compact.mode);
         let reduced = compacting.is_some_and(|compact| compact.reduced);
 
         if overflow(&error) && self.compacting.is_some() && !reduced {
@@ -269,8 +286,12 @@ impl Machine {
         self.compacting = None;
         self.summary_failed = true;
 
-        if manual || reduced || !self.fits() {
-            let error = if !self.fits() { paused() } else { error };
+        if mode != CompactMode::Auto || reduced || !self.fits() {
+            let error = if mode == CompactMode::Forced || !self.fits() {
+                paused()
+            } else {
+                error
+            };
 
             return self.finish(Outcome::Failed, Some(error), now);
         }
@@ -316,7 +337,7 @@ impl Machine {
         };
         self.append(Record::Edit(edit))?;
 
-        if compacting.manual {
+        if compacting.mode == CompactMode::Manual {
             self.finish(Outcome::Completed, None, now)
         } else {
             self.step(now)
@@ -333,7 +354,7 @@ pub(super) fn paused() -> Error {
 }
 
 /// Recognizes explicit context errors and provider explanations of overflow.
-fn overflow(error: &Error) -> bool {
+pub(super) fn overflow(error: &Error) -> bool {
     if matches!(error.name(), "ContextTooLarge" | "ContextLengthExceeded") {
         return true;
     }

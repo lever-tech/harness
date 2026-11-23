@@ -161,7 +161,7 @@ pub struct ToolResult {
     pub exit_code: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signal: Option<i32>,
-    /// Bytes of output, all kept in `artifact`.
+    /// Bytes of output the call produced.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub output_bytes: usize,
     /// Wall-clock milliseconds the call took, when it ran.
@@ -672,9 +672,4 @@ pub fn agent_schema(text: &str, cap: u32, shell: Option<&str>) -> Value {
 pub fn used(messages: &[Message], tool: &str) -> bool {
     let calls = messages.iter().flat_map(|m| &m.tool_calls);
     calls.into_iter().any(|call| call.function.name == tool)
-}
-
-/// The file that keeps the full output of tool call `index`.
-pub fn artifact(index: usize) -> String {
-    format!("tool-{index}.bin")
 }

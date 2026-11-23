@@ -67,7 +67,6 @@ pub(super) fn attach(
     run.elapsed_ms = settings.clock.since_moment(started);
     let started_ms = settings.clock.wall_ms().saturating_sub(run.elapsed_ms);
     let (mut result, text) = run.report((None, call.timeout), number, Some(&note));
-    result.artifact = None;
     result.started_ms = Some(started_ms);
     if refusal.is_some() {
         result.error = refusal;
