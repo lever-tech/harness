@@ -524,7 +524,6 @@ impl Transport for Http {
     fn close(&mut self) {
         self.closed = true;
         self.incoming.clear();
-
     }
 }
 

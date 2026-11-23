@@ -61,7 +61,10 @@ impl Credentials for OAuthCreds {
         self.oauth.refused();
     }
     fn acquire(&mut self, until: Until<'_>) -> Result<(Headers, Option<Identity>), Failure> {
-        let (token, identity) = self.oauth.token(until).map_err(credentials::failure)?;
+        let (token, identity) = self
+            .oauth
+            .token(until)
+            .map_err(|error| credentials::failure(error, Some("remote")))?;
         Ok((
             vec![("authorization".into(), format!("Bearer {token}"))],
             identity,
@@ -102,8 +105,9 @@ fn mid_session_oauth_refresh_rotates_bearer_without_dropping_session_and_guards_
             )
             .unwrap();
 
-        let client =
-            Arc::new(crate::http::Client::with_environment(None, false, &[], clock.clone()).unwrap());
+        let client = Arc::new(
+            crate::http::Client::with_environment(None, false, &[], clock.clone()).unwrap(),
+        );
         let mut oauth = oauth::OAuth::new(&config, store, client, &clock);
         let refresh_body = json!({
             "access_token": "synthetic-second-token",
