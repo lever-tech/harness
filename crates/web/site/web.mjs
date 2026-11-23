@@ -49,6 +49,7 @@ const ENCODER = new TextEncoder();
 const DECODER = new TextDecoder();
 
 const ATTENTION_WORDS = { asking: 'Approval', failed: 'Failed', unseen: 'Unread', running: 'Running', idle: '' };
+const WAITING_ATTENTION = new Set(['asking', 'failed', 'unseen']);
 
 const CONNECTION_WORDS = { offline: 'Offline', connecting: 'Connecting…', online: '', incompatible: 'Version mismatch' };
 
@@ -249,9 +250,9 @@ class Bridge {
 // --- what the coordinator says
 
 function dispatch(action, sent = null) {
-  if (!bridge || fatal !== '') return;
+  if (!bridge || fatal !== '') return null;
 
-  give(ENCODER.encode(`!${JSON.stringify(action)}`), sent);
+  return give(ENCODER.encode(`!${JSON.stringify(action)}`), sent);
 }
 
 function feedLine(bytes) {
@@ -272,10 +273,12 @@ function give(input, sent = null) {
   } catch (error) {
     fail(error);
 
-    return;
+    return null;
   }
 
   apply(answer, sent);
+
+  return answer;
 }
 
 function apply(answer, sent = null) {
@@ -809,7 +812,7 @@ function openHeld(entry) {
 /** Hands the person the text: the clipboard where the page may write to it,
     and a selection they can copy otherwise. */
 async function copyHeld(entry) {
-  const text = entry.text.textContent ?? '';
+  const text = typeof entry.raw === 'function' ? entry.raw() : (entry.text.textContent ?? '');
 
   try {
     if (navigator.clipboard?.writeText) {
@@ -821,6 +824,8 @@ async function copyHeld(entry) {
   } catch (error) {
     void error;
   }
+
+  if (typeof entry.expand === 'function') entry.expand();
 
   const range = document.createRange();
   const selection = window.getSelection();
@@ -876,7 +881,7 @@ function drawConversation(s) {
   const name = session?.name ?? (s?.selected ? 'New session' : 'Conversation');
 
   el.name.textContent = name;
-  const waiting = (s?.sessions ?? []).filter((entry) => entry.attention === 'asking').length;
+  const waiting = (s?.sessions ?? []).filter((entry) => WAITING_ATTENTION.has(entry.attention)).length;
   const baseTitle = s?.selected ? `${name} · lh` : 'lh';
 
   document.title = waiting > 0 ? `(${waiting}) ${baseTitle}` : baseTitle;
@@ -987,6 +992,7 @@ function buildBlock(type) {
   const fold = Object.hasOwn(ACTIVITY, type);
   let summary = null;
   let copyBar = null;
+  let copy = null;
 
   root.className = 'block';
   kind.className = type === 'failed' || type === 'queued' ? 'block-kind' : 'sr-only';
@@ -1000,8 +1006,8 @@ function buildBlock(type) {
   if (fold) {
     const details = document.createElement('details');
     const body = document.createElement('div');
-    const copy = document.createElement('button');
 
+    copy = document.createElement('button');
     copyBar = document.createElement('div');
     summary = document.createElement('summary');
     details.className = 'activity';
@@ -1010,9 +1016,6 @@ function buildBlock(type) {
     copy.type = 'button';
     copy.className = 'copy-button';
     copy.setAttribute('aria-label', 'Copy block text');
-    copy.addEventListener('click', () => {
-      void copyHeld({ text, copied: 'Copied.' });
-    });
     copyBar.append(copy);
     body.append(copyBar, text, more);
     details.append(summary, body);
@@ -1023,6 +1026,22 @@ function buildBlock(type) {
 
   // `head` is what the summary shows: nothing has been painted into it yet.
   const entry = { root, type, text, more, summary, copyBar, head: null, body: '', painted: null, expanded: false, markup: 0 };
+
+  if (copy) {
+    copy.addEventListener('click', () => {
+      void copyHeld({
+        text: entry.text,
+        raw: () => entry.body,
+        expand: () => {
+          if (!entry.expanded) {
+            entry.expanded = true;
+            paintText(entry);
+          }
+        },
+        copied: 'Copied.',
+      });
+    });
+  }
 
   more.addEventListener('click', () => {
     entry.expanded = true;
@@ -1352,7 +1371,7 @@ function buildAnswerControls(token) {
 function answer(token, allow) {
   const s = state;
 
-  if (blocked() || !s || s.connection !== 'online') return;
+  if (blocked() || !bridge || !s || s.connection !== 'online') return;
   if (!s.selected || !s.question || s.question.token !== token) return;
   if (answering !== null) return;
 
@@ -1361,11 +1380,24 @@ function answer(token, allow) {
   if (!allow) {
     const note = el.approvalNote.value.trim();
 
-    if (note !== '') action.note = note;
+    if (note !== '') {
+      if (!wellFormed(note)) {
+        flashStatus('The note is not text this page can send.');
+
+        return;
+      }
+      if (note.length > bridge.draftLimit || ENCODER.encode(note).length > bridge.draftLimit) {
+        flashStatus(`Note limit: ${bridge.draftLimit / 1024} KiB.`);
+
+        return;
+      }
+      action.note = note;
+    }
   }
 
-  answering = token;
-  dispatch(action);
+  const reply = dispatch(action);
+
+  if (Array.isArray(reply?.up) && reply.up.length > 0) answering = token;
   schedule();
 }
 
@@ -1968,7 +2000,7 @@ function loadDrafts(limit) {
 }
 
 function saveDrafts() {
-  const out = {};
+  const out = Object.create(null);
   let total = 2;
   let count = 0;
 
@@ -1976,7 +2008,9 @@ function saveDrafts() {
     if (visit.draft === '') continue;
     if (count >= MAX_VISITED) break;
 
-    const entrySize = id.length + visit.draft.length + 8;
+    const encodedKey = JSON.stringify(id);
+    const encodedDraft = JSON.stringify(visit.draft);
+    const entrySize = (count > 0 ? 1 : 0) + encodedKey.length + 1 + encodedDraft.length;
 
     if (total + entrySize > DRAFTS_STORAGE_LIMIT) continue;
 
@@ -1989,9 +2023,7 @@ function saveDrafts() {
     if (count === 0) {
       sessionStorage.removeItem(DRAFTS_KEY);
     } else {
-      const serialized = JSON.stringify(out);
-
-      if (serialized.length <= DRAFTS_STORAGE_LIMIT) sessionStorage.setItem(DRAFTS_KEY, serialized);
+      sessionStorage.setItem(DRAFTS_KEY, JSON.stringify(out));
     }
   } catch {
     // Storage unavailable or full: in-memory visits still hold the drafts.
@@ -1999,9 +2031,11 @@ function saveDrafts() {
 }
 
 window.addEventListener('hashchange', () => {
-  const target = hashSession();
+  if (blocked()) return;
 
-  if (target === null) {
+  const raw = location.hash;
+
+  if (raw === '' || raw === '#') {
     wantedSession = null;
     if (online(state) && state?.selected != null) {
       dispatch({ type: 'select', session: null });
@@ -2010,17 +2044,21 @@ window.addEventListener('hashchange', () => {
     return;
   }
 
+  const target = hashSession();
+
+  if (target === null) return;
   if (target === (state?.selected ?? null)) {
     wantedSession = null;
     return;
   }
 
-  if (online(state) && Array.isArray(state?.known) && state.known.includes(target)) {
-    wantedSession = null;
-    choose(target);
-  } else {
+  if (!online(state)) {
     wantedSession = target;
+    return;
   }
+
+  wantedSession = null;
+  if (Array.isArray(state?.known) && state.known.includes(target)) choose(target);
 });
 
 // --- the start: the module, then the stream
@@ -2040,6 +2078,7 @@ async function boot() {
 
   bridge = opened;
   el.draft.maxLength = bridge.draftLimit;
+  el.approvalNote.maxLength = bridge.draftLimit;
   loadDrafts(bridge.draftLimit);
 
   transport = new Transport({

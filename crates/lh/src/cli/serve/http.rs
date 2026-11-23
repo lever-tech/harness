@@ -35,6 +35,11 @@ fn invalid(what: &str) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, what.to_owned())
 }
 
+/// RFC 9110 §5.6.2 token character for HTTP field names.
+fn is_tchar(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
+}
+
 /// The next line of a head, without its end; `None` where the peer left.
 fn line(reader: &mut impl BufRead, left: &mut u64) -> io::Result<Option<String>> {
     let mut bytes = Vec::new();
@@ -79,6 +84,9 @@ pub(super) fn read(reader: &mut impl BufRead) -> io::Result<Option<Request>> {
         }
 
         let (name, value) = header.split_once(':').ok_or_else(|| invalid("a header"))?;
+        if name.is_empty() || !name.bytes().all(is_tchar) {
+            return Err(invalid("a header name"));
+        }
         let (name, value) = (name.to_ascii_lowercase(), value.trim());
 
         match name.as_str() {
@@ -91,6 +99,9 @@ pub(super) fn read(reader: &mut impl BufRead) -> io::Result<Option<Request>> {
         if name == "content-length" {
             if length.is_some() {
                 return Err(invalid("duplicate content-length"));
+            }
+            if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(invalid("a length"));
             }
             length = Some(value.parse().map_err(|_| invalid("a length"))?);
         }
@@ -144,15 +155,23 @@ pub(super) fn redirect(out: &mut impl Write, location: &str) -> io::Result<()> {
     )
 }
 
-/// Turns a peer away when there is no room for another connection.
+const BUSY: &[u8] = concat!(
+    "HTTP/1.1 503 Service Unavailable\r\n",
+    "content-type: text/plain; charset=utf-8\r\n",
+    "content-length: 20\r\n",
+    "cache-control: no-store\r\n",
+    "x-content-type-options: nosniff\r\n",
+    "referrer-policy: no-referrer\r\n",
+    "connection: close\r\n",
+    "\r\n",
+    "too many connections",
+)
+.as_bytes();
+
+/// Turns a peer away when there is no room for another connection, in one write.
 pub(super) fn busy(out: &mut impl Write) -> io::Result<()> {
-    counted(
-        out,
-        "503 Service Unavailable",
-        "text/plain; charset=utf-8",
-        "connection: close\r\n",
-        b"too many connections",
-    )
+    out.write_all(BUSY)?;
+    out.flush()
 }
 
 /// The bundled content can load only this origin's scripts, styles and
@@ -269,6 +288,15 @@ mod tests {
             requests("POST / HTTP/1.1\r\nContent-Length: 3\r\nContent-Length: 5\r\n\r\nabcde")
                 .is_err()
         );
+        assert!(
+            requests("POST / HTTP/1.1\r\nContent-Length: 3\r\ncontent-length: 3\r\n\r\nabc")
+                .is_err()
+        );
+        assert!(requests("POST / HTTP/1.1\r\nContent-Length : 3\r\n\r\nabc").is_err());
+        assert!(requests("POST / HTTP/1.1\r\n Content-Length: 3\r\n\r\nabc").is_err());
+        assert!(requests("POST / HTTP/1.1\r\nTransfer-Encoding : chunked\r\n\r\n").is_err());
+        assert!(requests("POST / HTTP/1.1\r\nContent-Length: +3\r\n\r\nabc").is_err());
+        assert!(requests("POST / HTTP/1.1\r\n: empty\r\n\r\n").is_err());
     }
 
     #[test]
