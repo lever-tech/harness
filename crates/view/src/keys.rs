@@ -11,13 +11,14 @@ use lh_core::error::{Error, Fact};
 use lh_front::keys::{Code, Key};
 use std::collections::BTreeMap;
 
-/// Legacy terminals send Ctrl-I, Ctrl-M and Ctrl-H as Tab, Enter and
-/// Backspace, and cannot distinguish Ctrl on Esc, Enter, Tab or Backspace.
+/// Legacy terminals send Ctrl-I, Ctrl-M, Ctrl-H and Ctrl-[ as Tab, Enter,
+/// Backspace and Esc, and cannot distinguish Ctrl on Esc, Enter, Tab or
+/// Backspace.
 fn legacy_control_alias(key: &Key) -> bool {
     key.control
         && matches!(
             key.code,
-            Code::Char('i' | 'I' | 'm' | 'M' | 'h' | 'H')
+            Code::Char('i' | 'I' | 'm' | 'M' | 'h' | 'H' | '[')
                 | Code::Esc
                 | Code::Enter
                 | Code::Tab
@@ -30,7 +31,11 @@ fn legacy_control_alias(key: &Key) -> bool {
 pub fn parse(binding: &str) -> Option<Vec<Key>> {
     binding
         .split(' ')
-        .map(|text| Key::read(text).map(Key::for_binding))
+        .map(|text| {
+            Key::read(text)
+                .filter(|key| !legacy_control_alias(key))
+                .map(Key::for_binding)
+        })
         .collect()
 }
 
@@ -126,9 +131,7 @@ impl Keymap {
 
         for command in COMMANDS {
             for (focus, binding) in command.keys {
-                let keys = parse(binding)
-                    .filter(|keys| !keys.iter().any(legacy_control_alias))
-                    .ok_or_else(|| Fault::Unreadable((*binding).into()))?;
+                let keys = parse(binding).ok_or_else(|| Fault::Unreadable((*binding).into()))?;
 
                 if *focus == Focus::Composer && keys.first().is_some_and(typed) {
                     return Err(Fault::Untypable((*binding).into()));
@@ -156,9 +159,7 @@ impl Keymap {
             let command = (COMMANDS.iter())
                 .find(|command| !command.name.is_empty() && command.name == name.as_str())
                 .ok_or_else(|| Fault::Unknown(name.clone()))?;
-            let keys = parse(binding)
-                .filter(|keys| !keys.iter().any(legacy_control_alias))
-                .ok_or_else(|| Fault::Unreadable(binding.clone()))?;
+            let keys = parse(binding).ok_or_else(|| Fault::Unreadable(binding.clone()))?;
 
             if keys.first().is_some_and(typed) {
                 return Err(Fault::Untypable(binding.clone()).into());
@@ -384,6 +385,7 @@ mod tests {
             "ctrl+i",
             "ctrl+m",
             "ctrl+h",
+            "ctrl+[",
             "ctrl+esc",
             "ctrl+enter",
             "ctrl+tab",
@@ -392,9 +394,12 @@ mod tests {
             "ctrl+I",
             "ctrl+M",
             "ctrl+H",
+            "ctrl+alt+i",
+            "ctrl+shift+i",
         ];
 
         for binding in refused {
+            assert_eq!(parse(binding), None, "{binding:?}");
             let error = match Keymap::with_overrides(&overrides(&[(binding, "stop")])) {
                 Ok(_) => panic!("{binding:?} was accepted"),
                 Err(error) => error,
@@ -402,5 +407,12 @@ mod tests {
 
             assert_eq!(error.name(), "InvalidKey", "{binding:?}");
         }
+
+        // Ctrl-J is distinct from Enter in the decoder and remains bindable.
+        let map = Keymap::with_overrides(&overrides(&[("ctrl+j", "stop")])).unwrap();
+        assert_eq!(
+            ran(&map, Focus::Composer, Key::control('j')),
+            Some(Action::Stop)
+        );
     }
 }

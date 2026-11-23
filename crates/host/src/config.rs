@@ -118,6 +118,15 @@ impl Config {
     /// Read all listed and reachable profiles and prompts, aggregating failures.
     /// Loading and checking never run a shell, key command or server.
     pub fn check(path: &Path) -> Result<lh_config::check::Check> {
+        Self::check_with(path, |_| Ok(()))
+    }
+
+    /// As [`Self::check`], also running `validate_keys` on any parsed `keys`
+    /// map in the same pass so its error shares the file and field context.
+    pub fn check_with(
+        path: &Path,
+        validate_keys: impl FnOnce(&BTreeMap<String, String>) -> Result<()>,
+    ) -> Result<lh_config::check::Check> {
         let path = absolute(path)?;
         let checked =
             tree(&path).and_then(|tree| lh_config::check::check(&path, &tree, read_prompts));
@@ -128,6 +137,11 @@ impl Config {
             }
             Err(error) => lh_config::check::Check::failed(error),
         };
+        if !checked.keys.is_empty()
+            && let Err(error) = validate_keys(&checked.keys)
+        {
+            checked.errors.push(error.field("keys"));
+        }
         for error in &mut checked.errors {
             *error = root_place(error.clone(), &path);
         }

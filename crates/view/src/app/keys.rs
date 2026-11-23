@@ -91,7 +91,7 @@ impl App {
 
     /// Tells the owner that the person ran `command` here: it keeps how
     /// they work, to look back on. How they read and type is not told.
-    pub(super) fn did(&self, command: &Command, intents: &mut Vec<Intent>) {
+    fn did(&self, command: &Command, intents: &mut Vec<Intent>) {
         if command.action.passes() {
             return;
         }
@@ -286,13 +286,13 @@ impl App {
             Action::Rewind => self.tell("there is no prompt to go back to yet".into()),
             Action::Switch("mcp") => self.tell("this session has no MCP server".into()),
             Action::Switch(_) => self.tell("this session has no profile for agents".into()),
+            Action::Explain => {}
             Action::Compact
             | Action::Name
             | Action::Effort
             | Action::Profile
             | Action::Shell
-            | Action::Explain
-            | Action::New => {}
+            | Action::New => debug_assert!(false, "handled by argument(): {action:?}"),
 
             Action::Load => self.load(intents),
             Action::Recall => self.recall(),

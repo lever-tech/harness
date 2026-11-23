@@ -864,4 +864,44 @@ fn attach_rejects_invalid_keys_before_creating_a_daemon_session() {
     assert!(provider.finish().is_empty());
 }
 
+#[test]
+fn next_rejects_invalid_keys_before_connecting() {
+    let provider = Peer::start(vec![]);
+    let root = fixture(&provider);
+    let path = root.path().join("config.json");
+    let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    config
+        .as_object_mut()
+        .unwrap()
+        .insert("keys".into(), json!({"ctrl+i": "stop"}));
+    write(&path, config);
+
+    // No daemon is started: `next` must reject `keys` before trying to connect
+    // or spawn a daemon.
+    let state = root.path().join("daemon");
+    let mut tty = Pty::command(root.path(), &state, "next", &[], &[]);
+    let mut status = None;
+    tty.until("invalid-key next exit", |tty| {
+        status = tty.child.try_wait().unwrap();
+        status.is_some()
+    });
+    tty.read();
+
+    assert!(!status.unwrap().success());
+    let output = String::from_utf8_lossy(&tty.output);
+    assert!(
+        output.contains("InvalidKey") && output.contains("ctrl+i"),
+        "{output:?}"
+    );
+    assert!(
+        !output.contains("\x1b[?1049h"),
+        "must not enter the alternate screen: {output:?}"
+    );
+    assert!(
+        !state.join("daemon.sock").exists(),
+        "next must not connect or start a daemon before validating keys"
+    );
+    assert!(provider.finish().is_empty());
+}
+
 include!("sessions_tty.rs");

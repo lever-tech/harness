@@ -37,19 +37,19 @@ impl App {
     /// all of it, and lists anew each time there is twice as much: so a
     /// long session is listed a few times, not once a page.
     pub(super) fn searched(&mut self) {
-        let Some(at) = self
+        let Some((at, listed)) = self
             .menus
             .iter()
-            .position(|stage| matches!(stage.kind, StageKind::Search { .. }))
+            .enumerate()
+            .find_map(|(at, stage)| match stage.kind {
+                StageKind::Search { listed } => Some((at, listed)),
+                _ => None,
+            })
         else {
             return;
         };
         let first = self.view.mirror.history().first();
         self.view.further = first > 0;
-
-        let StageKind::Search { listed } = self.menus[at].kind else {
-            return;
-        };
         if listed == 0 || first > listed / 2 {
             return;
         }

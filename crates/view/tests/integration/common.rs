@@ -141,7 +141,7 @@ pub fn tool_result(facts: Value) -> Value {
 
 use lh_front::keys::{Code, Key};
 use lh_front::width::clusters;
-use lh_view::{composer::Composer, keys};
+use lh_view::composer::Composer;
 
 /// Place a caret at a fixture's cluster seam, not at a byte or scalar offset.
 pub fn at(marked: &str) -> Composer {
@@ -158,7 +158,7 @@ pub fn at(marked: &str) -> Composer {
 
 /// Press one unbound key using the same key vocabulary as the view's keymap.
 pub fn press(editor: &mut Composer, binding: &str) -> bool {
-    let key = keys::parse(binding).unwrap()[0];
+    let key = Key::read(binding).unwrap().for_binding();
     editor.key(key)
 }
 
