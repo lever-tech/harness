@@ -268,8 +268,10 @@ const BRIEF_LIMIT: usize = crate::log::RECORD_LIMIT + 64 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 struct BriefKey {
     version: u32,
+    log_ino: u64,
     log_len: u64,
     log_mtime: (i64, i64),
+    seen_ino: Option<u64>,
     seen_mtime: Option<(i64, i64)>,
 }
 
@@ -283,21 +285,24 @@ struct BriefCache {
 }
 
 fn brief_key(dir: &Directory) -> Option<BriefKey> {
-    let log_meta = std::fs::symlink_metadata(dir.path().join(log::NAME)).ok()?;
-    if !log_meta.is_file() || (log_meta.mode() & 0o7777) != 0o600 {
-        return None;
-    }
+    let log_file = dir.file(log::NAME, Open::Read).ok()?;
+    let log_meta = log_file.metadata().ok()?;
 
-    let seen_mtime = match std::fs::symlink_metadata(dir.path().join(crate::registry::SEEN)) {
-        Ok(meta) if meta.is_file() => Some((meta.mtime(), meta.mtime_nsec())),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        _ => return None,
+    let seen = file::missing(dir.file(crate::registry::SEEN, Open::Read)).ok()?;
+    let (seen_ino, seen_mtime) = match seen {
+        Some(file) => {
+            let meta = file.metadata().ok()?;
+            (Some(meta.ino()), Some((meta.mtime(), meta.mtime_nsec())))
+        }
+        None => (None, None),
     };
 
     Some(BriefKey {
         version: VERSION,
+        log_ino: log_meta.ino(),
         log_len: log_meta.len(),
         log_mtime: (log_meta.mtime(), log_meta.mtime_nsec()),
+        seen_ino,
         seen_mtime,
     })
 }

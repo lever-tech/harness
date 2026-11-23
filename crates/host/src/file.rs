@@ -325,6 +325,16 @@ impl Directory {
     pub fn path(&self) -> &Path {
         &self.path
     }
+    pub fn try_clone(&self) -> Result<Self> {
+        let file = self
+            .file
+            .try_clone()
+            .map_err(|error| Error::from(error).path(&self.path))?;
+        Ok(Self {
+            file,
+            path: self.path.clone(),
+        })
+    }
     fn named(&self, name: &str, error: Error) -> Error {
         error.path(self.path.join(name))
     }

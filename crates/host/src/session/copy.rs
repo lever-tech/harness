@@ -22,6 +22,10 @@ use std::{
 
 const CHUNK: usize = 64 * 1024;
 
+fn is_cache(name: &str) -> bool {
+    name == ".brief" || (name.starts_with(".brief-") && name.ends_with(".tmp"))
+}
+
 fn cancelled(cancel: &Flag) -> Result<()> {
     if cancel.load(Ordering::Acquire) {
         return Err(Error::new("Cancelled"));
@@ -44,6 +48,9 @@ pub fn copy(from: &Path, to: &Path, cancel: &Flag) -> Result<()> {
 
     for name in source.entries()? {
         cancelled(cancel)?;
+        if is_cache(&name) {
+            continue;
+        }
         let path = from.join(&name);
 
         match fs::symlink_metadata(&path) {
@@ -166,5 +173,30 @@ mod tests {
         let error = copy(&from, &to, &cancel).unwrap_err();
         assert_eq!(error.name(), "Cancelled");
         assert!(!to.exists());
+    }
+
+    #[test]
+    fn copy_skips_disposable_brief_cache_even_with_unsafe_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = lh_testkit::tempdir();
+        let (from, to) = (dir.path().join("from"), dir.path().join("to"));
+        let cancel = Flag::new(false);
+
+        file::create_dir(&from).unwrap();
+        file::create_file(&from.join("log.jsonl"), b"{}\n").unwrap();
+        fs::write(from.join(".brief"), b"tampered").unwrap();
+        fs::set_permissions(from.join(".brief"), fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(from.join(".brief-abc.tmp"), b"temp").unwrap();
+        fs::set_permissions(
+            from.join(".brief-abc.tmp"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+
+        copy(&from, &to, &cancel).unwrap();
+        assert_eq!(fs::read(to.join("log.jsonl")).unwrap(), b"{}\n");
+        assert!(!to.join(".brief").exists());
+        assert!(!to.join(".brief-abc.tmp").exists());
     }
 }

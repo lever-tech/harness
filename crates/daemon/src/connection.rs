@@ -92,7 +92,7 @@ struct Output {
 }
 
 impl Output {
-    fn send(&self, down: Down) -> bool {
+    fn with_sink(&self, send: impl FnOnce(&mut DownSink, Option<&str>) -> bool) -> bool {
         let Ok(mut sink) = self.down.lock() else {
             self.close();
             return false;
@@ -100,69 +100,47 @@ impl Output {
         if !self.alive.load(Ordering::Acquire) {
             return false;
         }
-        if let Some(client) = self.client.get() {
-            self.house.journal.told(client, &down);
-        }
-        if !sink.send(down) {
+        if !send(&mut sink, self.client.get().map(String::as_str)) {
             self.close();
             return false;
         }
         true
+    }
+
+    fn send(&self, down: Down) -> bool {
+        self.with_sink(|sink, client| {
+            if let Some(client) = client {
+                self.house.journal.told(client, &down);
+            }
+            sink.send(down)
+        })
     }
 
     fn send_encoded(&self, down: &Down, bytes: Option<&Arc<[u8]>>) -> bool {
-        let Ok(mut sink) = self.down.lock() else {
-            self.close();
-            return false;
-        };
-        if !self.alive.load(Ordering::Acquire) {
-            return false;
-        }
-        if let Some(client) = self.client.get() {
-            self.house.journal.told(client, down);
-        }
-        let sent = match (bytes, sink.send_bytes.as_mut()) {
-            (Some(bytes), Some(send_bytes)) => send_bytes(Arc::clone(bytes)),
-            _ => sink.send(down.clone()),
-        };
-        if !sent {
-            self.close();
-            return false;
-        }
-        true
+        self.with_sink(|sink, client| {
+            if let Some(client) = client {
+                self.house.journal.told(client, down);
+            }
+            match (bytes, sink.send_bytes.as_mut()) {
+                (Some(bytes), Some(send_bytes)) => send_bytes(Arc::clone(bytes)),
+                _ => sink.send(down.clone()),
+            }
+        })
     }
 
     fn send_event(&self, session: &str, event: &Event, bytes: Option<&Arc<[u8]>>) -> bool {
-        let Ok(mut sink) = self.down.lock() else {
-            self.close();
-            return false;
-        };
-        if !self.alive.load(Ordering::Acquire) {
-            return false;
-        }
-        if let Some(client) = self.client.get()
-            && matches!(event, Event::Refused { .. } | Event::Fault(_))
-        {
-            self.house.journal.told(
-                client,
-                &Down::Event {
+        self.with_sink(|sink, client| {
+            if let Some(client) = client {
+                self.house.journal.told_event(client, session, event);
+            }
+            match (bytes, sink.send_bytes.as_mut()) {
+                (Some(bytes), Some(send_bytes)) => send_bytes(Arc::clone(bytes)),
+                _ => sink.send(Down::Event {
                     session: session.to_owned(),
                     event: event.clone(),
-                },
-            );
-        }
-        let sent = match (bytes, sink.send_bytes.as_mut()) {
-            (Some(bytes), Some(send_bytes)) => send_bytes(Arc::clone(bytes)),
-            _ => sink.send(Down::Event {
-                session: session.to_owned(),
-                event: event.clone(),
-            }),
-        };
-        if !sent {
-            self.close();
-            return false;
-        }
-        true
+                }),
+            }
+        })
     }
 
     fn close(&self) {

@@ -212,3 +212,23 @@ fn brief_cache_skips_log_replay_and_invalidates_on_seen_version_or_corruption() 
         serde_json::from_slice(&fs::read(&brief_path).unwrap()).unwrap();
     assert_eq!(repaired["version"], serde_json::json!(VERSION));
 }
+
+/// A hard-linked `log.jsonl` (`nlink > 1`) is rejected with `UnsafePermissions`
+/// even when a matching `.brief` cache already exists.
+#[test]
+fn brief_cache_never_bypasses_hard_link_check_on_log() {
+    let dir = Dir::new();
+    write(&dir, &records());
+
+    // Populate `.brief` first.
+    let report = Report::read(&dir.0).unwrap();
+    assert_eq!(report.answer.as_deref(), Some("original answer"));
+    assert!(dir.0.path().join(lh_daemon::actor::BRIEF).exists());
+
+    // Hard-link `log.jsonl` so `nlink == 2`.
+    let link = dir.0.path().join("log.link");
+    fs::hard_link(dir.log(), &link).unwrap();
+
+    let error = Report::read(&dir.0).unwrap_err();
+    assert_eq!(error.name(), "UnsafePermissions");
+}

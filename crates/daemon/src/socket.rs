@@ -352,17 +352,7 @@ impl Drop for Peer {
     }
 }
 
-fn enqueue(
-    weak: &std::sync::Weak<Control>,
-    delivery: &Sender<Option<Arc<[u8]>>>,
-    line: Arc<[u8]>,
-) -> bool {
-    let Some(control) = weak.upgrade() else {
-        return false;
-    };
-    if !control.alive.load(Ordering::Acquire) {
-        return false;
-    }
+fn enqueue(control: &Control, delivery: &Sender<Option<Arc<[u8]>>>, line: Arc<[u8]>) -> bool {
     let length = line.len();
     if control
         .queued
@@ -402,9 +392,17 @@ fn queue_sink(control: &Arc<Control>, delivery: Sender<Option<Arc<[u8]>>>) -> Do
                 control.stop();
                 return false;
             };
-            enqueue(&weak_down, &delivery_down, Arc::from(line))
+            enqueue(&control, &delivery_down, Arc::from(line))
         },
-        move |line| enqueue(&weak_bytes, &delivery, line),
+        move |line| {
+            let Some(control) = weak_bytes.upgrade() else {
+                return false;
+            };
+            if !control.alive.load(Ordering::Acquire) {
+                return false;
+            }
+            enqueue(&control, &delivery, line)
+        },
     )
 }
 
@@ -641,6 +639,55 @@ mod tests {
         let _file = open_log(&state).unwrap();
         assert_eq!(std::fs::metadata(&log).unwrap().len(), 0);
         assert_eq!(std::fs::metadata(&prev).unwrap().len(), LOG_MAX_BYTES + 1);
+    }
+
+    #[test]
+    fn open_log_handles_rename_failure_and_symlinks_safely() {
+        use std::os::unix::fs::symlink;
+
+        // (a) When daemon.log.1 is a non-empty directory, rename fails and
+        // open_log falls back to truncating daemon.log to 0.
+        let dir = lh_testkit::tempdir();
+        let state = Directory::create(&dir.path().join("state")).unwrap();
+        let log = state.path().join(LOG);
+        let prev = state.path().join(LOG_PREVIOUS);
+        file::create_dir(&prev).unwrap();
+        file::create_file(&prev.join("blocker"), b"x").unwrap();
+        file::create_file(&log, &vec![b'a'; LOG_MAX_BYTES as usize + 1]).unwrap();
+
+        let _file = open_log(&state).unwrap();
+        assert_eq!(std::fs::metadata(&log).unwrap().len(), 0);
+        assert!(prev.is_dir());
+
+        // (b) When daemon.log is a symlink, open_log rejects it.
+        let dir = lh_testkit::tempdir();
+        let state = Directory::create(&dir.path().join("state")).unwrap();
+        let target = dir.path().join("outside");
+        file::create_file(&target, b"keep").unwrap();
+        symlink(&target, state.path().join(LOG)).unwrap();
+        assert!(open_log(&state).is_err());
+
+        // (c) When daemon.log.1 is a symlink, rotation atomically replaces the
+        // symlink itself without modifying its target.
+        let dir = lh_testkit::tempdir();
+        let state = Directory::create(&dir.path().join("state")).unwrap();
+        let log = state.path().join(LOG);
+        let prev = state.path().join(LOG_PREVIOUS);
+        let target = dir.path().join("outside");
+        file::create_file(&target, b"untouched").unwrap();
+        symlink(&target, &prev).unwrap();
+        file::create_file(&log, &vec![b'c'; LOG_MAX_BYTES as usize + 1]).unwrap();
+
+        let _file = open_log(&state).unwrap();
+        assert_eq!(std::fs::metadata(&log).unwrap().len(), 0);
+        assert!(
+            !std::fs::symlink_metadata(&prev)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::metadata(&prev).unwrap().len(), LOG_MAX_BYTES + 1);
+        assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
     }
 
     #[test]
