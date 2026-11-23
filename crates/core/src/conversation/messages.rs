@@ -43,8 +43,8 @@ pub struct Message {
     pub reasoning: Option<String>,
     /// Assistant messages only: the seal, what the provider needs back as it
     /// came. Responses' output items, Claude's content blocks, or chat's
-    /// `reasoning_details`. It goes back only while it still says what the
-    /// message does (see `Wire::request`).
+    /// `reasoning_details` and call `extra_content`. It goes back only while it
+    /// still says what the message does (see `Wire::request`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_state: Option<Replay>,
     /// Tool messages only: what happened to the call. Never sent; the model

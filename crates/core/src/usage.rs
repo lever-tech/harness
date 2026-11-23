@@ -73,16 +73,39 @@ impl Usage {
         let cached = detail("cached_tokens")
             .or_else(|| usage.get("prompt_cache_hit_tokens").and_then(Value::as_u64))
             .or_else(|| usage.get("cached_tokens").and_then(Value::as_u64));
+        let prompt = count(prompt)?;
+        let mut completion = count(completion)?;
+        let mut reasoning = usage
+            .get(output)
+            .and_then(|details| details.get("reasoning_tokens"))
+            .and_then(Value::as_u64);
+        // Gemini bills its thinking as output, counted in `total_tokens` but
+        // left out of `completion_tokens` — either omitted from the breakdown
+        // (direct API) or reported beside `completion_tokens` (gateways).
+        if let Some(hidden) = usage
+            .get("total_tokens")
+            .and_then(Value::as_u64)
+            .and_then(|total| total.checked_sub(prompt.checked_add(completion)?))
+            .filter(|&hidden| hidden > 0)
+        {
+            match reasoning {
+                None | Some(0) => {
+                    completion += hidden;
+                    reasoning = Some(hidden);
+                }
+                Some(reported) if reported == hidden => {
+                    completion += hidden;
+                }
+                Some(_) => {}
+            }
+        }
         let usage = Self {
-            prompt_tokens: count(prompt)?,
-            completion_tokens: count(completion)?,
+            prompt_tokens: prompt,
+            completion_tokens: completion,
             cached_tokens: cached,
             cache_write_tokens: detail("cache_write_tokens"),
             cache_write_1h_tokens: None,
-            reasoning_tokens: usage
-                .get(output)
-                .and_then(|details| details.get("reasoning_tokens"))
-                .and_then(Value::as_u64),
+            reasoning_tokens: reasoning,
             cost_usd: usage.get("cost").and_then(Value::as_f64),
         };
         Ok(usage.sanitize())
@@ -191,32 +214,36 @@ impl Usage {
         self
     }
     /// The same reply accounted twice. A provider may repeat the accounting
-    /// exactly, or fill in a breakdown the first frame left out (OpenCode Go
-    /// reports the cache counts only on the trailing frame). A repeat may add
-    /// detail, never change a count already reported, which is a fault.
+    /// exactly, fill in a breakdown the first frame left out (OpenCode Go
+    /// reports the cache counts only on the trailing frame), or send a running
+    /// total that grows as the reply streams (Gemini repeats its usage on every
+    /// chunk with more completion tokens). A repeat keeps the later count, and
+    /// a count may only grow: one that shrinks is a fault.
     pub fn refine(self, other: Self) -> Option<Self> {
-        if self.prompt_tokens != other.prompt_tokens
-            || self.completion_tokens != other.completion_tokens
-        {
-            return None;
-        }
+        let grow = |first: u64, second: u64| (second >= first).then_some(second);
         let count = |first: Option<u64>, second: Option<u64>| match (first, second) {
-            (Some(first), Some(second)) if first != second => None,
-            (first, second) => Some(first.or(second)),
+            (Some(first), Some(second)) => grow(first, second).map(Some),
+            (first, second) => Some(second.or(first)),
         };
         let cost = match (self.cost_usd, other.cost_usd) {
-            (Some(first), Some(second)) if first != second => return None,
-            (first, second) => first.or(second),
+            (Some(first), Some(second)) => (second >= first).then_some(Some(second))?,
+            (first, second) => second.or(first),
         };
-        Some(Self {
-            prompt_tokens: self.prompt_tokens,
-            completion_tokens: self.completion_tokens,
-            cached_tokens: count(self.cached_tokens, other.cached_tokens)?,
-            cache_write_tokens: count(self.cache_write_tokens, other.cache_write_tokens)?,
-            cache_write_1h_tokens: count(self.cache_write_1h_tokens, other.cache_write_1h_tokens)?,
-            reasoning_tokens: count(self.reasoning_tokens, other.reasoning_tokens)?,
-            cost_usd: cost,
-        })
+        Some(
+            Self {
+                prompt_tokens: grow(self.prompt_tokens, other.prompt_tokens)?,
+                completion_tokens: grow(self.completion_tokens, other.completion_tokens)?,
+                cached_tokens: count(self.cached_tokens, other.cached_tokens)?,
+                cache_write_tokens: count(self.cache_write_tokens, other.cache_write_tokens)?,
+                cache_write_1h_tokens: count(
+                    self.cache_write_1h_tokens,
+                    other.cache_write_1h_tokens,
+                )?,
+                reasoning_tokens: count(self.reasoning_tokens, other.reasoning_tokens)?,
+                cost_usd: cost,
+            }
+            .sanitize(),
+        )
     }
 }
 /// The shortest span a measured rate may cover. A shorter one is a burst: the
@@ -761,6 +788,93 @@ mod tests {
             let refused = Usage::parse(&incomplete).unwrap_err();
             assert_eq!(refused.name(), "InvalidUsage", "{incomplete}");
         }
+    }
+
+    #[test]
+    fn thinking_shown_only_in_the_total_is_output() {
+        // Direct Gemini: 1,245 thinking tokens appear in `total_tokens` alone.
+        let gemini = json!({"prompt_tokens": 59, "completion_tokens": 3, "total_tokens": 1307});
+        let parsed = Usage::parse(&gemini).unwrap();
+        assert_eq!(
+            (parsed.completion_tokens, parsed.reasoning_tokens),
+            (1248, Some(1245))
+        );
+
+        // A zero stub in `reasoning_tokens` is treated the same as omitted.
+        let zero = json!({"prompt_tokens": 59, "completion_tokens": 3, "total_tokens": 1307,
+            "completion_tokens_details": {"reasoning_tokens": 0}});
+        let parsed = Usage::parse(&zero).unwrap();
+        assert_eq!(
+            (parsed.completion_tokens, parsed.reasoning_tokens),
+            (1248, Some(1245))
+        );
+
+        // Gateways reporting `reasoning_tokens` beside `completion_tokens`
+        // (`total_tokens == prompt + completion + reasoning`) are not
+        // double-counted, whether reasoning exceeds visible output or not.
+        for (completion, reasoning, total, expected) in [(3, 1245, 1307, 1248), (10, 5, 74, 15)] {
+            let beside = json!({"prompt_tokens": 59, "completion_tokens": completion,
+                "total_tokens": total, "completion_tokens_details": {"reasoning_tokens": reasoning}});
+            let parsed = Usage::parse(&beside).unwrap();
+            assert_eq!(
+                (parsed.completion_tokens, parsed.reasoning_tokens),
+                (expected, Some(reasoning))
+            );
+        }
+
+        // A total that the counts already add up to changes nothing.
+        let plain = json!({"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15});
+        let parsed = Usage::parse(&plain).unwrap();
+        assert_eq!(
+            (parsed.completion_tokens, parsed.reasoning_tokens),
+            (5, None)
+        );
+
+        // An inconsistent total does not fabricate extra reasoning on top of
+        // a reported `reasoning_tokens` breakdown.
+        let mismatch = json!({"prompt_tokens": 5, "completion_tokens": 9, "total_tokens": 20,
+            "completion_tokens_details": {"reasoning_tokens": 7}});
+        let parsed = Usage::parse(&mismatch).unwrap();
+        assert_eq!(
+            (parsed.completion_tokens, parsed.reasoning_tokens),
+            (9, Some(7))
+        );
+
+        // Overflowing `prompt + completion` never panics or invents reasoning.
+        let huge =
+            json!({"prompt_tokens": u64::MAX, "completion_tokens": 1, "total_tokens": u64::MAX});
+        let parsed = Usage::parse(&huge).unwrap();
+        assert_eq!(
+            (parsed.completion_tokens, parsed.reasoning_tokens),
+            (1, None)
+        );
+    }
+
+    #[test]
+    fn refine_rejects_nan_costs_and_sanitizes_merged_breakdowns() {
+        let base = Usage::parse(&json!({"prompt_tokens": 100, "completion_tokens": 10,
+            "prompt_tokens_details": {"cached_tokens": 80}, "cost": 0.1}))
+        .unwrap();
+        let next = Usage::parse(&json!({"prompt_tokens": 100, "completion_tokens": 20,
+            "prompt_tokens_details": {"cache_write_tokens": 50}, "cost": 0.2}))
+        .unwrap();
+        // Together, 80 + 50 exceeds the 100-token prompt and is dropped.
+        let merged = base.refine(next).unwrap();
+        assert_eq!(
+            (
+                merged.completion_tokens,
+                merged.cached_tokens,
+                merged.cache_write_tokens
+            ),
+            (20, None, None)
+        );
+        assert_eq!(merged.cost_usd, Some(0.2));
+
+        let nan = Usage {
+            cost_usd: Some(f64::NAN),
+            ..base
+        };
+        assert_eq!(base.refine(nan), None);
     }
 
     #[test]

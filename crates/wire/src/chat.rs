@@ -14,19 +14,30 @@ use crate::{
     sse,
 };
 use serde_json::{Map, Value, json};
+use std::collections::HashSet;
+
+#[derive(Default)]
+struct Slot {
+    call: Call,
+    /// Provider-specific data on the call, such as Gemini's thought signature,
+    /// kept in `provider_state` rather than on `Call`.
+    extra: Option<Value>,
+    extra_bytes: usize,
+    /// Whether streamed arguments passed `ARGUMENT_LIMIT`.
+    long: bool,
+}
 
 #[derive(Default)]
 pub struct Decoder {
     /// The reasoning trace is recorded with the assistant message and
     /// replayed on later requests.
     out: Streamed,
-    /// `reasoning_details` with their fragments joined, and the bytes the
-    /// fragments took.
+    /// `reasoning_details` with their fragments joined, and the bytes retained
+    /// across details and call extras.
     details: Vec<Value>,
     retained: usize,
-    /// Tool calls by index, built from fragments, and whether their
-    /// arguments passed the limit.
-    calls: Vec<Option<(Call, bool)>>,
+    /// Tool calls by index, built from fragments.
+    calls: Vec<Option<Slot>>,
     finish: Option<String>,
     done: bool,
     usage: Option<Usage>,
@@ -66,26 +77,43 @@ impl Decode for Decoder {
         }
         let mut message = Message::text(Role::Assistant, self.out.content.clone());
         message.reasoning = (!self.out.reasoning.is_empty()).then(|| self.out.reasoning.clone());
-        message.provider_state = (!self.details.is_empty())
-            .then(|| Replay::new(Wire::ChatCompletions, self.details.clone()));
-        validate_replay(&message).map_err(|_| Error::new("InvalidResponse"))?;
+
         let mut replaced = Vec::new();
-        for call in &self.calls {
-            let (mut call, long) = call.clone().ok_or(Error::new("InvalidToolCall"))?;
-            if let Some(why) = conversation::repair(&mut call.function.arguments, long) {
+        let mut extras = Vec::new();
+        for slot in &self.calls {
+            let slot = slot.as_ref().ok_or(Error::new("InvalidToolCall"))?;
+            let mut call = slot.call.clone();
+            if let Some(why) = conversation::repair(&mut call.function.arguments, slot.long) {
                 replaced.push((call.id.clone(), why));
+            }
+            if let Some(extra) = &slot.extra {
+                extras.push((call.id.clone(), extra.clone()));
             }
             message.tool_calls.push(call);
         }
+
         // A finish that contradicts the calls is the provider's own
         // word: the same request gets it again, so it is final (TRN07).
-        if (self.finish.as_deref() == Some("tool_calls")) == message.tool_calls.is_empty() {
+        // Gemini ends a call's reply with `stop`, which is no contradiction.
+        if self.finish.as_deref() == Some("tool_calls") && message.tool_calls.is_empty() {
             return Err(Error::new("InconsistentFinish"));
         }
         conversation::validate_calls(&message.tool_calls)?;
         if self.out.content.trim().is_empty() && message.tool_calls.is_empty() {
             return Err(Error::new(Error::EMPTY_RESPONSE));
         }
+
+        let mut output = self.details.clone();
+        for (id, extra) in extras {
+            output.push(json!({"type": "tool_call", "id": id, "extra_content": extra}));
+        }
+        if !output.is_empty() {
+            if !bounded(&output) {
+                return Err(Error::new("ResponseLimit"));
+            }
+            message.provider_state = Some(Replay::new(Wire::ChatCompletions, output));
+        }
+        validate_replay(&message).map_err(|_| Error::new("InvalidResponse"))?;
         Ok(ModelResult {
             message,
             usage: self.usage,
@@ -107,10 +135,18 @@ impl Decoder {
             return Ok(());
         }
         let chunk = json::value(bytes)?;
-        if present(&chunk, "error").is_some() {
-            // OpenAI nests the words; some servers send them alone (TRN05).
+        let root = chunk
+            .as_array()
+            .and_then(|items| items.first())
+            .unwrap_or(&chunk);
+        if present(root, "error").is_some() {
+            // OpenAI nests the words; some servers send them alone (TRN05);
+            // Google wraps the error object in an array.
             self.out.failure = Some(crate::diagnostic::Provider::parse(&chunk));
             return Err(Error::new("ProviderError"));
+        }
+        if !chunk.is_object() {
+            return Err(Error::new("InvalidStream"));
         }
         self.count(&chunk)?;
         // llama.cpp's server times the request in its last chunk.
@@ -147,10 +183,10 @@ impl Decoder {
             return Ok(());
         };
         self.usage = Some(match self.usage {
-            // Some providers account twice: on the frame that ends the reply
-            // and again after it (OpenCode Go). The repeat may fill in a
-            // breakdown the first frame left out, such as the cache counts;
-            // it may not change a count already reported.
+            // Some providers account again: after the frame that ends the reply
+            // (OpenCode Go), or on every chunk as a running total (Gemini). The
+            // repeat may fill in a breakdown the first frame left out, such as
+            // the cache counts, or grow a count; it may not shrink one.
             Some(first) => first.refine(usage).ok_or(Error::new("InvalidStream"))?,
             None => usage,
         });
@@ -208,7 +244,9 @@ impl Decoder {
             if !reasoning_type(detail) {
                 continue;
             }
-            let bytes = json::encode(detail, REPLAY_LIMIT)?.len();
+            let bytes = json::encode(detail, REPLAY_LIMIT)
+                .map_err(|_| Error::new("ResponseLimit"))?
+                .len();
             if bytes > REPLAY_LIMIT - self.retained {
                 return Err(Error::new("ResponseLimit"));
             }
@@ -230,22 +268,70 @@ impl Decoder {
         }
         Ok(())
     }
+    /// The slot a fragment belongs to. OpenAI numbers every fragment. Gemini
+    /// sends each call whole and without a number: an id already held
+    /// continues that call, a new id starts one, and a fragment with neither
+    /// continues the last call.
+    fn slot(&self, value: &Value) -> Result<usize> {
+        if let Some(index) = present(value, "index") {
+            return index
+                .as_u64()
+                .filter(|&n| n < conversation::CALL_LIMIT as u64)
+                .map(|n| n as usize)
+                .ok_or(Error::new("ToolLimit"));
+        }
+        let id = optional(value, "id")?.filter(|id| !id.is_empty());
+        let held = id.and_then(|id| {
+            let same = |slot: &Option<Slot>| slot.as_ref().is_some_and(|s| s.call.id == id);
+            self.calls.iter().position(same)
+        });
+        let index = match (held, id) {
+            (Some(index), _) => index,
+            (None, Some(_)) => self.calls.len(),
+            (None, None) => self
+                .calls
+                .len()
+                .checked_sub(1)
+                .ok_or(Error::new("InvalidToolCall"))?,
+        };
+        if index >= conversation::CALL_LIMIT {
+            return Err(Error::new("ToolLimit"));
+        }
+        Ok(index)
+    }
     fn call(&mut self, value: &Value) -> Result<()> {
-        let index = field(value, "index")?
-            .as_u64()
-            .filter(|&n| n < conversation::CALL_LIMIT as u64)
-            .ok_or(Error::new("ToolLimit"))? as usize;
+        if !value.is_object() {
+            return Err(Error::new("InvalidToolCall"));
+        }
+        let index = self.slot(value)?;
         if optional(value, "type")?.is_some_and(|v| v != "function") {
             return Err(Error::new("UnsupportedTool"));
         }
         self.calls
             .resize_with(self.calls.len().max(index + 1), || None);
-        let (call, long) = self.calls[index].get_or_insert_default();
+        let slot = self.calls[index].get_or_insert_default();
         // Some servers repeat the whole id and name on every fragment, so
         // these replace, as OpenAI's own client does; arguments append. Each
         // event is bounded, and `Call::validate` checks the final lengths.
         if let Some(id) = optional(value, "id")?.filter(|id| !id.is_empty()) {
-            call.id = id.into();
+            slot.call.id = id.into();
+        }
+        // A provider's own data on the call, such as Gemini's thought
+        // signature, replaces as the id does and rides in `provider_state`.
+        if let Some(extra) = present(value, "extra_content") {
+            if !extra.is_object() {
+                return Err(Error::new("InvalidToolCall"));
+            }
+            let bytes = json::encode(extra, REPLAY_LIMIT)
+                .map_err(|_| Error::new("ResponseLimit"))?
+                .len();
+            let used = self.retained.saturating_sub(slot.extra_bytes);
+            if bytes > REPLAY_LIMIT - used {
+                return Err(Error::new("ResponseLimit"));
+            }
+            self.retained = used + bytes;
+            slot.extra_bytes = bytes;
+            slot.extra = Some(extra.clone());
         }
         let Some(function) = present(value, "function") else {
             return Ok(());
@@ -253,14 +339,14 @@ impl Decoder {
         if !function.is_object() {
             return Err(Error::new("InvalidToolCall"));
         }
-        let Function { name, arguments } = &mut call.function;
+        let Function { name, arguments } = &mut slot.call.function;
         if let Some(text) = optional(function, "name")?.filter(|name| !name.is_empty()) {
             *name = text.into();
         }
         // Arguments past the limit are dropped; `repair` replaces them.
         if let Some(text) = optional(function, "arguments")? {
             self.out.arguments += text.len();
-            *long |= append(arguments, text, conversation::ARGUMENT_LIMIT).is_err();
+            slot.long |= append(arguments, text, conversation::ARGUMENT_LIMIT).is_err();
         }
         Ok(())
     }
@@ -305,19 +391,38 @@ fn join(detail: &mut Value, fields: &Map<String, Value>) {
 fn reasoning_type(detail: &Value) -> bool {
     (detail["type"].as_str()).is_some_and(|kind| kind.starts_with("reasoning."))
 }
-/// A reply's state on this wire is its `reasoning_details` as the stream
-/// built them: objects of a `reasoning.` type, within the limits of a reply.
+/// A call's provider data stored in `provider_state`, paired with its call ID.
+fn call_extra(item: &Value) -> Option<(&str, &Value)> {
+    let fields = item.as_object()?;
+    if fields.len() != 3 || fields.get("type").and_then(Value::as_str) != Some("tool_call") {
+        return None;
+    }
+    let id = fields.get("id")?.as_str().filter(|id| !id.is_empty())?;
+    let extra = fields.get("extra_content").filter(|v| v.is_object())?;
+    Some((id, extra))
+}
+/// A reply's state on this wire is its `reasoning_details` and per-call
+/// `extra_content` items as the stream built them, within the limits of a reply.
 pub(crate) fn validate_replay(message: &Message) -> Result<()> {
     let Some(replay) = &message.provider_state else {
         return Ok(());
     };
     let items = &replay.output;
-    if message.role != Role::Assistant
-        || items.is_empty()
-        || !items.iter().all(reasoning_type)
-        || !bounded(items)
-    {
+    if message.role != Role::Assistant || items.is_empty() || !bounded(items) {
         return Err(Error::new("IncompatibleContinuation"));
+    }
+    let mut seen = HashSet::new();
+    for item in items {
+        if reasoning_type(item) {
+            continue;
+        }
+        let Some((id, _)) = call_extra(item) else {
+            return Err(Error::new("IncompatibleContinuation"));
+        };
+        let exists = message.tool_calls.iter().any(|call| call.id == id);
+        if !exists || !seen.insert(id) {
+            return Err(Error::new("IncompatibleContinuation"));
+        }
     }
     Ok(())
 }
@@ -384,24 +489,38 @@ pub(crate) fn request(
     let mut unsent = 0;
     for (index, message) in messages.iter().enumerate() {
         let mut value = wire(message, urls);
-        // A reply's details, signatures and all, go back only after the
-        // prefix they came after; else its text, which is all some
-        // providers stream, under the name the backend reads it by.
+        // A reply's state — reasoning details and call extras, signatures and
+        // all — goes back only after the prefix it came after; else its text,
+        // which is all some providers stream, under the name the backend reads
+        // it by.
         let state = message.provider_state.as_ref();
-        let thought = match (
-            state.filter(|replay| prefix.holds(replay)),
-            &message.reasoning,
-        ) {
-            (Some(replay), _) => {
-                value["reasoning_details"] = replay.output.clone().into();
+        let held = state.filter(|replay| prefix.holds(replay));
+        let mut details = Vec::new();
+        if let Some(replay) = held {
+            for item in &replay.output {
+                if reasoning_type(item) {
+                    details.push(item.clone());
+                } else if let Some((id, extra)) = call_extra(item)
+                    && let Some(calls) = value["tool_calls"].as_array_mut()
+                    && let Some(call) = calls.iter_mut().find(|c| c["id"] == id)
+                {
+                    call["extra_content"] = extra.clone();
+                }
+            }
+        }
+        let thought = match (!details.is_empty(), &message.reasoning) {
+            (true, _) => {
+                value["reasoning_details"] = details.into();
                 message.reasoning.as_deref()
             }
-            (None, Some(text)) => {
+            (false, Some(text)) => {
                 value[reasoning.field()] = text.as_str().into();
                 Some(text.as_str())
             }
-            (None, None) => {
-                unsent += state.is_some_and(|r| r.prefix.is_some()) as usize;
+            (false, None) => {
+                if held.is_none() && state.is_some_and(|r| r.prefix.is_some()) {
+                    unsent += 1;
+                }
                 None
             }
         };

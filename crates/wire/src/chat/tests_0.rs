@@ -185,7 +185,61 @@ fn usage_cache_details_and_repeated_accounting_frames_are_kept() {
         .usage
         .unwrap();
     assert_eq!((usage.prompt_tokens, usage.cached_tokens), (10, Some(8)));
-    assert_eq!(repeat(11, json!({})).unwrap_err().name(), "InvalidStream");
+    // A repeat may grow a count, as a running total does, and may not shrink one.
+    assert_eq!(repeat(12, json!({})).unwrap().usage.unwrap().prompt_tokens, 12);
+    assert_eq!(repeat(9, json!({})).unwrap_err().name(), "InvalidStream");
+}
+#[test]
+fn a_running_usage_total_on_every_chunk_keeps_the_last_count() {
+    // Gemini repeats its usage on each chunk; both completion and prompt counts
+    // may grow as the reply streams (including on the terminal frame).
+    let chunks = [
+        json!({"choices":[{"index":0,"delta":{"content":"It is sunny","role":"assistant"}}],
+            "usage":{"prompt_tokens":150,"completion_tokens":13,"total_tokens":226}}),
+        json!({"choices":[{"index":0,"delta":{"content":" in Paris.","role":"assistant"}}],
+            "usage":{"prompt_tokens":150,"completion_tokens":21,"total_tokens":234}}),
+        json!({"choices":[{"index":0,"delta":{"role":"assistant",
+            "extra_content":{"google":{"thought_signature":"sig"}}},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":192,"completion_tokens":21,"total_tokens":276}}),
+    ];
+    let result = decode(&stream(&chunks)).unwrap();
+    assert_eq!(
+        result.message.content.as_deref(),
+        Some("It is sunny in Paris.")
+    );
+    let usage = result.usage.unwrap();
+    assert_eq!(
+        (
+            usage.prompt_tokens,
+            usage.completion_tokens,
+            usage.reasoning_tokens
+        ),
+        (192, 84, Some(63))
+    );
+    // A running total that shrinks between frames is still a fault.
+    let end = json!({"choices":[{"index":0,"delta":{"content":"OK"},"finish_reason":"stop"}],
+        "usage":{"prompt_tokens":41,"completion_tokens":2}});
+    let shrunk = json!({"choices":[],"usage":{"prompt_tokens":41,"completion_tokens":1}});
+    assert_eq!(
+        decode(&stream(&[end, shrunk])).unwrap_err().name(),
+        "InvalidStream"
+    );
+}
+#[test]
+fn gemini_thinking_shown_only_in_the_total_is_billed_as_output() {
+    // Gemini's streamed usage for a one-word answer: 1,699 thinking tokens are in
+    // `total_tokens` alone, and each frame's count grows with its total.
+    let chunks = [
+        json!({"choices":[{"index":0,"delta":{"content":"Yes.","role":"assistant"}}],
+            "usage":{"prompt_tokens":59,"completion_tokens":2,"total_tokens":1760}}),
+        json!({"choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":59,"completion_tokens":3,"total_tokens":1761}}),
+    ];
+    let usage = decode(&stream(&chunks)).unwrap().usage.unwrap();
+    assert_eq!(
+        (usage.prompt_tokens, usage.completion_tokens, usage.reasoning_tokens),
+        (59, 1702, Some(1699))
+    );
 }
 #[test]
 fn a_partial_usage_object_leaves_the_counts_unknown_not_the_reply_failed() {
@@ -224,6 +278,129 @@ fn terminal_and_every_split() {
     let mut d = Decoder::default();
     feed(&mut d, &stream[..stream.len() - 14], 64).unwrap();
     assert!(d.result().is_err());
+}
+#[test]
+fn gemini_calls_without_an_index_are_whole_calls() {
+    // Gemini sends each call whole, without an index, signs the first of a
+    // parallel batch via `extra_content`, and ends the reply with `stop`.
+    let call = |id: &str, name: &str, arguments: &str| {
+        json!({"id":id,"type":"function","function":{"name":name,"arguments":arguments}})
+    };
+    let chunk = |calls: Value| json!({"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":calls}}]});
+    let stop = json!({"choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":"stop"}]});
+    let extra = json!({"google":{"thought_signature":"c2ln"}});
+    let mut signed = call("a", "shell", r#"{"command":"pwd"}"#);
+    signed["extra_content"] = extra.clone();
+    let whole = stream(&[
+        chunk(json!([signed])),
+        chunk(json!([call("b", "shell", "{}")])),
+        stop.clone(),
+    ]);
+    let decoded = decode(&whole).unwrap();
+    let got: Vec<_> = (decoded.message.tool_calls.iter())
+        .map(|c| (c.id.as_str(), c.function.arguments.as_str()))
+        .collect();
+    assert_eq!(got, [("a", r#"{"command":"pwd"}"#), ("b", "{}")]);
+
+    // The thought signature rides in `provider_state` and replays only on the
+    // signed call after the prefix it came after, without emitting empty
+    // `reasoning_details`.
+    let before = [Message::text(Role::User, "go".into())];
+    let reply = after(&before, decoded.message);
+    let history = [
+        before[0].clone(),
+        reply.clone(),
+        self::result("a", "ok"),
+        self::result("b", "ok"),
+    ];
+    let sent = send(&history);
+    assert_eq!(sent.unsent, 0);
+    let assistant = &sent.body["messages"][1];
+    assert!(assistant.get("reasoning_details").is_none());
+    assert_eq!(assistant["tool_calls"][0]["extra_content"], extra);
+    assert!(assistant["tool_calls"][1].get("extra_content").is_none());
+
+    // After a changed prefix, the signed call data is dropped and counted unsent.
+    let edited = [
+        Message::text(Role::User, "changed".into()),
+        reply,
+        self::result("a", "ok"),
+        self::result("b", "ok"),
+    ];
+    let sent = send(&edited);
+    assert_eq!(sent.unsent, 1);
+    assert!(sent.body["messages"][1]["tool_calls"][0].get("extra_content").is_none());
+
+    // A fragment with a held id, or with neither id nor index, continues the call.
+    let fragments = stream(&[
+        chunk(json!([call("a", "shell", r#"{"command""#)])),
+        chunk(json!([{"function":{"arguments":r#":"pwd"}"#}}])),
+        stop.clone(),
+    ]);
+    let result = decode(&fragments).unwrap();
+    assert_eq!(result.message.tool_calls.len(), 1);
+    assert_eq!(
+        result.message.tool_calls[0].function.arguments,
+        r#"{"command":"pwd"}"#
+    );
+
+    // An `extra_content` that arrives before `id` stays with its call; repeating
+    // it across fragments does not inflate the retained byte count.
+    let early = stream(&[
+        chunk(json!([{"index":0,"extra_content":extra,"function":{"arguments":"{"}}])),
+        chunk(json!([{"index":0,"id":"early","extra_content":extra,"function":{"name":"shell","arguments":"}"}}])),
+        stop.clone(),
+    ]);
+    let early = decode(&early).unwrap().message;
+    assert_eq!(
+        early.provider_state.as_ref().unwrap().output,
+        [json!({"type":"tool_call","id":"early","extra_content":extra})]
+    );
+
+    // An unanchored fragment with neither index nor id fails when no call exists,
+    // and a non-object tool call entry fails even after a valid call.
+    let orphan = stream(&[chunk(json!([{"function":{"arguments":"{}"}}])), stop.clone()]);
+    assert_eq!(decode(&orphan).unwrap_err().name(), "InvalidToolCall");
+    let non_object_call = stream(&[
+        chunk(json!([call("a", "shell", "{}")])),
+        chunk(json!([123])),
+        stop.clone(),
+    ]);
+    assert_eq!(decode(&non_object_call).unwrap_err().name(), "InvalidToolCall");
+
+    // Unindexed calls enforce `CALL_LIMIT`.
+    let too_many: Vec<_> = (0..=conversation::CALL_LIMIT)
+        .map(|i| chunk(json!([call(&format!("c{i}"), "shell", "{}")])))
+        .chain([stop.clone()])
+        .collect();
+    assert_eq!(decode(&stream(&too_many)).unwrap_err().name(), "ToolLimit");
+
+    // Tool calls that end with `tool_calls` and no call are still a contradiction.
+    let empty = stream(&[json!({"choices":[{"index":0,"delta":{"content":"x"},"finish_reason":"tool_calls"}]})]);
+    assert_eq!(decode(&empty).unwrap_err().name(), "InconsistentFinish");
+
+    // Non-object `extra_content` is malformed; exceeding `REPLAY_LIMIT` across
+    // calls is a non-retryable `ResponseLimit`.
+    let non_object = json!({"id":"bad","type":"function","function":{"name":"shell","arguments":"{}"},"extra_content":"sig"});
+    assert_eq!(
+        decode(&stream(&[chunk(json!([non_object])), stop.clone()]))
+            .unwrap_err()
+            .name(),
+        "InvalidToolCall"
+    );
+    let piece = json!({"google":{"thought_signature":"x".repeat(200_000)}});
+    let huge: Vec<_> = (0..11)
+        .map(|i| {
+            let mut c = call(&format!("s{i}"), "shell", "{}");
+            c["extra_content"] = piece.clone();
+            chunk(json!([c]))
+        })
+        .chain([stop])
+        .collect();
+    assert_eq!(
+        decode(&stream(&huge)).unwrap_err().name(),
+        "ResponseLimit"
+    );
 }
 #[test]
 fn calls_that_cannot_be_sent_back_are_repaired_or_retried() {
@@ -592,18 +769,32 @@ fn a_recorded_reply_state_must_be_reasoning_details() {
         message.provider_state = Some(Replay::new(Wire::ChatCompletions, output));
         message
     };
+    let with_call = |output: Vec<Value>| {
+        let mut message = reply(output);
+        message.tool_calls = vec![Call::shell("c1".into(), "{}".into())];
+        message
+    };
     let detail = json!({"type":"reasoning.text","text":"t","signature":"s"});
+    let call_extra = json!({"type":"tool_call","id":"c1","extra_content":{"google":{"thought_signature":"s"}}});
     assert!(validate_replay(&reply(vec![detail.clone()])).is_ok());
+    assert!(validate_replay(&with_call(vec![call_extra.clone()])).is_ok());
     let mut user = reply(vec![detail.clone()]);
     user.role = Role::User;
     let responses = json!({"type":"reasoning","id":"rs","summary":[]});
     let long = json!({"type":"reasoning.encrypted","data":"x".repeat(REPLAY_LIMIT)});
+    let bad_shape = json!({"type":"tool_call","id":"c1","extra_content":"sig"});
+    let extra_key = json!({"type":"tool_call","id":"c1","extra_content":{},"other":1});
     for message in [
         user,
         reply(Vec::new()),
         reply(vec![responses]),
         reply(vec![detail; ITEM_LIMIT + 1]),
         reply(vec![long]),
+        // A call extra must name an existing call ID once, with an object payload.
+        reply(vec![call_extra.clone()]),
+        with_call(vec![call_extra.clone(), call_extra]),
+        with_call(vec![bad_shape]),
+        with_call(vec![extra_key]),
     ] {
         let error = validate_replay(&message).unwrap_err();
         assert_eq!(error.name(), "IncompatibleContinuation");
@@ -673,8 +864,12 @@ fn blank_completed_replies_are_empty_even_with_reasoning() {
 }
 #[test]
 fn a_streamed_error_keeps_its_words_nested_or_alone() {
-    for error in [json!({"message": "overloaded"}), json!("overloaded")] {
-        let body = format!("data: {}\n\n", json!({"error": error}));
+    for payload in [
+        json!({"error": {"message": "overloaded"}}),
+        json!({"error": "overloaded"}),
+        json!([{"error": {"code": 500, "message": "overloaded", "status": "INTERNAL"}}]),
+    ] {
+        let body = format!("data: {payload}\n\n");
         let mut decoder = Decoder::default();
         let result = crate::decode(&mut decoder, body.as_bytes(), &mut |_, _| Ok(()));
         assert_eq!(result.unwrap_err().name(), "ProviderError");
@@ -685,4 +880,7 @@ fn a_streamed_error_keeps_its_words_nested_or_alone() {
             Some("overloaded")
         );
     }
+    let mut decoder = Decoder::default();
+    let result = crate::decode(&mut decoder, b"data: []\n\n".as_slice(), &mut |_, _| Ok(()));
+    assert_eq!(result.unwrap_err().name(), "InvalidStream");
 }
