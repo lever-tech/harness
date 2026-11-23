@@ -146,3 +146,69 @@ fn streaming_parser_enforces_line_limit_and_visitor_errors() {
     assert_eq!(Report::read(&dir.0).unwrap_err().name(), "RecordLimit");
     assert_eq!(Log::open(&dir.0).err().unwrap().name(), "RecordLimit");
 }
+
+/// `.brief` skips full log replay when `(VERSION, log_len, log_mtime, seen_mtime)`
+/// matches, and invalidates cleanly on `.seen` change, `VERSION` bump, or corruption.
+#[test]
+fn brief_cache_skips_log_replay_and_invalidates_on_seen_version_or_corruption() {
+    let dir = Dir::new();
+    let records = records();
+    write(&dir, &records);
+
+    let first = Report::read(&dir.0).unwrap();
+    assert_eq!(first.answer.as_deref(), Some("original answer"));
+    let brief_path = dir.0.path().join(lh_daemon::actor::BRIEF);
+    assert!(brief_path.exists());
+
+    // Prove a cache hit skips `log::scan`: replace `log.jsonl` with invalid
+    // bytes of the exact same length and restore its exact original mtime.
+    let original_bytes = fs::read(dir.log()).unwrap();
+    let original_modified = fs::metadata(dir.log()).unwrap().modified().unwrap();
+    let mut bogus = vec![b'!'; original_bytes.len()];
+    *bogus.last_mut().unwrap() = b'\n';
+    {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(dir.log())
+            .unwrap();
+        file.write_all(&bogus).unwrap();
+        file.set_modified(original_modified).unwrap();
+    }
+
+    let cached = Report::read(&dir.0).unwrap();
+    assert_eq!(cached.answer.as_deref(), Some("original answer"));
+    assert_eq!(cached.glance, first.glance);
+
+    // Creating `.seen` changes `seen_mtime`, invalidating `.brief` so `log::scan`
+    // runs (and sees the bogus log until we restore the valid log).
+    lh_host::file::replace(&dir.0, lh_daemon::registry::SEEN, b"1").unwrap();
+    assert!(Report::read(&dir.0).is_err());
+
+    // Restore the valid log and verify `.brief` refreshes cleanly.
+    fs::write(dir.log(), &original_bytes).unwrap();
+    let refreshed = Report::read(&dir.0).unwrap();
+    assert_eq!(refreshed.answer.as_deref(), Some("original answer"));
+
+    // A VERSION mismatch in `.brief` invalidates the cache and falls back to `log::scan`.
+    let mut json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&brief_path).unwrap()).unwrap();
+    json["version"] = serde_json::json!(VERSION + 1);
+    json["answer"] = serde_json::json!("stale answer");
+    lh_host::file::replace_with(
+        &dir.0,
+        lh_daemon::actor::BRIEF,
+        &[&serde_json::to_vec(&json).unwrap(), b"\n"],
+    )
+    .unwrap();
+    let after_version = Report::read(&dir.0).unwrap();
+    assert_eq!(after_version.answer.as_deref(), Some("original answer"));
+
+    // Corrupt `.brief` falls back to `log::scan` and repairs `.brief`.
+    lh_host::file::replace_with(&dir.0, lh_daemon::actor::BRIEF, &[b"{not json"]).unwrap();
+    let after_corrupt = Report::read(&dir.0).unwrap();
+    assert_eq!(after_corrupt.answer.as_deref(), Some("original answer"));
+    let repaired: serde_json::Value =
+        serde_json::from_slice(&fs::read(&brief_path).unwrap()).unwrap();
+    assert_eq!(repaired["version"], serde_json::json!(VERSION));
+}

@@ -1,7 +1,7 @@
 //! One client's protocol, independent of the way its bytes travel. Every
 //! reply is a callback; taking an Up never waits for a session or a thread.
 use crate::{
-    actor::{Mail, Sink, Taken},
+    actor::{Broadcast, Mail, Sink, Taken},
     journal::Journal,
     registry::{PARENT, Post},
 };
@@ -29,8 +29,62 @@ pub const SUBSCRIPTIONS: usize = 64;
 /// A page of four maximum-size log records fits the local transport line.
 pub const PAGE_RECORDS: usize = crate::transport::PAGE_RECORDS;
 
+/// Where a connection's outgoing `Down` frames go: either a socket queue that
+/// accepts pre-encoded `Arc<[u8]>` wire frames directly, or an in-process sink.
+type DownFn = Box<dyn FnMut(Down) -> bool + Send>;
+type BytesFn = Box<dyn FnMut(Arc<[u8]>) -> bool + Send>;
+
+pub struct DownSink {
+    send_down: DownFn,
+    send_bytes: Option<BytesFn>,
+}
+
+impl DownSink {
+    pub fn with_bytes(
+        send_down: impl FnMut(Down) -> bool + Send + 'static,
+        send_bytes: impl FnMut(Arc<[u8]>) -> bool + Send + 'static,
+    ) -> Self {
+        Self {
+            send_down: Box::new(send_down),
+            send_bytes: Some(Box::new(send_bytes)),
+        }
+    }
+
+    pub fn send(&mut self, down: Down) -> bool {
+        (self.send_down)(down)
+    }
+
+    pub fn send_bytes(&mut self, bytes: Arc<[u8]>) -> bool {
+        match &mut self.send_bytes {
+            Some(send) => send(bytes),
+            None => false,
+        }
+    }
+}
+
+impl From<Sink<Down>> for DownSink {
+    fn from(mut sink: Sink<Down>) -> Self {
+        Self {
+            send_down: Box::new(move |down| sink.send(down)),
+            send_bytes: None,
+        }
+    }
+}
+
+impl From<Sender<Down>> for DownSink {
+    fn from(sender: Sender<Down>) -> Self {
+        Sink::from(sender).into()
+    }
+}
+
+impl From<std::sync::mpsc::SyncSender<Down>> for DownSink {
+    fn from(sender: std::sync::mpsc::SyncSender<Down>) -> Self {
+        Sink::from(sender).into()
+    }
+}
+
 struct Output {
-    down: Mutex<Sink<Down>>,
+    down: Mutex<DownSink>,
     alive: AtomicBool,
     house: Arc<House>,
     /// Who is at the other end, once it said so.
@@ -50,6 +104,61 @@ impl Output {
             self.house.journal.told(client, &down);
         }
         if !sink.send(down) {
+            self.close();
+            return false;
+        }
+        true
+    }
+
+    fn send_encoded(&self, down: &Down, bytes: Option<&Arc<[u8]>>) -> bool {
+        let Ok(mut sink) = self.down.lock() else {
+            self.close();
+            return false;
+        };
+        if !self.alive.load(Ordering::Acquire) {
+            return false;
+        }
+        if let Some(client) = self.client.get() {
+            self.house.journal.told(client, down);
+        }
+        let sent = match (bytes, sink.send_bytes.as_mut()) {
+            (Some(bytes), Some(send_bytes)) => send_bytes(Arc::clone(bytes)),
+            _ => sink.send(down.clone()),
+        };
+        if !sent {
+            self.close();
+            return false;
+        }
+        true
+    }
+
+    fn send_event(&self, session: &str, event: &Event, bytes: Option<&Arc<[u8]>>) -> bool {
+        let Ok(mut sink) = self.down.lock() else {
+            self.close();
+            return false;
+        };
+        if !self.alive.load(Ordering::Acquire) {
+            return false;
+        }
+        if let Some(client) = self.client.get()
+            && matches!(event, Event::Refused { .. } | Event::Fault(_))
+        {
+            self.house.journal.told(
+                client,
+                &Down::Event {
+                    session: session.to_owned(),
+                    event: event.clone(),
+                },
+            );
+        }
+        let sent = match (bytes, sink.send_bytes.as_mut()) {
+            (Some(bytes), Some(send_bytes)) => send_bytes(Arc::clone(bytes)),
+            _ => sink.send(Down::Event {
+                session: session.to_owned(),
+                event: event.clone(),
+            }),
+        };
+        if !sent {
             self.close();
             return false;
         }
@@ -148,7 +257,7 @@ pub struct Connection {
 
 impl Connection {
     /// `down` must return at once, refusing when its bounded queue is full.
-    pub fn new(registry: Sender<Post>, house: Arc<House>, down: Sink<Down>) -> Self {
+    pub fn new(registry: Sender<Post>, house: Arc<House>, down: DownSink) -> Self {
         Self {
             registry,
             output: Arc::new(Output {
@@ -441,7 +550,9 @@ impl Connection {
         self.watching = watching.clone();
 
         let output = self.output.clone();
-        let sink = Sink::new(move |down| watching.load(Ordering::Acquire) && output.send(down));
+        let sink = Broadcast::new(move |down, bytes| {
+            watching.load(Ordering::Acquire) && output.send_encoded(down, bytes)
+        });
 
         self.post(Post::Watch(sink));
     }
@@ -461,13 +572,12 @@ impl Connection {
 
         let output = self.output.clone();
         let id = session.clone();
-        let sink = Sink::new(move |event| {
+        let sink = Broadcast::new(move |event, bytes| {
             if !active.load(Ordering::Acquire) || !output.alive.load(Ordering::Acquire) {
                 return false;
             }
-            let session = id.clone();
 
-            output.send(Down::Event { session, event })
+            output.send_event(&id, event, bytes)
         });
 
         self.mail(session, Mail::Subscribe(sink));

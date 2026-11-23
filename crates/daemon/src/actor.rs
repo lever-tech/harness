@@ -17,17 +17,19 @@ use lh_core::{
     text,
     time::Moment,
 };
-use lh_host::file::Directory;
+use lh_host::file::{self, Directory, Open};
 use lh_session::{
     fold::State,
     machine::{
         Config, Effect, Input, Job, Machine, Now, Outside, Request, settings::SettingsChange,
     },
     protocol::{Event, Glance, Stream},
-    record::{Record, Seq},
+    record::{Record, Seq, VERSION},
     roster::{Ended, SAID},
 };
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::os::unix::fs::MetadataExt;
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -131,6 +133,44 @@ impl<T: Send + 'static> From<SyncSender<T>> for Sink<T> {
     }
 }
 
+/// A broadcast sink that accepts a message together with optional pre-encoded
+/// wire bytes (`Arc<[u8]>`), so fan-out encodes once instead of once per peer.
+type BroadcastFn<T> = Box<dyn FnMut(&T, Option<&Arc<[u8]>>) -> bool + Send>;
+
+pub struct Broadcast<T>(BroadcastFn<T>);
+
+impl<T> Broadcast<T> {
+    pub fn new(send: impl FnMut(&T, Option<&Arc<[u8]>>) -> bool + Send + 'static) -> Self {
+        Self(Box::new(send))
+    }
+
+    pub fn send(&mut self, value: T) -> bool {
+        (self.0)(&value, None)
+    }
+
+    pub fn send_encoded(&mut self, value: &T, bytes: Option<&Arc<[u8]>>) -> bool {
+        (self.0)(value, bytes)
+    }
+}
+
+impl<T: Clone + Send + 'static> From<Sender<T>> for Broadcast<T> {
+    fn from(sender: Sender<T>) -> Self {
+        Self::new(move |value, _| sender.send(value.clone()).is_ok())
+    }
+}
+
+impl<T: Clone + Send + 'static> From<SyncSender<T>> for Broadcast<T> {
+    fn from(sender: SyncSender<T>) -> Self {
+        Self::new(move |value, _| sender.try_send(value.clone()).is_ok())
+    }
+}
+
+impl<T: Clone + Send + 'static> From<Sink<T>> for Broadcast<T> {
+    fn from(mut sink: Sink<T>) -> Self {
+        Self::new(move |value, _| sink.send(value.clone()))
+    }
+}
+
 /// What came of a keyed input: the session took it, or why it did not, or
 /// could not be opened to.
 pub type Taken = std::result::Result<(), String>;
@@ -154,7 +194,7 @@ pub enum Mail {
     /// A view wants what happens from now on. It first gets `Head`, and
     /// what there is of a reply or a question. A view that falls behind is
     /// dropped, and subscribes again.
-    Subscribe(Sink<Event>),
+    Subscribe(Broadcast<Event>),
     /// Up to `limit` records from `from` on: how a view pages the history.
     Read {
         from: Seq,
@@ -220,9 +260,98 @@ pub struct Report {
     pub fault: Option<String>,
 }
 
+/// The disposable cache beside a session's log holding its cold `Report`.
+pub const BRIEF: &str = ".brief";
+
+const BRIEF_LIMIT: usize = crate::log::RECORD_LIMIT + 64 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+struct BriefKey {
+    version: u32,
+    log_len: u64,
+    log_mtime: (i64, i64),
+    seen_mtime: Option<(i64, i64)>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct BriefCache {
+    #[serde(flatten)]
+    key: BriefKey,
+    glance: Glance,
+    ended: Option<Ended>,
+    answer: Option<String>,
+}
+
+fn brief_key(dir: &Directory) -> Option<BriefKey> {
+    let log_meta = std::fs::symlink_metadata(dir.path().join(log::NAME)).ok()?;
+    if !log_meta.is_file() || (log_meta.mode() & 0o7777) != 0o600 {
+        return None;
+    }
+
+    let seen_mtime = match std::fs::symlink_metadata(dir.path().join(crate::registry::SEEN)) {
+        Ok(meta) if meta.is_file() => Some((meta.mtime(), meta.mtime_nsec())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        _ => return None,
+    };
+
+    Some(BriefKey {
+        version: VERSION,
+        log_len: log_meta.len(),
+        log_mtime: (log_meta.mtime(), log_meta.mtime_nsec()),
+        seen_mtime,
+    })
+}
+
+fn read_brief(dir: &Directory, expected: BriefKey) -> Option<Report> {
+    let file = dir.file(BRIEF, Open::Read).ok()?;
+    let bytes = file::read_all(file, BRIEF_LIMIT).ok()?;
+    let cached: BriefCache = serde_json::from_slice(&bytes).ok()?;
+    if cached.key != expected {
+        return None;
+    }
+
+    Some(Report {
+        glance: cached.glance,
+        context_tokens: None,
+        context_used: None,
+        phase: None,
+        call: None,
+        ended: cached.ended,
+        answer: cached.answer.map(Arc::from),
+        views: 0,
+        mark: 0,
+        gone: true,
+        saved: true,
+        fault: None,
+    })
+}
+
+fn write_brief(dir: &Directory, key: BriefKey, report: &Report) {
+    let cache = BriefCache {
+        key,
+        glance: report.glance.clone(),
+        ended: report.ended.clone(),
+        answer: report.answer.as_deref().map(str::to_owned),
+    };
+    let Ok(bytes) = serde_json::to_vec(&cache) else {
+        return;
+    };
+    if bytes.len() < BRIEF_LIMIT {
+        let _ = file::replace_with(dir, BRIEF, &[&bytes, b"\n"]);
+    }
+}
+
 impl Report {
-    /// The report of a session nobody owns, read from its log.
+    /// The report of a session nobody owns, read from its `.brief` cache when
+    /// fresh or replayed from its log otherwise. Never takes the log lock.
     pub fn read(dir: &Directory) -> Result<Self> {
+        let key = brief_key(dir);
+        if let Some(expected) = key
+            && let Some(cached) = read_brief(dir, expected)
+        {
+            return Ok(cached);
+        }
+
         let mut state = State::default();
         let mut standing = Standing::default();
         log::scan(dir, |seq, record| {
@@ -231,7 +360,7 @@ impl Report {
             Ok(())
         })?;
 
-        Ok(Self {
+        let report = Self {
             glance: state.glance().clone(),
             context_tokens: None,
             context_used: None,
@@ -244,7 +373,15 @@ impl Report {
             gone: true,
             saved: true,
             fault: None,
-        })
+        };
+
+        if let Some(before) = key
+            && brief_key(dir) == Some(before)
+        {
+            write_brief(dir, before, &report);
+        }
+
+        Ok(report)
     }
 }
 
@@ -345,8 +482,9 @@ pub struct Actor<W> {
     /// the draft becomes its log.
     opening: bool,
     workers: W,
+    session: Option<String>,
     inbox: Handle,
-    subscribers: Vec<Sink<Event>>,
+    subscribers: Vec<Broadcast<Event>>,
     stream: Stream,
     /// Records written but not synced yet, so not shown yet.
     written: Vec<Event>,
@@ -461,6 +599,7 @@ impl<W: Workers> Actor<W> {
             log,
             opening: false,
             workers,
+            session: None,
             inbox,
             subscribers: Vec::new(),
             stream: Stream::default(),
@@ -475,6 +614,11 @@ impl<W: Workers> Actor<W> {
             previous_cwd: BTreeMap::new(),
         };
         (actor, mailbox)
+    }
+
+    /// Names this session so broadcast events pre-encode `Down::Event` once.
+    pub fn session(&mut self, id: impl Into<String>) {
+        self.session = Some(id.into());
     }
 
     /// Reports go to `watcher` from now on, the first at once.
@@ -927,6 +1071,110 @@ impl<W: Workers> Actor<W> {
     }
 
     fn publish(&mut self, event: Event) {
-        self.subscribers.retain_mut(|view| view.send(event.clone()));
+        if self.subscribers.is_empty() {
+            return;
+        }
+
+        let bytes = self.session.as_deref().and_then(|session| {
+            #[derive(Serialize)]
+            #[serde(tag = "type", rename_all = "snake_case")]
+            enum Wire<'a> {
+                Event { session: &'a str, event: &'a Event },
+            }
+
+            crate::transport::encode(
+                &Wire::Event {
+                    session,
+                    event: &event,
+                },
+                crate::transport::LINE_LIMIT,
+            )
+            .ok()
+            .map(Arc::from)
+        });
+
+        self.subscribers
+            .retain_mut(|view| view.send_encoded(&event, bytes.as_ref()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lh_session::protocol::Down;
+
+    #[test]
+    fn publish_pre_encodes_once_and_shares_arc_bytes_with_exact_wire_format() {
+        let dir = lh_testkit::tempdir();
+        let session_dir = Directory::create(&dir.path().join("s1")).unwrap();
+        let opening: Vec<Record> = serde_json::from_value(serde_json::json!([
+            {
+                "type": "session",
+                "version": VERSION,
+                "shells": [{"name": "shell", "launcher": ["sh", "-c"]}],
+                "directory": "/",
+                "created_ms": 1
+            },
+            {
+                "type": "frame",
+                "endpoint": "https://example.test/v1",
+                "wire": "chat_completions",
+                "model": "m",
+                "effort": null,
+                "max_tokens": null,
+                "instructions": "be brief",
+                "tools": [{"name": "shell", "parameters": {"properties": {}}}],
+                "extra_body": null,
+                "cache_ttl": null
+            }
+        ]))
+        .unwrap();
+        struct Noop;
+        impl Workers for Noop {
+            fn request(&mut self, _: u64, _: Request, _: Handle) {}
+            fn abort(&mut self, _: u64) {}
+            fn consult(&mut self, _: String, _: Argv, _: Value, _: Handle) {}
+            fn freeze(
+                &mut self,
+                _: String,
+                _: Vec<Outside>,
+                _: Arc<lh_core::grant::Grant>,
+                _: Handle,
+            ) {
+            }
+            fn run(&mut self, _: Job, _: Handle) {}
+            fn kill(&mut self, _: &str) {}
+            fn rest(&mut self, _: u64, _: Handle) {}
+        }
+
+        let (mut actor, _mailbox) =
+            Actor::create(&session_dir, &opening, Config::default(), Noop).unwrap();
+        actor.session("sess-1");
+
+        let (tx1, rx1) = channel::<Option<Arc<[u8]>>>();
+        let (tx2, rx2) = channel::<Option<Arc<[u8]>>>();
+        actor.subscribers.push(Broadcast::new(move |_, bytes| {
+            tx1.send(bytes.cloned()).is_ok()
+        }));
+        actor.subscribers.push(Broadcast::new(move |_, bytes| {
+            tx2.send(bytes.cloned()).is_ok()
+        }));
+
+        let event = Event::Status(None);
+        actor.publish(event.clone());
+
+        let first = rx1.recv().unwrap().expect("pre-encoded bytes");
+        let second = rx2.recv().unwrap().expect("pre-encoded bytes");
+        assert!(Arc::ptr_eq(&first, &second));
+
+        let expected = crate::transport::encode(
+            &Down::Event {
+                session: "sess-1".into(),
+                event,
+            },
+            crate::transport::LINE_LIMIT,
+        )
+        .unwrap();
+        assert_eq!(&*first, &expected[..]);
     }
 }
