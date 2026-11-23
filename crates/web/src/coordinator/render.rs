@@ -16,7 +16,7 @@ use crate::{
         Row, SessionMeta, State, Withdrawn,
     },
 };
-use lh_core::{status::Phase, usage::dollars};
+use lh_core::status::Phase;
 use lh_session::{
     record::Seq,
     roster::{self, Attention, Brief},
@@ -166,7 +166,9 @@ impl Coordinator {
         let glance = &mirror.glance;
         let runtime = &mirror.runtime;
 
-        let cache_warmth = self.cache_warmth(mirror);
+        let cache_warmth = self
+            .wall_ms
+            .and_then(|now| lh_view::cache_warmth(mirror, now));
 
         Some(SessionMeta {
             profile: glance.profile.clone(),
@@ -179,26 +181,6 @@ impl Coordinator {
             can_compact: runtime.can_compact,
             pending_settings: runtime.pending_settings,
             queued: glance.queue.len(),
-        })
-    }
-
-    /// Cache warmth wording matching TUI's border strip, using wall time
-    /// supplied by the page when available.
-    fn cache_warmth(&self, mirror: &lh_session::protocol::Mirror) -> Option<String> {
-        let glance = &mirror.glance;
-        let counted = glance.measured.is_some() && glance.measured_ms > 0;
-        if !counted || mirror.status.is_some() {
-            return None;
-        }
-        let lifetime = glance.cache_ttl?.millis();
-        let now = self.wall_ms?;
-        let held = lifetime.saturating_sub(now.saturating_sub(glance.measured_ms));
-        if held > 0 {
-            return Some(format!("warm {}m", held.div_ceil(60_000)));
-        }
-        Some(match glance.cold_usd {
-            Some(cost) => format!("cold {}", dollars(cost)),
-            None => "cold".into(),
         })
     }
 

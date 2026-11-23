@@ -7,7 +7,6 @@ use crate::{
     composer_paint::left_room,
     page::{self, Zoom, lines::live::Live},
 };
-use lh_core::usage::dollars;
 use lh_front::{Line, border::Part, line::Style, width::columns};
 
 impl App {
@@ -115,35 +114,13 @@ impl App {
     /// For how long the provider still has the context, to the minute, or
     /// that it has let go and what the next request costs for it.
     fn cache(&self) -> Option<String> {
-        let held = self.held_ms()?;
-
-        if held > 0 {
-            return Some(format!("warm {}m", held.div_ceil(60_000)));
-        }
-
-        Some(match self.view.mirror().glance.cold_usd {
-            Some(cost) => format!("cold {}", dollars(cost)),
-            None => "cold".into(),
-        })
+        crate::cache_warmth(self.view.mirror(), self.wall_ms())
     }
 
     /// For how long the provider still has the context: nothing once it
-    /// has let go. `None` where nothing says: the model's record states no
-    /// lifetime, no request was counted, or a turn is at work, whose
-    /// requests keep the context there.
+    /// has let go.
     fn held_ms(&self) -> Option<u64> {
-        let view = &self.view;
-        let glance = &view.mirror().glance;
-
-        let counted = glance.measured.is_some() && glance.measured_ms > 0;
-        if !counted || view.mirror().status.is_some() {
-            return None;
-        }
-
-        let lifetime = glance.cache_ttl?.millis();
-        let age = self.wall_ms().saturating_sub(glance.measured_ms);
-
-        Some(lifetime.saturating_sub(age))
+        crate::cache_held_ms(self.view.mirror(), self.wall_ms())
     }
 
     /// When the border next changes with nothing happening: when a minute
