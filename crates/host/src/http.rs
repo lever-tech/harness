@@ -489,6 +489,29 @@ fn headers_iter<'a, 'b>(
         .map(|(_, v)| v.as_slice())
 }
 
+/// Protocol-agnostic response header lookup shared by `Response` and test
+/// `Fixture`s.
+pub(crate) trait Headers {
+    fn raw_headers(&self) -> &[(String, Vec<u8>)];
+
+    fn header(&self, name: &str) -> Option<&[u8]> {
+        headers_iter(self.raw_headers(), name).next()
+    }
+
+    fn headers<'a, 'b>(
+        &'a self,
+        name: &'b str,
+    ) -> impl Iterator<Item = &'a [u8]> + use<'a, 'b, Self> {
+        headers_iter(self.raw_headers(), name)
+    }
+}
+
+impl Headers for Response<'_> {
+    fn raw_headers(&self) -> &[(String, Vec<u8>)] {
+        &self.headers
+    }
+}
+
 impl Response<'_> {
     /// First value of header `name` (ASCII case-insensitive).
     pub fn header(&self, name: &str) -> Option<&[u8]> {
@@ -567,16 +590,9 @@ pub(crate) struct Fixture<R> {
 }
 
 #[cfg(test)]
-impl<R> Fixture<R> {
-    pub(crate) fn header(&self, name: &str) -> Option<&[u8]> {
-        self.headers(name).next()
-    }
-
-    pub(crate) fn headers<'a, 'b>(
-        &'a self,
-        name: &'b str,
-    ) -> impl Iterator<Item = &'a [u8]> + use<'a, 'b, R> {
-        headers_iter(&self.headers, name)
+impl<R> Headers for Fixture<R> {
+    fn raw_headers(&self) -> &[(String, Vec<u8>)] {
+        &self.headers
     }
 }
 

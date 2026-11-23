@@ -52,10 +52,11 @@ pub(crate) fn backend_headers(
 /// `retry-after` in seconds; the date form is ignored. A number too large
 /// for a `u64` saturates: it is still a long wait.
 pub fn retry_after(response: &http::Response<'_>) -> Option<u64> {
-    parse_retry_after(response.header("retry-after")?)
+    retry_after_from(response)
 }
 
-fn parse_retry_after(digits: &[u8]) -> Option<u64> {
+fn retry_after_from(headers: &impl http::Headers) -> Option<u64> {
+    let digits = headers.header("retry-after")?;
     if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
         return None;
     }
@@ -66,11 +67,11 @@ fn parse_retry_after(digits: &[u8]) -> Option<u64> {
 /// False when `content-type` names something other than an event stream, such
 /// as a JSON error or a portal's HTML page.
 pub fn event_stream(response: &http::Response<'_>) -> bool {
-    is_event_stream(response.header("content-type"))
+    event_stream_from(response)
 }
 
-fn is_event_stream(value: Option<&[u8]>) -> bool {
-    value.is_none_or(|value| {
+fn event_stream_from(headers: &impl http::Headers) -> bool {
+    headers.header("content-type").is_none_or(|value| {
         let value = String::from_utf8_lossy(value).to_ascii_lowercase();
         value.trim_start().starts_with("text/event-stream")
     })
@@ -79,15 +80,14 @@ fn is_event_stream(value: Option<&[u8]>) -> bool {
 /// `request-id`, the provider's name for the request, if it is a plain token
 /// of at most 128 bytes.
 pub fn request_id(response: &http::Response<'_>) -> Option<String> {
-    parse_request_id(
-        response
-            .headers("request-id")
-            .chain(response.headers("x-request-id")),
-    )
+    request_id_from(response)
 }
 
-fn parse_request_id<'a>(mut values: impl Iterator<Item = &'a [u8]>) -> Option<String> {
-    let value = values.next()?;
+fn request_id_from(headers: &impl http::Headers) -> Option<String> {
+    let value = headers
+        .headers("request-id")
+        .chain(headers.headers("x-request-id"))
+        .next()?;
     let plain = |b: &u8| b.is_ascii_alphanumeric() || b"-_.:".contains(b);
     let valid = !value.is_empty() && value.len() <= 128 && value.iter().all(plain);
     valid.then(|| String::from_utf8_lossy(value).into_owned())
@@ -97,10 +97,11 @@ fn parse_request_id<'a>(mut values: impl Iterator<Item = &'a [u8]>) -> Option<St
 /// duplicates, empty/non-ASCII values and anything over one line's byte budget;
 /// never put an invalid value in an error.
 pub fn codex_turn_state(response: &http::Response<'_>) -> Option<String> {
-    parse_codex_turn_state(response.headers("x-codex-turn-state"))
+    codex_turn_state_from(response)
 }
 
-fn parse_codex_turn_state<'a>(mut values: impl Iterator<Item = &'a [u8]>) -> Option<String> {
+fn codex_turn_state_from(headers: &impl http::Headers) -> Option<String> {
+    let mut values = headers.headers("x-codex-turn-state");
     let value = values.next()?;
     let text = |b: &u8| *b == b'\t' || (b' '..=b'~').contains(b);
     let valid = values.next().is_none()
@@ -120,84 +121,82 @@ mod tests {
 
     #[test]
     fn retry_after_event_stream_and_request_id_are_parsed_from_headers() {
-        let head = |line: &str| fixture(&format!("HTTP/1.1 429 Slow\r\n{line}\r\n\r\n"));
+        let head = |lines: &str| fixture(&format!("HTTP/1.1 429 Slow\r\n{lines}\r\n\r\n"));
 
-        assert_eq!(
-            head("Retry-After: 30")
-                .header("retry-after")
-                .and_then(parse_retry_after),
-            Some(30)
-        );
-        assert_eq!(
-            head("retry-after: 0")
-                .header("retry-after")
-                .and_then(parse_retry_after),
-            Some(0)
-        );
+        assert_eq!(retry_after_from(&head("Retry-After: 30")), Some(30));
+        assert_eq!(retry_after_from(&head("retry-after: 0")), Some(0));
         let huge = "Retry-After: 99999999999999999999999";
-        assert_eq!(
-            head(huge).header("retry-after").and_then(parse_retry_after),
-            Some(u64::MAX)
-        );
+        assert_eq!(retry_after_from(&head(huge)), Some(u64::MAX));
         for value in ["-1", "1.5", "0x1", "", "Wed, 21 Oct 2026 07:28:00 GMT"] {
             let line = format!("retry-after: {value}");
-            assert_eq!(
-                head(&line)
-                    .header("retry-after")
-                    .and_then(parse_retry_after),
-                None,
-                "{value}"
-            );
+            assert_eq!(retry_after_from(&head(&line)), None, "{value}");
         }
-
-        assert!(is_event_stream(
-            head("Content-Type: Text/Event-Stream; charset=utf-8").header("content-type")
-        ));
-        assert!(
-            is_event_stream(head("x: y").header("content-type")),
-            "no content-type may still stream"
-        );
-        assert!(!is_event_stream(
-            head("Content-Type: application/json").header("content-type")
-        ));
-
-        let f = head("Request-Id: req_011CX-a.b:c");
-        let id = parse_request_id(f.headers("request-id").chain(f.headers("x-request-id")));
-        assert_eq!(id.as_deref(), Some("req_011CX-a.b:c"));
-
-        let f = head("X-Request-Id: req-fallback");
-        let id = parse_request_id(f.headers("request-id").chain(f.headers("x-request-id")));
-        assert_eq!(id.as_deref(), Some("req-fallback"));
-
-        let long = format!("request-id: {}", "a".repeat(129));
-        for line in ["request-id: a b", "request-id: a/b", &long] {
-            let f = head(line);
-            assert_eq!(
-                parse_request_id(f.headers("request-id").chain(f.headers("x-request-id"))),
-                None,
-                "{line}"
-            );
-        }
-        let f = head("x: y");
+        // Multiple Retry-After headers: first value wins.
         assert_eq!(
-            parse_request_id(f.headers("request-id").chain(f.headers("x-request-id"))),
+            retry_after_from(&head("Retry-After: 12\r\nRetry-After: 99")),
+            Some(12)
+        );
+        assert_eq!(
+            retry_after_from(&head("Retry-After: invalid\r\nRetry-After: 12")),
             None
         );
+
+        assert!(event_stream_from(&head(
+            "Content-Type: Text/Event-Stream; charset=utf-8"
+        )));
+        assert!(
+            event_stream_from(&head("x: y")),
+            "no content-type may still stream"
+        );
+        assert!(!event_stream_from(&head("Content-Type: application/json")));
+        // Multiple Content-Type headers: first value wins.
+        assert!(event_stream_from(&head(
+            "Content-Type: text/event-stream\r\nContent-Type: application/json"
+        )));
+        assert!(!event_stream_from(&head(
+            "Content-Type: application/json\r\nContent-Type: text/event-stream"
+        )));
+
+        assert_eq!(
+            request_id_from(&head("Request-Id: req_011CX-a.b:c")).as_deref(),
+            Some("req_011CX-a.b:c")
+        );
+        assert_eq!(
+            request_id_from(&head("X-Request-Id: req-fallback")).as_deref(),
+            Some("req-fallback")
+        );
+        // Request-Id takes precedence over X-Request-Id regardless of wire order.
+        assert_eq!(
+            request_id_from(&head("Request-Id: primary\r\nX-Request-Id: secondary")).as_deref(),
+            Some("primary")
+        );
+        assert_eq!(
+            request_id_from(&head("X-Request-Id: secondary\r\nRequest-Id: primary")).as_deref(),
+            Some("primary")
+        );
+        // Invalid Request-Id yields None rather than falling back to X-Request-Id.
+        assert_eq!(
+            request_id_from(&head("Request-Id: bad id\r\nX-Request-Id: fallback")),
+            None
+        );
+        let long = format!("request-id: {}", "a".repeat(129));
+        for line in ["request-id: a b", "request-id: a/b", &long] {
+            assert_eq!(request_id_from(&head(line)), None, "{line}");
+        }
+        assert_eq!(request_id_from(&head("x: y")), None);
     }
 
     #[test]
     fn codex_state_is_one_bounded_forwardable_value_from_the_final_head() {
         let head = |lines: &str| fixture(&format!("HTTP/1.1 200 OK\r\n{lines}\r\n\r\n"));
         let value = "opaque+/= ;,\tstate";
-        let f = head(&format!("X-Codex-Turn-State: {value}"));
         assert_eq!(
-            parse_codex_turn_state(f.headers("x-codex-turn-state")).as_deref(),
+            codex_turn_state_from(&head(&format!("X-Codex-Turn-State: {value}"))).as_deref(),
             Some(value)
         );
         let maximum = "s".repeat(http::LINE_LIMIT);
-        let f = head(&format!("x-codex-turn-state: {maximum}"));
         assert_eq!(
-            parse_codex_turn_state(f.headers("x-codex-turn-state")),
+            codex_turn_state_from(&head(&format!("x-codex-turn-state: {maximum}"))),
             Some(maximum)
         );
         for lines in [
@@ -208,19 +207,12 @@ mod tests {
             "x-codex-turn-state: first\r\nX-Codex-Turn-State: second".into(),
             "x-codex-turn-state: same\r\nx-codex-turn-state: same".into(),
         ] {
-            let f = head(&lines);
-            assert_eq!(
-                parse_codex_turn_state(f.headers("x-codex-turn-state")),
-                None
-            );
+            assert_eq!(codex_turn_state_from(&head(&lines)), None);
         }
         let final_head = fixture(
             "HTTP/1.1 100 Continue\r\nx-codex-turn-state: interim\r\n\r\nHTTP/1.1 200 OK\r\n\r\n",
         );
-        assert_eq!(
-            parse_codex_turn_state(final_head.headers("x-codex-turn-state")),
-            None
-        );
+        assert_eq!(codex_turn_state_from(&final_head), None);
         let error = http::fixture(
             "HTTP/1.1 200 OK\r\nx-codex-turn-state: private\u{1}value\r\n\r\n".as_bytes(),
         )
