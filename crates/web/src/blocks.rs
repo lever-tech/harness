@@ -38,10 +38,7 @@ pub fn project(mirror: &Mirror, budget: usize, utc_offset_seconds: i32) -> (Vec<
         let item = BlockOut {
             id: name(&block.key),
             kind: kind(&block.key, &lines),
-            head: match block.key {
-                Key::Calling => "Preparing call".into(),
-                _ => lines.statement(&block.key),
-            },
+            head: lines.statement(&block.key),
             text: lines.detail(&block.key),
             depth: block.depth,
             active: lines.active(&block.key),

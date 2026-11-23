@@ -85,6 +85,7 @@ const el = {
   empty: byId('empty'),
   transcript: byId('transcript'),
   dock: byId('dock'),
+  fault: byId('fault'),
   turnState: byId('turn-state'),
   older: byId('older'),
   latest: byId('latest'),
@@ -122,6 +123,8 @@ const clientId = makeClientId();
 let connectedGeneration = -1;
 let sightKey = NO_SIGHT;
 let seenTimer = 0;
+let retryAnchor = null;
+let retryTimer = 0;
 let followTail = true;
 let composing = false;
 let frame = 0;
@@ -290,6 +293,8 @@ function apply(answer, sent = null) {
 
   if (answer.submitted === true && sent !== null) settleSubmitted(sent);
   if (answer.refused) settleRefused(sent, answer.refused);
+  if (answer.state.withdrawn) settleRefused(null, answer.state.withdrawn);
+  syncRetry(answer.state.retry ?? null);
 
   if (Array.isArray(answer.up) && answer.up.length > 0) transport?.sendUp(answer.up);
 
@@ -509,14 +514,17 @@ function draw() {
   el.app.dataset.connection = connection;
   el.connection.hidden = connection === 'online' || fatal !== '';
   el.connection.textContent = CONNECTION_WORDS[connection] ?? connection;
-  const phase = s?.phase;
-  const missingApproval = s?.approval_waiting && !s.question;
-  const word = missingApproval ? 'Approval details unavailable' :
-    ({ requested: 'Request', generating: 'Writing' }[phase] ?? phase ?? '');
+  const phase = s?.phase ?? null;
+  const retryWord = formatRetry();
+  const word = retryWord ?? phase?.label ?? '';
 
-  el.phase.hidden = !missingApproval && (!phase || phase === 'approval' || Boolean(s?.question));
-  el.phase.dataset.active = String(!el.phase.hidden && !missingApproval && !['queued', 'retrying', 'offline'].includes(phase));
-  if (el.phase.textContent !== word) el.phase.textContent = word;
+  el.phase.hidden = phase === null && retryWord === null;
+  el.phase.dataset.active = String(Boolean(phase?.active && retryWord === null));
+  setText(el.phase, word);
+
+  const fault = s?.fault ?? '';
+  el.fault.hidden = fault === '';
+  setText(el.fault, fault ? `Fault: ${fault}` : '');
   el.notice.textContent = s?.notice ?? '';
   el.transport.textContent = fatal !== '' ? fatal : (flash ?? '');
   el.reconnect.hidden = fatal !== '' || connection === 'online' || connection === 'incompatible';
@@ -1521,6 +1529,57 @@ function scheduleSeen() {
   seenTimer = setTimeout(() => {
     seenTimer = 0;
     syncSight(true);
+  }, delay);
+}
+
+function syncRetry(retry) {
+  if (!retry || typeof retry.attempt !== 'number' || typeof retry.in_ms !== 'number') {
+    retryAnchor = null;
+    if (retryTimer !== 0) {
+      clearTimeout(retryTimer);
+      retryTimer = 0;
+    }
+    return;
+  }
+
+  const unchanged =
+    retryAnchor !== null &&
+    retryAnchor.attempt === retry.attempt &&
+    retryAnchor.inMs === retry.in_ms;
+
+  if (!unchanged) {
+    retryAnchor = { attempt: retry.attempt, inMs: retry.in_ms, atMs: performance.now() };
+  }
+  scheduleRetryTick();
+}
+
+function formatRetry() {
+  if (!retryAnchor) return null;
+
+  const elapsed = Math.max(0, performance.now() - retryAnchor.atMs);
+  const left = Math.max(0, retryAnchor.inMs - elapsed);
+
+  return `retry ${retryAnchor.attempt} in ${Math.ceil(left / 1000)}s`;
+}
+
+function scheduleRetryTick() {
+  if (retryTimer !== 0) {
+    clearTimeout(retryTimer);
+    retryTimer = 0;
+  }
+  if (!retryAnchor) return;
+
+  const elapsed = Math.max(0, performance.now() - retryAnchor.atMs);
+  const left = Math.max(0, retryAnchor.inMs - elapsed);
+
+  if (left <= 0) return;
+
+  const delay = Math.max(50, ((left - 1) % 1000) + 1);
+
+  retryTimer = setTimeout(() => {
+    retryTimer = 0;
+    schedule();
+    scheduleRetryTick();
   }, delay);
 }
 

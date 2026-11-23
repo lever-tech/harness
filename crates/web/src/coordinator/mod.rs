@@ -1,11 +1,11 @@
 //! One page's view of the owner's sessions, as values.
 //!
 //! This is the browser's half of the web client and nothing more: it holds the
-//! state a page cannot work out for itself (the roster, the window of one
-//! session, what a prompt in flight may have done) and answers every action with
-//! the lines to send and the state to render. It reads no clock, touches no
-//! socket and parses no protocol in the page: time arrives with what the page
-//! says is in sight, and the owner's lines arrive as they came.
+//! state a page cannot work out for itself (the roster, a bounded LRU of hot
+//! session mirrors, what a prompt in flight may have done) and answers every
+//! action with the lines to send and the state to render. It reads no clock,
+//! touches no socket and parses no protocol in the page: time arrives with
+//! what the page says is in sight, and the owner's lines arrive as they came.
 //!
 //! A prompt is the one thing here that can be lost between two people. It is
 //! kept with its key and its text until the session's own record, its
@@ -16,14 +16,14 @@
 //! with the fact that it may have arrived, and the page's one slot is free.
 use crate::{
     action::Action,
-    state::{QuestionOut, Recovered, Refused},
+    state::{QuestionOut, Recovered, Refused, Withdrawn},
 };
 use lh_session::{
+    client::{Pending, TrackedMirror, WindowLimits},
     protocol::{Mirror, Up},
     record::Seq,
     roster::Brief,
 };
-use lh_view::dwell::Dwell;
 use std::collections::{BTreeMap, VecDeque};
 
 mod actions;
@@ -35,10 +35,12 @@ mod stream;
 pub const PAGE: usize = lh_session::protocol::PAGE_RECORDS;
 /// Pages of one backfill or one reconciliation, before a page must ask.
 pub const PAGES_MOST: u32 = 32;
-/// Records the window of the session shown keeps, live and read back alike.
+/// Records one session's window keeps, live and read back alike.
 pub const RECORDS_MOST: usize = 512;
-/// Encoded wire bytes retained in the history window.
-const HISTORY_MOST: usize = 128 * 1024 * 1024;
+/// Total encoded wire bytes retained across all hot mirrors in this page.
+pub const HISTORY_MOST: usize = 128 * 1024 * 1024;
+/// Maximum sessions kept hot in the bounded LRU for instant switching.
+pub const HOT_MIRRORS: usize = 6;
 /// Lines of the owner's one answer carries: one write at a time is the
 /// page's, and this bounds what one exchange can put in its hand.
 pub const UP_MOST: usize = 32;
@@ -77,77 +79,35 @@ enum Hello {
     Else(u32),
 }
 
-/// A prompt this page sent that nothing has settled.
-struct Pending {
-    tag: u64,
-    session: String,
-    key: u64,
-    text: String,
-    /// Where the window ended when it was sent: what a reconciliation reads
-    /// back from.
-    at: Seq,
-    /// Nothing has established whether the session took it.
-    uncertain: bool,
-    /// The connection its line last went out on: one replay per connection.
-    sent_in: u64,
+/// One hot session held in the coordinator's bounded LRU.
+struct HotMirror {
+    tracked: TrackedMirror,
+    /// Monotonic tick when this session was last selected.
+    last_used: u64,
+    /// The person asked for records before the window.
+    further: bool,
+    /// The most recent exchange could not show the history it held.
+    projection_cut: bool,
+    /// The latest `done` whose footer made it into the last exchange.
+    visible_end: Option<Seq>,
 }
 
-impl Pending {
-    fn prompt(&self) -> Up {
-        Up::Prompt {
-            tag: self.tag,
-            session: self.session.clone(),
-            key: self.key,
-            text: self.text.clone(),
-            load: Vec::new(),
+impl HotMirror {
+    fn new(session: String, last_used: u64, pool_bytes: usize) -> Self {
+        let limits = WindowLimits {
+            page: PAGE,
+            max_records: Some(RECORDS_MOST),
+            max_bytes: pool_bytes,
+            max_pages: Some(PAGES_MOST),
+        };
+
+        Self {
+            tracked: TrackedMirror::new(session, limits),
+            last_used,
+            further: false,
+            projection_cut: false,
+            visible_end: None,
         }
-    }
-}
-
-/// The read this page asked for and has not been answered.
-struct Reading {
-    tag: u64,
-    session: String,
-    before: Seq,
-    limit: usize,
-}
-
-/// Encoded live records and pages, charged through the last record of each
-/// batch. A partially retained page still carries its whole charge.
-#[derive(Default)]
-struct WindowBytes {
-    batches: BTreeMap<Seq, usize>,
-    total: usize,
-}
-
-impl WindowBytes {
-    fn add(&mut self, through: Seq, bytes: usize) {
-        let previous = self.batches.insert(through, bytes).unwrap_or(0);
-        self.total = self.total - previous + bytes;
-    }
-
-    fn drop_before(&mut self, first: Seq) {
-        while self
-            .batches
-            .first_key_value()
-            .is_some_and(|(seq, _)| *seq < first)
-        {
-            if let Some((_, bytes)) = self.batches.pop_first() {
-                self.total -= bytes;
-            }
-        }
-    }
-
-    fn fit(&mut self, mut first: Seq, limit: usize) -> Seq {
-        self.drop_before(first);
-        while self.total > limit {
-            let Some((through, bytes)) = self.batches.pop_first() else {
-                break;
-            };
-            self.total -= bytes;
-            first = through + 1;
-        }
-        first
     }
 }
 
@@ -176,45 +136,24 @@ pub struct Coordinator {
     snapshot: bool,
     briefs: BTreeMap<String, Brief>,
     selected: Option<String>,
+    /// Bounded LRU of hot mirrors, sharing [`Self::pool_bytes`].
+    mirrors: BTreeMap<String, HotMirror>,
+    mirror_tick: u64,
+    pool_bytes: usize,
+    /// Fallback empty mirror when no session is selected.
+    empty_mirror: Mirror,
     profiles: Vec<String>,
     profiles_tag: Option<u64>,
     creating: Option<u64>,
     notice: Option<String>,
-    pending: Option<Pending>,
+    /// A prompt whose session departed while [`Self::recovered`] was already
+    /// occupied: stays pending/uncertain until the person clears `recovered`.
+    stranded: Option<(String, Pending)>,
     /// A prompt whose session left the list before anything settled it: its
     /// text is the person's, and whether it arrived is not this page's to say.
     recovered: Option<Recovered>,
-    /// The call whose question the person answered: not theirs to answer
-    /// again while the owner still asks it.
-    answered: Option<String>,
     /// A stop went out and nothing says the turn heard it.
     stopping: bool,
-    mirror: Mirror,
-    window_bytes: WindowBytes,
-    subscribing: bool,
-    /// The subscription of the session shown has begun.
-    head: bool,
-    /// Where the head of that subscription said the window begins: a control
-    /// drawn under another head is no control under this one.
-    head_next: Seq,
-    reading: Option<Reading>,
-    /// Pages read for one operation.
-    pages: u32,
-    /// The person asked for records before the window.
-    further: bool,
-    /// A bound was reached: nothing is read back unasked for this window.
-    capped: bool,
-    /// Records went to keep the window in its bound.
-    trimmed: bool,
-    /// The most recent exchange could not show the history it held.
-    projection_cut: bool,
-    /// The next earlier page at this boundary could not fit in the mirror.
-    oversize_at: Option<Seq>,
-    /// The latest `done` whose footer made it into the last exchange.
-    visible_end: Option<Seq>,
-    dwell: Dwell,
-    /// The end of a turn this page said was looked at.
-    seen: Option<Seq>,
     /// This page's own number for what it sends: only grows, so the session
     /// takes one twice as one.
     key: u64,
@@ -223,6 +162,7 @@ pub struct Coordinator {
     up: VecDeque<Up>,
     submitted: bool,
     refused: Option<Refused>,
+    withdrawn: Option<Withdrawn>,
 }
 
 impl Default for Coordinator {
@@ -238,34 +178,23 @@ impl Default for Coordinator {
             snapshot: false,
             briefs: BTreeMap::new(),
             selected: None,
+            mirrors: BTreeMap::new(),
+            mirror_tick: 0,
+            pool_bytes: HISTORY_MOST,
+            empty_mirror: Mirror::new(PAGE),
             profiles: Vec::new(),
             profiles_tag: None,
             creating: None,
             notice: None,
-            pending: None,
+            stranded: None,
             recovered: None,
-            answered: None,
             stopping: false,
-            mirror: Mirror::new(PAGE),
-            window_bytes: WindowBytes::default(),
-            subscribing: false,
-            head: false,
-            head_next: 0,
-            reading: None,
-            pages: 0,
-            further: false,
-            capped: false,
-            trimmed: false,
-            projection_cut: false,
-            oversize_at: None,
-            visible_end: None,
-            dwell: Dwell::default(),
-            seen: None,
             key: 0,
             tag: 0,
             up: VecDeque::new(),
             submitted: false,
             refused: None,
+            withdrawn: None,
         }
     }
 }
@@ -273,6 +202,14 @@ impl Default for Coordinator {
 impl Coordinator {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_pool_bytes(pool_bytes: usize) -> Self {
+        Self {
+            pool_bytes,
+            ..Self::default()
+        }
     }
 
     /// Takes one framed input and answers what follows it: the lines to
@@ -358,28 +295,92 @@ impl Coordinator {
         lines
     }
 
-    /// The records the window holds.
-    fn held(&self) -> usize {
-        let history = self.mirror.history();
+    fn current(&self) -> Option<&HotMirror> {
+        self.selected.as_deref().and_then(|id| self.mirrors.get(id))
+    }
 
-        (history.next() - history.first()) as usize
+    fn current_mut(&mut self) -> Option<&mut HotMirror> {
+        let id = self.selected.as_deref()?;
+        self.mirrors.get_mut(id)
+    }
+
+    fn current_mirror(&self) -> &Mirror {
+        self.current()
+            .map_or(&self.empty_mirror, |hot| hot.tracked.mirror())
+    }
+
+    /// The one unresolved prompt of this page, wherever it is held.
+    fn pending(&self) -> Option<(&str, &Pending)> {
+        if let Some((session, pending)) = self.stranded.as_ref() {
+            return Some((session.as_str(), pending));
+        }
+
+        self.mirrors.values().find_map(|hot| {
+            hot.tracked
+                .pending()
+                .map(|pending| (hot.tracked.session(), pending))
+        })
+    }
+
+    /// Total encoded bytes held across all hot mirrors.
+    fn total_window_bytes(&self) -> usize {
+        self.mirrors
+            .values()
+            .map(|hot| hot.tracked.window_bytes())
+            .sum()
+    }
+
+    /// Enforces the pooled `WindowBytes` budget across all hot mirrors:
+    /// evicts or trims the least-recently-used inactive mirrors first, then
+    /// trims the active mirror only if needed.
+    fn enforce_pool_budget(&mut self) {
+        while self.total_window_bytes() > self.pool_bytes {
+            let inactive = self
+                .mirrors
+                .iter()
+                .filter(|(id, hot)| {
+                    self.selected.as_deref() != Some(id.as_str()) && hot.tracked.window_bytes() > 0
+                })
+                .min_by_key(|(_, hot)| hot.last_used)
+                .map(|(id, hot)| (id.clone(), hot.tracked.pending().is_some()));
+
+            match inactive {
+                Some((id, false)) => {
+                    self.mirrors.remove(&id);
+                    self.send(Up::Leave { session: id });
+                }
+                Some((id, true)) => {
+                    if let Some(hot) = self.mirrors.get_mut(&id) {
+                        hot.tracked.trim_to_bytes(0);
+                    }
+                }
+                None => {
+                    let budget = self.pool_bytes;
+                    let shrunk = self
+                        .current_mut()
+                        .is_some_and(|hot| hot.tracked.trim_to_bytes(budget));
+                    if !shrunk {
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     /// The session shown has said where its records begin: it could take a
     /// draft now. Not a transport flag.
     fn ready(&self) -> bool {
-        self.connection == Connection::Online && self.head && self.selected.is_some()
+        self.connection == Connection::Online
+            && self.current().is_some_and(|hot| hot.tracked.has_head())
     }
 
     /// There are records before the window shown.
     fn older(&self) -> bool {
-        self.head && self.connection == Connection::Online && self.mirror.history().first() > 0
+        self.ready() && self.current_mirror().history().first() > 0
     }
 
     fn earlier_fits(&self) -> bool {
-        let first = self.mirror.history().first();
-
-        self.oversize_at != Some(first) && self.held() < RECORDS_MOST
+        self.current().is_some_and(|hot| hot.tracked.earlier_fits())
     }
 }
 
@@ -390,23 +391,4 @@ fn trimmed(mut bytes: &[u8]) -> &[u8] {
     }
 
     bytes
-}
-
-#[cfg(test)]
-mod bounds {
-    use super::WindowBytes;
-
-    #[test]
-    fn a_batch_counts_until_its_last_record_leaves_the_window() {
-        let mut bytes = WindowBytes::default();
-        bytes.add(4, 6);
-        bytes.add(5, 4);
-        assert_eq!(bytes.fit(3, 10), 3);
-        assert_eq!(bytes.total, 10);
-
-        assert_eq!(bytes.fit(3, 9), 5);
-        assert_eq!(bytes.total, 4);
-        assert_eq!(bytes.fit(6, 9), 6);
-        assert_eq!(bytes.total, 0);
-    }
 }

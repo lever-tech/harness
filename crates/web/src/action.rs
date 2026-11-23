@@ -79,12 +79,3 @@ impl Action {
         }
     }
 }
-
-/// Whether `client` is a name a page may have: sixteen lowercase hex
-/// digits, not all zero, which is a parent session's.
-pub fn valid_client(client: &str) -> bool {
-    let digit = |byte: u8| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte);
-    let nonzero = client.bytes().any(|byte| byte != b'0');
-
-    client.len() == 16 && client.bytes().all(digit) && nonzero
-}
