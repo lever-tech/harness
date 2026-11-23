@@ -90,6 +90,47 @@ struct Job<K> {
     thread: JoinHandle<()>,
 }
 
+/// Spawns one worker thread with a cancellation flag, completion marker, and
+/// guaranteed terminal reply on panic or spawn failure.
+fn spawn_job<K: Clone + Send + 'static>(
+    name: &'static str,
+    key: K,
+    back: Handle,
+    work: impl FnOnce(K, &Flag, &Handle) -> Input + Send + 'static,
+    failed: fn(K, Error) -> Input,
+) -> Option<Job<K>> {
+    let cancel = Arc::new(Flag::new(false));
+    let flag = cancel.clone();
+    let completed = Arc::new(AtomicBool::new(false));
+    let done = completed.clone();
+    let id = key.clone();
+    let reply = back.clone();
+    let spawned = std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            let input = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                work(id.clone(), &flag, &reply)
+            })) {
+                Ok(input) => input,
+                Err(_) => failed(id, Error::new("WorkerPanicked")),
+            };
+            done.store(true, Ordering::Release);
+            reply.send(input);
+        });
+    match spawned {
+        Ok(thread) => Some(Job {
+            key,
+            cancel,
+            completed,
+            thread,
+        }),
+        Err(error) => {
+            back.send(failed(key, Error::from(error)));
+            None
+        }
+    }
+}
+
 impl Host {
     /// Binds effects to immutable resolved configuration, a session
     /// directory, and the record the session's log begins with.

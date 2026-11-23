@@ -8,19 +8,11 @@ use lh_core::{
     value::{Kind, Ref, VALUE_LIMIT},
 };
 use lh_host::{
-    cancel::Flag,
     file::{self, Directory, Open},
     objects::Objects,
 };
 use lh_session::machine::{Input, Outside};
-use std::{
-    panic::{AssertUnwindSafe, catch_unwind},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    thread,
-};
+use std::sync::Arc;
 
 /// A freeze has no cancellable process: a stop waits for its one reply.
 pub(super) fn start(
@@ -30,34 +22,19 @@ pub(super) fn start(
     grant: Arc<Grant>,
     back: Handle,
 ) -> Option<Job<String>> {
-    let completed = Arc::new(AtomicBool::new(false));
-    let done = completed.clone();
-    let id = call.clone();
-    let reply = back.clone();
-    let spawned = thread::Builder::new().name("freeze".into()).spawn(move || {
-        let frozen = catch_unwind(AssertUnwindSafe(|| snapshot(&settings, sources, &grant)))
-            .unwrap_or_else(|_| Err(Error::new("WorkerPanicked")))
-            .map_err(|error| error.report(false));
-
-        done.store(true, Ordering::Release);
-        reply.send(Input::Frozen { call: id, frozen });
-    });
-
-    match spawned {
-        Ok(thread) => Some(Job {
-            key: call,
-            cancel: Arc::new(Flag::new(false)),
-            completed,
-            thread,
-        }),
-        Err(error) => {
-            back.send(Input::Frozen {
-                call,
-                frozen: Err(Error::from(error).report(false)),
-            });
-            None
-        }
-    }
+    super::spawn_job(
+        "freeze",
+        call,
+        back,
+        move |id, _, _| {
+            let frozen = snapshot(&settings, sources, &grant).map_err(|error| error.report(false));
+            Input::Frozen { call: id, frozen }
+        },
+        |call, error| Input::Frozen {
+            call,
+            frozen: Err(error.report(false)),
+        },
+    )
 }
 
 fn snapshot(settings: &Settings, sources: Vec<Outside>, grant: &Grant) -> Result<Vec<Ref>> {

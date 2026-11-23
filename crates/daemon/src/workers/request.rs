@@ -26,11 +26,7 @@ use lh_wire::{
 use std::{
     io::Read,
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    thread,
+    sync::Arc,
 };
 
 /// Starts a request worker; spawn failure is also one terminal reply.
@@ -40,19 +36,16 @@ pub(super) fn start(
     request: Request,
     back: Handle,
 ) -> Option<Job<u64>> {
-    let cancel = Arc::new(Flag::new(false));
-    let flag = cancel.clone();
-    let completed = Arc::new(AtomicBool::new(false));
-    let done = completed.clone();
-    let reply = back.clone();
-    let spawned = thread::Builder::new()
-        .name("provider".into())
-        .spawn(move || {
+    super::spawn_job(
+        "provider",
+        id,
+        back,
+        move |id, flag, reply| {
             let summary =
                 super::media::summary(request.messages.iter().map(|message| message.as_ref()));
             let mut exchange = empty(Error::new("WorkerPanicked"));
             let result = catch_unwind(AssertUnwindSafe(|| {
-                perform(&settings, id, request, &flag, &reply, &mut exchange)
+                perform(&settings, id, request, flag, reply, &mut exchange)
             }));
             match result {
                 Ok(Err(error)) => exchange.result = Err(error),
@@ -62,27 +55,16 @@ pub(super) fn start(
             exchange.result = exchange
                 .result
                 .map_err(|error| super::media::annotate(error, summary.as_deref()));
-            if cancel::check(&flag).is_err() {
+            if cancel::check(flag).is_err() {
                 exchange.result = Err(Error::new(Error::CANCELLED));
             }
-            done.store(true, Ordering::Release);
-            reply.send(Input::Replied {
+            Input::Replied {
                 request: id,
                 exchange: Box::new(exchange),
-            });
-        });
-    match spawned {
-        Ok(thread) => Some(Job {
-            key: id,
-            cancel,
-            completed,
-            thread,
-        }),
-        Err(error) => {
-            back.send(failed(id, Error::from(error)));
-            None
-        }
-    }
+            }
+        },
+        failed,
+    )
 }
 
 /// Gives even a failure before encoding truthful absent transport evidence.

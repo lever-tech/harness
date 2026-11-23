@@ -18,17 +18,7 @@ use lh_host::{
 };
 use lh_session::machine::{Input, McpCall};
 use serde_json::{Map, Value};
-use std::{
-    os::unix::process::ExitStatusExt,
-    panic::{AssertUnwindSafe, catch_unwind},
-    process::ExitStatus,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    thread,
-    time::Duration,
-};
+use std::{os::unix::process::ExitStatusExt, process::ExitStatus, sync::Arc, time::Duration};
 
 /// Starts one MCP effect and answers once, including panic or spawn failure.
 pub(super) fn start(
@@ -39,38 +29,22 @@ pub(super) fn start(
     grant: Arc<Grant>,
     back: Handle,
 ) -> Option<Job<String>> {
-    let cancel = Arc::new(Flag::new(false));
-    let flag = cancel.clone();
-    let completed = Arc::new(AtomicBool::new(false));
-    let done = completed.clone();
     let key = call.tool_call_id.clone();
-    let id = key.clone();
-    let reply = back.clone();
-    let spawned = thread::Builder::new().name("mcp".into()).spawn(move || {
-        let ran = catch_unwind(AssertUnwindSafe(|| {
-            perform(&settings, &call, number, &loads, &grant, &flag)
-        }))
-        .unwrap_or_else(|_| Err(Error::new("WorkerPanicked")))
-        .map(Box::new)
-        .map_err(|error| error.report(false));
-        done.store(true, Ordering::Release);
-        reply.send(Input::Ran { call: id, ran });
-    });
-    match spawned {
-        Ok(thread) => Some(Job {
-            key,
-            cancel,
-            completed,
-            thread,
-        }),
-        Err(error) => {
-            back.send(Input::Ran {
-                call: key,
-                ran: Err(Error::from(error).report(false)),
-            });
-            None
-        }
-    }
+    super::spawn_job(
+        "mcp",
+        key,
+        back,
+        move |id, flag, _| {
+            let ran = perform(&settings, &call, number, &loads, &grant, flag)
+                .map(Box::new)
+                .map_err(|error| error.report(false));
+            Input::Ran { call: id, ran }
+        },
+        |call, error| Input::Ran {
+            call,
+            ran: Err(error.report(false)),
+        },
+    )
 }
 
 /// One clear model-facing refusal, without starting an unoffered server or tool.
