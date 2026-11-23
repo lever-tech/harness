@@ -70,6 +70,10 @@ pub enum Action {
     Stop,
     /// Go on with a turn that did not end well.
     Continue,
+    /// Warm the provider's cache for this session's prefix.
+    Warm,
+    /// Take a queued prompt back before the turn runs it.
+    Withdraw,
     Compact,
     Rewind,
     Name,
@@ -248,6 +252,20 @@ pub static COMMANDS: &[Command] = &[
         Action::Continue,
         Argument::None,
         &[(H, "c")],
+    ),
+    named(
+        "warm",
+        "warm the provider's cache for this session",
+        Action::Warm,
+        Argument::None,
+        &[],
+    ),
+    named(
+        "withdraw",
+        "take a queued prompt back",
+        Action::Withdraw,
+        Argument::None,
+        &[],
     ),
     named(
         "compact",

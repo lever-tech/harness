@@ -222,12 +222,12 @@ fn a_menu_says_what_waits_without_taking_the_query_or_hiding_a_notice() {
 
     // What is typed is the query's: it narrows the list, and the question
     // is still said under it.
-    assert!(text(&mut app).contains("sessions"), "{}", text(&mut app));
+    assert!(text(&mut app).contains("compact"), "{}", text(&mut app));
 
     kind(&mut app, "zoom");
     let screen = text(&mut app);
     assert!(screen.contains("zoom"), "{screen}");
-    assert!(!screen.contains("sessions"), "{screen}");
+    assert!(!screen.contains("compact"), "{screen}");
     assert!(screen.contains("approval waits"), "{screen}");
 
     // What the person should read comes before it, and leaves on its own

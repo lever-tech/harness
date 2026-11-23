@@ -42,6 +42,8 @@ pub(super) struct View {
     /// A rewind asked for under this key, and the prompt that comes back
     /// to the draft once the session has gone back.
     pub(super) rewinding: Option<(u64, String)>,
+    /// The queued prompt this client asked to take back.
+    pub(super) withdrawing: Option<u64>,
     /// The rows the history had on the last screen: what a page of
     /// scrolling is.
     pub(super) rows: usize,
@@ -96,6 +98,7 @@ impl View {
             deferred: None,
             answered: None,
             rewinding: None,
+            withdrawing: None,
             rows: 0,
             subscribing: false,
             reading: None,
@@ -152,15 +155,27 @@ impl View {
             self.restore(draft);
         }
 
-        // Prompts that waited were given back: this client's are the
-        // person's to send again.
-        let told = match self.given_back(&event, client) {
-            Some(text) if self.composer.is_empty() => {
+        // Prompts that waited were given back: this client's, or the one
+        // this client asked to withdraw, are the person's to send again.
+        let asked = match &event {
+            Event::Record { record, .. } => match &**record {
+                Record::Withdrawn { inputs } => self.withdrawing.take_if(|id| inputs.contains(id)),
+                _ => None,
+            },
+            _ => None,
+        };
+        let told = match (self.given_back(&event, client, asked), asked.is_some()) {
+            (Some(text), true) if self.composer.is_empty() => {
+                self.restore(text);
+                Some("withdrawn: back in the draft".into())
+            }
+            (Some(_), true) => Some("withdrawn".into()),
+            (Some(text), false) if self.composer.is_empty() => {
                 self.restore(text);
                 Some("not sent, the turn did not end well: back in the draft".into())
             }
-            Some(_) => Some("not sent, the turn did not end well: recall has it".into()),
-            None => told,
+            (Some(_), false) => Some("not sent, the turn did not end well: recall has it".into()),
+            (None, _) => told,
         };
 
         let live = matches!(event, Event::Record { .. });
@@ -171,6 +186,9 @@ impl View {
         let live_reply = !self.mirror.stream.is_empty();
         let recorded = page::recorded(&self.mirror, &event);
         self.mirror.apply(event);
+
+        self.withdrawing
+            .take_if(|id| !self.mirror.glance.queue.iter().any(|input| input.id == *id));
 
         if live_reply && self.mirror.stream.is_empty() {
             self.finish_reply(&recorded);
@@ -206,8 +224,8 @@ impl View {
         told
     }
 
-    /// What `client` wrote of the queued prompts `event` gives back.
-    fn given_back(&self, event: &Event, client: &str) -> Option<String> {
+    /// What `client` wrote (or asked to withdraw) of the queued prompts `event` gives back.
+    fn given_back(&self, event: &Event, client: &str, asked: Option<u64>) -> Option<String> {
         let Event::Record { record, .. } = event else {
             return None;
         };
@@ -216,7 +234,9 @@ impl View {
         };
 
         let queue = self.mirror.glance.queue.iter();
-        let own = queue.filter(|input| input.client == client && inputs.contains(&input.id));
+        let own = queue.filter(|input| {
+            (input.client == client || asked == Some(input.id)) && inputs.contains(&input.id)
+        });
         let texts: Vec<&str> = own
             .map(|input| Message::written(&input.text, input.own))
             .collect();
@@ -268,6 +288,7 @@ impl View {
         self.subscribing = false;
         self.reading = None;
         self.answered = None;
+        self.withdrawing = None;
     }
 
     /// Whether the owner is asked about the session at all.
@@ -346,6 +367,7 @@ fn worded(error: &str) -> String {
         "SessionBusy" => "the session is at work",
         "NothingToContinue" => "nothing to go on with: the last answer was finished",
         "NothingToRewind" => "that is where the session is",
+        "NothingToWarm" => "nothing to warm: the conversation has not begun",
 
         _ => {
             let lines: Vec<&str> = error.lines().map(str::trim).collect();
