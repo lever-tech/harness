@@ -61,6 +61,55 @@ impl Output {
     }
 }
 
+type GreetingReply = Box<dyn FnOnce(bool) -> bool + Send>;
+
+#[derive(Default)]
+enum YieldState {
+    #[default]
+    Open,
+    Pending(Vec<GreetingReply>),
+    Leaving,
+}
+
+/// Resolves an in-flight `Post::Yield` once, closing all waiting connections if
+/// the registry exits before answering.
+struct Yielding {
+    house: Arc<House>,
+    finish: Option<GreetingReply>,
+}
+
+impl Yielding {
+    fn resolve(&mut self, leaves: bool) -> bool {
+        let Some(finish) = self.finish.take() else {
+            return false;
+        };
+        let waiters = {
+            let mut state = lh_core::lock(&self.house.yield_state);
+            let next = if leaves {
+                YieldState::Leaving
+            } else {
+                self.house.yielding.store(false, Ordering::Release);
+                YieldState::Open
+            };
+            match std::mem::replace(&mut *state, next) {
+                YieldState::Pending(waiters) => waiters,
+                _ => Vec::new(),
+            }
+        };
+        let greeted = finish(leaves);
+        for waiter in waiters {
+            waiter(leaves);
+        }
+        greeted
+    }
+}
+
+impl Drop for Yielding {
+    fn drop(&mut self) {
+        self.resolve(true);
+    }
+}
+
 /// What the connections to one owner have in common.
 #[derive(Default)]
 pub struct House {
@@ -69,6 +118,11 @@ pub struct House {
     build: String,
     /// The clients it has greeted and serves.
     clients: AtomicUsize,
+    /// Whether an upgrade `Yield` is in flight or has been decided.
+    yielding: AtomicBool,
+    /// Serializes greeting decisions and queues arrivals while a `Yield` is in
+    /// flight.
+    yield_state: Mutex<YieldState>,
     /// What they asked to be done.
     journal: Journal,
 }
@@ -78,6 +132,8 @@ impl House {
         Arc::new(Self {
             build,
             clients: AtomicUsize::new(0),
+            yielding: AtomicBool::new(false),
+            yield_state: Mutex::new(YieldState::Open),
             journal,
         })
     }
@@ -88,6 +144,7 @@ pub struct Connection {
     house: Arc<House>,
     output: Arc<Output>,
     attended: bool,
+    counted: bool,
     watching: Arc<AtomicBool>,
     subscriptions: BTreeMap<String, Arc<AtomicBool>>,
 }
@@ -105,6 +162,7 @@ impl Connection {
             }),
             house,
             attended: false,
+            counted: false,
             watching: Arc::new(AtomicBool::new(false)),
             subscriptions: BTreeMap::new(),
         }
@@ -164,16 +222,45 @@ impl Connection {
         };
 
         let wanted = build.is_empty() || build == self.house.build;
-        let alone = self.house.clients.load(Ordering::Acquire) == 0;
+        let mut state = lh_core::lock(&self.house.yield_state);
 
-        if serve {
-            self.house.clients.fetch_add(1, Ordering::AcqRel);
-        }
+        match &mut *state {
+            YieldState::Leaving => {
+                drop(state);
+                stay(true);
+            }
+            YieldState::Pending(waiters) => {
+                if serve {
+                    self.house.clients.fetch_add(1, Ordering::AcqRel);
+                    self.counted = true;
+                }
+                waiters.push(Box::new(stay));
+            }
+            YieldState::Open => {
+                let alone = self.house.clients.load(Ordering::Acquire) == 0;
 
-        if wanted || self.house.build.is_empty() || !alone {
-            stay(false);
-        } else {
-            self.post(Post::Yield(Sink::new(stay)));
+                if serve {
+                    self.house.clients.fetch_add(1, Ordering::AcqRel);
+                    self.counted = true;
+                }
+
+                if wanted || self.house.build.is_empty() || !alone {
+                    drop(state);
+                    stay(false);
+                } else {
+                    self.house.yielding.store(true, Ordering::Release);
+                    *state = YieldState::Pending(Vec::new());
+                    drop(state);
+
+                    let mut yielding = Yielding {
+                        house: self.house.clone(),
+                        finish: Some(Box::new(stay)),
+                    };
+                    self.post(Post::Yield(Sink::new(move |leaves| {
+                        yielding.resolve(leaves)
+                    })));
+                }
+            }
         }
     }
 
@@ -543,7 +630,7 @@ impl Drop for Connection {
     fn drop(&mut self) {
         self.output.close();
 
-        if self.output.client.get().is_some() {
+        if self.counted {
             self.house.clients.fetch_sub(1, Ordering::AcqRel);
         }
     }
