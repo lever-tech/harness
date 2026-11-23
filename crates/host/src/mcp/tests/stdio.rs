@@ -333,7 +333,7 @@ fn a_call_that_times_out_stops_the_server_and_a_cancelled_one_tells_it() {
             flag.store(true, Ordering::Relaxed);
         });
         let arguments = Map::new();
-        let call = (fake.servers).call("fake", &fake.launch(), ("slow", &arguments), bound);
+        let call = (fake.servers).call_raw("fake", &fake.launch(), ("slow", &arguments), bound);
         assert_eq!(call.err(), Some(Failure::Cancelled));
     });
     let cancelled = || {
@@ -510,13 +510,14 @@ fn an_answer_past_the_limit_is_kept_short_and_the_server_survives() {
     let empty = Map::new();
     let call = |tool: &str| {
         fake.servers
-            .call("fake", &launch, (tool, &empty), (fake.until(), &flag))
+            .call_raw("fake", &launch, (tool, &empty), (fake.until(), &flag))
     };
     let Err(Failure::Oversized(bytes)) = call("huge") else {
         panic!("17 MiB is past the limit")
     };
     assert_eq!(bytes.len(), lh_core::conversation::OUTPUT_LIMIT);
-    assert_eq!(call("echo").unwrap()["content"][0]["text"], "{}");
+    let echo: Value = serde_json::from_str(call("echo").unwrap().get()).unwrap();
+    assert_eq!(echo["content"][0]["text"], "{}");
     assert_eq!(fake.count("initialize"), 1, "it answered, and stayed");
 }
 

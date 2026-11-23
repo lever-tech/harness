@@ -3,7 +3,7 @@ use super::*;
 use crate::http::{Client, Request};
 use lh_core::error::{Error, Result};
 use serde_json::Value;
-use std::io::Read;
+use std::{io::Read, sync::Arc};
 
 pub(super) const LIMIT: usize = 32 * 1024;
 pub(super) struct Response {
@@ -21,19 +21,19 @@ impl Response {
     }
 }
 pub(super) struct Network {
-    client: Client,
+    client: Arc<Client>,
     pub clock: Clock,
     #[cfg(test)]
     pub script: Option<super::tests::Script>,
 }
 impl Network {
-    pub(super) fn new(clock: &Clock) -> Result<Self> {
-        Ok(Self {
-            client: Client::with_environment(None, false, &[], clock.clone())?,
+    pub(super) fn new(client: Arc<Client>, clock: &Clock) -> Self {
+        Self {
+            client,
             clock: clock.clone(),
             #[cfg(test)]
             script: None,
-        })
+        }
     }
     pub(super) fn request(
         &mut self,

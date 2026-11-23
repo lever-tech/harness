@@ -26,7 +26,7 @@ use lh_wire::{
 use std::{
     io::Read,
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::Arc,
+    sync::{Arc, PoisonError},
 };
 
 /// Starts a request worker; spawn failure is also one terminal reply.
@@ -150,12 +150,12 @@ fn perform(
         .map(|command| auth::api_key(config, command, flag, &settings.clock))
         .transpose()?;
     let backend = backend_host(&request.frame.endpoint);
-    let headers = inference::headers(
+    let headers = request_headers(
+        settings,
         request.frame.wire,
         backend.as_deref(),
         secret.as_deref(),
         key,
-        None,
     );
     let client = settings.client()?;
     let started = settings.clock.moment();
@@ -213,6 +213,13 @@ fn perform(
     evidence.output_ms = decoded.output_ms;
     evidence.answer_ms = decoded.answer_ms;
     evidence.request_id = decoded.request_id;
+    record_affinity(
+        settings,
+        backend.as_deref(),
+        decoded.status,
+        evidence.result.is_ok(),
+        decoded.affinity,
+    );
 
     // Only Claude is asked to keep a prompt, and charges for keeping it.
     let frame = &request.frame;
@@ -229,6 +236,43 @@ fn perform(
     evidence.cold_usd_estimate = priced
         .and_then(|(usage, rates)| cold_estimate(frame.wire, frame.cache_ttl, &usage, &rates));
     Ok(())
+}
+
+/// Builds provider headers including any transient in-memory ChatGPT turn affinity.
+fn request_headers(
+    settings: &Settings,
+    wire: Wire,
+    backend: Option<&str>,
+    secret: Option<&str>,
+    key: &str,
+) -> Vec<(String, String)> {
+    let affinity = settings
+        .affinity
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    inference::headers(wire, backend, secret, key, affinity.as_deref())
+}
+
+/// Keeps the latest ChatGPT turn-state affinity in memory only after a 200 OK
+/// exchange succeeds; never logs or persists it.
+fn record_affinity(
+    settings: &Settings,
+    backend: Option<&str>,
+    status: u16,
+    ok: bool,
+    affinity: Option<String>,
+) {
+    if backend == Some("chatgpt.com")
+        && status == 200
+        && ok
+        && let Some(affinity) = affinity
+    {
+        *settings
+            .affinity
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(affinity);
+    }
 }
 
 /// What the prompt alone would cost with none of it cached: about the price of
@@ -296,7 +340,7 @@ impl Reply for Response<'_, '_> {
             event_stream: self.response.event_stream,
             retry_after: self.response.retry_after,
             request_id: self.response.request_id.clone(),
-            affinity: None,
+            affinity: self.response.codex_turn_state.clone(),
         }
     }
     /// Reports transport bytes actually read, not decoded text length.
@@ -415,5 +459,147 @@ mod tests {
         );
 
         assert_eq!(estimate, Some(1_000.0 * 3.0 / 1_000_000.0));
+    }
+
+    #[test]
+    fn chatgpt_turn_affinity_is_captured_on_200_ok_replayed_scoped_and_reset_on_remake() {
+        use crate::actor::Workers;
+        use lh_host::{clock::Clock, config::Config};
+        use lh_session::fold::State;
+
+        let dir = lh_testkit::tempdir();
+        let config_path = dir.path().join("config.json");
+        lh_testkit::write(
+            &config_path,
+            lh_testkit::config(json!({
+                "endpoint": "https://chatgpt.com/backend-api/codex/responses",
+                "model": "gpt-5"
+            })),
+        );
+        let config = Config::load(&config_path, None).unwrap();
+        let clock = Clock::test(None);
+        let born: Record = serde_json::from_value(json!({
+            "type": "session",
+            "version": VERSION,
+            "shells": [{"name": "shell", "launcher": ["sh", "-c"]}],
+            "directory": dir.path().to_str().unwrap(),
+            "created_ms": 1
+        }))
+        .unwrap();
+        let mut host = super::super::Host::new(config, dir.path(), &born, clock.clone());
+        let has_turn = |headers: &[(String, String)]| {
+            headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("x-codex-turn-state"))
+                .map(|(_, v)| v.clone())
+        };
+
+        // Turn 1: no affinity yet.
+        let h1 = request_headers(
+            &host.settings,
+            Wire::OpenaiResponses,
+            Some("chatgpt.com"),
+            None,
+            "sess",
+        );
+        assert_eq!(has_turn(&h1), None);
+
+        // Non-200 or failed response must NOT record affinity.
+        record_affinity(
+            &host.settings,
+            Some("chatgpt.com"),
+            429,
+            false,
+            Some("stale-429".into()),
+        );
+        record_affinity(
+            &host.settings,
+            Some("chatgpt.com"),
+            200,
+            false,
+            Some("stale-err".into()),
+        );
+        assert_eq!(*host.settings.affinity.lock().unwrap(), None);
+
+        // Non-chatgpt.com endpoint must NOT record affinity.
+        record_affinity(
+            &host.settings,
+            Some("api.openai.com"),
+            200,
+            true,
+            Some("other-host".into()),
+        );
+        assert_eq!(*host.settings.affinity.lock().unwrap(), None);
+
+        // 200 OK on chatgpt.com records affinity and replays on the next chatgpt.com turn only.
+        record_affinity(
+            &host.settings,
+            Some("chatgpt.com"),
+            200,
+            true,
+            Some("turn-token-1".into()),
+        );
+        let h2 = request_headers(
+            &host.settings,
+            Wire::OpenaiResponses,
+            Some("chatgpt.com"),
+            None,
+            "sess",
+        );
+        assert_eq!(has_turn(&h2).as_deref(), Some("turn-token-1"));
+        let h_other = request_headers(
+            &host.settings,
+            Wire::OpenaiResponses,
+            Some("api.openai.com"),
+            None,
+            "sess",
+        );
+        assert_eq!(has_turn(&h_other), None);
+
+        // Non-200 later response does not clobber existing affinity.
+        record_affinity(
+            &host.settings,
+            Some("chatgpt.com"),
+            500,
+            false,
+            Some("turn-500".into()),
+        );
+        assert_eq!(
+            host.settings.affinity.lock().unwrap().as_deref(),
+            Some("turn-token-1")
+        );
+
+        // Exchange structurally carries no affinity field, so nothing persists it to session records.
+        let Exchange {
+            result: _,
+            usage: _,
+            content: _,
+            reasoning: _,
+            status: _,
+            retry_after_ms: _,
+            bytes: _,
+            output_ms: _,
+            answer_ms: _,
+            request_id: _,
+            cost_usd_estimate: _,
+            cold_usd_estimate: _,
+            sent: _,
+        } = empty(Error::new("Ok"));
+
+        // Profile remake + adopt resets transient affinity to None.
+        let shells = lh_host::config::shells(&host.settings.config, &[], &[], dir.path()).unwrap();
+        let (mut opening, machine) = crate::open::configured(
+            &host.settings.config,
+            (shells, dir.path().to_path_buf()),
+            "s1",
+            &clock,
+        );
+        opening.push(Record::Grant(Box::new(machine.grant)));
+        let serialized = serde_json::to_string(&opening).unwrap();
+        assert!(!serialized.contains("turn-token-1"));
+        let state = State::replay(&opening).unwrap();
+        let _ = host.remake("", &state).unwrap();
+        host.adopt(true);
+        assert_eq!(*host.settings.affinity.lock().unwrap(), None);
     }
 }

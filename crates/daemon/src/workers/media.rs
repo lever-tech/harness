@@ -181,7 +181,7 @@ mod tests {
             clock,
             directory: path.into(),
             key: String::new(),
-            client: std::sync::Mutex::new(None),
+            affinity: std::sync::Mutex::new(None),
         }
     }
 
