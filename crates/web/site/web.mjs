@@ -515,7 +515,7 @@ function draw() {
     ({ requested: 'Request', generating: 'Writing' }[phase] ?? phase ?? '');
 
   el.phase.hidden = !missingApproval && (!phase || phase === 'approval' || Boolean(s?.question));
-  el.phase.dataset.active = String(!el.phase.hidden && !missingApproval && !['queued', 'retrying'].includes(phase));
+  el.phase.dataset.active = String(!el.phase.hidden && !missingApproval && !['queued', 'retrying', 'offline'].includes(phase));
   if (el.phase.textContent !== word) el.phase.textContent = word;
   el.notice.textContent = s?.notice ?? '';
   el.transport.textContent = fatal !== '' ? fatal : (flash ?? '');

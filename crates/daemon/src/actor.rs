@@ -106,6 +106,9 @@ pub trait Workers {
     /// The session goes on as the last `remake` said, or as it was.
     fn adopt(&mut self, _taken: bool) {}
 
+    /// Drops idle keep-alive connections after a network route or interface change.
+    fn clear_http_pool(&mut self) {}
+
     /// Ends `prompt` with the text of each file of `load`, which a person
     /// sends along: `MOUNT/PATH` of any mount of the session's profile.
     /// Nothing is added unless all of it is. Workers that know no mounts
@@ -480,10 +483,11 @@ fn at(status: Status) -> At {
 struct Shown {
     status: Option<(u64, lh_core::status::Phase, u32, Option<String>)>,
     retry: Option<u32>,
+    deadline: Option<Moment>,
 }
 
 impl Shown {
-    fn of(status: &Option<Status>) -> Self {
+    fn of(status: &Option<Status>, deadline: Option<Moment>) -> Self {
         Self {
             status: status
                 .as_ref()
@@ -492,6 +496,7 @@ impl Shown {
                 .as_ref()
                 .and_then(|s| s.retry.as_ref())
                 .map(|r| r.attempt),
+            deadline,
         }
     }
 }
@@ -626,7 +631,7 @@ impl<W: Workers> Actor<W> {
             subscribers: Vec::new(),
             stream: Stream::default(),
             written: Vec::new(),
-            shown: Shown::of(&None),
+            shown: Shown::of(&None, None),
             standing,
             warming: None,
             watcher: None,
@@ -686,6 +691,9 @@ impl<W: Workers> Actor<W> {
 
         match mail {
             Mail::Input(input) => {
+                if matches!(input, Input::Network { .. }) {
+                    self.workers.clear_http_pool();
+                }
                 // What nobody keyed has nobody to hear of it.
                 let _ = self.take(input, &[], now);
             }
@@ -1130,7 +1138,7 @@ impl<W: Workers> Actor<W> {
     /// it says the turn is.
     fn show_status(&mut self, now: Now) -> Option<At> {
         let status = self.machine.status(now.at);
-        let shown = Shown::of(&status);
+        let shown = Shown::of(&status, self.machine.deadline());
 
         if shown != self.shown {
             self.shown = shown;

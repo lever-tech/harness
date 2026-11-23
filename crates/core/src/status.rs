@@ -14,6 +14,7 @@ pub enum Phase {
     Agents,
     Approval,
     Retrying,
+    Offline,
     Compacting,
     Stopping,
 }
@@ -28,6 +29,7 @@ impl Phase {
             Self::Agents => "agents",
             Self::Approval => "approval",
             Self::Retrying => "retrying",
+            Self::Offline => "offline",
             Self::Compacting => "compacting",
             Self::Stopping => "stopping",
         }

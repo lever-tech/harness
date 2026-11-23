@@ -52,6 +52,7 @@ fn compact_phases_stay_on_the_border() {
         (Phase::Agents, Some("⠋ agents")),
         (Phase::Approval, None),
         (Phase::Retrying, Some("retry 2 in 2s")),
+        (Phase::Offline, Some("offline")),
         (Phase::Compacting, Some("⠋ compacting")),
         (Phase::Stopping, Some("⠋ stopping")),
     ];
@@ -69,6 +70,13 @@ fn compact_phases_stay_on_the_border() {
         let live = Live::new(&mirror, 1000);
 
         assert_eq!(live.phase(2000).as_deref(), expected, "{phase:?}");
+        if phase == Phase::Offline {
+            assert_eq!(
+                live.due(2000),
+                None,
+                "offline phase does not animate or count down"
+            );
+        }
         assert!(lines(&live, 12).is_empty(), "{phase:?}");
     }
 }
