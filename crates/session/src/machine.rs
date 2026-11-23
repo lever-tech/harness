@@ -476,6 +476,23 @@ impl Machine {
         matches!(self.stage, Stage::Idle)
     }
 
+    /// Whether `input` will start new work from an idle session, rather than
+    /// being refused immediately (`NothingToWarm`, `NothingToCompact`, or
+    /// `NothingToContinue`).
+    pub fn will_start(&self, input: &Input) -> bool {
+        if !self.is_idle() {
+            return false;
+        }
+
+        match input {
+            Input::Prompt { .. } => true,
+            Input::Continue { .. } => self.resumable().is_some(),
+            Input::Compact { .. } => self.state.frame().is_some() && self.has_new_work(),
+            Input::Warm { .. } => self.warmable(),
+            _ => false,
+        }
+    }
+
     /// The running turn's phase and times, as every view shows them.
     pub fn status(&self, now: Moment) -> Option<Status> {
         self.ledger.as_ref().map(|ledger| ledger.snapshot(now))

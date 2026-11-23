@@ -51,8 +51,12 @@ pub struct Host {
     settings: Arc<Settings>,
     /// Metadata of the configuration and prompt files last checked or loaded.
     files: LoadedFiles,
-    /// What a change of profile read, until the session has taken it.
-    remade: Option<Arc<Settings>>,
+    /// Launch-time `--model` override, preserved across config refreshes and
+    /// cleared on an explicit `/profile` switch.
+    model_override: Option<String>,
+    /// What a change of profile read, until the session has taken it, and
+    /// whether adopting it came from an explicit `/profile` switch.
+    remade: Option<(Arc<Settings>, bool)>,
     request: Option<Job<u64>>,
     effect: Option<Job<String>>,
     agent: Option<Job<String>>,
@@ -70,7 +74,7 @@ struct Settings {
     /// What the session's requests are named by to a provider's cache.
     key: String,
     clock: Clock,
-    servers: Servers,
+    servers: Arc<Servers>,
     /// Private, transient ChatGPT routing state. Never logged or persisted.
     affinity: Mutex<Option<String>>,
 }
@@ -134,7 +138,7 @@ impl Host {
     /// directory, and the record the session's log begins with.
     pub fn new(config: Config, directory: &Path, born: &Record, clock: Clock) -> Self {
         let files = config.loaded_files().clone();
-        let servers = Servers::configured(clock.clone(), &config);
+        let servers = Arc::new(Servers::configured(clock.clone(), &config));
         Self {
             settings: Arc::new(Settings {
                 config,
@@ -145,6 +149,7 @@ impl Host {
                 affinity: Mutex::new(None),
             }),
             files,
+            model_override: None,
             remade: None,
             request: None,
             effect: None,
@@ -194,17 +199,35 @@ impl Host {
         })
     }
 
-    fn stage(&mut self, config: Config) {
+    /// Preserves a launch-time `--model` override across config refreshes.
+    pub fn with_model(mut self, model: Option<String>) -> Self {
+        self.model_override = model;
+        self
+    }
+
+    fn stage(&mut self, config: Config, from_switch: bool) {
         let old = &self.settings;
-        let servers = Servers::configured(old.clock.clone(), &config);
-        self.remade = Some(Arc::new(Settings {
-            config,
-            directory: old.directory.clone(),
-            key: old.key.clone(),
-            clock: old.clock.clone(),
-            servers,
-            affinity: Mutex::new(None),
-        }));
+        // Reuse live MCP servers and HTTP client whenever server definitions
+        // and transport settings are unchanged.
+        let same_servers = old.config.profile.mcp_servers == config.profile.mcp_servers
+            && old.config.profile.ca_file == config.profile.ca_file
+            && old.config.profile.proxy_env == config.profile.proxy_env;
+        let servers = if same_servers {
+            old.servers.clone()
+        } else {
+            Arc::new(Servers::configured(old.clock.clone(), &config))
+        };
+        self.remade = Some((
+            Arc::new(Settings {
+                config,
+                directory: old.directory.clone(),
+                key: old.key.clone(),
+                clock: old.clock.clone(),
+                servers,
+                affinity: Mutex::new(None),
+            }),
+            from_switch,
+        ));
     }
     /// Gives asynchronous child calls the registry that owns this session.
     pub fn with_registry(mut self, parent: String, inbox: Sender<Post>) -> Self {
@@ -364,7 +387,7 @@ impl Workers for Host {
         config.auto = self.settings.config.auto;
 
         let remade = self.resolve(&config, state)?;
-        self.stage(config);
+        self.stage(config, true);
 
         Ok(remade)
     }
@@ -373,6 +396,10 @@ impl Workers for Host {
     /// this root session's effective configuration changed, stages the updated
     /// profile for adoption. Editing unrelated profiles, theme, or keys is a
     /// no-op that keeps live MCP servers and avoids duplicate frames.
+    ///
+    /// As with `remake` and session resume, shells the session already has
+    /// keep their resolved launch target/cwd (`lh_host::config::shells`), while
+    /// added or removed shells take effect immediately.
     fn refresh(&mut self, state: &State) -> Result<Option<Remade>> {
         if self.is_child() || !self.files.changed() {
             return Ok(None);
@@ -386,11 +413,14 @@ impl Workers for Host {
 
         let mut config = Config::load(&old.config.path, profile)?;
         config.auto = old.config.auto;
+        if let Some(model) = &self.model_override {
+            config.profile.id = model.clone();
+        }
 
-        // Preserve an in-session `/effort` override if the user moved off the
-        // profile's previous effort and the updated profile still offers it.
+        // Preserve `--effort` and `/effort` overrides across repeated edits as
+        // long as the updated profile still offers that effort.
         if let Some(effort) = state.settings().and_then(|settings| settings.effort)
-            && old.config.effort() != Some(effort)
+            && (old.config.effort.is_some() || old.config.profile.effort != Some(effort))
         {
             let _ = config.set_effort(effort);
         }
@@ -409,7 +439,7 @@ impl Workers for Host {
             return Ok(None);
         }
 
-        self.stage(config);
+        self.stage(config, false);
         Ok(Some(remade))
     }
 
@@ -424,7 +454,11 @@ impl Workers for Host {
         previous_cwd: Option<&Path>,
         state: &State,
     ) -> Result<Shell> {
-        let settings = self.remade.as_ref().unwrap_or(&self.settings);
+        let settings = self
+            .remade
+            .as_ref()
+            .map(|(s, _)| s)
+            .unwrap_or(&self.settings);
         let launch_dir = state.directory().ok_or(Error::new("InvalidSession"))?;
         let target = match words.is_empty() {
             true => None,
@@ -447,9 +481,12 @@ impl Workers for Host {
 
     /// Calls and requests that begin from now on are the new profile's.
     fn adopt(&mut self, taken: bool) {
-        if let Some(settings) = self.remade.take()
+        if let Some((settings, from_switch)) = self.remade.take()
             && taken
         {
+            if from_switch {
+                self.model_override = None;
+            }
             self.files = settings.config.loaded_files().clone();
             self.settings = settings;
         }

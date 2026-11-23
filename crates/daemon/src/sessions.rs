@@ -211,7 +211,8 @@ impl RegistryHost for Host {
             None => &*session,
         };
         let workers = workers::Host::new(config, start.dir.path(), born, self.clock.clone())
-            .with_registry(start.id.into(), start.registry);
+            .with_registry(start.id.into(), start.registry)
+            .with_model(options.and_then(|options| options.model.clone()));
         let now = Now {
             at: self.clock.moment(),
             wall: self.clock.wall(),

@@ -5,7 +5,7 @@
 use crate::{
     error::PathLabel,
     executor::Variables,
-    file::{self, absolute, read},
+    file::{self, absolute},
 };
 use lh_config::{
     layer::ShellSpec,
@@ -37,7 +37,13 @@ pub struct Looks {
     pub keys: BTreeMap<String, String>,
 }
 
-/// File metadata of one loaded configuration file, used to detect edits on disk.
+/// Maximum number of files and directories tracked for configuration freshness.
+/// When a configuration references more than this, `LoadedFiles::changed`
+/// conservatively reports changed so edits are never silently missed.
+pub const LOADED_FILES_LIMIT: usize = 512;
+
+/// File metadata of one loaded configuration file or mount directory, used to
+/// detect edits on disk.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct FileStamp {
     dev: u64,
@@ -48,40 +54,56 @@ struct FileStamp {
 }
 
 impl FileStamp {
-    fn of(path: &Path) -> std::io::Result<Self> {
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
         use std::os::unix::fs::MetadataExt;
 
-        let meta = std::fs::metadata(path)?;
-        Ok(Self {
+        Self {
             dev: meta.dev(),
             ino: meta.ino(),
             size: meta.size(),
             mtime: meta.mtime(),
             mtime_nsec: meta.mtime_nsec(),
-        })
-    }
-}
-
-/// The files read when a configuration was loaded, with their metadata at load
-/// time, so a live session can tell whether any of them changed on disk.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct LoadedFiles {
-    entries: BTreeMap<PathBuf, FileStamp>,
-}
-
-impl LoadedFiles {
-    fn record(&mut self, path: &Path) {
-        if let Ok(stamp) = FileStamp::of(path) {
-            self.entries.insert(path.to_owned(), stamp);
         }
     }
 
-    /// True when any recorded file is missing, unreadable, or has different
+    fn of(path: &Path) -> std::io::Result<Self> {
+        std::fs::metadata(path).map(|meta| Self::from_metadata(&meta))
+    }
+}
+
+/// The files and mount directories read when a configuration was loaded, with
+/// their metadata at load time, so a live session can tell whether any of them
+/// changed on disk.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LoadedFiles {
+    entries: BTreeMap<PathBuf, FileStamp>,
+    overflow: bool,
+}
+
+impl LoadedFiles {
+    fn insert(&mut self, path: PathBuf, stamp: FileStamp) {
+        if self.entries.contains_key(&path) || self.entries.len() < LOADED_FILES_LIMIT {
+            self.entries.insert(path, stamp);
+        } else {
+            self.overflow = true;
+        }
+    }
+
+    fn record_dir(&mut self, path: &Path) -> std::io::Result<()> {
+        let stamp = FileStamp::of(path)?;
+        self.insert(path.to_owned(), stamp);
+        Ok(())
+    }
+
+    /// True when tracking overflowed `LOADED_FILES_LIMIT`, or when any
+    /// recorded file or directory is missing, unreadable, or has different
     /// metadata on disk than when it was loaded.
     pub fn changed(&self) -> bool {
-        self.entries
-            .iter()
-            .any(|(path, stamp)| FileStamp::of(path).ok().as_ref() != Some(stamp))
+        self.overflow
+            || self
+                .entries
+                .iter()
+                .any(|(path, stamp)| FileStamp::of(path).ok().as_ref() != Some(stamp))
     }
 }
 
@@ -119,12 +141,6 @@ impl Config {
     /// The configuration and prompt files read to build this configuration.
     pub fn loaded_files(&self) -> &LoadedFiles {
         &self.files
-    }
-
-    /// True when any configuration or prompt file read to build this
-    /// configuration has changed on disk since it was loaded.
-    pub fn changed_on_disk(&self) -> bool {
-        self.files.changed()
     }
 
     /// Resolve settings and prompts, retaining the host environment.
@@ -559,13 +575,16 @@ fn read_prompts_tracked(file: &Profile, files: &mut LoadedFiles) -> Result<Promp
         shells,
         mcp: read_tool(&tools.mcp, MCP, files)?,
         agent: read_tool(&tools.agent, AGENT, files)?,
-        mounts: mounted(&file.mounts)?,
+        mounts: mounted(&file.mounts, files)?,
     };
     prompts.check()?;
     Ok(prompts)
 }
 /// The model-readable mounts and the entries that describe themselves.
-fn mounted(mounts: &BTreeMap<String, lh_config::layer::Mount>) -> Result<String> {
+fn mounted(
+    mounts: &BTreeMap<String, lh_config::layer::Mount>,
+    files: &mut LoadedFiles,
+) -> Result<String> {
     let mut skills = Vec::new();
     let mut names = Vec::new();
     // Bound retained discovery data before rendering, across mounts too.
@@ -586,7 +605,10 @@ fn mounted(mounts: &BTreeMap<String, lh_config::layer::Mount>) -> Result<String>
         size(bytes)?;
         names.push(name.as_str());
         let root = &mount.dir;
-        let scan = || -> Result<Vec<PathBuf>> {
+        files
+            .record_dir(root)
+            .map_err(|error| Error::from(error).field("mounts").path(root))?;
+        let scan = |files: &mut LoadedFiles| -> Result<Vec<PathBuf>> {
             let mut found = Vec::new();
             for (n, entry) in std::fs::read_dir(root)?.enumerate() {
                 if n == crate::mounts::ENTRY_LIMIT {
@@ -595,7 +617,11 @@ fn mounted(mounts: &BTreeMap<String, lh_config::layer::Mount>) -> Result<String>
                     return Err(Error::new("MountLimit").with(lh_core::error::Fact::Reason(reason)));
                 }
                 let entry = entry?;
-                if let Some(path) = crate::mounts::entry(&entry.path())
+                let entry_path = entry.path();
+                if entry_path.is_dir() {
+                    files.record_dir(&entry_path)?;
+                }
+                if let Some(path) = crate::mounts::entry(&entry_path)
                     && (path.file_name().is_some_and(|n| n == "SKILL.md")
                         || path.extension().is_some_and(|ext| ext == "md"))
                 {
@@ -605,13 +631,15 @@ fn mounted(mounts: &BTreeMap<String, lh_config::layer::Mount>) -> Result<String>
             found.sort();
             Ok(found)
         };
-        for path in scan().map_err(|error| error.field("mounts").path(root))? {
-            let read = || -> Result<Option<(String, String)>> {
+        for path in scan(files).map_err(|error| error.field("mounts").path(root))? {
+            let mut read = || -> Result<Option<(String, String)>> {
                 let relative = path.strip_prefix(root).expect("mount entry");
                 let named = format!("{name}/{}", relative.display());
+                let file = file::within(root, relative)?;
+                let stamp = FileStamp::from_metadata(&file.metadata()?);
+                files.insert(path.clone(), stamp);
                 let mut head = Vec::new();
-                (file::within(root, relative)?)
-                    .take(prompts::SKILL_HEAD as u64)
+                file.take(prompts::SKILL_HEAD as u64)
                     .read_to_end(&mut head)?;
                 let description = prompts::description(&head)?;
                 if description.is_none() && relative.components().count() > 1 {
@@ -631,8 +659,21 @@ fn mounted(mounts: &BTreeMap<String, lh_config::layer::Mount>) -> Result<String>
     }
     prompts::mounted(&names, &skills).map_err(|error| error.field("mounts"))
 }
-/// The files at `paths`, joined byte for byte, recording each file's metadata
-/// before reading it.
+/// Reads a regular UTF-8 file of at most `limit` bytes, returning both its
+/// text and the metadata of the exact opened file descriptor.
+fn read_stamped(path: &Path, limit: usize) -> Result<(String, FileStamp)> {
+    let file = file::regular(path)?;
+    let meta = file
+        .metadata()
+        .map_err(|error| Error::from(error).path(path))?;
+    let stamp = FileStamp::from_metadata(&meta);
+    let bytes = file::read_all(file, limit).map_err(|error| error.path(path))?;
+    let text = String::from_utf8(bytes).map_err(|_| Error::new("InvalidUtf8").path(path))?;
+    Ok((text, stamp))
+}
+
+/// The files at `paths`, joined byte for byte, recording each opened file's
+/// metadata without a separate stat.
 fn prompt_tracked(
     paths: &[PathBuf],
     field: &'static str,
@@ -640,8 +681,9 @@ fn prompt_tracked(
 ) -> Result<String> {
     let mut text = String::new();
     for path in paths {
-        files.record(path);
-        text += &read(path, PROMPT_LIMIT).map_err(|error| error.field(field))?;
+        let (part, stamp) = read_stamped(path, PROMPT_LIMIT).map_err(|error| error.field(field))?;
+        files.insert(path.clone(), stamp);
+        text += &part;
         if text.len() > PROMPT_LIMIT {
             return Err(Error::new("InvalidPrompt").field(field).path(path));
         }
@@ -706,9 +748,9 @@ fn tree(path: &Path) -> Result<Tree> {
     tree_with_files(path).map(|(tree, _)| tree)
 }
 
-/// As [`tree`], also recording the metadata of every file read in the tree
-/// (including the entry path before canonicalization so symlink retargets are
-/// detected).
+/// As [`tree`], also recording the metadata of every opened file in the tree
+/// (under both its canonical path and its pre-canonical entry path so symlink
+/// retargets are detected without a stat/open race).
 fn tree_with_files(path: &Path) -> Result<(Tree, LoadedFiles)> {
     let mut files = LoadedFiles::default();
     let tree = Tree::load(path, &mut |path| {
@@ -719,11 +761,14 @@ fn tree_with_files(path: &Path) -> Result<(Tree, LoadedFiles)> {
         };
         let canonical =
             std::fs::canonicalize(&entry).map_err(|error| Error::from(error).path(&entry))?;
-        files.record(&entry);
-        files.record(&canonical);
+        let (text, stamp) = read_stamped(&canonical, LIMIT)?;
+        files.insert(canonical.clone(), stamp.clone());
+        if entry != canonical {
+            files.insert(entry, stamp);
+        }
         Ok(Source {
             label: crate::error::home(&canonical),
-            text: read(&canonical, LIMIT)?,
+            text,
             path: canonical,
         })
     })?;
