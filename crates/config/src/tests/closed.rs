@@ -277,7 +277,7 @@ fn inline_and_named_records_resolve_to_the_same_settings() {
     );
     assert_eq!(a.profile.shells, b.profile.shells);
     assert_eq!(a.profile.max_running_agents.0, 32);
-    assert_eq!(a.profile.retry_budget_s, 300);
+    assert_eq!(a.profile.retry_budget_s.0, 300);
     assert!(!a.profile.hidden);
 }
 
