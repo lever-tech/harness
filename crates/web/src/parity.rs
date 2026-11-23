@@ -239,6 +239,12 @@ pub(crate) fn parity(action: Action) -> Parity {
 mod tests {
     use super::*;
     use crate::coordinator::Coordinator;
+    use lh_core::usage::UsageTotal;
+    use lh_session::{
+        protocol::{Down, Event, Glance, VERSION},
+        record::Accepted,
+        roster::Brief,
+    };
     use lh_view::command::COMMANDS;
     use serde_json::Value;
 
@@ -255,6 +261,75 @@ mod tests {
         seen
     }
 
+    fn online_coordinator() -> Coordinator {
+        let mut coord = Coordinator::new();
+        let feed = |c: &mut Coordinator, down: &Down| {
+            let mut framed = b"+".to_vec();
+            framed.extend_from_slice(&serde_json::to_vec(down).expect("down encodes"));
+            c.take(&framed).expect("down taken");
+        };
+
+        coord.apply(WebAction::Connect {
+            client: "0123456789abcdef".into(),
+            utc_offset_seconds: 0,
+            wall_ms: None,
+        });
+        feed(&mut coord, &Down::Hello { version: VERSION });
+        feed(
+            &mut coord,
+            &Down::Briefs {
+                briefs: vec![Brief {
+                    id: "s".into(),
+                    name: None,
+                    saved: true,
+                    profile: "dev".into(),
+                    model: String::new(),
+                    phase: None,
+                    ended: None,
+                    seen: None,
+                    turns: 0,
+                    active_ms: 0,
+                    usage: UsageTotal::default(),
+                    context_used: None,
+                    context_tokens: None,
+                    call: None,
+                    fault: None,
+                }],
+            },
+        );
+        coord.apply(WebAction::Select {
+            session: Some("s".into()),
+        });
+        let mut glance = Glance {
+            profile: "dev".into(),
+            ..Glance::default()
+        };
+        glance.queue.push(Accepted {
+            id: 1,
+            client: "0123456789abcdef".into(),
+            key: 1,
+            text: "queued".into(),
+            own: None,
+            files: Vec::new(),
+            at_ms: 0,
+            origin: Default::default(),
+        });
+        feed(
+            &mut coord,
+            &Down::Event {
+                session: "s".into(),
+                event: Event::Head {
+                    next: 0,
+                    glance: Box::new(glance),
+                    status: None,
+                    runtime: Default::default(),
+                    catchup: Vec::new(),
+                },
+            },
+        );
+        coord
+    }
+
     #[test]
     fn every_command_is_covered_and_actions_round_trip_through_coordinator() {
         let actions = actions();
@@ -262,6 +337,7 @@ mod tests {
 
         let mut action_count = 0usize;
         let mut native_count = 0usize;
+        let mut emitted_up = 0usize;
 
         for command in actions {
             match parity(command) {
@@ -276,8 +352,8 @@ mod tests {
                     action_count += 1;
                     let web_action = make();
 
-                    // 1. Direct Coordinator::apply round-trip without panicking.
-                    let mut coord = Coordinator::new();
+                    // 1. Direct Coordinator::apply on an online, head-loaded coordinator.
+                    let mut coord = online_coordinator();
                     let raw = coord.apply(web_action.clone());
                     let parsed: Value = serde_json::from_slice(&raw)
                         .expect("Coordinator::apply must return valid JSON");
@@ -285,6 +361,12 @@ mod tests {
                         parsed.get("state").is_some(),
                         "{command:?} answer missing state"
                     );
+                    if parsed["up"]
+                        .as_array()
+                        .is_some_and(|lines| !lines.is_empty())
+                    {
+                        emitted_up += 1;
+                    }
 
                     // 2. Wire `!{...}` Coordinator::take round-trip (must not reject).
                     let mut framed = b"!".to_vec();
@@ -305,6 +387,10 @@ mod tests {
         assert!(
             action_count >= 25,
             "expected substantial coordinator action coverage"
+        );
+        assert!(
+            emitted_up >= 15,
+            "online parity run must exercise Up emission (got {emitted_up})"
         );
         assert!(native_count > 0);
         assert_eq!(action_count + native_count, 70);

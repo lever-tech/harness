@@ -25,7 +25,7 @@ use lh_session::{
     roster::Brief,
 };
 use lh_view::page::Zoom;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 mod actions;
 mod connection;
@@ -95,6 +95,8 @@ struct HotMirror {
     visible_end: Option<Seq>,
     /// The rendered block id of `visible_end`, reused when blocks are not dirty.
     visible_end_id: Option<String>,
+    /// Queued input ids this page asked to withdraw, so their text returns to the draft.
+    withdrawing: BTreeSet<u64>,
 }
 
 impl HotMirror {
@@ -113,6 +115,7 @@ impl HotMirror {
             projection_cut: false,
             visible_end: None,
             visible_end_id: None,
+            withdrawing: BTreeSet::new(),
         }
     }
 }
@@ -161,6 +164,8 @@ pub struct Coordinator {
     loadable: Vec<Loadable>,
     loadable_profile: Option<String>,
     loadable_tag: Option<u64>,
+    /// Whether `loadable_profile` was requested explicitly via `Action::Loadable`.
+    loadable_explicit: bool,
     /// Prompts returned by `Down::Recall`.
     recall: Vec<String>,
     recall_tag: Option<u64>,
@@ -221,6 +226,7 @@ impl Default for Coordinator {
             loadable: Vec::new(),
             loadable_profile: None,
             loadable_tag: None,
+            loadable_explicit: false,
             recall: Vec::new(),
             recall_tag: None,
             warming_tag: None,

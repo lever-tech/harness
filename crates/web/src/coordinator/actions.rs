@@ -38,6 +38,7 @@ impl Coordinator {
             old.tracked.forget_dwell();
         }
         self.stopping = false;
+        self.loadable_explicit = false;
         self.selected = session;
         self.roster_dirty = true;
         self.blocks_dirty = true;
@@ -141,13 +142,18 @@ impl Coordinator {
             return;
         }
 
-        let load = Loadable::mentioned(&text, &self.loadable);
-        self.tag = self.tag.saturating_add(1);
-        self.key = self.key.saturating_add(1);
-        let (tag, key, generation) = (self.tag, self.key, self.generation);
         let Some(hot) = self.mirrors.get_mut(session) else {
             return;
         };
+        let session_profile = &hot.tracked.mirror().glance.profile;
+        let load = if self.loadable_profile.as_deref() == Some(session_profile.as_str()) {
+            Loadable::mentioned(&text, &self.loadable)
+        } else {
+            Vec::new()
+        };
+        self.tag = self.tag.saturating_add(1);
+        self.key = self.key.saturating_add(1);
+        let (tag, key, generation) = (self.tag, self.key, self.generation);
         let up = hot.tracked.send_prompt(tag, key, text, load, generation);
         self.send(up);
         self.submitted = true;
@@ -510,6 +516,9 @@ impl Coordinator {
             parsed
         };
 
+        if let Some(hot) = self.mirrors.get_mut(session) {
+            hot.withdrawing.extend(ids.iter().copied());
+        }
         self.send(Up::Withdraw {
             session: session.to_owned(),
             inputs: ids,
@@ -523,8 +532,14 @@ impl Coordinator {
             self.notice = Some("not read: there is no connection".into());
             return;
         }
+        let explicit = profile.is_some();
         let profile = profile.unwrap_or_else(|| self.current_mirror().glance.profile.clone());
+        if self.loadable_profile.as_deref() != Some(profile.as_str()) {
+            self.loadable.clear();
+            self.loadable_dirty = true;
+        }
         self.loadable_profile = Some(profile.clone());
+        self.loadable_explicit = explicit;
         self.tag = self.tag.saturating_add(1);
         self.loadable_tag = Some(self.tag);
         self.send(Up::Loadable {

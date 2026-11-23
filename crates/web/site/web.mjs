@@ -317,7 +317,16 @@ function apply(answer, sent = null) {
   state = next;
 
   if (typeof answer.notify === 'string' && answer.notify !== '') maybeNotify(answer.notify);
-  if (el.palette.open && (paletteMode === 'load' || paletteMode === 'recall')) renderPalette();
+  if (el.palette.open) {
+    if (palettePending?.kind === 'profile' && Array.isArray(state.profiles) && state.profiles.length > 0) {
+      palettePending.choices = state.profiles;
+      palettePending.text = false;
+      renderPalette();
+    } else if (paletteMode === 'load' || paletteMode === 'recall') {
+      renderPalette();
+    }
+  }
+  scheduleWarmthTick();
 
   if (answer.submitted === true && sent !== null) settleSubmitted(sent);
   if (answer.refused) settleRefused(sent, answer.refused);
@@ -2160,6 +2169,21 @@ const EFFORT_CHOICES = ['default', 'none', 'minimal', 'low', 'medium', 'high', '
 let paletteMode = 'commands';
 let palettePending = null;
 let paletteSelected = 0;
+let paletteReturnFocus = null;
+let warmthTimer = 0;
+
+function scheduleWarmthTick() {
+  if (warmthTimer !== 0) {
+    clearTimeout(warmthTimer);
+    warmthTimer = 0;
+  }
+  if (!bridge || fatal !== '' || !online(state)) return;
+  if (!state?.meta?.cache_warmth?.startsWith('warm ')) return;
+  warmthTimer = setTimeout(() => {
+    warmthTimer = 0;
+    if (online(state)) syncSight(true);
+  }, 60_000);
+}
 
 function formatTokens(n) {
   if (typeof n !== 'number' || !Number.isFinite(n)) return '';
@@ -2214,6 +2238,7 @@ function syncNotifyButton() {
 
 function openPalette() {
   if (!bridge || fatal !== '') return;
+  paletteReturnFocus = document.activeElement;
   paletteMode = 'commands';
   palettePending = null;
   paletteSelected = 0;
@@ -2225,8 +2250,6 @@ function openPalette() {
 }
 
 function closePalette() {
-  palettePending = null;
-  paletteMode = 'commands';
   if (el.palette.open) el.palette.close();
 }
 
@@ -2281,6 +2304,7 @@ function renderPalette() {
     }
     if (palettePending.text) el.paletteInput.focus();
     else if (palettePending.choices) el.paletteChoices.querySelector('button')?.focus();
+    else if (palettePending.destructive) el.paletteBack.focus();
     else el.paletteConfirm.focus();
     return;
   }
@@ -2311,11 +2335,12 @@ function renderPalette() {
     button.addEventListener('click', () => activatePaletteItem(item));
     li.append(button);
     el.paletteList.append(li);
+    if (index === paletteSelected) button.scrollIntoView({ block: 'nearest' });
   });
 }
 
 function insertIntoDraft(text) {
-  if (!state?.selected) return;
+  if (!state?.selected || el.draft.readOnly) return;
   const start = el.draft.selectionStart ?? el.draft.value.length;
   const end = el.draft.selectionEnd ?? el.draft.value.length;
   el.draft.value = el.draft.value.slice(0, start) + text + el.draft.value.slice(end);
@@ -2447,13 +2472,16 @@ function activatePaletteItem(item) {
       if (!session) return closePalette();
       if (Array.isArray(state?.profiles) && state.profiles.length > 0) {
         palettePending = {
+          kind: 'profile',
           prompt: 'Switch session profile:',
           choices: state.profiles,
           run: (profile) => dispatch({ type: 'set', session, profile }),
         };
       } else {
         el.paletteInput.value = '';
+        dispatch({ type: 'profiles' });
         palettePending = {
+          kind: 'profile',
           prompt: 'Switch session profile:',
           text: true,
           placeholder: 'Profile name',
@@ -2482,6 +2510,7 @@ function activatePaletteItem(item) {
       palettePending = {
         prompt: `Delete session ${session} and all of its files? This cannot be undone.`,
         text: false,
+        destructive: true,
         confirmLabel: 'Delete session',
         run: () => dispatch({ type: 'delete', session }),
       };
@@ -2494,6 +2523,13 @@ function activatePaletteItem(item) {
 
 el.paletteOpen.addEventListener('click', () => openPalette());
 el.paletteClose.addEventListener('click', () => closePalette());
+el.palette.addEventListener('close', () => {
+  palettePending = null;
+  paletteMode = 'commands';
+  const back = paletteReturnFocus;
+  paletteReturnFocus = null;
+  if (back && typeof back.focus === 'function' && document.contains(back)) back.focus();
+});
 el.paletteNotify.addEventListener('click', async () => {
   if (typeof Notification === 'undefined') return;
   try {
