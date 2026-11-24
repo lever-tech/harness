@@ -118,8 +118,9 @@ impl Coordinator {
     pub(super) fn asking(&self) -> Option<Asking> {
         let session = self.selected.as_ref()?;
         let hot = self.current()?;
+        let head = hot.tracked.head()?;
 
-        if self.connection != Connection::Online || hot.tracked.head().is_none() {
+        if self.connection != Connection::Online {
             return None;
         }
         let call_id = hot.tracked.unanswered()?;
@@ -136,7 +137,7 @@ impl Coordinator {
         let token = token(&[
             "ask",
             &self.generation.to_string(),
-            &hot.tracked.head().unwrap_or_default().to_string(),
+            &head.to_string(),
             session,
             &question.call,
             &question.why,

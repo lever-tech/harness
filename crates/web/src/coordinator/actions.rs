@@ -151,10 +151,11 @@ impl Coordinator {
         } else {
             Vec::new()
         };
-        self.tag = self.tag.saturating_add(1);
         self.key = self.key.saturating_add(1);
-        let (tag, key, generation) = (self.tag, self.key, self.generation);
-        let up = hot.tracked.send_prompt(tag, key, text, load, generation);
+        let (key, generation) = (self.key, self.generation);
+        let up = hot
+            .tracked
+            .send_prompt(&mut self.tag, key, text, load, generation);
         self.send(up);
         self.submitted = true;
     }

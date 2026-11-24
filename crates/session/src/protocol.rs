@@ -1,7 +1,7 @@
-//! What a session's owner tells its views, and what a view makes of it.
+//! What a session's owner and its views say to each other.
 //!
-//! A view is sent records by number, in order, each after it is on disk. It
-//! folds them with [`History`](crate::history::History) and [`Glance`], the code the owner runs, so a
+//! A view is sent records by number, in order, each after it is on disk, and
+//! folds them with [`Glance`] and [`Stream`], the code the owner runs, so a
 //! view never holds a fact the log does not. What is not a record is small
 //! and passing: the reply as it streams, a question, the phase.
 use crate::{
