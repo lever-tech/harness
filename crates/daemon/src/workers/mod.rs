@@ -520,7 +520,10 @@ impl Workers for Host {
     }
 
     fn reachable(&mut self) -> bool {
-        lh_host::network::reachable()
+        let endpoint = &self.settings.config.profile.endpoint;
+        let client = self.settings.client().ok();
+
+        lh_host::network::reachable(client.and_then(|client| client.peer(endpoint)))
     }
 }
 

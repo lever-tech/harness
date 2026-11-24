@@ -485,14 +485,12 @@ mod tests {
         );
         let config = lh_host::config::Config::load(&path, None).unwrap();
         let clock = Clock::test(None);
-        let settings = Settings {
-            servers: Arc::new(lh_host::mcp::Servers::configured(clock.clone(), &config)),
-            config,
-            directory: dir.path().into(),
-            key: "sess".into(),
-            clock,
-            affinity: Default::default(),
-        };
+        let born: Record = serde_json::from_value(json!({"type": "session", "version": VERSION,
+            "shells": [{"name": "shell", "launcher": ["sh", "-c"]}],
+            "directory": dir.path(), "created_ms": 1}))
+        .unwrap();
+        let mut host = super::super::Host::new(config, dir.path(), &born, clock.clone());
+        let settings = host.settings.clone();
         let sent = |backend| {
             let headers = request_headers(
                 &settings,
@@ -523,5 +521,18 @@ mod tests {
 
         assert_eq!(sent("chatgpt.com").as_deref(), Some("kept"));
         assert_eq!(sent("api.openai.com"), None);
+
+        // The token never reaches a record, and a remade profile forgets it.
+        let shells = lh_host::config::shells(&settings.config, &[], &[], dir.path()).unwrap();
+        let (mut opening, machine) =
+            crate::open::configured(&settings.config, (shells, dir.path().into()), "s1", &clock);
+        opening.push(Record::Grant(Box::new(machine.grant)));
+        assert!(!serde_json::to_string(&opening).unwrap().contains("kept"));
+
+        use crate::actor::Workers as _;
+        let state = lh_session::fold::State::replay(&opening).unwrap();
+        host.remake("", &state).unwrap();
+        host.adopt(true);
+        assert_eq!(*host.settings.affinity.lock().unwrap(), None);
     }
 }

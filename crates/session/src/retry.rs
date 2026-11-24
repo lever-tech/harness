@@ -76,15 +76,19 @@ pub struct Retries {
     /// Cumulative milliseconds paused while offline, excluded from `elapsed_ms`
     /// and bounded by `Budget::offline_ms`.
     paused_ms: u64,
+    /// A connection the machine's sleep cut was retried for free.
+    slept: bool,
 }
 
 impl Retries {
-    pub fn count(&self) -> u32 {
-        self.count
-    }
-
     pub fn remaining_offline_ms(&self, budget: &Budget) -> u64 {
         budget.offline_ms.saturating_sub(self.paused_ms)
+    }
+
+    /// True the first time only: one sleep's cut is retried at once and
+    /// uncounted, and a machine that keeps waking to sleep again waits.
+    pub fn first_sleep(&mut self) -> bool {
+        !std::mem::replace(&mut self.slept, true)
     }
 
     pub fn add_paused(&mut self, ms: u64) {
@@ -150,7 +154,6 @@ mod tests {
         }
 
         assert_eq!(waits, [500, 1_000, 2_000, 2_000, 2_000, 2_000]);
-        assert_eq!(retries.count(), 6);
     }
 
     #[test]

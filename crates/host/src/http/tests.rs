@@ -581,13 +581,16 @@ fn the_head_waits_its_own_limit_and_a_sleep_cuts_what_was_open() {
     let flag = Flag::new(false);
     let (listener, url) = listen("127.0.0.1");
     let late = Duration::from_secs(2);
+    let stalled: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n";
     let mut kept = None;
 
-    // The head comes two seconds late, past the one-second idle limit.
-    for (head_ms, sleep, expected) in [
-        (None, false, Some("RequestTimeout")),
-        (Some(3_000), true, Some("Suspended")),
-        (Some(3_000), false, None),
+    // What comes comes two seconds late, past the one-second idle limit;
+    // a peer that is not done then stalls.
+    for (head_ms, sleep, sent, expected) in [
+        (None, false, &b""[..], Some("RequestTimeout")),
+        (Some(3_000), true, b"", Some("Suspended")),
+        (Some(3_000), false, stalled, Some("RequestTimeout")),
+        (Some(3_000), false, KEPT, None),
     ] {
         thread::scope(|scope| {
             let peer = scope.spawn(|| {
@@ -597,12 +600,10 @@ fn the_head_waits_its_own_limit_and_a_sleep_cuts_what_was_open() {
                 if sleep {
                     clock.suspend(Duration::from_secs(20));
                 }
-                match expected {
-                    Some(_) => until_closed(&mut socket, || clock.advance(late)),
-                    None => {
-                        clock.advance(late);
-                        socket.write_all(KEPT).unwrap();
-                    }
+                clock.advance(late);
+                socket.write_all(sent).unwrap();
+                if expected.is_some() {
+                    until_closed(&mut socket, || clock.advance(late));
                 }
                 socket
             });
@@ -616,6 +617,10 @@ fn the_head_waits_its_own_limit_and_a_sleep_cuts_what_was_open() {
             kept = Some(peer.join().unwrap());
         });
     }
+
+    // The probe goes where the last connection went.
+    assert_eq!(client.peer(&url), listener.local_addr().ok());
+    assert!(crate::network::reachable(client.peer(&url)));
 
     // What the last one pooled is not reused across a sleep.
     let pool = client.pool.lock().unwrap();
