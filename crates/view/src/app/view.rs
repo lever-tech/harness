@@ -58,6 +58,12 @@ pub(super) struct View {
     pub(super) warming: Option<u64>,
     /// The queued prompts this client asked to take back.
     pub(super) withdrawing: BTreeSet<u64>,
+    /// Whether the current draft came from withdrawing a queued prompt, so a
+    /// follow-up Ctrl+C deletes it before reverting the next queued prompt.
+    pub(super) withdrawn_draft: bool,
+    /// Turn number for which a primary-only stop was already sent, so a
+    /// follow-up Ctrl+C escalates to stopping children too.
+    pub(super) stopped_run: Option<u64>,
     /// The rows the history had on the last screen: what a page of
     /// scrolling is.
     pub(super) rows: usize,
@@ -83,6 +89,8 @@ impl View {
             rewinding: None,
             warming: None,
             withdrawing: BTreeSet::new(),
+            withdrawn_draft: false,
+            stopped_run: None,
             rows: 0,
             fetch: Fetch::None,
             left: 0,
@@ -125,14 +133,20 @@ impl View {
                 Record::Withdrawn { inputs } => {
                     let given = withdrawn_own(&self.mirror, inputs, client, &self.withdrawing);
 
-                    given.map(|(text, manual)| match (manual, self.restore(text)) {
-                        (true, true) => "withdrawn: back in the draft".into(),
-                        (true, false) => "withdrawn".into(),
-                        (false, true) => {
-                            "not sent, the turn did not end well: back in the draft".into()
+                    given.map(|(text, manual)| {
+                        let restored = self.restore(text);
+                        if manual && restored {
+                            self.withdrawn_draft = true;
                         }
-                        (false, false) => {
-                            "not sent, the turn did not end well: recall has it".into()
+                        match (manual, restored) {
+                            (true, true) => "withdrawn: back in the draft".into(),
+                            (true, false) => "withdrawn".into(),
+                            (false, true) => {
+                                "not sent, the turn did not end well: back in the draft".into()
+                            }
+                            (false, false) => {
+                                "not sent, the turn did not end well: recall has it".into()
+                            }
                         }
                     })
                 }
@@ -168,6 +182,9 @@ impl View {
         let queue = &self.mirror.glance.queue;
         self.withdrawing
             .retain(|id| queue.iter().any(|input| input.id == *id));
+        if self.mirror.status.is_none() {
+            self.stopped_run = None;
+        }
 
         if live_reply && self.mirror.stream.is_empty() {
             self.finish_reply(&recorded);
@@ -242,8 +259,7 @@ impl View {
                 .iter()
                 .find(|(old, _)| *old == from)
                 .map(|(_, to)| *to);
-            let flip_default = from == Key::Thinking && self.zoom != page::Zoom::All;
-            self.outline.finish(from, to, flip_default);
+            self.outline.finish(from, to);
         }
     }
 
@@ -257,6 +273,7 @@ impl View {
         self.fetch = Fetch::None;
         self.warming = None;
         self.withdrawing.clear();
+        self.stopped_run = None;
     }
 
     /// Whether the owner is asked about the session at all.

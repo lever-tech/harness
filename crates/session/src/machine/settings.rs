@@ -1,5 +1,6 @@
-//! Field-wise settings intent. Only name and effort can wait for a turn to end.
-use super::{Config, Effect, Machine};
+//! Field-wise settings intent. Changes apply immediately when idle, resting, or
+//! waiting to retry a reply, and otherwise at the next step before the next request.
+use super::{Config, Effect, Machine, Stage, request::RequestMode};
 use crate::record::Record;
 use lh_core::{
     argv::Shell,
@@ -28,54 +29,125 @@ pub struct SettingsChange {
     pub config: Option<Config>,
 }
 
-impl SettingsChange {
-    fn idle_only(&self) -> bool {
-        self.profile.is_some()
-            || self.shell.is_some()
-            || self.shells.is_some()
-            || self.switch.is_some()
-            || self.agent_descriptions.is_some()
-            || self.frame.is_some()
-            || self.config.is_some()
-    }
+/// Deferred settings intent accumulated while a request or call is active.
+#[derive(Clone, Default)]
+pub(super) struct PendingSettings {
+    change: SettingsChange,
+    /// Merged switches accumulated while deferred, deduplicated by `(tool, name)`.
+    switches: Vec<Switch>,
+}
 
+impl PendingSettings {
     fn empty(&self) -> bool {
-        self.name.is_none() && self.effort.is_none() && !self.idle_only()
+        self.change.name.is_none()
+            && self.change.profile.is_none()
+            && self.change.effort.is_none()
+            && self.change.shell.is_none()
+            && self.change.shells.is_none()
+            && self.change.switch.is_none()
+            && self.switches.is_empty()
+            && self.change.agent_descriptions.is_none()
+            && self.change.frame.is_none()
+            && self.change.config.is_none()
     }
 
-    fn merge(&mut self, next: Self) {
+    fn all_switches(&self) -> impl Iterator<Item = &Switch> {
+        self.switches.iter().chain(self.change.switch.iter())
+    }
+
+    fn push_switch(&mut self, switch: Switch) {
+        if let Some(existing) = self
+            .switches
+            .iter_mut()
+            .find(|existing| existing.tool == switch.tool && existing.name == switch.name)
+        {
+            existing.on = switch.on;
+        } else {
+            self.switches.push(switch);
+        }
+    }
+
+    fn merge(&mut self, next: SettingsChange) {
         if next.name.is_some() {
-            self.name = next.name;
+            self.change.name = next.name;
+        }
+
+        if next.profile.is_some() {
+            self.change.profile = next.profile;
         }
 
         if next.effort.is_some() {
-            self.effort = next.effort;
+            self.change.effort = next.effort;
+        }
+
+        if next.shell.is_some() {
+            self.change.shell = next.shell;
+        }
+
+        if next.shells.is_some() {
+            self.change.shells = next.shells;
+        }
+
+        if next.agent_descriptions.is_some() {
+            self.change.agent_descriptions = next.agent_descriptions;
+        }
+
+        if next.frame.is_some() {
+            self.change.frame = next.frame;
+        }
+
+        if let Some(config) = next.config {
+            // Drop any previously deferred switches that the new profile's
+            // grant no longer holds.
+            let grant = &config.grant;
+            self.switches.retain(|switch| {
+                grant
+                    .held(&switch.tool)
+                    .is_some_and(|held| held.contains(&switch.name.as_str()))
+            });
+            self.change.config = Some(config);
+        }
+
+        if let Some(switch) = self.change.switch.take() {
+            self.push_switch(switch);
+        }
+        if let Some(switch) = next.switch {
+            self.push_switch(switch);
         }
     }
 
     fn apply(&self, settings: &mut Settings) {
-        if let Some(name) = &self.name {
+        if let Some(name) = &self.change.name {
             settings.name.clone_from(name);
         }
 
-        if let Some(profile) = &self.profile {
+        if let Some(profile) = &self.change.profile {
             settings.profile.clone_from(profile);
         }
 
-        if let Some(effort) = self.effort {
+        if let Some(effort) = self.change.effort {
             settings.effort = effort;
         }
 
-        if let Some(shells) = &self.shells {
+        if let Some(shells) = &self.change.shells {
             settings.shells = Some(shells.clone());
         }
 
-        if let Some(switch) = &self.switch {
+        for switch in self.all_switches() {
             settings.switch(switch);
         }
 
-        if let Some(agent_descriptions) = &self.agent_descriptions {
+        if let Some(agent_descriptions) = &self.change.agent_descriptions {
             settings.agent_descriptions.clone_from(agent_descriptions);
+        }
+    }
+}
+
+impl From<SettingsChange> for PendingSettings {
+    fn from(change: SettingsChange) -> Self {
+        Self {
+            change,
+            switches: Vec::new(),
         }
     }
 }
@@ -86,26 +158,69 @@ impl Machine {
         !self.pending_settings.empty()
     }
 
-    pub(super) fn settings(&mut self, change: SettingsChange) -> Result<()> {
-        let validation = match !self.is_idle() && change.idle_only() {
-            true => Err(Error::new("SessionBusy")),
-            false => self.settings_plan(&change).map(|_| ()),
-        };
+    /// The shells in force, taking any validated deferred shell change into
+    /// account so a follow-up shell launch resolves against it.
+    pub fn effective_shells(&self) -> &[Shell] {
+        self.pending_settings
+            .change
+            .shells
+            .as_deref()
+            .unwrap_or_else(|| self.state.shells())
+    }
 
-        if let Err(error) = validation {
+    /// Settings apply right away whenever no request or tool call is active
+    /// and no summary is waiting to retry.
+    fn can_apply_settings_now(&self) -> bool {
+        match &self.stage {
+            Stage::Idle | Stage::Rest(_) => true,
+            Stage::Backoff(backoff) => matches!(backoff.call.mode, RequestMode::Reply),
+            _ => false,
+        }
+    }
+
+    pub(super) fn settings(&mut self, change: SettingsChange) -> Result<()> {
+        if let Err(error) = Self::check_resolved(&change) {
             self.effects.push(Effect::Refused(error));
             return Ok(());
         }
 
-        if !self.is_idle() {
-            self.pending_settings.merge(change);
+        let mut merged = self.pending_settings.clone();
+        merged.merge(change);
+
+        if let Err(error) = self.settings_plan(&merged) {
+            self.effects.push(Effect::Refused(error));
             return Ok(());
         }
 
-        self.write_settings(change)
+        if !self.can_apply_settings_now() {
+            self.pending_settings = merged;
+            return Ok(());
+        }
+
+        self.pending_settings = PendingSettings::default();
+        self.write_settings(merged)
     }
 
-    fn settings_plan(&self, change: &SettingsChange) -> Result<(Settings, Option<Frame>)> {
+    /// Checks per-change invariants that require host resolution before merging
+    /// into any previously deferred change.
+    fn check_resolved(change: &SettingsChange) -> Result<()> {
+        // A shell is asked for by name: what it runs through is the host's
+        // to find, before the change comes here.
+        if change.shell.is_some() && change.shells.is_none() {
+            return Err(Error::new("InvalidSettings"));
+        }
+
+        if change.profile.is_some() && (change.frame.is_none() || change.config.is_none()) {
+            return Err(Error::new("InvalidSettings"));
+        }
+
+        Ok(())
+    }
+
+    fn settings_plan(&self, pending: &PendingSettings) -> Result<(Settings, Option<Frame>)> {
+        let change = &pending.change;
+        Self::check_resolved(change)?;
+
         if change
             .name
             .as_ref()
@@ -122,12 +237,17 @@ impl Machine {
             off: BTreeMap::new(),
             agent_descriptions: BTreeMap::new(),
         });
-        change.apply(&mut settings);
+        pending.apply(&mut settings);
 
-        // Only what the grant holds is the person's to turn off or on: a
-        // switch widens nothing.
-        if let Some(Switch { tool, name, .. }) = &change.switch {
-            let held = self.grant().held(tool).unwrap_or_default();
+        // Only what the effective grant holds is the person's to turn off or
+        // on: a switch widens nothing.
+        let grant = change
+            .config
+            .as_ref()
+            .map(|config| &config.grant)
+            .unwrap_or_else(|| self.grant().as_ref());
+        for Switch { tool, name, .. } in pending.all_switches() {
+            let held = grant.held(tool).unwrap_or_default();
 
             if !held.contains(&name.as_str()) {
                 let held = Fact::Detail("held", held.join(", "));
@@ -136,17 +256,7 @@ impl Machine {
             }
         }
 
-        // A shell is asked for by name: what it runs through is the host's
-        // to find, before the change comes here.
-        if change.shell.is_some() && change.shells.is_none() {
-            return Err(Error::new("InvalidSettings"));
-        }
-
         if !settings.valid() {
-            return Err(Error::new("InvalidSettings"));
-        }
-
-        if change.profile.is_some() && (change.frame.is_none() || change.config.is_none()) {
             return Err(Error::new("InvalidSettings"));
         }
 
@@ -214,11 +324,14 @@ impl Machine {
             return Ok(());
         }
 
-        self.write_settings(SettingsChange {
-            effort,
-            frame,
-            ..SettingsChange::default()
-        })
+        self.write_settings(
+            SettingsChange {
+                effort,
+                frame,
+                ..SettingsChange::default()
+            }
+            .into(),
+        )
     }
 
     /// Makes `shells` the ones in force, as a line of the log, unless they
@@ -229,10 +342,13 @@ impl Machine {
             return Ok(());
         }
 
-        self.write_settings(SettingsChange {
-            shells: Some(shells),
-            ..SettingsChange::default()
-        })
+        self.write_settings(
+            SettingsChange {
+                shells: Some(shells),
+                ..SettingsChange::default()
+            }
+            .into(),
+        )
     }
 
     /// Makes `agent_descriptions` the ones in force, as a line of the log,
@@ -246,10 +362,13 @@ impl Machine {
             return Ok(());
         }
 
-        self.write_settings(SettingsChange {
-            agent_descriptions: Some(agent_descriptions),
-            ..SettingsChange::default()
-        })
+        self.write_settings(
+            SettingsChange {
+                agent_descriptions: Some(agent_descriptions),
+                ..SettingsChange::default()
+            }
+            .into(),
+        )
     }
 
     pub(super) fn settle_settings(&mut self) -> Result<()> {
@@ -257,17 +376,17 @@ impl Machine {
             return Ok(());
         }
 
-        let change = std::mem::take(&mut self.pending_settings);
-        self.write_settings(change)
+        let pending = std::mem::take(&mut self.pending_settings);
+        self.write_settings(pending)
     }
 
-    fn write_settings(&mut self, change: SettingsChange) -> Result<()> {
-        if change.empty() {
+    fn write_settings(&mut self, pending: PendingSettings) -> Result<()> {
+        if pending.empty() {
             self.effects.push(Effect::Sync);
             return Ok(());
         }
 
-        let (settings, frame) = self.settings_plan(&change)?;
+        let (settings, frame) = self.settings_plan(&pending)?;
 
         if self.state.settings() != Some(&settings) {
             self.append(Record::Settings(settings))?;
@@ -279,12 +398,16 @@ impl Machine {
             self.append(Record::Frame(frame))?;
         }
 
-        if let Some(config) = change.config {
+        let adopted = pending.change.config.is_some();
+        if let Some(config) = pending.change.config {
             self.adopt(config.grant.clone())?;
             self.config = config;
         }
 
         self.effects.push(Effect::Sync);
+        if adopted {
+            self.effects.push(Effect::Adopt);
+        }
 
         Ok(())
     }

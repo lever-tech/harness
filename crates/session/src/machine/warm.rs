@@ -4,7 +4,7 @@
 //! It is no turn. The conversation is not touched: no prompt enters it and
 //! no reply does, and no `started` or `done` record is written. What the
 //! provider metered is one `attempt` record, cost and usage as everywhere.
-use super::{Effect, Machine, Now, Stage, request::RequestMode};
+use super::{Effect, Interrupt, Machine, Now, Stage, request::RequestMode};
 use crate::record::Record;
 use lh_core::{
     error::{Error, Result},
@@ -51,13 +51,14 @@ impl Machine {
     /// idle again, and whoever asked hears how it went. A prompt that came
     /// while the prefix went takes its turn now, unless the user stopped it.
     pub(super) fn warmed(&mut self, error: Option<Error>, now: Now) -> Result<()> {
+        let steering = self.interrupt == Interrupt::Steer;
         let cancelled = error
             .as_ref()
             .is_some_and(|error| error.name() == Error::CANCELLED);
 
         self.ledger = None;
         self.stage = Stage::Idle;
-        self.stopping = false;
+        self.interrupt = Interrupt::None;
         self.settle_settings()?;
         if let Some(error) = error {
             self.effects.push(Effect::Refused(error));
@@ -68,7 +69,7 @@ impl Machine {
             return Ok(());
         }
 
-        if cancelled {
+        if cancelled && !steering {
             self.append(Record::Withdrawn { inputs: waiting })
         } else {
             self.begin(now)

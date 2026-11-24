@@ -54,9 +54,11 @@ pub struct Host {
     /// Launch-time `--model` override, preserved across config refreshes and
     /// cleared on an explicit `/profile` switch.
     model_override: Option<String>,
-    /// What a change of profile read, until the session has taken it, and
-    /// whether adopting it came from an explicit `/profile` switch.
+    /// What a change of profile read during the current resolution, before
+    /// the machine accepts or refuses it.
     remade: Option<(Arc<Settings>, bool)>,
+    /// A validated profile remake waiting for `Effect::Adopt` at the next step.
+    pending: Option<(Arc<Settings>, bool)>,
     request: Option<Job<u64>>,
     /// Where the last request went: what a probe asks a route to.
     endpoint: String,
@@ -153,6 +155,7 @@ impl Host {
             files,
             model_override: None,
             remade: None,
+            pending: None,
             request: None,
             endpoint: String::new(),
             effect: None,
@@ -483,6 +486,7 @@ impl Workers for Host {
         let settings = self
             .remade
             .as_ref()
+            .or(self.pending.as_ref())
             .map(|(s, _)| s)
             .unwrap_or(&self.settings);
         let launch_dir = state.directory().ok_or(Error::new("InvalidSession"))?;
@@ -510,11 +514,19 @@ impl Workers for Host {
         load::along(&self.settings, prompt, files, load)
     }
 
-    /// Calls and requests that begin from now on are the new profile's.
-    fn adopt(&mut self, taken: bool) {
-        if let Some((settings, from_switch)) = self.remade.take()
-            && taken
+    /// Moves a validated remake into `pending` for adoption, or discards an
+    /// invalid one without touching any previously accepted remake.
+    fn accept_remake(&mut self, accepted: bool) {
+        if let Some(remade) = self.remade.take()
+            && accepted
         {
+            self.pending = Some(remade);
+        }
+    }
+
+    /// Calls and requests that begin from now on are the new profile's.
+    fn adopt(&mut self) {
+        if let Some((settings, from_switch)) = self.pending.take() {
             if from_switch {
                 self.model_override = None;
             }

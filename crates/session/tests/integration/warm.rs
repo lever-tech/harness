@@ -263,9 +263,10 @@ fn a_prompt_that_waits_for_a_warm_takes_its_turn_after() {
 }
 
 #[test]
-fn idle_only_settings_during_a_warm_are_refused() {
+fn unresolved_settings_during_a_warm_are_refused_and_resolved_ones_settle_after() {
     let mut session = answered();
     warm(&mut session, 7);
+    let warm_id = session.request();
     assert!(!session.machine.is_idle());
     let before = session.log.len();
 
@@ -276,7 +277,7 @@ fn idle_only_settings_during_a_warm_are_refused() {
             ..SettingsChange::default()
         }),
     });
-    assert_eq!(refused(&session, 8), Some("SessionBusy".into()));
+    assert_eq!(refused(&session, 8), Some("InvalidSettings".into()));
     assert_eq!(session.log.len(), before);
 
     session.effects.clear();
@@ -286,8 +287,34 @@ fn idle_only_settings_during_a_warm_are_refused() {
             ..SettingsChange::default()
         }),
     });
-    assert_eq!(refused(&session, 9), Some("SessionBusy".into()));
+    assert_eq!(refused(&session, 9), Some("InvalidSettings".into()));
     assert_eq!(session.log.len(), before);
+
+    // A resolved profile switch defers during warm and settles once warm ends.
+    let mut frame = session.machine.state().frame().unwrap().clone();
+    frame.model = "other-model".into();
+    let mut next_config = auto();
+    next_config.grant.layers[0].profile = "other".into();
+    session.effects.clear();
+    session.feed(Input::Settings {
+        change: Box::new(SettingsChange {
+            profile: Some("other".into()),
+            frame: Some(frame),
+            config: Some(next_config),
+            ..SettingsChange::default()
+        }),
+    });
+    assert_eq!(refused(&session, 10), None);
+    assert!(session.machine.settings_pending());
+    assert_eq!(session.log.len(), before);
+
+    session.feed(Input::Replied {
+        request: warm_id,
+        exchange: Box::new(measured(spoke("w"), usage(100, 1))),
+    });
+    assert!(!session.machine.settings_pending());
+    assert_eq!(session.machine.state().glance().profile, "other");
+    assert_eq!(session.machine.state().glance().model, "other-model");
 }
 
 #[test]

@@ -165,10 +165,11 @@ fn live_reasoning_keeps_its_fold_and_selection_when_recorded() {
             event(Event::Live(Live::Delta(Delta::Text("reply".into())))),
             0,
         );
-        text(&mut app);
+        // At the default zoom (steps), live reasoning starts folded like any action item.
+        assert!(!text(&mut app).contains("live detail"));
         press(&mut app, Key::new(Code::Esc));
         kind(&mut app, "Gk");
-        if !open {
+        if open {
             enter(&mut app);
         }
         let before = text(&mut app);
@@ -195,4 +196,53 @@ fn live_reasoning_keeps_its_fold_and_selection_when_recorded() {
         enter(&mut app);
         assert_eq!(text(&mut app).contains("final detail"), !open);
     }
+}
+
+#[test]
+fn live_reasoning_follows_zoom_level_like_action_items() {
+    use lh_session::machine::Delta;
+
+    let mut app = following();
+    app.handle(recorded(0, started(1)), 0);
+    app.handle(recorded(1, user("begin")), 0);
+    app.handle(recorded(2, calls(&["a", "b"])), 0);
+    app.handle(recorded(3, result("a")), 0);
+    app.handle(recorded(4, result("b")), 0);
+    app.handle(
+        event(Event::Live(Live::Delta(Delta::Reasoning(
+            "preview\nlive detail".into(),
+        )))),
+        0,
+    );
+
+    // Steps (default): the work list is open, every call and thinking inside it is folded.
+    let steps = text(&mut app);
+    assert!(steps.contains("▸ thinking · preview"), "{steps}");
+    assert!(!steps.contains("live detail"), "{steps}");
+    assert!(!steps.contains("ok"), "{steps}");
+
+    // Everything: calls and live thinking unfold together, and stay unfolded when recorded.
+    press(&mut app, Key::new(Code::Esc));
+    kind(&mut app, "zR");
+    let all = text(&mut app);
+    assert!(all.contains("▾ thinking · preview"), "{all}");
+    assert!(all.contains("live detail"), "{all}");
+    assert!(all.contains("ok"), "{all}");
+
+    // Story: the whole work list folds to one summary line, hiding live thinking too.
+    kind(&mut app, "zM");
+    let story = text(&mut app);
+    assert!(!story.contains("thinking · preview"), "{story}");
+    assert!(!story.contains("live detail"), "{story}");
+
+    // Back to steps, then record the thought: it stays folded rather than popping open.
+    kind(&mut app, "zr");
+    assert!(text(&mut app).contains("▸ thinking · preview"));
+    let reply = message(serde_json::json!({
+        "role": "assistant", "reasoning": "preview\nfinal detail",
+    }));
+    app.handle(recorded(5, reply), 0);
+    let after = text(&mut app);
+    assert!(after.contains("▸ thought · preview"), "{after}");
+    assert!(!after.contains("final detail"), "{after}");
 }

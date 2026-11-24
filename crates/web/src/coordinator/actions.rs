@@ -198,6 +198,7 @@ impl Coordinator {
         }
         self.send(Up::Stop {
             session: session.to_owned(),
+            children: true,
         });
         self.stopping = true;
     }

@@ -124,3 +124,29 @@ fn stopping_blocks_sends_until_idle() {
     stage.mailed(&format!("{child}/new"));
     assert!(said.try_recv().unwrap().is_ok());
 }
+
+#[test]
+fn primary_only_stop_leaves_children_running_until_children_stop_is_sent() {
+    let mut stage = Stage::new(16);
+    let root = stage.root.clone();
+    stage.says(&root, running(1));
+    let child = started(&mut stage, &root, "child", 1, 8);
+    let grandchild = started(&mut stage, &child, "grandchild", 2, 8);
+
+    // Primary-only stop reaches only root, leaving child and grandchild untouched.
+    stage.post(Post::Stop {
+        id: root.clone(),
+        children: false,
+    });
+    assert_eq!(stage.mailed(&root), ["stop", "mark 1"]);
+    assert!(stage.mailed(&child).is_empty());
+    assert!(stage.mailed(&grandchild).is_empty());
+
+    // Once children stop is sent, busy descendants receive stop too.
+    stage.post(Post::Stop {
+        id: root.clone(),
+        children: true,
+    });
+    assert_eq!(stage.mailed(&child), ["stop", "mark 2"]);
+    assert_eq!(stage.mailed(&grandchild), ["stop", "mark 2"]);
+}

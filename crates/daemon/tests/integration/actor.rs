@@ -112,7 +112,8 @@ enum Asked {
         current: Option<PathBuf>,
         previous: Option<PathBuf>,
     },
-    Adopt(bool),
+    Accept(bool),
+    Adopt,
 }
 
 impl Notes {
@@ -232,8 +233,12 @@ impl Workers for Notes {
         })
     }
 
-    fn adopt(&mut self, taken: bool) {
-        self.asked.push(Asked::Adopt(taken));
+    fn accept_remake(&mut self, accepted: bool) {
+        self.asked.push(Asked::Accept(accepted));
+    }
+
+    fn adopt(&mut self) {
+        self.asked.push(Asked::Adopt);
     }
 
     /// A file holds its own name, but for `nosuch`, which there is not.
@@ -735,30 +740,42 @@ fn a_profile_is_read_by_the_workers_and_taken_up_only_once_the_session_has_it() 
     // Whoever sent a change hears what came of it.
     let refused = |events: &Receiver<Taken>| events.try_recv().unwrap().err().map(|e| e.code);
 
-    // A session at work is refused before anything is read.
+    // A profile change while a request is in flight is resolved and deferred
+    // until the step finishes, then adopted without refusing.
     actor.deliver(prompt(1, "hello"), now(1_000));
     asked(&mut actor);
-    actor.deliver(profile("other"), now(1_100));
-    assert_eq!(asked(&mut actor), [Asked::Adopt(false)]);
-    assert_eq!(refused(&events).as_deref(), Some("SessionBusy"));
+    actor.deliver(profile("mid"), now(1_100));
+    assert_eq!(
+        asked(&mut actor),
+        [Asked::Remake("mid".into()), Asked::Accept(true)]
+    );
+    assert_eq!(refused(&events), None);
+    assert!(actor.machine().settings_pending());
     actor.deliver(replied(1, answer("hi")), now(1_500));
+    assert_eq!(asked(&mut actor), [Asked::Adopt]);
+    assert!(!actor.machine().settings_pending());
+    assert_eq!(actor.machine().state().glance().profile, "mid");
 
     // What the workers cannot read is refused in their words.
     actor.deliver(profile("nosuch"), now(2_000));
-    let nosuch = [Asked::Remake("nosuch".into()), Asked::Adopt(false)];
+    let nosuch = [Asked::Remake("nosuch".into()), Asked::Accept(false)];
     assert_eq!(asked(&mut actor), nosuch);
     assert_eq!(refused(&events).as_deref(), Some("UnknownProfile"));
 
     // What the session does not take, the workers do not take up.
     let end = lines(&dir.log());
     actor.deliver(profile("broken"), now(2_100));
-    let broken = [Asked::Remake("broken".into()), Asked::Adopt(false)];
+    let broken = [Asked::Remake("broken".into()), Asked::Accept(false)];
     assert_eq!(asked(&mut actor), broken);
     assert_eq!(refused(&events).as_deref(), Some("InvalidRecord"));
     assert_eq!(lines(&dir.log()), end);
 
     actor.deliver(profile("other"), now(2_200));
-    let taken = [Asked::Remake("other".into()), Asked::Adopt(true)];
+    let taken = [
+        Asked::Remake("other".into()),
+        Asked::Accept(true),
+        Asked::Adopt,
+    ];
     assert_eq!(asked(&mut actor), taken);
     assert_eq!(refused(&events), None);
 
@@ -781,7 +798,7 @@ fn a_profile_is_read_by_the_workers_and_taken_up_only_once_the_session_has_it() 
             previous: previous.map(PathBuf::from),
         };
 
-        [found, Asked::Adopt(taken)]
+        [found, Asked::Accept(taken)]
     };
     let cwd = |actor: &Actor<Notes>| {
         let shells = actor.machine().state().shells();
@@ -915,7 +932,7 @@ fn a_prompt_sent_with_files_is_kept_with_their_text_or_refused() {
 }
 
 #[test]
-fn profile_and_shell_switches_during_a_warm_are_refused_before_reading() {
+fn profile_and_shell_switches_during_a_warm_defer_and_adopt_when_warm_ends() {
     let (_dir, mut actor) = actor();
     let (taken, events) = channel();
     let (warm_done, _warm_events) = channel();
@@ -947,17 +964,14 @@ fn profile_and_shell_switches_during_a_warm_are_refused_before_reading() {
     actor.deliver(profile, now(2_100));
     assert_eq!(
         std::mem::take(&mut actor.workers().asked),
-        [Asked::Adopt(false)],
+        [Asked::Remake("other".into()), Asked::Accept(true)],
     );
-    assert_eq!(
-        events.try_recv().unwrap().err().map(|e| e.code).as_deref(),
-        Some("SessionBusy"),
-    );
+    assert_eq!(events.try_recv().unwrap(), Ok(()));
 
     let shell = Mail::Submit {
         input: Input::Settings {
             change: Box::new(SettingsChange {
-                shell: Some(("shell".into(), vec!["bash".into(), "-c".into()])),
+                shell: Some(("shell".into(), vec!["/srv".into()])),
                 ..SettingsChange::default()
             }),
         },
@@ -967,11 +981,30 @@ fn profile_and_shell_switches_during_a_warm_are_refused_before_reading() {
     actor.deliver(shell, now(2_200));
     assert_eq!(
         std::mem::take(&mut actor.workers().asked),
-        [Asked::Adopt(false)],
+        [
+            Asked::Launch {
+                name: "shell".into(),
+                current: None,
+                previous: None,
+            },
+            Asked::Accept(true),
+        ],
     );
+    assert_eq!(events.try_recv().unwrap(), Ok(()));
+    assert!(actor.machine().settings_pending());
+
+    // Once the warm reply returns, both deferred changes commit and adopt.
+    actor.deliver(replied(2, answer("ok")), now(2_500));
+    assert_eq!(std::mem::take(&mut actor.workers().asked), [Asked::Adopt]);
+    assert!(!actor.machine().settings_pending());
+    assert_eq!(actor.machine().state().glance().profile, "other");
     assert_eq!(
-        events.try_recv().unwrap().err().map(|e| e.code).as_deref(),
-        Some("SessionBusy"),
+        actor
+            .machine()
+            .state()
+            .shell("shell")
+            .and_then(|s| s.cwd.as_deref()),
+        Some(Path::new("/srv"))
     );
 }
 

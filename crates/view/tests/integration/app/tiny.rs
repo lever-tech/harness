@@ -90,14 +90,32 @@ fn a_question_is_its_call_whole_once_the_record_is_here() {
 }
 
 #[test]
-fn the_mark_stands_beside_how_to_begin_only_where_all_of_it_shows() {
+fn the_banner_aligns_three_lines_with_the_mark_and_clips_on_narrow_screens() {
     let origin = Origin {
         program: "lever harness v1".into(),
         ..origin()
     };
-    let mut app = App::new("root".into(), ME.into(), origin, Env::default(), 60, 18).unwrap();
+    let mut app = App::new("root".into(), ME.into(), origin, Env::default(), 80, 18).unwrap();
+    let names = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+    let mut primary = shell("shell", &["/bin/sh", "-c"]);
+    primary.cwd = Some("/work/project".into());
+    let mut db = shell("db", &["psql"]);
+    db.cwd = Some("/srv/db".into());
     let glance = Glance {
         model: "m".into(),
+        shells: vec![primary, db],
+        held: [(
+            "mcp".to_owned(),
+            names(&[
+                "airtable",
+                "calendars",
+                "figma",
+                "gmail",
+                "mixpanel",
+                "slack",
+            ]),
+        )]
+        .into(),
         ..Glance::default()
     };
     let head = Event::Head {
@@ -111,41 +129,55 @@ fn the_mark_stands_beside_how_to_begin_only_where_all_of_it_shows() {
     app.open();
     app.handle(event(head), 0);
 
-    // One clear row above it, and two cells at each side, also where
-    // there is less to say.
+    // One clear row above the 3-row mark, two cells of horizontal padding,
+    // and exactly 3 content lines aligned with the mark: version, shells, mcp.
     let screen = rows(&mut app, 80, 18);
 
     assert_eq!(
-        screen[0..4],
+        screen[0..5],
         [
             "",
             "      ▄█    ▄█  lever harness v1",
-            "    ▄███  ▄███  enter sends · ctrl+p every command · esc ? every key",
-            "  ▄█████▄█████",
+            "    ▄███  ▄███  shell: /bin/sh -c (cwd: /work/project) · db: psql (cwd: /srv/…",
+            "  ▄█████▄█████  mcp servers: airtable, calendars, figma, gmail, mixpanel, sla…",
+            "",
         ]
     );
     assert!(screen[0..4].iter().all(|line| columns(line) <= 78));
     // The draft stays at the bottom, with its border one row above it.
     assert!(screen[16].starts_with('─'), "{screen:#?}");
 
-    // Too few rows for it whole, or columns for the lines beside it: the
-    // lines alone, as wide as the screen.
-    for (width, height) in [(80, 8), (80, 9), (53, 18)] {
-        let screen = rows(&mut app, width, height).join("\n");
+    // Short screens still show the banner in the scrollable history (no height cap).
+    let short = rows(&mut app, 80, 8);
+    assert!(short[1].contains("lever harness v1"), "{short:#?}");
 
-        assert!(!screen.contains('▄'), "{screen}");
-        assert!(!screen.contains("lever harness"), "{screen}");
-        assert!(screen.contains("enter sends"), "{screen}");
-    }
+    // Too few columns for the mark beside text: drop the mark, keep up to 3 clipped lines.
+    let narrow = rows(&mut app, 30, 10);
+    assert_eq!(
+        narrow[0..4],
+        [
+            "lever harness v1",
+            "shell: /bin/sh -c (cwd: /work…",
+            "mcp servers: airtable, atlass…",
+            "",
+        ]
+    );
+    assert!(narrow[0..3].iter().all(|line| !line.contains('▄')));
 }
 
 #[test]
-fn a_session_nothing_happened_in_says_how_to_begin() {
-    let mut app = app();
+fn the_banner_stays_at_the_top_of_the_scrollable_conversation() {
+    let origin = Origin {
+        program: "lever harness v1".into(),
+        ..origin()
+    };
+    let mut app = App::new("root".into(), ME.into(), origin, Env::default(), 80, 12).unwrap();
+    let mut sh = shell("shell", &["sh", "-c"]);
+    sh.cwd = Some("/work".into());
     let glance = Glance {
         profile: "p".into(),
         model: "m".into(),
-        shells: vec![shell("shell", &["sh", "-c"])],
+        shells: vec![sh],
         ..Glance::default()
     };
     let head = Event::Head {
@@ -159,26 +191,49 @@ fn a_session_nothing_happened_in_says_how_to_begin() {
     app.open();
     app.handle(event(head), 0);
 
-    let screen = rows(&mut app, 60, 8);
-
+    // Before any message: banner at top, row 3 has mark alone when there are no MCP servers.
+    let before = rows(&mut app, 80, 12);
     assert_eq!(
-        screen[0..2],
+        before[0..4],
         [
-            "enter sends · ctrl+p every command · esc ? every key",
-            "shell runs commands as `sh -c`",
+            "",
+            "      ▄█    ▄█  lever harness v1",
+            "    ▄███  ▄███  shell: sh -c (cwd: /work)",
+            "  ▄█████▄█████",
         ]
     );
-    assert!(screen[6].starts_with('─'), "{screen:#?}");
 
-    // Few rows: an aside has a third of them, at the top.
-    assert_eq!(
-        rows(&mut app, 20, 6)[0..2],
-        ["enter sends · ctrl+p", "every command · esc…"]
-    );
-
-    // The first thing that happens takes its place.
+    // First message arrives: the banner is NOT replaced; it stays above a blank gap.
     app.handle(recorded(0, started(1)), 0);
-    assert!(!rows(&mut app, 60, 8).join("\n").contains("every command"));
+    app.handle(recorded(1, user("hello there")), 0);
+    let after_first = rows(&mut app, 80, 12);
+    assert_eq!(after_first[1], "      ▄█    ▄█  lever harness v1");
+    assert_eq!(after_first[4], "");
+    assert_eq!(after_first[5], "hello there");
+
+    // Conversation grows past the viewport: the banner scrolls off the top.
+    let mut seq = 2;
+    for n in 0..8 {
+        app.handle(recorded(seq, user(&format!("prompt {n}"))), 0);
+        seq += 1;
+        app.handle(recorded(seq, answer(&format!("reply {n}"))), 0);
+        seq += 1;
+    }
+    let scrolled = rows(&mut app, 80, 12);
+    assert!(!scrolled.join("\n").contains("lever harness v1"));
+    assert!(scrolled.join("\n").contains("reply 7"));
+
+    // Scrolling back up brings the banner into sight and pins the top when more arrives.
+    for _ in 0..6 {
+        press(&mut app, Key::new(Code::PageUp));
+    }
+    let at_top = rows(&mut app, 80, 12);
+    assert_eq!(at_top[1], "      ▄█    ▄█  lever harness v1");
+    assert_eq!(at_top[5], "hello there");
+
+    app.handle(recorded(seq, user("more later")), 0);
+    let still_top = rows(&mut app, 80, 12);
+    assert_eq!(still_top[1], "      ▄█    ▄█  lever harness v1");
 }
 
 #[test]
@@ -395,6 +450,7 @@ fn a_question_leaves_the_ways_out_and_up_open() {
     // The turn can be stopped from it.
     let stop = Intent::Send(Up::Stop {
         session: "root".into(),
+        children: false,
     });
     assert_eq!(press(&mut app, control('c')), [stop]);
 }
@@ -495,16 +551,29 @@ fn the_mark_at_the_top_is_no_row_of_the_history() {
     assert_eq!(app.focus(), Focus::Composer);
     assert!(selected(&mut app).is_empty());
 
-    // Once something was said, those rows are the history's: the prompt
-    // there takes the press.
+    // Once something was said, the banner remains above it and still ignores presses,
+    // while the prompt below takes the press.
     app.handle(recorded(0, started(1)), 0);
     app.handle(recorded(1, user("hello there")), 0);
 
     let screen = rows(&mut app, 80, 18);
+    assert!(screen[1].contains('▄'), "{screen:#?}");
+    app.handle(
+        Occurrence::Mouse {
+            kind: MouseKind::Press,
+            column: 2,
+            row: 1,
+        },
+        0,
+    );
+    assert_eq!(app.focus(), Focus::Composer);
+    assert!(selected(&mut app).is_empty());
+
     let said = screen
         .iter()
         .position(|line| line.contains("hello there"))
         .unwrap();
+    assert_eq!(said, 5, "{screen:#?}");
 
     app.handle(
         Occurrence::Mouse {

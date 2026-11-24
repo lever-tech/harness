@@ -11,6 +11,7 @@
 use crate::record::{Done, Edit, EditKind, Entry, Record, Seq};
 use lh_core::{
     conversation::{Call, Message, Prompt, Role},
+    error::Error,
     record::{Attempt, PolicyRecord, Purpose},
     usage::UsageTotal,
 };
@@ -480,7 +481,11 @@ impl History {
         self.last_attempt = Some((id, attempt.attempt, attempt.purpose));
 
         if attempt.error.is_some() {
-            self.unseen_attempt(seq, record);
+            // A cancelled attempt is already shown by the turn's outcome (or
+            // was an intentional steer), never as a separate failure row.
+            if attempt.error.as_deref() != Some(Error::CANCELLED) {
+                self.unseen_attempt(seq, record);
+            }
             return;
         }
 

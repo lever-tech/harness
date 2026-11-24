@@ -113,6 +113,11 @@ pub enum Post {
         id: String,
         mail: Mail,
     },
+    /// Stop `id`, and when `children` is true also stop its busy descendants.
+    Stop {
+        id: String,
+        children: bool,
+    },
     /// The session `id`, made if it has no log: a name under the root, not
     /// a child's. Without one, a new session. The reply is its id.
     Create {
@@ -349,6 +354,10 @@ impl<H: Host> Registry<H> {
             // Whoever sent mail that is not taken is told by `forward`.
             Post::Mail { id, mail } => {
                 let _ = self.forward(&id, mail, None);
+            }
+
+            Post::Stop { id, children } => {
+                let _ = self.stop_tree(&id, children);
             }
 
             Post::Create {
@@ -602,15 +611,24 @@ impl<H: Host> Registry<H> {
             return self.forward_one(id, mail, birth);
         }
 
-        let prefix = format!("{id}/");
-        let descendants: Vec<_> = self
-            .live
-            .keys()
-            .filter(|other| other.starts_with(&prefix) && self.busy(other))
-            .cloned()
-            .collect();
+        self.stop_tree(id, true)
+    }
+
+    /// Stops `id`, and optionally every busy descendant under `id/`.
+    fn stop_tree(&mut self, id: &str, children: bool) -> Result<()> {
+        let descendants: Vec<_> = if children {
+            let prefix = format!("{id}/");
+            self.live
+                .keys()
+                .filter(|other| other.starts_with(&prefix) && self.busy(other))
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         let busy = self.busy(id);
-        let forwarded = self.forward_one(id, mail, birth);
+        let forwarded = self.forward_one(id, Mail::Input(lh_session::machine::Input::Stop), None);
         if busy && forwarded.is_ok() {
             self.live
                 .get_mut(id)

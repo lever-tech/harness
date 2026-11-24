@@ -121,7 +121,8 @@ impl Config {
 }
 
 pub enum Input {
-    /// Change only the named settings; name and effort may wait for idle.
+    /// Change only the named settings; changes apply immediately when
+    /// non-intrusive, or before the next request.
     Settings {
         change: Box<settings::SettingsChange>,
     },
@@ -160,6 +161,8 @@ pub enum Input {
     Rewind { to: Seq },
     /// A sender takes queued prompts back.
     Withdraw { inputs: Vec<u64> },
+    /// The user force-sends queued prompts by interrupting the current step.
+    Steer,
     /// The user stops the turn.
     Stop,
     /// The user's answer about the call the machine asked of. With a
@@ -250,6 +253,9 @@ pub enum Effect {
     Append(Box<Record>),
     /// Everything appended is on disk before the next effect starts.
     Sync,
+    /// The workers install the staged profile settings for requests and calls
+    /// from now on.
+    Adopt,
     /// Ask the model.
     Request { id: u64, request: Box<Request> },
     /// Ask whether the network is reachable; `Probed` answers.
@@ -358,6 +364,14 @@ pub enum Live {
     },
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Interrupt {
+    #[default]
+    None,
+    Stop,
+    Steer,
+}
+
 enum Stage {
     Idle,
     /// A request is out.
@@ -383,11 +397,11 @@ pub struct Machine {
     stage: Stage,
     /// The running turn's phases and their time.
     ledger: Option<Ledger>,
-    /// The user stopped the turn: it ends at the first point it can.
-    stopping: bool,
+    /// How the current step is being interrupted.
+    interrupt: Interrupt,
     requests: u64,
     summary_failed: bool,
-    pending_settings: settings::SettingsChange,
+    pending_settings: settings::PendingSettings,
     effects: Vec<Effect>,
     fault: Option<Error>,
 }
@@ -405,10 +419,10 @@ impl Machine {
             state,
             stage: Stage::Idle,
             ledger: None,
-            stopping: false,
+            interrupt: Interrupt::None,
             requests: 0,
             summary_failed: false,
-            pending_settings: settings::SettingsChange::default(),
+            pending_settings: settings::PendingSettings::default(),
             effects: Vec::new(),
             fault: None,
         };
@@ -598,6 +612,7 @@ impl Machine {
             Input::Continue { attended } => self.go_on(attended, now),
             Input::Rested { key } => self.rested(key, now),
             Input::Withdraw { inputs } => self.withdraw(inputs),
+            Input::Steer => self.steer(now),
             Input::Stop => self.stop(now),
             Input::Rewind { to } => self.rewind(to),
             Input::Answer {
@@ -701,6 +716,8 @@ impl Machine {
     /// Keeps the turn open after the model's answer while an agent this
     /// session started may still have something to say.
     fn rest(&mut self, now: Now) -> Result<()> {
+        self.settle_settings()?;
+
         let key = self.state.next_input();
 
         self.phase(now, Phase::Agents, None);
@@ -754,7 +771,7 @@ impl Machine {
         })?;
 
         self.ledger = Some(Ledger::new(turn, now.at, now.wall.millis()));
-        self.stopping = false;
+        self.interrupt = Interrupt::None;
         self.summary_failed = false;
 
         Ok(())
@@ -764,10 +781,11 @@ impl Machine {
     /// where it is not, what waits in the queue enters the context, then
     /// the model is asked.
     fn step(&mut self, now: Now) -> Result<()> {
-        if self.stopping {
+        if self.interrupt == Interrupt::Stop {
             return self.finish(Outcome::Cancelled, None, now);
         }
 
+        self.settle_settings()?;
         self.tell()?;
         self.deliver()?;
 
@@ -815,7 +833,7 @@ impl Machine {
             timing,
         }))?;
         self.stage = Stage::Idle;
-        self.stopping = false;
+        self.interrupt = Interrupt::None;
         self.settle_settings()?;
 
         // A turn that did not complete takes no follow-up: what waited goes
@@ -831,10 +849,16 @@ impl Machine {
     }
 
     fn stop(&mut self, now: Now) -> Result<()> {
-        if self.is_idle() || self.stopping {
+        if self.is_idle() || self.interrupt == Interrupt::Stop {
             return Ok(());
         }
-        self.stopping = true;
+        // A steer already aborted or killed the current async stage; upgrade
+        // it so the turn ends as cancelled once the worker reports back.
+        if self.interrupt == Interrupt::Steer {
+            self.interrupt = Interrupt::Stop;
+            return Ok(());
+        }
+        self.interrupt = Interrupt::Stop;
 
         match std::mem::replace(&mut self.stage, Stage::Idle) {
             Stage::Idle => Ok(()),
@@ -863,6 +887,53 @@ impl Machine {
             Stage::Approval(reply) => self.answered(reply, Approval::Cancelled, now),
 
             Stage::Run(reply) => {
+                self.phase(now, Phase::Stopping, None);
+                self.effects.push(Effect::Kill {
+                    call: reply.current().to_owned(),
+                });
+                self.stage = Stage::Run(reply);
+                Ok(())
+            }
+        }
+    }
+
+    /// Interrupts the current step and delivers queued prompts immediately.
+    /// Does nothing if the queue is already empty or an interrupt is active.
+    fn steer(&mut self, now: Now) -> Result<()> {
+        if self.state.queue().is_empty() || self.interrupt != Interrupt::None {
+            return Ok(());
+        }
+
+        match std::mem::replace(&mut self.stage, Stage::Idle) {
+            Stage::Idle => self.begin(now),
+            Stage::Rest(_) | Stage::Backoff(_) => self.step(now),
+
+            Stage::Request(requesting) => {
+                self.interrupt = Interrupt::Steer;
+                self.effects.push(Effect::Abort { id: requesting.id });
+
+                if matches!(requesting.call.mode, request::RequestMode::Warm) {
+                    return self.warmed(Some(Error::new(Error::CANCELLED)), now);
+                }
+                self.phase(now, Phase::Stopping, None);
+                self.stage = Stage::Request(requesting);
+                Ok(())
+            }
+
+            stage @ (Stage::Freeze(_) | Stage::Consult(_)) => {
+                self.interrupt = Interrupt::Steer;
+                self.phase(now, Phase::Stopping, None);
+                self.stage = stage;
+                Ok(())
+            }
+
+            Stage::Approval(reply) => {
+                self.interrupt = Interrupt::Steer;
+                self.answered(reply, Approval::Cancelled, now)
+            }
+
+            Stage::Run(reply) => {
+                self.interrupt = Interrupt::Steer;
                 self.phase(now, Phase::Stopping, None);
                 self.effects.push(Effect::Kill {
                     call: reply.current().to_owned(),

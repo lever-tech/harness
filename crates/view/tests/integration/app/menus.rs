@@ -145,7 +145,7 @@ fn a_name_and_an_effort_are_set_from_the_palette() {
     kind(&mut app, "/name ");
     kind(&mut app, "later");
     enter(&mut app);
-    assert!(text(&mut app).contains("taken when this turn ends"));
+    assert!(text(&mut app).contains("taken on the next request"));
 }
 
 #[test]

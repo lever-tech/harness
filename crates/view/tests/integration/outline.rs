@@ -102,7 +102,10 @@ impl Tree {
                 let glyph_width = if glyph.is_empty() { 0 } else { 2 };
                 let indent = " ".repeat(row.gutter().saturating_sub(glyph_width));
                 let line = row.line().map(String::as_str).unwrap_or_default();
-                let cursor = match self.outline.cursor() == Some(row.key) && row.part != Part::Gap {
+                let cursor = match row.key.is_some()
+                    && self.outline.cursor() == row.key
+                    && row.part != Part::Gap
+                {
                     true => " <",
                     false => "",
                 };
@@ -582,4 +585,67 @@ fn history_reserves_one_empty_row_only_at_the_end() {
     tree.height = 1;
     tree.lay();
     assert_eq!(tree.screen(), ["in /tmp"]);
+}
+
+#[test]
+fn header_rows_scroll_with_the_tree_and_cannot_be_selected() {
+    let mut tree = turn(5);
+    tree.outline = tree.outline.with_tail_space();
+    let header = || vec!["logo 1".to_owned(), "logo 2".to_owned()];
+
+    // Empty tree with header: no tail space pushes the header off a snug screen.
+    let mut empty = Outline::<u32, String>::default().with_tail_space();
+    empty.lay_with(header(), &[], &tree.text, 40, 2);
+    assert_eq!(
+        empty
+            .screen()
+            .iter()
+            .map(|row| row.line().cloned().unwrap_or_default())
+            .collect::<Vec<_>>(),
+        ["logo 1", "logo 2"]
+    );
+    empty.step(Step::Down);
+    assert_eq!(empty.cursor(), None);
+    assert_eq!(empty.hit(0, 0), None);
+
+    // Tree with header: following scrolls the header off the top as rows exceed height.
+    tree.outline
+        .lay_with(header(), &tree.blocks, &tree.text, tree.width, tree.height);
+    assert!(tree.outline.follows());
+    assert!(!tree.screen().contains(&"logo 1".to_owned()));
+
+    // Scrolling to the top brings the header back and pins it across relayouts.
+    tree.outline.scroll(-20);
+    assert_eq!(tree.outline.top(), 0);
+    assert_eq!(
+        &tree.screen()[..4],
+        ["logo 1", "logo 2", "", "list the files"]
+    );
+    assert_eq!(tree.outline.hit(0, 0), None);
+    assert_eq!(tree.outline.hit(0, 1), None);
+    assert_eq!(tree.outline.hit(0, 2), None);
+    assert!(matches!(
+        tree.outline.hit(0, 3),
+        Some(Hit::Block { key: 1, .. })
+    ));
+
+    tree.add(99, 0, Shape::Plain, &["later"]);
+    tree.outline
+        .lay_with(header(), &tree.blocks, &tree.text, tree.width, tree.height);
+    assert_eq!(tree.outline.top(), 0);
+    assert_eq!(
+        &tree.screen()[..4],
+        ["logo 1", "logo 2", "", "list the files"]
+    );
+
+    // Stepping to First from the bottom selects block 1 and shows the header when both fit.
+    tree.outline.follow();
+    assert!(tree.outline.top() > 0);
+    tree.outline.step(Step::First);
+    assert_eq!(tree.outline.cursor(), Some(1));
+    assert_eq!(tree.outline.top(), 0);
+    assert_eq!(
+        &tree.screen()[..4],
+        ["logo 1", "logo 2", "", "list the files <"]
+    );
 }

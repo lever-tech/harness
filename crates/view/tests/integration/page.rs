@@ -135,7 +135,7 @@ fn what_is_no_record_yet_comes_last() {
         outline(&mirror),
         [
             "plain: prompt",
-            "leaf open: thinking",
+            "leaf: thinking",
             "plain: saying",
             "plain: queued 1",
             "plain: queued 2",
@@ -339,6 +339,26 @@ fn what_is_no_record_yet_stands_where_its_record_will() {
             "group: work",
             "  leaf: call 0 of 2",
             "  leaf: call 1 of 2",
+            "  leaf: thinking",
+        ]
+    );
+    assert_eq!(
+        zoomed(&mirror, Zoom::Story),
+        [
+            "plain: prompt",
+            "group closed: work",
+            "  leaf: call 0 of 2",
+            "  leaf: call 1 of 2",
+            "  leaf: thinking",
+        ]
+    );
+    assert_eq!(
+        zoomed(&mirror, Zoom::All),
+        [
+            "plain: prompt",
+            "group: work",
+            "  leaf open: call 0 of 2",
+            "  leaf open: call 1 of 2",
             "  leaf open: thinking",
         ]
     );
@@ -396,7 +416,7 @@ fn the_arguments_of_a_call_that_is_no_record_yet_stand_for_themselves() {
         outline(&mirror),
         [
             "plain: prompt",
-            "leaf open: thinking",
+            "leaf: thinking",
             "plain: saying",
             "plain: calling",
         ]

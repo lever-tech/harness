@@ -165,6 +165,7 @@ fn resting_run(stopped: bool) {
         connection
             .send(&Up::Stop {
                 session: format!("{id}/w"),
+                children: true,
             })
             .unwrap();
     } else {

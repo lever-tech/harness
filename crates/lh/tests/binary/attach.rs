@@ -754,21 +754,29 @@ mod appearance;
 #[path = "attach/sharing.rs"]
 mod sharing;
 
-/// The independent terminal issues one stop for the whole accepted tree.
+/// The independent terminal issues staged Ctrl+C: first cancels the parent
+/// without stopping its child, second cancels the child too.
 pub(crate) fn stop_tree(root: &Path, state: &Path, session: &str) {
     let mut tty = Pty::attach(root, state, Some(session));
     assert_eq!(tty.session(state), session);
+    tty.shown("1 agent at work");
+    let cancelled = |id: &str| {
+        journal(state, id).iter().any(|record| {
+            matches!(
+                record,
+                Record::Done(done) if done.outcome == lh_session::record::Outcome::Cancelled
+            )
+        })
+    };
+    let child = format!("{session}/w");
     tty.send(b"\x03");
-    tty.until("parent and child cancelled", |_| {
-        [session.to_owned(), format!("{session}/w")]
-            .iter()
-            .all(|id| {
-                journal(state, id).iter().any(|record| {
-                    matches!(record,
-                Record::Done(done) if done.outcome == lh_session::record::Outcome::Cancelled)
-                })
-            })
-    });
+    tty.until("parent cancelled", |_| cancelled(session));
+    assert!(
+        !cancelled(&child),
+        "first Ctrl+C should stop only the primary session"
+    );
+    tty.send(b"\x03");
+    tty.until("child cancelled", |_| cancelled(&child));
     tty.quit();
 }
 

@@ -101,8 +101,12 @@ pub trait Workers {
         Err(Error::new("ShellUnchangeable"))
     }
 
-    /// The session goes on as the last `remake` said, or as it was.
-    fn adopt(&mut self, _taken: bool) {}
+    /// Keeps the last `remake` staged until `adopt` installs it, or drops it
+    /// without touching an already pending remake.
+    fn accept_remake(&mut self, _accepted: bool) {}
+
+    /// Installs the staged remake so requests and calls from now on use it.
+    fn adopt(&mut self) {}
 
     /// Whether the network has a route out.
     fn reachable(&mut self) -> bool {
@@ -433,6 +437,8 @@ pub struct Actor<W> {
     told: (Seq, Option<At>, Option<String>, usize, u64),
     mark: u64,
     fault: Option<String>,
+    /// The directory each shell currently runs in, by name.
+    current_cwd: BTreeMap<String, PathBuf>,
     /// The directory each shell ran in before, by name: where a target of
     /// `-` goes back to.
     previous_cwd: BTreeMap<String, PathBuf>,
@@ -540,6 +546,12 @@ impl<W: Workers> Actor<W> {
     fn around(machine: Machine, log: Log, workers: W) -> (Self, Receiver<Mail>) {
         let (inbox, mailbox) = mailbox();
         let shown = Shown::of(&None, machine.deadline(), machine.runtime());
+        let current_cwd = machine
+            .state()
+            .shells()
+            .iter()
+            .filter_map(|shell| shell.cwd.clone().map(|cwd| (shell.name.clone(), cwd)))
+            .collect();
 
         let actor = Self {
             machine,
@@ -557,6 +569,7 @@ impl<W: Workers> Actor<W> {
             told: (0, None, None, 0, 0),
             mark: 0,
             fault: None,
+            current_cwd,
             previous_cwd: BTreeMap::new(),
         };
         (actor, mailbox)
@@ -756,7 +769,7 @@ impl<W: Workers> Actor<W> {
             Ok(Some(remade)) => remade,
             Ok(None) => return Ok(()),
             Err(error) => {
-                self.workers.adopt(false);
+                self.workers.accept_remake(false);
 
                 let came = self.perform(vec![Effect::Refused(error)]);
                 return self.finish(came);
@@ -782,7 +795,6 @@ impl<W: Workers> Actor<W> {
             ..SettingsChange::default()
         };
 
-        let before = self.cwds();
         let effects = self.machine.handle(
             Input::Settings {
                 change: Box::new(change),
@@ -792,11 +804,7 @@ impl<W: Workers> Actor<W> {
 
         let rejected = |effect: &Effect| matches!(effect, Effect::Refused(_) | Effect::Fault(_));
         let taken = !effects.iter().any(rejected);
-        self.workers.adopt(taken);
-
-        if taken {
-            self.remember(before);
-        }
+        self.workers.accept_remake(taken);
 
         let came = self.perform(effects);
         self.finish(came)
@@ -867,18 +875,12 @@ impl<W: Workers> Actor<W> {
     }
 
     /// A change that names a profile, or a shell and the words it runs with,
-    /// and not what that means: the workers read that, the machine takes it,
-    /// and then the workers go on with what they read. A session at work
-    /// reads nothing: the machine refuses it.
+    /// and not what that means: the workers read that, the machine takes it
+    /// (immediately or deferred to the next step), and `Effect::Adopt` swaps
+    /// the workers over once the machine commits the settings.
     fn switch(&mut self, mut change: Box<SettingsChange>, now: Now) -> Vec<Effect> {
-        // Where each shell ran until now: one the session takes elsewhere
-        // keeps its old directory for the target `-`.
-        let before = self.cwds();
-
-        if self.machine.is_idle()
-            && let Err(error) = self.resolve(&mut change)
-        {
-            self.workers.adopt(false);
+        if let Err(error) = self.resolve(&mut change) {
+            self.workers.accept_remake(false);
 
             return vec![Effect::Refused(error)];
         }
@@ -886,42 +888,33 @@ impl<W: Workers> Actor<W> {
         let input = Input::Settings { change };
         let effects = self.machine.handle(input, now);
 
-        let refused = |effect: &Effect| matches!(effect, Effect::Refused(_));
-        let taken = !effects.iter().any(refused);
-        self.workers.adopt(taken);
-
-        if taken {
-            self.remember(before);
-        }
+        let rejected = |effect: &Effect| matches!(effect, Effect::Refused(_) | Effect::Fault(_));
+        let taken = !effects.iter().any(rejected);
+        self.workers.accept_remake(taken);
 
         effects
     }
 
-    /// Where each of the session's shells runs now.
-    fn cwds(&self) -> Vec<(String, Option<PathBuf>)> {
-        let cwd = |shell: &Shell| (shell.name.clone(), shell.cwd.clone());
-
-        (self.machine.state().shells().iter()).map(cwd).collect()
-    }
-
-    /// A shell that moved leaves the directory it ran in before, which is
-    /// where a target of `-` goes back to.
-    fn remember(&mut self, before: Vec<(String, Option<PathBuf>)>) {
-        for (name, was) in before {
-            let Some(was) = was else {
-                continue;
-            };
-            if self.cwd(&name).as_ref() != Some(&was) {
-                self.previous_cwd.insert(name, was);
+    /// Updates the tracked current and previous directories when a settings
+    /// record changes where a shell runs, so `-` goes back to its old directory.
+    fn track_cwds(&mut self, shells: &[Shell]) {
+        for shell in shells {
+            match &shell.cwd {
+                Some(now) => {
+                    if let Some(was) = self.current_cwd.get(&shell.name)
+                        && was != now
+                    {
+                        self.previous_cwd.insert(shell.name.clone(), was.clone());
+                    }
+                    self.current_cwd.insert(shell.name.clone(), now.clone());
+                }
+                None => {
+                    if let Some(was) = self.current_cwd.remove(&shell.name) {
+                        self.previous_cwd.insert(shell.name.clone(), was);
+                    }
+                }
             }
         }
-    }
-
-    /// The directory the shell `name` runs in now, when it has one.
-    fn cwd(&self, name: &str) -> Option<PathBuf> {
-        let shell = self.machine.state().shell(name)?;
-
-        shell.cwd.clone()
     }
 
     /// Fills in what `change` means: the frame, rules and shells of the
@@ -943,23 +936,27 @@ impl<W: Workers> Actor<W> {
         }
 
         if let Some((name, words)) = &change.shell {
+            let base = change
+                .shells
+                .as_deref()
+                .unwrap_or_else(|| self.machine.effective_shells());
             let target = if name.is_empty() {
-                let first = change
-                    .shells
-                    .as_deref()
-                    .unwrap_or_else(|| state.shells())
-                    .first()
-                    .map(|shell| shell.name.clone());
+                let first = base.first().map(|shell| shell.name.clone());
                 first.ok_or(Error::new("UnknownShell"))?
             } else {
                 name.clone()
             };
-            let current = state.shell(&target).and_then(|shell| shell.cwd.as_deref());
+            let current = base
+                .iter()
+                .find(|shell| shell.name == target)
+                .and_then(|shell| shell.cwd.as_deref());
             let previous = (self.previous_cwd.get(&target)).map(PathBuf::as_path);
             let resolved = self
                 .workers
                 .launch(&target, words, current, previous, state)?;
-            let shells = change.shells.get_or_insert_with(|| state.shells().to_vec());
+            let shells = change
+                .shells
+                .get_or_insert_with(|| self.machine.effective_shells().to_vec());
             let named = |shell: &&mut Shell| shell.name == target;
             let shell = shells.iter_mut().find(named);
 
@@ -986,6 +983,12 @@ impl<W: Workers> Actor<W> {
                         self.log.promote();
                     }
 
+                    if let Record::Settings(settings) = record.as_ref()
+                        && let Some(shells) = &settings.shells
+                    {
+                        self.track_cwds(shells);
+                    }
+
                     let seq = self.log.append(&record)?;
                     self.stream.record(&record);
 
@@ -994,6 +997,7 @@ impl<W: Workers> Actor<W> {
                 }
 
                 Effect::Sync => {}
+                Effect::Adopt => self.workers.adopt(),
 
                 Effect::Request { id, request } => {
                     self.workers.request(id, *request, self.inbox.clone());

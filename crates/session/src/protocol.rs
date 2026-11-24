@@ -29,7 +29,7 @@ use std::{
 
 /// The version of what goes over a connection: `Up`, `Down` and all they
 /// hold. Owner and client must agree on it.
-pub const VERSION: u32 = 22;
+pub const VERSION: u32 = 23;
 
 /// Reserved client id for a parent session submitting prompts to a child agent.
 pub const PARENT_CLIENT: &str = "0000000000000000";
@@ -210,9 +210,7 @@ pub enum Up {
     },
     /// Which profiles a new session can be of. `Profiles` or `Failed`
     /// answers by `tag`.
-    Profiles {
-        tag: u64,
-    },
+    Profiles { tag: u64 },
     /// Follow a session from its head on. When `after` is within the
     /// bounded catch-up window of the log head, `Event::Head` carries the
     /// missed records so a reconnecting client keeps its cache.
@@ -222,9 +220,7 @@ pub enum Up {
         after: Option<Seq>,
     },
     /// Stop following it.
-    Leave {
-        session: String,
-    },
+    Leave { session: String },
     /// Up to `limit` records ending at `before`, bounded by [`PAGE_BYTES`].
     /// `Page` or `Failed` answers by `tag`.
     Read {
@@ -251,22 +247,20 @@ pub enum Up {
     },
     /// The files a person can send along with a prompt in a session of
     /// `profile`. `Loadable` or `Failed` answers by `tag`.
-    Loadable {
-        tag: u64,
-        profile: String,
-    },
+    Loadable { tag: u64, profile: String },
     /// The prompts people wrote before, in any session. `Recall` answers
     /// by `tag`.
-    Recall {
-        tag: u64,
-    },
+    Recall { tag: u64 },
     /// Take queued prompts back.
-    Withdraw {
-        session: String,
-        inputs: Vec<u64>,
-    },
+    Withdraw { session: String, inputs: Vec<u64> },
+    /// Interrupt the current step and send queued prompts immediately.
+    Steer { session: String },
+    /// Stop the session's running turn; when `children` is true, also stop
+    /// busy descendants.
     Stop {
         session: String,
+        #[serde(default)]
+        children: bool,
     },
     /// The answer to the question about `call`. With a decline, `note` is
     /// what the user tells the model instead: it reads the words in the
@@ -281,21 +275,15 @@ pub enum Up {
     /// `to` is kept, and a batch of calls `to` is in is kept whole. The
     /// history keeps what came after, and a later rewind can return to it.
     /// `Done` or `Failed` answers by `tag`.
-    Rewind {
-        tag: u64,
-        session: String,
-        to: Seq,
-    },
+    Rewind { tag: u64, session: String, to: Seq },
     /// Go on with a turn that failed, was stopped or was cut by a restart:
     /// the model is asked again with the context as it is, and no new
     /// message. `Done` or `Failed` answers by `tag`.
-    Continue {
-        tag: u64,
-        session: String,
-    },
+    Continue { tag: u64, session: String },
     /// Change the session's settings; what is absent stays. An empty name
     /// clears it, and the effort `default` leaves the choice to the
-    /// provider: during a turn these wait for its end.
+    /// provider. While a request or call is in flight, changes apply at the
+    /// next step before the next request.
     ///
     /// A `profile` is one of `Profiles`, or empty for the default: the
     /// session goes on as the owner's configuration says of that profile
@@ -331,37 +319,22 @@ pub enum Up {
     /// `Done` answers once the exchange is written, and `Failed` a session
     /// at work, one whose conversation has not begun, or a request that did
     /// not reach the provider.
-    Warm {
-        tag: u64,
-        session: String,
-    },
+    Warm { tag: u64, session: String },
     /// The end of a turn, the `done` record `seq`, was looked at.
-    Seen {
-        session: String,
-        seq: Seq,
-    },
+    Seen { session: String, seq: Seq },
     /// Put a session away, with every agent beneath it: out of the list,
     /// kept on disk beside the sessions. Only one a person began, and only
     /// while nothing runs in it. `Gone` tells every list, and `Done` or
     /// `Failed` answers by `tag`.
-    Archive {
-        tag: u64,
-        session: String,
-    },
+    Archive { tag: u64, session: String },
     /// Delete a session, with every agent beneath it: out of the list, its
     /// files gone. Only one a person began, and only while nothing runs in
     /// it. `Deleted` tells every list, and `Done` or `Failed` answers by
     /// `tag`; `Done` comes once the files are gone.
-    Delete {
-        tag: u64,
-        session: String,
-    },
+    Delete { tag: u64, session: String },
     /// Bring back a session that was put away, by its whole id. Its brief
     /// tells every list, and `Done` or `Failed` answers by `tag`.
-    Restore {
-        tag: u64,
-        session: String,
-    },
+    Restore { tag: u64, session: String },
     /// Make a session again beside itself: a new one, begun by a person
     /// whatever `session` is, that holds what `session` holds now, with
     /// every agent beneath it. The two share nothing from then on: no
@@ -369,18 +342,12 @@ pub enum Up {
     /// copy is what an owner that died at that moment would have left, and
     /// opens as that does, its turn ended where it was. `Created` answers
     /// by `tag` with the copy's id, or `Failed`.
-    Fork {
-        tag: u64,
-        session: String,
-    },
+    Fork { tag: u64, session: String },
     /// The person did `what` in the client, with `session` on screen: a
     /// command that asks the owner for nothing, a session shown. It
     /// changes nothing and is answered by nothing: the owner keeps it
     /// with what it was asked, as how the person works.
-    Did {
-        session: String,
-        what: String,
-    },
+    Did { session: String, what: String },
 }
 
 /// What comes down to a client.
