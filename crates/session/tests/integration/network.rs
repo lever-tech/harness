@@ -1,7 +1,10 @@
 use super::common::*;
-use lh_core::status::Phase;
+use lh_core::{
+    error::{Error, Fact},
+    status::Phase,
+};
 use lh_session::{
-    machine::{Config, Effect, Input},
+    machine::{Config, Effect, Exchange, Input},
     record::{Outcome, Record},
     retry::{Budget, PROBE_MS},
 };
@@ -137,10 +140,16 @@ fn going_on_while_offline_resumes_at_once_with_the_pause_uncounted() {
     assert_eq!(retry_in(&session), 1_000);
 }
 
+/// A connection the sleep that ended at `slept_ms` cut.
+fn suspended(slept_ms: u64) -> Exchange {
+    let error = Error::new("Suspended").with(Fact::Detail("slept ms", slept_ms.to_string()));
+    exchange(Err(error), 0)
+}
+
 #[test]
-fn a_connection_sleep_cut_is_retried_at_once_and_uncounted() {
+fn a_connection_a_wake_cut_is_retried_at_once_and_uncounted() {
     let mut session = session(60_000);
-    session.reply(failed("Suspended", 0));
+    session.reply(suspended(1));
     assert_eq!(session.machine.deadline(), None);
     assert_eq!(pending(&session), Some(2));
     let named = session.log.iter().rev().find_map(|record| match record {
@@ -149,14 +158,18 @@ fn a_connection_sleep_cut_is_retried_at_once_and_uncounted() {
     });
     assert_eq!(named.as_deref(), Some("Suspended"));
 
-    // The count did not grow; a second cut is counted and waits.
-    session.reply(failed("Suspended", 0));
+    // The count did not grow; a second cut of the same wake is counted.
+    session.reply(suspended(1));
     assert_eq!(retry_in(&session), 500);
     probe(&mut session, true);
 
-    // A provider's fault asks no probe, and a stray answer leaves it be.
+    // A new wake is free again.
     session.pass(500);
     session.feed(Input::Tick);
+    session.reply(suspended(2));
+    assert_eq!(pending(&session), Some(4));
+
+    // A provider's fault asks no probe, and a stray answer leaves it be.
     session.reply(failed("HttpStatus", 503));
     assert_eq!(retry_in(&session), 1_000);
     assert!(!session.has(|effect| matches!(effect, Effect::Probe)));

@@ -97,8 +97,9 @@ TRANSIENT = frozenset({
     "ToolLimit",
 })
 
-# The statuses whose failure is worth a repeat, besides every server fault:
-# a request the far side refused too early or too often.
+# The statuses whose failure is worth a repeat: every server fault, and a
+# request the far side refused too early or too often.
+SERVER = range(500, 600)
 RETRYABLE_STATUS = frozenset({408, 425, 429})
 
 # A cancel that reported its usage was still metered; one that did not may
@@ -158,7 +159,7 @@ def reason(error):
 def transient(error, status):
     """Whether another attempt could cure this failure."""
     if error == "HttpStatus":
-        return status in RETRYABLE_STATUS or 500 <= status <= 599
+        return status in RETRYABLE_STATUS or status in SERVER
     return error in TRANSIENT
 
 

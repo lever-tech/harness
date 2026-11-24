@@ -4,7 +4,8 @@ use std::collections::BTreeSet;
 
 const AUDIT: &str = include_str!("../../../../scripts/audit-sessions.py");
 
-/// The text of the auditor's `name = ...` constant.
+/// The text of the auditor's `name = ...` constant: a line, or a frozenset
+/// of one name per line, without comments.
 fn constant(name: &str) -> &'static str {
     let start = AUDIT.find(&format!("\n{name} = ")).expect(name) + name.len() + 4;
     let rest = &AUDIT[start..];
@@ -31,12 +32,21 @@ fn the_auditor_knows_the_logs_version_types_and_transient_faults() {
     let types: BTreeSet<_> = expected.split('`').skip(1).step_by(2).collect();
     assert_eq!(quoted(constant("TYPES")), types);
 
-    let transient = BTreeSet::from(retry::TRANSIENT);
+    let transient = BTreeSet::from_iter(retry::NETWORK.into_iter().chain(retry::PROVIDER));
     assert_eq!(quoted(constant("TRANSIENT")), transient);
 
-    let listed: BTreeSet<u16> = constant("RETRYABLE_STATUS")
-        .split(|c: char| !c.is_ascii_digit())
-        .filter_map(|n| n.parse().ok())
-        .collect();
-    assert_eq!(listed, BTreeSet::from(retry::RETRYABLE_STATUS));
+    let numbers = |name| -> BTreeSet<u16> {
+        constant(name)
+            .split(|c: char| !c.is_ascii_digit())
+            .filter_map(|n| n.parse().ok())
+            .collect()
+    };
+    assert_eq!(
+        numbers("RETRYABLE_STATUS"),
+        BTreeSet::from(retry::RETRYABLE_STATUS)
+    );
+    assert_eq!(
+        numbers("SERVER"),
+        BTreeSet::from([retry::SERVER.start, retry::SERVER.end])
+    );
 }

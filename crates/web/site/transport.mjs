@@ -29,6 +29,10 @@ export const RETRY_CEILING_MS = 8_000;
 /** How many times an outage is retried before the person is asked. */
 export const RETRY_LIMIT = 8;
 
+/** After them, one slow retry every half minute, for half an hour. */
+export const SLOW_RETRY_MS = 30_000;
+const SLOW_RETRIES = 60;
+
 /** Room for the framing around one daemon line: `data: ` and a carriage return. */
 const FRAMING_BYTES = 8;
 const READ_BATCH = 64 * 1024;
@@ -405,7 +409,7 @@ export class Transport {
       this.lose(state, 'handshake', `the daemon did not become ready within ${Math.round(POST_DEADLINE_MS / 1000)} s`);
     }, POST_DEADLINE_MS);
 
-    this.hooks.onAttempt?.({ attempt: this.attempts, route });
+    if (this.attempts <= RETRY_LIMIT) this.hooks.onAttempt?.({ attempt: this.attempts, route });
     this.read(state).catch((error) => this.lose(state, kindOf(error), messageOf(error)));
   }
 
@@ -584,18 +588,16 @@ export class Transport {
       this.retry = null;
     }
 
-    if (this.attempts >= RETRY_LIMIT) {
-      this.hooks.onExhausted?.({ attempts: this.attempts });
-
-      return;
-    }
+    if (this.attempts >= RETRY_LIMIT + SLOW_RETRIES) return;
+    if (this.attempts === RETRY_LIMIT) this.hooks.onExhausted?.({ attempts: this.attempts });
 
     this.attempts += 1;
 
     const retry = this.attempts;
-    const delay = backoffDelay(retry);
+    const slow = retry > RETRY_LIMIT;
+    const delay = slow ? SLOW_RETRY_MS : backoffDelay(retry);
 
-    this.hooks.onWaiting?.({ retry, delay });
+    if (!slow) this.hooks.onWaiting?.({ retry, delay });
 
     this.retry = this.timers.setTimeout(() => {
       this.retry = null;
