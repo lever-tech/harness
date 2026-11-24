@@ -205,19 +205,14 @@ fn gg_pages_continuously_to_record_zero() {
 }
 
 /// Any input, a lost connection, or another session shown cancels a `g g`
-/// in flight; search reads back on its own, one page at a time.
+/// in flight, though the view is only put away; search reads back on its
+/// own, one page at a time.
 #[test]
 fn paging_back_to_the_start_is_cancelled_by_input_a_loss_or_a_switch() {
-    let cancels: [fn(&mut App); 4] = [
+    let cancels: [fn(&mut App); 3] = [
         |app| drop(press(app, char('j'))),
         |app| drop(app.handle(Occurrence::Paste("x".into()), 0)),
         |app| drop(app.handle(Occurrence::Lost(None), 10)),
-        |app| {
-            let briefs = vec![sessions::brief("root", 4), sessions::brief("other", 1)];
-            sessions::known(app, briefs, 0);
-            sessions::choose(app, "other");
-            sessions::choose(app, "root");
-        },
     ];
     for cancel in cancels {
         let mut app = loaded(16, turn_page(4, "prompt 4", "reply 4"));
@@ -226,6 +221,23 @@ fn paging_back_to_the_start_is_cancelled_by_input_a_loss_or_a_switch() {
         let intents = page(&mut app, tag, 8, turn_page(3, "prompt 3", "reply 3"));
         assert_eq!(read_intent(&intents), None);
     }
+
+    // A fork asked for before, made while the view pages back.
+    let mut app = loaded(16, turn_page(4, "prompt 4", "reply 4"));
+    press(&mut app, control('p'));
+    kind(&mut app, "fork");
+    let [Intent::Send(Up::Fork { tag: forked, .. })] = enter(&mut app)[..] else {
+        panic!("a fork asked for");
+    };
+    let (tag, _) = twice(&mut app, 'g').expect("page 8..12");
+    let made = Down::Created {
+        tag: forked,
+        session: "copy".into(),
+    };
+    app.handle(Occurrence::Down(made), 0);
+    assert_eq!(app.session(), "copy");
+    let intents = page(&mut app, tag, 8, turn_page(3, "prompt 3", "reply 3"));
+    assert_eq!(read_intent(&intents), None);
 
     let mut app = loaded(16, turn_page(4, "prompt 4", "reply 4"));
     let (tag, _) = twice(&mut app, 'g').expect("page 8..12");

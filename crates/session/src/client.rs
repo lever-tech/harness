@@ -78,17 +78,17 @@ pub fn encoded_bytes<T: Serialize + ?Sized>(value: &T) -> usize {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pending {
     pub tag: u64,
-    pub key: u64,
+    key: u64,
     pub text: String,
-    pub load: Vec<String>,
+    load: Vec<String>,
     /// Where the window ended when it was sent: what a reconciliation reads
     /// back to after a reconnect.
-    pub at: Seq,
+    at: Seq,
     /// Nothing has established whether the session took it.
     pub uncertain: bool,
     /// The connection generation its line last went out on: one replay per
     /// connection.
-    pub sent_in: u64,
+    sent_in: u64,
 }
 
 impl Pending {
@@ -296,17 +296,19 @@ impl Mirror {
         (self.answered.as_deref() != Some(call)).then_some(call)
     }
 
-    /// Begins tracking an outbound prompt and returns the `Up::Prompt` to send.
+    /// Begins tracking an outbound prompt under the next of `tag` and
+    /// returns the `Up::Prompt` to send.
     pub fn send_prompt(
         &mut self,
-        tag: u64,
+        tag: &mut u64,
         key: u64,
         text: String,
         load: Vec<String>,
         generation: u64,
     ) -> Up {
+        *tag = tag.saturating_add(1);
         let pending = Pending {
-            tag,
+            tag: *tag,
             key,
             text,
             load,
@@ -369,8 +371,11 @@ impl Mirror {
             } => {
                 // What was held is kept when `catchup` bridges
                 // `history.next()..next` cleanly. `glance` is already at
-                // `next`, so `catchup` is never re-applied to it.
-                let joins = self.history.next().checked_add(catchup.len() as Seq) == Some(next);
+                // `next`, so `catchup` is never re-applied to it. A first
+                // `Head` (none before, no loss after one) replaces.
+                let held = self.head.is_some() || self.resume.is_some();
+                let joins =
+                    held && self.history.next().checked_add(catchup.len() as Seq) == Some(next);
                 if joins {
                     if !catchup.is_empty() {
                         self.bytes.add(next - 1, bytes);
@@ -581,7 +586,7 @@ impl Mirror {
     pub fn trim(&mut self, max_bytes: usize) -> bool {
         let (first, next) = (self.history.first(), self.history.next());
         let keep = first.max(next.saturating_sub(self.max_records as Seq));
-        let keep = self.bytes.fit(keep, max_bytes).min(next);
+        let keep = self.bytes.fit(keep, max_bytes);
         if keep <= first {
             return false;
         }
@@ -597,6 +602,8 @@ impl Mirror {
     /// The connection went, or an event did not follow the last. The
     /// records are kept; what only a live connection tells is not, nothing
     /// is taken until the next `Head`, and a pending prompt is uncertain.
+    /// After a gap `Done`/`Failed` still settle it, and the `Head` that
+    /// follows decides its uncertainty again.
     pub fn lose(&mut self) {
         if self.head.take().is_some() {
             self.resume = Some(self.history.first());
@@ -748,6 +755,7 @@ mod tests {
     fn subscribes_reads_and_resubscribes_after_a_gap() {
         let mut mirror = Mirror::new("s1", PAGE_RECORDS);
         let mut tag = 0;
+        mirror.lose();
         assert_eq!(mirror.want(&mut tag, false), subscribe(None));
         assert_eq!(mirror.want(&mut tag, false), WantStep::Idle);
 
@@ -792,13 +800,85 @@ mod tests {
         assert!(!mirror.earlier_fits());
         assert_eq!(mirror.window_bytes(), 60);
 
-        assert!(mirror.trim(0));
-        assert_eq!((mirror.window_bytes(), mirror.held()), (0, 0));
-
         // A window that replaces the old one is whole again.
         mirror.lose();
         mirror.apply(head(5), CLIENT, 10, 0);
         assert!(!mirror.trimmed());
+        assert_eq!(mirror.window_bytes(), 0);
+
+        // Reading back stops at the record bound.
+        let mut mirror = Mirror::new("s1", PAGE_RECORDS).bounded(4, usize::MAX);
+        mirror.apply(head(10), CLIENT, 0, 0);
+        let (read_tag, before, limit) = read(&mut mirror, &mut tag, true);
+        assert_eq!((before, limit), (10, 4));
+        let page = (6..10).map(|_| message("r")).collect();
+        mirror.page(read_tag, 6, page, CLIENT, 1);
+        assert_eq!(mirror.want(&mut tag, true), WantStep::Capped);
+    }
+
+    #[test]
+    fn a_page_or_a_failure_that_does_not_answer_the_read_in_flight_is_refused() {
+        use PageOutcome::{Disjoint, Unmatched};
+        let reading = || {
+            let mut mirror = Mirror::new("s1", 2);
+            mirror.apply(head(4), CLIENT, 0, 0);
+            mirror.apply(record(4, message("4")), CLIENT, 0, 1);
+            let (tag, ..) = read(&mut mirror, &mut 0, false);
+            (mirror, tag)
+        };
+
+        // (another tag, the window trimmed meanwhile, from, records)
+        for (other, trim, from, len, outcome) in [
+            (1, false, 2, 2, Unmatched),
+            (0, true, 3, 2, Disjoint),
+            (0, false, 1, 2, Disjoint),
+            (0, false, 1, 3, Disjoint),
+            (0, false, 4, 0, Disjoint),
+        ] {
+            let (mut mirror, tag) = reading();
+            if trim {
+                mirror.trim(0);
+            }
+            let records = (0..len).map(|_| message("r")).collect();
+            assert_eq!(mirror.page(tag + other, from, records, CLIENT, 1), outcome);
+            assert_eq!(mirror.capped(), outcome == Disjoint);
+        }
+
+        let (mut mirror, tag) = reading();
+        assert!(!mirror.settle_read_failed(tag + 1));
+        assert!(mirror.settle_read_failed(tag) && mirror.capped() && !mirror.reading());
+    }
+
+    #[test]
+    fn after_a_gap_a_pending_prompt_settles_by_tag_or_by_the_catchup_of_a_joining_head() {
+        let mut mirror = Mirror::new("s1", PAGE_RECORDS);
+        mirror.apply(head(0), CLIENT, 0, 0);
+        let mut tag = 0;
+        mirror.send_prompt(&mut tag, 7, "hello".into(), Vec::new(), 1);
+        let gap = mirror.apply(record(5, message("x")), CLIENT, 0, 1);
+        assert_eq!(gap, EventOutcome::Gap);
+        assert!(mirror.pending().unwrap().uncertain);
+        assert!(mirror.settle(tag).is_some());
+
+        mirror.send_prompt(&mut tag, 8, "again".into(), Vec::new(), 1);
+        let head = Event::Head {
+            next: 2,
+            glance: Box::default(),
+            status: None,
+            runtime: Runtime::default(),
+            catchup: vec![message("0"), input(8)],
+        };
+        let joined = Some(true);
+        assert_eq!(
+            mirror.apply(head, CLIENT, 0, 30),
+            EventOutcome::Applied { joined }
+        );
+        assert!(mirror.pending().is_none());
+
+        // Charged through its last record: trimming it drops the whole batch.
+        assert_eq!(mirror.window_bytes(), 30);
+        assert!(mirror.trim(29));
+        assert_eq!(mirror.history().first(), 2);
     }
 
     #[test]
@@ -806,7 +886,8 @@ mod tests {
         let mut mirror = Mirror::new("s1", PAGE_RECORDS);
         mirror.apply(head(1), CLIENT, 0, 0);
 
-        let up = mirror.send_prompt(10, 1, "hello".into(), vec!["skill/a.md".into()], 1);
+        let mut tag = 9;
+        let up = mirror.send_prompt(&mut tag, 1, "hello".into(), vec!["skill/a.md".into()], 1);
         let Up::Prompt {
             tag: 10,
             key: 1,
@@ -820,11 +901,11 @@ mod tests {
         assert!(mirror.settle(10).is_some());
         assert!(mirror.pending().is_none());
 
-        mirror.send_prompt(11, 2, "again".into(), Vec::new(), 1);
+        mirror.send_prompt(&mut tag, 2, "again".into(), Vec::new(), 1);
         mirror.lose();
         assert!(mirror.pending().unwrap().uncertain);
         mirror.apply(head(1), CLIENT, 10, 0);
-        let mut tag = 20;
+        tag = 20;
         let replayed = mirror.replay_pending(&mut tag, 2);
         assert!(matches!(
             replayed,
@@ -868,7 +949,7 @@ mod tests {
         let lost = |key| {
             let mut mirror = Mirror::new("s1", PAGE_RECORDS);
             mirror.apply(head(1), CLIENT, 0, 0);
-            mirror.send_prompt(10, key, "hello".into(), Vec::new(), 1);
+            mirror.send_prompt(&mut 9, key, "hello".into(), Vec::new(), 1);
             mirror.lose();
             mirror
         };

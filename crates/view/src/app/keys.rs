@@ -361,12 +361,11 @@ impl App {
 
         self.wrote(&text);
 
-        self.tag += 1;
         self.key += 1;
         let up = self
             .view
             .mirror
-            .send_prompt(self.tag, self.key, text, load, 0);
+            .send_prompt(&mut self.tag, self.key, text, load, 0);
         intents.push(Intent::Send(up));
         self.view.outline.follow();
     }

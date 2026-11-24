@@ -164,7 +164,11 @@ impl View {
         let live_reply = !self.mirror.stream.is_empty();
         let recorded = page::recorded(&self.mirror, &event);
 
-        let bytes = encoded_bytes(&event);
+        let bytes = match &event {
+            Event::Record { record, .. } => encoded_bytes(record),
+            Event::Head { catchup, .. } => encoded_bytes(catchup),
+            _ => 0,
+        };
         match self.mirror.apply(event, Some(client), now_ms, bytes) {
             EventOutcome::Ignored => return None,
             EventOutcome::Gap => {

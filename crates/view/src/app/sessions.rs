@@ -58,6 +58,8 @@ impl App {
             view
         });
         let mut last = std::mem::replace(&mut self.view, next);
+        // Only the view on screen reads further back.
+        last.fetch = super::view::Fetch::None;
 
         // A session that was put away is not one to come back to.
         if !std::mem::take(&mut self.orphan) {
