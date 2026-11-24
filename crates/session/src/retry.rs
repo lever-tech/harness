@@ -5,37 +5,42 @@
 use lh_core::{error::Error, time::Moment};
 
 /// Faults that left no reply and may leave one on a repeat: network faults,
-/// an empty reply, provider errors, retryable HTTP statuses, and tool calls
-/// that cannot be answered. Malformed data, authorization, and a reply the
-/// provider ended itself are final: the same request gets the same answer.
+/// an empty reply, provider errors, and tool calls that cannot be answered.
+/// Malformed data, authorization, and a reply the provider ended itself are
+/// final: the same request gets the same answer. The first `NETWORK` are
+/// faults of the path to the provider; `Suspended` is a connection the
+/// machine's sleep cut.
+pub const TRANSIENT: [&str; 12] = [
+    "LookupFailed",
+    "ConnectFailed",
+    "ConnectLimit",
+    "TransportFailed",
+    "RequestTimeout",
+    "IncompleteStream",
+    "Suspended",
+    Error::EMPTY_RESPONSE,
+    "ProviderError",
+    "InvalidToolCall",
+    "DuplicateToolCall",
+    "ToolLimit",
+];
+
+const NETWORK: usize = 7;
+
+/// HTTP statuses worth a repeat besides every server fault: a request the
+/// far side refused too early or too often.
+pub const RETRYABLE_STATUS: [u16; 3] = [408, 425, 429];
+
 pub fn transient(error: &Error, status: u16) -> bool {
-    network_fault(error)
-        || match error.name() {
-            Error::EMPTY_RESPONSE
-            | "ProviderError"
-            | "InvalidToolCall"
-            | "DuplicateToolCall"
-            | "ToolLimit" => true,
-
-            "HttpStatus" => matches!(status, 408 | 425 | 429 | 500..=599),
-
-            _ => false,
-        }
+    match error.name() {
+        "HttpStatus" => RETRYABLE_STATUS.contains(&status) || (500..600).contains(&status),
+        name => TRANSIENT.contains(&name),
+    }
 }
 
 /// Transient faults of the path to the provider rather than the provider.
-/// `Suspended` is a connection the machine's sleep cut.
 pub fn network_fault(error: &Error) -> bool {
-    matches!(
-        error.name(),
-        "LookupFailed"
-            | "ConnectFailed"
-            | "ConnectLimit"
-            | "TransportFailed"
-            | "RequestTimeout"
-            | "IncompleteStream"
-            | "Suspended"
-    )
+    TRANSIENT[..NETWORK].contains(&error.name())
 }
 
 /// How often a session paused offline asks whether the network is back.
@@ -187,5 +192,7 @@ mod tests {
         assert!(!transient(&Error::new("HttpStatus"), 400));
         assert!(!transient(&Error::new("HttpStatus"), 401));
         assert!(!transient(&Error::new("ResponseLimit"), 200));
+        assert!(network_fault(&Error::new("Suspended")));
+        assert!(!network_fault(&Error::new(Error::EMPTY_RESPONSE)));
     }
 }
