@@ -7,11 +7,12 @@ pub mod sse;
 
 use lh_core::{
     base64, compaction, conversation, diagnostic, digest, error, json, media, model, record, text,
-    time, url, usage,
+    time, usage,
 };
 
 pub mod anthropic;
 pub mod chat;
+pub mod gemini;
 pub mod responses;
 
 pub mod request;
@@ -302,6 +303,7 @@ fn check(message: &Message) -> Result<()> {
         Wire::OpenaiResponses => responses::validate_replay(message),
         Wire::ChatCompletions => chat::validate_replay(message),
         Wire::AnthropicMessages => anthropic::validate_replay(message),
+        Wire::GeminiInteractions => gemini::validate_replay(message),
     }
 }
 /// The request body to `to`. `digest` hashes the prefix and the call IDs
@@ -355,6 +357,7 @@ pub(crate) fn request(
             }
         }
         Wire::AnthropicMessages => anthropic::request(to, tools, &messages, urls, digest)?,
+        Wire::GeminiInteractions => gemini::request(to, tools, &messages, urls, digest)?,
     };
     request.unsent += unsent;
 
@@ -402,12 +405,22 @@ const ANTHROPIC_RESERVED: &[&str] = &[
     "system",
     "tools",
 ];
+const GEMINI_RESERVED: &[&str] = &[
+    "generation_config",
+    "input",
+    "model",
+    "store",
+    "stream",
+    "system_instruction",
+    "tools",
+];
 
-fn reserved_keys(wire: Wire) -> &'static [&'static str] {
+pub fn reserved_keys(wire: Wire) -> &'static [&'static str] {
     match wire {
         Wire::ChatCompletions => CHAT_RESERVED,
         Wire::OpenaiResponses => RESPONSES_RESERVED,
         Wire::AnthropicMessages => ANTHROPIC_RESERVED,
+        Wire::GeminiInteractions => GEMINI_RESERVED,
     }
 }
 
@@ -432,7 +445,8 @@ fn seals(wire: Wire, endpoint: &str, model: &str, message: &Message) -> bool {
         || summary(replay).unwrap_or_default() == message.reasoning.as_deref().unwrap_or("");
     replay.endpoint == endpoint
         && replay.wire == wire
-        && (wire == Wire::AnthropicMessages || replay.model == model)
+        && (matches!(wire, Wire::AnthropicMessages | Wire::GeminiInteractions)
+            || replay.model == model)
         && said
         && check(message).is_ok()
 }
@@ -456,6 +470,7 @@ fn summary(replay: &Replay) -> Option<String> {
     match replay.wire {
         Wire::OpenaiResponses => responses::summary(replay),
         Wire::AnthropicMessages => anthropic::summary(replay),
+        Wire::GeminiInteractions => gemini::summary(replay),
         Wire::ChatCompletions => None,
     }
 }
@@ -552,9 +567,10 @@ mod tests {
                 Reasoning::Text,
             ),
         ] {
-            let host = url::backend_host(endpoint);
-            assert_eq!(request::reasoning(host.as_deref()), reasoning);
+            let dialect = model::Dialect::detect(Wire::ChatCompletions, endpoint);
+            assert_eq!(request::reasoning(dialect), reasoning);
         }
+        assert_eq!(request::reasoning(model::Dialect::ChatGpt), Reasoning::Text);
     }
 
     #[test]
@@ -562,11 +578,7 @@ mod tests {
         let system = Message::text(Role::System, "-".into());
         let digest: Digest = |_| [0; 32];
 
-        for wire in [
-            Wire::ChatCompletions,
-            Wire::OpenaiResponses,
-            Wire::AnthropicMessages,
-        ] {
+        for wire in Wire::ALL {
             let mut actual = std::collections::BTreeSet::new();
             for reasoning in [Reasoning::Text, Reasoning::Content, Reasoning::Gemini] {
                 let to = Target {

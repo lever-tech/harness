@@ -476,6 +476,11 @@ impl Machine {
     /// Authoritative runtime affordances and context gauge derived from the
     /// current machine state and configuration.
     pub fn runtime(&self) -> Runtime {
+        let efforts = self.config.efforts.clone().or_else(|| {
+            self.state
+                .frame()
+                .map(|frame| frame.wire.efforts().to_vec())
+        });
         Runtime {
             ended: self.state.ended().cloned(),
             can_continue: self.is_idle() && self.resumable().is_some(),
@@ -483,6 +488,7 @@ impl Machine {
             context_used: self.compaction_context(),
             context_tokens: self.compaction_threshold(),
             pending_settings: self.settings_pending(),
+            efforts,
         }
     }
 

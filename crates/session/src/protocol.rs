@@ -136,6 +136,8 @@ pub struct Runtime {
     pub context_tokens: Option<u64>,
     #[serde(default)]
     pub pending_settings: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub efforts: Option<Vec<Effort>>,
 }
 
 /// What every version reads of a first message, up or down, whatever else

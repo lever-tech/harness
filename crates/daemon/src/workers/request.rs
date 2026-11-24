@@ -4,7 +4,7 @@ use crate::actor::Handle;
 use lh_core::{
     conversation::Message,
     error::{Error, Fact, Result},
-    model::{CacheTtl, Wire},
+    model::{CacheTtl, Dialect, Wire},
     usage::{Cost, Usage},
 };
 use lh_host::{
@@ -161,11 +161,11 @@ fn perform(
         .as_deref()
         .map(|command| auth::api_key(config, command, flag, &settings.clock))
         .transpose()?;
-    let backend = lh_core::url::backend_host(&request.frame.endpoint);
+    let dialect = request.frame.dialect;
     let headers = request_headers(
         settings,
         request.frame.wire,
-        backend.as_deref(),
+        dialect,
         secret.as_deref(),
         key,
     );
@@ -176,13 +176,22 @@ fn perform(
         http_request(&encoded.bytes, &headers),
         flag,
     )?;
-    evidence.status = response.status;
-    evidence.request_id = inference::request_id(&response);
-    evidence.retry_after_ms = inference::retry_after(&response)
-        .filter(|_| matches!(response.status, 429 | 500..=599))
+    let head = Head {
+        status: response.status,
+        event_stream: inference::event_stream(&response),
+        retry_after: inference::retry_after(&response),
+        request_id: inference::request_id(&response),
+        affinity: inference::codex_turn_state(&response),
+    };
+    evidence.status = head.status;
+    evidence.request_id.clone_from(&head.request_id);
+    evidence.retry_after_ms = head
+        .retry_after
+        .filter(|_| lh_core::diagnostic::honors_retry_after(head.status))
         .map(|seconds| seconds.saturating_mul(1000));
     let mut reply = Response {
         response,
+        head,
         clock: &settings.clock,
         secret: secret.as_deref(),
         id,
@@ -192,7 +201,7 @@ fn perform(
     };
     let decoded = match request.frame.wire {
         lh_core::model::Wire::ChatCompletions => {
-            let decoder = wire::chat::Decoder::new(reasoning(backend.as_deref()));
+            let decoder = wire::chat::Decoder::new(reasoning(dialect));
             stream::decode(decoder, &mut reply, started)
         }
         lh_core::model::Wire::OpenaiResponses => {
@@ -200,6 +209,9 @@ fn perform(
         }
         lh_core::model::Wire::AnthropicMessages => {
             stream::decode(wire::anthropic::Decoder::default(), &mut reply, started)
+        }
+        lh_core::model::Wire::GeminiInteractions => {
+            stream::decode(wire::gemini::Decoder::default(), &mut reply, started)
         }
     };
     evidence.result = decoded.result.map_err(|error| {
@@ -222,7 +234,7 @@ fn perform(
     evidence.request_id = decoded.request_id;
     record_affinity(
         settings,
-        backend.as_deref(),
+        dialect,
         decoded.status,
         evidence.result.is_ok(),
         decoded.affinity,
@@ -261,7 +273,7 @@ fn http_request<'a>(body: &'a [u8], headers: &'a [(String, String)]) -> http::Re
 fn request_headers(
     settings: &Settings,
     wire: Wire,
-    backend: Option<&str>,
+    dialect: Dialect,
     secret: Option<&str>,
     key: &str,
 ) -> Vec<(String, String)> {
@@ -270,19 +282,19 @@ fn request_headers(
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clone();
-    inference::headers(wire, backend, secret, key, affinity.as_deref())
+    inference::headers(wire, dialect, secret, key, affinity.as_deref())
 }
 
 /// Keeps the latest ChatGPT turn-state affinity in memory only after a 200 OK
 /// exchange succeeds; never logs or persists it.
 fn record_affinity(
     settings: &Settings,
-    backend: Option<&str>,
+    dialect: Dialect,
     status: u16,
     ok: bool,
     affinity: Option<String>,
 ) {
-    if backend == Some("chatgpt.com")
+    if dialect == Dialect::ChatGpt
         && status == 200
         && ok
         && let Some(affinity) = affinity
@@ -317,6 +329,7 @@ fn cold_estimate(
 
 struct Response<'a, 'http> {
     response: http::Response<'http>,
+    head: Head,
     clock: &'a Clock,
     secret: Option<&'a str>,
     id: u64,
@@ -354,13 +367,7 @@ impl Reply for Response<'_, '_> {
     }
     /// Reports the response head without payloads or credentials.
     fn head(&self) -> Head {
-        Head {
-            status: self.response.status,
-            event_stream: inference::event_stream(&self.response),
-            retry_after: inference::retry_after(&self.response),
-            request_id: inference::request_id(&self.response),
-            affinity: inference::codex_turn_state(&self.response),
-        }
+        self.head.clone()
     }
     /// Reports transport bytes actually read, not decoded text length.
     fn bytes(&self) -> usize {
@@ -497,36 +504,30 @@ mod tests {
         .unwrap();
         let mut host = super::super::Host::new(config, dir.path(), &born, clock.clone());
         let settings = host.settings.clone();
-        let sent = |backend| {
-            let headers = request_headers(
-                &settings,
-                Wire::OpenaiResponses,
-                Some(backend),
-                None,
-                "sess",
-            );
+        let sent = |dialect| {
+            let headers = request_headers(&settings, Wire::OpenaiResponses, dialect, None, "sess");
             let turn = headers
                 .into_iter()
                 .find(|(name, _)| name == "x-codex-turn-state");
             turn.map(|(_, value)| value)
         };
 
-        // Only a successful 200 from chatgpt.com is kept, and a later
+        // Only a successful 200 on the ChatGPT dialect is kept, and a later
         // failure leaves it.
         let replies = [
-            ("chatgpt.com", 429, false, "limited"),
-            ("chatgpt.com", 200, false, "broken"),
-            ("api.openai.com", 200, true, "elsewhere"),
-            ("chatgpt.com", 200, true, "kept"),
-            ("chatgpt.com", 500, false, "failed"),
+            (Dialect::ChatGpt, 429, false, "limited"),
+            (Dialect::ChatGpt, 200, false, "broken"),
+            (Dialect::Standard, 200, true, "elsewhere"),
+            (Dialect::ChatGpt, 200, true, "kept"),
+            (Dialect::ChatGpt, 500, false, "failed"),
         ];
-        for (index, (backend, status, ok, token)) in replies.into_iter().enumerate() {
-            assert_eq!(sent("chatgpt.com").is_some(), index > 3);
-            record_affinity(&settings, Some(backend), status, ok, Some(token.into()));
+        for (index, (dialect, status, ok, token)) in replies.into_iter().enumerate() {
+            assert_eq!(sent(Dialect::ChatGpt).is_some(), index > 3);
+            record_affinity(&settings, dialect, status, ok, Some(token.into()));
         }
 
-        assert_eq!(sent("chatgpt.com").as_deref(), Some("kept"));
-        assert_eq!(sent("api.openai.com"), None);
+        assert_eq!(sent(Dialect::ChatGpt).as_deref(), Some("kept"));
+        assert_eq!(sent(Dialect::Standard), None);
 
         // The token never reaches a record, and a remade profile forgets it.
         let shells = lh_host::config::shells(&settings.config, &[], &[], dir.path()).unwrap();

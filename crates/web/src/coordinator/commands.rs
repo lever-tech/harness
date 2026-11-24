@@ -97,9 +97,17 @@ impl Coordinator {
             (Action::Profile, Some(profile)) => self.set(session, None, None, Some(profile), None),
 
             (Action::Effort, None) => {
-                let efforts =
-                    Effort::ALL.map(|effort| (effort.label().into(), effort.label().into()));
-                self.ask(command, None, efforts.into());
+                let offered = self
+                    .current_mirror()
+                    .runtime
+                    .efforts
+                    .as_deref()
+                    .unwrap_or(&Effort::ALL);
+                let efforts: Vec<_> = offered
+                    .iter()
+                    .map(|effort| (effort.label().into(), effort.label().into()))
+                    .collect();
+                self.ask(command, None, efforts);
             }
             (Action::Effort, Some(label)) => match Effort::parse(&label) {
                 Some(effort) => self.set(session, None, Some(effort), None, None),

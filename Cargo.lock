@@ -88,6 +88,7 @@ dependencies = [
  "lh-terminal",
  "lh-testkit",
  "lh-view",
+ "lh-wire",
  "libc",
  "rustls",
  "serde_json",

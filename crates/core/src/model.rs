@@ -12,19 +12,85 @@ pub enum Wire {
     ChatCompletions,
     OpenaiResponses,
     AnthropicMessages,
+    GeminiInteractions,
 }
 impl Wire {
     /// Every wire, in the order a picker offers them.
-    pub const ALL: [Self; 3] = [
+    pub const ALL: [Self; 4] = [
         Self::ChatCompletions,
         Self::OpenaiResponses,
         Self::AnthropicMessages,
+        Self::GeminiInteractions,
     ];
-    /// Efforts the wire takes: Claude has no `none` or `minimal`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ChatCompletions => "chat_completions",
+            Self::OpenaiResponses => "openai_responses",
+            Self::AnthropicMessages => "anthropic_messages",
+            Self::GeminiInteractions => "gemini_interactions",
+        }
+    }
+    /// Efforts the wire takes: Claude has no `none` or `minimal`; Gemini
+    /// Interactions takes `minimal`, `low`, `medium`, `high`, `xhigh` plus `default`.
     pub fn efforts(self) -> &'static [Effort] {
         match self {
             Self::AnthropicMessages => &Effort::ANTHROPIC,
+            Self::GeminiInteractions => &Effort::GEMINI,
             _ => &Effort::ALL,
+        }
+    }
+}
+
+/// Provider-specific wire dialect layered on top of a base `Wire`: thinking
+/// transport, session/affinity headers, and compatibility quirks. Auto-detected
+/// from the HTTPS endpoint host when unset, or declared explicitly in config so
+/// proxies, gateways, and offline tests get identical behavior.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Dialect {
+    #[default]
+    Standard,
+    Gemini,
+    #[serde(rename = "opencode")]
+    OpenCode,
+    #[serde(rename = "chatgpt")]
+    ChatGpt,
+}
+impl Dialect {
+    /// Every dialect, in documentation order.
+    pub const ALL: [Self; 4] = [Self::Standard, Self::Gemini, Self::OpenCode, Self::ChatGpt];
+
+    pub fn is_standard(&self) -> bool {
+        *self == Self::Standard
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Gemini => "gemini",
+            Self::OpenCode => "opencode",
+            Self::ChatGpt => "chatgpt",
+        }
+    }
+
+    /// Whether this dialect is valid on `wire`.
+    pub fn valid_for(self, wire: Wire) -> bool {
+        match self {
+            Self::Standard => true,
+            Self::Gemini | Self::OpenCode => wire == Wire::ChatCompletions,
+            Self::ChatGpt => wire == Wire::OpenaiResponses,
+        }
+    }
+
+    /// Infers the dialect from `wire` and an HTTPS `endpoint` host. Plaintext
+    /// `http://` endpoints never auto-detect vendor dialects so credentials and
+    /// routing tokens are not implicitly attached over unencrypted links.
+    pub fn detect(wire: Wire, endpoint: &str) -> Self {
+        match (wire, crate::url::backend_host(endpoint).as_deref()) {
+            (Wire::ChatCompletions, Some(crate::url::GEMINI_HOST)) => Self::Gemini,
+            (Wire::ChatCompletions, Some("opencode.ai")) => Self::OpenCode,
+            (Wire::OpenaiResponses, Some("chatgpt.com")) => Self::ChatGpt,
+            _ => Self::Standard,
         }
     }
 }
@@ -86,6 +152,15 @@ impl Effort {
         Self::High,
         Self::XHigh,
         Self::Max,
+    ];
+    /// Gemini Interactions vocabulary, in picker order.
+    pub(crate) const GEMINI: [Self; 6] = [
+        Self::Default,
+        Self::Minimal,
+        Self::Low,
+        Self::Medium,
+        Self::High,
+        Self::XHigh,
     ];
     pub fn parse(value: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|effort| effort.label() == value)

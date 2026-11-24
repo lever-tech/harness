@@ -80,12 +80,12 @@ impl Decoder {
         let started = self.id.is_some();
         match name {
             "error" | "response.failed" => {
-                let error = match name {
+                let inner = match name {
                     "error" => value,
-                    _ => &value["response"]["error"],
+                    _ => value.get("response").unwrap_or(value),
                 };
-                self.out.failure = Some(crate::diagnostic::Provider::parse(error));
-                Err(Error::new("ProviderError"))
+                self.out.failure = Some(provider_failure(value, inner));
+                Err(Error::new(Error::PROVIDER_ERROR))
             }
             // Streamed before the item that holds it.
             "response.refusal.delta" | "response.refusal.done" => {
@@ -97,7 +97,7 @@ impl Decoder {
             }
             _ if !started || name == "response.created" => Err(Error::new("InvalidStream")),
             "response.incomplete" => {
-                self.end(field(value, "response")?, name)?;
+                self.incomplete(value, field(value, "response")?)?;
                 self.incomplete = true;
                 Ok(())
             }
@@ -107,7 +107,7 @@ impl Decoder {
             "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
                 self.delta(value, "reasoning")
             }
-            "response.completed" => self.completed(field(value, "response")?),
+            "response.completed" => self.completed(value, field(value, "response")?),
             // Parts are shown apart, as `summary` joins them on replay.
             "response.reasoning_summary_part.added" if !self.out.reasoning.is_empty() => {
                 append(&mut self.out.reasoning, "\n\n", conversation::TEXT_LIMIT)
@@ -125,23 +125,18 @@ impl Decoder {
             _ => Ok(()),
         }
     }
-    /// Shared terminal identity/status validation for ordinary incomplete
-    /// replies. Usage that does not parse is dropped, not a failed reply.
-    fn end(&mut self, response: &Value, name: &str) -> Result<()> {
+    /// Terminal identity/status validation for `response.incomplete`.
+    /// Usage that does not parse is dropped, not a failed reply.
+    fn incomplete(&mut self, envelope: &Value, response: &Value) -> Result<()> {
         if self.id.as_deref() != Some(text(response, "id")?) {
             return Err(Error::new("ConflictingResponse"));
         }
         self.count(response);
-        if name == "response.failed" || present(response, "error").is_some() {
-            self.out.failure = Some(crate::diagnostic::Provider::parse(response));
-            return Err(Error::new("ProviderError"));
+        if present(response, "error").is_some() {
+            self.out.failure = Some(provider_failure(envelope, response));
+            return Err(Error::new(Error::PROVIDER_ERROR));
         }
-        let status = if name == "response.completed" {
-            "completed"
-        } else {
-            "incomplete"
-        };
-        if json::optional(response, "status")?.is_some_and(|value| value != status) {
+        if json::optional(response, "status")?.is_some_and(|value| value != "incomplete") {
             return Err(Error::new("InvalidStream"));
         }
         Ok(())
@@ -187,13 +182,16 @@ impl Decoder {
         };
         append(out, text(value, "delta")?, conversation::TEXT_LIMIT)
     }
-    fn completed(&mut self, response: &Value) -> Result<()> {
+    fn completed(&mut self, envelope: &Value, response: &Value) -> Result<()> {
         if self.id.as_deref() != Some(text(response, "id")?) {
             return Err(Error::new("ConflictingResponse"));
         }
         self.count(response);
+        if present(response, "error").is_some() {
+            self.out.failure = Some(provider_failure(envelope, response));
+            return Err(Error::new(Error::PROVIDER_ERROR));
+        }
         if json::optional(response, "status")?.is_some_and(|s| s != "completed")
-            || present(response, "error").is_some()
             || present(response, "incomplete_details").is_some()
         {
             return Err(Error::new("IncompleteResponse"));
@@ -232,10 +230,20 @@ impl Decoder {
                 if let Some(prior) = &slot.item {
                     let fields = prior.as_object().ok_or(Error::new("InvalidResponseItem"))?;
                     for (key, value) in fields {
-                        let enrichment = kind == "reasoning"
-                            && key == "encrypted_content"
-                            && (value.is_null() || value.as_str() == Some(""));
-                        if !enrichment && item.get(key) != Some(value) {
+                        if item.get(key) == Some(value) {
+                            continue;
+                        }
+                        let empty_prior = value.is_null()
+                            || value.as_str() == Some("")
+                            || value.as_array().is_some_and(Vec::is_empty);
+                        let status_completed = key == "status"
+                            && value.as_str() == Some("in_progress")
+                            && item.get(key).and_then(Value::as_str) == Some("completed");
+                        let metadata_key = matches!(
+                            key.as_str(),
+                            "encrypted_content" | "summary" | "annotations" | "logprobs"
+                        ) || (kind == "reasoning" && key == "content");
+                        if !(status_completed || (empty_prior && metadata_key)) {
                             return Err(Error::new("ConflictingResponse"));
                         }
                     }
@@ -303,10 +311,20 @@ fn id<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
     }
     Ok(id)
 }
+fn provider_failure(envelope: &Value, inner: &Value) -> crate::diagnostic::Provider {
+    let mut provider = crate::diagnostic::Provider::parse(inner);
+    if provider.request_id.is_none() {
+        provider.request_id = envelope
+            .get("request_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+    }
+    provider
+}
 fn item_kind(item: &Value) -> Result<&str> {
     let kind = text(item, "type")?;
-    if !matches!(kind, "message" | "function_call" | "reasoning") {
-        return Err(Error::new("UnsupportedResponseItem"));
+    if kind.is_empty() {
+        return Err(Error::new("InvalidResponseItem"));
     }
     Ok(kind)
 }

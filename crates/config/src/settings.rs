@@ -13,7 +13,7 @@ use lh_core::{
     error::{Error, Fact, Result},
     json::{self, Int},
     media::Kind,
-    model::{CacheTtl, Effort, Wire},
+    model::{CacheTtl, Dialect, Effort, Wire},
     policy::Policy,
     text,
     url::Url,
@@ -36,6 +36,9 @@ pub const IDLE_TIMEOUT_S: u32 = 300;
 /// The `mcp` tool's call limit when neither the call nor the server names
 /// one, in seconds.
 pub const MCP_TIMEOUT_S: u32 = 60;
+/// Deadline for running `api_key_command` before failing a provider request,
+/// in seconds.
+pub const API_KEY_TIMEOUT_S: u32 = 60;
 /// Longest `api_key_command` allowed, in bytes.
 pub const API_KEY_COMMAND_LIMIT: usize = 4096;
 /// Tokens kept free at compaction when `compact_reserve` is unset.
@@ -60,6 +63,7 @@ pub struct Profile {
     /// The profile's model id, used to match configured cost rates.
     pub(crate) configured_model: String,
     pub wire: Wire,
+    pub dialect: Dialect,
     pub api_key_command: Option<String>,
     pub max_tokens: Option<Int<1, { u32::MAX }>>,
     pub cache_ttl: Option<CacheTtl>,
@@ -140,6 +144,9 @@ impl Profile {
     /// Fields the wire needs or refuses: Claude needs `max_tokens` and takes
     /// no `none` or `minimal` effort.
     fn validate_wire(&self) -> Result<()> {
+        if !self.dialect.valid_for(self.wire) {
+            return Err(Error::new("InvalidConfig").field("dialect"));
+        }
         let claude = self.wire == Wire::AnthropicMessages;
         if claude && self.max_tokens.is_none() {
             return Err(Error::new("InvalidConfig").field("max_tokens"));
@@ -417,6 +424,7 @@ pub(crate) fn frame_with_tools(cfg: &Config, used_mcp: bool, used_agent: bool) -
     Frame {
         endpoint: profile.endpoint.clone(),
         wire: profile.wire,
+        dialect: profile.dialect,
         model: profile.id.clone(),
         max_tokens: profile.max_tokens.map(|n| n.0),
         instructions: cfg.prompts.instructions.clone(),

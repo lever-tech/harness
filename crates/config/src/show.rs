@@ -125,9 +125,12 @@ pub fn show(cfg: &Config, tree: &Tree, home: impl Fn(&Path) -> String) -> Result
         prefix,
     );
     out += "  provider:\n";
+    let dialect = (!profile.dialect.is_standard() || provider.get("dialect").is_some())
+        .then_some(profile.dialect);
     let provider_values = json!({
         "endpoint": profile.endpoint,
         "wire": profile.wire,
+        "dialect": dialect,
         "api_key_command": profile.api_key_command,
         "ca_file": profile.ca_file.as_ref().map(|path| path_value(path)),
         "allow_http": profile.allow_http,

@@ -242,13 +242,29 @@ impl Error {
 impl Error {
     pub const APPROVAL_REQUIRED: &'static str = "ApprovalRequired";
     pub const CANCELLED: &'static str = "Cancelled";
+    pub const CONNECT_FAILED: &'static str = "ConnectFailed";
+    pub const CONNECT_LIMIT: &'static str = "ConnectLimit";
+    pub const CONTEXT_TOO_LARGE: &'static str = "ContextTooLarge";
+    pub const DUPLICATE_TOOL_CALL: &'static str = "DuplicateToolCall";
     pub const EMPTY_RESPONSE: &'static str = "EmptyResponse";
     pub const FILE_NOT_FOUND: &'static str = "FileNotFound";
+    pub const HTTP_STATUS: &'static str = "HttpStatus";
+    pub const INCOMPLETE_RESPONSE: &'static str = "IncompleteResponse";
+    pub const INCOMPLETE_STREAM: &'static str = "IncompleteStream";
     pub const INVALID_INVOCATION: &'static str = "InvalidInvocation";
+    pub const INVALID_TOOL_CALL: &'static str = "InvalidToolCall";
+    pub const LOOKUP_FAILED: &'static str = "LookupFailed";
     pub const PATH_ALREADY_EXISTS: &'static str = "PathAlreadyExists";
+    pub const PROVIDER_ERROR: &'static str = "ProviderError";
+    pub const PROVIDER_REJECTED: &'static str = "ProviderRejected";
+    pub const QUOTA_EXCEEDED: &'static str = "QuotaExceeded";
+    pub const REQUEST_TIMEOUT: &'static str = "RequestTimeout";
     pub(crate) const RUNTIME_AMBIGUOUS: &'static str = "RuntimeAmbiguous";
     pub(crate) const RUNTIME_DISCONNECTED: &'static str = "RuntimeDisconnected";
     pub(crate) const RUNTIME_PROTOCOL: &'static str = "RuntimeProtocol";
+    pub const SUSPENDED: &'static str = "Suspended";
+    pub const TOOL_LIMIT: &'static str = "ToolLimit";
+    pub const TRANSPORT_FAILED: &'static str = "TransportFailed";
     pub const UNKNOWN_SESSION: &'static str = "UnknownSession";
 }
 

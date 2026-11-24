@@ -216,7 +216,7 @@ impl Decoder {
         if !delta.is_object() || optional(delta, "role")?.is_some_and(|v| v != "assistant") {
             return Err(Error::new("InvalidStream"));
         }
-        if present(delta, "refusal").is_some() {
+        if present(delta, "refusal").is_some_and(|v| v.as_str() != Some("")) {
             return Err(Error::new("ProviderRefusal"));
         }
         // The legacy `function_call` delta is a shape this wire does not carry.
@@ -423,7 +423,9 @@ enum Phase {
 /// `reasoning_details` is the fallback for providers that stream only the
 /// structured form. Unknown detail kinds (encrypted reasoning) carry no text.
 fn append_reasoning(out: &mut String, delta: &Value) -> Result<()> {
-    if let Some(text) = optional(delta, "reasoning")?.or(optional(delta, "reasoning_content")?) {
+    let primary = optional(delta, "reasoning")?.filter(|text| !text.is_empty());
+    let secondary = optional(delta, "reasoning_content")?.filter(|text| !text.is_empty());
+    if let Some(text) = primary.or(secondary) {
         return append(out, text, conversation::TEXT_LIMIT);
     }
     let Some(details) = present(delta, "reasoning_details") else {
@@ -514,7 +516,7 @@ fn accounting(value: &Value, finish: &str) -> Result<bool> {
             })
         });
     if reasoning
-        || present(delta, "refusal").is_some()
+        || present(delta, "refusal").is_some_and(|v| v.as_str() != Some(""))
         || present(delta, "function_call").is_some()
         || present(delta, "tool_calls").is_some()
         || delta

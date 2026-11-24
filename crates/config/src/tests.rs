@@ -810,6 +810,63 @@ fn show_prints_effective_compact_reserve_and_claude_cache_ttl() {
     );
 }
 
+#[test]
+fn provider_dialect_auto_detects_accepts_explicit_and_rejects_mismatched_wires() {
+    use lh_core::model::Dialect;
+
+    // Known HTTPS endpoints auto-detect their dialect.
+    let gemini = ok(json!({
+        "endpoint": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+    }));
+    assert_eq!(gemini.profile.dialect, Dialect::Gemini);
+    assert_eq!(
+        crate::settings::frame(&gemini, &[]).dialect,
+        Dialect::Gemini
+    );
+
+    let chatgpt = ok(json!({
+        "wire": "openai_responses",
+        "endpoint": "https://chatgpt.com/backend-api/codex/responses"
+    }));
+    assert_eq!(chatgpt.profile.dialect, Dialect::ChatGpt);
+
+    // Plain HTTP loopback defaults to Standard unless dialect is explicitly set.
+    let local_default = ok(json!({"endpoint": "http://127.0.0.1:8080/v1/chat/completions"}));
+    assert_eq!(local_default.profile.dialect, Dialect::Standard);
+    let local_gemini = ok(json!({
+        "endpoint": "http://127.0.0.1:8080/v1/chat/completions",
+        "dialect": "gemini"
+    }));
+    assert_eq!(local_gemini.profile.dialect, Dialect::Gemini);
+
+    // Mismatched wire + dialect pairs are rejected at config validation.
+    refused(
+        profile(json!({
+            "wire": "anthropic_messages",
+            "max_tokens": 1000,
+            "dialect": "gemini"
+        })),
+        "InvalidConfig",
+        "dialect",
+    );
+    refused(
+        profile(json!({
+            "wire": "chat_completions",
+            "dialect": "chatgpt"
+        })),
+        "InvalidConfig",
+        "dialect",
+    );
+    refused(
+        profile(json!({
+            "wire": "openai_responses",
+            "dialect": "opencode"
+        })),
+        "InvalidConfig",
+        "dialect",
+    );
+}
+
 #[path = "tests/border.rs"]
 mod border;
 #[path = "tests/closed.rs"]

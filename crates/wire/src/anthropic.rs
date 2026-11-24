@@ -50,6 +50,7 @@ impl Decode for Decoder {
         match self.stop.as_deref() {
             None | Some("end_turn" | "tool_use") => None,
             Some("refusal") => Some(Error::new("ProviderRefusal")),
+            Some("model_context_window_exceeded") => Some(Error::new(Error::CONTEXT_TOO_LARGE)),
             Some(_) => Some(Error::new("IncompleteResponse")),
         }
     }
@@ -105,7 +106,9 @@ impl Decoder {
             "message_start" => return Err(Error::new("InvalidStream")),
             // `ping`, and the event types the API may add.
             _ if !known => {}
-            _ if !self.started || self.stop.is_some() && name != "message_stop" => {
+            _ if !self.started
+                || self.stop.is_some() && !matches!(name, "message_delta" | "message_stop") =>
+            {
                 return Err(Error::new("InvalidStream"));
             }
             "content_block_start" => {
@@ -137,15 +140,19 @@ impl Decoder {
                     return Err(Error::new("InvalidStream"));
                 }
                 self.count(value.get("usage"));
-                let reason = text(field(value, "delta")?, "stop_reason")?;
-                // lh sets no stop sequence; preserve this protocol failure.
-                if reason == "stop_sequence" {
-                    return Err(Error::new("InvalidStream"));
+                if let Some(reason) = json::optional(field(value, "delta")?, "stop_reason")? {
+                    // lh sets no stop sequence; preserve this protocol failure.
+                    if reason == "stop_sequence" {
+                        return Err(Error::new("InvalidStream"));
+                    }
+                    if reason.is_empty() {
+                        return Err(Error::new("IncompleteResponse"));
+                    }
+                    if self.stop.as_deref().is_some_and(|prior| prior != reason) {
+                        return Err(Error::new("InvalidStream"));
+                    }
+                    self.stop = Some(reason.into());
                 }
-                if reason.is_empty() {
-                    return Err(Error::new("IncompleteResponse"));
-                }
-                self.stop = Some(reason.into());
             }
             _ => {
                 if self.stop.is_none() || self.open.is_some() {

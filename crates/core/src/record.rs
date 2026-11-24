@@ -6,7 +6,7 @@ use crate::{
     argv::{self, Shell},
     conversation::{Message, PROMPT_LIMIT, Role},
     error::{Error, Result},
-    model::{CacheTtl, Effort, Wire},
+    model::{CacheTtl, Dialect, Effort, Wire},
     policy::{Action, Approval},
     text,
     url::Url,
@@ -203,6 +203,8 @@ impl Settings {
 pub struct Frame {
     pub endpoint: String,
     pub wire: Wire,
+    #[serde(default, skip_serializing_if = "Dialect::is_standard")]
+    pub dialect: Dialect,
     pub model: String,
     pub max_tokens: Option<u32>,
     pub instructions: String,
@@ -214,6 +216,7 @@ impl Frame {
     pub fn valid(&self) -> bool {
         let named = |tool: &Value| tool.get("name").is_some_and(Value::is_string);
         Url::endpoint(&self.endpoint).is_ok()
+            && self.dialect.valid_for(self.wire)
             && text::valid(&self.model, 256)
             && self.instructions.len() <= PROMPT_LIMIT
             && self.max_tokens != Some(0)
@@ -223,19 +226,6 @@ impl Frame {
         Message::text(Role::System, self.instructions.trim_end().to_owned())
     }
 
-    /// Whether this wire and backend accept a request ending in a broken
-    /// assistant reply so the next attempt can continue from it. Claude
-    /// (Messages) and Google Gemini refuse requests ending with an
-    /// assistant/model turn.
-    pub fn continues_broken(&self) -> bool {
-        match self.wire {
-            Wire::AnthropicMessages => false,
-            Wire::ChatCompletions => {
-                crate::url::backend_host(&self.endpoint).as_deref() != Some(crate::url::GEMINI_HOST)
-            }
-            Wire::OpenaiResponses => true,
-        }
-    }
     pub fn tool(&self, name: &str) -> Option<&Value> {
         (self.tools.iter()).find(|tool| tool.get("name").and_then(Value::as_str) == Some(name))
     }
@@ -502,73 +492,6 @@ mod tests {
 
         let legacy_result = json!({"status": "exited", "artifact": "old"});
         assert!(serde_json::from_value::<crate::conversation::ToolResult>(legacy_result).is_err());
-    }
-
-    #[test]
-    fn frame_continues_broken_refuses_anthropic_and_gemini() {
-        let frame = |wire: Wire, endpoint: &str| Frame {
-            endpoint: endpoint.into(),
-            wire,
-            model: "m".into(),
-            max_tokens: None,
-            instructions: String::new(),
-            tools: Vec::new(),
-            extra_body: None,
-            cache_ttl: None,
-        };
-
-        assert!(
-            !frame(
-                Wire::AnthropicMessages,
-                "https://api.anthropic.com/v1/messages"
-            )
-            .continues_broken()
-        );
-        assert!(
-            !frame(Wire::AnthropicMessages, "http://127.0.0.1:8080/v1/messages").continues_broken()
-        );
-        assert!(
-            !frame(
-                Wire::ChatCompletions,
-                "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
-            )
-            .continues_broken()
-        );
-        assert!(
-            !frame(
-                Wire::ChatCompletions,
-                "HTTPS://GENERATIVELANGUAGE.GOOGLEAPIS.COM:443/v1beta/openai/chat/completions"
-            )
-            .continues_broken()
-        );
-        assert!(
-            frame(
-                Wire::ChatCompletions,
-                "https://openrouter.ai/api/v1/chat/completions"
-            )
-            .continues_broken()
-        );
-        assert!(
-            frame(
-                Wire::ChatCompletions,
-                "https://opencode.ai/zen/v1/chat/completions"
-            )
-            .continues_broken()
-        );
-        assert!(
-            frame(
-                Wire::ChatCompletions,
-                "http://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
-            )
-            .continues_broken()
-        );
-        assert!(
-            frame(
-                Wire::OpenaiResponses,
-                "https://chatgpt.com/backend-api/codex/responses"
-            )
-            .continues_broken()
-        );
     }
 
     #[test]

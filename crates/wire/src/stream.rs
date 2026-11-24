@@ -1,6 +1,7 @@
 //! Shared stream reconciliation, accounting and visible output.
 use crate::{
     Decode, ModelResult,
+    diagnostic::{self, ProviderKind},
     error::{Error, Fact, Result},
     event::Event,
     json,
@@ -63,9 +64,9 @@ pub trait Reply: std::io::Read {
 /// Reconciles one framed provider response and returns its evidence.
 pub fn decode<D: Decode>(mut decoder: D, reply: &mut dyn Reply, started: Moment) -> Exchange {
     let head = reply.head();
-    let retry_after = head
+    let mut retry_after = head
         .retry_after
-        .filter(|_| matches!(head.status, 429 | 500..=599))
+        .filter(|_| diagnostic::honors_retry_after(head.status))
         .map(Duration::from_secs);
     let mut shown = (0, 0);
     let mut timed = Timed::default();
@@ -101,37 +102,33 @@ pub fn decode<D: Decode>(mut decoder: D, reply: &mut dyn Reply, started: Moment)
         (status, _) => {
             let mut bytes = Vec::new();
             let read = reply.take(8 * 1024).read_to_end(&mut bytes);
-            let error = if status == 200 {
-                Error::new("NotEventStream")
-            } else {
-                let error = Error::new("HttpStatus").with(Fact::Status(status));
-                match retry_after {
-                    Some(wait) => {
-                        error.with(Fact::Detail("retry after", format!("{}s", wait.as_secs())))
-                    }
-                    None => error,
-                }
-            };
             let mut provider = read
                 .ok()
                 .and_then(|_| json::value(&bytes).ok())
                 .as_ref()
-                .map(crate::diagnostic::Provider::parse)
+                .map(diagnostic::Provider::parse)
                 .unwrap_or_default();
-            let lower = provider
-                .message
-                .as_deref()
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            let overflow = matches!(status, 400 | 413 | 422)
-                && lower.contains("context")
-                && ["length", "window", "exceed", "too long"]
-                    .iter()
-                    .any(|word| lower.contains(word));
-            let error = if overflow {
-                Error::new("ContextTooLarge").with(Fact::Status(status))
+            let error = if status == 200 {
+                Error::new("NotEventStream")
             } else {
-                error
+                match provider.kind(status) {
+                    Some(ProviderKind::Overflow) => {
+                        retry_after = None;
+                        Error::new(Error::CONTEXT_TOO_LARGE).with(Fact::Status(status))
+                    }
+                    Some(ProviderKind::Quota) => {
+                        retry_after = None;
+                        Error::new(Error::QUOTA_EXCEEDED).with(Fact::Status(status))
+                    }
+                    _ => {
+                        let error = Error::new(Error::HTTP_STATUS).with(Fact::Status(status));
+                        match retry_after {
+                            Some(wait) => error
+                                .with(Fact::Detail("retry after", format!("{}s", wait.as_secs()))),
+                            None => error,
+                        }
+                    }
+                }
             };
             provider.status = status;
             provider.request_id = head.request_id.clone().or(provider.request_id);
@@ -156,6 +153,16 @@ pub fn decode<D: Decode>(mut decoder: D, reply: &mut dyn Reply, started: Moment)
         let mut provider = decoder.provider().cloned().unwrap_or_default();
         provider.status = head.status;
         provider.request_id = head.request_id.clone().or(provider.request_id);
+        let error = if error.name() == Error::PROVIDER_ERROR {
+            match provider.kind(head.status) {
+                Some(ProviderKind::Overflow) => Error::new(Error::CONTEXT_TOO_LARGE),
+                Some(ProviderKind::Quota) => Error::new(Error::QUOTA_EXCEEDED),
+                Some(ProviderKind::Rejected) => Error::new(Error::PROVIDER_REJECTED),
+                _ => error,
+            }
+        } else {
+            error
+        };
         reply.provider_error(error, provider)
     });
     let usage = accounted.then(|| decoder.usage().ok().flatten()).flatten();

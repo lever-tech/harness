@@ -1,0 +1,36 @@
+event: interaction.created
+data: {"interaction": {"object": "interaction", "model": "gemini-4-neon"}, "event_type": "interaction.created"}
+
+event: interaction.status_update
+data: {"status": "in_progress", "event_type": "interaction.status_update"}
+
+event: step.start
+data: {"index": 0, "step": {"type": "thought"}, "event_type": "step.start"}
+
+event: step.delta
+data: {"index": 0, "delta": {"content": {"text": "Inspect the directory ", "type": "text"}, "type": "thought_summary"}, "event_type": "step.delta"}
+
+event: step.delta
+data: {"index": 0, "delta": {"content": {"text": "with shell.", "type": "text"}, "type": "thought_summary"}, "event_type": "step.delta"}
+
+event: step.delta
+data: {"index": 0, "delta": {"signature": "sig_gemini_live_01", "type": "thought_signature"}, "event_type": "step.delta"}
+
+event: step.stop
+data: {"index": 0, "event_type": "step.stop"}
+
+event: step.start
+data: {"index": 1, "step": {"arguments": {}, "id": "call_g1", "name": "shell", "type": "function_call"}, "event_type": "step.start"}
+
+event: step.delta
+data: {"index": 1, "delta": {"arguments": "{\"command\":\"ls -la\"}", "type": "arguments_delta"}, "event_type": "step.delta"}
+
+event: step.stop
+data: {"index": 1, "event_type": "step.stop"}
+
+event: interaction.completed
+data: {"interaction": {"status": "requires_action", "usage": {"total_tokens": 2049, "total_input_tokens": 152, "total_cached_tokens": 64, "total_output_tokens": 628, "total_thought_tokens": 1269}}, "event_type": "interaction.completed"}
+
+event: done
+data: [DONE]
+

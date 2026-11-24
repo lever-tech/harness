@@ -16,6 +16,7 @@ use lh_core::{
     argv::{self, Argv, InputMode},
     error::{Error, Fact, Result},
     json::Int,
+    model::{Dialect, Wire},
     policy::Policy,
 };
 use std::{
@@ -303,11 +304,17 @@ fn resolved(
             agents.push(child_name);
         }
     }
+    let endpoint: String = tree.typed(provider.need("endpoint")?)?;
+    let wire: Wire = provider.typed("wire")?.unwrap_or_default();
+    let dialect: Dialect = provider
+        .typed("dialect")?
+        .unwrap_or_else(|| Dialect::detect(wire, &endpoint));
     let profile = Profile {
-        endpoint: tree.typed(provider.need("endpoint")?)?,
+        endpoint,
         configured_model: model.clone(),
         id: model,
-        wire: provider.typed("wire")?.unwrap_or_default(),
+        wire,
+        dialect,
         api_key_command: provider.typed("api_key_command")?,
         context_tokens,
         max_tokens: m.typed("max_tokens")?,

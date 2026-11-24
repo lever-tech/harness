@@ -133,6 +133,26 @@ impl Usage {
         };
         Some(usage.sanitize())
     }
+    /// Gemini Interactions API usage: `total_output_tokens` excludes
+    /// `total_thought_tokens`, so `completion_tokens` sums both while
+    /// `reasoning_tokens` records the thought share.
+    pub fn from_gemini_interactions(usage: &Value) -> Option<Self> {
+        let count = |key: &str| usage.get(key).and_then(Value::as_u64);
+        let prompt_tokens = count("total_input_tokens")?;
+        let output = count("total_output_tokens")?;
+        let thought = count("total_thought_tokens");
+        let completion_tokens = output.checked_add(thought.unwrap_or(0))?;
+        let usage = Self {
+            prompt_tokens,
+            completion_tokens,
+            cached_tokens: count("total_cached_tokens"),
+            cache_write_tokens: None,
+            cache_write_1h_tokens: None,
+            reasoning_tokens: thought,
+            cost_usd: None,
+        };
+        Some(usage.sanitize())
+    }
     /// This response's cost at local rates, those of its prompt's size. `None`
     /// when a reported cache component has no rate, so a missing price is never
     /// counted as zero. With a `ttl`, the write rate is that TTL's, so writes of

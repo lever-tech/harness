@@ -51,7 +51,8 @@ fields!(MODEL {
 });
 fields!(PROVIDER {
     endpoint: "URL" => "Required endpoint; plain HTTP requires loopback or allow_http.",
-    wire: "chat_completions | openai_responses | anthropic_messages" => "Request format; default chat_completions.",
+    wire: "chat_completions | openai_responses | anthropic_messages | gemini_interactions" => "Request format; default chat_completions.",
+    dialect: "standard | gemini | opencode | chatgpt" => "Provider dialect layered over wire; unset infers from known HTTPS endpoints.",
     api_key_command: "text" => "Command printing a key, at most 4096 bytes; runs only at a request.",
     ca_file: "PATH" => "CA roots replacing the system roots.",
     allow_http: "boolean" => "Allow plaintext to non-loopback hosts; default false.",

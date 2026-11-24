@@ -340,24 +340,28 @@ impl Machine {
 /// Tells the caller how to make progress without sending oversized context.
 pub(super) fn paused() -> Error {
     let reason = "context does not fit; reduce the input, edit the context, or select a larger-window profile before continuing";
-    let error = Error::new("ContextTooLarge");
+    let error = Error::new(Error::CONTEXT_TOO_LARGE);
 
     error.with(Fact::Reason(reason.into()))
 }
 
 /// Recognizes explicit context errors and provider explanations of overflow.
 pub(super) fn overflow(error: &Error) -> bool {
-    if matches!(error.name(), "ContextTooLarge" | "ContextLengthExceeded") {
+    if matches!(
+        error.name(),
+        Error::CONTEXT_TOO_LARGE | "ContextLengthExceeded"
+    ) {
         return true;
     }
 
-    error.facts().iter().any(|fact| {
-        let reason = match fact {
-            Fact::Reason(reason) | Fact::Detail(_, reason) => reason.to_ascii_lowercase(),
-            _ => return false,
-        };
-        let words = ["length", "window", "exceed", "too long"];
+    error.facts().iter().any(|fact| match fact {
+        Fact::Provider(provider) => provider.is_overflow(),
+        Fact::Reason(reason) | Fact::Detail(_, reason) => {
+            let reason = reason.to_ascii_lowercase();
+            let words = ["length", "window", "exceed", "too long"];
 
-        reason.contains("context") && words.iter().any(|word| reason.contains(word))
+            reason.contains("context") && words.iter().any(|word| reason.contains(word))
+        }
+        _ => false,
     })
 }
