@@ -333,7 +333,7 @@ pub fn events(values: &[Value]) -> String {
         .collect()
 }
 pub fn call(index: usize, id: &str, command: &str) -> Value {
-    json!({"index":index,"id":id,"type":"function","function":{"name":"shell","arguments":serde_json::to_string(&json!({"command":command})).unwrap()}})
+    tool_call(index, id, "shell", json!({ "command": command }))
 }
 /// One chat completions call of `tool` with `arguments`.
 pub fn tool_call(index: usize, id: &str, tool: &str, arguments: Value) -> Value {

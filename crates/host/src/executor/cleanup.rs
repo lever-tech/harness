@@ -60,12 +60,12 @@ impl Drop for OwnedChild {
     }
 }
 /// Poll slice used for synthetic test clocks, frozen-clock cleanup budgets,
-/// and when an OS exit descriptor cannot be created.
+/// and when no exit watch can be created.
 const TICK: Duration = Duration::from_millis(50);
 
 /// Pollable notification that an owned child exited, without reaping it.
 enum ExitWatch {
-    /// OS-native descriptor that becomes readable (`POLLIN`) on exit.
+    /// Descriptor that becomes readable (`POLLIN`) on exit.
     Fd(OwnedFd),
     /// The child had already exited (`ESRCH`) before registration attached;
     /// report exit immediately without sleeping in `poll`.
@@ -85,11 +85,6 @@ impl ExitWatch {
         #[cfg(target_os = "linux")]
         {
             exit_watch_pidfd(pid)
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        {
-            let _ = pid;
-            ExitWatch::Unavailable
         }
     }
 }
@@ -158,8 +153,33 @@ fn exit_watch_pidfd(pid: libc::pid_t) -> ExitWatch {
     }
     match std::io::Error::last_os_error().raw_os_error() {
         Some(libc::ESRCH) => ExitWatch::Exited,
+        Some(libc::ENOSYS | libc::EPERM) => exit_watch_thread(pid),
         _ => ExitWatch::Unavailable,
     }
+}
+
+/// Without `pidfd_open` (old kernels, seccomp): a thread waits for `pid`
+/// without reaping it, then closes its end of a socket pair.
+#[cfg(target_os = "linux")]
+fn exit_watch_thread(pid: libc::pid_t) -> ExitWatch {
+    let Ok((exit, signal)) = pair() else {
+        return ExitWatch::Unavailable;
+    };
+    let waiter = move || {
+        // SAFETY: zeroed siginfo storage and an exact owned child ID;
+        // WNOWAIT leaves the reaping to the supervisor.
+        let wait = || unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            let flags = libc::WEXITED | libc::WNOWAIT;
+            libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, flags)
+        };
+        let interrupted = || std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR);
+        while wait() != 0 && interrupted() {}
+        drop(signal);
+    };
+    let spawned = std::thread::Builder::new().name("exit".into()).spawn(waiter);
+
+    spawned.map_or(ExitWatch::Unavailable, |_| ExitWatch::Fd(OwnedFd::from(exit)))
 }
 
 /// Whether child `pid` exited, without reaping it.

@@ -18,7 +18,7 @@ use std::{
 };
 
 /// Maximum running filesystem jobs before new requests are refused.
-pub(super) const QUEUE: usize = 64;
+pub(super) const LIMIT: usize = 64;
 
 pub(super) enum FsJob {
     Delete {
@@ -45,12 +45,12 @@ pub(super) enum FsJob {
     },
 }
 
-pub(super) struct FsWorker {
+pub(super) struct FsJobs {
     cancel: Arc<Flag>,
     jobs: Vec<JoinHandle<()>>,
 }
 
-impl FsWorker {
+impl FsJobs {
     pub(super) fn new() -> Self {
         Self {
             cancel: Arc::new(Flag::new(false)),
@@ -58,74 +58,45 @@ impl FsWorker {
         }
     }
 
-    /// Whether a new job would be taken, checked before mutating disk:
-    /// `Cancelled` once shutdown has started, `FsBusy` at capacity.
-    pub(super) fn check_ready(&mut self) -> Result<()> {
+    pub(super) fn cancel(&self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+
+    /// A thread for one job, taken before anything on disk changes: it runs
+    /// what is sent, or ends when the sender is dropped unused. `Cancelled`
+    /// once shutdown has started, `FsBusy` at `LIMIT`.
+    pub(super) fn reserve(&mut self) -> Result<Sender<FsJob>> {
         self.jobs.retain(|job| !job.is_finished());
 
         if self.cancel.load(Ordering::Acquire) {
             return Err(Error::new("Cancelled"));
         }
-        if self.jobs.len() >= QUEUE {
+        if self.jobs.len() >= LIMIT {
             let why = "too many filesystem operations in flight";
 
             return Err(Error::new("FsBusy").with(Fact::Reason(why.into())));
         }
-        Ok(())
-    }
 
-    pub(super) fn cancel(&self) {
-        self.cancel.store(true, Ordering::Release);
-    }
-
-    /// Runs `job` on its own thread, or answers its sink with why not.
-    pub(super) fn submit(&mut self, job: FsJob) {
-        if let Err(error) = self.check_ready() {
-            fail_job(job, error);
-            return;
-        }
-
-        // The job travels by channel so a failed spawn hands it back.
-        let (sender, receiver) = channel();
+        let (slot, job) = channel();
         let cancel = Arc::clone(&self.cancel);
-        let spawned = thread::Builder::new()
+        let thread = thread::Builder::new()
             .name("registry-fs".into())
             .spawn(move || {
-                if let Ok(job) = receiver.recv() {
+                if let Ok(job) = job.recv() {
                     run_job(job, &cancel);
                 }
-            });
+            })?;
 
-        match spawned {
-            Ok(handle) => {
-                let _ = sender.send(job);
-                self.jobs.push(handle);
-            }
-            Err(error) => fail_job(job, error.into()),
-        }
+        self.jobs.push(thread);
+        Ok(slot)
     }
 }
 
-impl Drop for FsWorker {
+impl Drop for FsJobs {
     fn drop(&mut self) {
         self.cancel();
         for job in self.jobs.drain(..) {
             let _ = job.join();
-        }
-    }
-}
-
-fn fail_job(job: FsJob, error: Error) {
-    match job {
-        FsJob::Delete { mut reply, .. } | FsJob::Restore { mut reply, .. } => {
-            let _ = reply.send(Err(error));
-        }
-        FsJob::Fork { mut reply, .. } => {
-            let _ = reply.send(Err(error));
-        }
-        #[cfg(test)]
-        FsJob::Hook { mut reply, .. } => {
-            let _ = reply.send(Err(error));
         }
     }
 }
@@ -168,47 +139,75 @@ fn run_job(job: FsJob, cancel: &Flag) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Barrier, mpsc::Receiver};
+    use std::sync::{Barrier, atomic::AtomicBool, mpsc::Receiver};
 
     fn hook(
-        worker: &mut FsWorker,
+        jobs: &mut FsJobs,
         run: impl FnOnce(&Flag) + Send + 'static,
-    ) -> Receiver<Result<()>> {
+    ) -> Result<Receiver<Result<()>>> {
         let (reply, answer) = channel();
-        worker.submit(FsJob::Hook {
+        let job = FsJob::Hook {
             run: Box::new(run),
             reply: reply.into(),
-        });
-        answer
+        };
+        jobs.reserve()?.send(job).unwrap();
+
+        Ok(answer)
     }
 
     #[test]
-    fn refuses_when_full_and_cancel_reaches_running_jobs() {
-        let mut worker = FsWorker::new();
-        let release = Arc::new(Barrier::new(QUEUE + 1));
+    fn refuses_past_the_limit_until_a_job_ends_and_once_cancelled() {
+        let mut jobs = FsJobs::new();
+        let release = Arc::new(Barrier::new(LIMIT + 1));
 
-        let running: Vec<_> = (0..QUEUE)
+        let running: Vec<_> = (1..LIMIT)
             .map(|_| {
                 let release = Arc::clone(&release);
 
-                hook(&mut worker, move |cancel| {
+                hook(&mut jobs, move |_| {
                     release.wait();
-                    assert!(cancel.load(Ordering::Acquire));
                 })
+                .unwrap()
             })
             .collect();
 
-        let overflow = hook(&mut worker, |_| {});
-        assert_eq!(overflow.recv().unwrap().unwrap_err().name(), "FsBusy");
+        // A finished job frees its slot.
+        let quick = hook(&mut jobs, |_| {}).unwrap();
+        assert!(quick.recv().unwrap().is_ok());
+        assert!(lh_testkit::until(|| jobs
+            .jobs
+            .iter()
+            .any(JoinHandle::is_finished)));
+        let blocked = Arc::clone(&release);
+        let last = hook(&mut jobs, move |_| {
+            blocked.wait();
+        });
 
-        worker.cancel();
-        let after = hook(&mut worker, |_| {});
-        assert_eq!(after.recv().unwrap().unwrap_err().name(), "Cancelled");
-
+        assert_eq!(hook(&mut jobs, |_| {}).unwrap_err().name(), "FsBusy");
         release.wait();
-        for answer in running {
+        for answer in running.into_iter().chain([last.unwrap()]) {
             assert!(answer.recv().unwrap().is_ok());
         }
-        drop(worker);
+
+        jobs.cancel();
+        assert_eq!(hook(&mut jobs, |_| {}).unwrap_err().name(), "Cancelled");
+    }
+
+    #[test]
+    fn drop_cancels_and_waits_for_a_running_job() {
+        let mut jobs = FsJobs::new();
+        let ended = Arc::new(AtomicBool::new(false));
+        let end = Arc::clone(&ended);
+
+        let _answer = hook(&mut jobs, move |cancel| {
+            while !cancel.load(Ordering::Acquire) {
+                thread::yield_now();
+            }
+            end.store(true, Ordering::Release);
+        })
+        .unwrap();
+        drop(jobs);
+
+        assert!(ended.load(Ordering::Acquire));
     }
 }

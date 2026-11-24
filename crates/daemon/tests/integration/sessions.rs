@@ -606,9 +606,10 @@ fn a_shell_moves_from_where_it_runs_and_back_to_where_it_ran() {
     assert_eq!(shell(&running), Some(there));
 }
 
-/// An oversized unstored child answer is middle-cut under its status header and loadable by ordinal.
+/// An oversized unstored child answer is cut under its status header, and
+/// the whole is loadable by the call's number.
 #[test]
-fn oversized_unstored_child_answer_is_middle_cut_and_loadable_by_number() {
+fn oversized_unstored_child_answer_is_cut_and_loadable_by_number() {
     let root = tempdir();
     let big = big("MARK");
     let wait = json!({"wait":["review"]});

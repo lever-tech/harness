@@ -248,8 +248,8 @@ pub struct Registry<H> {
     shutdown_at: Option<Moment>,
     /// Last observed host connectivity state.
     online: bool,
-    /// Tracked, bounded filesystem worker; cancelled and joined on drop.
-    fs: fs::FsWorker,
+    /// Bounded filesystem jobs; cancelled and joined on drop.
+    fs: fs::FsJobs,
 }
 
 fn unknown(id: &str) -> Error {
@@ -298,7 +298,7 @@ impl<H: Host> Registry<H> {
             used: 0,
             shutdown_at: None,
             online: true,
-            fs: fs::FsWorker::new(),
+            fs: fs::FsJobs::new(),
         };
         (registry, mailbox)
     }

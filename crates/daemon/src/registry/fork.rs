@@ -3,8 +3,8 @@
 //! The copy is a session a person began, whatever it is a copy of, and has
 //! an id of its own and no name: a name tells two sessions apart, and the
 //! one it was given to keeps it. It is made beside the sessions and moved
-//! among them whole, so nothing ever finds half of one; and on the registry's
-//! tracked FS worker, so a long copy holds nobody's mail.
+//! among them whole, so nothing ever finds half of one; and as a filesystem
+//! job off the registry thread, so a long copy holds nobody's mail.
 use super::{Host, Post, Registry, beside, fs::FsJob, scan, unknown};
 use crate::actor::{Mail, Sink};
 use lh_core::error::Result;
@@ -22,9 +22,9 @@ impl<H: Host> Registry<H> {
     /// lists.
     pub(super) fn fork(&mut self, id: &str, mut reply: Sink<Result<String>>) {
         let found = self.locate(id).ok_or_else(|| unknown(id));
-        let named = found.and_then(|from| Ok((from, id::new_id()?)));
+        let named = found.and_then(|from| Ok((from, id::new_id()?, self.fs.reserve()?)));
 
-        let (from, new) = match named {
+        let (from, new, slot) = match named {
             Ok(named) => named,
             Err(error) => {
                 let _ = reply.send(Err(error));
@@ -39,7 +39,7 @@ impl<H: Host> Registry<H> {
             inbox: self.inbox.clone(),
             reply,
         };
-        self.fs.submit(job);
+        let _ = slot.send(job);
     }
 }
 
