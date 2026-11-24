@@ -32,8 +32,7 @@ impl Drop for Run {
 }
 
 fn agent(id: &str, arguments: serde_json::Value) -> serde_json::Value {
-    json!([{"index":0,"id":id,"type":"function","function":{
-        "name":"agent","arguments":arguments.to_string()}}])
+    json!([lh_testkit::tool_call(0, id, "agent", arguments)])
 }
 
 fn records(path: &Path) -> Vec<Record> {

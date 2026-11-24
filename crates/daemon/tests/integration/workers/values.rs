@@ -152,9 +152,12 @@ fn stored_stdout_and_later_diagnostic_load_never_mix() {
         json!({"command":"cat", "load":"0/stderr"}),
         json!({"load":"0/stderr"}),
     ];
-    let calls: Vec<_> = arguments.iter().enumerate().map(|(index, arguments)| {
-        json!({"index":index,"id":format!("c{index}"),"type":"function","function":{"name":"shell","arguments":arguments.to_string()}})
-    }).collect();
+    let calls = arguments.iter().enumerate();
+    let calls: Vec<_> = calls
+        .map(|(index, arguments)| {
+            lh_testkit::tool_call(index, &format!("c{index}"), "shell", arguments.clone())
+        })
+        .collect();
     let peer = Peer::start(vec![
         response(&chat(Some(json!(calls)))),
         response(&chat(None)),
@@ -220,10 +223,11 @@ fn stdout_limit_stops_the_command_and_marks_both_values_partial() {
 
 #[test]
 fn a_shells_output_bytes_bound_what_the_model_reads() {
-    let wide = json!([{"index":0,"id":"wide","type":"function","function":{
-        "name":"shell",
-        "arguments":json!({"command":"head -c 5000 /dev/zero | tr '\\0' x"}).to_string(),
-    }}]);
+    let wide = json!([lh_testkit::call(
+        0,
+        "wide",
+        "head -c 5000 /dev/zero | tr '\\0' x"
+    )]);
     let peer = Peer::start(vec![response(&chat(Some(wide))), response(&chat(None))]);
     let mut session = Session::configured(
         &peer.url,
@@ -248,10 +252,7 @@ fn a_shells_timeout_s_is_the_deadline_of_a_call_that_names_none() {
     let marker = elsewhere.path().join("ready");
     // A shell that says it started, then outlasts any deadline a test waits for.
     let slow = format!("printf ready > '{}'; exec sleep 100", marker.display());
-    let ask = json!([{"index":0,"id":"slow","type":"function","function":{
-        "name":"shell",
-        "arguments":json!({"command": slow}).to_string(),
-    }}]);
+    let ask = json!([lh_testkit::call(0, "slow", &slow)]);
     let peer = Peer::start(vec![response(&chat(Some(ask))), response(&chat(None))]);
     let limits = json!({"shells": lh_testkit::default_shell(json!({"command": ["/bin/sh", "-c"], "cwd": "$target", "target": "$PWD", "timeout_s": 30}))});
     let mut session = Session::configured(&peer.url, "chat_completions", limits);

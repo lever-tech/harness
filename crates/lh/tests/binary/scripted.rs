@@ -399,7 +399,7 @@ fn rules(root: &Path, policy: Value) {
 pub(super) fn chat(command: Option<&str>, text: &str) -> Vec<u8> {
     let delta = match command {
         Some(command) => {
-            json!({"content":text,"tool_calls":[{"index":0,"id":"tool-1","type":"function","function":{"name":"shell","arguments":json!({"command":command}).to_string()}}]})
+            json!({"content":text,"tool_calls":[lh_testkit::call(0, "tool-1", command)]})
         }
         None => json!({"content":text}),
     };
