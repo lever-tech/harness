@@ -22,7 +22,12 @@ pub mod paint;
 pub mod roster;
 
 use lh_core::{conversation::Message, usage::dollars};
-use lh_session::{client::Mirror, protocol::WireError, record::Accepted};
+use lh_front::line::{token_window, tokens};
+use lh_session::{
+    client::Mirror,
+    protocol::WireError,
+    record::Accepted,
+};
 use std::collections::BTreeSet;
 
 /// A refusal a person meets in the course of work, in words; any other by
@@ -86,6 +91,23 @@ pub fn cache_warmth(mirror: &Mirror, wall_ms: u64) -> Option<String> {
         Some(cost) => format!("cold {}", dollars(cost)),
         None => "cold".into(),
     })
+}
+
+/// How full the context is. A ratio needs both numbers from the owner's
+/// runtime gauge; before an owner reports it, the last provider count can
+/// still stand on its own.
+pub fn context(mirror: &Mirror) -> Option<String> {
+    let runtime = &mirror.runtime;
+    if let Some(used) = runtime.context_used
+        && let Some(threshold) = runtime.context_tokens
+    {
+        return Some(format!("{}/{}", tokens(used), token_window(threshold)));
+    }
+
+    let usage = mirror.glance.measured?;
+    let counted = usage.prompt_tokens.saturating_add(usage.completion_tokens);
+
+    Some(tokens(counted))
 }
 
 // A paint-only clock; it never changes the owner's phase or history.

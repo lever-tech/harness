@@ -6,7 +6,7 @@
 //! between recent sessions is instant; only the shown session drives
 //! pagination and DOM block transitions.
 
-use super::{Connection, Coordinator, Hello, RECALL_MOST};
+use super::{Connection, Coordinator, Hello};
 use crate::{blocks::name, state::Withdrawn};
 use lh_session::{
     client::{EventOutcome, PageOutcome, WantStep},
@@ -38,6 +38,10 @@ impl Coordinator {
             Down::Deleted { sessions } => self.on_gone(sessions, "was deleted"),
             Down::Created { tag, session } => self.on_created(tag, session),
             Down::Profiles { tag, profiles } => {
+                if let Some((_, command)) = self.asking.take_if(|(asked, _)| *asked == tag) {
+                    let choices = profiles.iter().map(|p| (p.clone(), p.clone()));
+                    self.ask(command, Some(String::new()), choices.collect());
+                }
                 if self.profiles_tag == Some(tag) {
                     self.profiles_tag = None;
                     self.profiles = profiles;
@@ -48,15 +52,14 @@ impl Coordinator {
                 if self.loadable_tag == Some(tag) {
                     self.loadable_tag = None;
                     self.loadable = files.into_iter().filter(Loadable::spelled).collect();
-                    self.loadable_dirty = true;
+                }
+                if let Some((_, command)) = self.asking.take_if(|(asked, _)| *asked == tag) {
+                    self.load(command);
                 }
             }
-            Down::Recall { tag, mut prompts } => {
-                if self.recall_tag == Some(tag) {
-                    self.recall_tag = None;
-                    prompts.truncate(RECALL_MOST);
-                    self.recall = prompts;
-                    self.recall_dirty = true;
+            Down::Recall { tag, prompts } => {
+                if let Some((_, command)) = self.asking.take_if(|(asked, _)| *asked == tag) {
+                    self.recalled(command, prompts);
                 }
             }
             Down::Done { tag } => self.on_replied(tag, None),
@@ -261,8 +264,7 @@ impl Coordinator {
                 }
 
                 let profile = &hot.tracked.glance.profile;
-                if !self.loadable_explicit
-                    && !profile.is_empty()
+                if !profile.is_empty()
                     && self.loadable_profile.as_deref() != Some(profile.as_str())
                     && self.loadable_tag.is_none()
                 {
@@ -276,7 +278,6 @@ impl Coordinator {
             self.loadable_profile = Some(profile.clone());
             self.loadable_tag = Some(tag);
             self.loadable.clear();
-            self.loadable_dirty = true;
             out.push(Up::Loadable { tag, profile });
         }
 

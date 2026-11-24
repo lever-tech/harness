@@ -4,29 +4,7 @@
 //! the coordinator works out the line of the protocol, from the state it
 //! holds and the action it is given. A page that has just loaded says
 //! `connect`, and everything else follows from the list the owner sends.
-use lh_core::{model::Effort, record::Switch};
-use lh_session::protocol::Launch;
 use serde::{Deserialize, Serialize};
-
-/// How much of a conversation to show.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ZoomMode {
-    /// Cycle to the next level: story -> steps -> everything -> story.
-    #[default]
-    Next,
-    /// Prompts and answers only.
-    #[serde(alias = "summary")]
-    Story,
-    /// A line for each step.
-    Steps,
-    /// Every output, thought, and ledger.
-    All,
-    /// One level towards everything.
-    More,
-    /// One level towards the story.
-    Less,
-}
 
 /// One thing a page asks for.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -83,63 +61,13 @@ pub enum Action {
         #[serde(default)]
         wall_ms: Option<u64>,
     },
-    /// Change the conversation zoom level.
-    Zoom {
+    /// Run the palette's command `name`. One that needs an argument and
+    /// is given none asks for it.
+    Run {
+        name: String,
         #[serde(default)]
-        mode: ZoomMode,
+        arg: Option<String>,
     },
-    /// Switch to the next (or previous) session that needs attention.
-    NextWaiting {
-        #[serde(default)]
-        back: bool,
-    },
-    /// Switch back to the session shown before this one.
-    Before,
-    /// Change the session's settings (name, effort, profile, shell, switch).
-    Set {
-        session: String,
-        #[serde(default)]
-        name: Option<String>,
-        #[serde(default)]
-        effort: Option<Effort>,
-        #[serde(default)]
-        profile: Option<String>,
-        #[serde(default)]
-        shell: Option<Launch>,
-        #[serde(default)]
-        switch: Option<Switch>,
-    },
-    /// Summarize the session's context now, with an optional focus.
-    Compact {
-        session: String,
-        #[serde(default)]
-        focus: Option<String>,
-    },
-    /// Rewind the session's context back to record `to`.
-    Rewind { session: String, to: String },
-    /// Fork the session beside itself.
-    Fork { session: String },
-    /// Put the session away out of the list.
-    Archive { session: String },
-    /// Delete the session and its files.
-    Delete { session: String },
-    /// Warm the provider's cache for the session's prefix.
-    Warm { session: String },
-    /// Take queued prompts back into the draft. When `inputs` is empty,
-    /// withdraws the latest queued prompt.
-    Withdraw {
-        session: String,
-        #[serde(default)]
-        inputs: Vec<String>,
-    },
-    /// Ask the owner for the files loadable with `@MOUNT/PATH` for `profile`
-    /// (or the shown session's profile when absent).
-    Loadable {
-        #[serde(default)]
-        profile: Option<String>,
-    },
-    /// Ask the owner for recently written prompts across sessions.
-    Recall,
 }
 
 impl Action {

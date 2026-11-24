@@ -24,6 +24,15 @@ pub struct Answer<'a> {
     /// One-line notification when a session transitions to needing attention.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notify: Option<String>,
+    /// A queued prompt of this page's withdrawn back to the draft.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub withdrawn: Option<&'a Withdrawn>,
+    /// What a command the person ran asks of them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ask: Option<&'a Ask>,
+    /// Text for the draft, at its caret.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub insert: Option<&'a str>,
 }
 
 /// A session as it stands now.
@@ -65,29 +74,14 @@ pub struct State {
     /// Omitted when unchanged.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blocks: Option<Vec<BlockOut>>,
-    /// Current conversation zoom level: `story`, `steps`, or `everything`.
-    pub zoom: &'static str,
-    /// Compact `Glance` + `Runtime` metadata for the selected session.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub meta: Option<SessionMeta>,
-    /// Files loadable as `@MOUNT/PATH` for the active profile. Omitted when unchanged.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub loadable: Option<Vec<LoadableOut>>,
-    /// Recently written prompts across sessions. Omitted when unchanged.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub recall: Option<Vec<String>>,
-    /// Command palette entries derived from [`lh_view::command::COMMANDS`].
-    /// Sent on initial sync and omitted afterwards.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub commands: Option<Vec<CommandOut>>,
+    /// What the session shown runs on, has spent and holds, in one line.
+    pub meta: Option<String>,
     /// What its running turn is doing, where it runs.
     pub phase: Option<PhaseOut>,
     /// A scheduled provider retry, when one is waiting.
     pub retry: Option<RetryOut>,
     /// A session fault the owner reported, if any.
     pub fault: Option<String>,
-    /// A queued prompt of this page's withdrawn back to the draft.
-    pub withdrawn: Option<Withdrawn>,
     /// What a stop must say to be about this turn and no other.
     pub stop_token: Option<String>,
     /// What a Continue must say to be about the turn the log ended last and
@@ -112,39 +106,14 @@ pub struct State {
     pub seen_due: Option<u64>,
 }
 
-/// Compact runtime and glance metadata for the selected session.
+/// What a command needs before it runs: text, or one of its choices.
 #[derive(Serialize)]
-pub struct SessionMeta {
-    pub profile: String,
-    pub model: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub effort: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cost: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub context_used: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub context_tokens: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cache_warmth: Option<String>,
-    pub can_compact: bool,
-    pub pending_settings: bool,
-    pub queued: usize,
-}
-
-/// A file loadable via `@MOUNT/PATH` in a prompt.
-#[derive(Serialize)]
-pub struct LoadableOut {
-    pub name: String,
-    pub about: String,
-}
-
-/// One command palette entry sourced from [`lh_view::command::COMMANDS`].
-#[derive(Serialize)]
-pub struct CommandOut {
+pub struct Ask {
     pub name: &'static str,
-    pub about: &'static str,
-    pub argument: &'static str,
+    /// A text field, with what it holds to begin with.
+    pub text: Option<String>,
+    /// Each as its label and the value the command runs with.
+    pub choices: Vec<(String, String)>,
 }
 
 /// One session of the list.
@@ -245,7 +214,7 @@ pub struct RetryOut {
 }
 
 /// A queued prompt of this page's that was withdrawn and returned to the draft.
-#[derive(Serialize, Clone)]
+#[derive(Serialize)]
 pub struct Withdrawn {
     pub session: String,
     pub text: String,
