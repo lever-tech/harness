@@ -471,7 +471,7 @@ fn shutdown_cancels_and_joins_in_flight_fs_worker_cleanly() {
         .unwrap();
     inbox.send(Post::Close).unwrap();
 
-    // Joining the registry thread guarantees `Registry::drop` -> `FsWorker::drop`
+    // Joining the registry thread guarantees `Registry::drop` -> `FsJobs::drop`
     // has cancelled and joined the FS worker before returning.
     thread.join().unwrap();
 

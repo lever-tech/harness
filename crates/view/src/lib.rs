@@ -25,8 +25,9 @@ use lh_core::{conversation::Message, usage::dollars};
 use lh_front::line::{token_window, tokens};
 use lh_session::{
     client::Mirror,
+    history::{Kind, Node},
     protocol::WireError,
-    record::Accepted,
+    record::{Accepted, Seq},
 };
 use std::collections::BTreeSet;
 
@@ -40,6 +41,27 @@ pub fn error_words(error: &WireError) -> String {
         "NothingToWarm" => "nothing to warm: the conversation has not begun".into(),
         _ => error.summary.clone(),
     }
+}
+
+/// The point before each prompt the model got, with what the person wrote
+/// of it, newest first.
+pub fn prompts(nodes: &[Node]) -> Vec<(Seq, &str)> {
+    fn walk<'a>(nodes: &'a [Node], points: &mut Vec<(Seq, &'a str)>) {
+        for node in nodes {
+            if let Kind::User(said) = &node.kind
+                && let Some(text) = said.content.as_deref()
+                && let Some(to) = node.id.seq.checked_sub(1)
+            {
+                points.push((to, Message::written(text, said.own)));
+            }
+            walk(&node.children, points);
+        }
+    }
+
+    let mut points = Vec::new();
+    walk(nodes, &mut points);
+    points.reverse();
+    points
 }
 
 /// What `client` wrote (or explicitly asked to withdraw) of the queued prompts

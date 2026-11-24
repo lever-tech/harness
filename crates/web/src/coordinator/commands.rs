@@ -5,12 +5,8 @@
 
 use super::{Connection, Coordinator, RECALL_MOST};
 use crate::state::Ask;
-use lh_core::{conversation::Message, model::Effort, record::Switch};
-use lh_session::{
-    history::{Kind, Node},
-    protocol::Up,
-    record::Seq,
-};
+use lh_core::{model::Effort, record::Switch};
+use lh_session::{protocol::Up, record::Seq};
 use lh_view::{
     command::{Action, COMMANDS, Command},
     roster::label,
@@ -111,11 +107,10 @@ impl Coordinator {
             },
 
             (Action::Rewind, None) => {
-                let mut points = Vec::new();
-                prompts(self.current_mirror().history().nodes(), &mut points);
-                points.reverse();
-                points.truncate(RECALL_MOST);
-                self.ask(command, None, points);
+                let points = lh_view::prompts(self.current_mirror().history().nodes());
+                let points = points.into_iter().take(RECALL_MOST);
+                let points = points.map(|(to, text)| (shortened(text), to.to_string()));
+                self.ask(command, None, points.collect());
             }
             // A point is chosen, then confirmed: `!` marks the confirmation.
             (Action::Rewind, Some(to)) => match (to.strip_suffix('!'), to.parse::<Seq>()) {
@@ -326,20 +321,6 @@ impl Coordinator {
             session,
             inputs: vec![id],
         });
-    }
-}
-
-/// The points before each prompt, labelled with what the person wrote.
-fn prompts(nodes: &[Node], points: &mut Vec<(String, String)>) {
-    for node in nodes {
-        if let Kind::User(said) = &node.kind
-            && let Some(text) = said.content.as_deref()
-            && let Some(to) = node.id.seq.checked_sub(1)
-        {
-            let written = Message::written(text, said.own);
-            points.push((shortened(written), to.to_string()));
-        }
-        prompts(&node.children, points);
     }
 }
 
