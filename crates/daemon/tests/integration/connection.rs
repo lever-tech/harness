@@ -6,8 +6,9 @@ use lh_daemon::{
     registry::{Post, Registry},
 };
 use lh_session::{
+    client::{Mirror, WantStep},
     machine::Input,
-    protocol::{Down, Event, Launch, Mirror, PARENT_CLIENT, Up, VERSION, Want},
+    protocol::{Down, Event, Launch, PARENT_CLIENT, Up, VERSION},
     record::Record,
 };
 use std::{
@@ -746,7 +747,7 @@ fn a_connection_mirrors_a_turn_from_real_actors() {
         text: "hello".into(),
         load: Vec::new(),
     });
-    let mut mirror = Mirror::new(PAGE_RECORDS);
+    let mut mirror = Mirror::new("s", PAGE_RECORDS);
     loop {
         let event = match heard(&down) {
             Down::Event { event, .. } => event,
@@ -754,14 +755,15 @@ fn a_connection_mirrors_a_turn_from_real_actors() {
             other => panic!("event, got {other:?}"),
         };
         let done = matches!(&event, Event::Record { record, .. } if matches!(record.as_ref(), Record::Done(_)));
-        mirror.apply(event);
+        mirror.apply(event, None, 0, 0);
         if done {
             break;
         }
     }
     assert_eq!(mirror.glance.turns, 1);
     assert!(mirror.history().next() > 2);
-    while let Some(Want::Read { before, limit }) = mirror.want(true) {
+    let mut tag = 0;
+    while let WantStep::Send(Up::Read { before, limit, .. }) = mirror.want(&mut tag, true) {
         connection.take(Up::Read {
             tag: 2,
             session: session.clone(),
@@ -770,7 +772,7 @@ fn a_connection_mirrors_a_turn_from_real_actors() {
         });
         loop {
             if let Down::Page { from, records, .. } = heard(&down) {
-                mirror.page(from, records);
+                mirror.page(tag, from, records, None, 0);
                 break;
             }
         }

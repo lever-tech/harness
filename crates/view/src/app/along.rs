@@ -42,11 +42,11 @@ impl App {
     /// Asks the owner for the files of the shown session's profile, when
     /// they are not known, or `again` to have them as they are now.
     pub(super) fn files(&mut self, again: bool, intents: &mut Vec<Intent>) {
-        if self.lost.is_some() || !self.view.follows() || self.along.asked.is_some() {
+        if self.lost.is_some() || self.view.mirror.head().is_none() || self.along.asked.is_some() {
             return;
         }
 
-        let profile = &self.view.mirror().glance.profile;
+        let profile = &self.view.mirror.glance.profile;
         let known = self.along.profile.as_ref() == Some(profile);
 
         if known && !again {

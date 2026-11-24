@@ -6,7 +6,7 @@ use lh_core::{
     value::{Kind as Shape, Load},
 };
 use lh_front::{Line, line::Style, width::columns};
-use lh_session::protocol::Mirror;
+use lh_session::client::Mirror;
 
 /// How much a fact matters where the rows are few: the first keeps its
 /// rows the longest.

@@ -1,5 +1,5 @@
 //! Pointer presses use the history height and draft border of the last screen.
-use super::{App, Intent, view::Fetch};
+use super::{App, Intent};
 use crate::{
     command::{Action, Focus, Way},
     menu::Hit as MenuHit,
@@ -71,20 +71,17 @@ impl App {
         if let Some(row) = history {
             match self.view.outline.hit(column, row) {
                 Some(Hit::Fold(key)) => {
-                    self.view.fetch = Fetch::None;
                     self.view.outline.go(key);
                     self.view.base = Focus::History;
                     self.fold(None);
                 }
                 Some(Hit::Block { key, .. }) => {
-                    self.view.fetch = Fetch::None;
                     self.view.outline.go(key);
                     self.view.base = Focus::History;
                 }
                 None => {}
             }
         } else if row >= self.editor_top {
-            self.view.fetch = Fetch::None;
             self.view.base = Focus::Composer;
             self.view.composer.click(row - self.editor_top, column);
         } else if row + 1 == self.editor_top && column < self.badge {

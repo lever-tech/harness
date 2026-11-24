@@ -71,10 +71,10 @@ impl Coordinator {
         let session = self.selected.as_ref()?;
         let hot = self.current()?;
 
-        if self.connection != Connection::Online || !hot.tracked.has_head() {
+        if self.connection != Connection::Online || hot.tracked.head().is_none() {
             return None;
         }
-        let status = hot.tracked.mirror().status.as_ref()?;
+        let status = hot.tracked.status.as_ref()?;
         if status.phase == Phase::Stopping {
             return None;
         }
@@ -93,10 +93,10 @@ impl Coordinator {
     pub(super) fn continue_token(&self) -> Option<String> {
         let session = self.selected.as_ref()?;
         let hot = self.current()?;
-        let mirror = hot.tracked.mirror();
+        let mirror = &hot.tracked;
 
         if self.connection != Connection::Online
-            || !hot.tracked.has_head()
+            || hot.tracked.head().is_none()
             || mirror.status.is_some()
             || self.pending().is_some()
             || !mirror.runtime.can_continue
@@ -118,12 +118,13 @@ impl Coordinator {
     pub(super) fn asking(&self) -> Option<Asking> {
         let session = self.selected.as_ref()?;
         let hot = self.current()?;
+        let head = hot.tracked.head()?;
 
-        if self.connection != Connection::Online || !hot.tracked.has_head() {
+        if self.connection != Connection::Online {
             return None;
         }
-        let call_id = hot.tracked.question()?;
-        let mirror = hot.tracked.mirror();
+        let call_id = hot.tracked.unanswered()?;
+        let mirror = &hot.tracked;
         let question = mirror.question.as_ref()?;
         let called = mirror.history().waiting(call_id)?;
         let call = called.call();
@@ -136,7 +137,7 @@ impl Coordinator {
         let token = token(&[
             "ask",
             &self.generation.to_string(),
-            &hot.tracked.head_next().to_string(),
+            &head.to_string(),
             session,
             &question.call,
             &question.why,
@@ -158,11 +159,8 @@ impl Coordinator {
 
     /// Compact `Glance` + `Runtime` metadata for the selected session.
     fn session_meta(&self) -> Option<SessionMeta> {
-        let hot = self.current()?;
-        if !hot.tracked.has_head() {
-            return None;
-        }
-        let mirror = hot.tracked.mirror();
+        let mirror = &self.current()?.tracked;
+        mirror.head()?;
         let glance = &mirror.glance;
         let runtime = &mirror.runtime;
 
@@ -238,7 +236,7 @@ impl Coordinator {
             });
         let fault = mirror.fault.as_ref().map(|fault| fault.summary.clone());
 
-        let reading = hot.is_some_and(|hot| hot.tracked.reading().is_some());
+        let reading = hot.is_some_and(|hot| hot.tracked.reading());
         let trimmed = hot.is_some_and(|hot| hot.tracked.trimmed());
         let capped = hot.is_some_and(|hot| hot.tracked.capped());
         let visible_end = hot.and_then(|hot| hot.visible_end);

@@ -1,102 +1,60 @@
-//! Shared portable client-side session tracking.
+//! A session as one client holds it: a window of the log that ends at its
+//! head, what the window means, and what this client asked of the owner.
 //!
-//! Encapsulates [`Mirror`] with bounded [`WindowBytes`] accounting,
-//! subscription and backward-read tag tracking, gap detection, approval
-//! deduplication, [`Pending`] prompt lifecycle, and [`Dwell`] → [`Up::Seen`].
-//! Everything here is pure values with zero I/O and zero UI types.
+//! Pure values with zero I/O: bounded [`WindowBytes`] accounting, one
+//! subscription or backward read in flight, gap detection, approval
+//! deduplication, the [`Pending`] prompt, and [`Dwell`] → [`Up::Seen`].
 
 use crate::{
     dwell::Dwell,
-    protocol::{Event, Mirror, PAGE_RECORDS, Up, Want},
-    record::{Accepted, Record, Seq},
+    history::History,
+    machine::Live,
+    protocol::{Event, Glance, Question, Runtime, Stream, Up, WireError},
+    record::{Record, Seq},
 };
+use lh_core::status::{Phase, Status};
 use serde::Serialize;
-use std::{collections::BTreeMap, io, sync::Arc};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    io,
+    sync::Arc,
+};
 
-/// Default byte bound for a single mirror window when a client does not supply
-/// a tighter budget.
-pub const DEFAULT_WINDOW_BYTES: usize = 128 * 1024 * 1024;
-
-/// Bounds governing one [`TrackedMirror`]'s history window and paging.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct WindowLimits {
-    /// Records requested per [`Up::Read`].
-    pub page: usize,
-    /// Maximum records retained in the window (`None` = bounded only by `max_bytes`).
-    pub max_records: Option<usize>,
-    /// Maximum encoded bytes retained in this mirror's window.
-    pub max_bytes: usize,
-    /// Maximum pages read per backfill or reconciliation (`None` = unbounded).
-    pub max_pages: Option<u32>,
-}
-
-impl Default for WindowLimits {
-    fn default() -> Self {
-        Self {
-            page: PAGE_RECORDS,
-            max_records: None,
-            max_bytes: DEFAULT_WINDOW_BYTES,
-            max_pages: None,
-        }
-    }
-}
+/// Encoded bytes a window keeps unless its client bounds it tighter.
+const WINDOW_BYTES: usize = 128 * 1024 * 1024;
 
 /// Encoded live records and pages, charged through the last record of each
 /// batch. A partially retained page still carries its whole charge until its
 /// last record leaves the window.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct WindowBytes {
+#[derive(Debug, Default)]
+struct WindowBytes {
     batches: BTreeMap<Seq, usize>,
     total: usize,
 }
 
 impl WindowBytes {
-    /// Total encoded bytes currently charged to the window.
-    pub fn total(&self) -> usize {
-        self.total
-    }
-
     /// Charges `bytes` to the batch ending at record `through`.
-    pub fn add(&mut self, through: Seq, bytes: usize) {
+    fn add(&mut self, through: Seq, bytes: usize) {
         let previous = self.batches.insert(through, bytes).unwrap_or(0);
         self.total = self.total.saturating_sub(previous).saturating_add(bytes);
     }
 
-    /// Drops charges for batches whose last record is before `first`.
-    pub fn drop_before(&mut self, first: Seq) {
-        while self
-            .batches
-            .first_key_value()
-            .is_some_and(|(seq, _)| *seq < first)
+    /// Drops batches ending before `first`, then advances `first` until the
+    /// rest fit within `limit`.
+    fn fit(&mut self, mut first: Seq, limit: usize) -> Seq {
+        while let Some((&through, &bytes)) = self.batches.first_key_value()
+            && (through < first || self.total > limit)
         {
-            if let Some((_, bytes)) = self.batches.pop_first() {
-                self.total = self.total.saturating_sub(bytes);
-            }
-        }
-    }
-
-    /// Advances `first` until total charged bytes fit within `limit`.
-    pub fn fit(&mut self, mut first: Seq, limit: usize) -> Seq {
-        self.drop_before(first);
-        while self.total > limit {
-            let Some((through, bytes)) = self.batches.pop_first() else {
-                break;
-            };
+            self.batches.pop_first();
             self.total = self.total.saturating_sub(bytes);
-            first = through.saturating_add(1);
+            first = first.max(through.saturating_add(1));
         }
         first
     }
-
-    /// Resets all charges.
-    pub fn clear(&mut self) {
-        self.batches.clear();
-        self.total = 0;
-    }
 }
 
-/// Zero-allocation encoded JSON byte counter for records when a client does not
-/// have raw wire bytes on hand.
+/// Zero-allocation encoded JSON byte counter, for a client without the raw
+/// wire bytes on hand.
 pub fn encoded_bytes<T: Serialize + ?Sized>(value: &T) -> usize {
     struct Counter(usize);
 
@@ -120,41 +78,21 @@ pub fn encoded_bytes<T: Serialize + ?Sized>(value: &T) -> usize {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pending {
     pub tag: u64,
-    pub key: u64,
+    key: u64,
     pub text: String,
-    pub load: Vec<String>,
+    load: Vec<String>,
     /// Where the window ended when it was sent: what a reconciliation reads
     /// back to after a reconnect.
-    pub at: Seq,
+    at: Seq,
     /// Nothing has established whether the session took it.
     pub uncertain: bool,
     /// The connection generation its line last went out on: one replay per
     /// connection.
-    pub sent_in: u64,
+    sent_in: u64,
 }
 
 impl Pending {
-    pub fn new(
-        tag: u64,
-        key: u64,
-        text: String,
-        load: Vec<String>,
-        at: Seq,
-        generation: u64,
-    ) -> Self {
-        Self {
-            tag,
-            key,
-            text,
-            load,
-            at,
-            uncertain: false,
-            sent_in: generation,
-        }
-    }
-
-    /// The protocol message to send for `session`, the first time or on replay.
-    pub fn prompt(&self, session: &str) -> Up {
+    fn prompt(&self, session: &str) -> Up {
         Up::Prompt {
             tag: self.tag,
             session: session.to_owned(),
@@ -163,30 +101,17 @@ impl Pending {
             load: self.load.clone(),
         }
     }
-
-    /// Updates tag and generation for a replay and returns the `Up::Prompt`.
-    pub fn replay(&mut self, tag: u64, generation: u64, session: &str) -> Up {
-        self.tag = tag;
-        self.sent_in = generation;
-        self.uncertain = false;
-        self.prompt(session)
-    }
-
-    /// Whether `input` is the session's acceptance of this prompt from `client`.
-    pub fn matches_input(&self, input: &Accepted, client: &str) -> bool {
-        input.client == client && input.key == self.key
-    }
 }
 
 /// An in-flight backward page read.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Reading {
-    pub tag: u64,
-    pub before: Seq,
-    pub limit: usize,
+#[derive(Clone, Copy, Debug)]
+struct Reading {
+    tag: u64,
+    before: Seq,
+    limit: usize,
 }
 
-/// Result of applying an [`Event`] to a [`TrackedMirror`].
+/// Result of [`Mirror::apply`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EventOutcome {
     /// Ignored because the subscription has not received a `Head` yet.
@@ -200,8 +125,7 @@ pub enum EventOutcome {
     Applied { joined: Option<bool> },
 }
 
-/// Result of applying a [`Down::Page`](crate::protocol::Down::Page) to a
-/// [`TrackedMirror`].
+/// Result of [`Mirror::page`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PageOutcome {
     /// `tag` did not match this mirror's in-flight read.
@@ -211,37 +135,48 @@ pub enum PageOutcome {
     Applied { advanced: bool },
     /// The page did not join the window boundary or violated the requested limit.
     Disjoint,
-    /// Adding the page would exceed `limits.max_bytes`. Any pending prompt in
+    /// Adding the page would exceed the window's bytes. Any pending prompt in
     /// the page was still settled, but the window did not grow.
     Oversize,
 }
 
-/// What [`TrackedMirror::next_request`] wants the client to do.
+/// What [`Mirror::want`] wants the client to do.
 #[derive(Clone, Debug, PartialEq)]
 pub enum WantStep {
     /// Send this protocol request.
     Send(Up),
-    /// A window/page bound stopped reading further back.
+    /// The window's record bound stopped reading further back.
     Capped,
     /// Nothing is needed right now.
     Idle,
 }
 
-/// One session as a client tracks it: [`Mirror`], bounded [`WindowBytes`],
-/// subscription/read tags, approval deduplication, [`Pending`] prompt
-/// lifecycle, and [`Dwell`] → [`Up::Seen`].
-pub struct TrackedMirror {
+/// One session as a client holds it.
+pub struct Mirror {
     session: String,
-    mirror: Mirror,
-    limits: WindowLimits,
-    window_bytes: WindowBytes,
+    /// Records read back at a time.
+    page: usize,
+    max_records: usize,
+    max_bytes: usize,
+    /// Records `history.first()..history.next()`.
+    records: VecDeque<Arc<Record>>,
+    history: History,
+    pub glance: Glance,
+    pub status: Option<Status>,
+    pub runtime: Runtime,
+    pub stream: Stream,
+    pub question: Option<Question>,
+    pub fault: Option<WireError>,
+    /// `next` of the current subscription's `Head`: none before it, or once
+    /// an event did not follow the last, until the next `Head`.
+    head: Option<Seq>,
+    /// The first record of the window a loss interrupted: after the next
+    /// `Head`, the window is read back at least this far again. Set only by
+    /// a loss after a `Head`, so it also says there is a window to catch up.
+    resume: Option<Seq>,
+    bytes: WindowBytes,
     subscribing: bool,
-    /// Whether the current subscription has received `Event::Head`.
-    head: bool,
-    /// `next` from the most recent `Event::Head`.
-    head_next: Seq,
     reading: Option<Reading>,
-    pages: u32,
     capped: bool,
     trimmed: bool,
     oversize_at: Option<Seq>,
@@ -252,18 +187,26 @@ pub struct TrackedMirror {
     seen: Option<Seq>,
 }
 
-impl TrackedMirror {
-    pub fn new(session: String, limits: WindowLimits) -> Self {
+impl Mirror {
+    pub fn new(session: impl Into<String>, page: usize) -> Self {
         Self {
-            session,
-            mirror: Mirror::new(limits.page),
-            limits,
-            window_bytes: WindowBytes::default(),
+            session: session.into(),
+            page,
+            max_records: usize::MAX,
+            max_bytes: WINDOW_BYTES,
+            records: VecDeque::new(),
+            history: History::new(0),
+            glance: Glance::default(),
+            status: None,
+            runtime: Runtime::default(),
+            stream: Stream::default(),
+            question: None,
+            fault: None,
+            head: None,
+            resume: None,
+            bytes: WindowBytes::default(),
             subscribing: false,
-            head: false,
-            head_next: 0,
             reading: None,
-            pages: 0,
             capped: false,
             trimmed: false,
             oversize_at: None,
@@ -275,40 +218,37 @@ impl TrackedMirror {
         }
     }
 
+    /// Keeps at most `records` records and `bytes` encoded bytes.
+    pub fn bounded(mut self, records: usize, bytes: usize) -> Self {
+        self.max_records = records;
+        self.max_bytes = bytes;
+        self
+    }
+
     pub fn session(&self) -> &str {
         &self.session
     }
 
-    pub fn mirror(&self) -> &Mirror {
-        &self.mirror
-    }
-
-    pub fn limits(&self) -> WindowLimits {
-        self.limits
+    pub fn history(&self) -> &History {
+        &self.history
     }
 
     pub fn window_bytes(&self) -> usize {
-        self.window_bytes.total()
+        self.bytes.total
     }
 
-    /// Number of records currently held in the window.
-    pub fn held(&self) -> usize {
-        let history = self.mirror.history();
-        (history.next() - history.first()) as usize
+    fn held(&self) -> usize {
+        (self.history.next() - self.history.first()) as usize
     }
 
-    /// Whether the current subscription has received `Event::Head`.
-    pub fn has_head(&self) -> bool {
+    /// `next` of the current subscription's `Head`, if it is followed.
+    pub fn head(&self) -> Option<Seq> {
         self.head
     }
 
-    /// `next` reported by the most recent `Event::Head`.
-    pub fn head_next(&self) -> Seq {
-        self.head_next
-    }
-
-    pub fn reading(&self) -> Option<Reading> {
-        self.reading
+    /// Whether a backward read is in flight.
+    pub fn reading(&self) -> bool {
+        self.reading.is_some()
     }
 
     pub fn capped(&self) -> bool {
@@ -319,21 +259,9 @@ impl TrackedMirror {
         self.trimmed
     }
 
-    pub fn oversize_at(&self) -> Option<Seq> {
-        self.oversize_at
-    }
-
     /// Whether an earlier page could still fit within record/oversize bounds.
     pub fn earlier_fits(&self) -> bool {
-        let first = self.mirror.history().first();
-        self.oversize_at != Some(first)
-            && self.limits.max_records.is_none_or(|max| self.held() < max)
-    }
-
-    /// Whether the mirror is currently following live events (not needing a
-    /// subscribe).
-    pub fn follows(&self) -> bool {
-        !matches!(self.mirror.want(false), Some(Want::Subscribe { .. }))
+        self.oversize_at != Some(self.history.first()) && self.held() < self.max_records
     }
 
     pub fn status_ms(&self) -> u64 {
@@ -362,42 +290,39 @@ impl TrackedMirror {
         self.answered = Some(call);
     }
 
-    /// The call id of the waiting question if it has not already been answered
-    /// by this client.
-    pub fn question(&self) -> Option<&str> {
-        let call = self.mirror.question.as_ref()?.call.as_str();
+    /// The call id of the waiting question if this client has not answered it.
+    pub fn unanswered(&self) -> Option<&str> {
+        let call = self.question.as_ref()?.call.as_str();
         (self.answered.as_deref() != Some(call)).then_some(call)
     }
 
-    /// Begins tracking an outbound prompt and returns the `Up::Prompt` to send.
+    /// Begins tracking an outbound prompt under the next of `tag` and
+    /// returns the `Up::Prompt` to send.
     pub fn send_prompt(
         &mut self,
-        tag: u64,
+        tag: &mut u64,
         key: u64,
         text: String,
         load: Vec<String>,
         generation: u64,
     ) -> Up {
-        let pending = Pending::new(
-            tag,
+        *tag = tag.saturating_add(1);
+        let pending = Pending {
+            tag: *tag,
             key,
             text,
             load,
-            self.mirror.history().next(),
-            generation,
-        );
+            at: self.history.next(),
+            uncertain: false,
+            sent_in: generation,
+        };
         let up = pending.prompt(&self.session);
         self.pending = Some(pending);
         up
     }
 
-    /// Settles a pending prompt when `Down::Done { tag }` arrives.
-    pub fn settle_done(&mut self, tag: u64) -> bool {
-        self.pending.take_if(|pending| pending.tag == tag).is_some()
-    }
-
-    /// Takes a pending prompt when `Down::Failed { tag, .. }` refuses it.
-    pub fn settle_failed(&mut self, tag: u64) -> Option<Pending> {
+    /// Takes the pending prompt `Down::Done` or `Down::Failed` answers under `tag`.
+    pub fn settle(&mut self, tag: u64) -> Option<Pending> {
         self.pending.take_if(|pending| pending.tag == tag)
     }
 
@@ -407,158 +332,163 @@ impl TrackedMirror {
         self.pending.take()
     }
 
-    /// Marks any pending prompt as uncertain.
-    pub fn mark_pending_uncertain(&mut self) {
-        if let Some(pending) = self.pending.as_mut() {
-            pending.uncertain = true;
-        }
-    }
-
-    /// Unconditionally replays the pending prompt under a new `tag` and
+    /// Sends the pending prompt again under the next of `tag`, on connection
     /// `generation`.
-    pub fn retry_prompt(&mut self, tag: u64, generation: u64) -> Option<Up> {
+    pub fn retry_prompt(&mut self, tag: &mut u64, generation: u64) -> Option<Up> {
         let pending = self.pending.as_mut()?;
-        Some(pending.replay(tag, generation, &self.session))
+        *tag = tag.saturating_add(1);
+        pending.tag = *tag;
+        pending.sent_in = generation;
+        pending.uncertain = false;
+        Some(pending.prompt(&self.session))
     }
 
-    /// Replays the pending prompt once per `generation` once the window covers
-    /// `pending.at`.
+    /// Retries the pending prompt once per `generation`, once the window
+    /// reaches back to where it was sent.
     pub fn replay_pending(&mut self, tag: &mut u64, generation: u64) -> Option<Up> {
-        let first = self.mirror.history().first();
-        let pending = self.pending.as_mut()?;
-        if pending.sent_in == generation || first > pending.at {
+        let pending = self.pending.as_ref()?;
+        if pending.sent_in == generation || self.history.first() > pending.at {
             return None;
         }
-        *tag = tag.saturating_add(1);
-        Some(pending.replay(*tag, generation, &self.session))
+        self.retry_prompt(tag, generation)
     }
 
-    /// Whether a pending prompt requires reading back to `pending.at` to
-    /// reconcile whether the session already took it.
-    pub fn needs_reconcile(&self) -> bool {
-        self.pending
-            .as_ref()
-            .is_some_and(|pending| self.mirror.history().first() > pending.at)
-    }
-
-    /// Resets the per-operation page counter (e.g. when the user explicitly
-    /// requests another page of older history).
-    pub fn reset_pages(&mut self) {
-        self.pages = 0;
-    }
-
-    /// Applies a protocol `Event`. Pass `wire_bytes = Some(n)` when the caller
-    /// has the raw wire line length, or `None` to compute encoded bytes.
-    pub fn apply_event(
+    /// Applies what the owner says of the session; `bytes` is its encoded size.
+    pub fn apply(
         &mut self,
         event: Event,
         client: Option<&str>,
         now_ms: u64,
-        wire_bytes: Option<usize>,
+        bytes: usize,
     ) -> EventOutcome {
-        if !self.head && !matches!(&event, Event::Head { .. }) {
-            return EventOutcome::Ignored;
-        }
-
-        let mut joined = None;
-
-        match &event {
+        let joined = match event {
             Event::Head {
                 next,
                 glance,
+                status,
+                runtime,
                 catchup,
-                ..
             } => {
-                let joins = self.mirror.joins(*next, catchup.len());
-                joined = Some(joins);
-
+                // What was held is kept when `catchup` bridges
+                // `history.next()..next` cleanly. `glance` is already at
+                // `next`, so `catchup` is never re-applied to it. A first
+                // `Head` (none before, no loss after one) replaces.
+                let held = self.head.is_some() || self.resume.is_some();
+                let joins =
+                    held && self.history.next().checked_add(catchup.len() as Seq) == Some(next);
                 if joins {
                     if !catchup.is_empty() {
-                        let bytes = wire_bytes.unwrap_or_else(|| encoded_bytes(catchup));
-                        self.window_bytes.add(*next - 1, bytes);
-                        if let Some(client) = client {
-                            for record in catchup {
-                                if let Record::Input(input) = &**record {
-                                    self.settle_input(input, client);
-                                }
-                            }
-                        }
+                        self.bytes.add(next - 1, bytes);
+                    }
+                    self.settle_inputs(&catchup, client);
+                    for record in catchup {
+                        self.history.push(&record);
+                        self.records.push_back(record);
                     }
                 } else {
-                    self.window_bytes.clear();
+                    self.records.clear();
+                    self.history = History::new(next);
+                    self.bytes = WindowBytes::default();
                     self.trimmed = false;
                 }
 
+                self.head = Some(next);
                 self.subscribing = false;
-                self.head = true;
-                self.head_next = *next;
-                self.pages = 0;
                 self.reading = None;
                 self.capped = false;
                 self.oversize_at = None;
                 self.status_ms = now_ms;
+                self.glance = *glance;
+                self.runtime = runtime;
+                self.stream = Stream::default();
+                self.question = None;
+                self.fault = None;
+                self.set(status);
 
-                if let Some(client) = client
-                    && let Some(pending) = self.pending.as_ref()
-                {
-                    let queued = glance
-                        .queue
+                if let (Some(client), Some(pending)) = (client, self.pending.as_mut()) {
+                    let queue = &self.glance.queue;
+                    if queue
                         .iter()
-                        .any(|input| pending.matches_input(input, client));
-                    if queued {
+                        .any(|input| input.client == client && input.key == pending.key)
+                    {
                         self.pending = None;
-                    } else if let Some(pending) = self.pending.as_mut() {
-                        pending.uncertain = *next > pending.at;
+                    } else {
+                        pending.uncertain = next > pending.at;
                     }
                 }
+                Some(joins)
             }
 
-            Event::Status { .. } => {
-                self.status_ms = now_ms;
-            }
+            _ if self.head.is_none() => return EventOutcome::Ignored,
 
             Event::Record { seq, record } => {
-                if *seq != self.mirror.history().next() {
-                    self.lose_live();
+                if seq != self.history.next() {
+                    self.lose();
                     return EventOutcome::Gap;
                 }
 
-                let bytes = wire_bytes.unwrap_or_else(|| encoded_bytes(&**record));
-                self.window_bytes.add(*seq, bytes);
-                if let Some(client) = client
-                    && let Record::Input(input) = &**record
-                {
-                    self.settle_input(input, client);
-                }
+                self.bytes.add(seq, bytes);
+                self.settle_inputs(std::slice::from_ref(&record), client);
+                self.glance.apply(&record);
+                self.stream.record(&record);
+                self.history.push(&record);
+                self.records.push_back(record);
+                None
             }
 
-            Event::Live(_) | Event::Fault(_) => {}
-        }
+            Event::Live(Live::Asked { call, why, loads }) => {
+                self.question = Some(Question { call, why, loads });
+                None
+            }
+            Event::Live(live) => {
+                self.stream.live(&live);
+                None
+            }
 
-        self.mirror.apply(event);
-        self.trim();
+            Event::Status { status, runtime } => {
+                self.status_ms = now_ms;
+                self.runtime = runtime;
+                self.set(status);
+                None
+            }
+            Event::Fault(error) => {
+                self.fault = Some(error);
+                None
+            }
+        };
 
-        if self.mirror.question.is_none() {
+        self.trim(self.max_bytes);
+        if self.question.is_none() {
             self.answered = None;
         }
 
         EventOutcome::Applied { joined }
     }
 
-    /// Applies a backward page response.
-    pub fn apply_page(
+    fn set(&mut self, status: Option<Status>) {
+        let asking = matches!(&status, Some(status) if status.phase == Phase::Approval);
+        if !asking {
+            self.question = None;
+        }
+        self.status = status;
+    }
+
+    /// Takes records read back from `from` under `tag`; `bytes` is their
+    /// encoded size. They are kept if they end where the window begins:
+    /// anything else answers a question no longer asked.
+    pub fn page(
         &mut self,
         tag: u64,
         from: Seq,
         records: Vec<Arc<Record>>,
         client: Option<&str>,
-        wire_bytes: Option<usize>,
+        bytes: usize,
     ) -> PageOutcome {
         let Some(reading) = self.reading.take_if(|reading| reading.tag == tag) else {
             return PageOutcome::Unmatched;
         };
 
-        let first = self.mirror.history().first();
+        let first = self.history.first();
         if reading.before != first
             || records.is_empty()
             || records.len() > reading.limit
@@ -568,148 +498,127 @@ impl TrackedMirror {
             return PageOutcome::Disjoint;
         }
 
-        if let Some(client) = client {
-            for record in &records {
-                if let Record::Input(input) = &**record {
-                    self.settle_input(input, client);
-                }
-            }
-        }
-
-        let bytes = wire_bytes.unwrap_or_else(|| encoded_bytes(&records));
-        if self.window_bytes.total().saturating_add(bytes) > self.limits.max_bytes {
+        self.settle_inputs(&records, client);
+        if self.bytes.total.saturating_add(bytes) > self.max_bytes {
             self.capped = true;
             self.oversize_at = Some(first);
             return PageOutcome::Oversize;
         }
 
-        self.window_bytes.add(first - 1, bytes);
-        self.mirror.page(from, records);
-        self.trim();
+        self.bytes.add(first - 1, bytes);
+        for record in records.into_iter().rev() {
+            self.records.push_front(record);
+        }
+        self.history = History::of(from, self.records.make_contiguous());
+        self.trim(self.max_bytes);
 
-        let advanced = self.mirror.history().first() < first;
+        let advanced = self.history.first() < first;
         PageOutcome::Applied { advanced }
     }
 
     /// Settles a failed `Up::Read` request matching `tag`.
     pub fn settle_read_failed(&mut self, tag: u64) -> bool {
-        if self.reading.take_if(|reading| reading.tag == tag).is_some() {
-            self.capped = true;
-            return true;
-        }
-        false
+        let own = self.reading.take_if(|reading| reading.tag == tag).is_some();
+        self.capped |= own;
+        own
     }
 
-    /// Computes the next protocol request (`Up::Subscribe` or `Up::Read`), one
-    /// in flight at a time.
-    pub fn next_request(&mut self, tag: &mut u64, more: bool) -> WantStep {
-        if !self.head {
-            if !self.subscribing {
-                let after = match self.mirror.want(false) {
-                    Some(Want::Subscribe { after }) => after,
-                    _ => None,
-                };
-                self.subscribing = true;
-                return WantStep::Send(Up::Subscribe {
-                    session: self.session.clone(),
-                    after,
-                });
+    /// The next request to send under the next of `tag`, one in flight at a
+    /// time: a subscription when none follows, else a backward read. `more`
+    /// says the user wants to see further back than the tree goes; without
+    /// it, a window is read back only until it shows a turn.
+    pub fn want(&mut self, tag: &mut u64, more: bool) -> WantStep {
+        if self.head.is_none() {
+            if self.subscribing {
+                return WantStep::Idle;
             }
+            self.subscribing = true;
+            return WantStep::Send(Up::Subscribe {
+                session: self.session.clone(),
+                after: self.resume.map(|_| self.history.next()),
+            });
+        }
+        if self.reading.is_some() || (self.capped && !more) {
             return WantStep::Idle;
         }
 
-        if self.reading.is_some() {
+        // A reconnect reads back what the loss took from the screen, and a
+        // pending prompt back to where it was sent, not only until some turn
+        // shows: that would drop the history the person already had.
+        let first = self.history.first();
+        let shows = self.history.whole() && !self.history.nodes().is_empty();
+        let reconcile = self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| first > pending.at);
+        let enough = shows && !reconcile && self.resume.is_none_or(|resume| first <= resume);
+        if first == 0 || (enough && !more) {
             return WantStep::Idle;
         }
 
-        let reconcile = self.needs_reconcile();
-        if self.capped && !more {
-            return WantStep::Idle;
-        }
-
-        match self.mirror.want(more || reconcile) {
-            Some(Want::Subscribe { after }) => {
-                if !self.subscribing {
-                    self.subscribing = true;
-                    return WantStep::Send(Up::Subscribe {
-                        session: self.session.clone(),
-                        after,
-                    });
-                }
-                WantStep::Idle
-            }
-
-            Some(Want::Read { before, limit }) => {
-                let limit = match self.limits.max_records {
-                    Some(max) => limit.min(max.saturating_sub(self.held())),
-                    None => limit,
-                };
-                let page_capped = self.limits.max_pages.is_some_and(|max| self.pages >= max);
-
-                if page_capped || limit == 0 {
-                    self.capped = true;
-                    return WantStep::Capped;
-                }
-
-                self.pages = self.pages.saturating_add(1);
-                *tag = tag.saturating_add(1);
-                self.reading = Some(Reading {
-                    tag: *tag,
-                    before,
-                    limit,
-                });
-
-                WantStep::Send(Up::Read {
-                    tag: *tag,
-                    session: self.session.clone(),
-                    before,
-                    limit,
-                })
-            }
-
-            None => WantStep::Idle,
-        }
-    }
-
-    /// Keeps the window within `self.limits`. Returns whether any prefix was
-    /// trimmed.
-    pub fn trim(&mut self) -> bool {
-        let history = self.mirror.history();
-        let (first, next) = (history.first(), history.next());
-
-        let keep = match self.limits.max_records {
-            Some(max) => first.max(next.saturating_sub(max as u64)),
-            None => first,
-        };
-        let keep = self.window_bytes.fit(keep, self.limits.max_bytes);
-        if keep > first {
-            self.mirror.trim_before(keep);
-            self.trimmed = true;
+        let limit = (first as usize)
+            .min(self.page)
+            .min(self.max_records.saturating_sub(self.held()));
+        if limit == 0 {
             self.capped = true;
-            return true;
+            return WantStep::Capped;
         }
-        false
+
+        *tag = tag.saturating_add(1);
+        self.reading = Some(Reading {
+            tag: *tag,
+            before: first,
+            limit,
+        });
+
+        WantStep::Send(Up::Read {
+            tag: *tag,
+            session: self.session.clone(),
+            before: first,
+            limit,
+        })
     }
 
-    /// Trims this mirror's window so its byte usage is at most `limit`. Used
-    /// by multi-mirror pools to enforce a shared byte budget.
-    pub fn trim_to_bytes(&mut self, limit: usize) -> bool {
-        let first = self.mirror.history().first();
-        let keep = self.window_bytes.fit(first, limit);
-        if keep > first {
-            self.mirror.trim_before(keep);
-            self.trimmed = true;
-            self.capped = true;
-            return true;
+    /// Keeps the window within its record bound and `max_bytes`, dropping
+    /// its beginning. Where the log is stays; the tree is folded from what
+    /// is kept, so a turn shows when the window holds it whole. Returns
+    /// whether anything went.
+    pub fn trim(&mut self, max_bytes: usize) -> bool {
+        let (first, next) = (self.history.first(), self.history.next());
+        let keep = first.max(next.saturating_sub(self.max_records as Seq));
+        let keep = self.bytes.fit(keep, max_bytes);
+        if keep <= first {
+            return false;
         }
-        false
+
+        self.records.drain(..(keep - first) as usize);
+        self.history = History::of(keep, self.records.make_contiguous());
+        self.resume = self.resume.map(|resume| resume.max(keep));
+        self.trimmed = true;
+        self.capped = true;
+        true
     }
 
-    /// Connection went: drops live state and marks any pending prompt
-    /// uncertain. Cached records remain for catch-up on reconnect.
+    /// The connection went, or an event did not follow the last. The
+    /// records are kept; what only a live connection tells is not, nothing
+    /// is taken until the next `Head`, and a pending prompt is uncertain.
+    /// After a gap `Done`/`Failed` still settle it, and the `Head` that
+    /// follows decides its uncertainty again.
     pub fn lose(&mut self) {
-        self.lose_live();
-        self.mark_pending_uncertain();
+        if self.head.take().is_some() {
+            self.resume = Some(self.history.first());
+        }
+        self.subscribing = false;
+        self.reading = None;
+        self.status = None;
+        self.runtime = Runtime::default();
+        self.stream = Stream::default();
+        self.question = None;
+        self.answered = None;
+        self.dwell.forget();
+        if let Some(pending) = self.pending.as_mut() {
+            pending.uncertain = true;
+        }
     }
 
     /// Samples what is in sight at `now_ms` and returns `Up::Seen` once the
@@ -728,23 +637,15 @@ impl TrackedMirror {
         self.dwell.due()
     }
 
-    fn lose_live(&mut self) {
-        self.mirror.lose();
-        self.subscribing = false;
-        self.head = false;
-        self.head_next = 0;
-        self.reading = None;
-        self.pages = 0;
-        self.answered = None;
-        self.dwell.forget();
-    }
-
-    fn settle_input(&mut self, input: &Accepted, client: &str) {
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|pending| pending.matches_input(input, client))
-        {
+    /// A record of `records` that is the session taking the pending prompt settles it.
+    fn settle_inputs(&mut self, records: &[Arc<Record>], client: Option<&str>) {
+        let takes = |record: &Arc<Record>| match (&**record, &self.pending, client) {
+            (Record::Input(input), Some(pending), Some(client)) => {
+                input.client == client && input.key == pending.key
+            }
+            _ => false,
+        };
+        if records.iter().any(takes) {
             self.pending = None;
         }
     }
@@ -755,41 +656,52 @@ mod tests {
     use super::*;
     use crate::{
         dwell::DWELL_MS,
-        machine::Live,
-        protocol::{Glance, Runtime},
-        record::Record,
+        protocol::{Glance, PAGE_RECORDS},
+        record::Accepted,
     };
     use lh_core::{
         conversation::{Message, Role},
         record::InputOrigin,
     };
 
-    const CLIENT: &str = "0123456789abcdef";
+    const CLIENT: Option<&str> = Some("0123456789abcdef");
 
-    fn head(next: Seq) -> Event {
+    fn head_with(next: Seq, queue: Vec<Accepted>) -> Event {
+        let glance = Glance {
+            queue,
+            ..Glance::default()
+        };
         Event::Head {
             next,
-            glance: Box::new(Glance::default()),
+            glance: Box::new(glance),
             status: None,
             runtime: Runtime::default(),
             catchup: Vec::new(),
         }
     }
 
-    fn input_record(client: &str, key: u64, text: &str) -> Arc<Record> {
-        Arc::new(Record::Input(Accepted {
+    fn head(next: Seq) -> Event {
+        head_with(next, Vec::new())
+    }
+
+    fn accepted(key: u64) -> Accepted {
+        Accepted {
             id: key,
-            client: client.into(),
+            client: CLIENT.unwrap().into(),
             key,
-            text: text.into(),
+            text: "hello".into(),
             own: None,
             files: Vec::new(),
             at_ms: 10,
             origin: InputOrigin::View,
-        }))
+        }
     }
 
-    fn message_record(text: &str) -> Arc<Record> {
+    fn input(key: u64) -> Arc<Record> {
+        Arc::new(Record::Input(accepted(key)))
+    }
+
+    fn message(text: &str) -> Arc<Record> {
         Arc::new(Record::Message {
             message: Box::new(Message {
                 role: Role::User,
@@ -807,400 +719,275 @@ mod tests {
         })
     }
 
+    fn record(seq: Seq, record: Arc<Record>) -> Event {
+        Event::Record { seq, record }
+    }
+
+    /// The tag and `(before, limit)` of the read `mirror` wants next.
+    fn read(mirror: &mut Mirror, tag: &mut u64, more: bool) -> (u64, Seq, usize) {
+        let WantStep::Send(Up::Read {
+            tag, before, limit, ..
+        }) = mirror.want(tag, more)
+        else {
+            panic!("expected a read");
+        };
+        (tag, before, limit)
+    }
+
+    fn subscribe(after: Option<Seq>) -> WantStep {
+        WantStep::Send(Up::Subscribe {
+            session: "s1".into(),
+            after,
+        })
+    }
+
     #[test]
     fn window_bytes_counts_batches_until_last_record_leaves() {
         let mut bytes = WindowBytes::default();
         bytes.add(4, 6);
         bytes.add(5, 4);
-        assert_eq!(bytes.fit(3, 10), 3);
-        assert_eq!(bytes.total(), 10);
-
-        assert_eq!(bytes.fit(3, 9), 5);
-        assert_eq!(bytes.total(), 4);
-        assert_eq!(bytes.fit(6, 9), 6);
-        assert_eq!(bytes.total(), 0);
+        assert_eq!((bytes.fit(3, 10), bytes.total), (3, 10));
+        assert_eq!((bytes.fit(3, 9), bytes.total), (5, 4));
+        assert_eq!((bytes.fit(6, 9), bytes.total), (6, 0));
     }
 
     #[test]
-    fn tracked_mirror_subscribes_reads_and_detects_gaps() {
-        let mut tm = TrackedMirror::new("s1".into(), WindowLimits::default());
+    fn subscribes_reads_and_resubscribes_after_a_gap() {
+        let mut mirror = Mirror::new("s1", PAGE_RECORDS);
         let mut tag = 0;
+        mirror.lose();
+        assert_eq!(mirror.want(&mut tag, false), subscribe(None));
+        assert_eq!(mirror.want(&mut tag, false), WantStep::Idle);
 
+        let ignored = mirror.apply(record(0, message("x")), CLIENT, 0, 50);
+        assert_eq!(ignored, EventOutcome::Ignored);
+        let joined = Some(false);
         assert_eq!(
-            tm.next_request(&mut tag, false),
-            WantStep::Send(Up::Subscribe {
-                session: "s1".into(),
-                after: None,
-            })
+            mirror.apply(head(2), CLIENT, 100, 0),
+            EventOutcome::Applied { joined }
         );
-        assert_eq!(tm.next_request(&mut tag, false), WantStep::Idle);
+        assert_eq!((mirror.head(), mirror.status_ms()), (Some(2), 100));
 
-        // Events before Head are ignored.
-        assert_eq!(
-            tm.apply_event(
-                Event::Record {
-                    seq: 0,
-                    record: message_record("ignored"),
-                },
-                Some(CLIENT),
-                0,
-                Some(50),
-            ),
-            EventOutcome::Ignored
-        );
-
-        assert_eq!(
-            tm.apply_event(head(2), Some(CLIENT), 100, Some(0)),
-            EventOutcome::Applied {
-                joined: Some(false)
-            }
-        );
-        assert!(tm.has_head());
-        assert_eq!(tm.status_ms(), 100);
-
-        // Wants a backward page read for records 0..2.
-        let WantStep::Send(Up::Read {
-            tag: read_tag,
-            before,
-            limit,
-            ..
-        }) = tm.next_request(&mut tag, false)
-        else {
-            panic!("expected read request");
-        };
+        let (read_tag, before, limit) = read(&mut mirror, &mut tag, false);
         assert_eq!((before, limit), (2, 2));
+        let page = vec![message("a"), message("b")];
+        let outcome = mirror.page(read_tag, 0, page, CLIENT, 100);
+        assert_eq!(outcome, PageOutcome::Applied { advanced: true });
+        assert_eq!((mirror.held(), mirror.window_bytes()), (2, 100));
 
-        assert_eq!(
-            tm.apply_page(
-                read_tag,
-                0,
-                vec![message_record("a"), message_record("b")],
-                Some(CLIENT),
-                Some(100),
-            ),
-            PageOutcome::Applied { advanced: true }
-        );
-        assert_eq!(tm.held(), 2);
-        assert_eq!(tm.window_bytes(), 100);
-
-        // Out-of-order live record triggers gap and re-subscribe with after=Some(2).
-        assert_eq!(
-            tm.apply_event(
-                Event::Record {
-                    seq: 5,
-                    record: message_record("gap"),
-                },
-                Some(CLIENT),
-                200,
-                Some(50),
-            ),
-            EventOutcome::Gap
-        );
-        assert!(!tm.has_head());
-        assert_eq!(
-            tm.next_request(&mut tag, false),
-            WantStep::Send(Up::Subscribe {
-                session: "s1".into(),
-                after: Some(2),
-            })
-        );
+        let gap = mirror.apply(record(5, message("gap")), CLIENT, 200, 50);
+        assert_eq!(gap, EventOutcome::Gap);
+        assert_eq!(mirror.head(), None);
+        assert_eq!(mirror.want(&mut tag, false), subscribe(Some(2)));
     }
 
     #[test]
-    fn window_bytes_bound_trims_oldest_batches_and_rejects_oversize_page() {
-        let limits = WindowLimits {
-            page: 4,
-            max_records: Some(10),
-            max_bytes: 100,
-            max_pages: Some(4),
-        };
-        let mut tm = TrackedMirror::new("s1".into(), limits);
-        tm.apply_event(head(2), Some(CLIENT), 0, Some(0));
+    fn bounds_trim_oldest_batches_reject_oversize_pages_and_reset_on_a_new_window() {
+        let mut mirror = Mirror::new("s1", 4).bounded(10, 100);
+        mirror.apply(head(2), CLIENT, 0, 0);
+        mirror.apply(record(2, message("r2")), CLIENT, 1, 60);
+        mirror.apply(record(3, message("r3")), CLIENT, 2, 60);
+        assert!(mirror.trimmed());
+        assert_eq!((mirror.window_bytes(), mirror.history().first()), (60, 3));
 
-        // Live records push over 100 bytes -> oldest batch trimmed.
-        tm.apply_event(
-            Event::Record {
-                seq: 2,
-                record: message_record("r2"),
-            },
-            Some(CLIENT),
-            1,
-            Some(60),
-        );
-        tm.apply_event(
-            Event::Record {
-                seq: 3,
-                record: message_record("r3"),
-            },
-            Some(CLIENT),
-            2,
-            Some(60),
-        );
-        assert!(tm.trimmed());
-        assert_eq!(tm.window_bytes(), 60);
-        assert_eq!(tm.mirror().history().first(), 3);
-
-        // Request an earlier page; an oversize page is rejected without growing window.
         let mut tag = 0;
-        let WantStep::Send(Up::Read { tag: read_tag, .. }) = tm.next_request(&mut tag, true) else {
-            panic!("expected read");
-        };
+        let (read_tag, ..) = read(&mut mirror, &mut tag, true);
+        let page = vec![message("0"), message("1"), message("2")];
         assert_eq!(
-            tm.apply_page(
-                read_tag,
-                0,
-                vec![
-                    message_record("0"),
-                    message_record("1"),
-                    message_record("2")
-                ],
-                Some(CLIENT),
-                Some(50)
-            ),
+            mirror.page(read_tag, 0, page, CLIENT, 50),
             PageOutcome::Oversize
         );
-        assert_eq!(tm.oversize_at(), Some(3));
-        assert!(!tm.earlier_fits());
-        assert_eq!(tm.window_bytes(), 60);
+        assert!(!mirror.earlier_fits());
+        assert_eq!(mirror.window_bytes(), 60);
 
-        // Pooled trim_to_bytes can shrink further.
-        assert!(tm.trim_to_bytes(0));
-        assert_eq!(tm.window_bytes(), 0);
-        assert_eq!(tm.held(), 0);
+        // A window that replaces the old one is whole again.
+        mirror.lose();
+        mirror.apply(head(5), CLIENT, 10, 0);
+        assert!(!mirror.trimmed());
+        assert_eq!(mirror.window_bytes(), 0);
+
+        // Reading back stops at the record bound.
+        let mut mirror = Mirror::new("s1", PAGE_RECORDS).bounded(4, usize::MAX);
+        mirror.apply(head(10), CLIENT, 0, 0);
+        let (read_tag, before, limit) = read(&mut mirror, &mut tag, true);
+        assert_eq!((before, limit), (10, 4));
+        let page = (6..10).map(|_| message("r")).collect();
+        mirror.page(read_tag, 6, page, CLIENT, 1);
+        assert_eq!(mirror.want(&mut tag, true), WantStep::Capped);
     }
 
     #[test]
-    fn pending_prompt_settles_on_done_or_input_and_becomes_uncertain_on_loss() {
-        let mut tm = TrackedMirror::new("s1".into(), WindowLimits::default());
-        tm.apply_event(head(1), Some(CLIENT), 0, Some(0));
+    fn a_page_or_a_failure_that_does_not_answer_the_read_in_flight_is_refused() {
+        use PageOutcome::{Disjoint, Unmatched};
+        let reading = || {
+            let mut mirror = Mirror::new("s1", 2);
+            mirror.apply(head(4), CLIENT, 0, 0);
+            mirror.apply(record(4, message("4")), CLIENT, 0, 1);
+            let (tag, ..) = read(&mut mirror, &mut 0, false);
+            (mirror, tag)
+        };
 
-        let up = tm.send_prompt(10, 1, "hello".into(), vec!["skill/a.md".into()], 1);
-        assert_eq!(
-            up,
-            Up::Prompt {
-                tag: 10,
-                session: "s1".into(),
-                key: 1,
-                text: "hello".into(),
-                load: vec!["skill/a.md".into()],
+        // (another tag, the window trimmed meanwhile, from, records)
+        for (other, trim, from, len, outcome) in [
+            (1, false, 2, 2, Unmatched),
+            (0, true, 3, 2, Disjoint),
+            (0, false, 1, 2, Disjoint),
+            (0, false, 1, 3, Disjoint),
+            (0, false, 4, 0, Disjoint),
+        ] {
+            let (mut mirror, tag) = reading();
+            if trim {
+                mirror.trim(0);
             }
-        );
-        assert!(tm.pending().is_some());
+            let records = (0..len).map(|_| message("r")).collect();
+            assert_eq!(mirror.page(tag + other, from, records, CLIENT, 1), outcome);
+            assert_eq!(mirror.capped(), outcome == Disjoint);
+        }
 
-        // Settle via Down::Done.
-        assert!(tm.settle_done(10));
-        assert!(tm.pending().is_none());
+        let (mut mirror, tag) = reading();
+        assert!(!mirror.settle_read_failed(tag + 1));
+        assert!(mirror.settle_read_failed(tag) && mirror.capped() && !mirror.reading());
+    }
 
-        // Second prompt: connection lost -> uncertain -> replayed on new generation.
-        tm.send_prompt(11, 2, "again".into(), Vec::new(), 1);
-        tm.lose();
-        assert!(tm.pending().unwrap().uncertain);
+    #[test]
+    fn after_a_gap_a_pending_prompt_settles_by_tag_or_by_the_catchup_of_a_joining_head() {
+        let mut mirror = Mirror::new("s1", PAGE_RECORDS);
+        mirror.apply(head(0), CLIENT, 0, 0);
+        let mut tag = 0;
+        mirror.send_prompt(&mut tag, 7, "hello".into(), Vec::new(), 1);
+        let gap = mirror.apply(record(5, message("x")), CLIENT, 0, 1);
+        assert_eq!(gap, EventOutcome::Gap);
+        assert!(mirror.pending().unwrap().uncertain);
+        assert!(mirror.settle(tag).is_some());
 
-        // Head arrives at same seq=1 -> still pending, replayable on gen 2.
-        tm.apply_event(head(1), Some(CLIENT), 10, Some(0));
-        let mut tag = 20;
-        let replayed = tm.replay_pending(&mut tag, 2);
+        mirror.send_prompt(&mut tag, 8, "again".into(), Vec::new(), 1);
+        let head = Event::Head {
+            next: 2,
+            glance: Box::default(),
+            status: None,
+            runtime: Runtime::default(),
+            catchup: vec![message("0"), input(8)],
+        };
+        let joined = Some(true);
         assert_eq!(
+            mirror.apply(head, CLIENT, 0, 30),
+            EventOutcome::Applied { joined }
+        );
+        assert!(mirror.pending().is_none());
+
+        // Charged through its last record: trimming it drops the whole batch.
+        assert_eq!(mirror.window_bytes(), 30);
+        assert!(mirror.trim(29));
+        assert_eq!(mirror.history().first(), 2);
+    }
+
+    #[test]
+    fn pending_prompt_settles_on_done_or_input_and_replays_once_per_connection() {
+        let mut mirror = Mirror::new("s1", PAGE_RECORDS);
+        mirror.apply(head(1), CLIENT, 0, 0);
+
+        let mut tag = 9;
+        let up = mirror.send_prompt(&mut tag, 1, "hello".into(), vec!["skill/a.md".into()], 1);
+        let Up::Prompt {
+            tag: 10,
+            key: 1,
+            load,
+            ..
+        } = up
+        else {
+            panic!("expected a prompt, got {up:?}");
+        };
+        assert_eq!(load, ["skill/a.md"]);
+        assert!(mirror.settle(10).is_some());
+        assert!(mirror.pending().is_none());
+
+        mirror.send_prompt(&mut tag, 2, "again".into(), Vec::new(), 1);
+        mirror.lose();
+        assert!(mirror.pending().unwrap().uncertain);
+        mirror.apply(head(1), CLIENT, 10, 0);
+        tag = 20;
+        let replayed = mirror.replay_pending(&mut tag, 2);
+        assert!(matches!(
             replayed,
             Some(Up::Prompt {
                 tag: 21,
-                session: "s1".into(),
                 key: 2,
-                text: "again".into(),
-                load: Vec::new(),
+                ..
             })
-        );
-        assert!(!tm.pending().unwrap().uncertain);
-        // Same generation will not replay a second time.
-        assert_eq!(tm.replay_pending(&mut tag, 2), None);
+        ));
+        assert!(!mirror.pending().unwrap().uncertain);
+        assert_eq!(mirror.replay_pending(&mut tag, 2), None);
 
-        // Settles via Record::Input.
-        tm.apply_event(
-            Event::Record {
-                seq: 1,
-                record: input_record(CLIENT, 2, "again"),
-            },
-            Some(CLIENT),
-            20,
-            Some(40),
-        );
-        assert!(tm.pending().is_none());
+        mirror.apply(record(1, input(2)), CLIENT, 20, 40);
+        assert!(mirror.pending().is_none());
     }
 
     #[test]
     fn answered_deduplicates_question_and_dwell_emits_seen() {
-        let mut tm = TrackedMirror::new("s1".into(), WindowLimits::default());
-        tm.apply_event(head(1), Some(CLIENT), 0, Some(0));
-
-        tm.apply_event(
-            Event::Live(Live::Asked {
-                call: "c1".into(),
-                why: "rule".into(),
-                loads: Vec::new(),
-            }),
-            Some(CLIENT),
-            1,
-            None,
-        );
-        assert_eq!(tm.question(), Some("c1"));
-        tm.mark_answered("c1".into());
-        assert_eq!(tm.question(), None);
-
-        // Dwell -> Up::Seen.
-        assert_eq!(tm.sample_seen(Some(4), 100), None);
-        assert_eq!(tm.seen_due(), Some(100 + DWELL_MS));
-        assert_eq!(
-            tm.sample_seen(Some(4), 100 + DWELL_MS),
-            Some(Up::Seen {
-                session: "s1".into(),
-                seq: 4,
-            })
-        );
-        assert_eq!(tm.seen(), Some(4));
-    }
-
-    #[test]
-    fn non_joining_head_resets_trimmed_and_window_bytes() {
-        let limits = WindowLimits {
-            page: 4,
-            max_records: Some(10),
-            max_bytes: 100,
-            max_pages: Some(4),
+        let mut mirror = Mirror::new("s1", PAGE_RECORDS);
+        mirror.apply(head(1), CLIENT, 0, 0);
+        let asked = Live::Asked {
+            call: "c1".into(),
+            why: "rule".into(),
+            loads: Vec::new(),
         };
-        let mut tm = TrackedMirror::new("s1".into(), limits);
-        tm.apply_event(head(0), Some(CLIENT), 0, Some(0));
-        tm.apply_event(
-            Event::Record {
-                seq: 0,
-                record: message_record("r0"),
-            },
-            Some(CLIENT),
-            1,
-            Some(60),
-        );
-        assert!(tm.trim_to_bytes(0));
-        assert!(tm.trimmed());
-        assert_eq!(tm.window_bytes(), 0);
+        mirror.apply(Event::Live(asked), CLIENT, 1, 0);
+        assert_eq!(mirror.unanswered(), Some("c1"));
+        mirror.mark_answered("c1".into());
+        assert_eq!(mirror.unanswered(), None);
 
-        // A non-joining Head (e.g. after reconnect with gap) replaces the window
-        // and must clear trimmed so the new whole window is not marked partial.
-        tm.lose();
-        assert_eq!(
-            tm.apply_event(head(5), Some(CLIENT), 10, Some(0)),
-            EventOutcome::Applied {
-                joined: Some(false)
-            }
-        );
-        assert!(!tm.trimmed());
-        assert_eq!(tm.window_bytes(), 0);
+        assert_eq!(mirror.sample_seen(Some(4), 100), None);
+        assert_eq!(mirror.seen_due(), Some(100 + DWELL_MS));
+        let seen = mirror.sample_seen(Some(4), 100 + DWELL_MS);
+        assert!(matches!(seen, Some(Up::Seen { seq: 4, .. })));
+        assert_eq!(mirror.seen(), Some(4));
     }
 
     #[test]
-    fn pending_reconciles_across_non_joining_head_via_page_replay_and_queue() {
-        // Case A: non-joining Head advances past pending.at -> needs_reconcile()
-        // drives backward read, and Record::Input in the page settles pending.
-        let mut tm = TrackedMirror::new("s1".into(), WindowLimits::default());
-        tm.apply_event(head(1), Some(CLIENT), 0, Some(0));
-        tm.send_prompt(10, 1, "hello".into(), Vec::new(), 1);
-        tm.lose();
+    fn a_pending_prompt_reconciles_after_a_new_window_by_page_replay_or_queue() {
+        // Each case: a prompt sent at 1, then a Head at 3 after a loss.
+        let lost = |key| {
+            let mut mirror = Mirror::new("s1", PAGE_RECORDS);
+            mirror.apply(head(1), CLIENT, 0, 0);
+            mirror.send_prompt(&mut 9, key, "hello".into(), Vec::new(), 1);
+            mirror.lose();
+            mirror
+        };
 
-        tm.apply_event(head(3), Some(CLIENT), 10, Some(0));
-        assert!(tm.pending().unwrap().uncertain);
-        assert!(tm.needs_reconcile());
+        // The page that reaches back holds its input: settled.
+        let mut mirror = lost(1);
+        mirror.apply(head(3), CLIENT, 10, 0);
+        assert!(mirror.pending().unwrap().uncertain);
         let mut tag = 20;
-        assert_eq!(
-            tm.replay_pending(&mut tag, 2),
-            None,
-            "must reconcile before replay"
-        );
-
-        let WantStep::Send(Up::Read {
-            tag: read_tag,
-            before,
-            limit,
-            ..
-        }) = tm.next_request(&mut tag, false)
-        else {
-            panic!("expected reconciliation read");
-        };
+        assert_eq!(mirror.replay_pending(&mut tag, 2), None, "reconcile first");
+        let (read_tag, before, limit) = read(&mut mirror, &mut tag, false);
         assert_eq!((before, limit), (3, 3));
-
-        assert_eq!(
-            tm.apply_page(
-                read_tag,
-                0,
-                vec![
-                    message_record("r0"),
-                    input_record(CLIENT, 1, "hello"),
-                    message_record("r2"),
-                ],
-                Some(CLIENT),
-                Some(120),
-            ),
-            PageOutcome::Applied { advanced: true }
-        );
-        assert!(
-            tm.pending().is_none(),
-            "Record::Input in page settled pending"
-        );
-
-        // Case B: reconciliation page reaches pending.at without finding Input ->
-        // replay_pending replays once for generation 2.
-        let mut tm = TrackedMirror::new("s1".into(), WindowLimits::default());
-        tm.apply_event(head(1), Some(CLIENT), 0, Some(0));
-        tm.send_prompt(10, 2, "missing".into(), Vec::new(), 1);
-        tm.lose();
-
-        tm.apply_event(head(2), Some(CLIENT), 10, Some(0));
-        assert!(tm.needs_reconcile());
-        let mut tag = 30;
-        let WantStep::Send(Up::Read { tag: read_tag, .. }) = tm.next_request(&mut tag, false)
-        else {
-            panic!("expected read");
-        };
-        tm.apply_page(
+        mirror.page(
             read_tag,
             0,
-            vec![message_record("r0"), message_record("r1")],
-            Some(CLIENT),
-            Some(80),
+            vec![message("0"), input(1), message("2")],
+            CLIENT,
+            1,
         );
-        assert!(!tm.needs_reconcile());
-        let replayed = tm.replay_pending(&mut tag, 2);
+        assert!(mirror.pending().is_none());
+
+        // It does not: replayed once the window reaches back to it.
+        let mut mirror = lost(2);
+        mirror.apply(head(3), CLIENT, 10, 0);
+        let (read_tag, ..) = read(&mut mirror, &mut tag, false);
+        mirror.page(
+            read_tag,
+            0,
+            vec![message("0"), message("1"), message("2")],
+            CLIENT,
+            1,
+        );
+        let replayed = mirror.replay_pending(&mut tag, 2);
         assert!(matches!(replayed, Some(Up::Prompt { key: 2, .. })));
 
-        // Case C: Head's glance.queue already contains the pending prompt -> settled.
-        let mut tm = TrackedMirror::new("s1".into(), WindowLimits::default());
-        tm.apply_event(head(1), Some(CLIENT), 0, Some(0));
-        tm.send_prompt(10, 3, "queued".into(), Vec::new(), 1);
-        tm.lose();
-
-        let mut glance = Glance::default();
-        glance.queue.push(Accepted {
-            id: 3,
-            client: CLIENT.into(),
-            key: 3,
-            text: "queued".into(),
-            own: None,
-            files: Vec::new(),
-            at_ms: 10,
-            origin: InputOrigin::View,
-        });
-        tm.apply_event(
-            Event::Head {
-                next: 2,
-                glance: Box::new(glance),
-                status: None,
-                runtime: Runtime::default(),
-                catchup: Vec::new(),
-            },
-            Some(CLIENT),
-            20,
-            Some(0),
-        );
-        assert!(
-            tm.pending().is_none(),
-            "glance.queue on Head settled pending"
-        );
+        // The Head's queue holds it: settled.
+        let mut mirror = lost(3);
+        mirror.apply(head_with(3, vec![accepted(3)]), CLIENT, 20, 0);
+        assert!(mirror.pending().is_none());
     }
 }

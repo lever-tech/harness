@@ -66,10 +66,18 @@ fn tool_sources_use_complete_labels_and_only_recorded_result_content() {
 #[test]
 fn live_sources_keep_stream_and_queued_text_without_badges() {
     let mut mirror = mirror(vec![started(1), queued(8)]);
-    mirror.apply(Event::Live(Live::Delta(Delta::Reasoning(
-        "consider\nthis".into(),
-    ))));
-    mirror.apply(Event::Live(Live::Delta(Delta::Text("**answer**".into()))));
+    mirror.apply(
+        Event::Live(Live::Delta(Delta::Reasoning("consider\nthis".into()))),
+        None,
+        0,
+        0,
+    );
+    mirror.apply(
+        Event::Live(Live::Delta(Delta::Text("**answer**".into()))),
+        None,
+        0,
+        0,
+    );
     let env = Env::default();
     let lines = Lines::new(&mirror, &env);
 

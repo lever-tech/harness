@@ -15,8 +15,8 @@ use crate::{
 use lh_core::argv::Shell;
 use lh_front::Line;
 use lh_session::{
-    client::{EventOutcome, PageOutcome, TrackedMirror, WantStep, WindowLimits},
-    protocol::{Event, Mirror, WireError},
+    client::{EventOutcome, Mirror, PageOutcome, WantStep, encoded_bytes},
+    protocol::{Event, PAGE_RECORDS, WireError},
     record::{Record, Seq},
 };
 use std::{
@@ -40,7 +40,7 @@ pub(super) enum Fetch {
 
 pub(super) struct View {
     pub(super) session: String,
-    pub(super) tracked: TrackedMirror,
+    pub(super) mirror: Mirror,
     pub(super) outline: Outline<page::Key, Line>,
     /// The zoom its folds were made at.
     pub(super) zoom: page::Zoom,
@@ -72,7 +72,7 @@ pub(super) struct View {
 impl View {
     pub(super) fn new(session: String) -> Self {
         Self {
-            tracked: TrackedMirror::new(session.clone(), WindowLimits::default()),
+            mirror: Mirror::new(session.clone(), PAGE_RECORDS),
             session,
             outline: Outline::default().with_tail_space(),
             zoom: page::Zoom::default(),
@@ -87,16 +87,6 @@ impl View {
             left: 0,
             resting: false,
         }
-    }
-
-    pub(super) fn mirror(&self) -> &Mirror {
-        self.tracked.mirror()
-    }
-
-    /// The call of the question that waits on this person: one they have
-    /// answered only waits on the owner.
-    pub(super) fn question(&self) -> Option<&str> {
-        self.tracked.question()
     }
 
     /// Takes what the owner says of the session, at `now_ms`. What comes
@@ -115,7 +105,7 @@ impl View {
         let in_order_record = matches!(
             &event,
             Event::Record { seq, .. }
-                if self.tracked.has_head() && *seq == self.mirror().history().next()
+                if self.mirror.head().is_some() && *seq == self.mirror.history().next()
         );
 
         // The session went back: the prompt that stood there is the
@@ -142,9 +132,9 @@ impl View {
                     // A failed or stopped turn appends `Done` (clearing `status`)
                     // before withdrawing waiting prompts; withdrawal while a turn
                     // is still running is manual, whether by this client or another.
-                    let manual = !asked.is_empty() || self.mirror().status.is_some();
+                    let manual = !asked.is_empty() || self.mirror.status.is_some();
 
-                    match withdrawn_own(&self.mirror().glance.queue, inputs, client, &asked) {
+                    match withdrawn_own(&self.mirror.glance.queue, inputs, client, &asked) {
                         Some(text) => {
                             let restored = self.restore(text);
                             Some(match (manual, restored) {
@@ -167,14 +157,19 @@ impl View {
         };
 
         let live = matches!(event, Event::Record { .. });
-        let glance = &self.mirror().glance;
+        let glance = &self.mirror.glance;
         let (shells, profile) = (glance.shells.clone(), glance.profile.clone());
         let off = glance.off.clone();
 
-        let live_reply = !self.mirror().stream.is_empty();
-        let recorded = page::recorded(self.mirror(), &event);
+        let live_reply = !self.mirror.stream.is_empty();
+        let recorded = page::recorded(&self.mirror, &event);
 
-        match self.tracked.apply_event(event, Some(client), now_ms, None) {
+        let bytes = match &event {
+            Event::Record { record, .. } => encoded_bytes(record),
+            Event::Head { catchup, .. } => encoded_bytes(catchup),
+            _ => 0,
+        };
+        match self.mirror.apply(event, Some(client), now_ms, bytes) {
             EventOutcome::Ignored => return None,
             EventOutcome::Gap => {
                 if live_reply {
@@ -185,17 +180,17 @@ impl View {
             EventOutcome::Applied { .. } => {}
         }
 
-        let queue = &self.tracked.mirror().glance.queue;
+        let queue = &self.mirror.glance.queue;
         self.withdrawing
             .retain(|id| queue.iter().any(|input| input.id == *id));
 
-        if live_reply && self.mirror().stream.is_empty() {
+        if live_reply && self.mirror.stream.is_empty() {
             self.finish_reply(&recorded);
         }
 
         // What the session goes on with changed: whoever asked for it,
         // it is said to whoever looks.
-        let glance = &self.mirror().glance;
+        let glance = &self.mirror.glance;
         let was = |shell: &&Shell| shells.iter().find(|was| was.name == shell.name);
         let moved = |shell: &&Shell| was(shell).is_some_and(|was| was != *shell);
         let moved = glance.shells.iter().find(moved);
@@ -215,7 +210,7 @@ impl View {
 
         // A later call may bear the same name: only the question still
         // standing is the one answered or put off.
-        if self.mirror().question.is_none() {
+        if self.mirror.question.is_none() {
             self.deferred = None;
         }
 
@@ -224,7 +219,7 @@ impl View {
 
     /// The session accepted what was sent under `tag`: no need to resend it.
     pub(super) fn sent_done(&mut self, tag: u64) {
-        self.tracked.settle_done(tag);
+        self.mirror.settle(tag);
     }
 
     /// The session did not take what was sent under `tag`. A prompt comes
@@ -232,7 +227,7 @@ impl View {
     pub(super) fn refused(&mut self, tag: u64, error: &WireError) -> Option<String> {
         let why = error_words(error);
 
-        if let Some(sent) = self.tracked.settle_failed(tag) {
+        if let Some(sent) = self.mirror.settle(tag) {
             self.restore(sent.text);
             return Some(format!("not sent: {why}"));
         }
@@ -270,10 +265,10 @@ impl View {
     /// The connection to the owner went: what was asked of it will not be
     /// answered, and the session is followed anew once there is one again.
     pub(super) fn lose(&mut self) {
-        if !self.mirror().stream.is_empty() {
+        if !self.mirror.stream.is_empty() {
             self.finish_reply(&[]);
         }
-        self.tracked.lose();
+        self.mirror.lose();
         self.fetch = Fetch::None;
         self.warming = None;
         self.withdrawing.clear();
@@ -293,12 +288,6 @@ impl View {
         self.resting = resting;
     }
 
-    /// Whether the mirror is told what happens in the session: not before
-    /// its subscription begins, nor after a record was missed.
-    pub(super) fn follows(&self) -> bool {
-        self.tracked.follows()
-    }
-
     /// Takes the records asked for with `tag`. Returns whether `tag` was
     /// this view's request.
     pub(super) fn page(
@@ -308,10 +297,8 @@ impl View {
         records: Vec<Arc<Record>>,
         client: &str,
     ) -> bool {
-        match self
-            .tracked
-            .apply_page(tag, from, records, Some(client), None)
-        {
+        let bytes = encoded_bytes(&records);
+        match self.mirror.page(tag, from, records, Some(client), bytes) {
             PageOutcome::Unmatched => false,
             PageOutcome::Applied { advanced } => {
                 if self.fetch == Fetch::Page || !advanced {
@@ -328,7 +315,7 @@ impl View {
 
     /// Whether `tag` was this view's request, which is then answered.
     pub(super) fn settle(&mut self, tag: u64) -> bool {
-        let own = self.tracked.settle_read_failed(tag);
+        let own = self.mirror.settle_read_failed(tag);
 
         if own {
             self.fetch = Fetch::None;
@@ -348,7 +335,7 @@ impl View {
             return;
         }
 
-        match self.tracked.next_request(tag, self.fetch != Fetch::None) {
+        match self.mirror.want(tag, self.fetch != Fetch::None) {
             WantStep::Send(up) => intents.push(Intent::Send(up)),
             WantStep::Capped => self.fetch = Fetch::None,
             WantStep::Idle => {}

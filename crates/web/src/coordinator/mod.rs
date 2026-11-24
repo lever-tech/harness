@@ -19,8 +19,8 @@ use crate::{
     state::{QuestionOut, Recovered, Refused, Withdrawn},
 };
 use lh_session::{
-    client::{Pending, TrackedMirror, WindowLimits},
-    protocol::{Loadable, Mirror, Up},
+    client::{Mirror, Pending},
+    protocol::{Loadable, Up},
     record::Seq,
     roster::Brief,
 };
@@ -34,8 +34,6 @@ mod stream;
 
 /// Records one read asks for: the most the owner gives in one page.
 pub const PAGE: usize = lh_session::protocol::PAGE_RECORDS;
-/// Pages of one backfill or one reconciliation, before a page must ask.
-pub const PAGES_MOST: u32 = 32;
 /// Records one session's window keeps, live and read back alike.
 pub const RECORDS_MOST: usize = 512;
 /// Total encoded wire bytes retained across all hot mirrors in this page.
@@ -84,7 +82,7 @@ enum Hello {
 
 /// One hot session held in the coordinator's bounded LRU.
 struct HotMirror {
-    tracked: TrackedMirror,
+    tracked: Mirror,
     /// Monotonic tick when this session was last selected.
     last_used: u64,
     /// The person asked for records before the window.
@@ -101,15 +99,8 @@ struct HotMirror {
 
 impl HotMirror {
     fn new(session: String, last_used: u64, pool_bytes: usize) -> Self {
-        let limits = WindowLimits {
-            page: PAGE,
-            max_records: Some(RECORDS_MOST),
-            max_bytes: pool_bytes,
-            max_pages: Some(PAGES_MOST),
-        };
-
         Self {
-            tracked: TrackedMirror::new(session, limits),
+            tracked: Mirror::new(session, PAGE).bounded(RECORDS_MOST, pool_bytes),
             last_used,
             further: false,
             projection_cut: false,
@@ -218,7 +209,7 @@ impl Default for Coordinator {
             mirrors: BTreeMap::new(),
             mirror_tick: 0,
             pool_bytes: HISTORY_MOST,
-            empty_mirror: Mirror::new(PAGE),
+            empty_mirror: Mirror::new("", PAGE),
             zoom: Zoom::default(),
             profiles: Vec::new(),
             profiles_tag: None,
@@ -389,7 +380,7 @@ impl Coordinator {
 
     fn current_mirror(&self) -> &Mirror {
         self.current()
-            .map_or(&self.empty_mirror, |hot| hot.tracked.mirror())
+            .map_or(&self.empty_mirror, |hot| &hot.tracked)
     }
 
     /// The one unresolved prompt of this page, wherever it is held.
@@ -434,14 +425,14 @@ impl Coordinator {
                 }
                 Some((id, true)) => {
                     if let Some(hot) = self.mirrors.get_mut(&id) {
-                        hot.tracked.trim_to_bytes(0);
+                        hot.tracked.trim(0);
                     }
                 }
                 None => {
                     let budget = self.pool_bytes;
                     let shrunk = self
                         .current_mut()
-                        .is_some_and(|hot| hot.tracked.trim_to_bytes(budget));
+                        .is_some_and(|hot| hot.tracked.trim(budget));
                     if shrunk {
                         self.blocks_dirty = true;
                     } else {
@@ -456,7 +447,9 @@ impl Coordinator {
     /// draft now. Not a transport flag.
     fn ready(&self) -> bool {
         self.connection == Connection::Online
-            && self.current().is_some_and(|hot| hot.tracked.has_head())
+            && self
+                .current()
+                .is_some_and(|hot| hot.tracked.head().is_some())
     }
 
     /// There are records before the window shown.

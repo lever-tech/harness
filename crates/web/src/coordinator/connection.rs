@@ -310,7 +310,7 @@ impl Coordinator {
         }
         let Some(error) = error else {
             for hot in self.mirrors.values_mut() {
-                hot.tracked.settle_done(tag);
+                hot.tracked.settle(tag);
             }
             self.stranded.take_if(|(_, pending)| pending.tag == tag);
             if warming {
