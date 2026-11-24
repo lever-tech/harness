@@ -5,7 +5,7 @@
 //! one it was given to keeps it. It is made beside the sessions and moved
 //! among them whole, so nothing ever finds half of one; and as a filesystem
 //! job off the registry thread, so a long copy holds nobody's mail.
-use super::{Host, Post, Registry, beside, fs::FsJob, scan, unknown};
+use super::{Host, Post, Registry, beside, scan, unknown};
 use crate::actor::{Mail, Sink};
 use lh_core::error::Result;
 use lh_host::{
@@ -21,9 +21,13 @@ impl<H: Host> Registry<H> {
     /// `copy`. The reply is the copy's id, after its brief went to the
     /// lists.
     pub(super) fn fork(&mut self, id: &str, mut reply: Sink<Result<String>>) {
-        let found = self.locate(id).ok_or_else(|| unknown(id));
-        let named = found.and_then(|from| Ok((from, id::new_id()?, self.fs.reserve()?)));
+        let named = (|| -> Result<_> {
+            let from = self.locate(id).ok_or_else(|| unknown(id))?;
+            let new = id::new_id()?;
+            let slot = self.fs.reserve()?;
 
+            Ok((from, new, slot))
+        })();
         let (from, new, slot) = match named {
             Ok(named) => named,
             Err(error) => {
@@ -32,14 +36,11 @@ impl<H: Host> Registry<H> {
             }
         };
 
-        let job = FsJob::Fork {
-            root: self.root.clone(),
-            from,
-            new,
-            inbox: self.inbox.clone(),
-            reply,
-        };
-        let _ = slot.send(job);
+        let (root, inbox) = (self.root.clone(), self.inbox.clone());
+        let _ = slot.send(Box::new(move |cancel| {
+            let made = copied(&root, &from, &new, &inbox, cancel);
+            let _ = reply.send(made.map(|()| new));
+        }));
     }
 }
 

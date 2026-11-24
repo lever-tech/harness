@@ -297,6 +297,11 @@ impl<H: Host> Registry<H> {
         (registry, mailbox)
     }
 
+    /// Filesystem jobs at once, past which a delete, fork or restore is refused.
+    pub fn fs_most(&mut self, most: usize) {
+        self.fs.most = most;
+    }
+
     pub fn inbox(&self) -> Sender<Post> {
         self.inbox.clone()
     }

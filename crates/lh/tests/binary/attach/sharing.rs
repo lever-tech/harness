@@ -63,7 +63,7 @@ fn another_view_queues_input_and_accepted_work_finishes_with_no_views() {
             .unwrap();
     });
     let root = fixture(&provider);
-    let (mut owner, mut connection) = Owner::start(root.path());
+    let (owner, mut connection) = Owner::start(root.path());
     let mut a = Pty::attach(root.path(), &owner.state, None);
     let session = a.session(&owner.state);
     subscribe(&mut connection, &session);
@@ -98,8 +98,6 @@ fn another_view_queues_input_and_accepted_work_finishes_with_no_views() {
     let mut c = Pty::attach(root.path(), &owner.state, Some(&session));
     c.shown("queued shared response");
     c.quit();
-    drop(connection);
-    owner.stop(libc::SIGTERM);
     let requests = provider.finish();
     assert_eq!(requests.len(), 2);
     assert_eq!(
@@ -125,7 +123,7 @@ fn another_view_explicitly_cancels_the_same_provider_request() {
         );
     });
     let root = fixture(&provider);
-    let (mut owner, mut connection) = Owner::start(root.path());
+    let (owner, mut connection) = Owner::start(root.path());
     let mut a = Pty::attach(root.path(), &owner.state, None);
     let session = a.session(&owner.state);
     subscribe(&mut connection, &session);
@@ -146,16 +144,20 @@ fn another_view_explicitly_cancels_the_same_provider_request() {
     );
     a.quit();
     b.quit();
-    drop(connection);
-    owner.stop(libc::SIGTERM);
     assert_eq!(provider.finish().len(), 1);
 }
 
 #[test]
 fn direct_multiline_child_input_is_delivered_once_before_the_parent_wait_finishes() {
+    let prompt = "initial delegated child prompt";
     let calls = json!([
-        {"index":0,"id":"send","type":"function","function":{"name":"agent","arguments":json!({"name":"w","profile":"worker","prompt":"initial delegated child prompt"}).to_string()}},
-        {"index":1,"id":"wait","type":"function","function":{"name":"agent","arguments":json!({"wait":["w"]}).to_string()}}
+        lh_testkit::tool_call(
+            0,
+            "send",
+            "agent",
+            json!({"name": "w", "profile": "worker", "prompt": prompt})
+        ),
+        lh_testkit::tool_call(1, "wait", "agent", json!({"wait": ["w"]})),
     ]);
     let lead = Peer::start(vec![response(&chat(Some(calls))), response(&chat(None))]);
     let (started, arrived) = mpsc::channel();
@@ -180,7 +182,7 @@ fn direct_multiline_child_input_is_delivered_once_before_the_parent_wait_finishe
     config["profiles"]["fixture"]["agents"] = json!(["worker"]);
     config["profiles"]["fixture"]["policy"] = json!({"agent": "allow"});
     write(&path, config);
-    let (mut owner, connection) = Owner::start(root.path());
+    let (owner, connection) = Owner::start(root.path());
     drop(connection);
     let mut a = Pty::attach(root.path(), &owner.state, None);
     let session = a.session(&owner.state);
@@ -208,7 +210,6 @@ fn direct_multiline_child_input_is_delivered_once_before_the_parent_wait_finishe
     a.finished(&owner.state, &session, 1);
     a.quit();
     assert_eq!(turns(&owner.state, &child), 1);
-    owner.stop(libc::SIGTERM);
     let requests = lead.finish();
     let waited = lh_testkit::body(&requests[1]).to_string();
     assert!(

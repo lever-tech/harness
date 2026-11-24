@@ -7,7 +7,7 @@
 //! removes it. Nothing of a session is changed on the way out, and lh keeps
 //! no other record of it: a person may move the directories themselves, and
 //! an lh that starts later finds what they left.
-use super::{Host, Registry, beside, fs::FsJob, unknown};
+use super::{Host, Registry, beside, fs::FsJob, scan, unknown};
 use crate::actor::{Mail, Sink};
 use lh_core::error::{Error, Fact, Result};
 use lh_host::{file, session::id};
@@ -95,11 +95,19 @@ impl<H: Host> Registry<H> {
     /// runs stays: it is stopped first. The directory leaves the list by a
     /// rename; a filesystem job removes it and answers `reply`.
     pub(super) fn delete(&mut self, id: &str, mut reply: Sink<Result<()>>) {
-        let taken = (self.fs.reserve()).and_then(|slot| Ok((slot, self.take_out(id)?.0)));
+        let taken = self
+            .fs
+            .reserve()
+            .and_then(|slot| Ok((slot, self.take_out(id)?)));
 
         match taken {
             Ok((slot, trash)) => {
-                let _ = slot.send(FsJob::Delete { trash, reply });
+                let _ = slot.send(Box::new(move |_| {
+                    let why = "the rest is removed at the next start";
+                    let done = beside::remove(&trash)
+                        .map_err(|error| error.with(Fact::Reason(why.into())));
+                    let _ = reply.send(done);
+                }));
             }
             Err(error) => {
                 let _ = reply.send(Err(error));
@@ -108,7 +116,7 @@ impl<H: Host> Registry<H> {
     }
 
     /// Moves the session `id` out of the list, then tells every list.
-    fn take_out(&mut self, id: &str) -> Result<(PathBuf, Vec<String>)> {
+    fn take_out(&mut self, id: &str) -> Result<PathBuf> {
         root(id)?;
         let path = match self.locate(id) {
             Some(path) => path,
@@ -133,10 +141,8 @@ impl<H: Host> Registry<H> {
         file::move_dir(&path, &trash)?;
 
         self.forget(name, &tree);
-        self.tell(&Down::Deleted {
-            sessions: tree.clone(),
-        });
-        Ok((trash, tree))
+        self.tell(&Down::Deleted { sessions: tree });
+        Ok(trash)
     }
 
     /// What keeps `tree` where it is: its first session in which something
@@ -186,12 +192,10 @@ impl<H: Host> Registry<H> {
             }
         };
 
-        let job = FsJob::Restore {
-            root: self.root.clone(),
-            name,
-            inbox: self.inbox.clone(),
-            reply,
-        };
-        let _ = slot.send(job);
+        let (root, inbox) = (self.root.clone(), self.inbox.clone());
+        let _ = slot.send(Box::new(move |cancel| {
+            let done = scan::session_until(&root, &name, &inbox, cancel).readable();
+            let _ = reply.send(done);
+        }));
     }
 }

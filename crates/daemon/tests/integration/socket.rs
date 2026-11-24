@@ -1,6 +1,5 @@
 use lh_daemon::{
     client,
-    connection::PAGE_RECORDS,
     journal::Journal,
     log,
     registry::Post,
@@ -144,7 +143,7 @@ fn a_real_socket_mirror_reconnects_and_finishes_with_the_owners_history() {
             load: Vec::new(),
         })
         .unwrap();
-    let mut mirror = Mirror::new("s", PAGE_RECORDS);
+    let mut mirror = Mirror::new("s");
     done(&mut client, &mut mirror);
     mirror_page(&mut client, &session, &mut mirror);
     assert_eq!(mirror.glance.turns, 1);
@@ -202,7 +201,7 @@ fn a_real_socket_mirror_reconnects_and_finishes_with_the_owners_history() {
     assert_eq!(mirror.history().first(), 0);
     let expected =
         log::read(&lh_host::file::Directory::open(&dir.0.path().join(&session)).unwrap()).unwrap();
-    let mut owner = Mirror::new("s", PAGE_RECORDS);
+    let mut owner = Mirror::new("s");
     owner.apply(
         Event::Head {
             next: 0,

@@ -33,8 +33,6 @@ mod connection;
 mod render;
 mod stream;
 
-/// Records one read asks for: the most the owner gives in one page.
-pub const PAGE: usize = lh_session::protocol::PAGE_RECORDS;
 /// Records one session's window keeps, live and read back alike.
 pub const RECORDS_MOST: usize = 512;
 /// Total encoded wire bytes retained across all hot mirrors in this page.
@@ -44,8 +42,8 @@ pub const HOT_MIRRORS: usize = 6;
 /// Lines of the owner's one answer carries: one write at a time is the
 /// page's, and this bounds what one exchange can put in its hand.
 pub const UP_MOST: usize = 32;
-/// Maximum recall prompts retained from a `Down::Recall` reply.
-pub const RECALL_MOST: usize = 256;
+/// The most choices one ask offers.
+pub const CHOICES_MOST: usize = 256;
 
 /// Whether a connection to the owner is up, and whether it is one this page
 /// can speak over.
@@ -83,7 +81,7 @@ enum Hello {
 
 /// One hot session held in the coordinator's bounded LRU.
 struct HotMirror {
-    tracked: Mirror,
+    mirror: Mirror,
     /// Monotonic tick when this session was last selected.
     last_used: u64,
     /// The person asked for records before the window.
@@ -101,7 +99,7 @@ struct HotMirror {
 impl HotMirror {
     fn new(session: String, last_used: u64, pool_bytes: usize) -> Self {
         Self {
-            tracked: Mirror::new(session, PAGE).bounded(RECORDS_MOST, pool_bytes),
+            mirror: Mirror::new(session).bounded(RECORDS_MOST, pool_bytes),
             last_used,
             further: false,
             projection_cut: false,
@@ -210,7 +208,7 @@ impl Default for Coordinator {
             mirrors: BTreeMap::new(),
             mirror_tick: 0,
             pool_bytes: HISTORY_MOST,
-            empty_mirror: Mirror::new("", PAGE),
+            empty_mirror: Mirror::new(""),
             zoom: Zoom::default(),
             profiles: Vec::new(),
             profiles_tag: None,
@@ -359,8 +357,7 @@ impl Coordinator {
     }
 
     fn current_mirror(&self) -> &Mirror {
-        self.current()
-            .map_or(&self.empty_mirror, |hot| &hot.tracked)
+        self.current().map_or(&self.empty_mirror, |hot| &hot.mirror)
     }
 
     /// The one unresolved prompt of this page, wherever it is held.
@@ -370,9 +367,9 @@ impl Coordinator {
         }
 
         self.mirrors.values().find_map(|hot| {
-            hot.tracked
+            hot.mirror
                 .pending()
-                .map(|pending| (hot.tracked.session(), pending))
+                .map(|pending| (hot.mirror.session(), pending))
         })
     }
 
@@ -380,7 +377,7 @@ impl Coordinator {
     fn total_window_bytes(&self) -> usize {
         self.mirrors
             .values()
-            .map(|hot| hot.tracked.window_bytes())
+            .map(|hot| hot.mirror.window_bytes())
             .sum()
     }
 
@@ -393,10 +390,10 @@ impl Coordinator {
                 .mirrors
                 .iter()
                 .filter(|(id, hot)| {
-                    self.selected.as_deref() != Some(id.as_str()) && hot.tracked.window_bytes() > 0
+                    self.selected.as_deref() != Some(id.as_str()) && hot.mirror.window_bytes() > 0
                 })
                 .min_by_key(|(_, hot)| hot.last_used)
-                .map(|(id, hot)| (id.clone(), hot.tracked.pending().is_some()));
+                .map(|(id, hot)| (id.clone(), hot.mirror.pending().is_some()));
 
             match inactive {
                 Some((id, false)) => {
@@ -405,14 +402,14 @@ impl Coordinator {
                 }
                 Some((id, true)) => {
                     if let Some(hot) = self.mirrors.get_mut(&id) {
-                        hot.tracked.trim(0);
+                        hot.mirror.trim(0);
                     }
                 }
                 None => {
                     let budget = self.pool_bytes;
                     let shrunk = self
                         .current_mut()
-                        .is_some_and(|hot| hot.tracked.trim(budget));
+                        .is_some_and(|hot| hot.mirror.trim(budget));
                     if shrunk {
                         self.blocks_dirty = true;
                     } else {
@@ -429,7 +426,7 @@ impl Coordinator {
         self.connection == Connection::Online
             && self
                 .current()
-                .is_some_and(|hot| hot.tracked.head().is_some())
+                .is_some_and(|hot| hot.mirror.head().is_some())
     }
 
     /// There are records before the window shown.
@@ -438,7 +435,7 @@ impl Coordinator {
     }
 
     fn earlier_fits(&self) -> bool {
-        self.current().is_some_and(|hot| hot.tracked.earlier_fits())
+        self.current().is_some_and(|hot| hot.mirror.earlier_fits())
     }
 }
 

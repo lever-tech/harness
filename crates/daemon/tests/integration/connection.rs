@@ -747,7 +747,7 @@ fn a_connection_mirrors_a_turn_from_real_actors() {
         text: "hello".into(),
         load: Vec::new(),
     });
-    let mut mirror = Mirror::new("s", PAGE_RECORDS);
+    let mut mirror = Mirror::new("s");
     loop {
         let event = match heard(&down) {
             Down::Event { event, .. } => event,

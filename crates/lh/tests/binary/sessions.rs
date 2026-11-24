@@ -125,7 +125,7 @@ fn a_session_nothing_was_sent_to_is_not_listed_and_keeps_only_a_draft() {
     let provider = Peer::start(vec![response(&chat(None))]);
     let root = tempdir();
     daemon::settings(root.path(), &provider);
-    let (mut owner, mut connection) = Owner::start(root.path());
+    let (owner, mut connection) = Owner::start(root.path());
     let session = daemon::create(&mut connection, false);
     let path = owner.state.join("sessions").join(&session);
 
@@ -145,15 +145,12 @@ fn a_session_nothing_was_sent_to_is_not_listed_and_keeps_only_a_draft() {
     // The first prompt makes it, and the list shows it from then on.
     daemon::prompt(&mut connection, &session, 1);
     assert_eq!(
-        daemon::done(&connection, &mut Mirror::new("s", 4)),
+        daemon::done(&connection, &mut Mirror::new("s").paged(4)),
         Outcome::Completed
     );
     assert!(path.join("log.jsonl").is_file());
     assert!(!path.join("log.draft").exists());
     assert_ne!(listed(), "");
-
-    drop(connection);
-    owner.stop(libc::SIGTERM);
 }
 
 #[test]
@@ -376,7 +373,7 @@ fn a_copy_does_not_bear_the_name_of_what_it_copies() {
     let provider = Peer::start(Vec::new());
     let root = tempdir();
     daemon::settings(root.path(), &provider);
-    let (mut owner, mut connection) = Owner::start(root.path());
+    let (_owner, mut connection) = Owner::start(root.path());
     let session = daemon::create(&mut connection, false);
     name(&mut connection, &session, "errand");
 
@@ -396,8 +393,6 @@ fn a_copy_does_not_bear_the_name_of_what_it_copies() {
         brief.id == session && brief.name.as_deref() == Some("errand")
     });
 
-    drop(connection);
-    owner.stop(libc::SIGTERM);
     assert!(provider.finish().is_empty());
 }
 
@@ -407,7 +402,7 @@ fn fork_prints_the_id_of_a_copy_that_goes_on_alone_from_what_the_first_held() {
     let provider = Peer::start(vec![reply("first-reply"), reply("second-reply")]);
     let root = tempdir();
     daemon::settings(root.path(), &provider);
-    let (mut owner, mut connection) = Owner::start(root.path());
+    let (owner, mut connection) = Owner::start(root.path());
     let session = daemon::create(&mut connection, false);
 
     let lh = |words: &[&str]| {
@@ -452,9 +447,6 @@ fn fork_prints_the_id_of_a_copy_that_goes_on_alone_from_what_the_first_held() {
     let unknown = lh(&["fork", "nosuch"]);
     assert_eq!(unknown.status.code(), Some(1));
     assert!(unknown.stdout.is_empty());
-
-    drop(connection);
-    owner.stop(libc::SIGTERM);
 }
 
 #[test]
@@ -551,7 +543,7 @@ fn fork_applies_profile_name_and_effort_to_the_copy() {
             },
         }),
     );
-    let (mut owner, mut connection) = Owner::start(root.path());
+    let (_owner, mut connection) = Owner::start(root.path());
     let session = daemon::create(&mut connection, false);
 
     let lh = |words: &[&str]| {
@@ -614,7 +606,4 @@ fn fork_applies_profile_name_and_effort_to_the_copy() {
     // Invalid positional session IDs fail at parse time with exit 2.
     let bad = lh(&["fork", "../bad"]);
     assert_eq!(bad.status.code(), Some(2));
-
-    drop(connection);
-    owner.stop(libc::SIGTERM);
 }

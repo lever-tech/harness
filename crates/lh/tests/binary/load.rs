@@ -23,7 +23,7 @@ fn a_prompt_goes_to_the_model_with_the_files_its_sender_names() {
     profile["shells"] = default_shell(sh());
     profile["private_mounts"] = json!({"own": own});
     write(&root.path().join("config.json"), single(profile));
-    let (mut owner, mut client) = Owner::start(root.path());
+    let (_owner, mut client) = Owner::start(root.path());
     let session = daemon::create(&mut client, true);
     let mut mirror = follow(&mut client, &session);
 
@@ -67,7 +67,6 @@ fn a_prompt_goes_to_the_model_with_the_files_its_sender_names() {
     assert_eq!(daemon::done(&client, &mut mirror), Outcome::Completed);
 
     drop(client);
-    owner.stop(libc::SIGTERM);
 
     let requests = provider.finish();
     let [request] = &requests[..] else {
@@ -95,7 +94,7 @@ fn run_expands_mentioned_mount_files_and_archives_on_completion() {
     profile["shells"] = default_shell(sh());
     profile["private_mounts"] = json!({"own": own});
     write(&root.path().join("config.json"), single(profile));
-    let (mut owner, client) = Owner::start(root.path());
+    let (owner, client) = Owner::start(root.path());
     drop(client);
 
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_lh"))
@@ -128,8 +127,6 @@ fn run_expands_mentioned_mount_files_and_archives_on_completion() {
 
     assert!(!owner.state.join("sessions").join(session).exists());
     assert!(owner.state.join("archive").join(session).exists());
-
-    owner.stop(libc::SIGTERM);
 
     let requests = provider.finish();
     let [request] = &requests[..] else {
@@ -176,7 +173,7 @@ fn a_prompt_attaches_non_utf8_media_from_mounts_into_objects() {
     profile["shells"] = default_shell(sh());
     profile["private_mounts"] = json!({"own": own});
     write(&root.path().join("config.json"), single(profile));
-    let (mut owner, mut client) = Owner::start(root.path());
+    let (owner, mut client) = Owner::start(root.path());
     let session = daemon::create(&mut client, true);
     let mut mirror = follow(&mut client, &session);
 
@@ -206,7 +203,6 @@ fn a_prompt_attaches_non_utf8_media_from_mounts_into_objects() {
     );
 
     drop(client);
-    owner.stop(libc::SIGTERM);
 
     let requests = provider.finish();
     let [request] = &requests[..] else {

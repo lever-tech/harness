@@ -168,8 +168,7 @@ fn render_single_wait(
     let mut text = section.header.clone();
     let value = match &section.body {
         Some(Body::Answer(answer)) => {
-            let value =
-                Objects::open(directory)?.put(answer.as_bytes(), VALUE_LIMIT, Kind::Bytes)?;
+            let value = put(&mut None, directory, answer.as_bytes(), VALUE_LIMIT)?;
             let run = run(answer, keep);
             text.push('\n');
             match store {

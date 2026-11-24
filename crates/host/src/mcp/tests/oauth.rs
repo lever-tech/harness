@@ -570,7 +570,7 @@ fn a_cached_token_endpoint_is_refreshed_directly_and_rediscovered_only_on_404_or
             [vec![not_found()], discovery_replies()].concat(),
             Err("LoginRequired"),
             4,
-            None,
+            Some((ENDPOINT, "synthetic-refresh")),
         ),
         (
             OLD,
@@ -582,7 +582,7 @@ fn a_cached_token_endpoint_is_refreshed_directly_and_rediscovered_only_on_404_or
             .concat(),
             Err("LoginRequired"),
             5,
-            None,
+            Some((OLD, "synthetic-refresh")),
         ),
         (
             OLD,
@@ -639,12 +639,33 @@ fn a_cached_token_endpoint_is_refreshed_directly_and_rediscovered_only_on_404_or
                 "LoginRequired"
             ),
             Some(_) if expected.is_err() => {
-                script(&mut oauth.net, retried());
+                script(&mut oauth.net, vec![ok()]);
                 assert!(oauth.token((end, &flag)).is_ok());
             }
             Some(_) => {}
         }
     }
+}
+
+#[test]
+fn a_token_file_from_before_login_ids_asks_to_sign_in() {
+    let tmp = tempdir();
+    let clock = Clock::test(None);
+    let (_, mut oauth, _) = seeded(tmp.path(), &remote(), &clock, token(&clock, true), vec![]);
+    let path = tmp.path().join("mcp/credentials/server.json");
+    let mut record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    for field in ["login_id", "token_endpoint"] {
+        record["token"].as_object_mut().unwrap().remove(field);
+    }
+    std::fs::write(&path, record.to_string()).unwrap();
+
+    let (end, flag) = until(&clock);
+    let error = oauth.token((end, &flag)).unwrap_err();
+    let hint = crate::mcp::Failure::Failed("sign in: run `lh mcp login server`".into());
+    assert_eq!(
+        super::super::credentials::failure(error, Some("server")),
+        hint
+    );
 }
 
 #[test]

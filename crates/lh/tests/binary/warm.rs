@@ -62,7 +62,7 @@ fn a_warm_sends_the_prefix_the_next_turn_would_and_writes_only_its_exchange() {
     let provider = Peer::start(vec![reply("finished"), reply("warmed")]);
     let root = tempdir();
     settings(root.path(), &provider);
-    let (mut owner, mut connection) = Owner::start(root.path());
+    let (owner, mut connection) = Owner::start(root.path());
     let session = daemon::create(&mut connection, true);
 
     lh_testkit::succeeded(&run(root.path(), &session));
@@ -111,9 +111,6 @@ fn a_warm_sends_the_prefix_the_next_turn_would_and_writes_only_its_exchange() {
     assert_eq!(count("started"), 1);
     assert_eq!(count("done"), 1);
     assert_eq!(count("input"), 1);
-
-    drop(connection);
-    owner.stop(libc::SIGTERM);
 }
 
 #[test]
@@ -127,7 +124,7 @@ fn a_warm_at_work_is_refused_and_sends_nothing() {
     });
     let root = tempdir();
     settings(root.path(), &provider);
-    let (mut owner, mut connection) = Owner::start(root.path());
+    let (owner, mut connection) = Owner::start(root.path());
     let session = daemon::create(&mut connection, true);
 
     let args = [
@@ -173,7 +170,4 @@ fn a_warm_at_work_is_refused_and_sends_nothing() {
     let written = records(&log);
     assert_eq!(written.iter().filter(|r| r["type"] == "attempt").count(), 1);
     assert_eq!(provider.finish().len(), 1);
-
-    drop(connection);
-    owner.stop(libc::SIGTERM);
 }
