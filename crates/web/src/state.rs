@@ -24,6 +24,15 @@ pub struct Answer<'a> {
     /// One-line notification when a session transitions to needing attention.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notify: Option<String>,
+    /// A queued prompt of this page's withdrawn back to the draft.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub withdrawn: Option<&'a Withdrawn>,
+    /// What a command the person ran asks of them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ask: Option<&'a Ask>,
+    /// Text for the draft, at its caret.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub insert: Option<&'a str>,
 }
 
 /// A session as it stands now.
@@ -73,14 +82,6 @@ pub struct State {
     pub retry: Option<RetryOut>,
     /// A session fault the owner reported, if any.
     pub fault: Option<String>,
-    /// A queued prompt of this page's withdrawn back to the draft.
-    pub withdrawn: Option<Withdrawn>,
-    /// What a command the person ran asks of them.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ask: Option<Ask>,
-    /// Text for the draft, at its caret.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub insert: Option<String>,
     /// What a stop must say to be about this turn and no other.
     pub stop_token: Option<String>,
     /// What a Continue must say to be about the turn the log ended last and
@@ -106,10 +107,9 @@ pub struct State {
 }
 
 /// What a command needs before it runs: text, or one of its choices.
-#[derive(Serialize, Clone)]
+#[derive(Serialize)]
 pub struct Ask {
     pub name: &'static str,
-    pub about: &'static str,
     /// A text field, with what it holds to begin with.
     pub text: Option<String>,
     /// Each as its label and the value the command runs with.
@@ -214,7 +214,7 @@ pub struct RetryOut {
 }
 
 /// A queued prompt of this page's that was withdrawn and returned to the draft.
-#[derive(Serialize, Clone)]
+#[derive(Serialize)]
 pub struct Withdrawn {
     pub session: String,
     pub text: String,

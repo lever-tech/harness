@@ -17,11 +17,7 @@ use crate::{
     roster,
 };
 use lh_core::usage::dollars;
-use lh_front::{
-    Line,
-    line::{Style, token_window, tokens},
-    width::columns,
-};
+use lh_front::{Line, line::Style, width::columns};
 use lh_session::{
     protocol::Up,
     record::Seq,
@@ -502,7 +498,7 @@ impl App {
         if priced {
             said.push((Style::Muted, format!("· {} ", dollars(spent))));
         }
-        if let Some(context) = self.context() {
+        if let Some(context) = crate::context(self.view.mirror()) {
             said.push((Style::Muted, format!("· {context} ")));
         }
         if agents > 0 {
@@ -517,22 +513,5 @@ impl App {
             said.push((Style::Muted, format!("· {running} running ")));
         }
         said
-    }
-
-    /// A ratio needs both numbers from the owner's runtime gauge. Before
-    /// an owner reports its gauge, the last provider count can still stand
-    /// on its own.
-    fn context(&self) -> Option<String> {
-        let runtime = &self.view.mirror().runtime;
-        if let Some(used) = runtime.context_used
-            && let Some(threshold) = runtime.context_tokens
-        {
-            return Some(format!("{}/{}", tokens(used), token_window(threshold)));
-        }
-
-        let usage = self.view.mirror().glance.measured?;
-        let counted = usage.prompt_tokens.saturating_add(usage.completion_tokens);
-
-        Some(tokens(counted))
     }
 }

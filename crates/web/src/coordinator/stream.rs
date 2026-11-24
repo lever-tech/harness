@@ -6,7 +6,7 @@
 //! between recent sessions is instant; only the shown session drives
 //! pagination and DOM block transitions.
 
-use super::{Connection, Coordinator, Hello, RECALL_MOST};
+use super::{Connection, Coordinator, Hello};
 use crate::{blocks::name, state::Withdrawn};
 use lh_session::{
     client::{EventOutcome, PageOutcome, WantStep},
@@ -38,14 +38,14 @@ impl Coordinator {
             Down::Deleted { sessions } => self.on_gone(sessions, "was deleted"),
             Down::Created { tag, session } => self.on_created(tag, session),
             Down::Profiles { tag, profiles } => {
+                if let Some((_, command)) = self.asking.take_if(|(asked, _)| *asked == tag) {
+                    let choices = profiles.iter().map(|p| (p.clone(), p.clone()));
+                    self.ask(command, Some(String::new()), choices.collect());
+                }
                 if self.profiles_tag == Some(tag) {
                     self.profiles_tag = None;
                     self.profiles = profiles;
                     self.profiles_dirty = true;
-                }
-                if let Some((_, command)) = self.asking.take_if(|(asked, _)| *asked == tag) {
-                    let choices = self.profiles.iter().map(|p| (p.clone(), p.clone()));
-                    self.ask(command, Some(String::new()), choices.collect());
                 }
             }
             Down::Loadable { tag, files } => {
@@ -53,12 +53,13 @@ impl Coordinator {
                     self.loadable_tag = None;
                     self.loadable = files.into_iter().filter(Loadable::spelled).collect();
                 }
-            }
-            Down::Recall { tag, mut prompts } => {
                 if let Some((_, command)) = self.asking.take_if(|(asked, _)| *asked == tag) {
-                    prompts.truncate(RECALL_MOST);
-                    let choices = prompts.into_iter().map(|text| (text.clone(), text));
-                    self.ask(command, None, choices.collect());
+                    self.load(command);
+                }
+            }
+            Down::Recall { tag, prompts } => {
+                if let Some((_, command)) = self.asking.take_if(|(asked, _)| *asked == tag) {
+                    self.recalled(command, prompts);
                 }
             }
             Down::Done { tag } => self.on_replied(tag, None),

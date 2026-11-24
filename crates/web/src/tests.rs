@@ -1854,7 +1854,7 @@ fn withdrawn_on_background_hot_mirror_and_on_gap() {
 
     // Out-of-order Record::Withdrawn (Gap) must NOT emit withdrawn or notice.
     let gap = page.down(&record(99, Record::Withdrawn { inputs: vec![1] }));
-    assert_eq!(gap["state"]["withdrawn"], Value::Null);
+    assert_eq!(gap["withdrawn"], Value::Null);
     assert_eq!(gap["state"]["notice"], Value::Null);
 
     // Re-subscribe SESSION cleanly by switching to it and back, then withdraw in-order in background.
@@ -1865,7 +1865,7 @@ fn withdrawn_on_background_hot_mirror_and_on_gap() {
 
     let bg = page.down(&record(2, Record::Withdrawn { inputs: vec![2] }));
     assert_eq!(
-        bg["state"]["withdrawn"],
+        bg["withdrawn"],
         json!({"session": SESSION, "text": "bg prompt 2"})
     );
     assert!(
@@ -1970,7 +1970,7 @@ fn a_palette_command_runs_by_name_on_the_session_shown() {
 
     let none = run(&mut page, "warm", None);
     assert!(lines(&none).is_empty());
-    assert_eq!(none["state"]["notice"], "not warm: no session is open");
+    assert_eq!(none["state"]["notice"], "warm: no session is open");
     page = Page::new();
 
     let mut glance = Glance::default();
@@ -1979,8 +1979,6 @@ fn a_palette_command_runs_by_name_on_the_session_shown() {
     glance.off.insert("mcp".into(), ["slack".to_owned()].into());
     reach_head(&mut page, glance, None);
 
-    let offered: Vec<(String, String)> =
-        serde_json::from_slice(&crate::coordinator::commands::commands()).unwrap();
     let switch = json!({"tool": "mcp", "name": "slack", "on": true});
     let cases = [
         ("withdraw", None, json!({"type": "withdraw", "inputs": [7]})),
@@ -1989,7 +1987,7 @@ fn a_palette_command_runs_by_name_on_the_session_shown() {
             Some("  keep  "),
             json!({"type": "compact", "focus": "keep"}),
         ),
-        ("rewind", Some("4"), json!({"type": "rewind", "to": 4})),
+        ("rewind", Some("4!"), json!({"type": "rewind", "to": 4})),
         (
             "name",
             Some("refactor"),
@@ -2027,8 +2025,6 @@ fn a_palette_command_runs_by_name_on_the_session_shown() {
         ),
     ];
     for (name, arg, want) in cases {
-        assert!(offered.iter().any(|(offered, _)| offered == name), "{name}");
-
         let lines = lines(&run(&mut page, name, arg));
         assert_eq!(lines.len(), 1, "{name}");
         for (key, value) in want.as_object().unwrap() {
@@ -2053,6 +2049,22 @@ fn a_palette_command_runs_by_name_on_the_session_shown() {
 }
 
 #[test]
+fn every_offered_command_does_something_when_given_nothing() {
+    let offered: Vec<(String, String)> =
+        serde_json::from_slice(&crate::coordinator::commands::commands()).unwrap();
+
+    for (name, _) in offered {
+        let mut page = Page::new();
+        reach_head(&mut page, Glance::default(), None);
+        let answer = run(&mut page, &name, None);
+
+        let told = answer["state"]["notice"].is_string() || answer.get("ask").is_some();
+        let moved = answer["state"]["selected"] != SESSION;
+        assert!(told || moved || !lines(&answer).is_empty(), "{name}");
+    }
+}
+
+#[test]
 fn a_command_that_needs_something_asks_for_it() {
     let mut glance = Glance {
         name: Some("old".into()),
@@ -2062,27 +2074,34 @@ fn a_command_that_needs_something_asks_for_it() {
     glance.off.insert("mcp".into(), ["slack".to_owned()].into());
     let prompt = record_of(json!({
         "type": "message",
-        "message": {"role": "user", "content": "first prompt"},
+        "message": {"role": "user", "content": "first prompt\nand more"},
     }));
 
     let mut page = Page::new();
     reach_head(&mut page, glance, None);
     page.down(&record(0, started(1)));
     page.down(&record(1, prompt));
-    let mut ask = |name: &str| run(&mut page, name, None)["state"]["ask"].clone();
+    let mut ask = |name: &str, arg| run(&mut page, name, arg)["ask"].clone();
 
+    let name = json!({"name": "name", "text": "old", "choices": []});
+    assert_eq!(ask("name", None), name);
+    assert_eq!(ask("compact", None)["text"], "");
+    assert_eq!(ask("effort", None)["choices"][5], json!(["high", "high"]));
     assert_eq!(
-        ask("name"),
-        json!({"name": "name", "about": "name the session", "text": "old", "choices": []})
+        ask("mcp", None)["choices"],
+        json!([["slack · off", "slack"]])
     );
-    assert_eq!(ask("compact")["text"], "");
-    assert_eq!(ask("effort")["choices"][5], json!(["high", "high"]));
-    assert_eq!(ask("mcp")["choices"], json!([["slack · off", "slack"]]));
-    assert_eq!(ask("rewind")["choices"], json!([["first prompt", "0"]]));
-    assert_eq!(ask("delete")["choices"], json!([["delete", SESSION]]));
+    assert_eq!(
+        ask("rewind", None)["choices"],
+        json!([["first prompt", "0"]])
+    );
+    let sure = json!([["back to before this prompt", "0!"]]);
+    assert_eq!(ask("rewind", Some("0"))["choices"], sure);
+    let delete = json!([[format!("delete {SESSION}"), SESSION]]);
+    assert_eq!(ask("delete", None)["choices"], delete);
 
     let nothing = run(&mut page, "load", None);
-    assert!(nothing["state"].get("ask").is_none());
+    assert!(nothing.get("ask").is_none());
     assert_eq!(
         nothing["state"]["notice"],
         "load: there is nothing to choose"
@@ -2103,29 +2122,30 @@ fn a_reply_finishes_what_a_command_began() {
     let warmed = page.down(&Down::Done { tag: warm });
     assert_eq!(warmed["state"]["notice"], "cache warmed");
 
+    // The profiles are read anew, and the reply asks.
     let asked = run(&mut page, "profile", None);
-    assert_eq!(asked["state"]["ask"]["text"], "");
+    assert!(asked.get("ask").is_none());
     let profiles = vec!["fast".into()];
     let listed = page.down(&Down::Profiles {
         tag: tag(&asked, "profiles"),
         profiles,
     });
-    assert_eq!(listed["state"]["ask"]["choices"], json!([["fast", "fast"]]));
+    let fast = json!({"name": "profile", "text": "", "choices": [["fast", "fast"]]});
+    assert_eq!(listed["ask"], fast);
 
+    // A choice is a row: the first line, bounded, of as many as are kept.
     let recall = tag(&run(&mut page, "recall", None), "recall");
-    let prompts = vec!["first".into()];
+    let long = format!("{}\nmore", "y".repeat(150));
+    let mut prompts = vec![long.clone()];
+    prompts.extend((1..300).map(|at| at.to_string()));
     let recalled = page.down(&Down::Recall {
         tag: recall,
         prompts,
     });
-    assert_eq!(
-        recalled["state"]["ask"]["choices"],
-        json!([["first", "first"]])
-    );
-    assert_eq!(
-        run(&mut page, "recall", Some("first"))["state"]["insert"],
-        "first"
-    );
+    let choices = recalled["ask"]["choices"].as_array().unwrap();
+    assert_eq!(choices.len(), crate::coordinator::RECALL_MOST);
+    assert_eq!(choices[0], json!([format!("{}…", "y".repeat(100)), "0"]));
+    assert_eq!(run(&mut page, "recall", Some("0"))["insert"], long);
 
     let fork = tag(&run(&mut page, "fork", None), "fork");
     let created = page.down(&Down::Created {
@@ -2145,14 +2165,15 @@ fn an_answer_too_large_without_blocks_sheds_its_heavy_sections() {
     let mut page = Page::new();
     reach_head(&mut page, Glance::default(), None);
 
-    let tag = sent(&run(&mut page, "recall", None), "recall")[0]["tag"]
+    let tag = sent(&run(&mut page, "profile", None), "profiles")[0]["tag"]
         .as_u64()
         .unwrap();
-    let prompts = vec!["x".repeat(100_000); 25];
-    let overflow = page.down(&Down::Recall { tag, prompts });
+    let profiles = vec!["x".repeat(100_000); 25];
+    let overflow = page.down(&Down::Profiles { tag, profiles });
 
-    assert!(overflow["state"].get("ask").is_none());
-    assert!(sections(&overflow).is_empty());
+    assert!(overflow.get("ask").is_none());
+    assert_eq!(sections(&overflow), ["profiles"]);
+    assert_eq!(overflow["state"]["profiles"], json!([]));
     assert_eq!(
         overflow["state"]["notice"],
         "session details exceed this page's size limit"
@@ -2177,15 +2198,16 @@ fn files_of_the_profile_load_by_name_and_go_with_the_prompt_that_mentions_them()
         name: name.into(),
         about: String::new(),
     };
-    page.down(&Down::Loadable {
+    // Asked while the files are read, the reply asks.
+    assert!(run(&mut page, "load", None).get("ask").is_none());
+    let listed = page.down(&Down::Loadable {
         tag: loadable[0]["tag"].as_u64().unwrap(),
         files: vec![file("skill/review.md"), file("bad name/file.md")],
     });
-    let asked = run(&mut page, "load", None);
     let review = json!([["skill/review.md", "skill/review.md"]]);
-    assert_eq!(asked["state"]["ask"]["choices"], review);
+    assert_eq!(listed["ask"]["choices"], review);
     let chosen = run(&mut page, "load", Some("skill/review.md"));
-    assert_eq!(chosen["state"]["insert"], "@skill/review.md ");
+    assert_eq!(chosen["insert"], "@skill/review.md ");
 
     let text = "Please run @skill/review.md. Also ignore @unknown/file.md";
     let send = page.act(json!({"type": "send", "session": SESSION, "text": text}));
@@ -2239,11 +2261,11 @@ fn a_withdrawn_prompt_comes_back_to_the_draft() {
 
         let answer = page.down(&record(0, Record::Withdrawn { inputs: vec![9] }));
         let text = json!({"session": SESSION, "text": "queued"});
-        assert_eq!(answer["state"]["withdrawn"], text, "{notice}");
+        assert_eq!(answer["withdrawn"], text, "{notice}");
         assert_eq!(answer["state"]["notice"], notice);
 
         let next = page.act(json!({"type": "sight", "now_ms": 1.0}));
-        assert_eq!(next["state"]["withdrawn"], Value::Null, "said once");
+        assert_eq!(next["withdrawn"], Value::Null, "said once");
     }
 }
 

@@ -1,9 +1,9 @@
 //! What one exchange tells a page: the lines to send, and the state it
 //! paints, within one answer's bound.
 //!
-//! Heavy sections (`sessions`, `known`, `blocks`, `profiles`) are emitted only when dirty and omitted when
-//! unchanged, so streaming deltas never re-encode the roster or unchanged
-//! history. The blocks are what give way when an answer is too large, oldest
+//! Heavy sections (`sessions`, `known`, `blocks`, `profiles`) are emitted
+//! only when dirty and omitted when unchanged, so streaming deltas never
+//! re-encode the roster or unchanged history. The blocks are what give way when an answer is too large, oldest
 //! first, so that what is happening now is what a page is told.
 
 use super::{Asking, Connection, Coordinator};
@@ -13,7 +13,6 @@ use crate::{
     state::{Answer, BlockOut, PendingOut, PhaseOut, QuestionOut, RetryOut, Row, State},
 };
 use lh_core::status::Phase;
-use lh_front::line::{token_window, tokens};
 use lh_session::{
     record::Seq,
     roster::{self, Attention, Brief},
@@ -159,19 +158,13 @@ impl Coordinator {
         let mirror = hot.tracked.mirror();
         let glance = &mirror.glance;
         let runtime = &mirror.runtime;
-        let context = runtime
-            .context_used
-            .map(|used| match runtime.context_tokens {
-                Some(window) => format!("{}/{}", tokens(used), token_window(window)),
-                None => tokens(used),
-            });
 
         let parts = [
             Some(glance.profile.clone()).filter(|profile| !profile.is_empty()),
             Some(glance.model.clone()).filter(|model| !model.is_empty()),
             glance.effort.map(|effort| effort.label().to_owned()),
             glance.usage.cost(),
-            context,
+            lh_view::context(mirror),
             self.wall_ms
                 .and_then(|now| lh_view::cache_warmth(mirror, now)),
             (self.zoom != Zoom::Steps).then(|| self.zoom.name().to_owned()),
@@ -268,9 +261,6 @@ impl Coordinator {
             phase,
             retry,
             fault,
-            withdrawn: self.withdrawn.clone(),
-            ask: self.ask.clone(),
-            insert: self.insert.clone(),
             stop_token: self.stop_token(),
             continue_token: self.continue_token(),
             question,
@@ -283,14 +273,11 @@ impl Coordinator {
         }
     }
 
-    /// What this answer carried once is not carried again.
+    /// What this answer carried is not carried again unchanged.
     fn clear_dirty(&mut self) {
         self.roster_dirty = false;
         self.blocks_dirty = false;
         self.profiles_dirty = false;
-        self.withdrawn = None;
-        self.ask = None;
-        self.insert = None;
     }
 
     /// This exchange, as JSON, within [`ANSWER_MOST`]: the blocks are what
@@ -301,6 +288,9 @@ impl Coordinator {
         let submitted = std::mem::take(&mut self.submitted);
         let refused = self.refused.take();
         let notify = self.notify.take();
+        let withdrawn = self.withdrawn.take();
+        let ask = self.ask.take();
+        let insert = self.insert.take();
         let reconnect = self.reconnect();
         let question = self.asking().map(|asking| asking.out);
         let answer = |state| Answer {
@@ -311,6 +301,9 @@ impl Coordinator {
             refused: refused.clone(),
             reconnect,
             notify: notify.clone(),
+            withdrawn: withdrawn.as_ref(),
+            ask: ask.as_ref(),
+            insert: insert.as_deref(),
         };
 
         if !self.blocks_dirty {
@@ -321,7 +314,7 @@ impl Coordinator {
                 return b"{}".to_vec();
             };
             if bytes.len() > ANSWER_MOST {
-                shed(&mut answer.state);
+                shed(&mut answer);
                 bytes = serde_json::to_vec(&answer).unwrap_or_default();
             }
             self.clear_dirty();
@@ -368,8 +361,8 @@ impl Coordinator {
             if budget == 0 {
                 // Keep the exchange itself (including a prompt or refusal),
                 // not a cut approval or a partial roster passed off as whole.
+                shed(&mut answer);
                 let state = &mut answer.state;
-                shed(state);
                 state.blocks = Some(Vec::new());
                 state.earlier_ready = false;
                 state.partial = true;
@@ -386,9 +379,10 @@ impl Coordinator {
 
 /// What gives way when an answer is too large even without blocks: the
 /// heavy sections, said empty rather than passed off as whole.
-fn shed(state: &mut State) {
+fn shed(answer: &mut Answer) {
+    answer.ask = None;
+    let state = &mut answer.state;
     state.question = None;
-    state.ask = None;
     if let Some(sessions) = state.sessions.as_mut() {
         sessions.clear();
     }
