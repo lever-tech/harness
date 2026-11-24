@@ -65,6 +65,28 @@ fn serve_confines_routes_and_joins_a_stream_to_the_daemon() {
         assert!(root.contains("frame-ancestors 'none'\r\n"));
     }
 
+    let bare = get(&format!("/{key}"));
+    assert!(
+        bare.starts_with("HTTP/1.1 307 Temporary Redirect\r\n"),
+        "{bare}"
+    );
+    assert!(bare.contains(&format!("location: /{key}/\r\n")), "{bare}");
+    assert!(bare.contains("cache-control: no-store\r\n"), "{bare}");
+
+    // Non-GET/HEAD on the bare prefix is not redirected.
+    let post_bare = asked(
+        address,
+        &format!("POST /{key} HTTP/1.1\r\nhost: x\r\ncontent-length: 0\r\n\r\n"),
+    );
+    assert!(post_bare.starts_with("HTTP/1.1 404 "), "{post_bare}");
+
+    // Duplicate Content-Length is rejected before any handler runs.
+    let dup = asked(
+        address,
+        &format!("POST /{key}/up/one HTTP/1.1\r\ncontent-length: 1\r\ncontent-length: 1\r\n\r\na"),
+    );
+    assert!(dup.is_empty(), "duplicate Content-Length must close: {dup}");
+
     for path in [
         "/",
         "/lh.js",
@@ -72,7 +94,6 @@ fn serve_confines_routes_and_joins_a_stream_to_the_daemon() {
         "/web.wasm",
         "/web.mjs",
         "/wrong/",
-        &format!("/{key}"),
         &format!("/{key}/lh.js"),
         &format!("/{key}/lh.wasm"),
         &format!("/{key}/%2e%2e/web.wasm"),

@@ -158,7 +158,7 @@ fn one_record_reports_every_unknown_field_with_its_position() {
         error(&shown),
         concat!(
             "lh: InvalidConfig: unknown field `first` at line 3, column 5; unknown field `second` at line 4, column 5; allowed fields: ",
-            "model, effort, rules, compact, hidden, tool_descriptions, mcp, agents, policy, shells, mounts, private_mounts, compact_threshold, compact_reserve, compaction, max_running_agents, retry_budget_s\n",
+            "model, description, effort, rules, compact, hidden, tool_descriptions, mcp, agents, policy, shells, mounts, private_mounts, compact_threshold, compact_reserve, compaction, max_running_agents, retry_budget_s\n",
             "  path: ~/config.yaml\n  line: 3, column 5\n"
         )
     );
@@ -302,4 +302,62 @@ fn config_path_names_the_effective_file_without_reading_or_creating_it() {
     assert!(shown.status.success(), "{shown:?}");
     assert_eq!(text(&shown), format!("{}\n", file.display()));
     assert!(!file.exists());
+}
+
+#[test]
+fn check_rejects_untypable_key_aliases_and_accepts_valid_chord_overrides() {
+    let valid = config(concat!(
+        "models: {m: {id: m, provider: {endpoint: https://provider.invalid}}}\n",
+        "profiles: {p: {model: models/m}}\n",
+        "keys:\n",
+        "  'ctrl+b s': stop\n",
+        "  'alt+g g': rewind\n",
+        "  'alt+space': help\n",
+        "  'alt+S': sessions\n",
+    ));
+    let ok = run(
+        valid.path(),
+        &["config", "check", "--config", "config.yaml"],
+    );
+    assert_eq!(ok.status.code(), Some(0), "{}", text(&ok));
+
+    for bad_key in ["ctrl+i", "ctrl+m"] {
+        let invalid = config(&format!(
+            "models: {{m: {{id: m, provider: {{endpoint: https://provider.invalid}}}}}}\nprofiles: {{p: {{model: models/m}}}}\nkeys: {{{bad_key:?}: stop}}\n"
+        ));
+        let checked = run(
+            invalid.path(),
+            &["config", "check", "--config", "config.yaml"],
+        );
+        assert_eq!(checked.status.code(), Some(1), "{bad_key}");
+        assert!(
+            text(&checked).contains("InvalidKey") && text(&checked).contains(bad_key),
+            "{bad_key}: {}",
+            text(&checked)
+        );
+    }
+}
+
+#[test]
+fn check_aggregates_invalid_keys_alongside_other_root_errors_with_field_and_path() {
+    let invalid = config(concat!(
+        "models: {m: {id: m, provider: {endpoint: https://provider.invalid}}}\n",
+        "profiles: {p: {model: models/m}}\n",
+        "notify: not-a-bool\n",
+        "keys: {'ctrl+i': stop}\n",
+    ));
+    let checked = run(
+        invalid.path(),
+        &["config", "check", "--config", "config.yaml"],
+    );
+    assert_eq!(checked.status.code(), Some(1));
+    let out = text(&checked);
+    assert!(out.contains("notify"), "{out}");
+    assert!(
+        out.contains("InvalidKey")
+            && out.contains("ctrl+i")
+            && out.contains("in: field `keys` of ~/config.yaml"),
+        "{out}"
+    );
+    assert!(out.contains("2 errors."), "{out}");
 }

@@ -6,15 +6,44 @@ impl Servers {
         Self {
             clock,
             context: None,
+            client: Mutex::new(None),
             running: Mutex::default(),
         }
     }
 
-    /// Bind lazy credential lookup to the submitting profile's host environment.
+    /// Bind lazy credential and HTTP client setup to the submitting profile's host environment.
     pub fn configured(clock: Clock, config: &crate::config::Config) -> Self {
         let mut servers = Self::new(clock);
         servers.context = Some(credentials::Context::from_config(config));
         servers
+    }
+
+    /// Shared HTTP client configured with this profile's `ca_file`, `proxy_env`, and variables.
+    pub fn client(&self) -> lh_core::error::Result<Arc<crate::http::Client>> {
+        let mut slot = self.client.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(client) = slot.as_ref() {
+            return Ok(client.clone());
+        }
+        let client = match &self.context {
+            Some(context) => context.client(&self.clock)?,
+            None => Arc::new(crate::http::Client::with_environment(
+                None,
+                false,
+                &[],
+                self.clock.clone(),
+            )?),
+        };
+        *slot = Some(client.clone());
+        Ok(client)
+    }
+
+    /// Drops all idle keep-alive connections held by this server set's HTTP
+    /// client, if one has been created.
+    pub fn clear_pool(&self) {
+        let slot = self.client.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(client) = slot.as_ref() {
+            client.clear_pool();
+        }
     }
 
     pub fn tools<'a>(
@@ -40,18 +69,6 @@ impl Servers {
                 return Err(stop);
             }
             Ok(catalog)
-        })
-    }
-
-    pub fn call<'a>(
-        &self,
-        name: &str,
-        launch: impl Into<Target<'a>>,
-        (tool, arguments): (&str, &Map<String, Value>),
-        until: Until<'_>,
-    ) -> Result<Value, Failure> {
-        self.with(name, launch, until, |server| {
-            server.tool_request(tool, arguments, until)
         })
     }
 
@@ -81,7 +98,23 @@ impl Servers {
             }
         }
         if held.is_none() {
-            match launch.start(name, until, &self.clock, self.context.as_ref()) {
+            let started = match launch {
+                Target::Stdio(launch) => Server::start(name, launch, until, &self.clock),
+                Target::Http(remote) => self
+                    .client()
+                    .map_err(|_| http::protocol("HTTP setup failed"))
+                    .and_then(|client| {
+                        Server::remote(
+                            remote,
+                            name,
+                            self.context.as_ref(),
+                            client,
+                            until,
+                            &self.clock,
+                        )
+                    }),
+            };
+            match started {
                 Ok(server) => *held = Some(server),
                 Err(error) => {
                     let mut map = self.running.lock().unwrap_or_else(PoisonError::into_inner);

@@ -1,9 +1,9 @@
 //! OAuth-only bounded exchanges over the host HTTP implementation.
 use super::*;
-use crate::http::{Client, Request};
+use crate::http::{Client, Headers as _, Request};
 use lh_core::error::{Error, Result};
 use serde_json::Value;
-use std::io::Read;
+use std::{io::Read, sync::Arc};
 
 pub(super) const LIMIT: usize = 32 * 1024;
 pub(super) struct Response {
@@ -21,19 +21,19 @@ impl Response {
     }
 }
 pub(super) struct Network {
-    client: Client,
+    client: Arc<Client>,
     pub clock: Clock,
     #[cfg(test)]
     pub script: Option<super::tests::Script>,
 }
 impl Network {
-    pub(super) fn new(clock: &Clock) -> Result<Self> {
-        Ok(Self {
-            client: Client::with_environment(None, false, &[], clock.clone())?,
+    pub(super) fn new(client: Arc<Client>, clock: &Clock) -> Self {
+        Self {
+            client,
             clock: clock.clone(),
             #[cfg(test)]
             script: None,
-        })
+        }
     }
     pub(super) fn request(
         &mut self,
@@ -69,8 +69,8 @@ impl Network {
         }
         .map_err(safe)?;
         let status = response.status;
-        let media = response.content_type.clone();
-        let challenges = std::mem::take(&mut response.www_authenticate);
+        let media = crate::mcp::http::media_type(response.headers("content-type"));
+        let challenges = super::discovery::www_authenticate(response.headers("www-authenticate"));
         let mut bytes = Vec::new();
         response
             .read_to_end(&mut bytes)
@@ -87,10 +87,12 @@ impl Network {
 #[cfg(test)]
 impl Response {
     pub(super) fn fixture(bytes: &[u8]) -> Result<Self> {
-        let (status, media, challenges, _, body) =
-            crate::http::mcp_fixture(std::io::BufReader::new(bytes))?;
+        let fixture = crate::http::fixture(std::io::BufReader::new(bytes))?;
+        let status = fixture.status;
+        let media = crate::mcp::http::media_type(fixture.headers("content-type"));
+        let challenges = super::discovery::www_authenticate(fixture.headers("www-authenticate"));
         let mut bytes = Vec::new();
-        body.take((LIMIT + 1) as u64).read_to_end(&mut bytes)?;
+        fixture.take((LIMIT + 1) as u64).read_to_end(&mut bytes)?;
         if bytes.len() > LIMIT {
             return Err(Error::new("OAuthLimit"));
         }

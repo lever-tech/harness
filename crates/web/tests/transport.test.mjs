@@ -8,6 +8,7 @@ import {
   POST_DEADLINE_MS,
   QUEUED_LINE_LIMIT,
   RETRY_LIMIT,
+  SLOW_RETRY_MS,
   SSE_IDLE_MS,
   SseDecoder,
   SseError,
@@ -324,7 +325,7 @@ test('headers open one route down and up, and a line follows them', async () => 
   transport.close();
 });
 
-test('an outage is retried eight times, then the person is asked', async () => {
+test('an outage is retried eight times, the person asked, then slowly for half an hour', async () => {
   const clock = fakeClock();
   const waits = [];
   let attempts = 0;
@@ -358,6 +359,14 @@ test('an outage is retried eight times, then the person is asked', async () => {
 
   assert.equal(attempts, 1 + RETRY_LIMIT);
   assert.deepEqual(waits.at(-1), 'exhausted');
+
+  for (let slow = 0; slow < 60; slow += 1) {
+    assert.equal(clock.nextDelay(), SLOW_RETRY_MS);
+
+    await clock.advance(SLOW_RETRY_MS);
+  }
+
+  assert.equal(attempts, 1 + RETRY_LIMIT + 60);
   assert.equal(clock.pending(), 0);
 
   transport.close();
@@ -452,6 +461,12 @@ test('returning to the page keeps its stream but cannot prevent idle detection',
   transport.resume();
   await clock.settle();
   assert.equal(opened, 2, 'returning after a loss reopens the reader');
+
+  // A sleep runs no timer, but the wall clock tells the stream went silent.
+  clock.sleep(SSE_IDLE_MS + 1);
+  transport.resume();
+  await clock.settle();
+  assert.equal(opened, 3, 'a stream silent across a sleep is reopened');
 
   transport.close();
 });
@@ -634,7 +649,11 @@ function fakeClock() {
     await settle();
   }
 
-  return { timers, advance, nextDelay, pending: () => armed.size, settle };
+  const sleep = (ms) => {
+    now += ms;
+  };
+
+  return { timers, advance, sleep, nextDelay, pending: () => armed.size, settle };
 }
 
 function response({ status = 200, type = 'text/event-stream', body = null } = {}) {

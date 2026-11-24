@@ -7,13 +7,16 @@ use super::Intent;
 use crate::{
     command::Focus,
     composer::Composer,
+    error_words,
     outline::Outline,
     page::{self, Key},
+    withdrawn_own,
 };
-use lh_core::{argv::Shell, conversation::Message};
+use lh_core::argv::Shell;
 use lh_front::Line;
 use lh_session::{
-    protocol::{Event, Mirror, Up, Want},
+    client::{EventOutcome, Mirror, PageOutcome, WantStep, encoded_bytes},
+    protocol::{Event, WireError},
     record::{Record, Seq},
 };
 use std::{
@@ -21,8 +24,19 @@ use std::{
     sync::Arc,
 };
 
-/// Records read back at a time: the most the owner gives in one page.
-const PAGE: usize = 4;
+/// Why this view is asking the owner for earlier records.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Fetch {
+    /// No extra page requested beyond the initial window.
+    #[default]
+    None,
+    /// Fetch one more page (scroll near top, step up near top, or search).
+    Page,
+    /// Keep fetching until record 0 arrives (`g g`).
+    First,
+    /// Keep fetching until a prompt before the cursor arrives (`[ [`).
+    PrevPrompt,
+}
 
 pub(super) struct View {
     pub(super) session: String,
@@ -34,30 +48,21 @@ pub(super) struct View {
     /// Where the keys go when no menu and no question takes them: the
     /// draft or the history.
     pub(super) base: Focus,
-    /// The call whose question the person put off.
-    pub(super) deferred: Option<String>,
-    /// The call whose question the person answered, until the owner takes
-    /// the question away: it is not theirs to answer again.
-    pub(super) answered: Option<String>,
+    /// Calls whose questions the person put off in this view, keyed by
+    /// asking session id (`session -> call_id`).
+    pub(super) deferred: BTreeMap<String, String>,
     /// A rewind asked for under this key, and the prompt that comes back
     /// to the draft once the session has gone back.
     pub(super) rewinding: Option<(u64, String)>,
+    /// The warm asked for this session and not answered yet.
+    pub(super) warming: Option<u64>,
+    /// The queued prompts this client asked to take back.
+    pub(super) withdrawing: BTreeSet<u64>,
     /// The rows the history had on the last screen: what a page of
     /// scrolling is.
     pub(super) rows: usize,
-    /// A subscription was asked for and has not begun.
-    subscribing: bool,
-    /// The page asked for and not answered yet.
-    reading: Option<u64>,
-    /// The person wants to see further back than the window goes.
-    pub(super) further: bool,
-    /// The last prompt sent, until the session has it: to give back if
-    /// the session refuses it, and to send again if the connection went.
-    pub(super) sent: Option<Sent>,
-    /// When the status last changed, on the clock `screen` is given.
-    pub(super) status_ms: u64,
-    /// The last end of a turn this client said was looked at.
-    pub(super) seen: Option<Seq>,
+    /// Why the person wants to see further back than the window goes.
+    pub(super) fetch: Fetch,
     /// When the person last left it, as the app counts its leavings.
     pub(super) left: u64,
     /// It was left long ago and is not followed until it is shown again:
@@ -65,102 +70,75 @@ pub(super) struct View {
     resting: bool,
 }
 
-/// A prompt as it left: the draft, and the files it names.
-pub(super) struct Sent {
-    pub(super) key: u64,
-    pub(super) text: String,
-    pub(super) load: Vec<String>,
-}
-
-impl Sent {
-    /// What is sent to `session`, the first time and any other.
-    pub(super) fn prompt(&self, session: &str) -> Up {
-        Up::Prompt {
-            session: session.into(),
-            key: self.key,
-            text: self.text.clone(),
-            load: self.load.clone(),
-        }
-    }
-}
-
 impl View {
     pub(super) fn new(session: String) -> Self {
         Self {
+            mirror: Mirror::new(session.clone()),
             session,
-            mirror: Mirror::new(PAGE),
             outline: Outline::default().with_tail_space(),
             zoom: page::Zoom::default(),
             composer: Composer::new(),
             base: Focus::Composer,
-            deferred: None,
-            answered: None,
+            deferred: BTreeMap::new(),
             rewinding: None,
+            warming: None,
+            withdrawing: BTreeSet::new(),
             rows: 0,
-            subscribing: false,
-            reading: None,
-            further: false,
-            sent: None,
-            status_ms: 0,
-            seen: None,
+            fetch: Fetch::None,
             left: 0,
             resting: false,
         }
     }
 
-    /// The call of the question that waits on this person: one they have
-    /// answered only waits on the owner.
-    pub(super) fn question(&self) -> Option<&str> {
-        let call = self.mirror.question.as_ref()?.call.as_str();
-
-        (self.answered.as_deref() != Some(call)).then_some(call)
-    }
-
     /// Takes what the owner says of the session, at `now_ms`. What comes
-    /// back is for the person to read: something of `client`'s was refused.
+    /// back is for the person to read.
     pub(super) fn event(&mut self, event: Event, client: &str, now_ms: u64) -> Option<String> {
-        let told = match &event {
-            Event::Refused {
-                client: from,
-                key,
-                error,
-            } if from == client => Some(self.refused(*key, error)),
-
-            _ => None,
-        };
-
-        if matches!(event, Event::Head { .. }) {
-            self.subscribing = false;
-        }
-        if matches!(event, Event::Head { .. } | Event::Status(_)) {
-            self.status_ms = now_ms;
+        if let Event::Head { catchup, .. } = &event {
+            for record in catchup {
+                if matches!(**record, Record::Rewind { .. })
+                    && let Some((_, draft)) = self.rewinding.take()
+                {
+                    self.restore(draft);
+                }
+            }
         }
 
-        // The session has the prompt: it need not go again.
-        if let Event::Record { record, .. } = &event
-            && let Record::Input(input) = &**record
-            && input.client == client
-        {
-            self.sent.take_if(|sent| sent.key == input.key);
-        }
+        let in_order_record = matches!(
+            &event,
+            Event::Record { seq, .. }
+                if self.mirror.head().is_some() && *seq == self.mirror.history().next()
+        );
 
         // The session went back: the prompt that stood there is the
         // person's to send again, unless they have begun another.
-        let rewound = matches!(&event, Event::Record { record, .. }
-            if matches!(**record, Record::Rewind { .. }));
+        let rewound = in_order_record
+            && matches!(&event, Event::Record { record, .. }
+                if matches!(**record, Record::Rewind { .. }));
         if rewound && let Some((_, draft)) = self.rewinding.take() {
             self.restore(draft);
         }
 
-        // Prompts that waited were given back: this client's are the
-        // person's to send again.
-        let told = match self.given_back(&event, client) {
-            Some(text) if self.composer.is_empty() => {
-                self.restore(text);
-                Some("not sent, the turn did not end well: back in the draft".into())
-            }
-            Some(_) => Some("not sent, the turn did not end well: recall has it".into()),
-            None => told,
+        // Prompts that waited were given back: this client's, or any this
+        // client asked to withdraw, are the person's to send again.
+        let told = match &event {
+            Event::Record { record, .. } if in_order_record => match &**record {
+                Record::Withdrawn { inputs } => {
+                    let given = withdrawn_own(&self.mirror, inputs, client, &self.withdrawing);
+
+                    given.map(|(text, manual)| match (manual, self.restore(text)) {
+                        (true, true) => "withdrawn: back in the draft".into(),
+                        (true, false) => "withdrawn".into(),
+                        (false, true) => {
+                            "not sent, the turn did not end well: back in the draft".into()
+                        }
+                        (false, false) => {
+                            "not sent, the turn did not end well: recall has it".into()
+                        }
+                    })
+                }
+                _ => None,
+            },
+            _ => None,
         };
 
         let live = matches!(event, Event::Record { .. });
@@ -170,7 +148,26 @@ impl View {
 
         let live_reply = !self.mirror.stream.is_empty();
         let recorded = page::recorded(&self.mirror, &event);
-        self.mirror.apply(event);
+
+        let bytes = match &event {
+            Event::Record { record, .. } => encoded_bytes(record),
+            Event::Head { catchup, .. } => encoded_bytes(catchup),
+            _ => 0,
+        };
+        match self.mirror.apply(event, Some(client), now_ms, bytes) {
+            EventOutcome::Ignored => return None,
+            EventOutcome::Gap => {
+                if live_reply {
+                    self.finish_reply(&[]);
+                }
+                return None;
+            }
+            EventOutcome::Applied { .. } => {}
+        }
+
+        let queue = &self.mirror.glance.queue;
+        self.withdrawing
+            .retain(|id| queue.iter().any(|input| input.id == *id));
 
         if live_reply && self.mirror.stream.is_empty() {
             self.finish_reply(&recorded);
@@ -199,52 +196,44 @@ impl View {
         // A later call may bear the same name: only the question still
         // standing is the one answered or put off.
         if self.mirror.question.is_none() {
-            self.answered = None;
-            self.deferred = None;
+            self.deferred.remove(&self.session);
         }
 
         told
     }
 
-    /// What `client` wrote of the queued prompts `event` gives back.
-    fn given_back(&self, event: &Event, client: &str) -> Option<String> {
-        let Event::Record { record, .. } = event else {
-            return None;
-        };
-        let Record::Withdrawn { inputs } = &**record else {
-            return None;
-        };
-
-        let queue = self.mirror.glance.queue.iter();
-        let own = queue.filter(|input| input.client == client && inputs.contains(&input.id));
-        let texts: Vec<&str> = own
-            .map(|input| Message::written(&input.text, input.own))
-            .collect();
-
-        (!texts.is_empty()).then(|| texts.join("\n\n"))
+    /// The session accepted what was sent under `tag`: no need to resend it.
+    pub(super) fn sent_done(&mut self, tag: u64) {
+        self.mirror.settle(tag);
     }
 
-    /// The session did not take what was sent under `key`. A prompt comes
+    /// The session did not take what was sent under `tag`. A prompt comes
     /// back to the person.
-    fn refused(&mut self, key: u64, error: &str) -> String {
-        self.rewinding.take_if(|(asked, _)| *asked == key);
+    pub(super) fn refused(&mut self, tag: u64, error: &WireError) -> Option<String> {
+        let why = error_words(error);
 
-        let why = worded(error);
-
-        match self.sent.take_if(|sent| sent.key == key) {
-            Some(sent) => {
-                self.restore(sent.text);
-                format!("not sent: {why}")
-            }
-            None => format!("not done: {why}"),
+        if let Some(sent) = self.mirror.settle(tag) {
+            self.restore(sent.text);
+            return Some(format!("not sent: {why}"));
         }
+        if self.rewinding.take_if(|(asked, _)| *asked == tag).is_some() {
+            return Some(format!("not done: {why}"));
+        }
+        if self.warmed(tag) {
+            return Some(why);
+        }
+
+        None
     }
 
-    /// Gives a prompt back to the draft, unless another was begun.
-    fn restore(&mut self, text: String) {
+    /// Gives a prompt back to the draft, unless another was begun or it does not fit.
+    fn restore(&mut self, text: String) -> bool {
         if self.composer.is_empty() && self.composer.set(text).is_ok() {
             self.base = Focus::Composer;
+            return true;
         }
+
+        false
     }
 
     fn finish_reply(&mut self, recorded: &[(Key, Key)]) {
@@ -265,9 +254,9 @@ impl View {
             self.finish_reply(&[]);
         }
         self.mirror.lose();
-        self.subscribing = false;
-        self.reading = None;
-        self.answered = None;
+        self.fetch = Fetch::None;
+        self.warming = None;
+        self.withdrawing.clear();
     }
 
     /// Whether the owner is asked about the session at all.
@@ -284,77 +273,64 @@ impl View {
         self.resting = resting;
     }
 
-    /// Whether the mirror is told what happens in the session: not before
-    /// its subscription begins, nor after a record was missed.
-    pub(super) fn follows(&self) -> bool {
-        !matches!(self.mirror.want(false), Some(Want::Subscribe))
-    }
-
-    /// Takes the records asked for with `tag`.
-    pub(super) fn page(&mut self, tag: u64, from: Seq, records: Vec<Arc<Record>>) {
-        if self.settle(tag) {
-            self.mirror.page(from, records);
+    /// Takes the records asked for with `tag`. Returns whether `tag` was
+    /// this view's request.
+    pub(super) fn page(
+        &mut self,
+        tag: u64,
+        from: Seq,
+        records: Vec<Arc<Record>>,
+        client: &str,
+    ) -> bool {
+        let bytes = encoded_bytes(&records);
+        match self.mirror.page(tag, from, records, Some(client), bytes) {
+            PageOutcome::Unmatched => false,
+            PageOutcome::Applied { advanced } => {
+                if self.fetch == Fetch::Page || !advanced {
+                    self.fetch = Fetch::None;
+                }
+                true
+            }
+            PageOutcome::Disjoint | PageOutcome::Oversize => {
+                self.fetch = Fetch::None;
+                true
+            }
         }
     }
 
     /// Whether `tag` was this view's request, which is then answered.
     pub(super) fn settle(&mut self, tag: u64) -> bool {
-        let own = self.reading == Some(tag);
+        let own = self.mirror.settle_read_failed(tag);
 
         if own {
-            self.reading = None;
-            self.further = false;
+            self.fetch = Fetch::None;
         }
         own
     }
 
+    /// Whether `tag` was this view's warm request, which is then answered.
+    pub(super) fn warmed(&mut self, tag: u64) -> bool {
+        self.warming.take_if(|asked| *asked == tag).is_some()
+    }
+
     /// Asks the owner for what the mirror lacks, one request at a time,
-    /// under the next of the client's tags.
-    pub(super) fn want(&mut self, tag: &mut u64, intents: &mut Vec<Intent>) {
+    /// under the next of the client's tags. A prompt that may have gone with
+    /// an earlier connection goes again under its key, which the session
+    /// takes once.
+    pub(super) fn want(&mut self, tag: &mut u64, connections: u64, intents: &mut Vec<Intent>) {
         if self.resting {
             return;
         }
+        if let Some(up) = self.mirror.replay_pending(tag, connections) {
+            intents.push(Intent::Send(up));
+        }
 
-        match self.mirror.want(self.further) {
-            Some(Want::Subscribe) if !self.subscribing => {
-                self.subscribing = true;
-                intents.push(Intent::Send(Up::Subscribe {
-                    session: self.session.clone(),
-                }));
-            }
-
-            Some(Want::Read { from, limit }) if self.reading.is_none() => {
-                *tag += 1;
-                self.reading = Some(*tag);
-                intents.push(Intent::Send(Up::Read {
-                    tag: *tag,
-                    session: self.session.clone(),
-                    from,
-                    limit,
-                }));
-            }
-
-            _ => {}
+        match self.mirror.want(tag, self.fetch != Fetch::None) {
+            WantStep::Send(up) => intents.push(Intent::Send(up)),
+            WantStep::Capped => self.fetch = Fetch::None,
+            WantStep::Idle => {}
         }
     }
-}
-
-/// A refusal a person meets in the course of work, in words; any other by
-/// its name and what it says besides, in one line.
-fn worded(error: &str) -> String {
-    let words = match error {
-        "SessionBusy" => "the session is at work",
-        "NothingToContinue" => "nothing to go on with: the last answer was finished",
-        "NothingToRewind" => "that is where the session is",
-
-        _ => {
-            let lines: Vec<&str> = error.lines().map(str::trim).collect();
-
-            return lines.join(" · ");
-        }
-    };
-
-    words.into()
 }
 
 /// What is off, by the tool it is of.
@@ -380,4 +356,102 @@ fn turned(was: &Off, now: &Off) -> Option<String> {
     let (tool, name) = was.difference(&now).next()?;
 
     Some(format!("{tool}: {name} is on again"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::View;
+    use lh_core::record::InputOrigin;
+    use lh_session::{
+        protocol::{Event, Glance, Runtime},
+        record::{Accepted, Record},
+    };
+    use std::sync::Arc;
+
+    const CLIENT: &str = "0123456789abcdef";
+
+    fn head(next: u64) -> Event {
+        Event::Head {
+            next,
+            glance: Box::new(Glance::default()),
+            status: None,
+            runtime: Runtime::default(),
+            catchup: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn ignored_and_gap_records_do_not_mutate_rewinding_withdrawing_or_draft() {
+        let mut view = View::new("s1".into());
+        view.rewinding = Some((1, "keep rewind draft".into()));
+        view.withdrawing.insert(7);
+
+        // Before Head: Event::Record is Ignored and must not touch rewinding/withdrawing/draft.
+        assert_eq!(
+            view.event(
+                Event::Record {
+                    seq: 0,
+                    record: Arc::new(Record::Rewind { to: 0 }),
+                },
+                CLIENT,
+                0,
+            ),
+            None
+        );
+        assert!(view.rewinding.is_some());
+        assert!(view.composer.is_empty());
+
+        // Receive Head at seq=1 with a queued prompt.
+        let mut glance = Glance::default();
+        glance.queue.push(Accepted {
+            id: 7,
+            client: CLIENT.into(),
+            key: 1,
+            text: "queued".into(),
+            own: None,
+            files: Vec::new(),
+            at_ms: 0,
+            origin: InputOrigin::View,
+        });
+        view.event(
+            Event::Head {
+                next: 1,
+                glance: Box::new(glance),
+                status: None,
+                runtime: Runtime::default(),
+                catchup: Vec::new(),
+            },
+            CLIENT,
+            10,
+        );
+
+        // Out-of-order Record::Withdrawn (Gap) must not remove from withdrawing or restore draft.
+        assert_eq!(
+            view.event(
+                Event::Record {
+                    seq: 99,
+                    record: Arc::new(Record::Withdrawn { inputs: vec![7] }),
+                },
+                CLIENT,
+                20,
+            ),
+            None
+        );
+        assert!(view.withdrawing.contains(&7));
+        assert!(view.rewinding.is_some());
+        assert!(view.composer.is_empty());
+
+        // Re-subscribe cleanly and verify in-order Rewind still works.
+        view.event(head(1), CLIENT, 30);
+        view.event(
+            Event::Record {
+                seq: 1,
+                record: Arc::new(Record::Rewind { to: 0 }),
+            },
+            CLIENT,
+            40,
+        );
+        assert!(view.rewinding.is_none());
+        assert_eq!(view.composer.text(), "keep rewind draft");
+    }
 }

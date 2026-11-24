@@ -6,11 +6,14 @@ use lh_daemon::{
 };
 use lh_host::{file::Directory, socket::Watch};
 use lh_session::{
+    client::{Mirror, WantStep},
     machine::Live,
-    protocol::{Down, Event, Mirror, Up, Want},
+    protocol::{Down, Event, Up},
     record::{Outcome, Record},
 };
-use lh_testkit::{HANG, Peer, body, call, chat, config, response, sh, tempdir, write};
+use lh_testkit::{
+    HANG, Peer, body, call, chat, default_shell, profile, response, sh, single, tempdir, write,
+};
 use serde_json::json;
 use std::{
     fs,
@@ -28,6 +31,9 @@ use std::{
 pub(super) struct Owner {
     child: Option<Child>,
     pub(super) state: PathBuf,
+    /// Dropped, it stops in good order rather than being killed: one
+    /// [`Self::start`] made.
+    graceful: bool,
 }
 
 impl Owner {
@@ -37,7 +43,9 @@ impl Owner {
             .args(["daemon", "--state-dir"])
             .arg(root.join("daemon"))
             .args(["--config", "config.json"]);
-        Self::launch(root, command)
+        let (mut owner, connection) = Self::launch(root, command);
+        owner.graceful = true;
+        (owner, connection)
     }
 
     pub(super) fn configured(root: &Path, config: &Path, source: &std::process::Command) -> Self {
@@ -66,6 +74,7 @@ impl Owner {
         let owner = Self {
             child: Some(child),
             state,
+            graceful: false,
         };
         let connection = ready(&owner.state);
         (owner, connection)
@@ -123,6 +132,9 @@ fn identity(path: &Path) -> Option<(u64, u64, i64, i64)> {
 
 impl Drop for Owner {
     fn drop(&mut self) {
+        if self.graceful && self.child.is_some() && !thread::panicking() {
+            self.stop(libc::SIGTERM);
+        }
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
@@ -184,13 +196,14 @@ pub(super) fn create(connection: &mut Connection, auto: bool) -> String {
     let session = loop {
         match next(connection) {
             Down::Created { session, .. } => break session,
-            Down::Event { .. } => {}
+            Down::Event { .. } | Down::Done { .. } => {}
             other => panic!("create failed: {other:?}"),
         }
     };
     connection
         .send(&Up::Subscribe {
             session: session.clone(),
+            after: None,
         })
         .unwrap();
     assert!(matches!(
@@ -208,8 +221,8 @@ pub(super) fn create(connection: &mut Connection, auto: bool) -> String {
 fn save(connection: &mut Connection, session: &str) {
     connection
         .send(&Up::Set {
+            tag: 0,
             session: session.into(),
-            key: 0,
             name: Some("saved".into()),
             effort: None,
             profile: None,
@@ -218,11 +231,7 @@ fn save(connection: &mut Connection, session: &str) {
         })
         .unwrap();
     loop {
-        if let Down::Event {
-            event: Event::Taken { key: 0, .. },
-            ..
-        } = next(connection)
-        {
+        if let Down::Done { tag: 0 } = next(connection) {
             return;
         }
     }
@@ -231,6 +240,7 @@ fn save(connection: &mut Connection, session: &str) {
 pub(super) fn prompt(connection: &mut Connection, session: &str, key: u64) {
     connection
         .send(&Up::Prompt {
+            tag: key,
             session: session.into(),
             key,
             text: "go".into(),
@@ -249,10 +259,10 @@ pub(super) fn done(connection: &Connection, mirror: &mut Mirror) -> Outcome {
                 Record::Done(done) => Some(done.outcome),
                 _ => None,
             },
-            Event::Fault(error) | Event::Refused { error, .. } => panic!("{error}"),
+            Event::Fault(error) => panic!("{error}"),
             _ => None,
         };
-        mirror.apply(event);
+        mirror.apply(event, None, 0, 0);
         if let Some(outcome) = outcome {
             return outcome;
         }
@@ -274,14 +284,17 @@ pub(super) fn brief(
     }
 }
 
+/// An owner of `root` as `settings` has it, and a connection to it.
+pub(super) fn begun(root: &Path, provider: &Peer) -> (Owner, Connection) {
+    settings(root, provider);
+    Owner::start(root)
+}
+
 pub(super) fn settings(root: &Path, provider: &Peer) {
-    write(
-        &root.join("config.json"),
-        config(json!({
-            "endpoint":provider.url,"model":"m","wire":"chat_completions","shell":sh(),
-            "policy":{"shell":["ask .*"]}
-        })),
-    );
+    let mut profile = profile("m", &provider.url);
+    profile["shells"] = default_shell(sh());
+    profile["policy"] = json!({"shell": ["ask .*"]});
+    write(&root.join("config.json"), single(profile));
 }
 
 #[test]
@@ -294,8 +307,7 @@ fn detach_mid_turn_then_head_and_pages_join_the_done_window() {
         waiting.recv_timeout(HANG).unwrap();
         stream.write_all(&response(&chat(None))).unwrap();
     });
-    settings(root.path(), &provider);
-    let (mut owner, mut first) = Owner::start(root.path());
+    let (owner, mut first) = begun(root.path(), &provider);
     let session = create(&mut first, true);
     prompt(&mut first, &session, 1);
     observed.recv_timeout(HANG).unwrap();
@@ -304,9 +316,10 @@ fn detach_mid_turn_then_head_and_pages_join_the_done_window() {
     second
         .send(&Up::Subscribe {
             session: session.clone(),
+            after: None,
         })
         .unwrap();
-    let mut mirror = Mirror::new(PAGE_RECORDS);
+    let mut mirror = Mirror::new("s");
     let Down::Event {
         event: head @ Event::Head { .. },
         ..
@@ -314,25 +327,28 @@ fn detach_mid_turn_then_head_and_pages_join_the_done_window() {
     else {
         panic!("head")
     };
-    mirror.apply(head);
+    mirror.apply(head, None, 0, 0);
     release.send(()).unwrap();
     assert_eq!(done(&second, &mut mirror), Outcome::Completed);
-    while let Some(Want::Read { from, limit }) = mirror.want(true) {
+    let mut tag = 0;
+    while let WantStep::Send(Up::Read { before, limit, .. }) = mirror.want(&mut tag, true) {
         second
             .send(&Up::Read {
                 tag: 2,
                 session: session.clone(),
-                from,
+                before,
                 limit,
             })
             .unwrap();
         loop {
             match next(&second) {
                 Down::Page { from, records, .. } => {
-                    mirror.page(from, records);
+                    mirror.page(tag, from, records, None, 0);
                     break;
                 }
-                Down::Event { event, .. } => mirror.apply(event),
+                Down::Event { event, .. } => {
+                    mirror.apply(event, None, 0, 0);
+                }
                 other => panic!("{other:?}"),
             }
         }
@@ -341,7 +357,6 @@ fn detach_mid_turn_then_head_and_pages_join_the_done_window() {
     assert_eq!(mirror.glance.turns, 1);
     assert!(mirror.history().whole());
     drop(second);
-    owner.stop(libc::SIGTERM);
     assert_eq!(provider.finish().len(), 1);
 }
 
@@ -349,8 +364,7 @@ fn detach_mid_turn_then_head_and_pages_join_the_done_window() {
 fn second_daemon_fails_plainly_and_missing_session_prompt_is_refused() {
     let root = tempdir();
     let provider = Peer::start(vec![]);
-    settings(root.path(), &provider);
-    let (mut owner, mut connection) = Owner::start(root.path());
+    let (mut owner, mut connection) = begun(root.path(), &provider);
     let duplicate = crate::command::output(
         crate::lh(root.path())
             .args(["daemon", "--state-dir"])
@@ -361,15 +375,14 @@ fn second_daemon_fails_plainly_and_missing_session_prompt_is_refused() {
     assert!(String::from_utf8_lossy(&duplicate.stderr).contains("DaemonAlreadyRunning"));
     connection
         .send(&Up::Prompt {
+            tag: 42,
             session: "missing".into(),
             key: 42,
             text: "must not vanish".into(),
             load: Vec::new(),
         })
         .unwrap();
-    assert!(
-        matches!(next(&connection), Down::Event { event: Event::Refused { key: 42, client, .. }, .. } if client == connection.identity())
-    );
+    assert!(matches!(next(&connection), Down::Failed { tag: 42, .. }));
     connection.send(&Up::Watch).unwrap();
     assert!(matches!(next(&connection), Down::Briefs { .. }));
     drop(connection);
@@ -384,8 +397,7 @@ fn attended_answer_runs_the_call_but_unattended_ends_the_turn() {
         response(&chat(None)),
         response(&chat(Some(json!([call(0, "alone", "printf forbidden")])))),
     ]);
-    settings(root.path(), &provider);
-    let (mut owner, unattended) = Owner::start(root.path());
+    let (mut owner, unattended) = begun(root.path(), &provider);
     let mut connection = client::open(&owner.state.join("daemon.sock"), true).unwrap();
     let session = create(&mut connection, false);
     prompt(&mut connection, &session, 1);
@@ -407,13 +419,16 @@ fn attended_answer_runs_the_call_but_unattended_ends_the_turn() {
             break;
         }
     }
-    assert_eq!(done(&connection, &mut Mirror::new(4)), Outcome::Completed);
+    assert_eq!(
+        done(&connection, &mut Mirror::new("s").paged(4)),
+        Outcome::Completed
+    );
     drop(connection);
     let mut connection = unattended;
     let alone = create(&mut connection, false);
     prompt(&mut connection, &alone, 2);
     assert_eq!(
-        done(&connection, &mut Mirror::new(4)),
+        done(&connection, &mut Mirror::new("s").paged(4)),
         Outcome::ApprovalRequired
     );
     drop(connection);
@@ -427,32 +442,33 @@ fn attended_answer_runs_the_call_but_unattended_ends_the_turn() {
 fn a_reopened_session_goes_on_with_its_profile_as_it_is_now() {
     let root = tempdir();
     let provider = Peer::start(vec![response(&chat(None)), response(&chat(None))]);
-    settings(root.path(), &provider);
-    let (mut owner, mut connection) = Owner::start(root.path());
+    let (mut owner, mut connection) = begun(root.path(), &provider);
     let session = create(&mut connection, true);
     prompt(&mut connection, &session, 1);
-    assert_eq!(done(&connection, &mut Mirror::new(4)), Outcome::Completed);
+    assert_eq!(
+        done(&connection, &mut Mirror::new("s").paged(4)),
+        Outcome::Completed
+    );
     drop(connection);
     owner.stop(libc::SIGTERM);
 
     // The person edits the profile while the session rests.
-    write(
-        &root.path().join("config.json"),
-        config(json!({
-            "endpoint":provider.url,"model":"another","wire":"chat_completions","shell":sh(),
-            "policy":{"shell":["ask .*"]}
-        })),
-    );
-    let (mut owner, mut connection) = Owner::start(root.path());
+    let mut profile = profile("another", &provider.url);
+    profile["shells"] = default_shell(sh());
+    profile["policy"] = json!({"shell": ["ask .*"]});
+    write(&root.path().join("config.json"), single(profile));
+    let (_owner, mut connection) = Owner::start(root.path());
     connection
         .send(&Up::Subscribe {
             session: session.clone(),
+            after: None,
         })
         .unwrap();
     prompt(&mut connection, &session, 2);
-    assert_eq!(done(&connection, &mut Mirror::new(4)), Outcome::Completed);
-    drop(connection);
-    owner.stop(libc::SIGTERM);
+    assert_eq!(
+        done(&connection, &mut Mirror::new("s").paged(4)),
+        Outcome::Completed
+    );
 
     let requests = provider.finish();
     assert_eq!(body(&requests[0])["model"], "m");
@@ -463,8 +479,7 @@ fn a_reopened_session_goes_on_with_its_profile_as_it_is_now() {
 fn the_owner_names_the_profiles_of_its_configuration() {
     let root = tempdir();
     let provider = Peer::start(vec![]);
-    settings(root.path(), &provider);
-    let (mut owner, mut connection) = Owner::start(root.path());
+    let (_owner, mut connection) = begun(root.path(), &provider);
 
     connection.send(&Up::Profiles { tag: 7 }).unwrap();
     let Down::Profiles { tag: 7, profiles } = next(&connection) else {
@@ -472,8 +487,6 @@ fn the_owner_names_the_profiles_of_its_configuration() {
     };
     assert_eq!(profiles, ["fixture"]);
 
-    drop(connection);
-    owner.stop(libc::SIGTERM);
     assert_eq!(provider.finish().len(), 0);
 }
 
@@ -488,8 +501,7 @@ fn reopened_root_keeps_the_saved_attended_tree() {
         )])))),
         response(&chat(None)),
     ]);
-    settings(root.path(), &provider);
-    let (mut owner, connection) = Owner::start(root.path());
+    let (mut owner, connection) = begun(root.path(), &provider);
     drop(connection);
     let mut connection = client::open(&owner.state.join("daemon.sock"), true).unwrap();
     let session = create(&mut connection, false);
@@ -500,6 +512,7 @@ fn reopened_root_keeps_the_saved_attended_tree() {
     connection
         .send(&Up::Subscribe {
             session: session.clone(),
+            after: None,
         })
         .unwrap();
     assert!(matches!(
@@ -533,7 +546,10 @@ fn reopened_root_keeps_the_saved_attended_tree() {
             _ => {}
         }
     }
-    assert_eq!(done(&connection, &mut Mirror::new(4)), Outcome::Completed);
+    assert_eq!(
+        done(&connection, &mut Mirror::new("s").paged(4)),
+        Outcome::Completed
+    );
     drop(connection);
     owner.stop(libc::SIGTERM);
     assert_eq!(provider.finish().len(), 2);
@@ -568,8 +584,7 @@ fn launch(root: &Path, build: &str) -> Launch {
 fn an_owner_nobody_uses_makes_way_for_a_client_of_another_lh() {
     let root = tempdir();
     let provider = Peer::start(vec![]);
-    settings(root.path(), &provider);
-    let (mut owner, connection) = Owner::start(root.path());
+    let (mut owner, connection) = begun(root.path(), &provider);
     let state = owner.state.clone();
     let launch = launch(root.path(), "next");
     let pid = || lh_testkit::runtime_pid(&state.join("daemon.sock")).unwrap();
@@ -638,8 +653,7 @@ fn an_owner_left_alone_leaves_after_a_rest_and_not_while_somebody_is_here() {
 fn an_owner_leaves_when_its_socket_is_replaced_and_spares_the_replacement() {
     let root = tempdir();
     let provider = Peer::start(vec![]);
-    settings(root.path(), &provider);
-    let (mut owner, mut connection) = Owner::start(root.path());
+    let (mut owner, mut connection) = begun(root.path(), &provider);
 
     // It answers once: the watch was registered before the loop accepted.
     connection.send(&Up::Watch).unwrap();
@@ -736,18 +750,21 @@ fn a_client_that_never_reads_cannot_delay_another_turn() {
 
     let root = tempdir();
     let provider = Peer::start(vec![response(&chat(None)), response(&chat(None))]);
-    settings(root.path(), &provider);
-    let (mut owner, mut connection) = Owner::start(root.path());
+    let (owner, mut connection) = begun(root.path(), &provider);
     let session = create(&mut connection, true);
     connection
         .send(&Up::Prompt {
+            tag: 1,
             session: session.clone(),
             key: 1,
             text: "x".repeat(PROMPT_LIMIT),
             load: Vec::new(),
         })
         .unwrap();
-    assert_eq!(done(&connection, &mut Mirror::new(4)), Outcome::Completed);
+    assert_eq!(
+        done(&connection, &mut Mirror::new("s").paged(4)),
+        Outcome::Completed
+    );
 
     let directory = Directory::open(&owner.state.join("sessions").join(&session)).unwrap();
     let records = lh_daemon::log::read(&directory).unwrap();
@@ -774,7 +791,7 @@ fn a_client_that_never_reads_cannot_delay_another_turn() {
             .send(&Up::Read {
                 tag: 8,
                 session: session.clone(),
-                from,
+                before: from + 1,
                 limit: PAGE_RECORDS,
             })
             .is_err()
@@ -783,10 +800,11 @@ fn a_client_that_never_reads_cannot_delay_another_turn() {
         }
     }
     prompt(&mut connection, &other, 1);
-    assert_eq!(done(&connection, &mut Mirror::new(4)), Outcome::Completed);
+    assert_eq!(
+        done(&connection, &mut Mirror::new("s").paged(4)),
+        Outcome::Completed
+    );
     drop(blocked);
-    drop(connection);
-    owner.stop(libc::SIGTERM);
     assert_eq!(provider.finish().len(), 2);
 }
 
@@ -805,8 +823,7 @@ fn termination_stops_a_live_turn_and_syncs_its_done_before_exit() {
             "owner must cancel the provider request"
         );
     });
-    settings(root.path(), &provider);
-    let (mut owner, mut connection) = Owner::start(root.path());
+    let (mut owner, mut connection) = begun(root.path(), &provider);
     let session = create(&mut connection, true);
     prompt(&mut connection, &session, 1);
     observed.recv_timeout(HANG).unwrap();
@@ -859,16 +876,13 @@ fn a_closed_probe_cannot_shut_down_existing_connections() {
         );
     }
     assert!(matches!(down.unwrap(), Down::Briefs { .. }));
-    drop(connection);
-    owner.stop(libc::SIGTERM);
 }
 
 #[test]
 fn a_foreign_version_with_a_torn_tail_is_refused_without_changing_bytes() {
     let root = tempdir();
     let provider = Peer::start(vec![]);
-    settings(root.path(), &provider);
-    let (mut owner, mut connection) = Owner::start(root.path());
+    let (mut owner, mut connection) = begun(root.path(), &provider);
     let session = create(&mut connection, true);
     save(&mut connection, &session);
     drop(connection);
@@ -888,16 +902,19 @@ fn a_foreign_version_with_a_torn_tail_is_refused_without_changing_bytes() {
     foreign.extend_from_slice(b"{\"type\":");
     fs::write(&path, &foreign).unwrap();
 
-    let (mut owner, mut connection) = Owner::start(root.path());
-    connection.send(&Up::Subscribe { session }).unwrap();
+    let (_owner, mut connection) = Owner::start(root.path());
+    connection
+        .send(&Up::Subscribe {
+            session,
+            after: None,
+        })
+        .unwrap();
     let refused = next(&connection);
     assert!(
-        matches!(refused, Down::Event { event: Event::Fault(ref error), .. } if error == "InvalidRecord"),
+        matches!(refused, Down::Event { event: Event::Fault(ref error), .. } if error.code == "InvalidRecord"),
         "{refused:?}"
     );
     assert_eq!(fs::read(&path).unwrap(), foreign);
-    drop(connection);
-    owner.stop(libc::SIGTERM);
     assert!(provider.finish().is_empty());
 }
 
@@ -941,7 +958,7 @@ fn a_run_hangup_detaches_but_interrupt_and_terminate_cancel() {
         } else {
             Outcome::Cancelled
         };
-        assert_eq!(done(&connection, &mut Mirror::new(8)), expected);
+        assert_eq!(done(&connection, &mut Mirror::new("s").paged(8)), expected);
         assert_eq!(lh_testkit::exited(&mut child), Some(130));
         child.wait().unwrap();
         let directory = Directory::open(&owner.state.join("sessions").join(session)).unwrap();
@@ -953,9 +970,108 @@ fn a_run_hangup_detaches_but_interrupt_and_terminate_cancel() {
         );
         assert!(owner.alive());
         drop(connection);
-        owner.stop(libc::SIGTERM);
         assert_eq!(provider.finish().len(), 1);
     }
+}
+
+#[test]
+fn startup_caps_oversized_logs_and_serves_cached_roster_immediately() {
+    let root = tempdir();
+    let provider = Peer::serve(1, |_, stream| {
+        stream.write_all(&response(&chat(None))).unwrap();
+    });
+    settings(root.path(), &provider);
+
+    // 1. Create a real session with a saved log, then stop the daemon cleanly.
+    let (mut owner, mut connection) = Owner::start(root.path());
+    let state = owner.state.clone();
+    let session = create(&mut connection, true);
+    connection
+        .send(&Up::Prompt {
+            tag: 1,
+            session: session.clone(),
+            key: 1,
+            text: "first prompt".into(),
+            load: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(
+        done(&connection, &mut Mirror::new("s").paged(8)),
+        Outcome::Completed
+    );
+    drop(connection);
+    owner.stop(libc::SIGTERM);
+    assert_eq!(provider.finish().len(), 1);
+
+    // 2. Seed oversized journal.jsonl (> 16 MiB) and daemon.log (> 4 MiB).
+    let state_dir = Directory::open(&state).unwrap();
+    let journal_path = state.join(lh_daemon::journal::NAME);
+    let padding = format!(
+        r#"{{"at":1,"client":"0123456789abcdef","up":{{"type":"did","what":"{}"}}}}"#,
+        "x".repeat(4000)
+    ) + "\n";
+    let mut big_journal = Vec::with_capacity(lh_daemon::journal::MAX_BYTES as usize + 8192);
+    while (big_journal.len() as u64) <= lh_daemon::journal::MAX_BYTES {
+        big_journal.extend_from_slice(padding.as_bytes());
+    }
+    let kept_prompt = Up::Prompt {
+        tag: 1,
+        session: session.clone(),
+        key: 2,
+        text: "kept across cap".into(),
+        load: Vec::new(),
+    };
+    let tail_line = format!(
+        r#"{{"at":2,"client":"0123456789abcdef","up":{}}}"#,
+        serde_json::to_string(&kept_prompt).unwrap()
+    ) + "\n";
+    big_journal.extend_from_slice(tail_line.as_bytes());
+    lh_host::file::replace_with(&state_dir, lh_daemon::journal::NAME, &[&big_journal]).unwrap();
+
+    let big_log = vec![b'z'; lh_daemon::socket::LOG_MAX_BYTES as usize + 128];
+    lh_host::file::replace_with(&state_dir, lh_daemon::socket::LOG, &[&big_log]).unwrap();
+
+    // 3. Cold restart: oversized logs are bounded under the lock, and Up::Watch
+    //    immediately sees the session (never an empty roster) and populates `.brief`.
+    let (mut owner, mut connection) = Owner::start(root.path());
+    connection.send(&Up::Watch).unwrap();
+    let Down::Briefs { briefs } = next(&connection) else {
+        panic!("expected immediate briefs");
+    };
+    assert!(
+        briefs.iter().any(|brief| brief.id == session),
+        "expected {session} in initial briefs: {briefs:?}"
+    );
+    let brief_cache = state
+        .join("sessions")
+        .join(&session)
+        .join(lh_daemon::actor::BRIEF);
+    assert!(brief_cache.exists());
+
+    // Journal was compacted to <= TAIL and retained the newest prompt.
+    assert!(fs::metadata(&journal_path).unwrap().len() <= lh_daemon::journal::TAIL);
+    connection.send(&Up::Recall { tag: 99 }).unwrap();
+    let Down::Recall { prompts, .. } = next(&connection) else {
+        panic!("expected recall");
+    };
+    assert_eq!(prompts.first().map(String::as_str), Some("kept across cap"));
+
+    // daemon.log was rotated to daemon.log.1 and fresh daemon.log is small.
+    let log_path = state.join(lh_daemon::socket::LOG);
+    let prev_log = state.join(lh_daemon::socket::LOG_PREVIOUS);
+    assert!(fs::metadata(&log_path).unwrap().len() < lh_daemon::socket::LOG_MAX_BYTES);
+    assert_eq!(fs::metadata(&prev_log).unwrap().len(), big_log.len() as u64);
+
+    drop(connection);
+    owner.stop(libc::SIGTERM);
+
+    // 4. Cached restart: Up::Watch immediately sees the session from `.brief`.
+    let (_owner, mut connection) = Owner::start(root.path());
+    connection.send(&Up::Watch).unwrap();
+    let Down::Briefs { briefs } = next(&connection) else {
+        panic!("expected immediate briefs on cached restart");
+    };
+    assert!(briefs.iter().any(|brief| brief.id == session));
 }
 
 #[path = "daemon/commands.rs"]

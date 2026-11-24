@@ -26,8 +26,10 @@ impl App {
             None => "the connection to lh is gone: connecting again".into(),
         });
 
+        self.approvals.clear();
         for view in self.views() {
             view.lose();
+            view.deferred.clear();
         }
         self.creating = None;
         // A `Done` that answers the delete asked for is gone with the
@@ -41,18 +43,12 @@ impl App {
         self.lost = None;
         self.again = None;
         self.tries = 0;
+        self.connections += 1;
         self.watching = true;
 
+        self.tag += 1;
         intents.push(Intent::Send(Up::Watch));
-        intents.push(Intent::Send(Up::Recall));
+        intents.push(Intent::Send(Up::Recall { tag: self.tag }));
         self.want(intents);
-
-        // A prompt may have gone with the connection. The session takes a
-        // key once, so one that arrived is not taken again.
-        for view in self.views() {
-            if let Some(sent) = &view.sent {
-                intents.push(Intent::Send(sent.prompt(&view.session)));
-            }
-        }
     }
 }

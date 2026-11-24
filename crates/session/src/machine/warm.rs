@@ -4,10 +4,12 @@
 //! It is no turn. The conversation is not touched: no prompt enters it and
 //! no reply does, and no `started` or `done` record is written. What the
 //! provider metered is one `attempt` record, cost and usage as everywhere.
-use super::{Effect, Machine, Now, Stage};
+use super::{Effect, Machine, Now, Stage, request::RequestMode};
+use crate::record::Record;
 use lh_core::{
     error::{Error, Result},
     model::Wire,
+    record::Frame,
     status::Ledger,
 };
 
@@ -22,8 +24,8 @@ impl Machine {
     /// an idle session with something to send. Any other session is
     /// refused and left as it was: one at work has a request of its own
     /// out, and one whose conversation has not begun has no prefix to keep.
-    pub(super) fn manual_warm(&mut self, client: String, key: u64, now: Now) -> Result<()> {
-        let error = if !matches!(self.stage, Stage::Idle) {
+    pub(super) fn manual_warm(&mut self, now: Now) -> Result<()> {
+        let error = if !self.is_idle() {
             Some(Error::new("SessionBusy"))
         } else if !self.warmable() {
             Some(Error::new("NothingToWarm"))
@@ -32,14 +34,9 @@ impl Machine {
         };
 
         if let Some(error) = error {
-            self.effects.push(Effect::Refused { client, key, error });
+            self.effects.push(Effect::Refused(error));
             return Ok(());
         }
-
-        let frame = self.state.frame().expect("a warmable session has a frame");
-        let mut warm = frame.clone();
-        warm.max_tokens = Some(least(warm.wire));
-        self.warm = Some(warm);
 
         // The session is at the provider, though no turn opened: the phase
         // says so to every view, and keeps it from being put away while the
@@ -47,31 +44,50 @@ impl Machine {
         let turn = self.state.turns();
         self.ledger = Some(Ledger::new(turn, now.at, now.wall.millis()));
 
-        self.request(1, Default::default(), now)
+        self.request(RequestMode::Warm.into(), now)
     }
 
     /// Ends the warm request: the exchange is in the log, the session is
     /// idle again, and whoever asked hears how it went. A prompt that came
-    /// while the prefix went takes its turn now.
+    /// while the prefix went takes its turn now, unless the user stopped it.
     pub(super) fn warmed(&mut self, error: Option<Error>, now: Now) -> Result<()> {
-        self.warm = None;
+        let cancelled = error
+            .as_ref()
+            .is_some_and(|error| error.name() == Error::CANCELLED);
+
         self.ledger = None;
         self.stage = Stage::Idle;
-        self.effects.push(Effect::Warmed { error });
+        self.stopping = false;
+        self.settle_settings()?;
+        if let Some(error) = error {
+            self.effects.push(Effect::Refused(error));
+        }
 
-        if self.state.queue().is_empty() {
+        let waiting: Vec<u64> = self.state.queue().iter().map(|input| input.id).collect();
+        if waiting.is_empty() {
             return Ok(());
         }
 
-        self.begin(now)
+        if cancelled {
+            self.append(Record::Withdrawn { inputs: waiting })
+        } else {
+            self.begin(now)
+        }
     }
+}
+
+/// The session's frame adjusted to ask for the least answer its wire takes.
+pub(super) fn frame(current: &Frame) -> Frame {
+    let mut warm = current.clone();
+    warm.max_tokens = Some(least(warm.wire));
+    warm
 }
 
 /// The least answer a wire takes: a reply cut off at once is all a warm
 /// reads of it. Responses takes no fewer than sixteen.
 fn least(wire: Wire) -> u32 {
     match wire {
-        Wire::ChatCompletions | Wire::AnthropicMessages => 1,
+        Wire::ChatCompletions | Wire::AnthropicMessages | Wire::GeminiInteractions => 1,
         Wire::OpenaiResponses => 16,
     }
 }

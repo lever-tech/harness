@@ -18,10 +18,10 @@ local target = absolute(os.getenv("CARGO_TARGET_DIR") or "target")
 -- test, never raise the window. Each cargo step first runs the same command
 -- untimed (tests choosing none), so a window times the work, never rustc nor
 -- the scan macOS gives a new executable's first start (~0.5 s).
-local budget = bin("sh")
+local sh = bin("sh")
 local measure = root .. "/scripts/budget"
 local function step(seconds, ...)
-  return budget(measure, tostring(seconds), ...)
+  return sh(measure, tostring(seconds), ...)
 end
 local function warmed(seconds, ...)
   return seq(cargo(...), step(seconds, "cargo", ...))
@@ -71,13 +71,15 @@ task("test", seq(
 ))
 -- The portable crates build for the browser target. With Cargo's edges and
 -- their `clippy.toml` lists of host calls, this is their fence.
-task("wasm-core", warmed(1, "check", "--offline", "--locked", "-p", "lh-core", "-p", "lh-wire", "-p", "lh-yaml", "-p", "lh-config", "-p", "lh-front", "-p", "lh-session", "-p", "lh-view", "-p", "lh-web", "--target", "wasm32-unknown-unknown"))
+local wasm_core = root .. "/scripts/wasm-core"
+task("wasm-core", seq(sh(wasm_core), step(1, "sh", wasm_core)))
 task("check", needs("fmt-check", "clippy", "test", "wasm-core"))
 
 -- Slow checks, outside the fast gate.
--- Browser transport tests, in plain Node: Node is not in the devshell, so this
--- stays out of `check`; run it where `node` is installed.
+-- Browser transport and session-audit tests: neither `node` nor `python3`
+-- is in the devshell, so these stay out of `check`; run them where installed.
 task("test-js", bin("node")("--test", "crates/web/tests/transport.test.mjs"))
+task("test-audit", bin("python3")("-B", "scripts/test-audit-sessions.py"))
 task("test-release", cargo("test", "--offline", "--locked", "--release", "--workspace"))
 -- The seeded tests with 20 times their cases, on new seeds; a failure prints
 -- the `LH_SEED` that replays it.
@@ -87,7 +89,7 @@ task("build", cargo("build", "--offline", "--locked", "--release", "-p", "lh", "
 -- Web distribution: build the module explicitly, then embed it in lh.
 local wasm = target .. "/wasm32-unknown-unknown/release/lh_web.wasm"
 task("build-web", seq(
-  budget(root .. "/scripts/web-wasm", target),
+  sh(root .. "/scripts/web-wasm", target),
   with_env({ LH_WEB_WASM = wasm }, cargo("build", "--offline", "--locked", "--release", "-p", "lh", "--bin", "lh", "--features", "web"))
 ))
 -- Run after build-web, or set LH_BIN to the installed web binary to smoke.
@@ -101,6 +103,8 @@ task("ci", nix("flake", "check", args()))
 -- `mk run` opens the terminal client; `mk run -- auth login` (or `-- --config FILE`) passes
 -- arguments through to lh.
 task("run", cargo("run", "--offline", "--locked", "-p", "lh", "--bin", "lh", "--", args()))
+-- Opt-in live conformance canary against a configured profile (strictly outside `mk check`).
+task("probe", cargo("run", "--offline", "--locked", "-p", "lh", "--example", "probe", "--", args()))
 
 -- The binary tests can check another build of lh: `mk test-bin` checks this worktree's debug build, and
 -- `LH_BIN=PATH mk test-bin` checks a build of your own.

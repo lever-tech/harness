@@ -3,17 +3,17 @@
 use crate::{
     actor::{Mail, Sink, Taken},
     journal::Journal,
-    registry::{PARENT, Post},
+    registry::Post,
 };
 use lh_core::{
     argv::LAUNCHER_LIMIT,
-    error::{Error, Result},
+    error::{Error, Fact, Result},
     record::InputOrigin,
 };
 use lh_session::{
     machine::{Input, settings::SettingsChange},
-    protocol::{Down, Event, Greeting, Launch, Up, VERSION},
-    record::Record,
+    protocol::{Down, Greeting, LOAD_LIMIT, Launch, Up, VERSION, WireError, valid_client},
+    record::{Record, Seq},
 };
 use std::{
     collections::BTreeMap,
@@ -61,6 +61,54 @@ impl Output {
     }
 }
 
+type GreetingReply = Box<dyn FnOnce(bool) -> bool + Send>;
+
+#[derive(Default)]
+enum YieldState {
+    #[default]
+    Open,
+    Pending(Vec<GreetingReply>),
+    Leaving,
+}
+
+/// Resolves an in-flight `Post::Yield` once, closing all waiting connections if
+/// the registry exits before answering.
+struct Yielding {
+    house: Arc<House>,
+    finish: Option<GreetingReply>,
+}
+
+impl Yielding {
+    fn resolve(&mut self, leaves: bool) -> bool {
+        let Some(finish) = self.finish.take() else {
+            return false;
+        };
+        let waiters = {
+            let mut state = lh_core::lock(&self.house.yield_state);
+            let next = if leaves {
+                YieldState::Leaving
+            } else {
+                YieldState::Open
+            };
+            match std::mem::replace(&mut *state, next) {
+                YieldState::Pending(waiters) => waiters,
+                _ => Vec::new(),
+            }
+        };
+        let greeted = finish(leaves);
+        for waiter in waiters {
+            waiter(leaves);
+        }
+        greeted
+    }
+}
+
+impl Drop for Yielding {
+    fn drop(&mut self) {
+        self.resolve(true);
+    }
+}
+
 /// What the connections to one owner have in common.
 #[derive(Default)]
 pub struct House {
@@ -69,6 +117,9 @@ pub struct House {
     build: String,
     /// The clients it has greeted and serves.
     clients: AtomicUsize,
+    /// Serializes greeting decisions and queues arrivals while a `Yield` is in
+    /// flight.
+    yield_state: Mutex<YieldState>,
     /// What they asked to be done.
     journal: Journal,
 }
@@ -78,6 +129,7 @@ impl House {
         Arc::new(Self {
             build,
             clients: AtomicUsize::new(0),
+            yield_state: Mutex::new(YieldState::Open),
             journal,
         })
     }
@@ -88,6 +140,8 @@ pub struct Connection {
     house: Arc<House>,
     output: Arc<Output>,
     attended: bool,
+    greeted: bool,
+    counted: bool,
     watching: Arc<AtomicBool>,
     subscriptions: BTreeMap<String, Arc<AtomicBool>>,
 }
@@ -105,6 +159,8 @@ impl Connection {
             }),
             house,
             attended: false,
+            greeted: false,
+            counted: false,
             watching: Arc::new(AtomicBool::new(false)),
             subscriptions: BTreeMap::new(),
         }
@@ -126,7 +182,7 @@ impl Connection {
         }
 
         match Greeting::read(line) {
-            Some(other) if self.output.client.get().is_none() && other.version != VERSION => {
+            Some(other) if !self.greeted && other.version != VERSION => {
                 self.greet(&other.build, false);
             }
             _ => self.fault(Error::new("InvalidMessage")),
@@ -149,6 +205,7 @@ impl Connection {
     /// running the owner leaves, which closes every connection unanswered,
     /// and the client starts its own.
     fn greet(&mut self, build: &str, serve: bool) {
+        self.greeted = true;
         let output = self.output.clone();
         let stay = move |leaves: bool| {
             if leaves {
@@ -164,16 +221,44 @@ impl Connection {
         };
 
         let wanted = build.is_empty() || build == self.house.build;
-        let alone = self.house.clients.load(Ordering::Acquire) == 0;
+        let mut state = lh_core::lock(&self.house.yield_state);
 
-        if serve {
-            self.house.clients.fetch_add(1, Ordering::AcqRel);
-        }
+        match &mut *state {
+            YieldState::Leaving => {
+                drop(state);
+                stay(true);
+            }
+            YieldState::Pending(waiters) => {
+                if serve {
+                    self.house.clients.fetch_add(1, Ordering::AcqRel);
+                    self.counted = true;
+                }
+                waiters.push(Box::new(stay));
+            }
+            YieldState::Open => {
+                let alone = self.house.clients.load(Ordering::Acquire) == 0;
 
-        if wanted || self.house.build.is_empty() || !alone {
-            stay(false);
-        } else {
-            self.post(Post::Yield(Sink::new(stay)));
+                if serve {
+                    self.house.clients.fetch_add(1, Ordering::AcqRel);
+                    self.counted = true;
+                }
+
+                if wanted || self.house.build.is_empty() || !alone {
+                    drop(state);
+                    stay(false);
+                } else {
+                    *state = YieldState::Pending(Vec::new());
+                    drop(state);
+
+                    let mut yielding = Yielding {
+                        house: self.house.clone(),
+                        finish: Some(Box::new(stay)),
+                    };
+                    self.post(Post::Yield(Sink::new(move |leaves| {
+                        yielding.resolve(leaves)
+                    })));
+                }
+            }
         }
     }
 
@@ -182,6 +267,12 @@ impl Connection {
             return;
         }
         let Some(client) = self.output.client.get().cloned() else {
+            if self.greeted {
+                return self.fault(Error::new(match up {
+                    Up::Hello { .. } => "UnexpectedHello",
+                    _ => "MissingHello",
+                }));
+            }
             return self.hello(up);
         };
         let attended = self.attended;
@@ -189,7 +280,7 @@ impl Connection {
         match up {
             Up::Hello { .. } => self.fault(Error::new("UnexpectedHello")),
             Up::Watch => self.watch(),
-            Up::Subscribe { session } => self.subscribe(session),
+            Up::Subscribe { session, after } => self.subscribe(session, after),
             Up::Leave { session } => {
                 if let Some(active) = self.subscriptions.remove(&session) {
                     active.store(false, Ordering::Release);
@@ -199,10 +290,10 @@ impl Connection {
 
             // The journal has it already, and nothing else is to be done.
             Up::Did { .. } => {}
-            Up::Recall => {
+            Up::Recall { tag } => {
                 let prompts = self.house.journal.prompts();
 
-                self.output.send(Down::Recall { prompts });
+                self.output.send(Down::Recall { tag, prompts });
             }
 
             Up::Archive { tag, session } => self.archive(tag, session, false),
@@ -239,18 +330,31 @@ impl Connection {
             Up::Read {
                 tag,
                 session,
-                from,
+                before,
                 limit,
-            } => self.page(tag, session, from, limit),
+            } => self.page(tag, session, before, limit),
 
             Up::Prompt {
+                tag,
                 session,
                 key,
                 text,
                 load,
             } => {
+                if load.len() > LOAD_LIMIT {
+                    let error = Error::new("InvalidPrompt").with(Fact::Reason(format!(
+                        "at most {LOAD_LIMIT} files can be loaded with a prompt"
+                    )));
+                    self.output.send(Down::Failed {
+                        tag,
+                        error: WireError::from(&error),
+                    });
+                    return;
+                }
+
                 let input = Input::Prompt {
                     own: None,
+                    files: Vec::new(),
                     attended,
                     grant: None,
                     client,
@@ -259,16 +363,18 @@ impl Connection {
                     origin: InputOrigin::View,
                 };
 
-                self.submit(session, input, load);
+                self.submit(tag, session, input, load);
             }
             Up::Compact {
+                tag,
                 session,
-                key,
                 focus,
-            } => self.input(session, Input::Compact { client, key, focus }),
-            Up::Warm { tag, session } => self.warm(tag, client, session),
-            Up::Withdraw { session, inputs } => self.input(session, Input::Withdraw { inputs }),
-            Up::Stop { session } => self.input(session, Input::Stop),
+            } => self.submit(tag, session, Input::Compact { focus }, Vec::new()),
+            Up::Warm { tag, session } => self.warm(tag, session),
+            Up::Withdraw { session, inputs } => {
+                self.mail(session, Mail::Input(Input::Withdraw { inputs }));
+            }
+            Up::Stop { session } => self.mail(session, Mail::Input(Input::Stop)),
             Up::Answer {
                 session,
                 call,
@@ -281,23 +387,17 @@ impl Connection {
                     note,
                 };
 
-                self.input(session, input);
+                self.mail(session, Mail::Input(input));
             }
-            Up::Rewind { session, key, to } => {
-                self.input(session, Input::Rewind { client, key, to });
+            Up::Rewind { tag, session, to } => {
+                self.submit(tag, session, Input::Rewind { to }, Vec::new());
             }
-            Up::Continue { session, key } => {
-                let input = Input::Continue {
-                    attended,
-                    client,
-                    key,
-                };
-
-                self.input(session, input);
+            Up::Continue { tag, session } => {
+                self.submit(tag, session, Input::Continue { attended }, Vec::new());
             }
             Up::Set {
+                tag,
                 session,
-                key,
                 name,
                 effort,
                 profile,
@@ -312,7 +412,7 @@ impl Connection {
                     ..SettingsChange::default()
                 };
 
-                self.set(session, (client, key), change, shell);
+                self.set(tag, session, change, shell);
             }
         }
     }
@@ -330,9 +430,7 @@ impl Connection {
             return self.fault(Error::new("MissingHello"));
         };
 
-        let hex = |byte: u8| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte);
-        let valid = client.len() == 16 && client.bytes().all(hex) && client != PARENT;
-        let serve = version == VERSION && valid;
+        let serve = version == VERSION && valid_client(&client);
 
         if serve {
             let _ = self.output.client.set(client);
@@ -357,7 +455,7 @@ impl Connection {
 
     /// Follows `session`, in place of any earlier following of it. One
     /// that follows more than the bound is closed.
-    fn subscribe(&mut self, session: String) {
+    fn subscribe(&mut self, session: String, after: Option<Seq>) {
         if let Some(previous) = self.subscriptions.remove(&session) {
             previous.store(false, Ordering::Release);
         }
@@ -370,7 +468,7 @@ impl Connection {
 
         let output = self.output.clone();
         let id = session.clone();
-        let sink = Sink::new(move |event| {
+        let view = Sink::new(move |event| {
             if !active.load(Ordering::Acquire) || !output.alive.load(Ordering::Acquire) {
                 return false;
             }
@@ -379,38 +477,39 @@ impl Connection {
             output.send(Down::Event { session, event })
         });
 
-        self.mail(session, Mail::Subscribe(sink));
+        self.mail(session, Mail::Subscribe { after, view });
     }
 
-    /// Asks for at most `limit` records of `session`, the first numbered
-    /// `from`.
-    fn page(&self, tag: u64, session: String, from: u64, limit: usize) {
+    /// Asks for at most `limit` records of `session` ending at `before`,
+    /// bounded by `PAGE_BYTES`.
+    fn page(&self, tag: u64, session: String, before: Seq, limit: usize) {
         if limit > PAGE_RECORDS {
-            let error = "PageLimit".into();
+            let error = WireError::code("PageLimit");
             self.output.send(Down::Failed { tag, error });
             return;
         }
 
         let id = session.clone();
-        let reply = self.answer(tag, move |records: Vec<Record>| Down::Page {
+        let reply = self.answer(tag, move |(from, records): (Seq, Vec<Record>)| Down::Page {
             tag,
             session: id.clone(),
             from,
             records: records.into_iter().map(Arc::new).collect(),
         });
 
-        self.mail(session, Mail::Read { from, limit, reply });
+        self.mail(
+            session,
+            Mail::Read {
+                before,
+                limit,
+                reply,
+            },
+        );
     }
 
     /// Changes how `session` goes on. Words no launcher could be run with
     /// are refused here: no session need be opened to say so.
-    fn set(
-        &self,
-        session: String,
-        (client, key): (String, u64),
-        mut change: SettingsChange,
-        shell: Option<Launch>,
-    ) {
+    fn set(&self, tag: u64, session: String, mut change: SettingsChange, shell: Option<Launch>) {
         let runs = |shell: &Launch| {
             let bytes: usize = shell.words.iter().map(String::len).sum();
 
@@ -418,24 +517,16 @@ impl Connection {
         };
 
         if shell.as_ref().is_some_and(|shell| !runs(shell)) {
-            let event = Event::Refused {
-                client,
-                key,
-                error: Error::new("InvalidArgv").report(false),
-            };
-            self.output.send(Down::Event { session, event });
+            let error = WireError::from(&Error::new("InvalidArgv"));
+            self.output.send(Down::Failed { tag, error });
             return;
         }
         change.shell = shell.map(|shell| (shell.name, shell.words));
 
-        let change = Box::new(change);
         let input = Input::Settings {
-            client,
-            key,
-            change,
+            change: Box::new(change),
         };
-
-        self.input(session, input);
+        self.submit(tag, session, input, Vec::new());
     }
 
     /// Where the answer to the request `tag` goes: what `said` makes of
@@ -452,42 +543,20 @@ impl Connection {
                 Ok(value) => said(value),
                 Err(error) => Down::Failed {
                     tag,
-                    error: error.report(false),
+                    error: WireError::from(&error),
                 },
             })
         })
     }
 
-    /// An input with no files. Only a keyed one has a sender to tell of
-    /// a refusal.
-    fn input(&self, id: String, input: Input) {
-        self.submit(id, input, Vec::new());
-    }
-
-    /// A keyed input, and the files a prompt is sent with. A refusal
-    /// comes back to this client alone, whether it follows the session or
-    /// not. So does the word that a change of settings was taken: no
-    /// record need say so.
-    fn submit(&self, id: String, input: Input, load: Vec<String>) {
-        let Some((client, key)) = input.sender() else {
-            return self.mail(id, Mail::Input(input));
-        };
-        let client = client.to_owned();
-        let change = matches!(input, Input::Settings { .. });
-
+    /// A tagged input, and the files a prompt is sent with. Answers `Done`
+    /// or `Failed` by `tag` to this client alone.
+    fn submit(&self, tag: u64, id: String, input: Input, load: Vec<String>) {
         let output = self.output.clone();
-        let session = id.clone();
         let taken = Sink::new(move |taken: Taken| {
-            let client = client.clone();
-            let event = match taken {
-                Ok(()) if change => Event::Taken { client, key },
-                Ok(()) => return true,
-                Err(error) => Event::Refused { client, key, error },
-            };
-
-            output.send(Down::Event {
-                session: session.clone(),
-                event,
+            output.send(match taken {
+                Ok(()) => Down::Done { tag },
+                Err(error) => Down::Failed { tag, error },
             })
         });
 
@@ -499,19 +568,22 @@ impl Connection {
     /// exchange is in its log. Nothing of the conversation changes: a
     /// session at work, and one whose conversation has not begun, are
     /// answered `Failed` with why.
-    fn warm(&self, tag: u64, client: String, id: String) {
-        // A warm is a request of this connection and no prompt: its tag
-        // names it to the session too.
-        let input = Input::Warm { client, key: tag };
+    fn warm(&self, tag: u64, id: String) {
         let output = self.output.clone();
-        let done = Sink::new(move |result: std::result::Result<(), String>| {
+        let done = Sink::new(move |result: Taken| {
             output.send(match result {
                 Ok(()) => Down::Done { tag },
                 Err(error) => Down::Failed { tag, error },
             })
         });
 
-        self.mail(id, Mail::Warm { input, done });
+        self.mail(
+            id,
+            Mail::Warm {
+                input: Input::Warm,
+                done,
+            },
+        );
     }
 
     /// Asks for the session `id` to be put away, or brought `back`.
@@ -543,7 +615,7 @@ impl Drop for Connection {
     fn drop(&mut self) {
         self.output.close();
 
-        if self.output.client.get().is_some() {
+        if self.counted {
             self.house.clients.fetch_sub(1, Ordering::AcqRel);
         }
     }

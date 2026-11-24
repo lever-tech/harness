@@ -109,11 +109,18 @@ impl RegistryHost for Host {
         } else {
             None
         };
-        let saved = existing
-            .as_ref()
-            .map(|(_, records)| State::replay(records))
+        let existing = existing
+            .map(|(log, records)| -> Result<_> {
+                let state = State::replay(&records)?;
+                let born = records
+                    .into_iter()
+                    .next()
+                    .ok_or(Error::new("InvalidSession"))?;
+                Ok((log, born, state))
+            })
             .transpose()?;
-        let saved_settings = saved.as_ref().and_then(State::settings);
+        let saved = existing.as_ref().map(|(_, _, state)| state);
+        let saved_settings = saved.and_then(State::settings);
         let options = self
             .root
             .as_ref()
@@ -130,10 +137,15 @@ impl RegistryHost for Host {
             if settings.profile != config.name {
                 return Err(Error::new("SettingsChanged"));
             }
-            config.effort = settings.effort;
             if options
                 .and_then(|options| options.name.as_deref())
                 .is_some_and(|name| settings.name.as_deref() != Some(name))
+            {
+                return Err(Error::new("SettingsChanged"));
+            }
+            if options
+                .and_then(|options| options.effort)
+                .is_some_and(|effort| settings.effort != Some(effort))
             {
                 return Err(Error::new("SettingsChanged"));
             }
@@ -149,14 +161,14 @@ impl RegistryHost for Host {
         }
         // A session keeps the shells it has: one it had keeps what it had,
         // and a shell the profile has got since runs where its record says.
-        let directory = match &saved {
+        let directory = match saved {
             Some(state) => state.directory().map(PathBuf::from),
             None => Some(place(
                 start.birth.and_then(|birth| birth.directory.as_deref()),
             )?),
         };
         let directory = directory.ok_or(Error::new("InvalidSession"))?;
-        let kept = saved.as_ref().map(State::shells).unwrap_or_default();
+        let kept = saved.map(State::shells).unwrap_or_default();
         // Where each shell runs, as whoever started the session asked; a
         // child has none of its own.
         let overrides = start
@@ -174,7 +186,7 @@ impl RegistryHost for Host {
             machine.grant.tree.attended = options.is_some_and(|options| options.attended);
         }
         let own = machine.grant.own().clone();
-        machine.grant = match saved.as_ref().and_then(State::grant) {
+        machine.grant = match saved.and_then(State::grant) {
             Some(saved) => {
                 // Keep the saved tree for roots too. Refresh only this profile layer;
                 // a child receives its current ancestors with its next parent prompt.
@@ -200,28 +212,44 @@ impl RegistryHost for Host {
                 .or_else(|| options.and_then(|options| options.name.clone()));
         }
         let born = match &existing {
-            Some((_, records)) => records.first().ok_or(Error::new("InvalidSession"))?,
+            Some((_, born, _)) => born,
             None => &*session,
         };
         let workers = workers::Host::new(config, start.dir.path(), born, self.clock.clone())
-            .with_registry(start.id.into(), start.registry);
+            .with_registry(start.id.into(), start.registry)
+            .with_model(options.and_then(|options| options.model.clone()));
         let now = Now {
             at: self.clock.moment(),
             wall: self.clock.wall(),
         };
         let (mut actor, mailbox) = match existing {
             // A session read back goes on with what its profile asks for now.
-            Some((log, records)) => {
-                let frame = opening.into_iter().find_map(|record| match record {
-                    Record::Frame(frame) => Some(frame),
-                    _ => None,
+            Some((log, _, replayed)) => {
+                let mut frame = None;
+                let mut agent_descriptions = std::collections::BTreeMap::new();
+                let mut default_effort = None;
+                for record in opening {
+                    match record {
+                        Record::Frame(found) => frame = Some(found),
+                        Record::Settings(settings) => {
+                            agent_descriptions = settings.agent_descriptions;
+                            default_effort = settings.effort;
+                        }
+                        _ => {}
+                    }
+                }
+                let profile = frame.map(|frame| crate::actor::ResumedProfile {
+                    frame,
+                    shells,
+                    agent_descriptions,
+                    default_effort,
                 });
-                let profile = frame.map(|frame| (frame, shells));
 
-                Actor::resume(log, records, machine, profile, workers, now)?
+                Actor::resume(log, replayed, machine, profile, workers, now)?
             }
             None => Actor::draft(start.dir, &opening, machine, workers)?,
         };
+        actor.session(start.id);
         actor.watch(start.watcher, now);
         let handle = actor.handle();
         let clock = self.clock.clone();

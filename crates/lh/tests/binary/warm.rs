@@ -2,7 +2,7 @@
 //! would send, for the least answer the wire takes, and nothing of the
 //! conversation written down.
 use crate::daemon::{self, Owner};
-use lh_testkit::{HANG, Peer, body, config, records, sh, tempdir, write};
+use lh_testkit::{HANG, Peer, body, default_shell, profile, records, sh, single, tempdir, write};
 use serde_json::{Value, json};
 use std::{
     io::Write,
@@ -18,15 +18,11 @@ fn reply(text: &str) -> Vec<u8> {
 }
 
 fn settings(root: &Path, provider: &Peer) {
-    write(
-        &root.join("config.json"),
-        config(json!({
-            "endpoint": provider.url, "model": "m", "wire": "chat_completions",
-            "shell": sh(),
-            "policy": {"shell": ["ask .*"]},
-            "cost": {"input_usd_per_million": 1.0, "output_usd_per_million": 2.0}
-        })),
-    );
+    let mut p = profile("m", &provider.url);
+    p["model"]["cost"] = json!({"input_usd_per_million": 1.0, "output_usd_per_million": 2.0});
+    p["shells"] = default_shell(sh());
+    p["policy"] = json!({"shell": ["ask .*"]});
+    write(&root.join("config.json"), single(p));
 }
 
 /// `lh run` of one prompt in the session the owner holds under `id`.
@@ -66,7 +62,7 @@ fn a_warm_sends_the_prefix_the_next_turn_would_and_writes_only_its_exchange() {
     let provider = Peer::start(vec![reply("finished"), reply("warmed")]);
     let root = tempdir();
     settings(root.path(), &provider);
-    let (mut owner, mut connection) = Owner::start(root.path());
+    let (owner, mut connection) = Owner::start(root.path());
     let session = daemon::create(&mut connection, true);
 
     lh_testkit::succeeded(&run(root.path(), &session));
@@ -115,9 +111,6 @@ fn a_warm_sends_the_prefix_the_next_turn_would_and_writes_only_its_exchange() {
     assert_eq!(count("started"), 1);
     assert_eq!(count("done"), 1);
     assert_eq!(count("input"), 1);
-
-    drop(connection);
-    owner.stop(libc::SIGTERM);
 }
 
 #[test]
@@ -131,7 +124,7 @@ fn a_warm_at_work_is_refused_and_sends_nothing() {
     });
     let root = tempdir();
     settings(root.path(), &provider);
-    let (mut owner, mut connection) = Owner::start(root.path());
+    let (owner, mut connection) = Owner::start(root.path());
     let session = daemon::create(&mut connection, true);
 
     let args = [
@@ -177,7 +170,4 @@ fn a_warm_at_work_is_refused_and_sends_nothing() {
     let written = records(&log);
     assert_eq!(written.iter().filter(|r| r["type"] == "attempt").count(), 1);
     assert_eq!(provider.finish().len(), 1);
-
-    drop(connection);
-    owner.stop(libc::SIGTERM);
 }

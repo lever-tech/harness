@@ -31,7 +31,8 @@ const PAD_X: usize = 2;
 impl App {
     pub(super) fn start(&self, width: usize) -> Option<Fact> {
         let mirror = &self.view.mirror;
-        let known = mirror.want(false).is_none() && !mirror.glance.model.is_empty();
+        let whole = mirror.head().is_some() && mirror.history().first() == 0;
+        let known = whole && !mirror.glance.model.is_empty();
         let begun = !mirror.history().nodes().is_empty() || !mirror.glance.queue.is_empty();
 
         if !known || begun {

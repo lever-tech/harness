@@ -7,12 +7,12 @@
 //! removes it. Nothing of a session is changed on the way out, and lh keeps
 //! no other record of it: a person may move the directories themselves, and
 //! an lh that starts later finds what they left.
-use super::{Host, Registry, beside, scan, unknown};
+use super::{Host, Registry, beside, fs::FsJob, scan, unknown};
 use crate::actor::{Mail, Sink};
 use lh_core::error::{Error, Fact, Result};
 use lh_host::{file, session::id};
 use lh_session::protocol::Down;
-use std::{ffi::OsStr, path::PathBuf, thread};
+use std::{ffi::OsStr, path::PathBuf, sync::mpsc::Sender};
 
 /// The directory beside the sessions that holds those put away.
 const ARCHIVE: &str = "archive";
@@ -71,7 +71,7 @@ impl<H: Host> Registry<H> {
     /// anything runs stays: it is stopped first.
     pub(super) fn archive(&mut self, id: &str) -> Result<()> {
         root(id)?;
-        let path = id::find(&self.root, id).ok_or_else(|| unknown(id))?;
+        let path = self.locate(id).ok_or_else(|| unknown(id))?;
         let name = path
             .file_name()
             .and_then(OsStr::to_str)
@@ -93,31 +93,32 @@ impl<H: Host> Registry<H> {
 
     /// Deletes the session `id`, with all beneath it. One in which anything
     /// runs stays: it is stopped first. The directory leaves the list by a
-    /// rename; a thread removes it and answers `reply`.
+    /// rename; a filesystem job removes it and answers `reply`.
     pub(super) fn delete(&mut self, id: &str, mut reply: Sink<Result<()>>) {
-        let taken = self.take_out(id);
+        let taken = self
+            .fs
+            .reserve()
+            .and_then(|slot| Ok((slot, self.take_out(id)?)));
 
-        let (trash, _) = match taken {
-            Ok(taken) => taken,
+        match taken {
+            Ok((slot, trash)) => {
+                let _ = slot.send(Box::new(move |_| {
+                    let why = "the rest is removed at the next start";
+                    let done = beside::remove(&trash)
+                        .map_err(|error| error.with(Fact::Reason(why.into())));
+                    let _ = reply.send(done);
+                }));
+            }
             Err(error) => {
                 let _ = reply.send(Err(error));
-                return;
             }
-        };
-
-        thread::spawn(move || {
-            let done = beside::remove(&trash).map_err(|error| {
-                error.with(Fact::Reason("the rest is removed at the next start".into()))
-            });
-
-            let _ = reply.send(done);
-        });
+        }
     }
 
     /// Moves the session `id` out of the list, then tells every list.
-    fn take_out(&mut self, id: &str) -> Result<(PathBuf, Vec<String>)> {
+    fn take_out(&mut self, id: &str) -> Result<PathBuf> {
         root(id)?;
-        let path = match id::find(&self.root, id) {
+        let path = match self.locate(id) {
             Some(path) => path,
             None if id::find(&self.shelf(), id).is_some() => {
                 let why = "restore it first";
@@ -140,10 +141,8 @@ impl<H: Host> Registry<H> {
         file::move_dir(&path, &trash)?;
 
         self.forget(name, &tree);
-        self.tell(&Down::Deleted {
-            sessions: tree.clone(),
-        });
-        Ok((trash, tree))
+        self.tell(&Down::Deleted { sessions: tree });
+        Ok(trash)
     }
 
     /// What keeps `tree` where it is: its first session in which something
@@ -163,23 +162,40 @@ impl<H: Host> Registry<H> {
         self.away.contains(root)
     }
 
-    /// Brings back the session `id` that was put away. The lists hear of
-    /// it as of any session found: by its brief.
-    pub(super) fn restore(&mut self, id: &str) -> Result<()> {
-        root(id)?;
-        if !id::valid_id(id) {
-            return Err(unknown(id));
-        }
-        let path = id::find(&self.shelf(), id).ok_or_else(|| unknown(id))?;
-        let name = path
-            .file_name()
-            .and_then(OsStr::to_str)
-            .ok_or_else(|| unknown(id))?;
+    /// Brings back the session `id` that was put away. The rename runs here;
+    /// scanning the restored session is a filesystem job so it never blocks
+    /// the registry thread.
+    pub(super) fn restore(&mut self, id: &str, mut reply: Sink<Result<()>>) {
+        let moved = (|| -> Result<(Sender<FsJob>, String)> {
+            root(id)?;
+            if !id::valid_id(id) {
+                return Err(unknown(id));
+            }
+            let path = id::find(&self.shelf(), id).ok_or_else(|| unknown(id))?;
+            let name = path
+                .file_name()
+                .and_then(OsStr::to_str)
+                .ok_or_else(|| unknown(id))?
+                .to_owned();
 
-        file::move_dir(&path, &self.root.join(name))?;
-        self.away.remove(name);
+            let slot = self.fs.reserve()?;
+            file::move_dir(&path, &self.root.join(&name))?;
+            self.away.remove(&name);
+            Ok((slot, name))
+        })();
 
-        // It is home, and as unreadable there as it was when put away.
-        scan::session(&self.root, name, &self.inbox).readable()
+        let (slot, name) = match moved {
+            Ok(moved) => moved,
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
+
+        let (root, inbox) = (self.root.clone(), self.inbox.clone());
+        let _ = slot.send(Box::new(move |cancel| {
+            let done = scan::session_until(&root, &name, &inbox, cancel).readable();
+            let _ = reply.send(done);
+        }));
     }
 }

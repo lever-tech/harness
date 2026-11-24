@@ -14,13 +14,126 @@ pub mod app;
 pub mod command;
 pub mod composer;
 pub mod composer_paint;
-pub mod dwell;
 pub mod keys;
 pub mod menu;
 pub mod outline;
 pub mod page;
 pub mod paint;
 pub mod roster;
+
+use lh_core::{conversation::Message, usage::dollars};
+use lh_front::line::{token_window, tokens};
+use lh_session::{
+    client::Mirror,
+    history::{Kind, Node},
+    protocol::WireError,
+    record::Seq,
+};
+use std::collections::BTreeSet;
+
+/// A refusal a person meets in the course of work, in words; any other by
+/// its bounded single-line summary.
+pub fn error_words(error: &WireError) -> String {
+    match error.code.as_str() {
+        "SessionBusy" => "the session is at work".into(),
+        "NothingToContinue" => "nothing to go on with: the last answer was finished".into(),
+        "NothingToRewind" => "that is where the session is".into(),
+        "NothingToWarm" => "nothing to warm: the conversation has not begun".into(),
+        _ => error.summary.clone(),
+    }
+}
+
+/// The point before each prompt the model got, with what the person wrote
+/// of it, newest first.
+pub fn prompts(nodes: &[Node]) -> Vec<(Seq, &str)> {
+    fn walk<'a>(nodes: &'a [Node], points: &mut Vec<(Seq, &'a str)>) {
+        for node in nodes {
+            if let Kind::User(said) = &node.kind
+                && let Some(text) = said.content.as_deref()
+                && let Some(to) = node.id.seq.checked_sub(1)
+            {
+                points.push((to, Message::written(text, said.own)));
+            }
+            walk(&node.children, points);
+        }
+    }
+
+    let mut points = Vec::new();
+    walk(nodes, &mut points);
+    points.reverse();
+    points
+}
+
+/// What of the queued prompts `inputs` withdrew is `client`'s to send again
+/// (its own, or any it `asked` to withdraw), joined; and whether that was
+/// asked for rather than a turn that did not end well. A failed or stopped
+/// turn appends `Done`, clearing `status`, before it withdraws.
+pub fn withdrawn_own(
+    mirror: &Mirror,
+    inputs: &[u64],
+    client: &str,
+    asked: &BTreeSet<u64>,
+) -> Option<(String, bool)> {
+    let own = mirror.glance.queue.iter().filter(|input| {
+        (input.client == client || asked.contains(&input.id)) && inputs.contains(&input.id)
+    });
+    let texts: Vec<&str> = own
+        .map(|input| Message::written(&input.text, input.own))
+        .collect();
+    let manual = inputs.iter().any(|id| asked.contains(id)) || mirror.status.is_some();
+
+    (!texts.is_empty()).then(|| (texts.join("\n\n"), manual))
+}
+
+/// For how long the provider still has the context: nothing once it has let
+/// go. `None` where nothing says: the model's record states no lifetime, no
+/// request was counted, or a turn is at work, whose requests keep the context
+/// there.
+pub fn cache_held_ms(mirror: &Mirror, wall_ms: u64) -> Option<u64> {
+    let glance = &mirror.glance;
+
+    let counted = glance.measured.is_some() && glance.measured_ms > 0;
+    if !counted || mirror.status.is_some() {
+        return None;
+    }
+
+    let lifetime = glance.cache_ttl?.millis();
+    let age = wall_ms.saturating_sub(glance.measured_ms);
+
+    Some(lifetime.saturating_sub(age))
+}
+
+/// For how long the provider still has the context, to the minute, or that it
+/// has let go and what the next request costs for it.
+pub fn cache_warmth(mirror: &Mirror, wall_ms: u64) -> Option<String> {
+    let held = cache_held_ms(mirror, wall_ms)?;
+
+    if held > 0 {
+        return Some(format!("warm {}m", held.div_ceil(60_000)));
+    }
+
+    Some(match mirror.glance.cold_usd {
+        Some(cost) => format!("cold {}", dollars(cost)),
+        None => "cold".into(),
+    })
+}
+
+/// How full the context is. A ratio needs both numbers from the owner's
+/// runtime gauge; before an owner reports it, the last provider count can
+/// still stand on its own.
+pub fn context(mirror: &Mirror) -> Option<String> {
+    let runtime = &mirror.runtime;
+    if let Some(used) = runtime.context_used
+        && let Some(threshold) = runtime.context_tokens
+    {
+        return Some(format!("{}/{}", tokens(used), token_window(threshold)));
+    }
+
+    let usage = mirror.glance.measured?;
+    let counted = usage.prompt_tokens.saturating_add(usage.completion_tokens);
+
+    Some(tokens(counted))
+}
 
 // A paint-only clock; it never changes the owner's phase or history.
 mod spinner {
@@ -33,5 +146,77 @@ mod spinner {
 
     pub(crate) fn due(now_ms: u64) -> Option<u64> {
         now_ms.checked_add(FRAME_MS - now_ms % FRAME_MS)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{cache_held_ms, cache_warmth, error_words, withdrawn_own};
+    use lh_core::record::InputOrigin;
+    use lh_core::{model::CacheTtl, usage::Usage};
+    use lh_session::client::Mirror;
+    use lh_session::{protocol::WireError, record::Accepted};
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn error_words_translates_known_codes_and_falls_back_to_summary() {
+        assert_eq!(
+            error_words(&WireError::code("SessionBusy")),
+            "the session is at work"
+        );
+        assert_eq!(
+            error_words(&WireError::code("NothingToContinue")),
+            "nothing to go on with: the last answer was finished"
+        );
+        assert_eq!(
+            error_words(&WireError::new("Other", "custom summary", None)),
+            "custom summary"
+        );
+    }
+
+    #[test]
+    fn withdrawn_own_joins_client_and_asked_prompts() {
+        let input = |id, client: &str, text: &str, own| Accepted {
+            id,
+            client: client.into(),
+            key: id,
+            text: text.into(),
+            own,
+            files: Vec::new(),
+            at_ms: 0,
+            origin: InputOrigin::View,
+        };
+        let mut mirror = Mirror::new("s");
+        mirror.glance.queue = vec![
+            input(1, "a", "mine\n\nattached", Some(4)),
+            input(2, "b", "other", None),
+            input(3, "b", "asked", None),
+        ];
+
+        let asked = BTreeSet::from([3]);
+        let both = Some(("mine\n\nasked".into(), true));
+        assert_eq!(withdrawn_own(&mirror, &[1, 2, 3], "a", &asked), both);
+        let failed = Some(("mine".into(), false));
+        assert_eq!(withdrawn_own(&mirror, &[1], "a", &asked), failed);
+        assert_eq!(withdrawn_own(&mirror, &[2], "a", &asked), None);
+    }
+
+    #[test]
+    fn cache_warmth_formats_warm_cold_and_unmeasured() {
+        let mut mirror = Mirror::new("s").paged(0);
+        assert_eq!(cache_warmth(&mirror, 100_000), None);
+
+        mirror.glance.measured = Usage::from_anthropic(1, 0, None, None, None);
+        mirror.glance.measured_ms = 10_000;
+        mirror.glance.cache_ttl = Some(CacheTtl::FiveMinutes);
+
+        assert_eq!(cache_held_ms(&mirror, 70_000), Some(240_000));
+        assert_eq!(cache_warmth(&mirror, 70_000), Some("warm 4m".into()));
+
+        assert_eq!(cache_held_ms(&mirror, 400_000), Some(0));
+        assert_eq!(cache_warmth(&mirror, 400_000), Some("cold".into()));
+
+        mirror.glance.cold_usd = Some(0.34);
+        assert_eq!(cache_warmth(&mirror, 400_000), Some("cold $0.34".into()));
     }
 }

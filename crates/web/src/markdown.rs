@@ -1,6 +1,6 @@
 //! CommonMark to a small DOM vocabulary. This never generates HTML.
 use crate::abi::ANSWER_MOST;
-use pulldown_cmark::{Alignment, Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use serde::Serialize;
 
 pub(crate) const INPUT_MOST: usize = 256 * 1024;
@@ -57,7 +57,25 @@ impl Projection {
                 pulldown_cmark::HeadingLevel::H6 => &["h6"],
             },
             Tag::BlockQuote(_) => &["blockquote"],
-            Tag::CodeBlock(_) => &["pre", "code"],
+            Tag::CodeBlock(kind) => {
+                if let CodeBlockKind::Fenced(info) = kind {
+                    let lang: String = info
+                        .split(|c: char| c.is_whitespace() || c == ',')
+                        .next()
+                        .unwrap_or("")
+                        .chars()
+                        .filter(|c| {
+                            c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.' | '_' | '#')
+                        })
+                        .take(32)
+                        .collect();
+
+                    if !lang.is_empty() {
+                        attribute = Some(lang);
+                    }
+                }
+                &["pre", "code"]
+            }
             Tag::List(None) => &["ul"],
             Tag::List(Some(start)) => {
                 if start != 1 {
@@ -240,6 +258,7 @@ mod tests {
                 |row| matches!(row.kind, RowKind::FenceBody) && row.line.text() == "echo hello"
             )
         );
+        assert!(tokens.contains(&json!(["+", "pre", "sh"])));
         assert!(tokens.contains(&json!(["t", "echo hello\n"])));
         assert!(rows.iter().any(|row| {
             row.links
@@ -292,5 +311,19 @@ mod tests {
                 .push(Token::Attribute(("+", "a", target)))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn fenced_code_language_tags_are_emitted_sanitized_and_bounded() {
+        let source = format!(
+            "```rust,no_run\nfn a() {{}}\n```\n\n```\nplain\n```\n\n```{}\nlong\n```\n",
+            "x".repeat(64)
+        );
+        let tokens: Vec<Value> =
+            serde_json::from_slice(&project(source.as_bytes()).unwrap()).unwrap();
+
+        assert!(tokens.contains(&json!(["+", "pre", "rust"])));
+        assert!(tokens.contains(&json!(["+", "pre"])));
+        assert!(tokens.contains(&json!(["+", "pre", "x".repeat(32)])));
     }
 }

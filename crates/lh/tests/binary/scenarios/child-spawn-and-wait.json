@@ -12,7 +12,9 @@
   },
   "profiles": {
     "worker": {
-      "model": "worker-model",
+      "model": {
+        "id": "worker-model"
+      },
       "hidden": true,
       "agents": []
     }

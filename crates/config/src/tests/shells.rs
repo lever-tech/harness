@@ -321,7 +321,7 @@ fn a_hidden_profile_is_checked_as_any_other() {
 }
 
 #[test]
-fn a_shell_reading_its_command_from_stdin_has_no_load() {
+fn a_shell_reading_its_command_from_stdin_keeps_load_for_bare_reads() {
     let cfg = parsed(
         "{db: {command: [psql], input: stdin}, sh: {command: [sh, -c]}}",
         "[shells/db, shells/sh]",
@@ -330,11 +330,66 @@ fn a_shell_reading_its_command_from_stdin_has_no_load() {
     let stdin = properties(&cfg, 0);
     let arg = properties(&cfg, 1);
 
-    assert!(stdin.get("load").is_none(), "{stdin}");
-    assert!(arg.get("load").is_some(), "{arg}");
-    // Only `load` goes: the call still names its command, output and store.
-    for field in ["command", "store", "timeout"] {
+    let stdin_load = stdin["load"]["description"].as_str().unwrap();
+    let arg_load = arg["load"]["description"].as_str().unwrap();
+    assert!(stdin_load.contains("Without command only"), "{stdin_load}");
+    assert!(!stdin_load.contains("With command: stdin"), "{stdin_load}");
+    assert!(arg_load.contains("With command: stdin"), "{arg_load}");
+    for field in ["command", "load", "store", "timeout"] {
         assert!(stdin.get(field).is_some(), "{field}: {stdin}");
+    }
+}
+
+#[test]
+fn a_profile_description_is_optional_bounded_one_line_and_collected_for_agents() {
+    let source = format!(
+        "profiles:\n  lead:\n    model: {INLINE}\n    description: >\n      Coordinates\n      reviewers.\n    agents: [fast, plain]\n  fast:\n    model: {INLINE}\n    description: Quick triage model\n  plain:\n    model: {INLINE}\n"
+    );
+    let tree = tree_of(&source);
+    let lead = parse(&tree, Some("lead")).unwrap();
+
+    assert_eq!(
+        lead.profile.description.as_deref(),
+        Some("Coordinates reviewers.")
+    );
+    assert_eq!(
+        lead.profile
+            .agent_descriptions
+            .get("fast")
+            .map(String::as_str),
+        Some("Quick triage model")
+    );
+    assert!(!lead.profile.agent_descriptions.contains_key("plain"));
+
+    let shown = crate::show::show(&lead, &tree, |p| p.display().to_string()).unwrap();
+    assert!(
+        shown.contains(r#"description: "Coordinates reviewers.""#),
+        "{shown}"
+    );
+    let plain = parse(&tree, Some("plain")).unwrap();
+    let plain_shown = crate::show::show(&plain, &tree, |p| p.display().to_string()).unwrap();
+    assert!(!plain_shown.contains("description:"), "{plain_shown}");
+
+    let mut bad_agents = lead.clone();
+    bad_agents
+        .profile
+        .agent_descriptions
+        .insert("fast".into(), "line\u{2028}break".into());
+    assert_eq!(bad_agents.validate().unwrap_err().name(), "InvalidConfig");
+
+    let long = "x".repeat(lh_core::text::DESCRIPTION_LIMIT + 1);
+    for bad in [
+        "description: ''".to_owned(),
+        "description: '   '".to_owned(),
+        format!("description: '{long}'"),
+        "description: \"bad\u{202e}bidi\"".to_owned(),
+        "description: 42".to_owned(),
+    ] {
+        let source = format!("profiles:\n  a: {{model: {INLINE}, {bad}}}\n");
+        let error = load(None, source)
+            .err()
+            .unwrap_or_else(|| panic!("expected error for {bad}"));
+        assert_eq!(error.name(), "InvalidConfig", "{bad}: {error}");
     }
 }
 
@@ -356,4 +411,40 @@ fn the_default_file_reads_as_a_profile_with_the_one_shell() {
     );
     assert!(!cfg.profile.hidden);
     assert_eq!(cfg.profile.tool_descriptions.mcp, None);
+}
+
+#[test]
+fn a_stdin_only_shell_carries_mounts_uses_stdin_prompt_and_agent_points_to_it() {
+    let source = format!(
+        "shells:\n  db: {{command: [psql], input: stdin}}\nprofiles:\n  a:\n    model: {INLINE}\n    shells: [shells/db]\n    agents: [b]\n  b: {{model: {INLINE}}}\n"
+    );
+    let mut cfg = load(Some("a"), source).unwrap();
+    cfg.prompts.mounts =
+        "Mounts for `load` as MOUNT/PATH: docs.\nSkills:\n- docs/s/SKILL.md: S.".into();
+
+    let frame = crate::settings::frame(&cfg, &[]);
+    assert_eq!(frame.tools.len(), 2);
+    let db = &frame.tools[0];
+    let agent = &frame.tools[1];
+
+    let db_desc = db["description"].as_str().unwrap();
+    assert!(
+        db_desc.contains("Mounts for `load` as MOUNT/PATH: docs."),
+        "{db_desc}"
+    );
+    assert!(db_desc.contains("SKILL.md"), "{db_desc}");
+    assert!(db_desc.contains(crate::prompts::READABLE), "{db_desc}");
+    assert!(
+        !db_desc.contains("stdin is empty unless `load` is set"),
+        "{db_desc}"
+    );
+    assert!(
+        db_desc.contains("do not combine `command` with `load`"),
+        "{db_desc}"
+    );
+
+    let agent_load = agent["parameters"]["properties"]["load"]["description"]
+        .as_str()
+        .unwrap();
+    assert_eq!(agent_load, "Appended to the prompt; as db's `load`.");
 }

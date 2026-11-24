@@ -1,0 +1,8 @@
+data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"<tho"}}],"usage":{"prompt_tokens":100,"completion_tokens":1,"total_tokens":110}}
+
+data: {"choices":[{"index":0,"delta":{"content":"ught>Need ls.</thought>Checking."}}],"usage":{"prompt_tokens":100,"completion_tokens":5,"total_tokens":120}}
+
+data: {"choices":[{"index":0,"delta":{"tool_calls":[{"id":"call_shim_1","type":"function","function":{"name":"shell","arguments":"{\"command\":\"ls\"}"},"extra_content":{"google":{"thought_signature":"sig_shim_1"}}}]},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":15,"total_tokens":160}}
+
+data: [DONE]
+

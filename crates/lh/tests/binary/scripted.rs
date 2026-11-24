@@ -373,35 +373,33 @@ fn scripted_stdout_loss_or_hangup_detaches_while_accepted_work_finishes_without_
 pub(super) fn configure(root: &Path, endpoint: &str) {
     let dir = root.join("config/lh");
     fs::create_dir_all(&dir).unwrap();
-    write(
-        &dir.join("config.yaml"),
-        lh_testkit::config(
-            json!({"version":1,"endpoint":endpoint,"model":"fixture","allow_http":true,
-                   // Commands run through the POSIX shell, as in agent.rs:
-                   // only a test that says so needs bash.
-                   "shell":lh_testkit::sh(),
-                   "policy":{"shell":{(ALLOW):"allow"}},
-                   // The status line measures against the threshold, not the
-                   // window: 1.1k of 8k here, a reply this fixture never
-                   // reaches, so no compaction runs; the compaction tests set
-                   // their own.
-                   "context_tokens":10000,"compact_threshold":8000,
-                   "cost":{"input_usd_per_million":1.0,"output_usd_per_million":2.0}}),
-        ),
-    );
+    let mut profile = lh_testkit::profile("fixture", endpoint);
+    profile["model"]["provider"]["allow_http"] = json!(true);
+    profile["model"]["context_tokens"] = json!(10000);
+    profile["model"]["cost"] = json!({"input_usd_per_million": 1.0, "output_usd_per_million": 2.0});
+    // Commands run through the POSIX shell, as in agent.rs:
+    // only a test that says so needs bash.
+    profile["shells"] = lh_testkit::default_shell(lh_testkit::sh());
+    profile["policy"] = json!({"shell": {(ALLOW): "allow"}});
+    // The status line measures against the threshold, not the
+    // window: 1.1k of 8k here, a reply this fixture never
+    // reaches, so no compaction runs; the compaction tests set
+    // their own.
+    profile["compact_threshold"] = json!(8000);
+    write(&dir.join("config.yaml"), lh_testkit::single(profile));
 }
 /// A rule for the commands these tests send: a plain command with plain
 /// arguments, or one `sh -c` script in quotes.
 const ALLOW: &str = r"(mkdir|touch|printf|cat|sleep|pwd|true)( [^;&|<>$`()\n]*)?|sh -c '[^']*'";
 fn rules(root: &Path, policy: Value) {
     let (path, mut config) = config_file(root);
-    config["policy"] = policy;
+    config["profiles"]["fixture"]["policy"] = policy;
     write(&path, config);
 }
 pub(super) fn chat(command: Option<&str>, text: &str) -> Vec<u8> {
     let delta = match command {
         Some(command) => {
-            json!({"content":text,"tool_calls":[{"index":0,"id":"tool-1","type":"function","function":{"name":"shell","arguments":json!({"command":command}).to_string()}}]})
+            json!({"content":text,"tool_calls":[lh_testkit::call(0, "tool-1", command)]})
         }
         None => json!({"content":text}),
     };

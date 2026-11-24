@@ -1,8 +1,9 @@
 //! One model call: a request, the reply that streams back, and the retries
 //! of a transient failure inside the budget.
 use super::{
-    Delta, Effect, Exchange, Live, Machine, Now, Purpose, Request, Sent, Stage, compact::paused,
-    warm::cut,
+    Delta, Effect, Exchange, Live, Machine, Now, Request, Sent, Stage,
+    compact::{CompactMode, Compacting, overflow, paused},
+    warm::{self, cut},
 };
 use crate::{
     record::{Outcome, Record},
@@ -11,50 +12,88 @@ use crate::{
 use lh_core::{
     conversation::{Message, Role},
     error::{Error, Fact, Result},
-    model::{ModelResult, Wire},
-    record::{Attempt, Failure},
+    model::ModelResult,
+    record::{Attempt, Failure, Purpose},
     status::{Phase, Retry},
     time::Moment,
     usage::Speed,
 };
 use std::sync::Arc;
 
-#[derive(Clone, Copy)]
-pub(super) struct Requesting {
-    pub(super) id: u64,
-    purpose: Purpose,
-    attempt: u32,
-    retries: Retries,
-    started: Moment,
+pub(super) enum RequestMode {
+    Reply,
+    Summary(Box<Compacting>),
+    Warm,
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct Backoff {
+impl RequestMode {
+    fn purpose(&self) -> Purpose {
+        match self {
+            Self::Reply => Purpose::Reply,
+            Self::Summary(_) => Purpose::Summary,
+            Self::Warm => Purpose::Warm,
+        }
+    }
+}
+
+/// One model call across its attempts.
+pub(super) struct Call {
+    pub(super) mode: RequestMode,
     attempt: u32,
     retries: Retries,
+}
+
+impl From<RequestMode> for Call {
+    fn from(mode: RequestMode) -> Self {
+        Self {
+            mode,
+            attempt: 1,
+            retries: Retries::default(),
+        }
+    }
+}
+
+pub(super) struct Requesting {
+    pub(super) id: u64,
+    pub(super) call: Call,
+    started: Moment,
+    streamed: bool,
+}
+
+pub(super) struct Backoff {
+    pub(super) call: Call,
     pub(super) until: Moment,
+    pub(super) retry_after: bool,
+    /// The fault was the network's: a probe may pause the wait.
+    network: bool,
+    /// Since when the network is unreachable: a pause the elapsed budget
+    /// does not count, bounded by `Budget::offline_ms`.
+    offline: Option<Moment>,
+    error: Error,
+}
+
+impl Backoff {
+    /// The call again, its offline pause left out of its budget.
+    pub(super) fn resume(mut self, now: Now) -> Call {
+        if let Some(since) = self.offline {
+            self.call.retries.add_paused(now.at.since(since));
+        }
+        self.call
+    }
 }
 
 impl Machine {
     /// Sends the context as it is now.
-    pub(super) fn request(&mut self, attempt: u32, retries: Retries, now: Now) -> Result<()> {
-        let purpose = if self.compacting.is_some() {
-            Purpose::Summary
-        } else if self.warm.is_some() {
-            Purpose::Warm
-        } else {
-            Purpose::Reply
-        };
+    pub(super) fn request(&mut self, call: Call, now: Now) -> Result<()> {
+        let purpose = call.mode.purpose();
+        let attempt = call.attempt;
 
-        match purpose {
-            Purpose::Reply if !self.fits() => {
-                return self.finish(Outcome::Failed, Some(paused()), now);
-            }
-            Purpose::Reply | Purpose::Summary | Purpose::Warm => {}
+        if purpose == Purpose::Reply && !self.fits() {
+            return self.finish(Outcome::Failed, Some(paused()), now);
         }
 
-        let (frame, messages) = match (&self.compacting, &self.warm) {
-            (Some(compacting), _) => {
+        let (frame, messages) = match &call.mode {
+            RequestMode::Summary(compacting) => {
                 let frame = compacting.frame.clone();
                 let originals = compacting.messages.iter().cloned();
                 let shared = originals.map(Arc::new);
@@ -64,14 +103,16 @@ impl Machine {
             }
             // A warm sends the context as it is: the prefix the next reply
             // would send, for the least answer the provider takes.
-            (None, Some(warm)) => {
+            RequestMode::Warm => {
+                let current = self.state.frame().expect("a warmable session has a frame");
+                let frame = warm::frame(current);
                 let slots = self.state.context().iter();
                 let shared = slots.map(|slot| slot.message.clone());
                 let messages = shared.collect();
 
-                (warm.clone(), messages)
+                (frame, messages)
             }
-            (None, None) => {
+            RequestMode::Reply => {
                 let current = self.state.frame().expect("a turn has a frame");
                 let frame = current.clone();
                 let slots = self.state.context().iter();
@@ -86,7 +127,7 @@ impl Machine {
         let id = self.requests;
 
         if let Some(ledger) = &mut self.ledger {
-            ledger.requested(now.at);
+            ledger.requested(now.at, attempt);
         }
 
         let phase = match purpose {
@@ -97,15 +138,19 @@ impl Machine {
 
         self.stage = Stage::Request(Requesting {
             id,
-            purpose,
-            attempt,
-            retries,
+            call,
             started: now.at,
+            streamed: false,
         });
 
+        let effort = match self.state.settings() {
+            Some(settings) => settings.effort,
+            None => self.config.default_effort,
+        };
         let request = Request {
             purpose,
             frame,
+            effort,
             messages,
             attempt,
         };
@@ -120,13 +165,14 @@ impl Machine {
     /// Shows ordinary reply deltas; a summary stays hidden in its compacting
     /// phase, and what a warm reads is never shown.
     pub(super) fn delta(&mut self, request: u64, delta: Delta, now: Now) -> Result<()> {
-        if !self.awaits(request) {
+        let Stage::Request(requesting) = &mut self.stage else {
             return Ok(());
-        }
+        };
 
-        if self.compacting.is_some() || self.warm.is_some() {
+        if requesting.id != request || !matches!(requesting.call.mode, RequestMode::Reply) {
             return Ok(());
         }
+        requesting.streamed = true;
 
         let phase = match delta {
             Delta::Reasoning(_) => Phase::Thinking,
@@ -138,31 +184,98 @@ impl Machine {
         Ok(())
     }
 
-    /// Sends a retry only when the shared backoff deadline has arrived.
+    /// Sends a retry once its backoff is over. Paused offline, it asks
+    /// whether the network is back instead, until the offline cap fails it.
     pub(super) fn tick(&mut self, now: Now) -> Result<()> {
-        let Stage::Backoff(backoff) = self.stage else {
-            return Ok(());
+        let mut backoff = match std::mem::replace(&mut self.stage, Stage::Idle) {
+            Stage::Backoff(backoff) if now.at >= backoff.until => backoff,
+            other => {
+                self.stage = other;
+                return Ok(());
+            }
         };
 
-        if now.at < backoff.until {
-            return Ok(());
-        }
+        let Some(since) = backoff.offline else {
+            return self.request(backoff.call, now);
+        };
 
-        self.request(backoff.attempt, backoff.retries, now)
+        let Some(until) = self.pause_until(&backoff, since, now) else {
+            return self.backoff_failed(backoff.call.mode, backoff.error, now);
+        };
+
+        backoff.until = until;
+        self.effects.push(Effect::Probe);
+        self.stage = Stage::Backoff(backoff);
+
+        Ok(())
+    }
+
+    /// When a pause offline since `since` probes next, or `None` once the
+    /// offline cap is spent.
+    fn pause_until(&self, backoff: &Backoff, since: Moment, now: Now) -> Option<Moment> {
+        let cap = backoff
+            .call
+            .retries
+            .remaining_offline_ms(&self.config.retry);
+        let left = cap.saturating_sub(now.at.since(since));
+
+        (left > 0).then(|| now.at.after(left.min(retry::PROBE_MS)))
+    }
+
+    /// Whether the network is reachable, asked after a network fault: an
+    /// unreachable one pauses the backoff, a returning one ends the pause.
+    pub(super) fn probed(&mut self, online: bool, now: Now) -> Result<()> {
+        let mut backoff = match std::mem::replace(&mut self.stage, Stage::Idle) {
+            Stage::Backoff(backoff) if backoff.network => backoff,
+            other => {
+                self.stage = other;
+                return Ok(());
+            }
+        };
+
+        match (online, backoff.offline) {
+            (false, None) => {
+                let Some(until) = self.pause_until(&backoff, now.at, now) else {
+                    return self.backoff_failed(backoff.call.mode, backoff.error, now);
+                };
+
+                backoff.offline = Some(now.at);
+                backoff.until = until;
+                self.phase(now, Phase::Offline, None);
+                self.stage = Stage::Backoff(backoff);
+
+                Ok(())
+            }
+            (true, Some(_)) => self.request(backoff.resume(now), now),
+            _ => {
+                self.stage = Stage::Backoff(backoff);
+
+                Ok(())
+            }
+        }
+    }
+
+    fn backoff_failed(&mut self, mode: RequestMode, error: Error, now: Now) -> Result<()> {
+        match mode {
+            RequestMode::Reply => self.finish(Outcome::Failed, Some(error), now),
+            RequestMode::Summary(compacting) => self.compact_failed(compacting, error, now),
+            RequestMode::Warm => self.warmed(Some(error), now),
+        }
     }
 
     /// Records the exchange once, then routes it to its purpose or the shared
     /// retry path. A stop wins over any content that arrived meanwhile.
     pub(super) fn replied(&mut self, request: u64, exchange: Exchange, now: Now) -> Result<()> {
-        if !self.awaits(request) {
-            return Ok(());
-        }
-
-        let Stage::Request(requesting) = self.stage else {
-            return Ok(());
+        let requesting = match std::mem::replace(&mut self.stage, Stage::Idle) {
+            Stage::Request(requesting) if requesting.id == request => requesting,
+            other => {
+                self.stage = other;
+                return Ok(());
+            }
         };
 
-        let mut retries = requesting.retries;
+        let purpose = requesting.call.mode.purpose();
+        let mut retries = requesting.call.retries;
 
         let Exchange {
             result,
@@ -182,7 +295,7 @@ impl Machine {
 
         // A reply the context cannot take is a failed one, and a stop that
         // came while it streamed wins over whatever it brought.
-        let result = match requesting.purpose {
+        let result = match purpose {
             Purpose::Reply => result.and_then(|reply| {
                 self.state.check_reply(&reply.message)?;
 
@@ -202,26 +315,36 @@ impl Machine {
         let cancelled = matches!(&result, Err(error) if error.name() == Error::CANCELLED);
         // A warm asks once: what did not reach the provider is no reason to
         // spend the prompt again.
-        let warm = requesting.purpose == Purpose::Warm;
+        let warm = purpose == Purpose::Warm;
+        let network = matches!(&result, Err(error) if retry::network_fault(error));
+        let retry_after = retry_after_ms.is_some_and(|ms| ms > 0);
+        let woke = match &result {
+            Err(error) if !cancelled && !warm => retries.woke(error),
+            _ => false,
+        };
         let wait = match &result {
-            Err(error) if !cancelled && !warm && retry::transient(error, status) => {
+            Err(error) if cancelled || warm || overflow(error) => None,
+            _ if woke => Some(0),
+            Err(error) if retry::transient(error, status) => {
                 retries.next(&self.config.retry, now.at, retry_after_ms)
             }
             _ => None,
         };
 
-        let Failure { error, detail, at } = Failure::of(&result);
+        // A reply the budget cut is what a warm asked for: the provider kept
+        // the prompt either way, so normalize it to success before recording.
+        let cut_warm = warm && matches!(&result, Err(error) if cut(error));
+        let Failure { error, detail, at } = match cut_warm {
+            true => Failure::default(),
+            false => Failure::of(&result),
+        };
         let reply = result.as_ref().ok();
         let speed = reply.map(|reply| reply.speed);
         let timings = speed.filter(|speed| *speed != Speed::default());
-        let summary = match requesting.purpose {
-            Purpose::Reply | Purpose::Warm => false,
-            Purpose::Summary => true,
-        };
 
         self.append(Record::Attempt(Attempt {
-            summary,
-            attempt: requesting.attempt,
+            purpose,
+            attempt: requesting.call.attempt,
             http_status: status,
             error,
             detail,
@@ -242,27 +365,31 @@ impl Machine {
 
         let error = match result {
             Ok(reply) => {
-                return match requesting.purpose {
-                    Purpose::Reply => self.reply(reply, sent, now),
-                    Purpose::Summary => self.summarized(reply.message, now),
+                return match requesting.call.mode {
+                    RequestMode::Reply => self.reply(reply, sent, now),
+                    RequestMode::Summary(compacting) => {
+                        self.summarized(compacting, reply.message, now)
+                    }
                     // What a warm reads of the answer is nothing: only the
                     // prefix mattered, and it reached the provider.
-                    Purpose::Warm => self.warmed(None, now),
+                    RequestMode::Warm => self.warmed(None, now),
                 };
             }
             Err(error) => error,
         };
 
-        // What a broken stream showed stays, so the next attempt continues
-        // from what the user saw. An empty reply showed nothing worth it.
-        match requesting.purpose {
+        // Retries never persist a broken assistant turn: keeping partial output
+        // busts prompt caches and fails with HTTP 400 on backends that refuse
+        // trailing assistant turns (Anthropic, Gemini, gateways). Only an
+        // explicit cancellation keeps shown answer text for a following prompt.
+        match purpose {
             Purpose::Reply => {
-                let continues = wait.is_some() || cancelled;
-                let empty = error.name() == Error::EMPTY_RESPONSE;
-                let shown = !content.trim().is_empty();
-                let kept = continues && !empty && self.keep_shown(content, reasoning, cancelled)?;
+                let shown =
+                    requesting.streamed || !content.trim().is_empty() || !reasoning.is_empty();
 
-                if wait.is_some() && shown && !kept {
+                if cancelled {
+                    self.keep_shown(content)?;
+                } else if wait.is_some() && shown {
                     self.effects.push(Effect::Live(Live::Dropped));
                 }
             }
@@ -271,8 +398,16 @@ impl Machine {
 
         match wait {
             Some(wait) => {
-                let attempt = requesting.attempt + 1;
+                let attempt = requesting.call.attempt + 1;
+                let call = Call {
+                    mode: requesting.call.mode,
+                    attempt,
+                    retries,
+                };
 
+                if wait == 0 {
+                    return self.request(call, now);
+                }
                 if let Some(ledger) = &mut self.ledger {
                     let retry = Retry {
                         in_ms: wait,
@@ -280,30 +415,39 @@ impl Machine {
                     };
                     ledger.retrying(now.at, retry);
                 }
+                if network {
+                    self.effects.push(Effect::Probe);
+                }
 
                 self.stage = Stage::Backoff(Backoff {
-                    attempt,
-                    retries,
+                    call,
                     until: now.at.after(wait),
+                    retry_after,
+                    network,
+                    offline: None,
+                    error,
                 });
 
                 Ok(())
             }
-            None => match requesting.purpose {
+            None => match requesting.call.mode {
                 // A reply the budget cut is what a warm asked for: the
                 // provider kept the prompt either way.
-                Purpose::Warm if cut(&error) => self.warmed(None, now),
-                Purpose::Warm => self.warmed(Some(error), now),
+                RequestMode::Warm if cut_warm => self.warmed(None, now),
+                RequestMode::Warm => self.warmed(Some(error), now),
                 _ if cancelled => self.finish(Outcome::Cancelled, None, now),
-                Purpose::Reply => self.finish(Outcome::Failed, Some(error), now),
-                Purpose::Summary => self.compact_failed(error, now),
+                RequestMode::Reply
+                    if overflow(&error)
+                        && !self.summary_failed
+                        && self.has_new_work()
+                        && self.config.compact_threshold.is_some() =>
+                {
+                    self.start_compact(None, CompactMode::Forced, now)
+                }
+                RequestMode::Reply => self.finish(Outcome::Failed, Some(error), now),
+                RequestMode::Summary(compacting) => self.compact_failed(compacting, error, now),
             },
         }
-    }
-
-    /// Ignores late or unrelated events without disturbing the current request.
-    fn awaits(&self, request: u64) -> bool {
-        matches!(&self.stage, Stage::Request(requesting) if requesting.id == request)
     }
 
     /// Records a normal answer and runs its calls, or continues with queued input.
@@ -343,25 +487,13 @@ impl Machine {
         self.rest(now)
     }
 
-    /// Records a broken reply's text without calls. Anthropic keeps that text
-    /// only on cancellation, when a new prompt will follow it.
-    fn keep_shown(&mut self, content: String, reasoning: String, cancelled: bool) -> Result<bool> {
-        let wire = self.state.frame().expect("a turn has a frame").wire;
-
-        if wire == Wire::AnthropicMessages && !cancelled {
-            return Ok(false);
+    /// Records a cancelled reply's shown answer text without calls or reasoning
+    /// so a following user prompt sees what was read before stopping.
+    fn keep_shown(&mut self, content: String) -> Result<()> {
+        if content.trim().is_empty() {
+            return Ok(());
         }
 
-        let chat = wire == Wire::ChatCompletions;
-        let reasoning = (chat && !reasoning.is_empty()).then_some(reasoning);
-        if content.trim().is_empty() && reasoning.is_none() {
-            return Ok(false);
-        }
-
-        let mut message = Message::text(Role::Assistant, content);
-        message.reasoning = reasoning;
-        self.message(message)?;
-
-        Ok(true)
+        self.message(Message::text(Role::Assistant, content))
     }
 }

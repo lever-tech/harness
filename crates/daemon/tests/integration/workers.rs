@@ -1,5 +1,11 @@
 //! Real host leaves driven by deterministic actor inputs and loopback providers.
-use lh_core::{argv::Argv, conversation::Role, policy::Action, record::InputOrigin, status::Phase};
+use lh_core::{
+    argv::Argv,
+    conversation::Role,
+    policy::Action,
+    record::{InputOrigin, Purpose},
+    status::Phase,
+};
 use lh_daemon::{
     actor::{Actor, Mail, Workers},
     open,
@@ -7,11 +13,14 @@ use lh_daemon::{
 };
 use lh_host::{clock::Clock, config::Config, file::Directory};
 use lh_session::{
-    machine::{Delta, Input, Now, Purpose, Request},
+    machine::{Delta, Input, Now, Request},
     protocol::Event,
     record::Record,
 };
-use lh_testkit::{Peer, TempDir, body, chat, config, events, response, tempdir, write};
+use lh_testkit::{
+    Peer, TempDir, body, chat, events, merge_profile, profile, response, single, tempdir,
+    tool_call, write,
+};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -45,12 +54,11 @@ impl Session {
     fn configured(endpoint: &str, wire: &str, extra: Value) -> Self {
         let root = tempdir();
         let path = root.path().join("config.json");
-        let mut settings = json!({"endpoint":endpoint,"model":"m","wire":wire,"max_tokens":1024});
-        settings
-            .as_object_mut()
-            .unwrap()
-            .extend(extra.as_object().unwrap().clone());
-        write(&path, config(settings));
+        let mut p = profile("m", endpoint);
+        p["model"]["provider"]["wire"] = json!(wire);
+        p["model"]["max_tokens"] = json!(1024);
+        merge_profile(&mut p, extra);
+        write(&path, single(p));
         let mut config = Config::load(&path, None).unwrap();
         config.auto = true;
         let clock = Clock::test(None);
@@ -75,6 +83,7 @@ impl Session {
         let request = Request {
             purpose: Purpose::Reply,
             frame: frame.clone(),
+            effort: None,
             messages: vec![],
             attempt: 1,
         };
@@ -107,6 +116,7 @@ impl Session {
             client: "00000000000000aa".into(),
             key: 1,
             text: "work".into(),
+            files: Vec::new(),
             origin: InputOrigin::View,
         }));
     }
@@ -128,7 +138,10 @@ impl Session {
     /// Drives worker replies and read requests until a durable Done is published.
     fn finish(&mut self) -> Vec<Record> {
         let (sender, events) = mpsc::sync_channel(256);
-        self.deliver(Mail::Subscribe(sender.into()));
+        self.deliver(Mail::Subscribe {
+            after: None,
+            view: sender.into(),
+        });
         let mut records = vec![];
         loop {
             for event in events.try_iter() {
@@ -213,6 +226,80 @@ fn abort_preserves_shown_prefix() {
     peer.finish();
 }
 
+/// Mid-stream silence under `IDLE_TIMEOUT_S` (e.g. a provider buffering a tool
+/// call after streaming reasoning) succeeds; silence past it fails with status
+/// 200 and preserves the reasoning already shown.
+#[test]
+fn mid_stream_silence_obeys_idle_timeout_and_preserves_reasoning() {
+    let idle = u64::from(lh_config::settings::IDLE_TIMEOUT_S);
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+    for stall in [false, true] {
+        let thought = events(&[json!({"choices":[{"index":0,"delta":{"reasoning":"plan"}}]})]);
+        let call = chat(Some(json!([lh_testkit::call(0, "c", "printf ok")])));
+        let (seen, waited) = mpsc::channel();
+        let peer = Peer::serve(1, move |_, stream| {
+            write!(stream, "{head}{thought}").unwrap();
+            stream.flush().unwrap();
+            waited.recv_timeout(lh_testkit::HANG).unwrap();
+            if !stall {
+                write!(stream, "{call}").unwrap();
+                stream.flush().unwrap();
+            } else {
+                lh_testkit::until_closed(stream, || {});
+            }
+        });
+
+        let mut session = Session::new(&peer.url);
+        session.request(1);
+        assert!(matches!(
+            session.receive(),
+            Mail::Input(Input::Delta {
+                delta: Delta::Reasoning(text),
+                ..
+            }) if text == "plan"
+        ));
+
+        if !stall {
+            session.clock.advance(Duration::from_secs(idle - 1));
+            seen.send(()).unwrap();
+            let exchange = loop {
+                match session.receive() {
+                    Mail::Input(Input::Delta {
+                        delta: Delta::Call, ..
+                    }) => {}
+                    Mail::Input(Input::Replied { exchange, .. }) => break exchange,
+                    _ => panic!("unexpected worker input"),
+                }
+            };
+            let reply = exchange.result.unwrap();
+            assert_eq!(exchange.status, 200);
+            assert_eq!(exchange.reasoning, "plan");
+            assert_eq!(reply.message.tool_calls.len(), 1);
+            assert_eq!(exchange.answer_ms.unwrap()[0], (idle - 1) * 1000);
+        } else {
+            let step = Duration::from_secs(idle + 1);
+            let mut waited = Duration::ZERO;
+            seen.send(()).unwrap();
+            let exchange = loop {
+                assert!(waited < lh_testkit::HANG, "request never timed out");
+                session.clock.advance(step);
+                match session.mailbox.recv_timeout(POLL) {
+                    Ok(Mail::Input(Input::Replied { exchange, .. })) => break exchange,
+                    Ok(_) => panic!("unexpected worker input"),
+                    Err(RecvTimeoutError::Timeout) => waited += POLL,
+                    Err(RecvTimeoutError::Disconnected) => panic!("worker channel closed"),
+                }
+            };
+            assert_eq!(exchange.result.unwrap_err().name(), "RequestTimeout");
+            assert_eq!(exchange.status, 200);
+            assert_eq!(exchange.reasoning, "plan");
+            assert!(exchange.answer_ms.is_none());
+        }
+
+        peer.finish();
+    }
+}
+
 /// A worker reports 503 evidence once; only a machine tick starts another request.
 #[test]
 fn service_unavailable_is_evidence_then_machine_retry() {
@@ -257,8 +344,13 @@ fn service_unavailable_is_evidence_then_machine_retry() {
 #[test]
 fn shell_store_load_and_objects_match_executor() {
     let calls = json!([
-        {"index":0,"id":"a","type":"function","function":{"name":"shell","arguments":json!({"command":"printf abc","store":"saved"}).to_string()}},
-        {"index":1,"id":"b","type":"function","function":{"name":"shell","arguments":json!({"command":"cat","load":"saved"}).to_string()}}
+        tool_call(
+            0,
+            "a",
+            "shell",
+            json!({"command":"printf abc","store":"saved"})
+        ),
+        tool_call(1, "b", "shell", json!({"command":"cat","load":"saved"})),
     ]);
     let peer = Peer::start(vec![response(&chat(Some(calls))), response(&chat(None))]);
     let mut session = Session::new(&peer.url);
@@ -275,7 +367,6 @@ fn shell_store_load_and_objects_match_executor() {
     let objects = lh_host::objects::Objects::open(session.root.path()).unwrap();
     for message in &tools {
         let result = message.result.as_ref().unwrap();
-        assert_eq!(result.artifact, None);
         assert!(result.started_ms.is_some());
         let value = result.value.as_ref().unwrap();
         objects.verify(value).unwrap();
@@ -423,9 +514,12 @@ fn shell_timeout_and_effect_slot_bound() {
     let root = tempdir();
     let marker = root.path().join("started");
     let command = format!("printf ready > '{}'; sleep 100", marker.display());
-    let calls = json!([{"index":0,"id":"slow","type":"function","function":{
-        "name":"shell", "arguments":json!({"command":command,"timeout":1}).to_string()
-    }}]);
+    let calls = json!([tool_call(
+        0,
+        "slow",
+        "shell",
+        json!({"command":command,"timeout":1})
+    )]);
     let peer = Peer::start(vec![response(&chat(Some(calls))), response(&chat(None))]);
     let mut session = Session::new(&peer.url);
     session.prompt();
@@ -511,15 +605,11 @@ fn outside_files_freeze_to_objects_or_fail_clearly() {
         "chat_completions",
         json!({"mounts": {"docs": root.path()}}),
     );
-    fs::write(session.root.path().join("attachment"), b"attached").unwrap();
     let back = session.actor.handle();
     let grant = session.actor.machine().state().grant().unwrap().clone();
     session.actor.workers().freeze(
         "c".into(),
-        vec![
-            Outside::Attachment("attachment".into()),
-            Outside::Mounted("docs/notes".into()),
-        ],
+        vec![Outside::Mounted("docs/notes".into())],
         grant.clone(),
         back,
     );
@@ -528,14 +618,11 @@ fn outside_files_freeze_to_objects_or_fail_clearly() {
     };
     assert_eq!(call, "c");
     let frozen = frozen.unwrap();
-    assert_eq!(frozen.len(), 2);
-    fs::write(session.root.path().join("attachment"), b"changed").unwrap();
+    assert_eq!(frozen.len(), 1);
     fs::write(root.path().join("notes"), b"changed").unwrap();
     let objects = lh_host::objects::Objects::open(session.root.path()).unwrap();
-    for (value, bytes) in frozen.iter().zip([b"attached".as_slice(), b"mounted"]) {
-        objects.verify(value).unwrap();
-        assert_eq!(fs::read(objects.path(&value.id)).unwrap(), bytes);
-    }
+    objects.verify(&frozen[0]).unwrap();
+    assert_eq!(fs::read(objects.path(&frozen[0].id)).unwrap(), b"mounted");
 
     // A link in a mount is followed while it stays there: the mount shows
     // what is in it, not what something in it points at.
@@ -557,13 +644,13 @@ fn outside_files_freeze_to_objects_or_fail_clearly() {
         panic!("a link inside the mount is read")
     };
 
-    let large = fs::File::create(session.root.path().join("large")).unwrap();
+    let large = fs::File::create(root.path().join("large")).unwrap();
     large.set_len(VALUE_LIMIT + 1).unwrap();
     for (source, expected) in [
-        (Outside::Attachment("missing".into()), "cannot be read"),
+        (Outside::Mounted("docs/missing".into()), "cannot be read"),
         (Outside::Mounted("missing/path".into()), "no mount is named"),
         (Outside::Mounted("docs/key".into()), "PathEscapes"),
-        (Outside::Attachment("large".into()), "ValueLimit"),
+        (Outside::Mounted("docs/large".into()), "ValueLimit"),
     ] {
         let back = session.actor.handle();
         session
@@ -711,8 +798,12 @@ fn a_prompt_ends_with_the_files_a_person_sends_along() {
     );
     let mut loaded = |text: &str, load: &[&str]| {
         let mut prompt = text.to_owned();
+        let mut files = Vec::new();
         let load: Vec<String> = load.iter().map(|name| (*name).to_owned()).collect();
-        let done = session.actor.workers().loaded(&mut prompt, &load);
+        let done = session
+            .actor
+            .workers()
+            .loaded(&mut prompt, &mut files, &load);
 
         (prompt, done.map_err(|error| error.report(false)))
     };
@@ -736,4 +827,253 @@ fn a_prompt_ends_with_the_files_a_person_sends_along() {
         let why = done.unwrap_err();
         assert!(why.contains(expected), "{why}");
     }
+}
+
+/// Valid minimal 1x1 PNG bytes for media attachment tests.
+fn tiny_png() -> Vec<u8> {
+    let chunk = |kind: &[u8], data: &[u8]| -> Vec<u8> {
+        let len = (data.len() as u32).to_be_bytes();
+        [&len[..], kind, data, &[0; 4]].concat()
+    };
+    let ihdr = [
+        &1u32.to_be_bytes()[..],
+        &1u32.to_be_bytes(),
+        &[8, 2, 0, 0, 0],
+    ]
+    .concat();
+    [
+        &b"\x89PNG\r\n\x1a\n"[..],
+        &chunk(b"IHDR", &ihdr),
+        &chunk(b"IDAT", b"\x78\x9c\xff\xd9"),
+        &chunk(b"IEND", b""),
+    ]
+    .concat()
+}
+
+#[test]
+fn non_utf8_media_files_attach_to_objects_with_basename_and_enforce_limits() {
+    use lh_core::media::{FILE_LIMIT, FILES_LIMIT, Kind};
+    use lh_host::objects::Objects;
+
+    let root = tempdir();
+    let at = |name: &str| root.path().join(name);
+    fs::create_dir_all(at("docs/sub")).unwrap();
+    fs::create_dir_all(at("own")).unwrap();
+    let png = tiny_png();
+    let pdf = b"%PDF-1.7\nbody\n%%EOF";
+    fs::write(at("docs/notes"), "plain text").unwrap();
+    fs::write(at("docs/sub/chart.png"), &png).unwrap();
+    fs::write(at("docs/note.pdf"), pdf).unwrap();
+    fs::write(at("own/secret.png"), &png).unwrap();
+    fs::write(
+        at("docs/unsupported.gif"),
+        b"GIF89a\x01\x00\x01\x00\x00\x00\x00\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x00\x3b",
+    )
+    .unwrap();
+    let huge = fs::File::create(at("docs/huge.png")).unwrap();
+    fs::write(at("docs/huge.png"), &png).unwrap();
+    huge.set_len(FILE_LIMIT as u64 + 1).unwrap();
+
+    let mut session = Session::configured(
+        "http://127.0.0.1:1",
+        "chat_completions",
+        json!({
+            "mounts": {"docs": at("docs")},
+            "private_mounts": {"own": at("own")},
+            "model": {"media": ["image/png", "application/pdf"]},
+        }),
+    );
+
+    // Media-only prompt from both public and private mounts leaves prompt text untouched
+    // and stores bytes in `objects/{sha256}` with `name: Some(basename)`.
+    let mut prompt = "see @docs/sub/chart.png and @own/secret.png and @docs/note.pdf".to_owned();
+    let mut files = Vec::new();
+    let load: Vec<String> = ["docs/sub/chart.png", "own/secret.png", "docs/note.pdf"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    session
+        .actor
+        .workers()
+        .loaded(&mut prompt, &mut files, &load)
+        .unwrap();
+    assert_eq!(
+        prompt,
+        "see @docs/sub/chart.png and @own/secret.png and @docs/note.pdf"
+    );
+    assert_eq!(files.len(), 3);
+    assert_eq!(files[0].name.as_deref(), Some("chart.png"));
+    assert_eq!(files[0].kind, Kind::Png);
+    assert_eq!(files[1].name.as_deref(), Some("secret.png"));
+    assert_eq!(files[1].kind, Kind::Png);
+    assert_eq!(files[2].name.as_deref(), Some("note.pdf"));
+    assert_eq!(files[2].kind, Kind::Pdf);
+    let objects = Objects::open(session.root.path()).unwrap();
+    assert_eq!(
+        fs::read(objects.path(&files[0].id().unwrap())).unwrap(),
+        png
+    );
+    assert_eq!(
+        fs::read(objects.path(&files[2].id().unwrap())).unwrap(),
+        pdf
+    );
+    let legacy: Vec<_> = fs::read_dir(session.root.path())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|path| path.to_string_lossy().contains("/media-"))
+        .collect();
+    assert!(legacy.is_empty(), "no legacy media- files");
+
+    // Mix of text + media appends text and attaches media.
+    let mut mixed_prompt = "check".to_owned();
+    let mut mixed_files = Vec::new();
+    session
+        .actor
+        .workers()
+        .loaded(
+            &mut mixed_prompt,
+            &mut mixed_files,
+            &["docs/notes".into(), "docs/sub/chart.png".into()],
+        )
+        .unwrap();
+    assert_eq!(mixed_prompt, "check\n\nplain text");
+    assert_eq!(mixed_files.len(), 1);
+    assert_eq!(mixed_files[0].name.as_deref(), Some("chart.png"));
+
+    // Over FILES_LIMIT is refused atomically without mutating prompt or files.
+    let mut prompt = "keep".to_owned();
+    let mut files = Vec::new();
+    let too_many: Vec<String> = (0..=FILES_LIMIT)
+        .map(|_| "docs/sub/chart.png".to_owned())
+        .collect();
+    let err = session
+        .actor
+        .workers()
+        .loaded(&mut prompt, &mut files, &too_many)
+        .unwrap_err()
+        .report(false);
+    assert!(err.contains("at most 16 files"), "{err}");
+    assert_eq!(prompt, "keep");
+    assert!(files.is_empty());
+
+    // Over FILE_LIMIT is refused without reading 384 MiB.
+    let mut prompt = "keep".to_owned();
+    let mut files = Vec::new();
+    let err = session
+        .actor
+        .workers()
+        .loaded(&mut prompt, &mut files, &["docs/huge.png".into()])
+        .unwrap_err()
+        .report(false);
+    assert!(err.contains("over 384 MiB"), "{err}");
+
+    // Unsupported media kind is refused cleanly.
+    let mut prompt = "keep".to_owned();
+    let mut files = Vec::new();
+    let err = session
+        .actor
+        .workers()
+        .loaded(&mut prompt, &mut files, &["docs/unsupported.gif".into()])
+        .unwrap_err()
+        .report(false);
+    assert!(err.contains("is GIF; this model takes"), "{err}");
+}
+
+#[test]
+fn along_refuses_disallowed_media() {
+    let root = tempdir();
+    let at = |name: &str| root.path().join(name);
+    fs::create_dir_all(at("docs")).unwrap();
+    let png = tiny_png();
+    fs::write(at("docs/shot.png"), &png).unwrap();
+    fs::write(at("docs/doc.pdf"), b"%PDF-1.7\nbody\n%%EOF").unwrap();
+
+    // Empty `profile.media` refuses non-UTF-8 PNG as "is not text" and creates no objects/.
+    let mut no_media = Session::configured(
+        "http://127.0.0.1:1",
+        "chat_completions",
+        json!({"mounts": {"docs": at("docs")}}),
+    );
+    let mut prompt = "look".to_owned();
+    let mut files = Vec::new();
+    let err = no_media
+        .actor
+        .workers()
+        .loaded(&mut prompt, &mut files, &["docs/shot.png".into()])
+        .unwrap_err()
+        .report(false);
+    assert!(err.contains("is not text"), "{err}");
+    assert!(!no_media.root.path().join("objects").exists());
+
+    // PNG-only profile refuses PDF, and attaches nothing before it.
+    let mut png_only = Session::configured(
+        "http://127.0.0.1:1",
+        "chat_completions",
+        json!({"mounts": {"docs": at("docs")}, "model": {"media": ["image/png"]}}),
+    );
+    let mut prompt = "look".to_owned();
+    let mut files = Vec::new();
+    let err = png_only
+        .actor
+        .workers()
+        .loaded(
+            &mut prompt,
+            &mut files,
+            &["docs/shot.png".into(), "docs/doc.pdf".into()],
+        )
+        .unwrap_err()
+        .report(false);
+    assert!(err.contains("is PDF; this model takes PNG"), "{err}");
+    assert_eq!(prompt, "look");
+    assert!(files.is_empty());
+}
+
+#[test]
+fn along_enforces_load_limit_before_opening_files() {
+    use lh_session::protocol::LOAD_LIMIT;
+
+    let root = tempdir();
+    let at = |name: &str| root.path().join(name);
+    fs::create_dir_all(at("docs")).unwrap();
+    fs::write(at("docs/note.txt"), "x").unwrap();
+
+    let mut session = Session::configured(
+        "http://127.0.0.1:1",
+        "chat_completions",
+        json!({"mounts": {"docs": at("docs")}}),
+    );
+
+    // Exactly LOAD_LIMIT entries succeed.
+    let at_limit: Vec<String> = (0..LOAD_LIMIT).map(|_| "docs/note.txt".into()).collect();
+    let mut prompt = "go".to_owned();
+    let mut files = Vec::new();
+    session
+        .actor
+        .workers()
+        .loaded(&mut prompt, &mut files, &at_limit)
+        .unwrap();
+    assert!(files.is_empty());
+    assert_eq!(prompt.matches("\n\nx").count(), LOAD_LIMIT);
+
+    // LOAD_LIMIT + 1 entries are rejected with InvalidPrompt before Pass 1
+    // validates mounts or opens any file (nonexistent mount would otherwise
+    // yield UnknownMount).
+    let over_limit: Vec<String> = (0..=LOAD_LIMIT)
+        .map(|_| "missing/none.txt".into())
+        .collect();
+    let mut prompt = "go".to_owned();
+    let mut files = Vec::new();
+    let err = session
+        .actor
+        .workers()
+        .loaded(&mut prompt, &mut files, &over_limit)
+        .unwrap_err();
+    assert_eq!(err.name(), "InvalidPrompt");
+    assert!(
+        err.report(false)
+            .contains(&format!("at most {LOAD_LIMIT} files can be loaded")),
+        "{}",
+        err.report(false)
+    );
+    assert_eq!(prompt, "go");
 }

@@ -1,7 +1,8 @@
 use crate::command::Command;
 use crate::lh;
 use lh_testkit::{
-    Peer, assert_prefix_stable, body, call, chat, events, exited, records, response, stream, write,
+    Peer, assert_prefix_stable, body, call, chat, events, exited, items, records, response, stream,
+    tool_call, tool_result, write,
 };
 use serde_json::{Value, json};
 use std::{
@@ -91,19 +92,33 @@ fn config_of(dir: &Path) -> Value {
 /// Claude needs a reply limit, so fixtures that set none get one. Commands run
 /// through the POSIX shell, so these tests run on a machine without bash: the
 /// shipped default, bash, is one test's subject, not every fixture's.
-fn configure(dir: &Path, mut config: Value) {
-    if config.get("retry_budget_s").is_none() {
-        config["retry_budget_s"] = 1.into();
+fn configure(dir: &Path, profile: Value) {
+    configure_with(dir, profile, None);
+}
+
+fn configure_servers(dir: &Path, profile: Value, servers: Value) {
+    configure_with(dir, profile, Some(servers));
+}
+
+fn configure_with(dir: &Path, mut profile: Value, servers: Option<Value>) {
+    if profile.get("retry_budget_s").is_none() {
+        profile["retry_budget_s"] = 1.into();
     }
-    if config["wire"] == "anthropic_messages" && config.get("max_tokens").is_none() {
-        config["max_tokens"] = 1024.into();
+    if profile["model"]["provider"]["wire"] == "anthropic_messages"
+        && profile["model"].get("max_tokens").is_none()
+    {
+        profile["model"]["max_tokens"] = 1024.into();
     }
-    config
+    profile
         .as_object_mut()
         .unwrap()
-        .entry("shell")
-        .or_insert(lh_testkit::sh());
-    write(&dir.join("config"), lh_testkit::config(config));
+        .entry("shells")
+        .or_insert_with(|| lh_testkit::default_shell(lh_testkit::sh()));
+    let mut config = lh_testkit::single(profile);
+    if let Some(servers) = servers {
+        config["servers"] = servers;
+    }
+    write(&dir.join("config"), config);
 }
 const COMPACT: &str = include_str!("../../../host/src/prompts/compact.md");
 /// A policy that lets the fixtures' commands run: one `sh -c` script in quotes,

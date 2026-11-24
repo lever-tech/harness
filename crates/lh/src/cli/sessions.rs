@@ -1,7 +1,10 @@
 //! The owner's list, printed once or followed without taking a terminal,
 //! and the sessions put away from it, brought back, deleted, made again, or
 //! warmed: their present prefix sent to the provider, so that it keeps it.
-use super::{Invocation, resolve};
+use super::{
+    Invocation,
+    resolve::{self, Wanted},
+};
 use lh_core::error::{Error, Fact, Result};
 use lh_daemon::client::{self, Connection};
 use lh_front::{line::safe, width::columns};
@@ -45,12 +48,21 @@ pub(super) fn restore(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Resu
     Ok(0)
 }
 
-/// `fork`: makes a session again beside itself, and prints the copy's id:
-/// what `--session` takes. A copy takes as long as the session is large.
+/// `fork`: makes a session again beside itself, settles any requested
+/// profile/name/effort on the copy, and prints the copy's id: what `--session`
+/// takes. A copy takes as long as the session is large.
 pub(super) fn fork(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
-    let made = change(invocation, Change::Fork, invocation.values[0])?;
+    let wanted = Wanted::read(invocation)?;
+    let mut connection = connect(invocation)?;
+    let made = change_on(&mut connection, Change::Fork, invocation.values[0])?
+        .ok_or_else(|| Error::new("DaemonProtocol"))?;
 
-    writeln!(out, "{}", made.unwrap_or_default())?;
+    if let Err(error) = wanted.settle(&mut connection, &made, false, &mut |_| Ok(())) {
+        let _ = apply_on(&mut connection, Change::Delete, &made);
+        return Err(error);
+    }
+
+    writeln!(out, "{made}")?;
     Ok(0)
 }
 
@@ -59,22 +71,11 @@ pub(super) fn fork(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u
 /// Nothing of the conversation changes; the answer waits for the exchange
 /// to be in the log.
 pub(super) fn warm(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u8> {
-    let mut connection = connect(invocation)?;
-    let session = resolve::session(&mut connection, invocation.values[0])?;
-    let done = asked(
-        &mut connection,
-        Up::Warm {
-            tag: ASKED,
-            session,
-        },
-        None,
-    );
-
-    done.map(|_| 0)
-        .map_err(|told| Error::new("SessionNotWarmed").with(Fact::Told(told)))
+    change(invocation, Change::Warm, invocation.values[0])?;
+    Ok(0)
 }
 
-/// The four commands that change one session, as the owner sees them: what
+/// The five commands that change one session, as the owner sees them: what
 /// each asks, how long its answer may take, and what a refusal is called.
 #[derive(Clone, Copy)]
 enum Change {
@@ -82,6 +83,7 @@ enum Change {
     Delete,
     Restore,
     Fork,
+    Warm,
 }
 
 impl Change {
@@ -94,16 +96,17 @@ impl Change {
             Self::Delete => Up::Delete { tag, session },
             Self::Restore => Up::Restore { tag, session },
             Self::Fork => Up::Fork { tag, session },
+            Self::Warm => Up::Warm { tag, session },
         }
     }
 
-    /// How long the owner has to answer: a copy and a delete take as long as
-    /// the session's files do, and putting one away or bringing it back is a
-    /// move the owner answers within `client::WAIT`.
+    /// How long the owner has to answer: a copy, delete or warm takes as long
+    /// as the session's files or provider do, and putting one away or bringing
+    /// it back is a move the owner answers within `client::WAIT`.
     fn wait(self) -> Option<Duration> {
         match self {
             Self::Archive | Self::Restore => Some(client::WAIT),
-            Self::Delete | Self::Fork => None,
+            Self::Delete | Self::Fork | Self::Warm => None,
         }
     }
 
@@ -114,18 +117,58 @@ impl Change {
             Self::Delete => "SessionNotDeleted",
             Self::Restore => "SessionNotRestored",
             Self::Fork => "SessionNotForked",
+            Self::Warm => "SessionNotWarmed",
         }
     }
 }
 
-/// Asks the owner to `change` the session `text` names, and reads its answer:
-/// the session a `fork` made, when one was.
+/// Connects and asks the owner to `change` the session `text` names.
 fn change(invocation: &Invocation<'_>, how: Change, text: &str) -> Result<Option<String>> {
     let mut connection = connect(invocation)?;
-    let session = named(&mut connection, how, text)?;
-    let done = asked(&mut connection, how.up(session), how.wait());
 
-    done.map_err(|told| Error::new(how.refused()).with(Fact::Told(told)))
+    change_on(&mut connection, how, text)
+}
+
+/// Asks the owner on `connection` to `change` the session `text` names, and
+/// reads its answer: the session a `fork` made, when one was.
+fn change_on(connection: &mut Connection, how: Change, text: &str) -> Result<Option<String>> {
+    let session = named(connection, how, text)?;
+
+    apply_on(connection, how, &session)
+}
+
+/// Asks the owner on `connection` to `change` the exact `session` id without
+/// re-resolving it through the session list.
+fn apply_on(connection: &mut Connection, how: Change, session: &str) -> Result<Option<String>> {
+    let up = how.up(session.to_owned());
+
+    resolve::ask(
+        connection,
+        &up,
+        how.wait(),
+        |_| Ok(()),
+        |down| match (how, down) {
+            (
+                Change::Fork,
+                Down::Created {
+                    tag: ASKED,
+                    session,
+                },
+            ) => Some(Ok(Some(session))),
+
+            (Change::Fork, Down::Done { tag: ASKED }) | (_, Down::Created { tag: ASKED, .. }) => {
+                Some(Err(Error::new("DaemonProtocol")))
+            }
+
+            (_, Down::Done { tag: ASKED }) => Some(Ok(None)),
+
+            (_, Down::Failed { tag: ASKED, error }) => Some(Err(
+                Error::new(how.refused()).with(Fact::Told(error.display_detail().to_owned()))
+            )),
+
+            _ => None,
+        },
+    )
 }
 
 /// The id the owner knows `text` by. `restore` names a session no list holds
@@ -148,38 +191,7 @@ fn named(connection: &mut Connection, how: Change, text: &str) -> Result<String>
             }
             Err(error) => Err(error),
         },
-        Change::Archive | Change::Fork => resolve::session(connection, text),
-    }
-}
-
-/// Asks for `up`, and waits until the owner says it is done, or why not,
-/// for as long as `limit` when there is one. The answer is the session
-/// that was made, when one was.
-fn asked(
-    connection: &mut Connection,
-    up: Up,
-    limit: Option<Duration>,
-) -> std::result::Result<Option<String>, String> {
-    let closed = || Error::new("DaemonClosed").report(false);
-
-    connection.send(&up).map_err(|_| closed())?;
-
-    loop {
-        let heard = match limit {
-            Some(limit) => connection.events.recv_timeout(limit).ok(),
-            None => connection.events.recv().ok(),
-        };
-
-        match heard {
-            Some(Down::Done { tag: ASKED }) => return Ok(None),
-            Some(Down::Created {
-                tag: ASKED,
-                session,
-            }) => return Ok(Some(session)),
-            Some(Down::Failed { tag: ASKED, error }) => return Err(error),
-            Some(_) => {}
-            None => return Err(closed()),
-        }
+        Change::Archive | Change::Fork | Change::Warm => resolve::session(connection, text),
     }
 }
 

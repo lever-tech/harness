@@ -30,7 +30,7 @@ use lh_host::{
     session::id,
 };
 use lh_session::{
-    protocol::{Down, Event, Loadable},
+    protocol::{Asked, Down, Event, Loadable},
     record::Seq,
     roster::Brief,
 };
@@ -39,7 +39,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        mpsc::{Receiver, RecvTimeoutError, Sender, channel},
+        mpsc::{Receiver, Sender, channel},
     },
     time::Duration,
 };
@@ -48,13 +48,11 @@ pub mod agents;
 mod archive;
 mod beside;
 mod fork;
+mod fs;
 pub mod scan;
 
 /// The file beside a log that holds the last `done` record somebody saw.
 pub const SEEN: &str = ".seen";
-
-/// Who a child's prompts are from, in its log: the client no view is.
-pub const PARENT: &str = "0000000000000000";
 
 /// Who tells a parent, in its log, that agents it started ended a turn.
 pub const CHILDREN: &str = "0000000000000001";
@@ -215,6 +213,8 @@ struct Entry {
 
 struct Known {
     brief: Brief,
+    /// Waiting approval and the monotonic sequence when it started waiting.
+    asked: Option<(u64, Asked)>,
     answer: Option<Arc<str>>,
     views: usize,
     /// The `done` of a child that its parent was told of.
@@ -242,9 +242,12 @@ pub struct Registry<H> {
     watchers: Vec<Sink<Down>>,
     lives: u64,
     used: u64,
+    asked_seq: u64,
     /// When the registry stops taking turns and closes what is left: a
     /// shutdown's deadline, and `None` until one begins.
     shutdown_at: Option<Moment>,
+    /// Bounded filesystem jobs; cancelled and joined on drop.
+    fs: fs::FsJobs,
 }
 
 fn unknown(id: &str) -> Error {
@@ -254,17 +257,17 @@ fn unknown(id: &str) -> Error {
 /// Tells whoever sent `mail` that its session did not take it.
 fn refuse(mail: Mail, error: &Error) {
     match mail {
-        Mail::Subscribe(mut view) => {
-            view.send(Event::Fault(error.report(false)));
+        Mail::Subscribe { mut view, .. } => {
+            view.send(Event::Fault(lh_session::protocol::WireError::from(error)));
         }
         Mail::Read { mut reply, .. } => {
             reply.send(Err(error.clone()));
         }
         Mail::Submit { mut taken, .. } => {
-            taken.send(Err(error.report(false)));
+            taken.send(Err(lh_session::protocol::WireError::from(error)));
         }
         Mail::Warm { mut done, .. } => {
-            done.send(Err(error.report(false)));
+            done.send(Err(lh_session::protocol::WireError::from(error)));
         }
         // Unkeyed internal inputs have no remote sender.
         _ => {}
@@ -291,9 +294,16 @@ impl<H: Host> Registry<H> {
             watchers: Vec::new(),
             lives: 0,
             used: 0,
+            asked_seq: 0,
             shutdown_at: None,
+            fs: fs::FsJobs::new(),
         };
         (registry, mailbox)
+    }
+
+    /// Filesystem jobs at once, past which a delete, fork or restore is refused.
+    pub fn fs_most(&mut self, most: usize) {
+        self.fs.most = most;
     }
 
     pub fn inbox(&self) -> Sender<Post> {
@@ -323,26 +333,14 @@ impl<H: Host> Registry<H> {
     }
 
     /// The thread's body: mail until `Close`, a tick when one is due.
-    pub fn run(mut self, mailbox: Receiver<Post>, clock: impl Fn() -> Moment) {
-        loop {
-            let due = self.deadline().map(|due| due.since(clock()));
-
-            let post = match due {
-                None => mailbox.recv().ok(),
-                Some(ms) => match mailbox.recv_timeout(Duration::from_millis(ms)) {
-                    Ok(post) => Some(post),
-                    Err(RecvTimeoutError::Timeout) => Some(Post::Tick),
-                    Err(RecvTimeoutError::Disconnected) => None,
-                },
-            };
-
-            let Some(post) = post else {
-                break;
-            };
-            if !self.deliver(post, clock()) {
-                break;
-            }
-        }
+    pub fn run(self, mailbox: Receiver<Post>, clock: impl Fn() -> Moment) {
+        crate::run_until_deadline(
+            self,
+            mailbox,
+            |registry| registry.deadline().map(|due| due.since(clock())),
+            || Post::Tick,
+            |registry, post| registry.deliver(post, clock()),
+        );
     }
 
     /// Takes one piece of mail. False when the registry is done.
@@ -393,7 +391,27 @@ impl<H: Host> Registry<H> {
                 let briefs = self.known.values().map(|known| known.brief.clone());
                 let briefs = briefs.collect();
 
-                if watcher.send(Down::Briefs { briefs }) {
+                let mut pending: Vec<(u64, &str, &Asked)> = self
+                    .known
+                    .iter()
+                    .filter_map(|(id, known)| {
+                        known
+                            .asked
+                            .as_ref()
+                            .map(|(seq, asked)| (*seq, id.as_str(), asked))
+                    })
+                    .collect();
+                pending.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+
+                let ok = watcher.send(Down::Briefs { briefs })
+                    && pending.into_iter().all(|(_, id, asked)| {
+                        watcher.send(Down::Asked {
+                            session: id.to_owned(),
+                            asked: Some(asked.clone()),
+                        })
+                    });
+
+                if ok {
                     self.watchers.push(watcher);
                 }
             }
@@ -402,13 +420,12 @@ impl<H: Host> Registry<H> {
                 id,
                 back,
                 mut reply,
-            } => {
-                let done = match back {
-                    false => self.archive(&id),
-                    true => self.restore(&id),
-                };
-                let _ = reply.send(done);
-            }
+            } => match back {
+                false => {
+                    let _ = reply.send(self.archive(&id));
+                }
+                true => self.restore(&id, reply),
+            },
 
             Post::Delete { id, reply } => self.delete(&id, reply),
 
@@ -426,6 +443,7 @@ impl<H: Host> Registry<H> {
             }
 
             Post::Shutdown => {
+                self.fs.cancel();
                 self.close_by(now);
                 let ids: Vec<_> = self.live.keys().cloned().collect();
                 for id in ids {
@@ -435,6 +453,7 @@ impl<H: Host> Registry<H> {
             }
 
             Post::Close => {
+                self.fs.cancel();
                 for entry in self.live.values() {
                     let _ = entry.handle.mail(Mail::Close);
                 }
@@ -472,12 +491,23 @@ impl<H: Host> Registry<H> {
         entry.told != Some(entry.mark) || self.known.get(id).is_some_and(runs)
     }
 
+    /// Where `id` sits on disk: a canonical id already in `self.known` skips
+    /// `read_dir` via `id::place`, falling back to `id::find` if a folded key
+    /// was recorded; unknown ids go straight through `id::find`.
+    pub(super) fn locate(&self, id: &str) -> Option<PathBuf> {
+        if self.known.contains_key(id) {
+            id::place(&self.root, id).or_else(|| id::find(&self.root, id))
+        } else {
+            id::find(&self.root, id)
+        }
+    }
+
     /// The directory of `id`. A child's is made if `make` and it is new.
     fn directory(&self, id: &str, make: bool) -> Result<Directory> {
         if !id::valid_id(id) {
             return Err(unknown(id));
         }
-        if let Some(path) = id::find(&self.root, id) {
+        if let Some(path) = self.locate(id) {
             return Directory::open(&path);
         }
         if !make {
@@ -485,7 +515,7 @@ impl<H: Host> Registry<H> {
         }
 
         let (parent, name) = id.rsplit_once('/').ok_or_else(|| unknown(id))?;
-        let parent = id::find(&self.root, parent).ok_or_else(|| unknown(id))?;
+        let parent = self.locate(parent).ok_or_else(|| unknown(id))?;
 
         let agents = parent.join("agents");
         file::create_dir(&agents)?;
@@ -727,10 +757,40 @@ impl<H: Host> Registry<H> {
             self.publish(&brief);
         }
 
+        let next_asked = report.asked.filter(|asked| {
+            let down = Down::Asked {
+                session: id.to_owned(),
+                asked: Some(asked.clone()),
+            };
+            crate::transport::encode(&down, crate::transport::LINE_LIMIT).is_ok()
+        });
+
+        let previous_asked = self.known.get(id).and_then(|known| known.asked.as_ref());
+        let (asked, notify_asked) = match (previous_asked, next_asked) {
+            (Some((seq, prev)), Some(next)) if prev == &next => (Some((*seq, next)), None),
+            (Some((seq, prev)), Some(next)) if prev.call.id == next.call.id => {
+                (Some((*seq, next.clone())), Some(Some(next)))
+            }
+            (_, Some(next)) => {
+                self.asked_seq = self.asked_seq.saturating_add(1);
+                (Some((self.asked_seq, next.clone())), Some(Some(next)))
+            }
+            (Some(_), None) => (None, Some(None)),
+            (None, None) => (None, None),
+        };
+
+        if let Some(asked) = notify_asked {
+            self.tell(&Down::Asked {
+                session: id.to_owned(),
+                asked,
+            });
+        }
+
         let given = self.known.get(id).and_then(|known| known.given);
 
         let known = Known {
             brief,
+            asked,
             answer: report.answer,
             views: report.views,
             told,

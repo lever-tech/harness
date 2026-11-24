@@ -15,7 +15,7 @@ use lh_host::{
     file::{self, Directory},
 };
 use lh_session::machine::{Input, Job, McpCall, ToolRequest};
-use lh_testkit::{TempDir, config, mcp_command, tempdir, write};
+use lh_testkit::{TempDir, mcp_command, profile, tempdir, write};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -37,7 +37,21 @@ struct Fixture {
 
 impl Fixture {
     /// Real configured workers, with optional wire faults and a shared or frozen injected clock.
-    fn new(offered: &[&str], env: &[(&str, &str)], shared_clock: bool) -> Self {
+    fn new(offered: Value, env: &[(&str, &str)], shared_clock: bool) -> Self {
+        Self::configured(offered, env, shared_clock, &[], true)
+    }
+
+    fn with_media(offered: Value, env: &[(&str, &str)], media: &[&str], has_shell: bool) -> Self {
+        Self::configured(offered, env, false, media, has_shell)
+    }
+
+    fn configured(
+        offered: Value,
+        env: &[(&str, &str)],
+        shared_clock: bool,
+        media: &[&str],
+        has_shell: bool,
+    ) -> Self {
         let root = tempdir();
         let path = root.path().join("config.json");
         let clock_path = root.path().join("clock");
@@ -47,12 +61,21 @@ impl Fixture {
             &clock_path,
             "2025-06-18",
         );
+        let mut p = profile("m", "http://127.0.0.1:1");
+        p["mcp"] = offered;
+        if !media.is_empty() {
+            p["model"]["media"] = json!(media);
+        }
+        if !has_shell {
+            p["shells"] = json!([]);
+        }
         write(
             &path,
-            config(
-                json!({"endpoint":"http://127.0.0.1:1","model":"m","mcp":offered,
-            "mcp_servers":{"fake":{"command":command}}}),
-            ),
+            json!({
+                "default": "fixture",
+                "servers": {"fake": {"command": command}},
+                "profiles": {"fixture": p},
+            }),
         );
         let mut config = Config::load(&path, None).unwrap();
         let mut variables: Vec<_> = std::env::vars_os().collect();
@@ -153,7 +176,11 @@ impl Fixture {
 /// List/describe are shared catalogs; calls reuse the process and retain structured/error semantics.
 #[test]
 fn listing_description_calls_errors_and_process_reuse() {
-    let mut fixture = Fixture::new(&["fake e*", "fake fail", "fake structured"], &[], true);
+    let mut fixture = Fixture::new(
+        json!([{"server": "servers/fake", "tools": ["e*", "fail", "structured"]}]),
+        &[],
+        true,
+    );
     let listed = fixture.run(json!({}));
     let text = listed.content.as_deref().unwrap();
     assert!(text.contains("echo: Gives its arguments back."));
@@ -180,7 +207,11 @@ fn listing_description_calls_errors_and_process_reuse() {
 /// Configuration lookup and catalog existence are leaves; authority is checked by the machine.
 #[test]
 fn missing_servers_and_unknown_catalog_tools_are_clear_errors() {
-    let mut fixture = Fixture::new(&["fake echo"], &[], true);
+    let mut fixture = Fixture::new(
+        json!([{"server": "servers/fake", "tools": ["echo"]}]),
+        &[],
+        true,
+    );
     let id = fixture.start(json!({"server":"other"}), None);
     assert!(
         fixture
@@ -189,7 +220,7 @@ fn missing_servers_and_unknown_catalog_tools_are_clear_errors() {
             .contains("unknown server \"other\"")
     );
     assert!(fixture.received().is_empty());
-    let mut all = Fixture::new(&["fake"], &[], true);
+    let mut all = Fixture::new(json!(["servers/fake"]), &[], true);
     let message = all.run(json!({"tool":"absent","arguments":{}}));
     assert_eq!(
         message.result.as_ref().unwrap().error.as_deref(),
@@ -212,7 +243,7 @@ fn missing_servers_and_unknown_catalog_tools_are_clear_errors() {
 /// Loaded JSON is strict, store saves whole output, and long text uses the shell's truncation envelope.
 #[test]
 fn frozen_load_store_and_capture_limits() {
-    let mut fixture = Fixture::new(&["fake"], &[], true);
+    let mut fixture = Fixture::new(json!(["servers/fake"]), &[], true);
     file::create_file(
         &fixture.root.path().join("tool-90.bin"),
         br#"{"loaded":[1]}"#,
@@ -271,7 +302,7 @@ fn frozen_load_store_and_capture_limits() {
 /// A server's failure publishes the preserved stderr immediately, not eventually after the result.
 #[test]
 fn failing_server_keeps_stderr_before_ran() {
-    let mut fixture = Fixture::new(&["fake"], &[], true);
+    let mut fixture = Fixture::new(json!(["servers/fake"]), &[], true);
     let message = fixture.run(json!({"tool":"crash","arguments":{}}));
     assert_eq!(
         message.result.as_ref().unwrap().error.as_deref(),
@@ -293,7 +324,7 @@ fn failing_server_keeps_stderr_before_ran() {
 /// Kill cancels the actual stdio request; the persistent server remains usable afterward.
 #[test]
 fn kill_cancels_mcp_and_the_server_can_answer_the_next_call() {
-    let mut fixture = Fixture::new(&["fake"], &[], false);
+    let mut fixture = Fixture::new(json!(["servers/fake"]), &[], false);
     let id = fixture.start(json!({"tool":"slow","arguments":{}}), None);
     assert!(lh_testkit::until(|| fixture
         .received()
@@ -327,7 +358,7 @@ fn kill_cancels_mcp_and_the_server_can_answer_the_next_call() {
 /// Provider-independent test time drives a real MCP timeout and forces the next call to restart it.
 #[test]
 fn mcp_timeout_stops_the_server_and_restarts_on_next_use() {
-    let mut fixture = Fixture::new(&["fake"], &[], true);
+    let mut fixture = Fixture::new(json!(["servers/fake"]), &[], true);
     let message = fixture.run(json!({"tool":"slow","arguments":{},"timeout":1}));
     assert_eq!(message.result.as_ref().unwrap().status, Status::Timeout);
     assert!(
@@ -355,7 +386,11 @@ fn mcp_timeout_stops_the_server_and_restarts_on_next_use() {
 /// A refused catalog is not evidence that a named tool is absent: the call is still sent once.
 #[test]
 fn catalog_failure_does_not_hide_a_valid_call() {
-    let mut fixture = Fixture::new(&["fake"], &[("LH_TEST_MCP_LIST_FAIL", "1")], true);
+    let mut fixture = Fixture::new(
+        json!(["servers/fake"]),
+        &[("LH_TEST_MCP_LIST_FAIL", "1")],
+        true,
+    );
     let message = fixture.run(json!({"tool":"echo","arguments":{"a":1}}));
     assert_eq!(message.result.as_ref().unwrap().exit_code, Some(0));
     assert_eq!(
@@ -371,12 +406,15 @@ fn catalog_failure_does_not_hide_a_valid_call() {
 /// A wire-size overflow preserves a bounded prefix without poisoning the shared process.
 #[test]
 fn oversized_answer_keeps_prefix_and_server() {
-    let mut fixture = Fixture::new(&["fake"], &[("LH_TEST_MCP_OVERSIZED", "1")], true);
+    let mut fixture = Fixture::new(
+        json!(["servers/fake"]),
+        &[("LH_TEST_MCP_OVERSIZED", "1")],
+        true,
+    );
     let message = fixture.run(json!({"tool":"huge","arguments":{}}));
     let result = message.result.as_ref().unwrap();
     assert_eq!(result.status, Status::Limit);
     assert!(result.value.as_ref().unwrap().partial);
-    assert_eq!(result.artifact, None);
     assert_eq!(result.error.as_deref(), Some("OutputLimit"));
     assert!(
         message

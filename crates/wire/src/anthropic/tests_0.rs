@@ -3,7 +3,7 @@ use crate::feed;
 use lh_testkit::fuzz;
 fn tool() -> Vec<Value> {
     let prompt = include_str!("../../../config/src/prompts/shell.md");
-    vec![conversation::shell_schema("shell", prompt, 60, &[], "")]
+    vec![conversation::shell_schema("shell", prompt, 60, &[], "", lh_core::argv::InputMode::Arg)]
 }
 fn stream(values: &[Value]) -> String {
     let event = |value: &Value| {
@@ -612,4 +612,23 @@ fn an_odd_usage_object_leaves_the_counts_unknown_not_the_reply_failed() {
         assert_eq!(reply.message.content.as_deref(), Some("hi"), "{usage}");
         assert!(reply.usage.is_none(), "{usage}");
     }
+}
+
+#[test]
+fn multiple_message_deltas_nullable_stop_reason_and_context_window_exceeded() {
+    let mut values = vec![start(json!([]))];
+    values.extend(block(0, json!({"type":"text","text":"ok"}), &[]));
+    values.push(json!({"type":"message_delta","delta":{"stop_reason":null},"usage":{"output_tokens":3}}));
+    values.push(json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}}));
+    values.push(json!({"type":"message_delta","delta":{"stop_reason":null},"usage":{"output_tokens":9}}));
+    values.push(json!({"type":"message_stop"}));
+
+    let reply = decoded(&values).unwrap();
+    assert_eq!(reply.message.content.as_deref(), Some("ok"));
+    assert_eq!(reply.usage.unwrap().completion_tokens, 9);
+
+    let mut overflow = vec![start(json!([]))];
+    overflow.extend(block(0, json!({"type":"text","text":"cut"}), &[]));
+    overflow.extend(end("model_context_window_exceeded"));
+    assert_eq!(decoded(&overflow).unwrap_err().name(), Error::CONTEXT_TOO_LARGE);
 }

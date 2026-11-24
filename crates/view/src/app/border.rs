@@ -7,7 +7,6 @@ use crate::{
     composer_paint::left_room,
     page::{self, Zoom, lines::live::Live},
 };
-use lh_core::usage::dollars;
 use lh_front::{Line, border::Part, line::Style, width::columns};
 
 impl App {
@@ -31,7 +30,7 @@ impl App {
     /// What the border says at its right: the answers where there are any,
     /// else the parts the file lists that fit after the identity.
     fn right(&self, identity: &Line, width: usize) -> Line {
-        let live = Live::new(&self.view.mirror, self.view.status_ms);
+        let live = Live::new(&self.view.mirror, self.view.mirror.status_ms());
         let phase = live.phase(self.now_ms);
 
         // The answers take the whole width: they are what the person is to
@@ -77,10 +76,15 @@ impl App {
 
         // A question can still be waiting without having the keys: the
         // key that reads it whole is said with it, where it fits.
-        if self.view.question().is_some() {
-            let mut waiting = vec!["approval deferred".into()];
+        let deferred = self.queued().len();
+        if deferred > 0 {
+            let label = match deferred {
+                1 => "approval deferred".into(),
+                n => format!("approval deferred ({n})"),
+            };
+            let mut waiting = vec![label];
 
-            if let Some(key) = chord(Action::Review, Focus::Question) {
+            if let Some(key) = chord(Action::Review, self.focus()) {
                 waiting.push(format!("{key} review"));
             }
 
@@ -115,35 +119,13 @@ impl App {
     /// For how long the provider still has the context, to the minute, or
     /// that it has let go and what the next request costs for it.
     fn cache(&self) -> Option<String> {
-        let held = self.held_ms()?;
-
-        if held > 0 {
-            return Some(format!("warm {}m", held.div_ceil(60_000)));
-        }
-
-        Some(match self.view.mirror.glance.cold_usd {
-            Some(cost) => format!("cold {}", dollars(cost)),
-            None => "cold".into(),
-        })
+        crate::cache_warmth(&self.view.mirror, self.wall_ms())
     }
 
     /// For how long the provider still has the context: nothing once it
-    /// has let go. `None` where nothing says: the model's record states no
-    /// lifetime, no request was counted, or a turn is at work, whose
-    /// requests keep the context there.
+    /// has let go.
     fn held_ms(&self) -> Option<u64> {
-        let view = &self.view;
-        let glance = &view.mirror.glance;
-
-        let counted = glance.measured.is_some() && glance.measured_ms > 0;
-        if !counted || view.mirror.status.is_some() {
-            return None;
-        }
-
-        let lifetime = glance.cache_ttl?.millis();
-        let age = self.wall_ms().saturating_sub(glance.measured_ms);
-
-        Some(lifetime.saturating_sub(age))
+        crate::cache_held_ms(&self.view.mirror, self.wall_ms())
     }
 
     /// When the border next changes with nothing happening: when a minute

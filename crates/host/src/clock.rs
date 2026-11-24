@@ -51,6 +51,8 @@ struct TestTime {
     moved: u64,
     /// Sleeps and explicit advances, serialized with absolute deadlines.
     slept: u64,
+    /// What `suspend` said the machine slept.
+    suspended: u64,
 }
 
 impl Clock {
@@ -184,11 +186,50 @@ impl Clock {
         )
     }
 
+    /// The milliseconds the machine has been suspended since boot: time a
+    /// `Moment` does not count, as `Instant` excludes it on macOS and Linux.
+    pub fn slept_ms(&self) -> u64 {
+        match &self.test {
+            Some(test) => test.time().suspended,
+            None => suspended_ms(),
+        }
+    }
+    /// A test clock's machine sleeps for `duration`, which no `Moment` sees.
+    pub fn suspend(&self, duration: Duration) {
+        let test = self.test.as_ref().expect("a test clock");
+        let mut time = test.time();
+        time.suspended = time.suspended.saturating_add(millis(duration));
+    }
+
     pub fn advance(&self, duration: Duration) {
         let test = self.test.as_ref().expect("a test clock");
         let mut time = test.time();
         time.slept = time.slept.saturating_add(millis(duration));
     }
+}
+
+/// A clock that counts sleep less one that does not.
+fn suspended_ms() -> u64 {
+    #[cfg(target_os = "macos")]
+    let clocks = Some((libc::CLOCK_MONOTONIC_RAW, libc::CLOCK_UPTIME_RAW));
+    #[cfg(target_os = "linux")]
+    let clocks = Some((libc::CLOCK_BOOTTIME, libc::CLOCK_MONOTONIC));
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let clocks: Option<(libc::clockid_t, libc::clockid_t)> = None;
+
+    let read = |clock| {
+        let mut time = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: a writable timespec for a clock the system names.
+        unsafe { libc::clock_gettime(clock, &mut time) };
+        (time.tv_sec as u64) * 1000 + (time.tv_nsec as u64) / 1_000_000
+    };
+
+    clocks.map_or(0, |(with, without)| {
+        read(with).saturating_sub(read(without))
+    })
 }
 
 /// Whether `fd` has input, or hung up, within `wait` of real time.

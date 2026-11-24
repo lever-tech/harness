@@ -1,20 +1,26 @@
 //! A summary is a request stage; only its successful edit changes context.
-use super::{Effect, Machine, Now, Stage};
+use super::{Effect, Machine, Now, request::RequestMode};
 use crate::record::{Edit, EditKind, Entry, Outcome, Record};
 use lh_core::{
-    compaction::{Policy, estimate, overhead},
+    compaction::{Policy, estimate},
     conversation::{Message, PROMPT_LIMIT, Prompt, Role, TEXT_LIMIT},
     error::{Error, Fact, Result},
     record::Frame,
     text,
 };
-use std::slice;
 
 const INSTRUCTION: &str = concat!(
     "Summarize the conversation for continuation. Preserve the user's goal, ",
     "instructions, decisions, important facts, work completed, failures and next steps. ",
     "Be concise and concrete; do not continue the task.",
 );
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CompactMode {
+    Auto,
+    Forced,
+    Manual,
+}
 
 pub(super) struct Compacting {
     policy: Policy,
@@ -23,7 +29,7 @@ pub(super) struct Compacting {
     prompt: Message,
     pub(super) frame: Frame,
     pub(super) messages: Vec<Message>,
-    manual: bool,
+    mode: CompactMode,
     reduced: bool,
 }
 
@@ -44,21 +50,13 @@ impl Machine {
         let start = measured.map_or(0, |_| self.state.measured_len());
         let unmeasured = &self.state.context()[start..];
 
-        let additions = unmeasured.iter().fold(0_u64, |tokens, slot| {
-            let message = slice::from_ref(slot.message.as_ref());
-            let estimate = estimate(message);
-
-            tokens.saturating_add(estimate)
-        });
+        let additions = unmeasured
+            .iter()
+            .fold(0_u64, |tokens, slot| tokens.saturating_add(slot.tokens));
 
         let base = match measured {
             Some(usage) => usage.prompt_tokens,
-            None => {
-                let frame = self.state.frame().expect("a turn has a frame");
-                let system = estimate(&[frame.system()]);
-
-                system.saturating_add(overhead(frame))
-            }
+            None => self.state.frame_overhead().expect("a turn has a frame"),
         };
 
         base.saturating_add(additions)
@@ -84,7 +82,7 @@ impl Machine {
     /// New work has a source after the latest checkpoint. A retained tail
     /// predates that checkpoint and must not trigger summaries of itself;
     /// nor is a note work.
-    fn has_new_work(&self) -> bool {
+    pub(super) fn has_new_work(&self) -> bool {
         let context = self.state.context();
         let checkpoints = context
             .iter()
@@ -111,14 +109,8 @@ impl Machine {
 
     /// Starts an idle, compaction-only turn. A busy or empty session echoes
     /// the sender's identity without taking a prompt or writing a record.
-    pub(super) fn manual_compact(
-        &mut self,
-        client: String,
-        key: u64,
-        focus: Option<String>,
-        now: Now,
-    ) -> Result<()> {
-        let error = if !matches!(self.stage, Stage::Idle) {
+    pub(super) fn manual_compact(&mut self, focus: Option<String>, now: Now) -> Result<()> {
+        let error = if !self.is_idle() {
             Some(Error::new("SessionBusy"))
         } else if self.state.frame().is_none() || !self.has_new_work() {
             Some(Error::new("NothingToCompact"))
@@ -127,12 +119,12 @@ impl Machine {
         };
 
         if let Some(error) = error {
-            self.effects.push(Effect::Refused { client, key, error });
+            self.effects.push(Effect::Refused(error));
             return Ok(());
         }
 
         self.start_turn(now)?;
-        self.start_compact(focus, true, now)
+        self.start_compact(focus, CompactMode::Manual, now)
     }
 
     /// Freezes the policy and source selection, then asks for a summary.
@@ -140,35 +132,41 @@ impl Machine {
     pub(super) fn start_compact(
         &mut self,
         focus: Option<String>,
-        manual: bool,
+        mode: CompactMode,
         now: Now,
     ) -> Result<()> {
-        let prepared = self.prepare_compact(focus, manual);
-
-        match prepared {
-            Ok(compacting) => self.compacting = Some(compacting),
-            Err(error) if manual => return self.finish(Outcome::Failed, Some(error), now),
+        let mut compacting = match self.prepare_compact(focus, mode) {
+            Ok(compacting) => Box::new(compacting),
+            Err(error) if mode == CompactMode::Manual => {
+                return self.finish(Outcome::Failed, Some(error), now);
+            }
             Err(_) => {
                 self.summary_failed = true;
 
-                if !self.fits() {
+                if mode == CompactMode::Forced || !self.fits() {
                     return self.finish(Outcome::Failed, Some(paused()), now);
                 }
 
                 return self.step(now);
             }
+        };
+
+        // After a reply already overflowed the same model without output masking,
+        // an unreduced summary adds the instruction and cannot fit; start reduced.
+        let start_reduced = mode == CompactMode::Forced
+            && compacting.policy.summary_model.is_none()
+            && !compacting.policy.mask_outputs;
+
+        if let Err(error) = self.summary_input(&mut compacting, start_reduced) {
+            return self.compact_failed(compacting, error, now);
         }
 
-        if let Err(error) = self.summary_input(false) {
-            return self.compact_failed(error, now);
-        }
-
-        self.request(1, Default::default(), now)
+        self.request(RequestMode::Summary(compacting).into(), now)
     }
 
     /// Adds focus to the instruction and selects stable sources to retain.
     /// The synthetic system entry serves the policy, not the stored context.
-    fn prepare_compact(&self, focus: Option<String>, manual: bool) -> Result<Compacting> {
+    fn prepare_compact(&self, focus: Option<String>, mode: CompactMode) -> Result<Compacting> {
         let policy = self.config.compaction.clone();
         policy.check()?;
 
@@ -214,20 +212,19 @@ impl Machine {
             prompt,
             frame,
             messages: Vec::new(),
-            manual,
+            mode,
             reduced: false,
         })
     }
 
     /// Builds summary input without changing context. An oversized input gets
     /// one deterministic reduction, and an unchanged reduction is never sent.
-    fn summary_input(&mut self, reduced: bool) -> Result<()> {
+    fn summary_input(&self, compacting: &mut Compacting, reduced: bool) -> Result<()> {
         let window = self.window();
         // What the provider counted, not the local estimate: opaque replay
         // weighs its sealed size here but fewer tokens there, and an estimate
         // above the window must not refuse input the provider would take.
         let used = self.context_tokens();
-        let compacting = self.compacting.as_mut().expect("summary stage");
         compacting.reduced = reduced;
 
         let mut input = compacting.policy.input(&compacting.original, reduced)?;
@@ -251,7 +248,7 @@ impl Machine {
                 return Err(paused());
             }
 
-            return self.summary_input(true);
+            return self.summary_input(compacting, true);
         }
 
         let messages = input.into_iter().skip(1);
@@ -262,24 +259,28 @@ impl Machine {
 
     /// Tries the single overflow recovery or ends the summary unchanged.
     /// Only an unreduced automatic failure may continue with fitting context.
-    pub(super) fn compact_failed(&mut self, error: Error, now: Now) -> Result<()> {
-        let compacting = self.compacting.as_ref();
-        let manual = compacting.is_none_or(|compact| compact.manual);
-        let reduced = compacting.is_some_and(|compact| compact.reduced);
-
-        if overflow(&error) && self.compacting.is_some() && !reduced {
-            if self.summary_input(true).is_ok() {
-                return self.request(1, Default::default(), now);
+    pub(super) fn compact_failed(
+        &mut self,
+        mut compacting: Box<Compacting>,
+        error: Error,
+        now: Now,
+    ) -> Result<()> {
+        if overflow(&error) && !compacting.reduced {
+            if self.summary_input(&mut compacting, true).is_ok() {
+                return self.request(RequestMode::Summary(compacting).into(), now);
             }
 
             return self.finish(Outcome::Failed, Some(paused()), now);
         }
 
-        self.compacting = None;
         self.summary_failed = true;
 
-        if manual || reduced || !self.fits() {
-            let error = if !self.fits() { paused() } else { error };
+        if compacting.mode != CompactMode::Auto || compacting.reduced || !self.fits() {
+            let error = if compacting.mode == CompactMode::Forced || !self.fits() {
+                paused()
+            } else {
+                error
+            };
 
             return self.finish(Outcome::Failed, Some(error), now);
         }
@@ -292,7 +293,12 @@ impl Machine {
     /// The context it begins says what the session works with as a
     /// conversation's first does, before its first prompt: of all that
     /// what it keeps does not say.
-    pub(super) fn summarized(&mut self, summary: Message, now: Now) -> Result<()> {
+    pub(super) fn summarized(
+        &mut self,
+        compacting: Box<Compacting>,
+        summary: Message,
+        now: Now,
+    ) -> Result<()> {
         let content_valid = summary
             .content
             .as_ref()
@@ -301,10 +307,8 @@ impl Machine {
             summary.role == Role::Assistant && summary.tool_calls.is_empty() && content_valid;
 
         if !valid {
-            return self.compact_failed(Error::new("InvalidSummary"), now);
+            return self.compact_failed(compacting, Error::new("InvalidSummary"), now);
         }
-
-        let compacting = self.compacting.take().expect("summary stage");
         let mut checkpoint = Message::text(Role::Assistant, summary.content.unwrap());
         checkpoint.prompt = Some(Prompt::Checkpoint);
 
@@ -325,7 +329,7 @@ impl Machine {
         };
         self.append(Record::Edit(edit))?;
 
-        if compacting.manual {
+        if compacting.mode == CompactMode::Manual {
             self.finish(Outcome::Completed, None, now)
         } else {
             self.step(now)
@@ -336,24 +340,28 @@ impl Machine {
 /// Tells the caller how to make progress without sending oversized context.
 pub(super) fn paused() -> Error {
     let reason = "context does not fit; reduce the input, edit the context, or select a larger-window profile before continuing";
-    let error = Error::new("ContextTooLarge");
+    let error = Error::new(Error::CONTEXT_TOO_LARGE);
 
     error.with(Fact::Reason(reason.into()))
 }
 
 /// Recognizes explicit context errors and provider explanations of overflow.
-fn overflow(error: &Error) -> bool {
-    if matches!(error.name(), "ContextTooLarge" | "ContextLengthExceeded") {
+pub(super) fn overflow(error: &Error) -> bool {
+    if matches!(
+        error.name(),
+        Error::CONTEXT_TOO_LARGE | "ContextLengthExceeded"
+    ) {
         return true;
     }
 
-    error.facts().iter().any(|fact| {
-        let reason = match fact {
-            Fact::Reason(reason) | Fact::Detail(_, reason) => reason.to_ascii_lowercase(),
-            _ => return false,
-        };
-        let words = ["length", "window", "exceed", "too long"];
+    error.facts().iter().any(|fact| match fact {
+        Fact::Provider(provider) => provider.is_overflow(),
+        Fact::Reason(reason) | Fact::Detail(_, reason) => {
+            let reason = reason.to_ascii_lowercase();
+            let words = ["length", "window", "exceed", "too long"];
 
-        reason.contains("context") && words.iter().any(|word| reason.contains(word))
+            reason.contains("context") && words.iter().any(|word| reason.contains(word))
+        }
+        _ => false,
     })
 }

@@ -152,9 +152,12 @@ fn stored_stdout_and_later_diagnostic_load_never_mix() {
         json!({"command":"cat", "load":"0/stderr"}),
         json!({"load":"0/stderr"}),
     ];
-    let calls: Vec<_> = arguments.iter().enumerate().map(|(index, arguments)| {
-        json!({"index":index,"id":format!("c{index}"),"type":"function","function":{"name":"shell","arguments":arguments.to_string()}})
-    }).collect();
+    let calls = arguments.iter().enumerate();
+    let calls: Vec<_> = calls
+        .map(|(index, arguments)| {
+            lh_testkit::tool_call(index, &format!("c{index}"), "shell", arguments.clone())
+        })
+        .collect();
     let peer = Peer::start(vec![
         response(&chat(Some(json!(calls)))),
         response(&chat(None)),
@@ -220,15 +223,16 @@ fn stdout_limit_stops_the_command_and_marks_both_values_partial() {
 
 #[test]
 fn a_shells_output_bytes_bound_what_the_model_reads() {
-    let wide = json!([{"index":0,"id":"wide","type":"function","function":{
-        "name":"shell",
-        "arguments":json!({"command":"head -c 5000 /dev/zero | tr '\\0' x"}).to_string(),
-    }}]);
+    let wide = json!([lh_testkit::call(
+        0,
+        "wide",
+        "head -c 5000 /dev/zero | tr '\\0' x"
+    )]);
     let peer = Peer::start(vec![response(&chat(Some(wide))), response(&chat(None))]);
     let mut session = Session::configured(
         &peer.url,
         "chat_completions",
-        json!({"shells": {"shell": {"command": ["/bin/sh", "-c"], "cwd": "$target", "target": "$PWD", "output_bytes": 1024}}}),
+        json!({"shells": lh_testkit::default_shell(json!({"command": ["/bin/sh", "-c"], "cwd": "$target", "target": "$PWD", "output_bytes": 1024}))}),
     );
     session.prompt();
     let records = session.finish();
@@ -248,12 +252,9 @@ fn a_shells_timeout_s_is_the_deadline_of_a_call_that_names_none() {
     let marker = elsewhere.path().join("ready");
     // A shell that says it started, then outlasts any deadline a test waits for.
     let slow = format!("printf ready > '{}'; exec sleep 100", marker.display());
-    let ask = json!([{"index":0,"id":"slow","type":"function","function":{
-        "name":"shell",
-        "arguments":json!({"command": slow}).to_string(),
-    }}]);
+    let ask = json!([lh_testkit::call(0, "slow", &slow)]);
     let peer = Peer::start(vec![response(&chat(Some(ask))), response(&chat(None))]);
-    let limits = json!({"shells": {"shell": {"command": ["/bin/sh", "-c"], "cwd": "$target", "target": "$PWD", "timeout_s": 30}}});
+    let limits = json!({"shells": lh_testkit::default_shell(json!({"command": ["/bin/sh", "-c"], "cwd": "$target", "target": "$PWD", "timeout_s": 30}))});
     let mut session = Session::configured(&peer.url, "chat_completions", limits);
     session.prompt();
     // The clock only moves once the call runs: a deadline before it would race a shell not started.
@@ -280,4 +281,71 @@ fn tool_message(records: &[Record]) -> lh_core::conversation::Message {
     };
 
     *(records.iter()).find_map(found).expect("a shell ran")
+}
+
+#[test]
+fn shell_view_preserves_value_in_objects_for_subsequent_load() {
+    let png = super::tiny_png();
+    let png_path = tempdir();
+    let file_path = png_path.path().join("shot.png");
+    fs::write(&file_path, &png).unwrap();
+
+    let calls = json!([
+        {
+            "index": 0,
+            "id": "view-call",
+            "type": "function",
+            "function": {
+                "name": "shell",
+                "arguments": json!({
+                    "command": format!("cat '{}'", file_path.display()),
+                    "view": true,
+                }).to_string(),
+            }
+        },
+        {
+            "index": 1,
+            "id": "load-call",
+            "type": "function",
+            "function": {
+                "name": "shell",
+                "arguments": json!({
+                    "command": "wc -c | tr -d ' \n'",
+                    "load": "0",
+                }).to_string(),
+            }
+        }
+    ]);
+    let peer = Peer::start(vec![response(&chat(Some(calls))), response(&chat(None))]);
+    let mut session = Session::configured(
+        &peer.url,
+        "chat_completions",
+        json!({"model": {"media": ["image/png"]}}),
+    );
+    session.prompt();
+    let records = session.finish();
+    let messages: Vec<_> = records
+        .iter()
+        .filter_map(|record| match record {
+            Record::Message { message, .. } if message.role == Role::Tool => Some(message),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(messages.len(), 2);
+
+    // Call 0 (`view: true`) attached the PNG AND preserved `result.value` in `objects/`.
+    assert_eq!(messages[0].files.len(), 1);
+    let value0 = messages[0]
+        .result
+        .as_ref()
+        .unwrap()
+        .value
+        .as_ref()
+        .expect("view: true within VALUE_LIMIT preserves result.value");
+    assert_eq!(bytes(&session, value0), png);
+
+    // Call 1 loaded call 0 by ordinal `"0"` and got the exact PNG byte count.
+    let value1 = messages[1].result.as_ref().unwrap().value.as_ref().unwrap();
+    assert_eq!(bytes(&session, value1), png.len().to_string().as_bytes());
+    peer.finish();
 }

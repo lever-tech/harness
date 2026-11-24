@@ -30,7 +30,10 @@ fn fixture(provider: &Peer) -> TempDir {
     // Share the daemon fixture, but exercise the default policy, not an explicit ask rule.
     let path = root.path().join("config.json");
     let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    config.as_object_mut().unwrap().remove("policy");
+    config["profiles"]["fixture"]
+        .as_object_mut()
+        .unwrap()
+        .remove("policy");
     write(&path, config);
     assert!(root.path().join("daemon/daemon.sock").as_os_str().len() < 104);
     root
@@ -479,7 +482,6 @@ fn attach_prompt_quit_and_reattach_keep_history_and_owner() {
     second.shown("finished");
     second.quit();
     assert!(owner.alive());
-    owner.stop(libc::SIGTERM);
     assert_eq!(provider.finish().len(), 1);
 }
 
@@ -487,7 +489,7 @@ fn attach_prompt_quit_and_reattach_keep_history_and_owner() {
 fn what_the_command_line_asks_for_is_done_in_the_session_it_opens() {
     let provider = Peer::start(vec![response(&chat(None))]);
     let root = fixture(&provider);
-    let (mut owner, connection) = Owner::start(root.path());
+    let (owner, connection) = Owner::start(root.path());
     drop(connection);
 
     let asked = ["--name", "errand", "--prompt", "said on the way in"];
@@ -515,7 +517,6 @@ fn what_the_command_line_asks_for_is_done_in_the_session_it_opens() {
         String::from_utf8_lossy(&refused.stderr)
     );
 
-    owner.stop(libc::SIGTERM);
     assert_eq!(provider.finish().len(), 1);
 }
 
@@ -536,7 +537,7 @@ fn attach_approval_allow_then_later_return_and_deny() {
         response(&chat(None)),
     ]);
     let root = fixture(&provider);
-    let (mut owner, connection) = Owner::start(root.path());
+    let (owner, connection) = Owner::start(root.path());
     drop(connection);
     let mut tty = Pty::attach(root.path(), &owner.state, None);
     let session = tty.session(&owner.state);
@@ -578,7 +579,6 @@ fn attach_approval_allow_then_later_return_and_deny() {
     );
     assert_eq!(policies[1].approval, Some(lh_core::policy::Approval::Deny));
     tty.quit();
-    owner.stop(libc::SIGTERM);
     assert_eq!(provider.finish().len(), 4);
 }
 
@@ -602,7 +602,7 @@ fn attach_pre_question_key_cannot_grant_approval() {
         }
     });
     let root = fixture(&provider);
-    let (mut owner, mut connection) = Owner::start(root.path());
+    let (owner, mut connection) = Owner::start(root.path());
     let mut tty = Pty::attach(root.path(), &owner.state, None);
     let session = tty.session(&owner.state);
     tty.send(b"go\r");
@@ -621,6 +621,7 @@ fn attach_pre_question_key_cannot_grant_approval() {
     connection
         .send(&Up::Subscribe {
             session: session.clone(),
+            after: None,
         })
         .unwrap();
     let mut asked = false;
@@ -652,8 +653,6 @@ fn attach_pre_question_key_cannot_grant_approval() {
     tty.finished(&owner.state, &session, 1);
     assert!(!root.path().join("forbidden").exists());
     tty.quit();
-    drop(connection);
-    owner.stop(libc::SIGTERM);
     assert_eq!(provider.finish().len(), 2);
 }
 
@@ -811,7 +810,93 @@ fn an_unknown_session_on_a_pty_fails_before_changing_terminal_modes() {
     assert_eq!(after.c_cflag, tty.before.c_cflag);
     assert_eq!(after.c_cc, tty.before.c_cc);
     assert!(owner.alive());
-    owner.stop(libc::SIGTERM);
+    assert!(provider.finish().is_empty());
+}
+
+#[test]
+fn attach_rejects_invalid_keys_before_creating_a_daemon_session() {
+    let provider = Peer::start(vec![]);
+    let root = fixture(&provider);
+    let path = root.path().join("config.json");
+    let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    config
+        .as_object_mut()
+        .unwrap()
+        .insert("keys".into(), json!({"ctrl+i": "stop"}));
+    write(&path, config);
+
+    let (owner, mut connection) = Owner::start(root.path());
+    let mut tty = Pty::attach(root.path(), &owner.state, None);
+    let mut status = None;
+    tty.until("invalid-key exit", |tty| {
+        status = tty.child.try_wait().unwrap();
+        status.is_some()
+    });
+    tty.read();
+
+    assert!(!status.unwrap().success());
+    let output = String::from_utf8_lossy(&tty.output);
+    assert!(
+        output.contains("InvalidKey") && output.contains("ctrl+i"),
+        "{output:?}"
+    );
+    assert!(
+        !output.contains("\x1b[?1049h"),
+        "must not enter the alternate screen: {output:?}"
+    );
+
+    // Confirm no session was created in the daemon.
+    connection.send(&Up::Watch).unwrap();
+    let briefs = loop {
+        if let Ok(Down::Briefs { briefs }) = connection.events.recv_timeout(HANG) {
+            break briefs;
+        }
+    };
+    assert!(
+        briefs.is_empty(),
+        "attach created a session before validating keys: {briefs:?}"
+    );
+
+    assert!(provider.finish().is_empty());
+}
+
+#[test]
+fn next_rejects_invalid_keys_before_connecting() {
+    let provider = Peer::start(vec![]);
+    let root = fixture(&provider);
+    let path = root.path().join("config.json");
+    let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    config
+        .as_object_mut()
+        .unwrap()
+        .insert("keys".into(), json!({"ctrl+i": "stop"}));
+    write(&path, config);
+
+    // No daemon is started: `next` must reject `keys` before trying to connect
+    // or spawn a daemon.
+    let state = root.path().join("daemon");
+    let mut tty = Pty::command(root.path(), &state, "next", &[], &[]);
+    let mut status = None;
+    tty.until("invalid-key next exit", |tty| {
+        status = tty.child.try_wait().unwrap();
+        status.is_some()
+    });
+    tty.read();
+
+    assert!(!status.unwrap().success());
+    let output = String::from_utf8_lossy(&tty.output);
+    assert!(
+        output.contains("InvalidKey") && output.contains("ctrl+i"),
+        "{output:?}"
+    );
+    assert!(
+        !output.contains("\x1b[?1049h"),
+        "must not enter the alternate screen: {output:?}"
+    );
+    assert!(
+        !state.join("daemon.sock").exists(),
+        "next must not connect or start a daemon before validating keys"
+    );
     assert!(provider.finish().is_empty());
 }
 

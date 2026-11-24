@@ -9,14 +9,17 @@ impl Server {
         remote: &RemoteMcp,
         name: &str,
         context: Option<&credentials::Context>,
+        client: Arc<crate::http::Client>,
         until: Until<'_>,
         clock: &Clock,
     ) -> Result<Self, Failure> {
+        let oauth_server = remote.oauth.as_ref().map(|_| name);
         let credentials = credentials::Shared::new(
-            credentials::make(remote, context, name, clock).map_err(credentials::failure)?,
+            credentials::make(remote, context, name, client.clone(), clock)
+                .map_err(|error| credentials::failure(error, oauth_server))?,
         );
         Self::remote_with(remote, until, clock, |dialect| {
-            let mut http = http::Http::new(remote, dialect, clock)?;
+            let mut http = http::Http::new(remote, name, dialect, client.clone())?;
             http.credentials(Box::new(credentials.clone()));
             Ok(Box::new(http))
         })

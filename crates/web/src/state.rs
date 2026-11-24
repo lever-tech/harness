@@ -21,6 +21,18 @@ pub struct Answer<'a> {
     pub refused: Option<Refused>,
     /// No connection is up and one should be made.
     pub reconnect: bool,
+    /// One-line notification when a session transitions to needing attention.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notify: Option<String>,
+    /// A queued prompt of this page's withdrawn back to the draft.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub withdrawn: Option<&'a Withdrawn>,
+    /// What a command the person ran asks of them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ask: Option<&'a Ask>,
+    /// Text for the draft, at its caret.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub insert: Option<&'a str>,
 }
 
 /// A session as it stands now.
@@ -33,14 +45,17 @@ pub struct State {
     /// agreed.
     pub connection: &'static str,
     pub selected: Option<String>,
-    /// The list, in the order every client shows it.
-    pub sessions: Vec<Row>,
+    /// The list, in the order every client shows it. Omitted when unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sessions: Option<Vec<Row>>,
     /// Every session the owner's briefs hold, by id: the ones the list
     /// shows, the agents it leaves out, and a session nothing was sent to
-    /// yet. Each of them is one a page may select; one that is not here is
-    /// no session to go back to until it is listed again.
-    pub known: Vec<String>,
-    pub profiles: Vec<String>,
+    /// yet. Omitted when unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub known: Option<Vec<String>>,
+    /// Profiles available to create or switch to. Omitted when unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profiles: Option<Vec<String>>,
     /// A session was asked for and is not made yet.
     pub creating: bool,
     /// The session shown has said where its records begin and could take a
@@ -56,9 +71,17 @@ pub struct State {
     /// stays here, where the person can take it, until they put it away.
     pub recovered: Option<Recovered>,
     /// What of the session shown is read, outermost first, bounded.
-    pub blocks: Vec<BlockOut>,
+    /// Omitted when unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocks: Option<Vec<BlockOut>>,
+    /// What the session shown runs on, has spent and holds, in one line.
+    pub meta: Option<String>,
     /// What its running turn is doing, where it runs.
-    pub phase: Option<String>,
+    pub phase: Option<PhaseOut>,
+    /// A scheduled provider retry, when one is waiting.
+    pub retry: Option<RetryOut>,
+    /// A session fault the owner reported, if any.
+    pub fault: Option<String>,
     /// What a stop must say to be about this turn and no other.
     pub stop_token: Option<String>,
     /// What a Continue must say to be about the turn the log ended last and
@@ -68,8 +91,6 @@ pub struct State {
     /// The call waiting for the person, with everything it would run, or
     /// nothing where the call is not on screen whole.
     pub question: Option<QuestionOut>,
-    /// The owner waits for approval, even if this exchange cannot show the full request.
-    pub approval_waiting: bool,
     /// There are records before the window shown.
     pub older: bool,
     /// Load Earlier can make another request within this window's limits.
@@ -83,6 +104,16 @@ pub struct State {
     /// When the end in sight will have been there long enough to count, on
     /// the page's own clock, if it is in sight at all.
     pub seen_due: Option<u64>,
+}
+
+/// What a command needs before it runs: text, or one of its choices.
+#[derive(Serialize)]
+pub struct Ask {
+    pub name: &'static str,
+    /// A text field, with what it holds to begin with.
+    pub text: Option<String>,
+    /// Each as its label and the value the command runs with.
+    pub choices: Vec<(String, String)>,
 }
 
 /// One session of the list.
@@ -139,6 +170,17 @@ pub struct QuestionOut {
     /// What the answer of this exchange must say: it is about this call in
     /// this session on this connection, and no other.
     pub token: String,
+    /// The session whose call waits for approval (the selected session or a
+    /// descendant beneath it).
+    pub session: String,
+    /// Relative child path beneath the selected session, or `None` when the
+    /// selected session itself is asking.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    /// Total unanswered approvals queued in this subtree when more than one
+    /// waits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queued: Option<usize>,
     /// The tool as the model called it.
     pub tool: String,
     /// Its arguments, exactly as they were recorded.
@@ -165,5 +207,26 @@ pub struct Recovered {
 pub struct Refused {
     pub session: String,
     /// The text, for the draft: a refusal returns a prompt to the person.
+    pub text: String,
+}
+
+/// What a running turn is doing, as worded by the coordinator.
+#[derive(Serialize)]
+pub struct PhaseOut {
+    pub label: String,
+    pub active: bool,
+}
+
+/// A scheduled provider retry: which attempt and how long until it fires.
+#[derive(Serialize)]
+pub struct RetryOut {
+    pub attempt: u32,
+    pub in_ms: u64,
+}
+
+/// A queued prompt of this page's that was withdrawn and returned to the draft.
+#[derive(Serialize)]
+pub struct Withdrawn {
+    pub session: String,
     pub text: String,
 }

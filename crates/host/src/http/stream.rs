@@ -6,7 +6,7 @@ use crate::{
     cancel::{self, Flag},
     clock::Clock,
 };
-use lh_core::error::{Error, Result};
+use lh_core::error::{Error, Fact, Result};
 use rustls::{ClientConfig, ClientConnection, StreamOwned, pki_types::ServerName};
 use std::{
     io::{self, ErrorKind, Read, Write},
@@ -31,19 +31,26 @@ pub(super) const CONNECT: Duration = Duration::from_secs(15);
 /// connect is refused instead of adding another.
 const CONNECTS: usize = 16;
 static CONNECTING: AtomicUsize = AtomicUsize::new(0);
-/// The seconds a connection is silent before the system asks the peer
-/// whether it is still there, the seconds between two asks, and how many
-/// go unanswered before the connection is ended. A path that died without
-/// a word, as when the machine slept or changed networks while a reply was
-/// on its way, fails a read in half a minute, and the request is sent
-/// again: the idle timeout alone waits its whole length, and cannot tell
-/// such a path from a model that thinks. A silent connection that is asked
-/// is also one no address translator on the way forgets.
+/// The seconds a connection with nothing unanswered is silent before the
+/// system asks the peer whether it is still there, the seconds between two
+/// asks, and how many go unanswered before the connection is ended. A path
+/// that died without a word while a reply was on its way fails a read in
+/// half a minute, and the request is sent again: the idle timeout alone
+/// waits its whole length, and cannot tell such a path from a model that
+/// thinks. A silent connection that is asked is also one no address
+/// translator on the way forgets.
 const PROBE: [libc::c_int; 3] = [15, 5, 3];
 #[cfg(target_os = "macos")]
 const PROBE_AFTER: libc::c_int = libc::TCP_KEEPALIVE;
 #[cfg(not(target_os = "macos"))]
 const PROBE_AFTER: libc::c_int = libc::TCP_KEEPIDLE;
+/// A send the peer leaves unacknowledged ends the connection in half a
+/// minute, which the asks above do not cover: a pooled connection whose
+/// route changed fails its request instead of waiting the idle timeout.
+#[cfg(target_os = "macos")]
+const UNACKED: (libc::c_int, libc::c_int) = (0x80, 30); // TCP_RXT_CONNDROPTIME, seconds
+#[cfg(not(target_os = "macos"))]
+const UNACKED: (libc::c_int, libc::c_int) = (libc::TCP_USER_TIMEOUT, 30_000);
 
 /// Has the system ask the peer of `socket`, as `PROBE` says.
 fn probe(socket: &TcpStream) -> io::Result<()> {
@@ -53,6 +60,7 @@ fn probe(socket: &TcpStream) -> io::Result<()> {
         (libc::IPPROTO_TCP, PROBE_AFTER, after),
         (libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, every),
         (libc::IPPROTO_TCP, libc::TCP_KEEPCNT, times),
+        (libc::IPPROTO_TCP, UNACKED.0, UNACKED.1),
     ];
 
     for (level, name, value) in options {
@@ -94,13 +102,32 @@ impl Drop for Counted {
     }
 }
 
+/// Milliseconds of machine sleep after which what was open across it is
+/// taken as cut: the peer, or a router on the way, may have dropped the
+/// connection without a word, and waiting finds out only at a timeout.
+const SLEPT_MS: u64 = 10_000;
+
 #[derive(Clone, Copy)]
 struct Limits<'a> {
     flags: (&'a Flag, Option<&'a Flag>),
     clock: &'a Clock,
     deadline: Option<Instant>,
+    /// The clock's `slept_ms` when the request began.
+    slept: u64,
 }
-impl Limits<'_> {
+impl<'a> Limits<'a> {
+    fn new(
+        flags: (&'a Flag, Option<&'a Flag>),
+        clock: &'a Clock,
+        deadline: Option<Instant>,
+    ) -> Self {
+        Self {
+            flags,
+            clock,
+            deadline,
+            slept: clock.slept_ms(),
+        }
+    }
     fn check(self) -> Result<()> {
         cancel::check(self.flags.0)?;
         if let Some(flag) = self.flags.1 {
@@ -108,6 +135,11 @@ impl Limits<'_> {
         }
         if self.deadline.is_some_and(|end| self.clock.now() >= end) {
             return Err(Error::new("RequestTimeout"));
+        }
+        if self.clock.slept_ms() > self.slept + SLEPT_MS {
+            let why = Fact::Detail("why", "connection lost during sleep".into());
+            let slept = Fact::Detail("slept ms", self.clock.slept_ms().to_string());
+            return Err(Error::new("Suspended").with(why).with(slept));
         }
         Ok(())
     }
@@ -139,6 +171,10 @@ impl Read for Socket<'_> {
             self.socket.set_read_timeout(Some(tick))?;
         }
         let result = self.socket.read(buf);
+        // Data after a sleep: the path lived through it.
+        if matches!(result, Ok(1..)) {
+            self.limits.slept = self.limits.clock.slept_ms();
+        }
         self.limits.check()?;
         result
     }
@@ -172,12 +208,18 @@ enum Inner<'a> {
 pub(super) struct Idle {
     socket: TcpStream,
     tls: Option<Box<ClientConnection>>,
+    /// The clock's `slept_ms` when it was parked.
+    slept: u64,
 }
 impl Idle {
     /// Whether the peer may still take a request: nothing to read, not even
-    /// the end. A server that closed it, or said anything unasked, already
-    /// left; checking costs no byte of the next request.
-    pub(super) fn open(&self) -> bool {
+    /// the end, and no sleep since, whose lost end no read can see. A server
+    /// that closed it, or said anything unasked, already left; checking
+    /// costs no byte of the next request.
+    pub(super) fn open(&self, clock: &Clock) -> bool {
+        if clock.slept_ms() > self.slept + SLEPT_MS {
+            return false;
+        }
         let mut byte = [0];
         let peeked = (self.socket.set_nonblocking(true)).and_then(|()| self.socket.peek(&mut byte));
         let blocked = matches!(peeked, Err(ref e) if e.kind() == ErrorKind::WouldBlock);
@@ -199,7 +241,8 @@ impl Idle {
 }
 pub(super) struct Stream<'a> {
     inner: Inner<'a>,
-    idle: Duration,
+    /// The longest one read or write waits.
+    pub(super) idle: Duration,
     limits: Limits<'a>,
 }
 
@@ -251,11 +294,7 @@ pub(super) fn resolve(
     end: Instant,
     deadline: Option<Instant>,
 ) -> Result<Vec<SocketAddr>> {
-    let limits = Limits {
-        flags,
-        clock,
-        deadline,
-    };
+    let limits = Limits::new(flags, clock, deadline);
     let address = (host.to_owned(), port);
     bounded("lookup", limits, end, move || {
         (address.0.as_str(), address.1)
@@ -281,11 +320,7 @@ impl<'a> Stream<'a> {
         end: Instant,
         deadline: Option<Instant>,
     ) -> Result<Self> {
-        let limits = Limits {
-            flags,
-            clock,
-            deadline,
-        };
+        let limits = Limits::new(flags, clock, deadline);
         let timer = clock.clone();
         let socket = bounded("connect", limits, end, move || {
             let left = end.saturating_duration_since(timer.now());
@@ -396,11 +431,7 @@ impl<'a> Stream<'a> {
         clock: &'a Clock,
         deadline: Option<Instant>,
     ) -> Result<Self> {
-        let limits = Limits {
-            flags,
-            clock,
-            deadline,
-        };
+        let limits = Limits::new(flags, clock, deadline);
         limits.check()?;
         let tick = limits.wait(TICK)?;
         let failed = |_| Error::new("TransportFailed");
@@ -423,10 +454,12 @@ impl<'a> Stream<'a> {
     /// The connection without this request's limits, leaving nothing here;
     /// `None` when it cannot carry another request.
     pub(super) fn park(&mut self) -> Option<Idle> {
+        let slept = self.limits.clock.slept_ms();
         match std::mem::replace(&mut self.inner, Inner::Parked) {
             Inner::Plain(socket) => Some(Idle {
                 socket: socket.socket,
                 tls: None,
+                slept,
             }),
             Inner::Tls(tls) => {
                 let StreamOwned { mut conn, sock } = *tls;
@@ -437,6 +470,7 @@ impl<'a> Stream<'a> {
                 quiet.then(|| Idle {
                     socket: sock.socket,
                     tls: Some(Box::new(conn)),
+                    slept,
                 })
             }
             Inner::Parked => None,
@@ -481,8 +515,13 @@ impl<'a> Stream<'a> {
     fn retry<T>(&mut self, mut step: impl FnMut(&mut Inner<'a>) -> io::Result<T>) -> io::Result<T> {
         let start = self.limits.clock.now();
         loop {
-            self.check()?;
             let result = step(&mut self.inner);
+            // What the socket read since a sleep forgave it.
+            match &self.inner {
+                Inner::Plain(socket) => self.limits.slept = socket.limits.slept,
+                Inner::Tls(tls) => self.limits.slept = tls.sock.limits.slept,
+                Inner::Parked => {}
+            }
             self.check()?;
             match result {
                 Ok(value) => return Ok(value),
@@ -560,11 +599,7 @@ mod tests {
         socket.set_write_timeout(Some(TICK)).unwrap();
         peer.set_read_timeout(Some(lh_testkit::HANG)).unwrap();
         peer.set_write_timeout(Some(lh_testkit::HANG)).unwrap();
-        let limits = Limits {
-            flags,
-            clock,
-            deadline,
-        };
+        let limits = Limits::new(flags, clock, deadline);
         (
             Stream {
                 inner: Inner::Plain(Socket { socket, limits }),
@@ -604,6 +639,37 @@ mod tests {
         assert_eq!(set(libc::IPPROTO_TCP, PROBE_AFTER), PROBE[0]);
         assert_eq!(set(libc::IPPROTO_TCP, libc::TCP_KEEPINTVL), PROBE[1]);
         assert_eq!(set(libc::IPPROTO_TCP, libc::TCP_KEEPCNT), PROBE[2]);
+        assert_eq!(set(libc::IPPROTO_TCP, UNACKED.0), UNACKED.1);
+    }
+
+    #[test]
+    fn a_sleep_cuts_only_a_stream_silent_after_it() {
+        let clock = Clock::test(None);
+        let flag = Flag::new(false);
+        let (mut stream, mut peer) = pair(&clock, (&flag, None), None);
+        let mut byte = [0];
+
+        // Data after each wake: short sleeps do not add up.
+        for ms in [20_000, SLEPT_MS, SLEPT_MS] {
+            clock.suspend(Duration::from_millis(ms));
+            peer.write_all(b"r").unwrap();
+            stream.read_exact(&mut byte).unwrap();
+        }
+        clock.suspend(Duration::from_millis(SLEPT_MS + 1));
+        let error = Error::from(stream.read(&mut byte).unwrap_err());
+        assert_eq!(error.name(), "Suspended");
+        assert!(
+            error
+                .facts()
+                .contains(&Fact::Detail("slept ms", "50001".into()))
+        );
+
+        // A sleep cuts past the limit, not at it.
+        let limits = Limits::new((&flag, None), &clock, None);
+        clock.suspend(Duration::from_millis(SLEPT_MS));
+        assert!(limits.check().is_ok());
+        clock.suspend(Duration::from_millis(1));
+        assert_eq!(limits.check().unwrap_err().name(), "Suspended");
     }
 
     #[test]
@@ -677,13 +743,42 @@ mod tests {
             stream.read_exact(&mut byte).unwrap();
             stream.flush().unwrap();
         }
-        let limits = Limits {
-            flags: (&flag, None),
-            clock: &clock,
-            deadline: Some(clock.now() + Duration::from_millis(5)),
-        };
+        let deadline = Some(clock.now() + Duration::from_millis(5));
+        let limits = Limits::new((&flag, None), &clock, deadline);
         assert_eq!(limits.wait(TICK).unwrap(), Duration::from_millis(5));
         clock.advance(Duration::from_millis(5));
         assert_eq!(limits.wait(TICK).unwrap_err().name(), "RequestTimeout");
+    }
+
+    #[test]
+    fn idle_timeout_fires_at_the_limit_and_not_before() {
+        let clock = Clock::test(None);
+        let flag = Flag::new(false);
+        let (mut stream, _peer) = pair(&clock, (&flag, None), None);
+        let idle = stream.idle;
+        let just_under = idle - Duration::from_millis(1);
+
+        // One tick short of `idle` keeps waiting until data arrives.
+        let mut waited = false;
+        let ok = stream
+            .retry(|_| {
+                if !waited {
+                    waited = true;
+                    clock.advance(just_under);
+                    return Err(io::Error::from(ErrorKind::WouldBlock));
+                }
+                Ok(1)
+            })
+            .unwrap();
+        assert_eq!(ok, 1);
+
+        // Reaching `idle` on a stalled wait ends the read with RequestTimeout.
+        let error = stream
+            .retry(|_| {
+                clock.advance(idle);
+                Err::<usize, _>(io::Error::from(ErrorKind::WouldBlock))
+            })
+            .unwrap_err();
+        assert_eq!(Error::from(error).name(), "RequestTimeout");
     }
 }

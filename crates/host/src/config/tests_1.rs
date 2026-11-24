@@ -140,8 +140,8 @@ fn mounts_list_their_skills_and_refuse_what_they_cannot_bound() {
     let mut file = profile(json!({}));
     // A user-only mount is not even scanned: neither invalid skills nor a missing
     // directory in one prevents loading this configuration.
-    file["mounts"] = json!({"skills": "skills", "notes": "skills/notes"});
-    file["private_mounts"] = json!({"private": "does-not-exist"});
+    file["profiles"]["a"]["mounts"] = json!({"skills": "skills", "notes": "skills/notes"});
+    file["profiles"]["a"]["private_mounts"] = json!({"private": "does-not-exist"});
     put(&path, &file);
     let cfg = Config::load(&path, None).unwrap();
     assert_eq!(cfg.profile.mounts["skills"].dir, root);
@@ -161,7 +161,7 @@ fn mounts_list_their_skills_and_refuse_what_they_cannot_bound() {
     });
     assert!(!plain.unwrap()["description"].to_string().contains("Mounts"));
     let mut refused = |mounts: Value, name: &str, text: &str| {
-        file["mounts"] = mounts;
+        file["profiles"]["a"]["mounts"] = mounts;
         put(&path, &file);
         let error = fails(Config::load(&path, None), name, text);
         assert!(error.report(false).contains("field `mounts`"), "{error}");
@@ -226,7 +226,7 @@ fn mounts_list_their_skills_and_refuse_what_they_cannot_bound() {
         std::fs::File::create(many.join(n.to_string())).unwrap();
     }
     let mut boundary = profile(json!({}));
-    boundary["mounts"] = json!({"many":"many"});
+    boundary["profiles"]["a"]["mounts"] = json!({"many":"many"});
     put(&path, &boundary);
     assert_eq!(
         Config::load(&path, None).unwrap().prompts.mounts,
@@ -242,7 +242,7 @@ fn flat_files_without_descriptions_are_not_skills_but_directories_stay_strict() 
     let root = tmp.path().join("skills");
     std::fs::create_dir(&root).unwrap();
     let mut file = profile(json!({}));
-    file["mounts"] = json!({"skills":"skills"});
+    file["profiles"]["a"]["mounts"] = json!({"skills":"skills"});
     put(&path, &file);
     for (n, text) in [
         "---",
@@ -289,17 +289,17 @@ fn flat_files_without_descriptions_are_not_skills_but_directories_stay_strict() 
 #[test]
 fn a_bad_rule_or_missing_file_names_where() {
     let mut file = profile(json!({}));
-    file["policy"] = json!({"shell": {"git push": "deny", "ls (": "deny"}});
+    file["profiles"]["a"]["policy"] = json!({"shell": {"git push": "deny", "ls (": "deny"}});
     let (tmp, path) = dir(&file);
     let shown = crate::error::home(&path);
     let error = Config::load(&path, None).err().unwrap();
     assert!(error.to_string().contains("InvalidRule"), "{error}");
     let many = (0..=lh_core::policy::RULES).map(|n| (format!("ls {n}"), json!("deny")));
-    file["policy"] = json!({"shell": many.collect::<serde_json::Map<_, _>>()});
+    file["profiles"]["a"]["policy"] = json!({"shell": many.collect::<serde_json::Map<_, _>>()});
     put(&path, &file);
     let error = Config::load(&path, None).err().unwrap();
     assert!(error.to_string().contains("RuleLimit"), "{error}");
-    file["policy"] = json!({"shell": "deny"});
+    file["profiles"]["a"]["policy"] = json!({"shell": "deny"});
     file["profiles"]["a"]["rules"] = json!(["gone.md"]);
     put(&path, &file);
     let gone = crate::error::home(&tmp.path().join("gone.md"));
@@ -599,4 +599,208 @@ fn a_files_notify_and_keys_are_read_with_their_defaults() {
     let looks = Config::looks(&path).unwrap();
     assert!(looks.notify);
     assert!(looks.keys.is_empty());
+}
+
+#[test]
+fn a_shell_less_profile_skips_skill_scanning_and_only_lists_mounts() {
+    let dir = tempdir();
+    let docs = dir.path().join("docs");
+    std::fs::create_dir_all(docs.join("broken")).unwrap();
+    // Invalid skill front matter that would fail a profile with a shell.
+    std::fs::write(docs.join("broken/SKILL.md"), "---\ndescription: []\n---\n").unwrap();
+    let path = dir.path().join("config.yaml");
+    std::fs::write(
+        &path,
+        format!(
+            "profiles:\n  a:\n    model: {{id: m, provider: {{endpoint: https://provider.invalid/x}}}}\n    shells: []\n    mounts: {{docs: {}}}\n",
+            docs.display()
+        ),
+    )
+    .unwrap();
+
+    let cfg = Config::load(&path, None).unwrap();
+    assert_eq!(cfg.prompts.mounts, "Mounts for `load` as MOUNT/PATH: docs.");
+}
+
+#[test]
+fn loaded_files_detects_edits_to_root_included_and_prompt_files() {
+    let tmp = tempdir();
+    let rules = tmp.path().join("rules.md");
+    let sub = tmp.path().join("sub.yaml");
+    let root = tmp.path().join("config.yaml");
+
+    std::fs::write(&rules, "be brief").unwrap();
+    std::fs::write(
+        &sub,
+        "provider:
+  endpoint: http://127.0.0.1:9
+  wire: chat_completions
+  allow_http: true
+model:
+  provider: provider
+  id: m1
+",
+    )
+    .unwrap();
+    std::fs::write(
+        &root,
+        "sub:
+  include: ./sub.yaml
+profiles:
+  default:
+    model: sub/model
+    rules: [./rules.md]
+",
+    )
+    .unwrap();
+
+    let cfg = Config::load(&root, None).unwrap();
+    assert!(!cfg.loaded_files().changed());
+
+    // Editing a prompt file referenced by the profile invalidates freshness.
+    std::fs::write(&rules, "be brief and clear").unwrap();
+    assert!(cfg.loaded_files().changed());
+    let cfg = Config::load(&root, None).unwrap();
+    assert!(!cfg.loaded_files().changed());
+
+    // Editing an included YAML file invalidates freshness.
+    std::fs::write(
+        &sub,
+        "provider:
+  endpoint: http://127.0.0.1:9
+  wire: chat_completions
+  allow_http: true
+model:
+  provider: provider
+  id: m2-updated
+",
+    )
+    .unwrap();
+    assert!(cfg.loaded_files().changed());
+    let cfg = Config::load(&root, None).unwrap();
+    assert!(!cfg.loaded_files().changed());
+
+    // Editing the root config file invalidates freshness.
+    std::fs::write(
+        &root,
+        "theme: dark
+sub:
+  include: ./sub.yaml
+profiles:
+  default:
+    model: sub/model
+    rules: [./rules.md]
+",
+    )
+    .unwrap();
+    assert!(cfg.loaded_files().changed());
+    let cfg = Config::load(&root, None).unwrap();
+    assert!(!cfg.loaded_files().changed());
+
+    // Deleting a tracked prompt file invalidates freshness.
+    std::fs::remove_file(&rules).unwrap();
+    assert!(cfg.loaded_files().changed());
+
+    // Deleting a tracked included file invalidates freshness.
+    std::fs::write(&rules, "restored").unwrap();
+    let cfg = Config::load(&root, None).unwrap();
+    assert!(!cfg.loaded_files().changed());
+    std::fs::remove_file(&sub).unwrap();
+    assert!(cfg.loaded_files().changed());
+}
+
+#[test]
+fn loaded_files_detects_symlink_retarget_and_mount_skill_changes() {
+    let tmp = tempdir();
+    let v1 = tmp.path().join("v1.yaml");
+    let v2 = tmp.path().join("v2.yaml");
+    let link = tmp.path().join("config.yaml");
+    let skills = tmp.path().join("skills");
+    std::fs::create_dir(&skills).unwrap();
+    let skill = skills.join("alpha.md");
+    std::fs::write(&skill, "---
+description: alpha v1
+---
+body
+").unwrap();
+
+    let yaml = |model: &str| {
+        format!(
+            "provider:
+  endpoint: http://127.0.0.1:9
+  wire: chat_completions
+  allow_http: true
+model:
+  provider: provider
+  id: {model}
+profiles:
+  default:
+    model: model
+    mounts:
+      skills: {}
+",
+            skills.display()
+        )
+    };
+    std::fs::write(&v1, yaml("m1")).unwrap();
+    std::fs::write(&v2, yaml("m2-retargeted")).unwrap();
+    std::os::unix::fs::symlink(&v1, &link).unwrap();
+
+    let cfg = Config::load(&link, None).unwrap();
+    assert!(!cfg.loaded_files().changed());
+
+    // Editing a skill's description invalidates freshness.
+    std::fs::write(&skill, "---
+description: alpha v2 updated
+---
+body
+").unwrap();
+    assert!(cfg.loaded_files().changed());
+    let cfg = Config::load(&link, None).unwrap();
+    assert!(!cfg.loaded_files().changed());
+
+    // Adding a new skill file to a tracked mount directory invalidates freshness.
+    let beta = skills.join("beta.md");
+    std::fs::write(&beta, "---
+description: beta skill
+---
+body
+").unwrap();
+    assert!(cfg.loaded_files().changed());
+    let cfg = Config::load(&link, None).unwrap();
+    assert!(!cfg.loaded_files().changed());
+
+    // Retargeting the root config symlink invalidates freshness.
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&v2, &link).unwrap();
+    assert!(cfg.loaded_files().changed());
+    let cfg = Config::load(&link, None).unwrap();
+    assert_eq!(cfg.profile.id, "m2-retargeted");
+    assert!(!cfg.loaded_files().changed());
+}
+
+#[test]
+fn loaded_files_enforces_entry_limit_and_reports_changed_on_overflow() {
+    let tmp = tempdir();
+    let probe = tmp.path().join("probe");
+    std::fs::write(&probe, "x").unwrap();
+    let stamp = FileStamp::of(&probe).unwrap();
+
+    let mut files = LoadedFiles::default();
+    for i in 0..LOADED_FILES_LIMIT {
+        files.insert(probe.with_file_name(format!("f-{i}")), stamp.clone());
+    }
+    assert_eq!(files.entries.len(), LOADED_FILES_LIMIT);
+    assert!(!files.overflow);
+
+    // Updating an existing key at the cap does not overflow.
+    files.insert(probe.with_file_name("f-0"), stamp.clone());
+    assert_eq!(files.entries.len(), LOADED_FILES_LIMIT);
+    assert!(!files.overflow);
+
+    // Inserting one more distinct key sets overflow and conservatively reports changed.
+    files.insert(probe.with_file_name("overflow"), stamp);
+    assert_eq!(files.entries.len(), LOADED_FILES_LIMIT);
+    assert!(files.overflow);
+    assert!(files.changed());
 }

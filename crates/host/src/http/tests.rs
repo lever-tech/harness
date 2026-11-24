@@ -89,7 +89,7 @@ fn chunked_bodies_header_checks_and_no_routing_metadata_from_interim_heads_or_tr
     let mut bytes = Vec::new();
     response.read_to_end(&mut bytes).unwrap();
     assert_eq!(bytes, b"hello");
-    assert!(response.codex_turn_state.is_none());
+    assert!(response.header("x-codex-turn-state").is_none());
     peer.finish();
     let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
     let peer = Peer::start(vec![chunked.to_vec()]);
@@ -376,7 +376,7 @@ fn hung_tls_handshake_hits_the_connect_bound_not_the_idle_timeout() {
             socket.set_read_timeout(Some(lh_testkit::HANG)).unwrap();
             let mut hello = [0; 4096];
             assert!(socket.read(&mut hello).unwrap() > 0);
-            // Advance the test clock by CONNECT (15s), well below idle (120s).
+            // Advance the test clock by CONNECT (15s), well below idle (60s).
             clock.advance(CONNECT);
             until_closed(&mut socket, || {});
         });
@@ -504,4 +504,129 @@ fn untrusted_certificate_does_not_try_another_address() {
         Some(io::ErrorKind::WouldBlock),
         "fallback address must not be contacted after a certificate error"
     );
+}
+
+#[test]
+fn clear_pool_drops_idle_connections() {
+    let (listener, url) = listen("127.0.0.1");
+    let server = thread::spawn(move || {
+        let (mut first, _) = listener.accept().unwrap();
+        first.set_read_timeout(Some(lh_testkit::HANG)).unwrap();
+        read_request(&mut first);
+        first.write_all(KEPT).unwrap();
+
+        let (mut second, _) = listener.accept().unwrap();
+        second.set_read_timeout(Some(lh_testkit::HANG)).unwrap();
+        let request = read_request(&mut second);
+        second.write_all(KEPT).unwrap();
+
+        let mut late = Vec::new();
+        first.read_to_end(&mut late).unwrap();
+        (request.body, late)
+    });
+
+    let (client, flag) = (client(), Flag::new(false));
+    let post = |body: &'static [u8]| {
+        let request = Request {
+            body,
+            ..timed(3000)
+        };
+        client.post(&url, request, &flag).unwrap().body().unwrap()
+    };
+
+    assert_eq!(post(b"one"), b"ok");
+    assert_eq!(client.pool.lock().unwrap().len(), 1);
+
+    client.clear_pool();
+    assert!(client.pool.lock().unwrap().is_empty());
+
+    assert_eq!(post(b"two"), b"ok");
+    drop(client);
+
+    let (body, late) = server.join().unwrap();
+    assert_eq!(body, b"two");
+    assert!(late.is_empty(), "bytes on the cleared pooled connection");
+}
+
+#[test]
+fn response_header_lookup_is_case_insensitive_and_preserves_wire_order() {
+    let raw = concat!(
+        "HTTP/1.1 200 OK\r\n",
+        "X-Custom: first\r\n",
+        "x-custom: second\r\n",
+        "Content-Type: text/plain\r\n",
+        "Content-Length: 2\r\n\r\n",
+        "ok"
+    );
+    let peer = Peer::start(vec![raw.as_bytes().to_vec()]);
+    let (client, flag) = (client(), Flag::new(false));
+    let response = client.post(&peer.url, Request::default(), &flag).unwrap();
+
+    assert_eq!(response.header("X-CUSTOM"), Some(&b"first"[..]));
+    assert_eq!(response.header("x-custom"), Some(&b"first"[..]));
+    assert_eq!(response.header("content-type"), Some(&b"text/plain"[..]));
+    assert_eq!(response.header("missing"), None);
+
+    let all: Vec<&[u8]> = response.headers("X-Custom").collect();
+    assert_eq!(all, vec![&b"first"[..], &b"second"[..]]);
+
+    assert_eq!(response.body().unwrap(), b"ok");
+    peer.finish();
+}
+
+#[test]
+fn a_late_head_times_out_and_a_sleep_cuts_what_was_open() {
+    let clock = Clock::test(None);
+    let client = Client::new(None, false, clock.clone()).unwrap();
+    let flag = Flag::new(false);
+    let (listener, url) = listen("127.0.0.1");
+    let late = Duration::from_secs(2);
+    let stalled: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n";
+    let mut kept = None;
+
+    // Nothing comes for two seconds, past the one-second idle limit, or a
+    // head comes at once and the body stalls, or the reply comes whole.
+    for (sleep, sent, expected) in [
+        (false, &b""[..], Some("RequestTimeout")),
+        (true, b"", Some("Suspended")),
+        (false, stalled, Some("RequestTimeout")),
+        (false, KEPT, None),
+    ] {
+        thread::scope(|scope| {
+            let peer = scope.spawn(|| {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket.set_read_timeout(Some(lh_testkit::HANG)).unwrap();
+                read_request(&mut socket);
+                if sleep {
+                    clock.suspend(Duration::from_secs(20));
+                }
+                if sent.is_empty() {
+                    clock.advance(late);
+                }
+                socket.write_all(sent).unwrap();
+                if expected.is_some() {
+                    until_closed(&mut socket, || clock.advance(late));
+                }
+                socket
+            });
+            let result = client
+                .post(&url, timed(1_000), &flag)
+                .and_then(Response::body);
+            let error = result.err().map(|error| error.name().to_owned());
+            assert_eq!(error.as_deref(), expected);
+            kept = Some(peer.join().unwrap());
+        });
+    }
+
+    // The probe goes where the last connection went.
+    assert_eq!(client.peer(&url), listener.local_addr().ok());
+    assert!(crate::network::reachable(client.peer(&url)));
+
+    // What the last one pooled is not reused across a sleep.
+    let pool = client.pool.lock().unwrap();
+    clock.suspend(Duration::from_secs(10));
+    assert!(pool[0].1.open(&clock));
+    clock.suspend(Duration::from_millis(1));
+    assert!(!pool[0].1.open(&clock));
+    drop(kept);
 }

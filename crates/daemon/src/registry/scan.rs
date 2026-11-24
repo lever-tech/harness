@@ -5,8 +5,13 @@ use lh_core::{
     error::{Error, Fact, Result},
     text,
 };
-use lh_host::{file::Directory, session::id};
-use std::{fs, io::ErrorKind, path::Path, sync::mpsc::Sender};
+use lh_host::{cancel::Flag, file::Directory, session::id};
+use std::{
+    fs,
+    io::ErrorKind,
+    path::Path,
+    sync::{atomic::Ordering, mpsc::Sender},
+};
 
 /// Retained diagnostics, not a limit on the number of logs inspected.
 pub const UNREADABLE_LIMIT: usize = 64;
@@ -22,11 +27,16 @@ pub struct Scan {
     pub unreadable_count: usize,
     /// The receiver closed before discovery could finish.
     pub disconnected: bool,
+    /// Discovery stopped early because its cancellation flag was raised.
+    pub cancelled: bool,
 }
 
 impl Scan {
     /// `Ok` when a log was read; else why the first one could not be.
     pub fn readable(self) -> Result<()> {
+        if self.cancelled {
+            return Err(Error::new("Cancelled"));
+        }
         if self.found > 0 {
             return Ok(());
         }
@@ -53,25 +63,56 @@ impl Scan {
 /// Walks real session directories and posts cold reports; it starts no helper itself.
 pub fn scan(root: &Path, inbox: &Sender<Post>) -> Scan {
     let mut scan = Scan::default();
-    walk(root, "", inbox, &mut scan);
+    walk(root, "", inbox, None, &mut scan);
     scan
 }
 
 /// Reads the one session `id` that a person began, and all beneath it: what
 /// `scan` does for a session that came after it.
 pub fn session(root: &Path, id: &str, inbox: &Sender<Post>) -> Scan {
-    let mut scan = Scan::default();
-    let path = root.join(id);
+    session_opt(root, id, inbox, None)
+}
 
+/// Like [`session`], stopping early if `cancel` is raised.
+pub fn session_until(root: &Path, id: &str, inbox: &Sender<Post>, cancel: &Flag) -> Scan {
+    session_opt(root, id, inbox, Some(cancel))
+}
+
+fn session_opt(root: &Path, id: &str, inbox: &Sender<Post>, cancel: Option<&Flag>) -> Scan {
+    let mut scan = Scan::default();
+    if stopped(cancel) {
+        scan.cancelled = true;
+        return scan;
+    }
+
+    let path = root.join(id);
     read(&path, id, inbox, &mut scan);
+    if stopped(cancel) {
+        scan.cancelled = true;
+        return scan;
+    }
     if !scan.disconnected {
-        walk(&path.join("agents"), id, inbox, &mut scan);
+        walk(&path.join("agents"), id, inbox, cancel, &mut scan);
     }
     scan
 }
 
+fn stopped(cancel: Option<&Flag>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
+}
+
 /// Streams each level; valid_id's 128-byte bound also bounds recursion depth.
-fn walk(directory: &Path, parent: &str, inbox: &Sender<Post>, scan: &mut Scan) {
+fn walk(
+    directory: &Path,
+    parent: &str,
+    inbox: &Sender<Post>,
+    cancel: Option<&Flag>,
+    scan: &mut Scan,
+) {
+    if stopped(cancel) {
+        scan.cancelled = true;
+        return;
+    }
     match fs::symlink_metadata(directory) {
         Ok(meta) if meta.is_dir() => {}
         Ok(_) => return,
@@ -89,6 +130,10 @@ fn walk(directory: &Path, parent: &str, inbox: &Sender<Post>, scan: &mut Scan) {
         }
     };
     for entry in entries {
+        if stopped(cancel) {
+            scan.cancelled = true;
+            return;
+        }
         if scan.disconnected {
             return;
         }
@@ -120,8 +165,12 @@ fn walk(directory: &Path, parent: &str, inbox: &Sender<Post>, scan: &mut Scan) {
         }
         let path = entry.path();
         read(&path, &id, inbox, scan);
+        if stopped(cancel) {
+            scan.cancelled = true;
+            return;
+        }
         if !scan.disconnected {
-            walk(&path.join("agents"), &id, inbox, scan);
+            walk(&path.join("agents"), &id, inbox, cancel, scan);
         }
     }
 }
@@ -152,5 +201,21 @@ fn read(path: &Path, id: &str, inbox: &Sender<Post>, scan: &mut Scan) {
             }
         }
         Err(error) => scan.failed(id, error.report(false)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_session_scan_reports_cancelled_not_unreadable() {
+        let dir = lh_testkit::tempdir();
+        let (inbox, _rx) = std::sync::mpsc::channel();
+        let cancel = Flag::new(true);
+
+        let scan = session_until(dir.path(), "s1", &inbox, &cancel);
+        assert!(scan.cancelled);
+        assert_eq!(scan.readable().unwrap_err().name(), "Cancelled");
     }
 }

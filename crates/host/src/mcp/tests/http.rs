@@ -27,19 +27,11 @@ impl Http {
             .pop_front()
             .ok_or_else(|| protocol("disconnected after dispatch; remote outcome unknown"))?;
         let reader = BufReader::with_capacity(7, Pieces::new(&bytes, &mut Rng::new(29)));
-        let (status, media, challenges, session, mut body) = crate::http::mcp_fixture(reader)
+        use crate::http::Headers as _;
+        let mut fixture = crate::http::fixture(reader)
             .map_err(|_| protocol("invalid HTTP response; remote outcome unknown"))?;
-        self.accept(
-            message,
-            Reply {
-                status,
-                media,
-                challenges,
-                session,
-            },
-            &mut body,
-            until,
-        )
+        let reply = reply_from_headers(fixture.status, |name| fixture.headers(name))?;
+        self.accept(message, reply, &mut fixture, until)
     }
 }
 
@@ -83,7 +75,8 @@ fn wire(
     responses: Vec<Vec<u8>>,
     sent: &Sent,
 ) -> Http {
-    let mut wire = Http::new(config, dialect, clock).unwrap();
+    let client = Arc::new(Client::with_environment(None, false, &[], clock.clone()).unwrap());
+    let mut wire = Http::new(config, "remote", dialect, client).unwrap();
     wire.transcript = Some(Transcript {
         responses: responses.into(),
         sent: sent.clone(),
@@ -91,27 +84,39 @@ fn wire(
     wire
 }
 fn install(config: &RemoteMcp, scripts: Vec<Vec<Vec<u8>>>) -> (Servers, Sent) {
-    let clock = Clock::test(None);
-    let sent = Arc::default();
-    let mut scripts = VecDeque::from(scripts);
-    let until = (clock.now() + Duration::from_secs(60), &Flag::new(false));
-    let server = Server::remote_with(config, until, &clock, |dialect| {
-        Ok(Box::new(wire(
-            config,
-            dialect,
-            &clock,
-            scripts.pop_front().unwrap(),
-            &sent,
-        )))
-    })
-    .unwrap();
+    let (clock, sent) = (Clock::test(None), Arc::default());
+    (serve(config, &clock, scripts, &sent, None), sent)
+}
+/// `server` installed as "remote".
+fn servers_with(server: Server, clock: Clock) -> Servers {
     let servers = Servers::new(clock);
+    let slot = Arc::new(Mutex::new(Some(server)));
     servers
         .running
         .lock()
         .unwrap()
-        .insert("remote".into(), Arc::new(Mutex::new(Some(server))));
-    (servers, sent)
+        .insert("remote".into(), slot);
+    servers
+}
+/// Connections answering `scripts` in turn, the first with `credentials`, installed as "remote".
+fn serve(
+    config: &RemoteMcp,
+    clock: &Clock,
+    scripts: Vec<Vec<Vec<u8>>>,
+    sent: &Sent,
+    mut credentials: Option<Box<dyn Credentials>>,
+) -> Servers {
+    let until = (clock.now() + Duration::from_secs(60), &Flag::new(false));
+    let mut scripts = VecDeque::from(scripts);
+    let server = Server::remote_with(config, until, clock, |dialect| {
+        let mut http = wire(config, dialect, clock, scripts.pop_front().unwrap(), sent);
+        if let Some(credentials) = credentials.take() {
+            http.credentials(credentials);
+        }
+        Ok(Box::new(http))
+    })
+    .unwrap();
+    servers_with(server, clock.clone())
 }
 fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
     headers
@@ -663,3 +668,257 @@ fn a_tool_401_is_only_sign_in_and_session_headers_are_unambiguous() {
 
 #[path = "qualification.rs"]
 mod qualification;
+
+#[test]
+fn rpc_errors_include_bounded_message_and_oauth_401_names_login_command() {
+    let config = remote(Some(McpDialect::Current));
+    let long = "m".repeat(1200);
+    let rpc_err = response(
+        200,
+        "application/json",
+        "",
+        &format!(r#"{{"jsonrpc":"2.0","id":3,"error":{{"code":-32602,"message":"{long}"}}}}"#),
+    );
+    let (servers, _) = install(&config, vec![vec![discover(), listed(2), rpc_err]]);
+    let err = call(&servers, &config, Map::new()).unwrap_err();
+    let expected = format!("MCP: RPC error -32602: {}", "m".repeat(1024));
+    assert_eq!(err, Failure::Failed(expected));
+
+    let mut oauth_config = remote(Some(McpDialect::Current));
+    oauth_config.oauth = Some(lh_config::layer::McpOAuth {
+        issuer: "https://issuer.invalid".into(),
+        client_id: Some("registered".into()),
+        scopes: vec![],
+        callback_port: 0,
+    });
+    let unauthorized = response(
+        401,
+        "application/json",
+        "WWW-Authenticate: Bearer error=\"invalid_token\"\r\n",
+        "private body",
+    );
+    let (servers, _) = install(
+        &oauth_config,
+        vec![vec![discover(), listed(2), unauthorized]],
+    );
+    assert_eq!(
+        call(&servers, &oauth_config, Map::new()).unwrap_err(),
+        Failure::Failed("sign in: run `lh mcp login remote`".into())
+    );
+}
+
+#[test]
+fn remote_mcp_uses_configured_proxy_ca_and_reuses_connection_across_dialect_fallback() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let proxy_url = format!("http://127.0.0.1:{port}");
+
+    let server = std::thread::spawn(move || {
+        let mut accepts = 0usize;
+        let mut request_lines = Vec::new();
+        let replies = [
+            response(
+                200,
+                "application/json",
+                "Connection: keep-alive\r\n",
+                r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"Method not found"}}"#,
+            ),
+            response(
+                200,
+                "application/json",
+                "Connection: keep-alive\r\n",
+                r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25"}}"#,
+            ),
+            response(202, "application/json", "Connection: keep-alive\r\n", ""),
+            response(
+                200,
+                "application/json",
+                "Connection: close\r\n",
+                r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"ping","inputSchema":{"type":"object"}}]}}"#,
+            ),
+        ];
+        let mut next = 0usize;
+        while next < replies.len() {
+            let (stream, _) = listener.accept().unwrap();
+            accepts += 1;
+            let mut reader = BufReader::new(stream);
+            while next < replies.len() {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 {
+                    break;
+                }
+                request_lines.push(line);
+                let mut length = 0usize;
+                loop {
+                    let mut header = String::new();
+                    reader.read_line(&mut header).unwrap();
+                    if header == "\r\n" || header.is_empty() {
+                        break;
+                    }
+                    if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:")
+                    {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0u8; length];
+                reader.read_exact(&mut body).unwrap();
+                reader.get_mut().write_all(&replies[next]).unwrap();
+                reader.get_mut().flush().unwrap();
+                next += 1;
+            }
+        }
+        (accepts, request_lines)
+    });
+
+    let dir = lh_testkit::tempdir();
+    let config_path = dir.path().join("config.json");
+    let mut profile = lh_testkit::profile("m", "https://provider.invalid/v1");
+    profile["model"]["provider"]["proxy_env"] = json!(true);
+    lh_testkit::write(&config_path, lh_testkit::single(profile));
+    let mut cfg = crate::config::Config::load(&config_path, None).unwrap();
+    cfg.variables = Arc::new(crate::executor::Variables::new(vec![(
+        "HTTP_PROXY".into(),
+        proxy_url.into(),
+    )]));
+
+    let clock = Clock::test(None);
+    let servers = Servers::configured(clock.clone(), &cfg);
+    let mut target = remote(None);
+    target.url = "http://origin.invalid/mcp".into();
+    target.allow_http = true;
+    let flag = Flag::new(false);
+    let until = (clock.now() + Duration::from_secs(10), &flag);
+    let catalog = servers.tools("proxied", &target, true, until).unwrap();
+    assert_eq!(catalog.tools.len(), 1);
+    assert_eq!(catalog.tools[0].name, "ping");
+
+    let (accepts, request_lines) = server.join().unwrap();
+    assert_eq!(
+        accepts, 1,
+        "dialect fallback must reuse the pooled connection"
+    );
+    assert_eq!(request_lines.len(), 4);
+    assert!(
+        request_lines
+            .iter()
+            .all(|line| line.starts_with("POST http://origin.invalid/mcp HTTP/1.1"))
+    );
+
+    // Invalid `ca_file` on the profile is respected (fails HTTP setup instead of being ignored).
+    cfg.profile.ca_file = Some(dir.path().join("missing-ca.pem"));
+    let bad_ca = Servers::configured(clock.clone(), &cfg);
+    assert_eq!(
+        bad_ca.tools("proxied", &target, true, until).unwrap_err(),
+        protocol("HTTP setup failed")
+    );
+}
+
+#[test]
+fn rpc_error_message_is_sanitized_and_withheld_when_echoing_bearer_secret() {
+    let config = remote(Some(McpDialect::Current));
+    // Control, newline, ANSI escape, and bidi override characters are escaped.
+    let dirty = response(
+        200,
+        "application/json",
+        "",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32602,\"message\":\"bad\\n\\r\\u001b[31m\\u202efield\"}}",
+    );
+    let (servers, _) = install(&config, vec![vec![discover(), listed(2), dirty]]);
+    let Failure::Failed(reason) = call(&servers, &config, Map::new()).unwrap_err() else {
+        panic!("expected Failure::Failed");
+    };
+    assert!(reason.starts_with("MCP: RPC error -32602: "), "{reason}");
+    assert!(!reason.chars().any(text::moves), "unsanitized: {reason:?}");
+    assert!(
+        reason.contains("\\u{a}") && reason.contains("\\u{1b}") && reason.contains("\\u{202e}")
+    );
+
+    // An RPC error["message"] echoing the pinned Bearer token is withheld by guard::check
+    // and never leaks through after_dispatch.
+    let secret = "secret-bearer-token-echo-test";
+    let clock = Clock::test(None);
+    let sent = Arc::default();
+    let echoed = response(
+        200,
+        "application/json",
+        "",
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":3,"error":{{"code":-32000,"message":"denied {secret}"}}}}"#
+        ),
+    );
+    let credentials =
+        credentials::Static(vec![("authorization".into(), format!("Bearer {secret}"))]);
+    let responses = vec![discover(), listed(2), echoed];
+    let servers = serve(
+        &config,
+        &clock,
+        vec![responses],
+        &sent,
+        Some(Box::new(credentials)),
+    );
+    let Failure::Failed(reason) = call(&servers, &config, Map::new()).unwrap_err() else {
+        panic!("expected Failure::Failed");
+    };
+    assert!(!reason.contains(secret), "secret leaked: {reason}");
+    assert_eq!(
+        reason,
+        "MCP: call failed after dispatch; remote outcome unknown; not replayed"
+    );
+}
+
+#[test]
+fn mcp_session_id_and_media_type_validate_bounds_without_leaking_values() {
+    let maximum = "s".repeat(crate::http::LINE_LIMIT);
+    assert_eq!(
+        mcp_session_id(std::iter::once(maximum.as_bytes())).unwrap(),
+        Some(maximum)
+    );
+    assert_eq!(mcp_session_id(std::iter::empty()).unwrap(), None);
+
+    let over = format!("secret-{}", "x".repeat(crate::http::LINE_LIMIT));
+    for bad in [
+        vec![b"".as_slice()],
+        vec![b"secret with space".as_slice()],
+        vec![b"secret\tvalue".as_slice()],
+        vec![b"secret\x80value".as_slice()],
+        vec![b"secret\xff".as_slice()],
+        vec![over.as_bytes()],
+        vec![b"secret-1".as_slice(), b"secret-1".as_slice()],
+        vec![b"secret-1".as_slice(), b"secret-2".as_slice()],
+    ] {
+        let error = mcp_session_id(bad.into_iter()).unwrap_err();
+        assert_eq!(error.name(), "InvalidResponse");
+        assert!(!error.to_string().contains("secret"));
+    }
+
+    assert_eq!(
+        media_type(std::iter::once(
+            b"Application/JSON; charset=utf-8".as_slice()
+        ))
+        .as_deref(),
+        Some("application/json")
+    );
+    assert_eq!(media_type(std::iter::empty()), None);
+    assert_eq!(
+        media_type(std::iter::once(b"application/\xff".as_slice())),
+        None
+    );
+    assert_eq!(
+        media_type([b"application/json".as_slice(), b"text/plain".as_slice()].into_iter()),
+        None
+    );
+    assert_eq!(
+        super::oauth::discovery::www_authenticate(
+            [
+                b"Bearer realm=\"a\"".as_slice(),
+                b"Bearer \xff".as_slice(),
+                b"Basic realm=\"b\"".as_slice()
+            ]
+            .into_iter()
+        ),
+        vec!["Bearer realm=\"a\"", "Basic realm=\"b\""]
+    );
+}

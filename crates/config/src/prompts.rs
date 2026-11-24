@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 /// left them alone. The compaction prompts are the engine's, not these.
 pub const INSTRUCTIONS: &str = include_str!("prompts/instructions.md");
 pub const SHELL: &str = include_str!("prompts/shell.md");
+pub const SHELL_STDIN: &str = include_str!("prompts/shell_stdin.md");
 pub const MCP: &str = include_str!("prompts/mcp.md");
 pub const AGENT: &str = include_str!("prompts/agent.md");
 
@@ -42,11 +43,11 @@ impl Prompts {
         let own = [
             ("rules", &self.instructions),
             ("compact", &self.compact),
-            ("mcp", &self.mcp),
-            ("agent", &self.agent),
+            ("tool_descriptions", &self.mcp),
+            ("tool_descriptions", &self.agent),
             ("mounts", &self.mounts),
         ];
-        let shells = self.shells.values().map(|text| ("tool_descriptions", text));
+        let shells = self.shells.values().map(|text| ("shells", text));
 
         for (field, text) in own.into_iter().chain(shells) {
             if text.len() > PROMPT_LIMIT || text.contains('\0') {
@@ -62,11 +63,25 @@ impl Prompts {
 
 /// Bytes of a `SKILL.md` read for its front matter.
 pub const SKILL_HEAD: usize = 8 * 1024;
-/// Characters of a skill's description, as Agent Skills bounds it.
-const DESCRIPTION_LIMIT: usize = 1024;
 /// Bytes of what the mounts add to a tool's description: past it, the
 /// configuration is refused rather than any skill left out.
 pub const MOUNTED_LIMIT: usize = 64 * 1024;
+
+/// Parse and normalize a one-line YAML string description (skill or profile),
+/// rejecting plain non-string scalars (`null`, `~`, booleans, numbers), empty
+/// text, over-long text, or control/bidi characters.
+pub(crate) fn parse_description(value: &Value) -> Option<String> {
+    let Value::Scalar { text, plain } = value else {
+        return None;
+    };
+    if *plain
+        && (matches!(text.as_str(), "null" | "~" | "true" | "false") || text.parse::<f64>().is_ok())
+    {
+        return None;
+    }
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    text::valid_description(&line).then_some(line)
+}
 
 /// The `description` of the YAML front matter that `head`, a `SKILL.md`'s
 /// start, opens with, on one line: what the model reads to choose the skill.
@@ -104,18 +119,9 @@ pub fn description(head: &[u8]) -> Result<Option<String>> {
     else {
         return Ok(None);
     };
-    if let Value::Scalar { text, plain: true } = &description.value
-        && (matches!(text.as_str(), "null" | "~" | "true" | "false") || text.parse::<f64>().is_ok())
-    {
-        return Err(invalid());
-    }
-    let description = crate::tree::scalar(description).ok_or_else(invalid)?;
-    let line = description.split_whitespace().collect::<Vec<_>>().join(" ");
-    if line.is_empty() || line.chars().count() > DESCRIPTION_LIMIT || line.chars().any(text::moves)
-    {
-        return Err(invalid());
-    }
-    Ok(Some(line))
+    parse_description(&description.value)
+        .map(Some)
+        .ok_or_else(invalid)
 }
 
 /// What the mounts add to a tool's description: their names, then each
@@ -155,6 +161,13 @@ pub(crate) fn readable(mounted: &str) -> String {
     }
 }
 
+/// What `mounted` carries for a profile without a shell: the mount names
+/// alone, without skills or the `/` listing that only a shell's bare `load`
+/// can read.
+pub(crate) fn mounts_only(mounted: &str) -> &str {
+    mounted.lines().next().unwrap_or("").trim_end()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -191,6 +204,11 @@ mod tests {
         assert_eq!(
             readable("Mounts for `load` as MOUNT/PATH: docs.\n"),
             format!("Mounts for `load` as MOUNT/PATH: docs.\n\n{READABLE}")
+        );
+        assert_eq!(mounts_only(""), "");
+        assert_eq!(
+            mounts_only("Mounts for `load` as MOUNT/PATH: docs.\nSkills:\n- docs/a/SKILL.md: A."),
+            "Mounts for `load` as MOUNT/PATH: docs."
         );
     }
 

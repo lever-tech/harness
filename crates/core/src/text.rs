@@ -23,6 +23,21 @@ pub fn valid_label(name: &str) -> bool {
         && !name.ends_with(char::is_whitespace)
         && !name.chars().any(char::is_control)
 }
+/// Characters of a one-line description (skill or profile).
+pub const DESCRIPTION_LIMIT: usize = 1024;
+
+/// A one-line description: non-empty, at most [`DESCRIPTION_LIMIT`] characters,
+/// no control or bidi characters, and no leading or trailing whitespace.
+pub fn valid_description(text: &str) -> bool {
+    !text.is_empty()
+        && text.chars().count() <= DESCRIPTION_LIMIT
+        && !text.starts_with(char::is_whitespace)
+        && !text.ends_with(char::is_whitespace)
+        && !text
+            .chars()
+            .any(|ch| moves(ch) || (ch.is_whitespace() && ch != ' '))
+}
+
 /// Non-empty, at most `limit` bytes, no NUL.
 pub fn valid(text: &str, limit: usize) -> bool {
     !text.is_empty() && text.len() <= limit && !text.contains('\0')
@@ -180,6 +195,26 @@ mod tests {
         assert_eq!((list.len(), list.last().unwrap().as_str()), (1, "toolong"));
         assert_eq!(list.pop().as_deref(), Some("toolong"));
         assert_eq!((list.len(), list.cursor()), (0, 0));
+    }
+
+    #[test]
+    fn descriptions_are_bounded_single_lines_without_control_or_bidi() {
+        assert!(valid_description("Fast reviewer for small diffs."));
+        assert!(valid_description(&"x".repeat(DESCRIPTION_LIMIT)));
+        assert!(!valid_description(&"x".repeat(DESCRIPTION_LIMIT + 1)));
+        for bad in [
+            "",
+            " leading",
+            "trailing ",
+            "two\nlines",
+            "line\u{2028}sep",
+            "para\u{2029}sep",
+            "tab\there",
+            "ctrl\x1bseq",
+            "bidi\u{202e}text",
+        ] {
+            assert!(!valid_description(bad), "{bad:?}");
+        }
     }
 
     #[test]

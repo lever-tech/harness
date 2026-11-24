@@ -52,6 +52,7 @@ fn compact_phases_stay_on_the_border() {
         (Phase::Agents, Some("⠋ agents")),
         (Phase::Approval, None),
         (Phase::Retrying, Some("retry 2 in 2s")),
+        (Phase::Offline, Some("offline")),
         (Phase::Compacting, Some("⠋ compacting")),
         (Phase::Stopping, Some("⠋ stopping")),
     ];
@@ -65,10 +66,25 @@ fn compact_phases_stay_on_the_border() {
                 attempt: 2,
             });
         }
-        mirror.apply(Event::Status(Some(owner)));
+        mirror.apply(
+            Event::Status {
+                status: Some(owner),
+                runtime: Default::default(),
+            },
+            None,
+            0,
+            0,
+        );
         let live = Live::new(&mirror, 1000);
 
         assert_eq!(live.phase(2000).as_deref(), expected, "{phase:?}");
+        if phase == Phase::Offline {
+            assert_eq!(
+                live.due(2000),
+                None,
+                "offline phase does not animate or count down"
+            );
+        }
         assert!(lines(&live, 12).is_empty(), "{phase:?}");
     }
 }
@@ -85,7 +101,11 @@ fn faults_and_questions() {
         loads: Vec::new(),
         why: "outside workspace".into(),
     });
-    mirror.fault = Some("DiskFull: cannot write".into());
+    mirror.fault = Some(lh_session::protocol::WireError {
+        code: "DiskFull".into(),
+        summary: "DiskFull: cannot write".into(),
+        detail: None,
+    });
     let live = Live::new(&mirror, 1000);
 
     assert_eq!(

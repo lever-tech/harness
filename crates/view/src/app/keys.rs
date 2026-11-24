@@ -1,10 +1,15 @@
 //! Keys and commands change the app, never the terminal directly.
-use super::{App, Intent, REPEAT, along, menus, view::Sent};
+use super::{
+    App, Intent, REPEAT, along,
+    menus::{self, StageKind},
+    review::Review,
+    view::Fetch,
+};
 use crate::{
     command::{Action, Command, Focus, Scroll, Way, Zooming},
     keys::Press,
     outline::{Glyph, Part, Step},
-    page,
+    page::{self, lines::live::Live},
 };
 use lh_core::policy::Approval;
 use lh_front::keys::{Code, Key};
@@ -22,28 +27,7 @@ impl App {
         }
 
         match self.keymap.press(&mut self.pending, focus, key) {
-            Press::Run { command, count } => {
-                self.did(command, intents);
-
-                // What a command needs first, the menu asks for.
-                if let Some(stage) = self.argument(command) {
-                    return self.menus.push(stage);
-                }
-
-                let moves = matches!(
-                    command.action,
-                    Action::Step(_) | Action::Scroll(_) | Action::Prompt(_) | Action::Again(_)
-                );
-                let times = if moves {
-                    count.unwrap_or(1).min(REPEAT)
-                } else {
-                    1
-                };
-
-                for _ in 0..times {
-                    self.act(command.action, intents);
-                }
-            }
+            Press::Run { command, count } => self.invoke(command, count, intents),
 
             Press::More => {}
 
@@ -68,9 +52,47 @@ impl App {
         }
     }
 
+    /// Runs a command from a key or the palette, asking for its argument first
+    /// when it needs one.
+    pub(super) fn invoke(
+        &mut self,
+        command: &'static Command,
+        count: Option<u32>,
+        intents: &mut Vec<Intent>,
+    ) {
+        self.did(command, intents);
+
+        // What a command needs first, the menu asks for.
+        if let Some(stage) = self.argument(command) {
+            self.menus.push(stage);
+
+            // The owner knows which profiles there are. Until it has said, and
+            // for one it does not list, the profile is what is typed.
+            if matches!(command.action, Action::New | Action::Profile) {
+                self.tag += 1;
+                intents.push(Intent::Send(Up::Profiles { tag: self.tag }));
+            }
+            return;
+        }
+
+        let moves = matches!(
+            command.action,
+            Action::Step(_) | Action::Scroll(_) | Action::Prompt(_) | Action::Again(_)
+        );
+        let times = if moves {
+            count.unwrap_or(1).min(REPEAT)
+        } else {
+            1
+        };
+
+        for _ in 0..times {
+            self.act(command.action, intents);
+        }
+    }
+
     /// Tells the owner that the person ran `command` here: it keeps how
     /// they work, to look back on. How they read and type is not told.
-    pub(super) fn did(&self, command: &Command, intents: &mut Vec<Intent>) {
+    fn did(&self, command: &Command, intents: &mut Vec<Intent>) {
         if command.action.passes() {
             return;
         }
@@ -85,14 +107,19 @@ impl App {
         }));
     }
 
-    /// Scrolls history without changing focus, asking for an earlier page at the top.
+    /// Scrolls history without changing focus, prefetching an earlier page
+    /// within one screen of the top.
     pub(super) fn scroll(&mut self, lines: usize, way: Way) {
         let lines = isize::try_from(lines).unwrap_or(isize::MAX);
         match way {
             Way::On => self.view.outline.scroll(lines),
             Way::Back => {
-                self.view.further |= self.view.outline.top() == 0;
                 self.view.outline.scroll(-lines);
+                if self.view.outline.top() <= self.view.rows
+                    && self.view.mirror.history().first() > 0
+                {
+                    self.view.fetch = Fetch::Page;
+                }
             }
         }
     }
@@ -127,10 +154,16 @@ impl App {
 
             Action::Quit => intents.push(Intent::Quit),
 
-            Action::Focus(focus) => self.view.base = focus,
+            Action::Focus(focus) => {
+                self.view.base = focus;
+            }
 
-            Action::Palette => self.menus.push(self.palette()),
-            Action::Help => self.menus.push(self.help()),
+            Action::Palette => {
+                self.menus.push(self.palette());
+            }
+            Action::Help => {
+                self.menus.push(self.help());
+            }
 
             Action::Move(way) => {
                 if let Some(stage) = self.menus.last_mut() {
@@ -163,19 +196,22 @@ impl App {
             Action::Back => {
                 let left = self.menus.pop();
 
-                if left.is_some_and(|stage| stage.held.is_some()) {
+                if left.is_some_and(|stage| matches!(stage.kind, StageKind::Held(_))) {
                     self.menus.clear();
                 }
             }
 
             Action::Step(step) => {
-                // Stepping back at the top asks for what is before it.
-                self.view.further |=
-                    matches!(step, Step::Up | Step::First) && self.view.outline.top() == 0;
-
                 self.view.outline.step(step);
-                if step == Step::Last {
-                    self.view.outline.follow();
+                let more = self.view.mirror.history().first() > 0;
+
+                match step {
+                    Step::First if more => self.view.fetch = Fetch::First,
+                    Step::Up if more && self.view.outline.top() <= self.view.rows => {
+                        self.view.fetch = Fetch::Page;
+                    }
+                    Step::Last => self.view.outline.follow(),
+                    _ => {}
                 }
             }
 
@@ -185,10 +221,27 @@ impl App {
                 }
             }
 
-            // A request read whole is what a page scrolls, while it is read.
-            Action::Scroll(Scroll::Page(way)) if self.review.is_some() => {
-                self.page_review(way);
+            // A request read whole is what scrolling moves, while it is read.
+            Action::Scroll(scroll) if self.review.is_some() && self.menus.is_empty() => {
+                let rows = self.review.as_ref().map_or(1, Review::rows);
+                let (lines, way) = match scroll {
+                    Scroll::Line(way) => (1, way),
+                    Scroll::Half(way) => ((rows / 2).max(1), way),
+                    Scroll::Page(way) => (rows, way),
+                };
+                let delta = isize::try_from(lines).unwrap_or(isize::MAX);
+                let signed = match way {
+                    Way::On => delta,
+                    Way::Back => -delta,
+                };
+
+                self.scroll_review(signed);
             }
+
+            // Without an open review, only PageUp/PageDown scroll history
+            // behind a question; line and half-page keys belong to review.
+            Action::Scroll(Scroll::Line(_) | Scroll::Half(_))
+                if self.focus() == Focus::Question || !self.menus.is_empty() => {}
 
             // The draft's own line scroll moves what it shows, leaving the
             // caret where it is; the history's line scroll is below.
@@ -210,7 +263,14 @@ impl App {
             Action::Copy => self.copy(intents),
 
             Action::Read => {
-                if let Some(text) = self.selected() {
+                let text = if self.review.is_some() || self.focus() == Focus::Question {
+                    self.waiting_view()
+                        .map(|waiting| Live::review_text(&waiting))
+                } else {
+                    self.selected()
+                };
+
+                if let Some(text) = text {
                     intents.push(Intent::Read(text));
                 }
             }
@@ -220,7 +280,9 @@ impl App {
                 self.menus.push(stage);
             }
 
-            Action::Again(way) => self.again(way),
+            Action::Again(way) => {
+                self.again(way);
+            }
 
             Action::Toggle => {
                 self.fold(None);
@@ -247,13 +309,25 @@ impl App {
 
             Action::Allow => self.answer(Approval::AllowOnce, None, intents),
             Action::Deny => self.answer(Approval::Deny, None, intents),
-            Action::Later => self.view.deferred = self.view.question().map(str::to_owned),
-
-            Action::Continue => {
-                self.keyed(|session, key| Up::Continue { session, key }, intents);
+            Action::Later => {
+                if let Some((session, call)) = self
+                    .waiting_target()
+                    .map(|(session, call)| (session.to_owned(), call.to_owned()))
+                {
+                    self.view.deferred.insert(session, call);
+                }
             }
 
-            Action::Sessions => self.menus.push(self.sessions()),
+            Action::Continue => {
+                self.tagged(|session, tag| Up::Continue { tag, session }, intents);
+            }
+
+            Action::Warm => self.warm(intents),
+            Action::Withdraw => self.withdraw(intents),
+
+            Action::Sessions => {
+                self.menus.push(self.sessions());
+            }
             Action::Fork => self.fork(intents),
             Action::Before => self.before(),
             Action::Archive { listed } => self.archive(listed, intents),
@@ -265,13 +339,13 @@ impl App {
             Action::Rewind => self.tell("there is no prompt to go back to yet".into()),
             Action::Switch("mcp") => self.tell("this session has no MCP server".into()),
             Action::Switch(_) => self.tell("this session has no profile for agents".into()),
+            Action::Explain => {}
             Action::Compact
             | Action::Name
             | Action::Effort
             | Action::Profile
             | Action::Shell
-            | Action::Explain
-            | Action::New => {}
+            | Action::New => debug_assert!(false, "handled by argument(): {action:?}"),
 
             Action::Load => self.load(intents),
             Action::Recall => self.recall(),
@@ -296,14 +370,11 @@ impl App {
         self.wrote(&text);
 
         self.key += 1;
-        let sent = Sent {
-            key: self.key,
-            text,
-            load,
-        };
-        intents.push(Intent::Send(sent.prompt(&self.view.session)));
-
-        self.view.sent = Some(sent);
+        let up =
+            self.view
+                .mirror
+                .send_prompt(&mut self.tag, self.key, text, load, self.connections);
+        intents.push(Intent::Send(up));
         self.view.outline.follow();
     }
 
@@ -312,16 +383,71 @@ impl App {
     fn stop(&mut self, intents: &mut Vec<Intent>) {
         // Whether a turn runs is not known before the session is followed:
         // a stop with nothing to stop does no harm.
-        if self.view.mirror.status.is_some() || !self.view.follows() {
+        if self.view.mirror.status.is_some() || self.view.mirror.head().is_none() {
             intents.push(Intent::Send(Up::Stop {
                 session: self.view.session.clone(),
             }));
         }
     }
 
+    /// Asks the owner to send the session's prefix so the provider keeps it cached.
+    fn warm(&mut self, intents: &mut Vec<Intent>) {
+        if self.lost.is_some() {
+            self.tell("not warmed: there is no connection to lh yet".into());
+            return;
+        }
+        if self.view.warming.is_some() {
+            self.tell("already warming".into());
+            return;
+        }
+
+        self.tag += 1;
+        self.view.warming = Some(self.tag);
+        intents.push(Intent::Send(Up::Warm {
+            tag: self.tag,
+            session: self.view.session.clone(),
+        }));
+    }
+
+    /// Takes back the queued prompt under the history cursor, or the latest
+    /// queued prompt if none is selected.
+    fn withdraw(&mut self, intents: &mut Vec<Intent>) {
+        if self.lost.is_some() {
+            self.tell("not withdrawn: there is no connection to lh yet".into());
+            return;
+        }
+
+        let queue = &self.view.mirror.glance.queue;
+        let selected = (self.view.base == Focus::History)
+            .then(|| self.view.outline.cursor())
+            .flatten()
+            .and_then(|key| match key {
+                page::Key::Queued(id) => queue.iter().any(|input| input.id == id).then_some(id),
+                _ => None,
+            });
+        let Some(id) = selected.or_else(|| queue.last().map(|input| input.id)) else {
+            self.tell("there is no queued prompt to withdraw".into());
+            return;
+        };
+
+        self.view.withdrawing.insert(id);
+        intents.push(Intent::Send(Up::Withdraw {
+            session: self.view.session.clone(),
+            inputs: vec![id],
+        }));
+    }
+
     /// Goes to the prompt after the selected block, or the one before
-    /// it, asking for an earlier page when there is none before.
+    /// it, asking for earlier pages until one arrives when there is none before.
     fn prompt(&mut self, way: Way) {
+        if !self.prompt_in(way) && way == Way::Back && self.view.mirror.history().first() > 0 {
+            self.view.fetch = Fetch::PrevPrompt;
+        }
+    }
+
+    /// Moves to the next or previous prompt in the loaded history. Returns
+    /// whether one was found.
+    pub(super) fn prompt_in(&mut self, way: Way) -> bool {
         let outline = &self.view.outline;
         let heads = outline
             .rows()
@@ -351,8 +477,9 @@ impl App {
 
         if let Some(key) = to {
             self.view.outline.go(*key);
-        } else if way == Way::Back {
-            self.view.further = true;
+            true
+        } else {
+            false
         }
     }
 

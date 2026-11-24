@@ -3,7 +3,7 @@
 use super::common::*;
 use lh_core::{
     conversation::{Call, Message, Role, Skip, ToolResult},
-    grant::{Edge, Grant, Layer, Tree},
+    grant::{Grant, Layer, Tree},
     policy::Action,
     record::{Dispatch, InputOrigin, PolicyRecord},
 };
@@ -31,7 +31,7 @@ fn lead() -> Grant {
         "policy": {"shell": {"git .*": "allow", "git push.*": "deny"}, "agent": "allow"},
         "servers": {"jira": ["get_*"]},
         "mounts": ["ROOT"],
-        "agents": {"dev": "carved"},
+        "agents": ["dev"],
     }));
 
     Grant::root(tree, own)
@@ -44,7 +44,7 @@ fn dev() -> Layer {
         "policy": {"shell": "allow", "mcp": "allow", "agent": "allow"},
         "servers": {"jira": ["*"], "slack": ["*"]},
         "mounts": ["ROOT", "private"],
-        "agents": {"dev": "carved", "ops": "carved"},
+        "agents": ["dev", "ops"],
     }))
 }
 
@@ -72,6 +72,7 @@ fn sent(session: &mut Session, key: u64, grant: Option<Grant>) {
         client: "0000000000000000".into(),
         key,
         text: "work".into(),
+        files: Vec::new(),
         origin: InputOrigin::Parent { dispatch },
         grant: grant.map(Box::new),
     });
@@ -201,7 +202,7 @@ fn a_prompt_that_cannot_be_carved_is_refused_and_changes_nothing() {
     stranger.layers[0].agents.clear();
     sent(&mut session, 8, Some(stranger));
 
-    let refused = |effect: &&Effect| matches!(effect, Effect::Refused { error, .. } if error.name() == "NotStartable");
+    let refused = |effect: &&Effect| matches!(effect, Effect::Refused(error) if error.name() == "NotStartable");
     assert_eq!(session.effects.iter().filter(refused).count(), 2);
     assert_eq!(session.log.len(), before);
     assert!(session.machine.state().queue().is_empty());
@@ -384,24 +385,6 @@ fn what_some_layer_does_not_offer_is_not_there() {
 }
 
 #[test]
-fn a_wide_edge_leaves_the_child_its_own_authority_and_the_trees_values() {
-    let mut parent = lead();
-    parent.tree.auto = true;
-    parent.layers[0].agents.insert("dev".into(), Edge::Wide);
-
-    let mut session = child();
-    sent(&mut session, 7, Some(parent));
-
-    let held = session.machine.state().grant().unwrap();
-    assert_eq!(held.layers.len(), 1);
-    assert!(
-        held.tree.auto,
-        "what the person set at the root holds here too"
-    );
-    assert_eq!(held.tree.running, 4);
-}
-
-#[test]
 fn a_humans_prompt_promotes_before_input_and_a_stale_parent_cannot_demote() {
     let mut initial = config(json!({}));
     initial.grant.tree.attended = false;
@@ -414,6 +397,7 @@ fn a_humans_prompt_promotes_before_input_and_a_stale_parent_cannot_demote() {
         client: CLIENT.into(),
         key: 1,
         text: "help".into(),
+        files: Vec::new(),
         origin: InputOrigin::View,
         grant: None,
     });

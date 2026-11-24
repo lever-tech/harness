@@ -63,6 +63,8 @@ fn head_of(session: &str, next: u64) -> Occurrence {
             next,
             glance: Box::new(Glance::default()),
             status: None,
+            runtime: Default::default(),
+            catchup: Vec::new(),
         },
     )
 }
@@ -70,6 +72,7 @@ fn head_of(session: &str, next: u64) -> Occurrence {
 fn subscribe(session: &str) -> Intent {
     Intent::Send(Up::Subscribe {
         session: session.into(),
+        after: None,
     })
 }
 
@@ -334,13 +337,13 @@ fn a_new_session_is_made_where_the_client_stands_and_shown_once_made() {
 
     press(&mut app, control('p'));
     kind(&mut app, "new");
-    assert_eq!(enter(&mut app), [Intent::Send(Up::Profiles { tag: 2 })]);
+    assert_eq!(enter(&mut app), [Intent::Send(Up::Profiles { tag: 3 })]);
     kind(&mut app, "sol");
 
-    assert_eq!(enter(&mut app), [create(3, "sol")]);
+    assert_eq!(enter(&mut app), [create(4, "sol")]);
 
     let made = Down::Created {
-        tag: 3,
+        tag: 4,
         session: "fresh".into(),
     };
     let sent = asked(app.handle(Occurrence::Down(made), 0));
@@ -356,7 +359,7 @@ fn a_session_is_made_again_beside_itself_and_the_copy_is_shown() {
     press(&mut app, control('p'));
     kind(&mut app, "fork");
     let fork = Up::Fork {
-        tag: 2,
+        tag: 3,
         session: "root".into(),
     };
     assert_eq!(enter(&mut app), [Intent::Send(fork)]);
@@ -365,7 +368,7 @@ fn a_session_is_made_again_beside_itself_and_the_copy_is_shown() {
     assert!(text(&mut app).contains("─ root "));
 
     let made = Down::Created {
-        tag: 2,
+        tag: 3,
         session: "copy".into(),
     };
     let sent = asked(app.handle(Occurrence::Down(made), 0));
@@ -398,34 +401,34 @@ fn a_new_session_is_of_a_profile_the_owner_lists_or_of_one_that_is_typed() {
         let mut app = following();
         kind(&mut app, "/new");
 
-        let asks = [Intent::Send(Up::Profiles { tag: 2 })];
+        let asks = [Intent::Send(Up::Profiles { tag: 3 })];
         assert_eq!(press(&mut app, char(' ')), asks);
         app
     };
 
     // Before the owner has said, and with nothing typed: its default.
     let mut app = asked();
-    assert_eq!(enter(&mut app), [create(3, "")]);
+    assert_eq!(enter(&mut app), [create(4, "")]);
 
     // The list comes under the question, the owner's default first.
     let mut app = asked();
     assert!(app.handle(offered(), 0).is_empty());
     let screen = text(&mut app);
     assert!(screen.find("sol").unwrap() < screen.find("luna").unwrap());
-    assert_eq!(enter(&mut app), [create(3, "sol")]);
+    assert_eq!(enter(&mut app), [create(4, "sol")]);
 
     // What is typed chooses among them, also when it was typed first.
     let mut app = asked();
     kind(&mut app, "lu");
     app.handle(offered(), 0);
     assert!(!text(&mut app).contains("opus"));
-    assert_eq!(enter(&mut app), [create(3, "luna")]);
+    assert_eq!(enter(&mut app), [create(4, "luna")]);
 
     // A profile the owner does not list is still one by its name.
     let mut app = asked();
     app.handle(offered(), 0);
     kind(&mut app, "child/sol");
-    assert_eq!(enter(&mut app), [create(3, "child/sol")]);
+    assert_eq!(enter(&mut app), [create(4, "child/sol")]);
 
     // A list that comes when nobody asks any more changes nothing.
     let mut app = following();
@@ -444,8 +447,8 @@ fn a_session_that_cannot_be_made_says_why_and_nothing_changes() {
     enter(&mut app);
 
     let failed = Down::Failed {
-        tag: 3,
-        error: "UnknownProfile".into(),
+        tag: 4,
+        error: lh_session::protocol::WireError::from(&lh_core::Error::new("UnknownProfile")),
     };
     assert!(app.handle(Occurrence::Down(failed), 0).is_empty());
     assert!(text(&mut app).contains("no new session: UnknownProfile"));
@@ -456,8 +459,9 @@ fn a_session_that_cannot_be_made_says_why_and_nothing_changes() {
 fn one_count_of_keys_serves_every_session() {
     let mut app = following();
     known(&mut app, vec![brief("root", 2), brief("other", 1)], 0);
-    let prompt = |session: &str, key| {
+    let prompt = |tag, session: &str, key| {
         Intent::Send(Up::Prompt {
+            tag,
             session: session.into(),
             key,
             text: "go".into(),
@@ -466,20 +470,21 @@ fn one_count_of_keys_serves_every_session() {
     };
 
     kind(&mut app, "go");
-    assert_eq!(enter(&mut app), [prompt("root", 1)]);
+    assert_eq!(enter(&mut app), [prompt(3, "root", 1)]);
 
     choose(&mut app, "other");
     kind(&mut app, "go");
-    assert_eq!(enter(&mut app), [prompt("other", 2)]);
+    assert_eq!(enter(&mut app), [prompt(4, "other", 2)]);
 
     // What a session not on screen refuses is said with its name, and
     // waits in its draft.
-    let refused = Event::Refused {
-        client: ME.into(),
-        key: 1,
-        error: "SessionBusy".into(),
-    };
-    app.handle(event_in("root", refused), 0);
+    app.handle(
+        Occurrence::Down(Down::Failed {
+            tag: 3,
+            error: lh_session::protocol::WireError::from(&lh_core::Error::new("SessionBusy")),
+        }),
+        0,
+    );
     assert!(text(&mut app).contains("root: not sent: the session is at work"));
 
     press(&mut app, control('o'));
@@ -704,7 +709,16 @@ fn only_the_sessions_left_last_are_followed_and_the_others_keep_their_draft() {
     );
 
     // Coming back follows it anew, and the draft is as it was left.
-    assert_eq!(choose(&mut app, "root"), [leave("s03"), subscribe("root")]);
+    assert_eq!(
+        choose(&mut app, "root"),
+        [
+            leave("s03"),
+            Intent::Send(Up::Subscribe {
+                session: "root".into(),
+                after: Some(0)
+            })
+        ]
+    );
     assert!(text(&mut app).contains("left in the first"));
 }
 

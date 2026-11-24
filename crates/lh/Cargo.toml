@@ -48,6 +48,7 @@ lh-view = { path = "../view" }
 
 [dev-dependencies]
 lh-testkit = { path = "../testkit" }
+lh-wire = { path = "../wire" }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
 [lints]

@@ -18,21 +18,26 @@
 use lh_core::error::Error;
 use lh_host::{
     clock::Clock,
-    file::{Directory, Open},
+    file::{self, Directory, Open},
 };
 use lh_session::protocol::{Down, Event, Up};
 use serde::Deserialize;
 use std::{
     collections::BTreeSet,
     fs::File,
-    io::{Read, Seek, SeekFrom, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     sync::Mutex,
 };
 
-const NAME: &str = "journal.jsonl";
+pub const NAME: &str = "journal.jsonl";
 
-/// How far back from its end the journal is read for prompts.
-const TAIL: u64 = 8 * 1024 * 1024;
+/// Journal files larger than this are compacted to the last `TAIL` bytes on
+/// daemon startup, under the exclusive state-directory lock.
+pub const MAX_BYTES: u64 = 16 * 1024 * 1024;
+
+/// How far back from its end the journal is read for prompts, and how much
+/// of the tail is kept when compacting an oversized journal.
+pub const TAIL: u64 = 8 * 1024 * 1024;
 
 /// The most prompts recalled, and the most bytes of them.
 pub const PROMPTS: usize = 512;
@@ -47,40 +52,71 @@ struct Entry {
     up: Up,
 }
 
+struct Kept {
+    dir: Directory,
+    file: Mutex<File>,
+    clock: Clock,
+}
+
 /// The journal of one owner. The default keeps nothing.
 #[derive(Default)]
 pub struct Journal {
-    kept: Option<(Mutex<File>, Clock)>,
+    kept: Option<Kept>,
 }
 
 impl Journal {
+    /// Compacts `journal.jsonl` to its last `TAIL` bytes (starting on a whole
+    /// line) when it exceeds `MAX_BYTES`. Call on daemon startup while holding
+    /// the exclusive state-directory lock, before `Journal::open`.
+    pub fn cap(state: &Directory) {
+        let Ok(mut file) = state.file(NAME, Open::Read) else {
+            return;
+        };
+        let Ok(meta) = file.metadata() else {
+            return;
+        };
+        if meta.len() <= MAX_BYTES {
+            return;
+        }
+
+        let Ok(tail) = read_tail(&mut file, meta.len()) else {
+            return;
+        };
+        let _ = file::replace_with(state, NAME, &[&tail]);
+    }
+
     /// The journal in the state directory, begun if there is none. Where
     /// it cannot be opened nothing is kept, and nothing else changes.
     pub fn open(state: &Directory, clock: Clock) -> Self {
-        let file = state.file(NAME, Open::Either).ok();
+        let kept = state.try_clone().ok().and_then(|dir| {
+            let file = dir.file(NAME, Open::Either).ok()?;
+            Some(Kept {
+                dir,
+                file: Mutex::new(file),
+                clock,
+            })
+        });
 
-        Self {
-            kept: file.map(|file| (Mutex::new(file), clock)),
-        }
+        Self { kept }
     }
 
     /// Keeps `line`, the message `up` as `client` sent it, when it asks
     /// for something to be done.
     pub fn took(&self, client: &str, up: &Up, line: &[u8]) {
-        let Some((file, clock)) = &self.kept else {
+        let Some(kept) = &self.kept else {
             return;
         };
         if looks(up) {
             return;
         }
 
-        keep(file, clock, client, "up", line);
+        keep(&kept.file, &kept.clock, client, "up", line);
     }
 
     /// Keeps `down`, what `client` is told, when it says that something
     /// could not be done.
     pub fn told(&self, client: &str, down: &Down) {
-        let Some((file, clock)) = &self.kept else {
+        let Some(kept) = &self.kept else {
             return;
         };
         if !refuses(down) {
@@ -88,7 +124,7 @@ impl Journal {
         }
 
         if let Ok(line) = serde_json::to_vec(down) {
-            keep(file, clock, client, "down", &line);
+            keep(&kept.file, &kept.clock, client, "down", &line);
         }
     }
 
@@ -96,13 +132,13 @@ impl Journal {
     /// one that could not be read whole. `client` is the one that sent it,
     /// where the connection was greeted first.
     pub fn fault(&self, client: Option<&str>, error: &Error) {
-        let Some((file, clock)) = &self.kept else {
+        let Some(kept) = &self.kept else {
             return;
         };
         if let Ok(reason) = serde_json::to_vec(&error.report(false)) {
             keep(
-                file,
-                clock,
+                &kept.file,
+                &kept.clock,
                 client.unwrap_or(UNIDENTIFIED),
                 "fault",
                 &reason,
@@ -111,6 +147,9 @@ impl Journal {
     }
 
     /// The prompts written before, the newest first, each once.
+    ///
+    /// Opens a separate read-only file handle via the held directory fd so
+    /// recall never contends with the write mutex held by `took`/`told`/`fault`.
     pub fn prompts(&self) -> Vec<String> {
         let mut seen = BTreeSet::new();
         let mut bytes = 0;
@@ -136,29 +175,36 @@ impl Journal {
 
     /// The end of the journal, from where a line begins.
     fn tail(&self) -> Vec<u8> {
-        let mut tail = Vec::new();
-        let Some((file, _)) = &self.kept else {
-            return tail;
-        };
-        let Ok(mut file) = file.lock() else {
-            return tail;
-        };
-
-        let length = file.seek(SeekFrom::End(0)).unwrap_or(0);
-        let from = length.saturating_sub(TAIL);
-
-        if file.seek(SeekFrom::Start(from)).is_err() || file.read_to_end(&mut tail).is_err() {
+        let Some(kept) = &self.kept else {
             return Vec::new();
-        }
+        };
+        let Ok(mut file) = kept.dir.file(NAME, Open::Read) else {
+            return Vec::new();
+        };
+        let Ok(length) = file.seek(SeekFrom::End(0)) else {
+            return Vec::new();
+        };
 
-        // Begun in the middle of a line, that line is not one.
-        if from > 0 {
-            let whole = tail.iter().position(|byte| *byte == b'\n');
-
-            tail.drain(..whole.map_or(tail.len(), |at| at + 1));
-        }
-        tail
+        read_tail(&mut file, length).unwrap_or_default()
     }
+}
+
+/// Reads at most `TAIL` bytes from the end of `file`, trimmed to the first
+/// complete line when starting mid-file.
+fn read_tail(file: &mut File, length: u64) -> io::Result<Vec<u8>> {
+    let mut tail = Vec::new();
+    let from = length.saturating_sub(TAIL);
+
+    file.seek(SeekFrom::Start(from))?;
+    file.take(TAIL).read_to_end(&mut tail)?;
+
+    // Begun in the middle of a line, that line is not one.
+    if from > 0 {
+        let whole = tail.iter().position(|byte| *byte == b'\n');
+
+        tail.drain(..whole.map_or(tail.len(), |at| at + 1));
+    }
+    Ok(tail)
 }
 
 /// Writes one line: when, who, and the message `line` under `name`.
@@ -180,13 +226,11 @@ fn keep(file: &Mutex<File>, clock: &Clock, client: &str, name: &str, line: &[u8]
 
 /// Whether `down` says that something could not be done.
 fn refuses(down: &Down) -> bool {
-    let event = match down {
-        Down::Failed { .. } => return true,
-        Down::Event { event, .. } => event,
-        _ => return false,
-    };
-
-    matches!(event, Event::Refused { .. } | Event::Fault(_))
+    match down {
+        Down::Failed { .. } => true,
+        Down::Event { event, .. } => matches!(event, Event::Fault(_)),
+        _ => false,
+    }
 }
 
 /// Whether `up` only looks: it asks to be shown something, and nothing is
@@ -202,6 +246,95 @@ fn looks(up: &Up) -> bool {
             | Up::Read { .. }
             | Up::Profiles { .. }
             | Up::Loadable { .. }
-            | Up::Recall
+            | Up::Recall { .. }
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn prompts_does_not_contend_with_write_lock() {
+        let dir = lh_testkit::tempdir();
+        let state = Directory::create(&dir.path().join("state")).unwrap();
+        let journal = Journal::open(&state, Clock::test(None));
+
+        let prompt = Up::Prompt {
+            tag: 1,
+            session: "s1".into(),
+            key: 1,
+            text: "remembered".into(),
+            load: Vec::new(),
+        };
+        let line = serde_json::to_vec(&prompt).unwrap();
+        journal.took("0123456789abcdef", &prompt, &line);
+
+        // Holding the write mutex must not block `prompts()`.
+        let _guard = journal.kept.as_ref().unwrap().file.lock().unwrap();
+        assert_eq!(journal.prompts(), vec!["remembered"]);
+    }
+
+    #[test]
+    fn cap_leaves_at_limit_and_compacts_over_limit_to_tail_on_line_boundary() {
+        let dir = lh_testkit::tempdir();
+        let state = Directory::create(&dir.path().join("state")).unwrap();
+        let path = state.path().join(NAME);
+
+        // Exactly at MAX_BYTES: untouched.
+        let exact = vec![b'a'; MAX_BYTES as usize];
+        file::create_file(&path, &exact).unwrap();
+        Journal::cap(&state);
+        assert_eq!(fs::metadata(&path).unwrap().len(), MAX_BYTES);
+
+        // Over MAX_BYTES: compacted to <= TAIL, starting on a whole line and
+        // preserving the newest prompt at the end.
+        let padding_line = format!(
+            r#"{{"at":1,"client":"0123456789abcdef","up":{{"type":"did","what":"{}"}}}}"#,
+            "x".repeat(4000)
+        ) + "\n";
+        let mut big = Vec::with_capacity(MAX_BYTES as usize + 8192);
+        while (big.len() as u64) <= MAX_BYTES {
+            big.extend_from_slice(padding_line.as_bytes());
+        }
+        let prompt = Up::Prompt {
+            tag: 1,
+            session: "s1".into(),
+            key: 99,
+            text: "survives-cap".into(),
+            load: Vec::new(),
+        };
+        let prompt_line = format!(
+            r#"{{"at":2,"client":"0123456789abcdef","up":{}}}"#,
+            serde_json::to_string(&prompt).unwrap()
+        ) + "\n";
+        big.extend_from_slice(prompt_line.as_bytes());
+
+        file::replace_with(&state, NAME, &[&big]).unwrap();
+        assert!(fs::metadata(&path).unwrap().len() > MAX_BYTES);
+
+        Journal::cap(&state);
+
+        let after = fs::read(&path).unwrap();
+        assert!(after.len() as u64 <= TAIL);
+        assert!(after.starts_with(b"{\"at\":"));
+        assert!(after.ends_with(prompt_line.as_bytes()));
+
+        let journal = Journal::open(&state, Clock::test(None));
+        assert_eq!(journal.prompts(), vec!["survives-cap"]);
+    }
+
+    #[test]
+    fn cap_drains_to_empty_when_tail_contains_no_newline() {
+        let dir = lh_testkit::tempdir();
+        let state = Directory::create(&dir.path().join("state")).unwrap();
+        let path = state.path().join(NAME);
+
+        let no_newlines = vec![b'x'; MAX_BYTES as usize + 1];
+        file::create_file(&path, &no_newlines).unwrap();
+
+        Journal::cap(&state);
+        assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+    }
 }

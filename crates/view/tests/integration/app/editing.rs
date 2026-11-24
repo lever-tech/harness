@@ -20,6 +20,20 @@ fn the_draft_goes_to_the_editor_and_what_it_left_is_the_draft() {
     assert!(screen.contains("written at length") && screen.contains("over two lines"));
     assert!(!screen.contains("a first try"));
 
+    // Undo after returning from $EDITOR restores the pre-editor draft, and redo brings it back.
+    press(&mut app, control('_'));
+    assert!(text(&mut app).contains("a first try"));
+    press(
+        &mut app,
+        Key {
+            control: true,
+            shift: true,
+            ..Key::new(Code::Char('z'))
+        },
+    );
+    let screen = text(&mut app);
+    assert!(screen.contains("written at length") && screen.contains("over two lines"));
+
     // It is sent as any draft is, without that break.
     let sent = enter(&mut app);
     assert!(

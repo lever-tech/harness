@@ -48,7 +48,11 @@
     <section id="conversation-pane" aria-labelledby="conversation-heading">
       <div class="conversation-nav">
         <button id="back" type="button" aria-label="Back to sessions"><span aria-hidden="true">←</span> Sessions</button>
-        <h2 id="conversation-heading" tabindex="-1">Conversation</h2>
+        <div class="conversation-title">
+          <h2 id="conversation-heading" tabindex="-1">Conversation</h2>
+          <p id="session-meta" class="session-meta" hidden></p>
+        </div>
+        <button id="palette-open" type="button" aria-haspopup="dialog">Commands</button>
       </div>
 
       <p id="empty" class="hint">No session selected.</p>
@@ -64,6 +68,8 @@
             <section id="approval" aria-labelledby="approval-heading" tabindex="-1" hidden>
               <h2 id="approval-heading">Tool approval</h2>
               <dl>
+                <dt hidden>Agent</dt>
+                <dd id="approval-from" hidden></dd>
                 <dt>Tool</dt>
                 <dd id="approval-tool"></dd>
                 <dt>Arguments</dt>
@@ -73,6 +79,10 @@
                 <dt>Loads</dt>
                 <dd><pre id="approval-loads"></pre></dd>
               </dl>
+              <div class="field approval-note-field">
+                <label for="approval-note">Note for denial (optional)</label>
+                <input id="approval-note" type="text" autocomplete="off" placeholder="Tell the model what to do instead">
+              </div>
               <div id="approval-controls" class="controls"></div>
             </section>
 
@@ -95,6 +105,7 @@
       <div id="dock" hidden>
         <button id="latest" type="button" hidden>Latest</button>
         <div class="dock-main">
+          <p id="fault" role="alert" hidden></p>
           <div id="turn-state" hidden>
             <p id="phase" aria-live="polite" hidden></p>
             <div class="controls turn-controls">
@@ -112,6 +123,18 @@
       </div>
     </section>
   </main>
+
+  <dialog id="palette" aria-labelledby="palette-heading">
+    <div class="palette-head">
+      <h2 id="palette-heading">Commands</h2>
+      <div class="palette-head-actions">
+        <button id="palette-notify" type="button" hidden>Enable notifications</button>
+        <button id="palette-close" type="button" aria-label="Close">Close</button>
+      </div>
+    </div>
+    <input id="palette-query" type="search" autocomplete="off" spellcheck="false" aria-labelledby="palette-heading">
+    <ul id="palette-list" role="listbox" aria-labelledby="palette-heading"></ul>
+  </dialog>
 </div>
 </body>
 </html>

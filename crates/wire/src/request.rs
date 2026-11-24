@@ -6,9 +6,8 @@ use crate::{
     error::{Error, Result},
     json,
     media::Urls,
-    model::Wire,
+    model::{Dialect, Effort, Wire},
     record::Frame,
-    url::Url,
 };
 
 /// A request body, built once for all attempts that send it.
@@ -27,6 +26,7 @@ pub struct Body {
 /// The request body `frame` makes for `messages`, with its extra fields.
 pub fn body(
     frame: &Frame,
+    effort: Option<Effort>,
     messages: &[Message],
     urls: &mut Urls,
     cache_key: &str,
@@ -42,6 +42,7 @@ pub fn body(
             Wire::ChatCompletions => "UnrepresentableChatTranscript",
             Wire::OpenaiResponses => "UnrepresentableResponsesTranscript",
             Wire::AnthropicMessages => "UnrepresentableMessagesTranscript",
+            Wire::GeminiInteractions => "UnrepresentableGeminiTranscript",
         })
     };
     // A trailing call without a result is equally unrepresentable here.
@@ -50,10 +51,10 @@ pub fn body(
         endpoint: &frame.endpoint,
         model: &frame.model,
         max_tokens: frame.max_tokens,
-        effort: frame.effort,
+        effort,
         cache_key,
         cache_ttl: frame.cache_ttl.unwrap_or_default(),
-        reasoning: reasoning(backend_host(&frame.endpoint).as_deref()),
+        reasoning: reasoning(frame.dialect),
     };
     let messages = if messages
         .iter()
@@ -97,23 +98,17 @@ pub fn cache_key(digest: Digest, session: &[u8]) -> String {
     base64::encode(&digest(session))
 }
 
-/// The name a backend reads a replayed reply's reasoning under, by its HTTPS
-/// host. OpenCode's gateway runs thinking-mode models behind Chat
+/// The name a backend reads a replayed reply's reasoning under, by its
+/// `Dialect`. OpenCode's gateway runs thinking-mode models behind Chat
 /// Completions and checks each assistant message for `reasoning_content`, so
 /// there the field is sent even empty, which keeps a reply that streamed no
-/// thinking from failing the next request. Every other endpoint takes
-/// `reasoning`, as OpenAI-compatible servers stream it.
-pub(crate) fn reasoning(host: Option<&str>) -> Reasoning {
-    match host {
-        Some("opencode.ai") => Reasoning::Content,
-        _ => Reasoning::Text,
+/// thinking from failing the next request. Google's OpenAI shim takes thinking
+/// in `thinking_config`, streams it as `<thought>` text and takes none back.
+/// Every other endpoint takes `reasoning`, as OpenAI-compatible servers stream it.
+pub fn reasoning(dialect: Dialect) -> Reasoning {
+    match dialect {
+        Dialect::OpenCode => Reasoning::Content,
+        Dialect::Gemini => Reasoning::Gemini,
+        Dialect::Standard | Dialect::ChatGpt => Reasoning::Text,
     }
-}
-
-/// One HTTPS host policy for backend headers, reasoning and routing state.
-pub fn backend_host(endpoint: &str) -> Option<String> {
-    Url::parse(endpoint)
-        .ok()
-        .filter(|url| url.scheme == "https")
-        .map(|url| url.host)
 }

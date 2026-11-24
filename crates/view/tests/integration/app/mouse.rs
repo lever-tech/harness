@@ -62,7 +62,7 @@ fn wheels_scroll_history_anywhere_on_the_page_and_request_earlier_pages() {
     let records = [started(2), user("loaded"), answer("reply"), done(2)];
     paging.handle(
         Occurrence::Down(Down::Page {
-            tag: 1,
+            tag: 2,
             session: "root".into(),
             from: 4,
             records: records
@@ -76,9 +76,9 @@ fn wheels_scroll_history_anywhere_on_the_page_and_request_earlier_pages() {
     assert_eq!(
         point(&mut paging, MouseKind::WheelUp, 10, 17),
         [Intent::Send(Up::Read {
-            tag: 3,
+            tag: 4,
             session: "root".into(),
-            from: 0,
+            before: 4,
             limit: 4,
         })]
     );
@@ -111,17 +111,35 @@ fn history_presses_select_and_fold_unless_a_question_has_the_keys() {
     assert_eq!(app.focus(), Focus::Question);
 }
 
-/// A press below the draft border restores editing without moving its caret.
+/// A press below the draft border restores editing and places the caret at `(row, column)`.
 #[test]
 fn pressing_a_draft_row_returns_focus_to_the_composer() {
     let mut app = following();
     kind(&mut app, "keep editing");
     press(&mut app, Key::new(Code::Esc));
     let border = row(&mut app, "─ root ");
-    point(&mut app, MouseKind::Press, 3, border + 1);
+    point(&mut app, MouseKind::Press, 4, border + 1);
     assert_eq!(app.focus(), Focus::Composer);
-    kind(&mut app, " here");
-    assert!(text(&mut app).contains("keep editing here"));
+    kind(&mut app, " on");
+    assert!(text(&mut app).contains("keep on editing"));
+
+    // Clicking past the end of the line places the caret at the end.
+    point(&mut app, MouseKind::Press, 40, border + 1);
+    kind(&mut app, "!");
+    assert!(text(&mut app).contains("keep on editing!"));
+}
+
+/// Clicking a row of a multi-line draft moves the caret to that visual row and column.
+#[test]
+fn pressing_a_multiline_draft_row_places_the_caret_on_that_row() {
+    let mut app = following();
+    app.handle(Occurrence::Paste("alpha\nbeta\ngamma".into()), 0);
+    let border = row(&mut app, "─ root ");
+
+    point(&mut app, MouseKind::Press, 2, border + 2);
+    kind(&mut app, "X");
+    let screen = text(&mut app);
+    assert!(screen.contains("alpha\nbeXta\ngamma"), "{screen}");
 }
 
 /// The parent's name on the left badge goes to the parent, and every
@@ -141,6 +159,7 @@ fn a_press_on_the_parent_name_shows_the_parent_and_the_rest_lists_sessions() {
     let asked = point(&mut app, MouseKind::Press, 6, border);
     let parent = Intent::Send(Up::Subscribe {
         session: "top/middle".into(),
+        after: None,
     });
 
     assert!(asked.contains(&parent));
@@ -174,7 +193,8 @@ fn menu_wheels_step_and_menu_presses_choose_the_painted_item() {
     assert_eq!(
         enter(&mut app),
         [Intent::Send(Up::Subscribe {
-            session: "aaa".into()
+            session: "aaa".into(),
+            after: None
         })]
     );
 
@@ -191,7 +211,8 @@ fn menu_wheels_step_and_menu_presses_choose_the_painted_item() {
     assert_eq!(
         point(&mut app, MouseKind::Press, 3, bbb),
         [Intent::Send(Up::Subscribe {
-            session: "bbb".into()
+            session: "bbb".into(),
+            after: None
         })]
     );
 
@@ -203,7 +224,7 @@ fn menu_wheels_step_and_menu_presses_choose_the_painted_item() {
         point(&mut app, MouseKind::Press, 3, 0),
         [Intent::Send(Up::Set {
             session: "root".into(),
-            key: 1,
+            tag: 3,
             name: None,
             effort: Some(Effort::Default),
             profile: None,
@@ -243,7 +264,8 @@ fn a_press_on_a_chevron_folds_a_row_and_a_press_on_the_row_shows_the_session() {
     assert_eq!(
         point(&mut app, MouseKind::Press, 4, parent),
         [Intent::Send(Up::Subscribe {
-            session: "other".into()
+            session: "other".into(),
+            after: None
         })]
     );
     assert_eq!(app.focus(), Focus::Composer);

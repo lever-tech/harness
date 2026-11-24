@@ -398,10 +398,18 @@ fn footer_outcomes_and_unpriced_usage() {
 #[test]
 fn live_and_queued() {
     let mut mirror = mirror(vec![started(1), queued(8)]);
-    mirror.apply(Event::Live(Live::Delta(Delta::Reasoning(
-        "consider".into(),
-    ))));
-    mirror.apply(Event::Live(Live::Delta(Delta::Text("**answer**".into()))));
+    mirror.apply(
+        Event::Live(Live::Delta(Delta::Reasoning("consider".into()))),
+        None,
+        0,
+        0,
+    );
+    mirror.apply(
+        Event::Live(Live::Delta(Delta::Text("**answer**".into()))),
+        None,
+        0,
+        0,
+    );
     let env = Env::default();
     let lines = Lines::new(&mirror, &env);
 
@@ -816,7 +824,12 @@ fn a_turn_shows_rates_when_known_and_falls_back_to_observed_first_output() {
 #[test]
 fn reasoning_animates_until_the_owner_moves_on_to_the_message() {
     let mut mirror = mirror(vec![started(1), user("go")]);
-    mirror.apply(Event::Live(Live::Delta(Delta::Reasoning("hm".into()))));
+    mirror.apply(
+        Event::Live(Live::Delta(Delta::Reasoning("hm".into()))),
+        None,
+        0,
+        0,
+    );
     let env = Env::default();
 
     // No phase is reported: nothing is coming, so nothing turns.
@@ -825,10 +838,18 @@ fn reasoning_animates_until_the_owner_moves_on_to_the_message() {
         ["thinking · hm"]
     );
 
-    mirror.apply(Event::Status(Some(lh_core::status::Status {
-        phase: lh_core::status::Phase::Thinking,
-        ..working()
-    })));
+    mirror.apply(
+        Event::Status {
+            status: Some(lh_core::status::Status {
+                phase: lh_core::status::Phase::Thinking,
+                ..working()
+            }),
+            runtime: Default::default(),
+        },
+        None,
+        0,
+        0,
+    );
 
     assert_eq!(
         words(Lines::new(&mirror, &env).at(0).head(&Key::Thinking, 40)),
@@ -839,11 +860,24 @@ fn reasoning_animates_until_the_owner_moves_on_to_the_message() {
         ["thinking · hm ⠙"]
     );
 
-    mirror.apply(Event::Status(Some(lh_core::status::Status {
-        phase: lh_core::status::Phase::Generating,
-        ..working()
-    })));
-    mirror.apply(Event::Live(Live::Delta(Delta::Text("so".into()))));
+    mirror.apply(
+        Event::Status {
+            status: Some(lh_core::status::Status {
+                phase: lh_core::status::Phase::Generating,
+                ..working()
+            }),
+            runtime: Default::default(),
+        },
+        None,
+        0,
+        0,
+    );
+    mirror.apply(
+        Event::Live(Live::Delta(Delta::Text("so".into()))),
+        None,
+        0,
+        0,
+    );
     assert_eq!(
         words(Lines::new(&mirror, &env).at(0).head(&Key::Thinking, 40)),
         ["thinking · hm"]
@@ -865,7 +899,15 @@ fn reasoning_animates_until_the_owner_moves_on_to_the_message() {
     );
 
     // The owner went quiet: the mark goes with the work.
-    mirror.apply(Event::Status(None));
+    mirror.apply(
+        Event::Status {
+            status: None,
+            runtime: Default::default(),
+        },
+        None,
+        0,
+        0,
+    );
     assert_eq!(
         words(Lines::new(&mirror, &env).at(0).head(&Key::Thinking, 40)),
         ["thinking · hm"]
@@ -1072,5 +1114,82 @@ fn a_block_states_itself_and_holds_its_detail_without_a_width() {
     assert_eq!(
         lines.detail(&footer),
         "ended · 1970-01-01 00:00\n0 in · 0 out · 0 cached"
+    );
+}
+
+#[test]
+fn attached_media_files_render_labels_on_user_and_tool_blocks() {
+    let media = json!({
+        "type": "image/png",
+        "bytes": 4096,
+        "width": 1600,
+        "height": 900,
+        "sha256": "a".repeat(64),
+        "name": "chart.png",
+    });
+    let tool_media = json!({
+        "type": "application/pdf",
+        "bytes": 3000,
+        "sha256": "b".repeat(64),
+    });
+    let mirror = mirror(vec![
+        started(1),
+        json!({"type": "message", "message": {"role": "user", "content": "look", "files": [media]}}),
+        call("shell", json!({"command": "cat doc.pdf", "view": true})),
+        json!({
+            "type": "message",
+            "message": {
+                "role": "tool",
+                "tool_call_id": "a",
+                "content": "exit 0",
+                "result": {"status": "exited", "exit_code": 0},
+                "files": [tool_media],
+            }
+        }),
+        done(1),
+    ]);
+    let env = Env::default();
+    let lines = Lines::new(&mirror, &env);
+
+    // User message renders Media::label() in both TUI head and Web detail.
+    let user = node(1, Part::User);
+    let head_text: Vec<_> = lines
+        .head(&user, 80)
+        .into_iter()
+        .map(|l| l.text())
+        .collect();
+    assert!(
+        head_text
+            .iter()
+            .any(|l| l == "attached · chart.png, image/png 1600x900, 4 KiB"),
+        "{head_text:?}"
+    );
+    assert!(
+        lines
+            .detail(&user)
+            .contains("attached · chart.png, image/png 1600x900, 4 KiB"),
+        "{}",
+        lines.detail(&user)
+    );
+
+    // Tool call renders Media::label() in both TUI body and Web detail.
+    let called = node(2, Part::Call(0));
+    let body_text: Vec<_> = lines
+        .body(&called, 80)
+        .into_iter()
+        .map(|l| l.text())
+        .collect();
+    assert!(
+        body_text
+            .iter()
+            .any(|l| l == "attached · application/pdf, 3 KiB"),
+        "{body_text:?}"
+    );
+    assert!(
+        lines
+            .detail(&called)
+            .contains("attached · application/pdf, 3 KiB"),
+        "{}",
+        lines.detail(&called)
     );
 }

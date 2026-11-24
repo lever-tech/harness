@@ -4,14 +4,17 @@
 //! `lh_view::app`, the same for every surface. This carries what happened
 //! to it and does what it asks, so leaving ends the client, never the
 //! session.
-use super::{Invocation, config_path, resolve::Wanted, setup};
+use super::{
+    Invocation, config_path,
+    resolve::{self, Wanted},
+    setup,
+};
 use lh_core::error::{Error, Fact, Result};
-use lh_daemon::client::{self, Connection};
+use lh_daemon::client::Connection;
 use lh_host::{
     clock::Clock,
     config::{Config, Looks},
 };
-use lh_session::protocol::{Down, Up};
 use lh_terminal::{Input, Terminal};
 use lh_view::{
     app::{App, Intent, Occurrence, Origin},
@@ -25,9 +28,6 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-
-/// The tag of the one request made before the view makes its own.
-const CREATE: u64 = 0;
 
 /// How long the loop waits while a reconnect is away before hearing
 /// whether it came: short enough that a key is answered without a delay
@@ -87,13 +87,12 @@ pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u
 
         return Err(super::invalid(made, None));
     }
-    if invocation.has("session") && invocation.has("shell") {
-        // Where a session's shells run is fixed when it begins.
-        let made = "--shell makes a new session: leave --session out";
-
-        return Err(super::invalid(made, None));
+    if invocation.has("session") && invocation.all("shell").len() > 1 {
+        return Err(super::invalid(
+            "at most one --shell may be given for an existing session",
+            None,
+        ));
     }
-
     // What cannot be read is said first, wherever it was typed.
     let wanted = Wanted::read(invocation)?;
     let prompt = super::prompt(invocation)?;
@@ -101,30 +100,30 @@ pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u
     // Refuse before starting a daemon or making a session for nobody.
     require_tty()?;
     let looks = looks(invocation)?;
-
-    // A client that reaches inside this machine starts an owner for what it
-    // reads here: a configuration that is missing is a setup step, said
-    // while a session directory is still the only thing it could make.
-    setup::ensure_config(invocation)?;
+    let keymap = keymap(&looks)?;
 
     let mut connection = connect(invocation)?;
     let (session, made) = match invocation.get("session") {
-        Some(id) => (known(&mut connection, id)?, false),
-        None => (create(&mut connection, invocation)?, true),
+        Some(id) => (resolve::session(&mut connection, id)?, false),
+        None => (
+            resolve::create(&mut connection, invocation, |_| Ok(()))?,
+            true,
+        ),
     };
 
     // A session that cannot be what was asked for is said while the
     // screen is still the shell's.
     wanted.settle(&mut connection, &session, made, &mut |_| Ok(()))?;
 
-    open(invocation, connection, session, looks, prompt)
+    open(invocation, connection, session, looks, keymap, prompt)
 }
 
 /// Opens the first session that needs the person, without creating one.
 pub(super) fn next(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     let looks = looks(invocation)?;
+    let keymap = keymap(&looks)?;
     let mut connection = connect(invocation)?;
-    let briefs = super::resolve::watch(&mut connection)?;
+    let briefs = resolve::watch(&mut connection)?;
     let chosen = lh_session::roster::list(&briefs, None)
         .into_iter()
         .find(|(_, brief)| brief.attention() < lh_session::roster::Attention::Running);
@@ -133,7 +132,7 @@ pub(super) fn next(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u
         Some((_, brief)) => {
             let session = brief.id.clone();
 
-            open(invocation, connection, session, looks, None)
+            open(invocation, connection, session, looks, keymap, None)
         }
         None => {
             writeln!(out, "no session needs you")?;
@@ -177,23 +176,26 @@ fn require_tty() -> Result<()> {
     Ok(())
 }
 
+/// Validates configured key overrides before connecting to the daemon or
+/// entering raw mode.
+fn keymap(looks: &Looks) -> Result<Option<lh_view::keys::Keymap>> {
+    if looks.keys.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(lh_view::keys::Keymap::with_overrides(&looks.keys)?))
+    }
+}
+
 /// Opens one chosen session using the shared terminal loop.
 fn open(
     invocation: &Invocation<'_>,
     connection: Connection,
     session: String,
     looks: Looks,
+    keymap: Option<lh_view::keys::Keymap>,
     prompt: Option<String>,
 ) -> Result<u8> {
     require_tty()?;
-
-    // A binding that does not read is said while the screen is still the
-    // shell's: a typo in the file is a message, not a client in raw mode.
-    let keymap = if looks.keys.is_empty() {
-        None
-    } else {
-        Some(lh_view::keys::Keymap::with_overrides(&looks.keys)?)
-    };
     let notify = looks.notify;
 
     let mut terminal = Terminal::enter()?;
@@ -208,7 +210,7 @@ fn open(
 
     // A session the person makes from here starts as this one did.
     let origin = Origin {
-        directory: here()?,
+        directory: resolve::here()?,
         shells: super::shells(invocation)?,
         auto: invocation.has("auto"),
         program: format!("{} v{}", lh_host::TITLE, lh_host::VERSION),
@@ -414,48 +416,6 @@ fn resized(terminal: &Terminal) -> Occurrence {
     let (width, height) = terminal.size();
 
     Occurrence::Resize { width, height }
-}
-
-/// Makes the session this client is for, attended: a person is here to answer.
-fn create(connection: &mut Connection, invocation: &Invocation<'_>) -> Result<String> {
-    connection.send(&Up::Create {
-        tag: CREATE,
-        profile: invocation.get("profile").unwrap_or_default().into(),
-        directory: here()?,
-        shells: super::shells(invocation)?,
-        auto: invocation.has("auto"),
-    })?;
-
-    loop {
-        match connection.events.recv_timeout(client::WAIT) {
-            Ok(Down::Created {
-                tag: CREATE,
-                session,
-            }) => return Ok(session),
-
-            Ok(Down::Failed { tag: CREATE, error }) => {
-                return Err(Error::new("SessionNotCreated").with(Fact::Told(error)));
-            }
-
-            Ok(_) => {}
-
-            Err(_) => return Err(Error::new("DaemonClosed")),
-        }
-    }
-}
-
-/// The session `id`, once the owner has shown it has one: a name it does
-/// not know is said before the screen is taken.
-fn known(connection: &mut Connection, id: &str) -> Result<String> {
-    super::resolve::session(connection, id)
-}
-
-/// Where the person stands: the session works from there.
-fn here() -> Result<String> {
-    std::env::current_dir()?
-        .into_os_string()
-        .into_string()
-        .map_err(|_| Error::new("InvalidDirectory"))
 }
 
 /// Takes every message that has come, and whether more can.

@@ -3,7 +3,7 @@ use super::format;
 use lh_core::{
     argv::SHELL_NAME,
     conversation::{
-        self, AgentAction, AgentArguments, Arguments, McpArguments, Skip, Status, Tool,
+        self, AgentAction, AgentArguments, Arguments, Call, McpArguments, Skip, Status, Tool,
     },
     error::Result,
     policy::{self, Action},
@@ -143,18 +143,26 @@ fn label(tool: &Tool) -> String {
 
 /// A shell a profile named: its name says where a command runs. The one
 /// of every default says nothing.
-fn named(called: &Called) -> Option<&str> {
-    let name = called.call().function.name.as_str();
-    let shell = matches!(called.call().tool(true), Ok(Tool::Shell(_)));
+fn named_call(call: &Call) -> Option<&str> {
+    let name = call.function.name.as_str();
+    let shell = matches!(call.tool(true), Ok(Tool::Shell(_)));
 
     (shell && name != SHELL_NAME).then_some(name)
 }
 
-/// What a person is asked leave for: the call whole, and where it would run.
-pub(super) fn asked(called: &Called) -> String {
-    let text = source(called);
+fn named(called: &Called) -> Option<&str> {
+    named_call(called.call())
+}
 
-    match named(called) {
+/// What a person is asked leave for: the call whole, and where it would run.
+pub(super) fn asked_call(call: &Call) -> String {
+    let text = call
+        .tool(true)
+        .as_ref()
+        .map(label)
+        .unwrap_or_else(|_| call.function.name.clone());
+
+    match named_call(call) {
         Some(name) => format!("{name} {text}"),
         None => text,
     }
@@ -348,13 +356,17 @@ fn pieces(called: &Called) -> Vec<String> {
     if let Some(details) = details {
         pieces.push(format!("request · {details}"));
     }
-    if let Some(content) = called
-        .result
-        .as_ref()
-        .and_then(|said| said.content.as_deref())
-        .filter(|content| !content.is_empty())
-    {
-        pieces.push(content.to_owned());
+    if let Some(result) = &called.result {
+        if let Some(content) = result
+            .content
+            .as_deref()
+            .filter(|content| !content.is_empty())
+        {
+            pieces.push(content.to_owned());
+        }
+        for file in &result.files {
+            pieces.push(format!("attached · {}", file.label()));
+        }
     }
     pieces
 }
@@ -371,4 +383,83 @@ pub(super) fn body(called: &Called, width: usize) -> Vec<Line> {
 /// The same pieces with no width, for a surface that places its own.
 pub(super) fn detail(called: &Called) -> String {
     pieces(called).join("\n")
+}
+
+/// The whole request formatted for approval review: real shell newlines,
+/// pretty JSON for MCP arguments, the full prompt for an agent send, and raw
+/// arguments as a fallback when parsing fails.
+pub(super) fn review_call(call: &Call) -> String {
+    match call.tool(true) {
+        Ok(Tool::Shell(args)) => {
+            let (what, asks) = shell(&args);
+
+            if asks.is_empty() {
+                what
+            } else if what.contains('\n') {
+                format!("{what}\n{}", asks.trim())
+            } else {
+                what + &asks
+            }
+        }
+
+        Ok(Tool::Mcp(args)) => {
+            let mut head = args.server;
+
+            if let Some(tool) = args.tool {
+                head = head + " " + &tool;
+            }
+            if let Some(load) = args.load {
+                head += &format!(" < {load:?}");
+            }
+            head += &output(args.store.as_deref(), false, args.timeout);
+
+            match args.arguments {
+                Some(arguments) => {
+                    let value = serde_json::Value::Object(arguments);
+                    let pretty =
+                        serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
+
+                    format!("{head}\n{pretty}")
+                }
+                None => head,
+            }
+        }
+
+        Ok(Tool::Agent(args)) => match args.action {
+            AgentAction::Send {
+                name,
+                profile,
+                prompt,
+                load,
+            } => {
+                let mut head = match profile {
+                    Some(profile) => format!("{name} ({profile})"),
+                    None => name,
+                };
+
+                if let Some(load) = load {
+                    head += &format!(" < {load:?}");
+                }
+                head += &output(args.store.as_deref(), false, None);
+
+                format!("{head}\n{prompt}")
+            }
+            AgentAction::Wait { names, timeout } => {
+                let what = conversation::agent_text(&AgentAction::Wait { names, timeout });
+                let asks = output(args.store.as_deref(), false, timeout);
+
+                what + &asks
+            }
+            action @ AgentAction::Stop { .. } => {
+                let (what, asks) = agent(&AgentArguments {
+                    action,
+                    store: args.store,
+                });
+
+                what + &asks
+            }
+        },
+
+        Err(_) => call.function.arguments.clone(),
+    }
 }

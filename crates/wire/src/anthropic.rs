@@ -2,7 +2,7 @@
 //! back verbatim, thinking only while the history before it is unchanged.
 use super::{
     CacheTtl, Decode, Effort, ModelResult, Prefix, REPLAY_LIMIT, Replaced, Request, Streamed,
-    Target, Wire, append, bounded, thinking,
+    Target, ToolBatch, Wire, append, bounded, ensure_non_empty, media_parts, thinking, typed_event,
 };
 use crate::{
     conversation::{self, Call, CallKind, Function, Message, Replay, Role},
@@ -15,7 +15,7 @@ use crate::{
     media::{Media, Urls},
     sse,
 };
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 #[derive(Default)]
 pub struct Decoder {
@@ -31,10 +31,9 @@ pub struct Decoder {
     out: Streamed,
     /// Bytes of block content kept.
     retained: usize,
-    /// Each usage field as last reported: `message_delta` counts are
-    /// cumulative, so one that fell is ignored and an object such as
-    /// `cache_creation` merges field by field.
-    usage: Map<String, Value>,
+    /// Cumulative token counts reported across `message_start` and
+    /// `message_delta`.
+    usage: AnthropicCounts,
     stop: Option<String>,
     done: bool,
     replaced: Replaced,
@@ -42,12 +41,7 @@ pub struct Decoder {
 impl Decode for Decoder {
     const LIMIT: usize = REPLAY_LIMIT;
     fn event(&mut self, event: sse::Event) -> Result<bool> {
-        let value = json::value(&event.data)?;
-        let name = text(&value, "type")?;
-        if !matches!(event.name.as_str(), "" | "message") && event.name != name {
-            return Err(Error::new("InvalidStream"));
-        }
-        self.event_inner(&value, name)
+        typed_event(&event, |value, name| self.event_inner(value, name))
     }
     fn terminal(&self) -> bool {
         self.done
@@ -56,16 +50,14 @@ impl Decode for Decoder {
         match self.stop.as_deref() {
             None | Some("end_turn" | "tool_use") => None,
             Some("refusal") => Some(Error::new("ProviderRefusal")),
+            Some("model_context_window_exceeded") => Some(Error::new(Error::CONTEXT_TOO_LARGE)),
             Some(_) => Some(Error::new("IncompleteResponse")),
         }
     }
     fn usage(&self) -> Result<Option<Usage>> {
-        if self.usage.is_empty() {
-            return Ok(None);
-        }
         // Accounting is not the reply: a usage that never named its counts
         // leaves them unknown rather than failing a stream that answered.
-        Ok(Usage::anthropic(&Value::Object(self.usage.clone())).ok())
+        Ok(self.usage.to_usage())
     }
     fn out(&self) -> &Streamed {
         &self.out
@@ -114,7 +106,9 @@ impl Decoder {
             "message_start" => return Err(Error::new("InvalidStream")),
             // `ping`, and the event types the API may add.
             _ if !known => {}
-            _ if !self.started || self.stop.is_some() && name != "message_stop" => {
+            _ if !self.started
+                || self.stop.is_some() && !matches!(name, "message_delta" | "message_stop") =>
+            {
                 return Err(Error::new("InvalidStream"));
             }
             "content_block_start" => {
@@ -146,15 +140,19 @@ impl Decoder {
                     return Err(Error::new("InvalidStream"));
                 }
                 self.count(value.get("usage"));
-                let reason = text(field(value, "delta")?, "stop_reason")?;
-                // lh sets no stop sequence; preserve this protocol failure.
-                if reason == "stop_sequence" {
-                    return Err(Error::new("InvalidStream"));
+                if let Some(reason) = json::optional(field(value, "delta")?, "stop_reason")? {
+                    // lh sets no stop sequence; preserve this protocol failure.
+                    if reason == "stop_sequence" {
+                        return Err(Error::new("InvalidStream"));
+                    }
+                    if reason.is_empty() {
+                        return Err(Error::new("IncompleteResponse"));
+                    }
+                    if self.stop.as_deref().is_some_and(|prior| prior != reason) {
+                        return Err(Error::new("InvalidStream"));
+                    }
+                    self.stop = Some(reason.into());
                 }
-                if reason.is_empty() {
-                    return Err(Error::new("IncompleteResponse"));
-                }
-                self.stop = Some(reason.into());
             }
             _ => {
                 if self.stop.is_none() || self.open.is_some() {
@@ -263,45 +261,53 @@ impl Decoder {
     /// Takes the usage a frame reports. An object that is not usage at all
     /// is ignored, as accounting never fails a reply.
     fn count(&mut self, usage: Option<&Value>) {
-        let Some(usage) = usage.filter(|usage| !usage.is_null()) else {
-            return;
-        };
-        let Some(usage) = usage.as_object() else {
-            return;
-        };
-        for (key, value) in usage.iter().filter(|(_, value)| !value.is_null()) {
-            let kept = self
-                .usage
-                .entry(key.clone())
-                .or_insert_with(|| value.clone());
-            absorb(kept, value);
-        }
+        self.usage.absorb(usage);
     }
 }
-/// Takes what `fresh` reports into `kept`: two objects merge field by field,
-/// so a frame that names half of `cache_creation` keeps the other half, and a
-/// count that fell stays, being the older total. Anything else replaces.
-fn absorb(kept: &mut Value, fresh: &Value) {
-    match (kept, fresh) {
-        (Value::Object(kept), Value::Object(fresh)) => {
-            for (key, value) in fresh.iter().filter(|(_, value)| !value.is_null()) {
-                let slot = kept.entry(key.clone()).or_insert_with(|| value.clone());
-                absorb(slot, value);
-            }
-        }
-        (kept, fresh) => {
-            if grows(kept, fresh) {
-                *kept = fresh.clone();
-            }
-        }
+
+/// Cumulative Claude usage counts reported across `message_start` and
+/// `message_delta`. Token counts within a reply never shrink, so lower repeats
+/// are ignored while missing fields are preserved.
+#[derive(Default)]
+struct AnthropicCounts {
+    input: Option<u64>,
+    output: Option<u64>,
+    cache_read: Option<u64>,
+    cache_write: Option<u64>,
+    cache_write_1h: Option<u64>,
+}
+
+impl AnthropicCounts {
+    fn absorb(&mut self, usage: Option<&Value>) {
+        let Some(usage) = usage.and_then(Value::as_object) else {
+            return;
+        };
+        let count = |key| usage.get(key).and_then(Value::as_u64);
+        bump(&mut self.input, count("input_tokens"));
+        bump(&mut self.output, count("output_tokens"));
+        bump(&mut self.cache_read, count("cache_read_input_tokens"));
+        bump(&mut self.cache_write, count("cache_creation_input_tokens"));
+        let hour = usage
+            .get("cache_creation")
+            .and_then(|split| split.get("ephemeral_1h_input_tokens"))
+            .and_then(Value::as_u64);
+        bump(&mut self.cache_write_1h, hour);
+    }
+
+    fn to_usage(&self) -> Option<Usage> {
+        Usage::from_anthropic(
+            self.input?,
+            self.output?,
+            self.cache_read,
+            self.cache_write,
+            self.cache_write_1h,
+        )
     }
 }
-/// Whether `fresh` may replace `kept`: a token count is cumulative within a
-/// reply, so one that fell is not newer. Anything that is no count replaces.
-fn grows(kept: &Value, fresh: &Value) -> bool {
-    match (kept.as_u64(), fresh.as_u64()) {
-        (Some(kept), Some(fresh)) => fresh > kept,
-        _ => true,
+
+fn bump(slot: &mut Option<u64>, fresh: Option<u64>) {
+    if let Some(fresh) = fresh {
+        *slot = Some(slot.map_or(fresh, |kept| kept.max(fresh)));
     }
 }
 fn index(value: &Value) -> Result<usize> {
@@ -352,14 +358,7 @@ fn assemble(blocks: &[Value]) -> Result<Message> {
     }
     conversation::validate_calls(&message.tool_calls)?;
     // A completed reply without an answer or calls is asked for again.
-    if message
-        .content
-        .as_deref()
-        .is_some_and(|c| c.trim().is_empty())
-        && message.tool_calls.is_empty()
-    {
-        return Err(Error::new(Error::EMPTY_RESPONSE));
-    }
+    ensure_non_empty(&message)?;
     super::sealed(
         message,
         Replay::new(Wire::AnthropicMessages, blocks.to_vec()),
@@ -407,8 +406,7 @@ pub(crate) fn request(
     let mut wired = Vec::new();
     let mut unsent = 0;
     // A batch of tool results, and the files they viewed, in one user message.
-    let mut results = Vec::new();
-    let mut viewed = Vec::new();
+    let mut batch = ToolBatch::default();
     for (index, message) in messages.iter().enumerate() {
         validate_replay(message)?;
         let value = match message.role {
@@ -425,25 +423,18 @@ pub(crate) fn request(
                 if let Some(content) = message.content.as_deref().filter(|c| !c.trim().is_empty()) {
                     result["content"] = content.into();
                 }
-                results.push(result);
-                let files = message.files.iter();
-                viewed.extend(files.map(|file| (format!("call {id}: "), file)));
+                batch.push_block(result);
+                batch.push_files(&id, &message.files);
                 None
             }
-        };
-        let next = messages.get(index + 1);
-        let value = match value {
-            None if message.role == Role::Tool && next.is_none_or(|m| m.role != Role::Tool) => {
-                let mut content = std::mem::take(&mut results);
-                content.extend(blocks("", viewed.drain(..), urls));
-                Some(json!({"role":"user","content":content}))
-            }
-            value => value,
         };
         if let Some(value) = value {
             prefix.add(&value);
             wired.push(value);
         }
+        batch.flush_if_end(messages, index, &mut prefix, &mut wired, |files| {
+            blocks("", files, urls)
+        });
     }
     let marker = match ttl {
         CacheTtl::FiveMinutes => json!({"type":"ephemeral"}),
@@ -530,24 +521,20 @@ fn blocks<'a>(
     files: impl Iterator<Item = (String, &'a Media)>,
     urls: &mut Urls,
 ) -> Vec<Value> {
-    let block = |text: &str| json!({"type":"text","text":text});
-    let mut blocks: Vec<_> = (!text.trim().is_empty())
-        .then(|| block(text))
-        .into_iter()
-        .collect();
-    for (prefix, file) in files {
-        blocks.push(block(&(prefix + &file.label())));
-        let url = urls.url(&file.sha256);
-        let data = url
-            .split_once(";base64,")
-            .map_or(url.as_str(), |(_, data)| data);
-        let source = json!({"type":"base64","media_type":file.kind.mime(),"data":data});
-        blocks.push(match file.kind.pixels() {
-            true => json!({"type":"image","source":source}),
-            false => json!({"type":"document","source":source,"title":file.filename()}),
-        });
-    }
-    blocks
+    media_parts(
+        "text",
+        (!text.trim().is_empty()).then_some(text),
+        files.map(|(prefix, file)| (Some(prefix), file)),
+        urls,
+        |file, url| {
+            let data = url.split_once(";base64,").map_or(url, |(_, data)| data);
+            let source = json!({"type":"base64","media_type":file.kind.mime(),"data":data});
+            match file.kind.pixels() {
+                true => json!({"type":"image","source":source}),
+                false => json!({"type":"document","source":source,"title":file.filename()}),
+            }
+        },
+    )
 }
 
 /// A reply's state is its content blocks, which must say exactly what the
@@ -575,4 +562,108 @@ pub(crate) fn summary(replay: &Replay) -> Option<String> {
 mod tests {
     include!("anthropic/tests_0.rs");
     include!("anthropic/tests_1.rs");
+
+    #[test]
+    fn anthropic_counts_updates_monotonically_sanitizes_and_handles_partial_fields() {
+        let mut counts = AnthropicCounts::default();
+        assert_eq!(counts.to_usage(), None);
+
+        // Non-object and null payloads are ignored.
+        counts.absorb(None);
+        counts.absorb(Some(&Value::Null));
+        counts.absorb(Some(&json!(42)));
+        assert_eq!(counts.to_usage(), None);
+
+        // Partial counts without output_tokens yield None.
+        counts.absorb(Some(&json!({"input_tokens": 10})));
+        assert_eq!(counts.to_usage(), None);
+
+        // First complete frame sets all counts.
+        counts.absorb(Some(&json!({
+            "input_tokens": 10,
+            "output_tokens": 5,
+            "cache_read_input_tokens": 200,
+            "cache_creation_input_tokens": 30,
+            "cache_creation": {"ephemeral_1h_input_tokens": 20}
+        })));
+        let usage = counts.to_usage().unwrap();
+        assert_eq!(usage.prompt_tokens, 240);
+        assert_eq!(usage.completion_tokens, 5);
+        assert_eq!(usage.cached_tokens, Some(200));
+        assert_eq!(usage.cache_write_tokens, Some(30));
+        assert_eq!(usage.cache_write_1h_tokens, Some(20));
+
+        // Lower values are ignored while higher values advance monotonically.
+        counts.absorb(Some(&json!({
+            "input_tokens": 4,
+            "output_tokens": 12,
+            "cache_read_input_tokens": 50,
+            "cache_creation_input_tokens": 10,
+            "cache_creation": {"ephemeral_1h_input_tokens": 15}
+        })));
+        let usage = counts.to_usage().unwrap();
+        assert_eq!(usage.prompt_tokens, 240);
+        assert_eq!(usage.completion_tokens, 12);
+        assert_eq!(usage.cached_tokens, Some(200));
+        assert_eq!(usage.cache_write_tokens, Some(30));
+        assert_eq!(usage.cache_write_1h_tokens, Some(20));
+
+        // 1h write breakdown exceeding total write count is dropped by sanitize().
+        let mut inconsistent = AnthropicCounts::default();
+        inconsistent.absorb(Some(&json!({
+            "input_tokens": 10,
+            "output_tokens": 2,
+            "cache_creation_input_tokens": 5,
+            "cache_creation": {"ephemeral_1h_input_tokens": 99}
+        })));
+        let usage = inconsistent.to_usage().unwrap();
+        assert_eq!(usage.prompt_tokens, 15);
+        assert_eq!(usage.cache_write_tokens, Some(5));
+        assert_eq!(usage.cache_write_1h_tokens, None);
+
+        // Later non-u64 values do not clobber earlier valid counts.
+        counts.absorb(Some(&json!({
+            "input_tokens": -5,
+            "output_tokens": "bad",
+            "cache_read_input_tokens": true,
+            "cache_creation_input_tokens": null,
+            "cache_creation": {"ephemeral_1h_input_tokens": "nope"}
+        })));
+        let usage = counts.to_usage().unwrap();
+        assert_eq!(usage.prompt_tokens, 240);
+        assert_eq!(usage.completion_tokens, 12);
+        assert_eq!(usage.cached_tokens, Some(200));
+        assert_eq!(usage.cache_write_tokens, Some(30));
+        assert_eq!(usage.cache_write_1h_tokens, Some(20));
+
+        // Explicit zero cache counts are preserved as Some(0), distinct from absent None.
+        let mut zeros = AnthropicCounts::default();
+        zeros.absorb(Some(&json!({
+            "input_tokens": 10,
+            "output_tokens": 3,
+            "cache_read_input_tokens": 0,
+            "cache_creation_input_tokens": 0,
+            "cache_creation": {"ephemeral_1h_input_tokens": 0}
+        })));
+        let usage = zeros.to_usage().unwrap();
+        assert_eq!(usage.cached_tokens, Some(0));
+        assert_eq!(usage.cache_write_tokens, Some(0));
+        assert_eq!(usage.cache_write_1h_tokens, Some(0));
+
+        let mut absent = AnthropicCounts::default();
+        absent.absorb(Some(&json!({"input_tokens": 10, "output_tokens": 3})));
+        let usage = absent.to_usage().unwrap();
+        assert_eq!(usage.cached_tokens, None);
+        assert_eq!(usage.cache_write_tokens, None);
+        assert_eq!(usage.cache_write_1h_tokens, None);
+
+        // Overflowing prompt total returns None instead of panicking.
+        let mut overflow = AnthropicCounts::default();
+        overflow.absorb(Some(&json!({
+            "input_tokens": u64::MAX,
+            "output_tokens": 1,
+            "cache_read_input_tokens": 1
+        })));
+        assert_eq!(overflow.to_usage(), None);
+    }
 }

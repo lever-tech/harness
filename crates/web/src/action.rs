@@ -4,16 +4,22 @@
 //! the coordinator works out the line of the protocol, from the state it
 //! holds and the action it is given. A page that has just loaded says
 //! `connect`, and everything else follows from the list the owner sends.
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// One thing a page asks for.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
     /// The stream is up: here is who this page is. `client` is sixteen
     /// lowercase hex digits, not all zero: the name its prompts go under,
     /// for the life of the document.
-    Connect { client: String },
+    Connect {
+        client: String,
+        #[serde(default)]
+        utc_offset_seconds: i32,
+        #[serde(default)]
+        wall_ms: Option<u64>,
+    },
     /// The stream went. What only a connection tells is gone with it, and
     /// a prompt in flight is unresolved until something says otherwise.
     Lost,
@@ -35,6 +41,8 @@ pub enum Action {
         session: String,
         token: String,
         allow: bool,
+        #[serde(default)]
+        note: Option<String>,
     },
     /// Read records before the window shown.
     Earlier { session: String },
@@ -49,6 +57,16 @@ pub enum Action {
         seq: Option<String>,
         /// Milliseconds of the page's monotonic clock.
         now_ms: f64,
+        /// Optional wall clock milliseconds for cache-warmth display.
+        #[serde(default)]
+        wall_ms: Option<u64>,
+    },
+    /// Run the palette's command `name`. One that needs an argument and
+    /// is given none asks for it.
+    Run {
+        name: String,
+        #[serde(default)]
+        arg: Option<String>,
     },
 }
 
@@ -72,13 +90,4 @@ impl Action {
             _ => None,
         }
     }
-}
-
-/// Whether `client` is a name a page may have: sixteen lowercase hex
-/// digits, not all zero, which is a parent session's.
-pub fn valid_client(client: &str) -> bool {
-    let digit = |byte: u8| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte);
-    let nonzero = client.bytes().any(|byte| byte != b'0');
-
-    client.len() == 16 && client.bytes().all(digit) && nonzero
 }

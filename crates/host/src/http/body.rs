@@ -4,7 +4,7 @@ use lh_core::error::{Error, Result};
 use std::io::{self, BufRead, Read};
 
 const HEAD_LIMIT: u64 = 64 * 1024;
-const LINE_LIMIT: u64 = 4096;
+pub(crate) const LINE_LIMIT: usize = 4096;
 const HEADER_LIMIT: usize = 64;
 
 pub(super) struct Head {
@@ -76,78 +76,6 @@ impl Head {
             .filter(move |(n, _)| n == name)
             .map(|(_, v)| v.as_slice())
     }
-    /// `retry-after` in seconds; the date form is ignored. A number too large
-    /// for a u64 saturates: it is still a long wait.
-    pub(super) fn retry_after(&self) -> Option<u64> {
-        let digits = self.values("retry-after").next()?;
-        if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
-            return None;
-        }
-        let text = std::str::from_utf8(digits).ok()?;
-        Some(text.parse().unwrap_or(u64::MAX))
-    }
-    /// False when `content-type` names something other than an event
-    /// stream, such as a JSON error or a portal's HTML page.
-    pub(super) fn event_stream(&self) -> bool {
-        self.values("content-type").next().is_none_or(|value| {
-            let value = String::from_utf8_lossy(value).to_ascii_lowercase();
-            value.trim_start().starts_with("text/event-stream")
-        })
-    }
-    pub(super) fn content_type(&self) -> Option<String> {
-        let mut values = self.values("content-type");
-        let first = std::str::from_utf8(values.next()?).ok()?;
-        if values.next().is_some() {
-            return None;
-        }
-        Some(first.split(';').next()?.trim().to_ascii_lowercase())
-    }
-    pub(super) fn www_authenticate(&self) -> Vec<String> {
-        self.values("www-authenticate")
-            .filter_map(|v| std::str::from_utf8(v).ok().map(str::to_owned))
-            .collect()
-    }
-    /// Private routing state for an external MCP adapter: one nonempty,
-    /// visible-ASCII value within the line budget. Reject even identical
-    /// duplicates; never include the value in an error.
-    pub(super) fn mcp_session_id(&self) -> Result<Option<String>> {
-        let mut values = self.values("mcp-session-id");
-        let Some(value) = values.next() else {
-            return Ok(None);
-        };
-        if values.next().is_some()
-            || value.is_empty()
-            || value.len() > LINE_LIMIT as usize
-            || !value.iter().all(u8::is_ascii_graphic)
-        {
-            return Err(Error::new("InvalidResponse"));
-        }
-        Ok(Some(String::from_utf8_lossy(value).into_owned()))
-    }
-    /// `request-id`, the provider's name for the request, if it is a plain
-    /// token of at most 128 bytes.
-    pub(super) fn request_id(&self) -> Option<String> {
-        let value = self
-            .values("request-id")
-            .chain(self.values("x-request-id"))
-            .next()?;
-        let plain = |b: &u8| b.is_ascii_alphanumeric() || b"-_.:".contains(b);
-        let valid = !value.is_empty() && value.len() <= 128 && value.iter().all(plain);
-        valid.then(|| String::from_utf8_lossy(value).into_owned())
-    }
-    /// Private routing state, echoed only by the ChatGPT caller. Ignore
-    /// ambiguous duplicates, empty/non-ASCII values and anything over one
-    /// line's byte budget; never put an invalid value in an error.
-    pub(super) fn codex_turn_state(&self) -> Option<String> {
-        let mut values = self.values("x-codex-turn-state");
-        let value = values.next()?;
-        let text = |b: &u8| *b == b'\t' || (b' '..=b'~').contains(b);
-        let valid = values.next().is_none()
-            && !value.is_empty()
-            && value.len() <= LINE_LIMIT as usize
-            && value.iter().all(text);
-        valid.then(|| String::from_utf8_lossy(value).into_owned())
-    }
     /// How the body ends. Conflicting or unknown framing is a failure.
     pub(super) fn framing(&self) -> Result<Framing> {
         let lengths: Vec<_> = self.values("content-length").collect();
@@ -207,13 +135,13 @@ impl<R: BufRead> Read for Body<R> {
                 match chunks {
                     Chunks::Done => return Ok(0),
                     Chunks::Size => {
-                        let text = line(&mut self.reader, &mut { LINE_LIMIT })?;
+                        let text = line(&mut self.reader, &mut { LINE_LIMIT as u64 })?;
                         let size = text.split(|&b| b == b';').next().unwrap_or_default();
                         let size = number(size.trim_ascii(), 16).ok_or_else(failed)?;
                         if size == 0 {
                             // Trailers are read and dropped.
                             for _ in 0..64 {
-                                if line(&mut self.reader, &mut { LINE_LIMIT })?.is_empty() {
+                                if line(&mut self.reader, &mut { LINE_LIMIT as u64 })?.is_empty() {
                                     *chunks = Chunks::Done;
                                     return Ok(0);
                                 }
@@ -223,7 +151,7 @@ impl<R: BufRead> Read for Body<R> {
                         *chunks = Chunks::Data(size);
                     }
                     Chunks::Data(0) => {
-                        if !line(&mut self.reader, &mut { LINE_LIMIT })?.is_empty() {
+                        if !line(&mut self.reader, &mut { LINE_LIMIT as u64 })?.is_empty() {
                             return Err(failed().into());
                         }
                         *chunks = Chunks::Size;
@@ -391,65 +319,8 @@ mod tests {
     }
 
     #[test]
-    fn a_wait_a_stream_type_and_a_plain_request_id_are_read() {
-        let head = |line: &str| parse(&format!("HTTP/1.1 429 Slow\r\n{line}\r\n\r\n")).unwrap();
-        assert_eq!(head("Retry-After: 30").retry_after(), Some(30));
-        assert_eq!(head("retry-after: 0").retry_after(), Some(0));
-        let huge = "Retry-After: 99999999999999999999999";
-        assert_eq!(head(huge).retry_after(), Some(u64::MAX));
-        for value in ["-1", "1.5", "0x1", "", "Wed, 21 Oct 2026 07:28:00 GMT"] {
-            let line = format!("retry-after: {value}");
-            assert_eq!(head(&line).retry_after(), None, "{value}");
-        }
-        assert!(head("Content-Type: Text/Event-Stream; charset=utf-8").event_stream());
-        assert!(
-            head("x: y").event_stream(),
-            "no content-type may still stream"
-        );
-        assert!(!head("Content-Type: application/json").event_stream());
-        let id = head("Request-Id: req_011CX-a.b:c").request_id();
-        assert_eq!(id.as_deref(), Some("req_011CX-a.b:c"));
-        let long = format!("request-id: {}", "a".repeat(129));
-        for line in ["request-id: a b", "request-id: a/b", &long] {
-            assert_eq!(head(line).request_id(), None, "{line}");
-        }
-        assert_eq!(head("x: y").request_id(), None);
-    }
-
-    #[test]
-    fn codex_state_is_one_bounded_forwardable_value_from_the_final_head() {
-        let head = |lines: &str| parse(&format!("HTTP/1.1 200 OK\r\n{lines}\r\n\r\n")).unwrap();
-        let value = "opaque+/= ;,\tstate";
-        assert_eq!(
-            head(&format!("X-Codex-Turn-State: {value}"))
-                .codex_turn_state()
-                .as_deref(),
-            Some(value)
-        );
-        let maximum = "s".repeat(LINE_LIMIT as usize);
-        assert_eq!(
-            head(&format!("x-codex-turn-state: {maximum}")).codex_turn_state(),
-            Some(maximum)
-        );
-        for lines in [
-            "x: y".into(),
-            "x-codex-turn-state: \t ".into(),
-            "x-codex-turn-state: non-ASCII-\u{e9}".into(),
-            format!(
-                "x-codex-turn-state: {}",
-                "s".repeat(LINE_LIMIT as usize + 1)
-            ),
-            "x-codex-turn-state: first\r\nX-Codex-Turn-State: second".into(),
-            "x-codex-turn-state: same\r\nx-codex-turn-state: same".into(),
-        ] {
-            assert_eq!(head(&lines).codex_turn_state(), None);
-        }
-        let final_head = parse(
-            "HTTP/1.1 100 Continue\r\nx-codex-turn-state: interim\r\n\r\nHTTP/1.1 200 OK\r\n\r\n",
-        )
-        .unwrap();
-        assert_eq!(final_head.codex_turn_state(), None);
-        let error = parse("HTTP/1.1 200 OK\r\nx-codex-turn-state: private\u{1}value\r\n\r\n")
+    fn invalid_header_values_never_leak_into_errors() {
+        let error = parse("HTTP/1.1 200 OK\r\nx-secret: private\u{1}value\r\n\r\n")
             .err()
             .unwrap();
         assert_eq!(error, failed());

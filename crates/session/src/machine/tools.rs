@@ -212,8 +212,10 @@ impl Machine {
                 }
 
                 // A shell that reads its command on its stdin has no room
-                // there for what `load` would put.
-                if args.load.is_some() && shell.input == InputMode::Stdin {
+                // there for what `load` would put; bare `load` without a
+                // command never spawns the shell.
+                if args.command.is_some() && args.load.is_some() && shell.input == InputMode::Stdin
+                {
                     return Err(format!(
                         "the tool {name:?} reads its command on its stdin: \
                          give the command as it is, without `load`"
@@ -307,6 +309,9 @@ impl Machine {
                         if names.is_empty() {
                             let known = self.state.children().keys();
                             *names = known.cloned().collect();
+                        } else {
+                            let mut seen = std::collections::BTreeSet::new();
+                            names.retain(|name| seen.insert(name.clone()));
                         }
                     }
                     AgentAction::Stop { name } => self.known_child(name)?,

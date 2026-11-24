@@ -68,9 +68,6 @@ fn profile(fields: Value) -> Value {
         }
     }
     let mut model = json!({"id":"m", "provider":provider});
-    if let Some(id) = p.remove("model") {
-        model["id"] = id;
-    }
     for field in crate::schema::MODEL {
         if let Some(value) = p.remove(field.name) {
             model[field.name] = value;
@@ -133,9 +130,13 @@ fn compaction_starts_32k_tokens_before_the_window_ends() {
 
 #[test]
 fn the_model_placeholder_is_refused_with_what_to_set() {
-    let report = failure(profile(json!({"model": "MODEL"}))).report(false);
-    assert!(report.contains("model id"), "{report}");
-    assert!(config(profile(json!({"model": "gpt-5"}))).is_ok());
+    let report = failure(profile(json!({"id": "MODEL"}))).report(false);
+    assert!(
+        report.contains("set id to the provider's model id"),
+        "{report}"
+    );
+    assert!(report.contains("field `id`"), "{report}");
+    assert!(config(profile(json!({"id": "gpt-5"}))).is_ok());
 }
 
 #[test]
@@ -191,15 +192,13 @@ fn invalid_profile_fields_name_their_error() {
             {"max_tokens": 0}, {"max_tokens": 4_294_967_296u64},
             {"context_tokens": 0}, {"context_tokens": 1_000_000_001u64},
             {"media": ["audio/wav"]}, {"cache_ttl": "2h"},
-        ],
-        "InvalidConfig": [
             {"efforts": ["low", "low"]},
             {"effort": "max", "efforts": ["low"]},
             {"effort": "low", "efforts": []},
             cost(json!({"input_usd_per_million": -1.0})),
             cost(json!({"cache_read_usd_per_million": -0.1})),
             cost(above(json!({"input_usd_per_million": -1.0}))),
-            {"model": ""}, {"media": ["image/png", "image/png"]},
+            {"id": ""}, {"media": ["image/png", "image/png"]},
             claude(json!({"max_tokens": null})), claude(json!({"effort": "none"})),
             claude(json!({"efforts": ["minimal"]})),
         ],
@@ -216,12 +215,32 @@ fn invalid_profile_fields_name_their_error() {
         }
     }
     // Each names its field.
-    for (field, fields) in [
-        ("model", json!({"model": ""})),
-        ("efforts", json!({"efforts": ["low", "low"]})),
-        ("efforts", json!({"effort": "low", "efforts": ["high"]})),
+    for (name, field, fields) in [
+        ("InvalidConfig", "id", json!({"id": ""})),
+        ("InvalidConfig", "id", json!({"id": "MODEL"})),
+        ("InvalidConfig", "effort", claude(json!({"effort": "none"}))),
+        (
+            "InvalidConfig",
+            "efforts",
+            claude(json!({"efforts": ["minimal"]})),
+        ),
+        (
+            "InvalidConfig",
+            "efforts",
+            json!({"efforts": ["low", "low"]}),
+        ),
+        (
+            "InvalidConfig",
+            "efforts",
+            json!({"effort": "low", "efforts": ["high"]}),
+        ),
+        (
+            "InvalidExtraBody",
+            "extra_body",
+            extra(json!({"model": "other"})),
+        ),
     ] {
-        refused(profile(fields), "InvalidConfig", field);
+        refused(profile(fields), name, &format!("field `{field}`"));
     }
 }
 
@@ -232,7 +251,7 @@ fn an_output_cap_is_any_positive_whole_number() {
 }
 
 #[test]
-fn reasoning_effort_is_typed_and_optional() {
+fn effort_is_typed_and_optional() {
     for (text, effort) in [
         ("default", Effort::Default),
         ("none", Effort::Disabled),
@@ -352,13 +371,14 @@ fn compaction_policy_is_one_bounded_value_with_opt_in_variants() {
 
 #[test]
 fn retry_budget_defaults_to_five_minutes_and_has_explicit_bounds() {
-    assert_eq!(ok(json!({})).profile.retry_budget_s, 300);
+    assert_eq!(ok(json!({})).profile.retry_budget_s.0, 300);
     for seconds in [0, 1, 300, 1800] {
         assert_eq!(
             top(json!({"retry_budget_s": seconds}))
                 .unwrap()
                 .profile
-                .retry_budget_s,
+                .retry_budget_s
+                .0,
             seconds
         );
     }
@@ -481,7 +501,7 @@ fn effort_allowlist_bounds_the_picker_and_overrides() {
     }));
     assert_eq!(cfg.efforts(), &[Effort::Default, Effort::Low, Effort::High]);
     cfg.set_effort(Effort::High).unwrap();
-    assert_eq!(cfg.reasoning_effort(), Some(Effort::High));
+    assert_eq!(cfg.effort(), Some(Effort::High));
     let file = cfg.profile.effort;
     assert_eq!(file, Some(Effort::Low), "the file's stays");
     let refused = cfg.set_effort(Effort::Max).unwrap_err();
@@ -494,6 +514,357 @@ fn effort_allowlist_bounds_the_picker_and_overrides() {
     assert!(cfg.efforts().is_empty());
     let refused = cfg.set_effort(Effort::High).unwrap_err();
     assert_eq!(refused.name(), "InvalidEffort");
+}
+
+#[test]
+fn schema_docs_and_limits_agree_with_shared_constants() {
+    use crate::settings::{
+        API_KEY_COMMAND_LIMIT, COMPACT_RESERVE_DEFAULT, EXTRA_BODY_LIMIT,
+        MAX_RUNNING_AGENTS_DEFAULT, MAX_RUNNING_AGENTS_LIMIT, MCP_TIMEOUT_S, MODEL_ID_LIMIT,
+        RETRY_BUDGET_S_DEFAULT, RETRY_BUDGET_S_LIMIT,
+    };
+    use lh_core::{
+        argv::{
+            ENV_BYTES_LIMIT, ENV_LIMIT, LAUNCHER_LIMIT, SHELL_LIMIT, SHELL_OUTPUT_BYTES,
+            SHELL_TIMEOUT_S,
+        },
+        conversation::TIMEOUT_LIMIT,
+    };
+
+    let timeout = Some(format!("1 to {TIMEOUT_LIMIT}"));
+    for (field, text, takes) in [
+        (
+            "Provider.api_key_command",
+            format!("at most {API_KEY_COMMAND_LIMIT} bytes"),
+            None,
+        ),
+        (
+            "Profile.compact_reserve",
+            format!("default {COMPACT_RESERVE_DEFAULT}"),
+            None,
+        ),
+        (
+            "Profile.max_running_agents",
+            format!("default {MAX_RUNNING_AGENTS_DEFAULT}"),
+            Some(format!("1 to {MAX_RUNNING_AGENTS_LIMIT}")),
+        ),
+        (
+            "Profile.retry_budget_s",
+            format!("default {RETRY_BUDGET_S_DEFAULT} seconds"),
+            Some(format!("0 to {RETRY_BUDGET_S_LIMIT}")),
+        ),
+        ("Model.id", format!("1 to {MODEL_ID_LIMIT} bytes"), None),
+        (
+            "Model.extra_body",
+            format!("at most {EXTRA_BODY_LIMIT} bytes"),
+            None,
+        ),
+        ("Profile.shells", format!("at most {SHELL_LIMIT}"), None),
+        (
+            "Shell.command",
+            format!("at most {LAUNCHER_LIMIT} bytes"),
+            None,
+        ),
+        (
+            "Shell.env",
+            format!("at most {ENV_LIMIT} and {ENV_BYTES_LIMIT} bytes"),
+            None,
+        ),
+        (
+            "Shell.timeout_s",
+            format!("default {SHELL_TIMEOUT_S} seconds"),
+            timeout.clone(),
+        ),
+        (
+            "Shell.output_bytes",
+            format!("default {SHELL_OUTPUT_BYTES} bytes"),
+            None,
+        ),
+        (
+            "Server.timeout_s",
+            format!("default {MCP_TIMEOUT_S} seconds"),
+            timeout,
+        ),
+    ] {
+        let (record, name) = field.split_once('.').unwrap();
+        let entry = crate::schema::RECORDS
+            .iter()
+            .find(|(record_name, _)| *record_name == record)
+            .and_then(|(_, fields)| fields.iter().find(|entry| entry.name == name))
+            .expect("schema field");
+        assert!(entry.doc.contains(&text), "{field}: {}", entry.doc);
+        if let Some(takes) = takes {
+            assert_eq!(entry.takes, takes, "{field}");
+        }
+    }
+
+    // PROVIDER, MODEL, and PROFILE have disjoint field names so Record::owns is unambiguous.
+    for (left, right) in [
+        (crate::schema::PROVIDER, crate::schema::MODEL),
+        (crate::schema::PROVIDER, crate::schema::PROFILE),
+        (crate::schema::MODEL, crate::schema::PROFILE),
+    ] {
+        for entry in left {
+            assert!(
+                !right.iter().any(|other| other.name == entry.name),
+                "duplicate field `{}`",
+                entry.name
+            );
+        }
+    }
+
+    assert_eq!(
+        ok(json!({})).profile.compact_reserve.0,
+        COMPACT_RESERVE_DEFAULT
+    );
+    assert_eq!(
+        ok(json!({"compact_reserve": 16000}))
+            .profile
+            .compact_reserve
+            .0,
+        16000
+    );
+
+    ok(json!({"api_key_command": "x".repeat(API_KEY_COMMAND_LIMIT)}));
+    refused(
+        profile(json!({"api_key_command": "x".repeat(API_KEY_COMMAND_LIMIT + 1)})),
+        "InvalidCredentialSource",
+        "field `api_key_command`",
+    );
+}
+
+#[test]
+fn validation_errors_locate_exact_field_line_and_with_origin() {
+    let parse_files = |files: &[(&str, &str)]| {
+        let tree = closed::files(files).unwrap();
+        Config::parse(Path::new("/home/config.yaml"), &tree, None, |_| {
+            Ok(Prompts {
+                compact: "Summarize.".into(),
+                ..Default::default()
+            })
+        })
+    };
+
+    for (source, name, field, line) in [
+        (
+            "profiles:\n  a:\n    model:\n      id: MODEL\n      provider:\n        endpoint: https://provider.invalid/x\n",
+            "InvalidConfig",
+            "id",
+            4,
+        ),
+        (
+            "profiles:\n  a:\n    model:\n      id: m\n      max_tokens: 1000\n      provider:\n        endpoint: https://provider.invalid/x\n        wire: anthropic_messages\n    effort: none\n",
+            "InvalidConfig",
+            "effort",
+            9,
+        ),
+        (
+            "profiles:\n  a:\n    model:\n      id: m\n      efforts: [low, low]\n      provider:\n        endpoint: https://provider.invalid/x\n",
+            "InvalidConfig",
+            "efforts",
+            5,
+        ),
+        (
+            "profiles:\n  a:\n    model:\n      id: m\n      provider:\n        endpoint: https://provider.invalid/x\n        api_key_command: \"\"\n",
+            "InvalidCredentialSource",
+            "api_key_command",
+            7,
+        ),
+        (
+            "profiles:\n  a:\n    model:\n      id: m\n      extra_body:\n        model: other\n      provider:\n        endpoint: https://provider.invalid/x\n",
+            "InvalidExtraBody",
+            "extra_body",
+            6,
+        ),
+        (
+            "profiles:\n  a:\n    model:\n      id: m\n      provider:\n        endpoint: https://provider.invalid/x\n    mcp:\n      - name: remote\n        server:\n          url: https://mcp.invalid\n          oauth:\n            issuer: https://auth.invalid\n            client_id: \"bad id\"\n",
+            "InvalidMcpOAuth",
+            "oauth",
+            12,
+        ),
+    ] {
+        let error = parse_files(&[("/home/config.yaml", source)]).err().unwrap();
+        assert_eq!(error.name(), name, "{error}");
+        let report = error.report(false);
+        assert!(
+            report.contains(&format!("field `{field}`"))
+                && report.contains(&format!("line: {line}")),
+            "{field} line {line}:\n{report}"
+        );
+    }
+
+    // A `with:`-supplied invalid value blames the file and line that wrote it.
+    let error = parse_files(&[
+        (
+            "/home/config.yaml",
+            "default: sub/a\nsub:\n  include: sub\n  with:\n    bad_effort: none\n",
+        ),
+        (
+            "/home/sub/config.yaml",
+            "inputs: [bad_effort]\nprofiles:\n  a:\n    model:\n      id: m\n      max_tokens: 1000\n      provider:\n        endpoint: https://provider.invalid/x\n        wire: anthropic_messages\n    effort: bad_effort\n",
+        ),
+    ])
+    .err()
+    .unwrap();
+    let report = error.report(false);
+    assert_eq!(error.name(), "InvalidConfig", "{report}");
+    assert!(
+        report.contains("field `effort` of /home/config.yaml") && report.contains("line: 5"),
+        "{report}"
+    );
+}
+
+#[test]
+fn prompt_check_errors_name_and_locate_their_config_fields() {
+    let source = "profiles:\n  a:\n    model: {id: m, provider: {endpoint: https://provider.invalid/x}}\n    tool_descriptions: {mcp: mcp.md, agent: agent.md}\n    shells: [{name: sh, shell: {command: [sh, -c], description: sh.md}}]\n";
+    let tree = closed::files(&[("/home/config.yaml", source)]).unwrap();
+    let bad = "x\0y".to_owned();
+
+    for (prompts, field, line) in [
+        (
+            Prompts {
+                compact: "Summarize.".into(),
+                mcp: bad.clone(),
+                ..Default::default()
+            },
+            "tool_descriptions",
+            4,
+        ),
+        (
+            Prompts {
+                compact: "Summarize.".into(),
+                agent: bad.clone(),
+                ..Default::default()
+            },
+            "tool_descriptions",
+            4,
+        ),
+        (
+            Prompts {
+                compact: "Summarize.".into(),
+                shells: [("sh".into(), bad)].into_iter().collect(),
+                ..Default::default()
+            },
+            "shells",
+            5,
+        ),
+    ] {
+        let error = Config::parse(Path::new("/home/config.yaml"), &tree, None, |_| {
+            Ok(prompts.clone())
+        })
+        .err()
+        .unwrap();
+        assert_eq!(error.name(), "InvalidPrompt", "{error}");
+        let report = error.report(false);
+        assert!(
+            report.contains(&format!("field `{field}`"))
+                && report.contains(&format!("line: {line}")),
+            "{field} line {line}:\n{report}"
+        );
+    }
+}
+
+#[test]
+fn show_prints_effective_compact_reserve_and_claude_cache_ttl() {
+    let render = |source: &str| {
+        let root = Path::new("/home/config.yaml");
+        let tree = Tree::load(root, &mut |path| {
+            Ok(Source {
+                path: path.to_owned(),
+                label: "~/config.yaml".into(),
+                text: source.into(),
+            })
+        })
+        .unwrap();
+        let cfg = Config::parse(root, &tree, None, |_| {
+            Ok(Prompts {
+                compact: "Summarize.".into(),
+                ..Default::default()
+            })
+        })
+        .unwrap();
+        crate::show::show(&cfg, &tree, |path| {
+            path.to_str().unwrap().replacen("/home/", "~/", 1)
+        })
+        .unwrap()
+    };
+
+    let default_claude = render(
+        "profiles:\n  a:\n    model:\n      id: claude\n      max_tokens: 1000\n      provider:\n        endpoint: https://provider.invalid/x\n        wire: anthropic_messages\n",
+    );
+    assert!(
+        default_claude.contains("compact_reserve: 32000  # default\n"),
+        "{default_claude}"
+    );
+    assert!(
+        default_claude.contains("  cache_ttl: \"1h\"  # default\n"),
+        "{default_claude}"
+    );
+
+    let overridden = render(
+        "profiles:\n  a:\n    model:\n      id: m\n      provider:\n        endpoint: https://provider.invalid/x\n    compact_reserve: 16000\n",
+    );
+    assert!(
+        overridden.contains("compact_reserve: 16000  # config.yaml:7\n"),
+        "{overridden}"
+    );
+}
+
+#[test]
+fn provider_dialect_auto_detects_accepts_explicit_and_rejects_mismatched_wires() {
+    use lh_core::model::Dialect;
+
+    // Known HTTPS endpoints auto-detect their dialect.
+    let gemini = ok(json!({
+        "endpoint": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+    }));
+    assert_eq!(gemini.profile.dialect, Dialect::Gemini);
+    assert_eq!(
+        crate::settings::frame(&gemini, &[]).dialect,
+        Dialect::Gemini
+    );
+
+    let chatgpt = ok(json!({
+        "wire": "openai_responses",
+        "endpoint": "https://chatgpt.com/backend-api/codex/responses"
+    }));
+    assert_eq!(chatgpt.profile.dialect, Dialect::ChatGpt);
+
+    // Plain HTTP loopback defaults to Standard unless dialect is explicitly set.
+    let local_default = ok(json!({"endpoint": "http://127.0.0.1:8080/v1/chat/completions"}));
+    assert_eq!(local_default.profile.dialect, Dialect::Standard);
+    let local_gemini = ok(json!({
+        "endpoint": "http://127.0.0.1:8080/v1/chat/completions",
+        "dialect": "gemini"
+    }));
+    assert_eq!(local_gemini.profile.dialect, Dialect::Gemini);
+
+    // Mismatched wire + dialect pairs are rejected at config validation.
+    refused(
+        profile(json!({
+            "wire": "anthropic_messages",
+            "max_tokens": 1000,
+            "dialect": "gemini"
+        })),
+        "InvalidConfig",
+        "dialect",
+    );
+    refused(
+        profile(json!({
+            "wire": "chat_completions",
+            "dialect": "chatgpt"
+        })),
+        "InvalidConfig",
+        "dialect",
+    );
+    refused(
+        profile(json!({
+            "wire": "openai_responses",
+            "dialect": "opencode"
+        })),
+        "InvalidConfig",
+        "dialect",
+    );
 }
 
 #[path = "tests/border.rs"]

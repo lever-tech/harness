@@ -78,7 +78,7 @@ pub fn replace(dir: &Directory, name: &str, bytes: &[u8]) -> Result<()> {
 }
 /// Replace `name` inside `dir` with `parts`, atomically: a temporary file is
 /// written and synced, then renamed over the old one.
-pub(crate) fn replace_with(dir: &Directory, name: &str, parts: &[&[u8]]) -> Result<()> {
+pub fn replace_with(dir: &Directory, name: &str, parts: &[&[u8]]) -> Result<()> {
     let temporary = format!("{name}-{}.tmp", random()?);
     let mut file = dir.file(&temporary, Open::New)?;
     let result: Result<()> = (|| {
@@ -325,6 +325,16 @@ impl Directory {
     pub fn path(&self) -> &Path {
         &self.path
     }
+    pub fn try_clone(&self) -> Result<Self> {
+        let file = self
+            .file
+            .try_clone()
+            .map_err(|error| Error::from(error).path(&self.path))?;
+        Ok(Self {
+            file,
+            path: self.path.clone(),
+        })
+    }
     fn named(&self, name: &str, error: Error) -> Error {
         error.path(self.path.join(name))
     }
@@ -394,6 +404,29 @@ impl Directory {
             Ok(())
         };
         remove().map_err(|error| self.named(name, error))
+    }
+    /// Clones the already-verified regular file `source` into this directory
+    /// under `name` using APFS copy-on-write, preserving mode and never
+    /// overwriting an existing entry.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn clone_from(&self, source: &File, name: &str) -> io::Result<()> {
+        let name = name_c(name).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+        // From `<sys/clonefile.h>` (`CLONE_NOFOLLOW`).
+        const CLONE_NOFOLLOW: u32 = 0x0001;
+        // SAFETY: `source` and `self.file` are live owned descriptors, and
+        // `name` is a validated NUL-terminated single path component.
+        let cloned = unsafe {
+            libc::fclonefileat(
+                source.as_raw_fd(),
+                self.file.as_raw_fd(),
+                name.as_ptr(),
+                CLONE_NOFOLLOW,
+            )
+        };
+        if cloned != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
     pub fn sync(&self) -> Result<()> {
         sync(&self.file).map_err(|error| Error::from(error).path(&self.path))

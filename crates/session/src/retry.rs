@@ -2,39 +2,68 @@
 //! wait for it. A transient fault is retried inside one elapsed budget, long
 //! enough to ride out a provider outage of minutes; a permanent one fails at
 //! once, with the provider's own words.
-use lh_core::{error::Error, time::Moment};
+use lh_core::{
+    error::{Error, Fact},
+    time::Moment,
+};
+use std::ops::Range;
 
-/// Faults that left no reply and may leave one on a repeat: drops, timeouts,
-/// a stream cut before its end, an empty reply, provider errors, retryable
-/// HTTP statuses, and tool calls that cannot be answered. Malformed data,
-/// authorization, and a reply the provider ended itself are final: the same
-/// request gets the same answer.
+/// Faults that left no reply and may leave one on a repeat: those of the
+/// path to the provider, where `Suspended` is a connection the machine's
+/// sleep cut, and those of the provider: an empty reply, its errors, and
+/// tool calls that cannot be answered. Malformed data, authorization, and a
+/// reply the provider ended itself are final: the same request gets the
+/// same answer.
+pub const NETWORK: [&str; 7] = [
+    Error::LOOKUP_FAILED,
+    Error::CONNECT_FAILED,
+    Error::CONNECT_LIMIT,
+    Error::TRANSPORT_FAILED,
+    Error::REQUEST_TIMEOUT,
+    Error::INCOMPLETE_STREAM,
+    Error::SUSPENDED,
+];
+
+pub const PROVIDER: [&str; 5] = [
+    Error::EMPTY_RESPONSE,
+    Error::PROVIDER_ERROR,
+    Error::INVALID_TOOL_CALL,
+    Error::DUPLICATE_TOOL_CALL,
+    Error::TOOL_LIMIT,
+];
+
+/// HTTP statuses worth a repeat: every server fault, and a request the far
+/// side refused too early or too often.
+pub const SERVER: Range<u16> = 500..600;
+pub const RETRYABLE_STATUS: [u16; 3] = [408, 425, 429];
+
+/// Free retries of connections a sleep cut, one per wake, before they count.
+const WAKES: u32 = 32;
+
 pub fn transient(error: &Error, status: u16) -> bool {
     match error.name() {
-        "LookupFailed"
-        | "ConnectFailed"
-        | "TransportFailed"
-        | "RequestTimeout"
-        | "IncompleteStream"
-        | Error::EMPTY_RESPONSE
-        | "ProviderError"
-        | "InvalidToolCall"
-        | "DuplicateToolCall"
-        | "ToolLimit" => true,
-
-        "HttpStatus" => matches!(status, 408 | 425 | 429 | 500..=599),
-
-        _ => false,
+        Error::HTTP_STATUS => RETRYABLE_STATUS.contains(&status) || SERVER.contains(&status),
+        name => NETWORK.contains(&name) || PROVIDER.contains(&name),
     }
 }
+
+/// Transient faults of the path to the provider rather than the provider.
+pub fn network_fault(error: &Error) -> bool {
+    NETWORK.contains(&error.name())
+}
+
+/// How often a session paused offline asks whether the network is back.
+pub const PROBE_MS: u64 = 3_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Budget {
     /// From the first failure of a request to the last moment a retry may
-    /// start.
+    /// start, excluding time paused while offline.
     pub elapsed_ms: u64,
     pub base_ms: u64,
     pub ceiling_ms: u64,
+    /// Maximum cumulative time spent paused while offline before failing.
+    pub offline_ms: u64,
     /// Spreads the waits of sessions that failed together. Zero adds none,
     /// which keeps a test's times exact.
     pub seed: u64,
@@ -43,9 +72,10 @@ pub struct Budget {
 impl Default for Budget {
     fn default() -> Self {
         Self {
-            elapsed_ms: 10 * 60 * 1000,
+            elapsed_ms: 5 * 60 * 1000,
             base_ms: 500,
             ceiling_ms: 30 * 1000,
+            offline_ms: 30 * 60 * 1000,
             seed: 0,
         }
     }
@@ -57,11 +87,41 @@ pub struct Retries {
     /// When the call first failed.
     since: Option<Moment>,
     count: u32,
+    /// Cumulative milliseconds paused while offline, excluded from `elapsed_ms`
+    /// and bounded by `Budget::offline_ms`.
+    paused_ms: u64,
+    /// The machine's sleep, as `Suspended` read it, last retried for free.
+    slept: Option<u64>,
+    wakes: u32,
 }
 
 impl Retries {
-    pub fn count(&self) -> u32 {
-        self.count
+    pub fn remaining_offline_ms(&self, budget: &Budget) -> u64 {
+        budget.offline_ms.saturating_sub(self.paused_ms)
+    }
+
+    /// Whether `error` is a connection a new wake cut: retried at once and
+    /// uncounted, once per wake and `WAKES` times at most, so a machine that
+    /// keeps waking to sleep again waits.
+    pub fn woke(&mut self, error: &Error) -> bool {
+        let slept = error.facts().iter().find_map(|fact| match fact {
+            Fact::Detail("slept ms", ms) => ms.parse().ok(),
+            _ => None,
+        });
+        let woke = error.name() == "Suspended"
+            && slept.is_some()
+            && slept != self.slept
+            && self.wakes < WAKES;
+
+        if woke {
+            self.slept = slept;
+            self.wakes += 1;
+        }
+        woke
+    }
+
+    pub fn add_paused(&mut self, ms: u64) {
+        self.paused_ms = self.paused_ms.saturating_add(ms);
     }
 
     /// How long to wait before the next attempt, or `None` when the budget
@@ -75,7 +135,7 @@ impl Retries {
         let spread = jitter(budget.seed, self.count) % (backoff / 4 + 1);
         let wait = (backoff + spread).max(asked_ms.unwrap_or(0));
 
-        let spent = now.since(since);
+        let spent = now.since(since).saturating_sub(self.paused_ms);
         if spent.saturating_add(wait) > budget.elapsed_ms {
             return None;
         }
@@ -111,7 +171,7 @@ mod tests {
             elapsed_ms: 10_000,
             base_ms: 500,
             ceiling_ms: 2_000,
-            seed: 0,
+            ..Budget::default()
         };
         let mut retries = Retries::default();
         let mut now = 0;
@@ -123,7 +183,6 @@ mod tests {
         }
 
         assert_eq!(waits, [500, 1_000, 2_000, 2_000, 2_000, 2_000]);
-        assert_eq!(retries.count(), 6);
     }
 
     #[test]
@@ -151,10 +210,25 @@ mod tests {
 
     #[test]
     fn only_faults_a_repeat_may_cure_are_transient() {
+        assert!(transient(&Error::new("ConnectLimit"), 0));
         assert!(transient(&Error::new("IncompleteStream"), 200));
         assert!(transient(&Error::new("HttpStatus"), 503));
         assert!(!transient(&Error::new("HttpStatus"), 400));
         assert!(!transient(&Error::new("HttpStatus"), 401));
         assert!(!transient(&Error::new("ResponseLimit"), 200));
+        assert!(network_fault(&Error::new("Suspended")));
+        assert!(!network_fault(&Error::new(Error::EMPTY_RESPONSE)));
+    }
+
+    #[test]
+    fn each_wake_frees_one_retry_up_to_a_cap() {
+        let cut = |ms: u64| Error::new("Suspended").with(Fact::Detail("slept ms", ms.to_string()));
+        let mut retries = Retries::default();
+
+        assert!(!retries.woke(&Error::new("Suspended")));
+        assert!(retries.woke(&cut(1)));
+        assert!(!retries.woke(&cut(1)));
+        assert!((2..=WAKES).all(|ms| retries.woke(&cut(ms.into()))));
+        assert!(!retries.woke(&cut(99)));
     }
 }

@@ -8,8 +8,8 @@ pub(super) type Spec = (&'static str, &'static str, &'static str, Handler);
 pub(super) type Handler = fn(&Invocation<'_>, &mut dyn Write) -> Result<u8>;
 
 /// One group of a usage line: whether it is required, whether its option may
-/// be given again, then each option's name and whether it takes a value.
-pub(super) type Group<'a> = (bool, bool, Vec<(&'a str, bool)>);
+/// be given again, then each option's name and its value metavar, if any.
+pub(super) type Group<'a> = (bool, bool, Vec<(&'a str, Option<&'a str>)>);
 
 /// A usage line's groups, in the order written.
 pub(super) fn groups(usage: &str) -> Vec<Group<'_>> {
@@ -31,58 +31,73 @@ pub(super) fn groups(usage: &str) -> Vec<Group<'_>> {
             *repeats = true;
         }
         if let (Some(name), Some((_, _, options))) = (bare.strip_prefix("--"), groups.last_mut()) {
-            let valued = !closed && tokens.peek().is_some_and(|next| metavar(next));
-            options.push((name, valued));
+            let value = if closed {
+                None
+            } else {
+                tokens.peek().and_then(|next| metavar(next))
+            };
+            options.push((name, value));
         }
         inside = (inside || opened) && !closed;
     }
     groups
 }
 
-/// Whether an option's next word is the value it takes: capitals, `A|B`, or
-/// a value written with its own brackets, as `[NAME=]VALUE`, before any `...`.
-fn metavar(next: &str) -> bool {
+/// The metavar an option's next word names: capitals, `A|B`, or a value
+/// written with its own brackets, as `[NAME=]VALUE`, before any `...`.
+fn metavar(next: &str) -> Option<&str> {
     let next = next.strip_suffix("...").unwrap_or(next);
     let next = next.trim_end_matches([']', ')']);
     // Bracketed, and not another option: what stands in the brackets is a
     // value's own form.
     if let Some(inner) = next.strip_prefix('[') {
-        return !inner.starts_with("--");
+        return (!inner.starts_with("--")).then_some(next);
     }
-    next == "ID|new"
-        || (!next.is_empty() && next.bytes().all(|b| b.is_ascii_uppercase() || b == b'|'))
+    let valid = next == "ID|new"
+        || (!next.is_empty() && next.bytes().all(|b| b.is_ascii_uppercase() || b == b'|'));
+    valid.then_some(next)
 }
 
-/// The options a usage writes with a `TEXT` value: their value is free text,
-/// and the next word is it even when that word begins with `--`.
-fn free_text(usage: &str) -> Vec<&str> {
-    let tokens: Vec<&str> = usage.split(' ').collect();
+/// Whether a metavar names a session id (or `new`), which must satisfy `valid_id`.
+fn is_session_id(meta: &str) -> bool {
+    matches!(meta, "SESSION" | "ID" | "ID|new")
+}
 
-    (tokens.iter().enumerate())
-        .filter_map(|(at, token)| {
-            let name = token
-                .trim_start_matches(['[', '('])
-                .trim_end_matches([']', ')'])
-                .strip_prefix("--")?;
-            let next = tokens.get(at + 1)?.trim_end_matches([']', ')']);
-
-            (next == "TEXT").then_some(name)
-        })
-        .collect()
+/// Whether `id` is a syntactically valid session identifier on the command line.
+fn valid_session_id(id: &str) -> bool {
+    lh_host::session::id::valid_id(id) && !id.starts_with("~/")
 }
 
 /// A usage line's values that follow no option, and whether each is required.
-fn positionals(usage: &str) -> Vec<(&str, bool)> {
-    let tokens: Vec<&str> = usage.split(' ').collect();
-    let option = |token: &str| token.trim_start_matches(['[', '(']).starts_with("--");
-    (tokens.iter().enumerate())
-        .filter_map(|(at, token)| {
-            let bare = token.trim_matches(['[', ']', '(', ')']);
-            let capitals = !bare.is_empty() && bare.bytes().all(|b| b.is_ascii_uppercase());
-            let value = at > 0 && option(tokens[at - 1]);
-            (capitals && !value).then_some((bare, !token.starts_with('[')))
-        })
-        .collect()
+pub(super) fn positionals(usage: &str) -> Vec<(&str, bool)> {
+    let mut found = Vec::new();
+    let mut inside = false;
+    let mut after_bare_option = false;
+
+    for token in usage.split(' ') {
+        let trimmed = token.strip_suffix("...").unwrap_or(token);
+        let word = trimmed.trim_start_matches(['[', '(']);
+        let bare = word.trim_end_matches([']', ')']);
+        let (opened, closed) = (word.len() < trimmed.len(), bare.len() < word.len());
+
+        let is_opt = bare.starts_with("--");
+        if is_opt {
+            inside = (inside || opened) && !closed;
+            after_bare_option = !opened && !closed;
+            continue;
+        }
+
+        let is_meta = bare == "ID|new"
+            || (!bare.is_empty() && bare.bytes().all(|b| b.is_ascii_uppercase() || b == b'|'));
+        if !inside && !after_bare_option && is_meta {
+            found.push((bare, !trimmed.starts_with('[')));
+        }
+
+        inside = (inside || opened) && !closed;
+        after_bare_option = false;
+    }
+
+    found
 }
 
 pub(super) struct Invocation<'a> {
@@ -104,8 +119,9 @@ impl<'a> Invocation<'a> {
     pub(super) fn has(&self, key: &str) -> bool {
         self.options.contains_key(key)
     }
-    /// Reject the exact option/group that failed, with its command's usage.
-    fn validate(&self, groups: &[Group]) -> Result<()> {
+    /// Reject the exact option/group or session id that failed, with its
+    /// command's usage.
+    fn validate(&self, groups: &[Group], positionals: &[(&str, bool)]) -> Result<()> {
         for (required, _, options) in groups {
             let count = options.iter().filter(|option| self.has(option.0)).count();
             if count > 1 || (*required && count == 0) {
@@ -116,11 +132,20 @@ impl<'a> Invocation<'a> {
                     .join(" | ");
                 return Err(invalid(&names, Some(self.spec)));
             }
+            for (name, meta) in options {
+                if meta.is_some_and(is_session_id) {
+                    for id in self.all(name) {
+                        if !valid_session_id(id) {
+                            return Err(invalid(&format!("--{name} {id}"), Some(self.spec)));
+                        }
+                    }
+                }
+            }
         }
-        if let Some(id) = self.get("session")
-            && (!lh_host::session::id::valid_id(id) || id.starts_with("~/"))
-        {
-            return Err(invalid(&format!("--session {id}"), Some(self.spec)));
+        for (value, (meta, _)) in self.values.iter().zip(positionals) {
+            if is_session_id(meta) && !valid_session_id(value) {
+                return Err(invalid(value, Some(self.spec)));
+            }
         }
         Ok(())
     }
@@ -216,7 +241,6 @@ pub(super) fn parse(args: &[String]) -> Result<Invocation<'_>> {
         values: Vec::new(),
     };
     let groups = groups(spec.1);
-    let free = free_text(spec.1);
     let options = groups.iter().flat_map(|(_, _, options)| options);
     let mut repeated: Vec<&str> = Vec::new();
     for (_, repeats, of) in &groups {
@@ -243,21 +267,21 @@ pub(super) fn parse(args: &[String]) -> Result<Invocation<'_>> {
             rest = tail;
             continue;
         }
-        let &(name, valued) = (arg.strip_prefix("--"))
+        let &(name, meta) = (arg.strip_prefix("--"))
             .and_then(|name| options.clone().find(|option| option.0 == name))
             .ok_or_else(|| invalid(arg, Some(spec)))?;
-        let (value, tail) = match (valued, tail.split_first()) {
+        let (value, tail) = match (meta, tail.split_first()) {
             // An option taking no value takes none.
-            (false, _) => ("", tail),
+            (None, _) => ("", tail),
             // A free-text option takes the next word as it is, even one that
             // begins with `--`: `--prompt "-- continue"` is a prompt.
-            (true, Some((value, tail))) if free.contains(&name) => (value.as_str(), tail),
+            (Some("TEXT"), Some((value, tail))) => (value.as_str(), tail),
             // Every other value is a word: not an option written after it,
             // and not nothing.
-            (true, Some((value, tail))) if !value.is_empty() && !value.starts_with("--") => {
+            (Some(_), Some((value, tail))) if !value.is_empty() && !value.starts_with("--") => {
                 (value.as_str(), tail)
             }
-            (true, _) => return Err(invalid(arg, Some(spec))),
+            (Some(_), _) => return Err(invalid(arg, Some(spec))),
         };
         let values = invocation.options.entry(name).or_default();
         if !values.is_empty() && !repeated.contains(&name) {
@@ -267,7 +291,7 @@ pub(super) fn parse(args: &[String]) -> Result<Invocation<'_>> {
         rest = tail;
     }
     let required = positionals.iter().filter(|(_, required)| *required).count();
-    invocation.validate(&groups)?;
+    invocation.validate(&groups, &positionals)?;
     if invocation.values.len() < required {
         return Err(invalid(positionals[invocation.values.len()].0, Some(spec)));
     }
