@@ -317,13 +317,14 @@ function apply(answer, sent = null) {
   state = next;
 
   if (typeof answer.notify === 'string' && answer.notify !== '') maybeNotify(answer.notify);
-  if (next.ask) openPalette(next.ask);
-  if (next.insert) insertIntoDraft(next.insert);
+  if (paletteAsk && prev?.selected !== next.selected) closePalette();
+  if (answer.ask) openPalette(answer.ask);
+  if (answer.insert) insertIntoDraft(answer.insert);
   scheduleWarmthTick();
 
   if (answer.submitted === true && sent !== null) settleSubmitted(sent);
   if (answer.refused) settleRefused(sent, answer.refused);
-  if (answer.state.withdrawn) settleRefused(null, answer.state.withdrawn);
+  if (answer.withdrawn) settleRefused(null, answer.withdrawn);
   syncRetry(answer.state.selected ?? null, answer.state.retry ?? null);
 
   if (Array.isArray(answer.up) && answer.up.length > 0) transport?.sendUp(answer.up);
@@ -2122,16 +2123,18 @@ function saveDrafts() {
     if (visit.draft === '') continue;
     if (count >= MAX_VISITED) break;
 
+    // One that does not fit is not kept across a reload; the visits still hold it.
     out[id] = visit.draft;
+    if (JSON.stringify(out).length > DRAFTS_STORAGE_LIMIT) {
+      delete out[id];
+      continue;
+    }
     count += 1;
   }
 
-  const raw = JSON.stringify(out);
-
   try {
-    // Over its bound, nothing is kept across a reload: the visits still hold every draft.
-    if (count === 0 || raw.length > DRAFTS_STORAGE_LIMIT) sessionStorage.removeItem(DRAFTS_KEY);
-    else sessionStorage.setItem(DRAFTS_KEY, raw);
+    if (count === 0) sessionStorage.removeItem(DRAFTS_KEY);
+    else sessionStorage.setItem(DRAFTS_KEY, JSON.stringify(out));
   } catch {
     // Storage unavailable or full: in-memory visits still hold the drafts.
   }
@@ -2183,7 +2186,7 @@ function clearWarmthTick() {
 // The meta line says how long the cache stays warm, to the minute.
 function scheduleWarmthTick() {
   clearWarmthTick();
-  if (!bridge || fatal !== '' || !online(state) || !state?.meta?.includes('warm ')) return;
+  if (!bridge || fatal !== '' || !online(state) || !state?.meta?.includes('· warm ')) return;
   warmthTimer = setTimeout(() => {
     warmthTimer = 0;
     if (online(state)) syncSight(true);
@@ -2209,7 +2212,9 @@ function openPalette(ask = null) {
   if (!bridge || fatal !== '') return;
   paletteAsk = ask;
   paletteSelected = 0;
-  el.paletteHeading.textContent = ask ? `${ask.name} · ${ask.about}` : 'Commands';
+  const about = bridge.commands.find(([name]) => name === ask?.name)?.[1];
+
+  el.paletteHeading.textContent = ask ? `${ask.name} · ${about}` : 'Commands';
   el.paletteQuery.value = ask?.text ?? '';
   syncNotifyButton();
   renderPalette();
@@ -2226,7 +2231,7 @@ function paletteItems() {
   const query = el.paletteQuery.value.trim().toLowerCase();
   const items = paletteAsk ? paletteAsk.choices : bridge.commands;
 
-  return items.filter((item) => !query || item.join(' ').toLowerCase().includes(query));
+  return items.filter((item) => !query || (paletteAsk ? item[0] : item.join(' ')).toLowerCase().includes(query));
 }
 
 function renderPalette() {

@@ -28,7 +28,7 @@ use lh_view::{command::Command, page::Zoom};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 mod actions;
-pub mod commands;
+pub(crate) mod commands;
 mod connection;
 mod render;
 mod stream;
@@ -167,6 +167,8 @@ pub struct Coordinator {
     loadable_tag: Option<u64>,
     /// The command whose choices the reply to this tag brings.
     asking: Option<(u64, &'static Command)>,
+    /// The prompts written before that the last recall offered.
+    recall: Vec<String>,
     /// In-flight `Up::Warm` tag.
     warming_tag: Option<u64>,
     /// Dirty flags: only changed heavy sections are serialized into `State`.
@@ -226,6 +228,7 @@ impl Default for Coordinator {
             loadable_profile: None,
             loadable_tag: None,
             asking: None,
+            recall: Vec::new(),
             warming_tag: None,
             roster_dirty: true,
             blocks_dirty: true,

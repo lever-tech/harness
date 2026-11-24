@@ -3,7 +3,7 @@
 //! A command that needs something first is answered by an [`Ask`]: what
 //! the person may type or choose, each choice the value it runs with.
 
-use super::{Connection, Coordinator};
+use super::{Connection, Coordinator, RECALL_MOST};
 use crate::state::Ask;
 use lh_core::{conversation::Message, model::Effort, record::Switch};
 use lh_session::{
@@ -11,7 +11,13 @@ use lh_session::{
     protocol::Up,
     record::Seq,
 };
-use lh_view::command::{Action, COMMANDS, Command};
+use lh_view::{
+    command::{Action, COMMANDS, Command},
+    roster::label,
+};
+
+/// The characters of a choice's label: a row of the palette.
+const LABEL_MOST: usize = 100;
 
 /// Whether a page offers `command`: what only the terminal does, or only a
 /// key, is the browser's own or not there.
@@ -29,7 +35,7 @@ fn offered(command: &Command) -> bool {
 }
 
 /// The palette's commands as `[name, about]` pairs, the same for every page.
-pub fn commands() -> Vec<u8> {
+pub(crate) fn commands() -> Vec<u8> {
     let offered: Vec<_> = COMMANDS
         .iter()
         .filter(|command| offered(command))
@@ -51,10 +57,10 @@ impl Coordinator {
         };
         let global = matches!(
             command.action,
-            Action::Sessions | Action::New | Action::Before | Action::Recall | Action::Zoom(_)
+            Action::Sessions | Action::New | Action::Before | Action::Zoom(_)
         );
         let Some(session) = self.selected.clone().or_else(|| global.then(String::new)) else {
-            self.notice = Some(format!("not {name}: no session is open"));
+            self.notice = Some(format!("{name}: no session is open"));
             return;
         };
         let glance = &self.current_mirror().glance;
@@ -77,24 +83,17 @@ impl Coordinator {
             }
             (Action::Withdraw, _) => self.withdraw(session),
 
-            (Action::Compact | Action::Name | Action::Profile | Action::New, None) => {
-                let text = match command.action {
-                    Action::Name => glance.name.clone().unwrap_or_default(),
-                    _ => String::new(),
-                };
-                let mut choices = Vec::new();
-                if matches!(command.action, Action::Profile | Action::New) {
-                    choices = self
-                        .profiles
-                        .iter()
-                        .map(|p| (p.clone(), p.clone()))
-                        .collect();
-                    if choices.is_empty() {
-                        self.profiles();
-                        self.asking = self.profiles_tag.map(|tag| (tag, command));
-                    }
-                }
-                self.ask(command, Some(text), choices);
+            // The profiles are read anew: the reply asks.
+            (Action::Profile | Action::New, None) => {
+                self.profiles();
+                self.asking = self.profiles_tag.map(|tag| (tag, command));
+            }
+            (Action::Compact | Action::Name, None) => {
+                let text = glance
+                    .name
+                    .clone()
+                    .filter(|_| command.action == Action::Name);
+                self.ask(command, Some(text.unwrap_or_default()), Vec::new());
             }
             (Action::Compact, Some(focus)) => self.compact(session, focus),
             (Action::Name, Some(name)) => self.set(session, Some(name), None, None, None),
@@ -106,27 +105,28 @@ impl Coordinator {
                     Effort::ALL.map(|effort| (effort.label().into(), effort.label().into()));
                 self.ask(command, None, efforts.into());
             }
-            (Action::Effort, Some(label)) => {
-                match Effort::ALL
-                    .into_iter()
-                    .find(|effort| effort.label() == label)
-                {
-                    Some(effort) => self.set(session, None, Some(effort), None, None),
-                    None => self.notice = Some(format!("there is no effort {label}")),
-                }
-            }
+            (Action::Effort, Some(label)) => match Effort::parse(&label) {
+                Some(effort) => self.set(session, None, Some(effort), None, None),
+                None => self.notice = Some(format!("there is no effort {label}")),
+            },
 
             (Action::Rewind, None) => {
                 let mut points = Vec::new();
                 prompts(self.current_mirror().history().nodes(), &mut points);
                 points.reverse();
+                points.truncate(RECALL_MOST);
                 self.ask(command, None, points);
             }
-            (Action::Rewind, Some(to)) => match to.parse::<Seq>() {
-                Ok(to) => {
+            // A point is chosen, then confirmed: `!` marks the confirmation.
+            (Action::Rewind, Some(to)) => match (to.strip_suffix('!'), to.parse::<Seq>()) {
+                (Some(sure), _) if let Ok(to) = sure.parse::<Seq>() => {
                     self.tagged("rewound", |tag| Up::Rewind { tag, session, to });
                 }
-                Err(_) => self.notice = Some("not rewound: that is not a record number".into()),
+                (None, Ok(_)) => {
+                    let sure = ("back to before this prompt".into(), format!("{to}!"));
+                    self.ask(command, None, vec![sure]);
+                }
+                _ => self.notice = Some("not rewound: that is not a record number".into()),
             },
 
             (Action::Switch(tool), None) => {
@@ -152,20 +152,16 @@ impl Coordinator {
                 self.set(session, None, None, None, Some(switch));
             }
 
-            (Action::Load, None) => {
-                let files = self
-                    .loadable
-                    .iter()
-                    .map(|file| (file.name.clone(), file.name.clone()));
-                let files = files.collect();
-                self.ask(command, None, files);
-            }
+            (Action::Load, None) => self.load(command),
             (Action::Load, Some(name)) => self.insert = Some(format!("@{name} ")),
             (Action::Recall, None) => {
                 let tag = self.tagged("read", |tag| Up::Recall { tag });
                 self.asking = tag.map(|tag| (tag, command));
             }
-            (Action::Recall, Some(text)) => self.insert = Some(text),
+            (Action::Recall, Some(at)) => {
+                let text = at.parse::<usize>().ok().and_then(|at| self.recall.get(at));
+                self.insert = text.cloned();
+            }
 
             (Action::Sessions, _) => self.show(None),
             (Action::Fork, _) => {
@@ -180,9 +176,10 @@ impl Coordinator {
                 self.tagged("archived", |tag| Up::Archive { tag, session });
             }
             (Action::Delete { .. }, None) => {
-                self.ask(command, None, vec![("delete".into(), session)])
+                let sure = format!("delete {}", label(&self.briefs, &session));
+                self.ask(command, None, vec![(sure, session)]);
             }
-            (Action::Delete { .. }, Some(_)) => {
+            (Action::Delete { .. }, Some(session)) => {
                 self.tagged("deleted", |tag| Up::Delete { tag, session });
             }
             (Action::Zoom(_), _) => {
@@ -245,10 +242,32 @@ impl Coordinator {
         }
         self.ask = Some(Ask {
             name: command.name,
-            about: command.about,
             text,
             choices,
         });
+    }
+
+    /// Asks which file of the profile to load, once they are read.
+    pub(super) fn load(&mut self, command: &'static Command) {
+        if let Some(tag) = self.loadable_tag {
+            self.asking = Some((tag, command));
+            return;
+        }
+        let files = self.loadable.iter().map(|file| match file.about.as_str() {
+            "" => (file.name.clone(), file.name.clone()),
+            about => (format!("{} · {about}", file.name), file.name.clone()),
+        });
+        let files = files.collect();
+        self.ask(command, None, files);
+    }
+
+    /// Asks which of the prompts written before goes into the draft.
+    pub(super) fn recalled(&mut self, command: &'static Command, mut prompts: Vec<String>) {
+        prompts.truncate(RECALL_MOST);
+        let choices = prompts.iter().enumerate();
+        let choices = choices.map(|(at, text)| (shortened(text), at.to_string()));
+        self.ask(command, None, choices.collect());
+        self.recall = prompts;
     }
 
     /// Changes one setting of `session`.
@@ -317,9 +336,19 @@ fn prompts(nodes: &[Node], points: &mut Vec<(String, String)>) {
             && let Some(text) = said.content.as_deref()
             && let Some(to) = node.id.seq.checked_sub(1)
         {
-            let written = Message::written(text, said.own).to_owned();
-            points.push((written, to.to_string()));
+            let written = Message::written(text, said.own);
+            points.push((shortened(written), to.to_string()));
         }
         prompts(&node.children, points);
+    }
+}
+
+/// What a row shows of `text`: its first line, as much as fits.
+fn shortened(text: &str) -> String {
+    let line = text.lines().next().unwrap_or_default();
+
+    match line.char_indices().nth(LABEL_MOST) {
+        Some((at, _)) => format!("{}…", &line[..at]),
+        None => line.to_owned(),
     }
 }
