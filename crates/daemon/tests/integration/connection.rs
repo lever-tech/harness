@@ -1,6 +1,6 @@
 use lh_core::{model::Effort, policy::Approval, record::InputOrigin, time::Moment};
 use lh_daemon::{
-    actor::{Broadcast, Mail, Sink},
+    actor::{Mail, Sink},
     connection::{Connection, House, PAGE_RECORDS, SUBSCRIPTIONS},
     journal::Journal,
     registry::{Post, Registry},
@@ -109,7 +109,7 @@ impl Stage {
         session
     }
 
-    fn subscriber(&mut self, session: &str) -> Broadcast<Event> {
+    fn subscriber(&mut self, session: &str) -> Sink<Event> {
         self.take(Up::Subscribe {
             session: session.into(),
             after: None,
@@ -399,7 +399,7 @@ fn one_down_refusal_closes_every_subscription_and_future_action() {
     let mut connection = Connection::new(
         registry,
         House::new(String::new(), Journal::default()),
-        Sink::new(move |_| flag.load(Ordering::Acquire)).into(),
+        Sink::new(move |_| flag.load(Ordering::Acquire)),
     );
     connection.take(Up::Hello {
         attended: false,

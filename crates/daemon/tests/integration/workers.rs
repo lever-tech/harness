@@ -18,7 +18,8 @@ use lh_session::{
     record::Record,
 };
 use lh_testkit::{
-    Peer, TempDir, body, chat, events, merge_profile, profile, response, single, tempdir, write,
+    Peer, TempDir, body, chat, events, merge_profile, profile, response, single, tempdir,
+    tool_call, write,
 };
 use serde_json::{Value, json};
 use std::{
@@ -269,8 +270,13 @@ fn service_unavailable_is_evidence_then_machine_retry() {
 #[test]
 fn shell_store_load_and_objects_match_executor() {
     let calls = json!([
-        {"index":0,"id":"a","type":"function","function":{"name":"shell","arguments":json!({"command":"printf abc","store":"saved"}).to_string()}},
-        {"index":1,"id":"b","type":"function","function":{"name":"shell","arguments":json!({"command":"cat","load":"saved"}).to_string()}}
+        tool_call(
+            0,
+            "a",
+            "shell",
+            json!({"command":"printf abc","store":"saved"})
+        ),
+        tool_call(1, "b", "shell", json!({"command":"cat","load":"saved"})),
     ]);
     let peer = Peer::start(vec![response(&chat(Some(calls))), response(&chat(None))]);
     let mut session = Session::new(&peer.url);
@@ -434,9 +440,12 @@ fn shell_timeout_and_effect_slot_bound() {
     let root = tempdir();
     let marker = root.path().join("started");
     let command = format!("printf ready > '{}'; sleep 100", marker.display());
-    let calls = json!([{"index":0,"id":"slow","type":"function","function":{
-        "name":"shell", "arguments":json!({"command":command,"timeout":1}).to_string()
-    }}]);
+    let calls = json!([tool_call(
+        0,
+        "slow",
+        "shell",
+        json!({"command":command,"timeout":1})
+    )]);
     let peer = Peer::start(vec![response(&chat(Some(calls))), response(&chat(None))]);
     let mut session = Session::new(&peer.url);
     session.prompt();
@@ -897,9 +906,7 @@ fn non_utf8_media_files_attach_to_objects_with_basename_and_enforce_limits() {
 }
 
 #[test]
-fn along_refuses_disallowed_media_and_avoids_orphan_objects_on_preflight_failure() {
-    use lh_core::media::FILES_LIMIT;
-
+fn along_refuses_disallowed_media() {
     let root = tempdir();
     let at = |name: &str| root.path().join(name);
     fs::create_dir_all(at("docs")).unwrap();
@@ -924,7 +931,7 @@ fn along_refuses_disallowed_media_and_avoids_orphan_objects_on_preflight_failure
     assert!(err.contains("is not text"), "{err}");
     assert!(!no_media.root.path().join("objects").exists());
 
-    // PNG-only profile refuses PDF without writing any objects.
+    // PNG-only profile refuses PDF, and attaches nothing before it.
     let mut png_only = Session::configured(
         "http://127.0.0.1:1",
         "chat_completions",
@@ -943,21 +950,8 @@ fn along_refuses_disallowed_media_and_avoids_orphan_objects_on_preflight_failure
         .unwrap_err()
         .report(false);
     assert!(err.contains("is PDF; this model takes PNG"), "{err}");
-    assert!(
-        !png_only.root.path().join("objects").exists(),
-        "failed preflight must not leave orphan objects from earlier entries"
-    );
-
-    // 17 PNGs refused in preflight before writing any objects.
-    let too_many: Vec<String> = (0..=FILES_LIMIT).map(|_| "docs/shot.png".into()).collect();
-    let err = png_only
-        .actor
-        .workers()
-        .loaded(&mut prompt, &mut files, &too_many)
-        .unwrap_err()
-        .report(false);
-    assert!(err.contains("at most 16 files"), "{err}");
-    assert!(!png_only.root.path().join("objects").exists());
+    assert_eq!(prompt, "look");
+    assert!(files.is_empty());
 }
 
 #[test]

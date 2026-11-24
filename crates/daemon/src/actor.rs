@@ -150,44 +150,6 @@ impl<T: Send + 'static> From<SyncSender<T>> for Sink<T> {
     }
 }
 
-/// A broadcast sink that accepts a message together with optional pre-encoded
-/// wire bytes (`Arc<[u8]>`), so fan-out encodes once instead of once per peer.
-type BroadcastFn<T> = Box<dyn FnMut(&T, Option<&Arc<[u8]>>) -> bool + Send>;
-
-pub struct Broadcast<T>(BroadcastFn<T>);
-
-impl<T> Broadcast<T> {
-    pub fn new(send: impl FnMut(&T, Option<&Arc<[u8]>>) -> bool + Send + 'static) -> Self {
-        Self(Box::new(send))
-    }
-
-    pub fn send(&mut self, value: T) -> bool {
-        (self.0)(&value, None)
-    }
-
-    pub fn send_encoded(&mut self, value: &T, bytes: Option<&Arc<[u8]>>) -> bool {
-        (self.0)(value, bytes)
-    }
-}
-
-impl<T: Clone + Send + 'static> From<Sender<T>> for Broadcast<T> {
-    fn from(sender: Sender<T>) -> Self {
-        Self::new(move |value, _| sender.send(value.clone()).is_ok())
-    }
-}
-
-impl<T: Clone + Send + 'static> From<SyncSender<T>> for Broadcast<T> {
-    fn from(sender: SyncSender<T>) -> Self {
-        Self::new(move |value, _| sender.try_send(value.clone()).is_ok())
-    }
-}
-
-impl<T: Clone + Send + 'static> From<Sink<T>> for Broadcast<T> {
-    fn from(mut sink: Sink<T>) -> Self {
-        Self::new(move |value, _| sink.send(value.clone()))
-    }
-}
-
 /// What came of a submitted input: the session took it, or why it did not,
 /// or could not be opened to.
 pub type Taken = std::result::Result<(), WireError>;
@@ -214,7 +176,7 @@ pub enum Mail {
     /// subscribes again.
     Subscribe {
         after: Option<Seq>,
-        view: Broadcast<Event>,
+        view: Sink<Event>,
     },
     /// Up to `limit` records ending at `before`, bounded by `PAGE_BYTES`.
     Read {
@@ -453,7 +415,7 @@ pub struct Actor<W> {
     workers: W,
     session: Option<String>,
     inbox: Handle,
-    subscribers: Vec<Broadcast<Event>>,
+    subscribers: Vec<Sink<Event>>,
     stream: Stream,
     /// Records written but not synced yet, so not shown yet.
     written: Vec<Event>,
@@ -594,7 +556,7 @@ impl<W: Workers> Actor<W> {
         (actor, mailbox)
     }
 
-    /// Names this session so broadcast events pre-encode `Down::Event` once.
+    /// Names this session, whose name each event line to a view carries.
     pub fn session(&mut self, id: impl Into<String>) {
         self.session = Some(id.into());
     }
@@ -687,7 +649,7 @@ impl<W: Workers> Actor<W> {
                 };
                 if let Event::Head { catchup, .. } = &head
                     && !catchup.is_empty()
-                    && Self::encode_event(self.session.as_deref().unwrap_or(""), &head).is_none()
+                    && !Self::fits(self.session.as_deref().unwrap_or(""), &head)
                     && let Event::Head { catchup, .. } = &mut head
                 {
                     catchup.clear();
@@ -1131,7 +1093,8 @@ impl<W: Workers> Actor<W> {
         });
     }
 
-    fn encode_event(session: &str, event: &Event) -> Option<Arc<[u8]>> {
+    /// Whether `event` for `session` fits one transport line.
+    fn fits(session: &str, event: &Event) -> bool {
         #[derive(Serialize)]
         #[serde(tag = "type", rename_all = "snake_case")]
         enum Wire<'a> {
@@ -1142,104 +1105,10 @@ impl<W: Workers> Actor<W> {
             &Wire::Event { session, event },
             crate::transport::LINE_LIMIT,
         )
-        .ok()
-        .map(Arc::from)
+        .is_ok()
     }
 
     fn publish(&mut self, event: Event) {
-        if self.subscribers.is_empty() {
-            return;
-        }
-
-        let bytes = self
-            .session
-            .as_deref()
-            .and_then(|session| Self::encode_event(session, &event));
-
-        self.subscribers
-            .retain_mut(|view| view.send_encoded(&event, bytes.as_ref()));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use lh_session::protocol::Down;
-
-    #[test]
-    fn publish_pre_encodes_once_and_shares_arc_bytes_with_exact_wire_format() {
-        let dir = lh_testkit::tempdir();
-        let session_dir = Directory::create(&dir.path().join("s1")).unwrap();
-        let opening: Vec<Record> = serde_json::from_value(serde_json::json!([
-            {
-                "type": "session",
-                "version": VERSION,
-                "shells": [{"name": "shell", "launcher": ["sh", "-c"]}],
-                "directory": "/",
-                "created_ms": 1
-            },
-            {
-                "type": "frame",
-                "endpoint": "https://example.test/v1",
-                "wire": "chat_completions",
-                "model": "m",
-                "max_tokens": null,
-                "instructions": "be brief",
-                "tools": [{"name": "shell", "parameters": {"properties": {}}}],
-                "extra_body": null,
-                "cache_ttl": null
-            }
-        ]))
-        .unwrap();
-        struct Noop;
-        impl Workers for Noop {
-            fn request(&mut self, _: u64, _: Request, _: Handle) {}
-            fn abort(&mut self, _: u64) {}
-            fn consult(&mut self, _: String, _: Argv, _: Value, _: Handle) {}
-            fn freeze(
-                &mut self,
-                _: String,
-                _: Vec<Outside>,
-                _: Arc<lh_core::grant::Grant>,
-                _: Handle,
-            ) {
-            }
-            fn run(&mut self, _: Job, _: Handle) {}
-            fn kill(&mut self, _: &str) {}
-            fn rest(&mut self, _: u64, _: Handle) {}
-        }
-
-        let (mut actor, _mailbox) =
-            Actor::create(&session_dir, &opening, Config::default(), Noop).unwrap();
-        actor.session("sess-1");
-
-        let (tx1, rx1) = channel::<Option<Arc<[u8]>>>();
-        let (tx2, rx2) = channel::<Option<Arc<[u8]>>>();
-        actor.subscribers.push(Broadcast::new(move |_, bytes| {
-            tx1.send(bytes.cloned()).is_ok()
-        }));
-        actor.subscribers.push(Broadcast::new(move |_, bytes| {
-            tx2.send(bytes.cloned()).is_ok()
-        }));
-
-        let event = Event::Status {
-            status: None,
-            runtime: Runtime::default(),
-        };
-        actor.publish(event.clone());
-
-        let first = rx1.recv().unwrap().expect("pre-encoded bytes");
-        let second = rx2.recv().unwrap().expect("pre-encoded bytes");
-        assert!(Arc::ptr_eq(&first, &second));
-
-        let expected = crate::transport::encode(
-            &Down::Event {
-                session: "sess-1".into(),
-                event,
-            },
-            crate::transport::LINE_LIMIT,
-        )
-        .unwrap();
-        assert_eq!(&*first, &expected[..]);
+        self.subscribers.retain_mut(|view| view.send(event.clone()));
     }
 }

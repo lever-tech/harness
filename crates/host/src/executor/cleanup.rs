@@ -65,7 +65,7 @@ const TICK: Duration = Duration::from_millis(50);
 
 /// Pollable notification that an owned child exited, without reaping it.
 enum ExitWatch {
-    /// OS-native (or fallback) descriptor that becomes readable (`POLLIN`) on exit.
+    /// OS-native descriptor that becomes readable (`POLLIN`) on exit.
     Fd(OwnedFd),
     /// The child had already exited (`ESRCH`) before registration attached;
     /// report exit immediately without sleeping in `poll`.
@@ -88,7 +88,8 @@ impl ExitWatch {
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
-            exit_watch_thread(pid)
+            let _ = pid;
+            ExitWatch::Unavailable
         }
     }
 }
@@ -157,43 +158,10 @@ fn exit_watch_pidfd(pid: libc::pid_t) -> ExitWatch {
     }
     match std::io::Error::last_os_error().raw_os_error() {
         Some(libc::ESRCH) => ExitWatch::Exited,
-        Some(libc::ENOSYS | libc::EPERM) => exit_watch_thread(pid),
         _ => ExitWatch::Unavailable,
     }
 }
 
-/// Fallback for kernels or seccomp policies without `pidfd_open`: a thread
-/// waits for `pid` without reaping and closes its end of a socket pair.
-#[cfg(not(target_os = "macos"))]
-fn exit_watch_thread(pid: libc::pid_t) -> ExitWatch {
-    let Ok((exit, signal)) = pair() else {
-        return ExitWatch::Unavailable;
-    };
-    let waiter = move || {
-        // SAFETY: zero-initialized siginfo storage and an exact owned child ID;
-        // WNOWAIT leaves the reaping to the supervisor.
-        while unsafe {
-            let mut info: libc::siginfo_t = std::mem::zeroed();
-            libc::waitid(
-                libc::P_PID,
-                pid as libc::id_t,
-                &mut info,
-                libc::WEXITED | libc::WNOWAIT,
-            )
-        } != 0
-            && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
-        {}
-        drop(signal);
-    };
-    if std::thread::Builder::new()
-        .name("exit".into())
-        .spawn(waiter)
-        .is_err()
-    {
-        return ExitWatch::Unavailable;
-    }
-    ExitWatch::Fd(OwnedFd::from(exit))
-}
 /// Whether child `pid` exited, without reaping it.
 pub fn exited(pid: libc::pid_t) -> Result<bool> {
     loop {
