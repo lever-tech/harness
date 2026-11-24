@@ -315,10 +315,13 @@ impl Machine {
         let warm = purpose == Purpose::Warm;
         let network = matches!(&result, Err(error) if retry::network_fault(error));
         let retry_after = retry_after_ms.is_some_and(|ms| ms > 0);
+        let woke = match &result {
+            Err(error) if !cancelled && !warm => retries.woke(error),
+            _ => false,
+        };
         let wait = match &result {
             Err(error) if cancelled || warm || overflow(error) => None,
-            // What the machine's sleep cut first goes again at once, uncounted.
-            Err(error) if error.name() == "Suspended" && retries.first_sleep() => Some(0),
+            _ if woke => Some(0),
             Err(error) if retry::transient(error, status) => {
                 retries.next(&self.config.retry, now.at, retry_after_ms)
             }

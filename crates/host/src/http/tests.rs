@@ -624,8 +624,9 @@ fn the_head_waits_its_own_limit_and_a_sleep_cuts_what_was_open() {
 
     // What the last one pooled is not reused across a sleep.
     let pool = client.pool.lock().unwrap();
+    clock.suspend(Duration::from_secs(10));
     assert!(pool[0].1.open(&clock));
-    clock.suspend(Duration::from_secs(11));
+    clock.suspend(Duration::from_millis(1));
     assert!(!pool[0].1.open(&clock));
     drop(kept);
 }

@@ -8,6 +8,7 @@ import {
   POST_DEADLINE_MS,
   QUEUED_LINE_LIMIT,
   RETRY_LIMIT,
+  SLOW_RETRY_MS,
   SSE_IDLE_MS,
   SseDecoder,
   SseError,
@@ -324,7 +325,7 @@ test('headers open one route down and up, and a line follows them', async () => 
   transport.close();
 });
 
-test('an outage is retried eight times, then the person is asked', async () => {
+test('an outage is retried eight times, the person asked, then slowly for half an hour', async () => {
   const clock = fakeClock();
   const waits = [];
   let attempts = 0;
@@ -358,6 +359,14 @@ test('an outage is retried eight times, then the person is asked', async () => {
 
   assert.equal(attempts, 1 + RETRY_LIMIT);
   assert.deepEqual(waits.at(-1), 'exhausted');
+
+  for (let slow = 0; slow < 60; slow += 1) {
+    assert.equal(clock.nextDelay(), SLOW_RETRY_MS);
+
+    await clock.advance(SLOW_RETRY_MS);
+  }
+
+  assert.equal(attempts, 1 + RETRY_LIMIT + 60);
   assert.equal(clock.pending(), 0);
 
   transport.close();

@@ -20,7 +20,6 @@ use lh_core::url::Url;
 use proxy::Proxies;
 use rustls::{ClientConfig, RootCertStore, pki_types::CertificateDer, pki_types::pem::PemObject};
 use std::{
-    collections::HashMap,
     ffi::OsString,
     io::{self, BufReader, Read, Write},
     net::SocketAddr,
@@ -45,8 +44,8 @@ pub struct Client {
     clock: Clock,
     /// Connections between requests, oldest first.
     pool: Mutex<Vec<(Key, Idle)>>,
-    /// The address each key last connected to.
-    peers: Mutex<HashMap<Key, SocketAddr>>,
+    /// The address the last `POOL` keys connected to, oldest first.
+    peers: Mutex<Vec<(Key, SocketAddr)>>,
 }
 /// What a connection is good for: the scheme, the origin, and any proxy.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -196,7 +195,7 @@ impl Client {
         let key = Key::of(&url, self.proxies.get(&url));
         let peers = self.peers.lock().unwrap_or_else(PoisonError::into_inner);
 
-        peers.get(&key).copied()
+        peers.iter().find(|(k, _)| *k == key).map(|(_, peer)| *peer)
     }
 
     pub fn clock(&self) -> &Clock {
@@ -416,8 +415,13 @@ impl Client {
             stream
                 .set_deadline(deadline)
                 .map_err(|error| error.with(host(url)))?;
+            let key = Key::of(url, proxy);
             let mut peers = self.peers.lock().unwrap_or_else(PoisonError::into_inner);
-            peers.insert(Key::of(url, proxy), *address);
+            peers.retain(|(k, _)| *k != key);
+            if peers.len() == POOL {
+                peers.remove(0);
+            }
+            peers.push((key, *address));
             return Ok(stream);
         }
 

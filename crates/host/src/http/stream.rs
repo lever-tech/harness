@@ -31,19 +31,26 @@ pub(super) const CONNECT: Duration = Duration::from_secs(15);
 /// connect is refused instead of adding another.
 const CONNECTS: usize = 16;
 static CONNECTING: AtomicUsize = AtomicUsize::new(0);
-/// The seconds a connection is silent before the system asks the peer
-/// whether it is still there, the seconds between two asks, and how many
-/// go unanswered before the connection is ended. A path that died without
-/// a word, as when the machine slept or changed networks while a reply was
-/// on its way, fails a read in half a minute, and the request is sent
-/// again: the idle timeout alone waits its whole length, and cannot tell
-/// such a path from a model that thinks. A silent connection that is asked
-/// is also one no address translator on the way forgets.
+/// The seconds a connection with nothing unanswered is silent before the
+/// system asks the peer whether it is still there, the seconds between two
+/// asks, and how many go unanswered before the connection is ended. A path
+/// that died without a word while a reply was on its way fails a read in
+/// half a minute, and the request is sent again: the idle timeout alone
+/// waits its whole length, and cannot tell such a path from a model that
+/// thinks. A silent connection that is asked is also one no address
+/// translator on the way forgets.
 const PROBE: [libc::c_int; 3] = [15, 5, 3];
 #[cfg(target_os = "macos")]
 const PROBE_AFTER: libc::c_int = libc::TCP_KEEPALIVE;
 #[cfg(not(target_os = "macos"))]
 const PROBE_AFTER: libc::c_int = libc::TCP_KEEPIDLE;
+/// A send the peer leaves unacknowledged ends the connection in half a
+/// minute, which the asks above do not cover: a pooled connection whose
+/// route changed fails its request instead of waiting the idle timeout.
+#[cfg(target_os = "macos")]
+const UNACKED: (libc::c_int, libc::c_int) = (0x80, 30); // TCP_RXT_CONNDROPTIME, seconds
+#[cfg(not(target_os = "macos"))]
+const UNACKED: (libc::c_int, libc::c_int) = (libc::TCP_USER_TIMEOUT, 30_000);
 
 /// Has the system ask the peer of `socket`, as `PROBE` says.
 fn probe(socket: &TcpStream) -> io::Result<()> {
@@ -53,6 +60,7 @@ fn probe(socket: &TcpStream) -> io::Result<()> {
         (libc::IPPROTO_TCP, PROBE_AFTER, after),
         (libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, every),
         (libc::IPPROTO_TCP, libc::TCP_KEEPCNT, times),
+        (libc::IPPROTO_TCP, UNACKED.0, UNACKED.1),
     ];
 
     for (level, name, value) in options {
@@ -130,7 +138,8 @@ impl<'a> Limits<'a> {
         }
         if self.clock.slept_ms() > self.slept + SLEPT_MS {
             let why = Fact::Detail("why", "connection lost during sleep".into());
-            return Err(Error::new("Suspended").with(why));
+            let slept = Fact::Detail("slept ms", self.clock.slept_ms().to_string());
+            return Err(Error::new("Suspended").with(why).with(slept));
         }
         Ok(())
     }
@@ -162,6 +171,10 @@ impl Read for Socket<'_> {
             self.socket.set_read_timeout(Some(tick))?;
         }
         let result = self.socket.read(buf);
+        // Data after a sleep: the path lived through it.
+        if matches!(result, Ok(1..)) {
+            self.limits.slept = self.limits.clock.slept_ms();
+        }
         self.limits.check()?;
         result
     }
@@ -502,8 +515,13 @@ impl<'a> Stream<'a> {
     fn retry<T>(&mut self, mut step: impl FnMut(&mut Inner<'a>) -> io::Result<T>) -> io::Result<T> {
         let start = self.limits.clock.now();
         loop {
-            self.check()?;
             let result = step(&mut self.inner);
+            // What the socket read since a sleep forgave it.
+            match &self.inner {
+                Inner::Plain(socket) => self.limits.slept = socket.limits.slept,
+                Inner::Tls(tls) => self.limits.slept = tls.sock.limits.slept,
+                Inner::Parked => {}
+            }
             self.check()?;
             match result {
                 Ok(value) => return Ok(value),
@@ -621,6 +639,37 @@ mod tests {
         assert_eq!(set(libc::IPPROTO_TCP, PROBE_AFTER), PROBE[0]);
         assert_eq!(set(libc::IPPROTO_TCP, libc::TCP_KEEPINTVL), PROBE[1]);
         assert_eq!(set(libc::IPPROTO_TCP, libc::TCP_KEEPCNT), PROBE[2]);
+        assert_eq!(set(libc::IPPROTO_TCP, UNACKED.0), UNACKED.1);
+    }
+
+    #[test]
+    fn a_sleep_cuts_only_a_stream_silent_after_it() {
+        let clock = Clock::test(None);
+        let flag = Flag::new(false);
+        let (mut stream, mut peer) = pair(&clock, (&flag, None), None);
+        let mut byte = [0];
+
+        // Data after each wake: short sleeps do not add up.
+        for ms in [20_000, SLEPT_MS, SLEPT_MS] {
+            clock.suspend(Duration::from_millis(ms));
+            peer.write_all(b"r").unwrap();
+            stream.read_exact(&mut byte).unwrap();
+        }
+        clock.suspend(Duration::from_millis(SLEPT_MS + 1));
+        let error = Error::from(stream.read(&mut byte).unwrap_err());
+        assert_eq!(error.name(), "Suspended");
+        assert!(
+            error
+                .facts()
+                .contains(&Fact::Detail("slept ms", "50001".into()))
+        );
+
+        // A sleep cuts past the limit, not at it.
+        let limits = Limits::new((&flag, None), &clock, None);
+        clock.suspend(Duration::from_millis(SLEPT_MS));
+        assert!(limits.check().is_ok());
+        clock.suspend(Duration::from_millis(1));
+        assert_eq!(limits.check().unwrap_err().name(), "Suspended");
     }
 
     #[test]

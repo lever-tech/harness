@@ -30,6 +30,9 @@ use std::{
     sync::{Arc, PoisonError},
 };
 
+/// A reasoning model may hold the head back until its first token.
+const HEAD_MS: u32 = 600_000;
+
 /// Starts a request worker; spawn failure is also one terminal reply.
 pub(super) fn start(
     settings: Arc<Settings>,
@@ -177,8 +180,7 @@ fn perform(
             body: &encoded.bytes,
             headers: &headers,
             response_limit: 256 * 1024 * 1024,
-            // A reasoning model may hold the head back until its first token.
-            head_ms: Some(600_000),
+            head_ms: Some(HEAD_MS),
             ..http::Request::default()
         },
         flag,
@@ -408,6 +410,11 @@ mod tests {
     use super::*;
     use lh_session::record::VERSION;
     use serde_json::json;
+
+    #[test]
+    fn the_head_wait_fits_the_retry_budget() {
+        assert!(u64::from(HEAD_MS) <= retry::Budget::default().elapsed_ms);
+    }
 
     #[test]
     fn a_session_is_named_to_a_cache_by_how_its_log_begins() {

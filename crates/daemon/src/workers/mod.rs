@@ -58,6 +58,8 @@ pub struct Host {
     /// whether adopting it came from an explicit `/profile` switch.
     remade: Option<(Arc<Settings>, bool)>,
     request: Option<Job<u64>>,
+    /// Where the last request went: what a probe asks a route to.
+    endpoint: String,
     effect: Option<Job<String>>,
     agent: Option<Job<String>>,
     registry: Option<Registry>,
@@ -152,6 +154,7 @@ impl Host {
             model_override: None,
             remade: None,
             request: None,
+            endpoint: String::new(),
             effect: None,
             agent: None,
             registry: None,
@@ -257,6 +260,7 @@ impl Workers for Host {
             back.send(request::failed(id, Error::new("WorkerLimit")));
             return;
         }
+        self.endpoint.clone_from(&request.frame.endpoint);
         self.request = request::start(self.settings.clone(), id, request, back);
     }
 
@@ -520,10 +524,9 @@ impl Workers for Host {
     }
 
     fn reachable(&mut self) -> bool {
-        let endpoint = &self.settings.config.profile.endpoint;
         let client = self.settings.client().ok();
 
-        lh_host::network::reachable(client.and_then(|client| client.peer(endpoint)))
+        lh_host::network::reachable(client.and_then(|client| client.peer(&self.endpoint)))
     }
 }
 
