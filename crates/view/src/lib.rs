@@ -22,10 +22,7 @@ pub mod paint;
 pub mod roster;
 
 use lh_core::{conversation::Message, usage::dollars};
-use lh_session::{
-    protocol::{Mirror, WireError},
-    record::Accepted,
-};
+use lh_session::{client::Mirror, protocol::WireError, record::Accepted};
 use std::collections::BTreeSet;
 
 /// A refusal a person meets in the course of work, in words; any other by
@@ -110,7 +107,7 @@ mod tests {
     use super::{cache_held_ms, cache_warmth, error_words, withdrawn_own};
     use lh_core::record::InputOrigin;
     use lh_core::{model::CacheTtl, usage::Usage};
-    use lh_session::protocol::Mirror;
+    use lh_session::client::Mirror;
     use lh_session::{protocol::WireError, record::Accepted};
     use std::collections::BTreeSet;
 
@@ -178,7 +175,7 @@ mod tests {
 
     #[test]
     fn cache_warmth_formats_warm_cold_and_unmeasured() {
-        let mut mirror = Mirror::new(0);
+        let mut mirror = Mirror::new("s", 0);
         assert_eq!(cache_warmth(&mirror, 100_000), None);
 
         mirror.glance.measured = Usage::from_anthropic(1, 0, None, None, None);

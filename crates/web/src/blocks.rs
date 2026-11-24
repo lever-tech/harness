@@ -10,8 +10,8 @@
 //! that came from the log.
 use crate::state::BlockOut;
 use lh_session::{
+    client::Mirror,
     history::{Id, Part},
-    protocol::Mirror,
 };
 use lh_view::page::{
     self, Key, Zoom,

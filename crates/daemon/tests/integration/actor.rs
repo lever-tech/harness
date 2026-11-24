@@ -9,9 +9,10 @@ use lh_daemon::{
     log::Log,
 };
 use lh_session::{
+    client::{Mirror, WantStep},
     fold::State,
     machine::{Delta, Exchange, Input, Job, Request, settings::SettingsChange},
-    protocol::{Event, Mirror, Want},
+    protocol::{Event, Up},
     record::Record,
 };
 use serde_json::{Value, json};
@@ -575,10 +576,12 @@ fn a_session_must_begin_with_its_header() {
 /// with `more`, all the way to the log's beginning.
 fn catch_up(actor: &mut Actor<Notes>, events: &Receiver<Event>, mirror: &mut Mirror, more: bool) {
     for event in events.try_iter() {
-        mirror.apply(event);
+        mirror.apply(event, None, 0, 0);
     }
 
-    while let Some(Want::Read { before, limit }) = mirror.want(more) {
+    let mut tag = 0;
+
+    while let WantStep::Send(Up::Read { before, limit, .. }) = mirror.want(&mut tag, more) {
         let (reply, records) = channel();
         actor.deliver(
             Mail::Read {
@@ -590,7 +593,13 @@ fn catch_up(actor: &mut Actor<Notes>, events: &Receiver<Event>, mirror: &mut Mir
         );
 
         let (from, records) = records.recv().unwrap().unwrap();
-        mirror.page(from, records.into_iter().map(Arc::new).collect());
+        mirror.page(
+            tag,
+            from,
+            records.into_iter().map(Arc::new).collect(),
+            None,
+            0,
+        );
     }
 }
 
@@ -600,7 +609,7 @@ fn a_view_that_joins_late_holds_what_one_there_from_the_start_does() {
     let mut actor = create(&dir);
 
     let early_events = subscribe(&mut actor, 64);
-    let mut early = Mirror::new(4);
+    let mut early = Mirror::new("s", 4);
 
     actor.deliver(prompt(1, "hello"), now(1_000));
     actor.deliver(replied(1, answer("hi")), now(1_500));
@@ -617,7 +626,7 @@ fn a_view_that_joins_late_holds_what_one_there_from_the_start_does() {
 
     // It joins while the second reply streams, and reads back in pages.
     let late_events = subscribe(&mut actor, 64);
-    let mut late = Mirror::new(4);
+    let mut late = Mirror::new("s", 4);
 
     actor.deliver(delta("llo"), now(2_300));
 
@@ -993,13 +1002,14 @@ fn two_hundred_records_page_in_two_round_trips() {
         "total={total}"
     );
     let events = subscribe(&mut actor, 64);
-    let mut mirror = Mirror::new(PAGE_RECORDS);
+    let mut mirror = Mirror::new("s", PAGE_RECORDS);
     for event in events.try_iter() {
-        mirror.apply(event);
+        mirror.apply(event, None, 0, 0);
     }
 
     let mut trips = 0usize;
-    while let Some(Want::Read { before, limit }) = mirror.want(true) {
+    let mut tag = 0;
+    while let WantStep::Send(Up::Read { before, limit, .. }) = mirror.want(&mut tag, true) {
         trips += 1;
         let (reply, records) = channel();
         actor.deliver(
@@ -1011,7 +1021,13 @@ fn two_hundred_records_page_in_two_round_trips() {
             now(0),
         );
         let (from, records) = records.recv().unwrap().unwrap();
-        mirror.page(from, records.into_iter().map(Arc::new).collect());
+        mirror.page(
+            tag,
+            from,
+            records.into_iter().map(Arc::new).collect(),
+            None,
+            0,
+        );
     }
 
     assert_eq!(trips, 2, "200 records should page in 2 round-trips");
@@ -1101,7 +1117,7 @@ fn reconnect_subscribe_catchup_preserves_usage_glance_and_history_and_resets_whe
     let mut actor = create(&dir);
 
     let events_1 = subscribe(&mut actor, 64);
-    let mut mirror = Mirror::new(PAGE_RECORDS);
+    let mut mirror = Mirror::new("s", PAGE_RECORDS);
     catch_up(&mut actor, &events_1, &mut mirror, true);
 
     let mut reply_1 = answer("first");
@@ -1129,7 +1145,7 @@ fn reconnect_subscribe_catchup_preserves_usage_glance_and_history_and_resets_whe
 
     // Reconnect with `after = Some(after_turn_1)`: bounded catchup arrives in
     // Event::Head without needing any Read round-trip and without double-counting.
-    let Some(Want::Subscribe { after }) = mirror.want(false) else {
+    let WantStep::Send(Up::Subscribe { after, .. }) = mirror.want(&mut 0, false) else {
         panic!("expected subscribe")
     };
     assert_eq!(after, Some(after_turn_1));
@@ -1142,10 +1158,14 @@ fn reconnect_subscribe_catchup_preserves_usage_glance_and_history_and_resets_whe
         now(3_000),
     ));
     for event in events_2.try_iter() {
-        mirror.apply(event);
+        mirror.apply(event, None, 0, 0);
     }
 
-    assert_eq!(mirror.want(false), None, "catchup should need no Read");
+    assert_eq!(
+        mirror.want(&mut 0, false),
+        WantStep::Idle,
+        "catchup should need no Read"
+    );
     assert_eq!(mirror.glance.turns, 2);
     assert_eq!(mirror.glance.usage.prompt, 360);
     assert_eq!(mirror.glance.usage.completion, 90);
@@ -1174,10 +1194,13 @@ fn reconnect_subscribe_catchup_preserves_usage_glance_and_history_and_resets_whe
         now(10_000),
     ));
     for event in events_3.try_iter() {
-        mirror.apply(event);
+        mirror.apply(event, None, 0, 0);
     }
     assert!(mirror.history().nodes().is_empty());
-    assert!(matches!(mirror.want(false), Some(Want::Read { .. })));
+    assert!(matches!(
+        mirror.want(&mut 0, false),
+        WantStep::Send(Up::Read { .. })
+    ));
 }
 
 #[test]

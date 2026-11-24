@@ -13,13 +13,18 @@ use serde_json::json;
 use std::{cell::Cell, sync::Arc};
 
 /// Replace a call's policy, retaining its history node and result state.
-fn policy(mirror: &mut lh_session::protocol::Mirror, decision: &str, why: &str) {
+fn policy(mirror: &mut lh_session::client::Mirror, decision: &str, why: &str) {
     let value = json!({"type": "policy", "tool_call_id": "a", "decision": decision, "why": why});
     let record: Record = serde_json::from_value(value).unwrap();
-    mirror.apply(Event::Record {
-        seq: mirror.history().next(),
-        record: Arc::new(record),
-    });
+    mirror.apply(
+        Event::Record {
+            seq: mirror.history().next(),
+            record: Arc::new(record),
+        },
+        None,
+        0,
+        0,
+    );
 }
 
 /// Ask becoming allow/deny, or changing its reason, invalidates both head and open detail.

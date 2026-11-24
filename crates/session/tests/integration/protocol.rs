@@ -485,19 +485,29 @@ fn a_live_question_keeps_its_frozen_loads() {
         }))
         .unwrap(),
     ];
-    let mut mirror = lh_session::protocol::Mirror::new(4);
-    mirror.apply(Event::Head {
-        next: 0,
-        glance: Box::default(),
-        status: None,
-        runtime: Runtime::default(),
-        catchup: Vec::new(),
-    });
-    mirror.apply(Event::Live(Live::Asked {
-        call: "c".into(),
-        why: "ask".into(),
-        loads: loads.clone(),
-    }));
+    let mut mirror = lh_session::client::Mirror::new("s", 4);
+    mirror.apply(
+        Event::Head {
+            next: 0,
+            glance: Box::default(),
+            status: None,
+            runtime: Runtime::default(),
+            catchup: Vec::new(),
+        },
+        None,
+        0,
+        0,
+    );
+    mirror.apply(
+        Event::Live(Live::Asked {
+            call: "c".into(),
+            why: "ask".into(),
+            loads: loads.clone(),
+        }),
+        None,
+        0,
+        0,
+    );
 
     assert_eq!(mirror.question.unwrap().loads, loads);
 }
@@ -545,7 +555,8 @@ fn mirror_catchup_preserves_usage_glance_and_history_and_resets_on_gap() {
     use super::common::*;
     use lh_core::usage::Usage;
     use lh_session::{
-        protocol::{Mirror, Want},
+        client::{Mirror, WantStep},
+        protocol::Up,
         record::Record,
     };
     use std::sync::Arc;
@@ -566,26 +577,41 @@ fn mirror_catchup_preserves_usage_glance_and_history_and_resets_on_gap() {
     let log: Vec<Arc<Record>> = session.log.into_iter().map(Arc::new).collect();
 
     // Initial subscribe at after_turn_one, then page back to 0.
-    let mut mirror = Mirror::new(128);
-    assert_eq!(mirror.want(false), Some(Want::Subscribe { after: None }));
+    let mut mirror = Mirror::new("s", 128);
+    let mut tag = 0;
+    let subscribe = |after| {
+        WantStep::Send(Up::Subscribe {
+            session: "s".into(),
+            after,
+        })
+    };
+    assert_eq!(mirror.want(&mut tag, false), subscribe(None));
 
     let glance_first = Glance::of(log[..after_turn_one].iter().map(Arc::as_ref));
-    mirror.apply(Event::Head {
-        next: after_turn_one as u64,
-        glance: Box::new(glance_first),
-        status: None,
-        runtime: Runtime::default(),
-        catchup: vec![],
-    });
-    assert_eq!(
-        mirror.want(false),
-        Some(Want::Read {
-            before: after_turn_one as u64,
-            limit: after_turn_one,
-        })
+    mirror.apply(
+        Event::Head {
+            next: after_turn_one as u64,
+            glance: Box::new(glance_first),
+            status: None,
+            runtime: Runtime::default(),
+            catchup: vec![],
+        },
+        None,
+        0,
+        0,
     );
-    mirror.page(0, log[..after_turn_one].to_vec());
-    assert_eq!(mirror.want(false), None);
+    let read = |before: usize, limit: usize, tag| {
+        WantStep::Send(Up::Read {
+            tag,
+            session: "s".into(),
+            before: before as u64,
+            limit,
+        })
+    };
+    let want = mirror.want(&mut tag, false);
+    assert_eq!(want, read(after_turn_one, after_turn_one, 1));
+    mirror.page(1, 0, log[..after_turn_one].to_vec(), None, 0);
+    assert_eq!(mirror.want(&mut tag, false), WantStep::Idle);
     assert_eq!(mirror.glance.turns, 1);
     assert!(!mirror.history().nodes().is_empty());
     assert_eq!(mirror.glance.usage.prompt, 100);
@@ -593,24 +619,25 @@ fn mirror_catchup_preserves_usage_glance_and_history_and_resets_on_gap() {
 
     // Disconnect and reconnect with bounded catchup carrying turn 2.
     mirror.lose();
-    assert_eq!(
-        mirror.want(false),
-        Some(Want::Subscribe {
-            after: Some(after_turn_one as u64),
-        })
-    );
+    let want = mirror.want(&mut tag, false);
+    assert_eq!(want, subscribe(Some(after_turn_one as u64)));
 
     let glance_full = Glance::of(log.iter().map(Arc::as_ref));
-    mirror.apply(Event::Head {
-        next: log.len() as u64,
-        glance: Box::new(glance_full.clone()),
-        status: None,
-        runtime: Runtime::default(),
-        catchup: log[after_turn_one..].to_vec(),
-    });
+    mirror.apply(
+        Event::Head {
+            next: log.len() as u64,
+            glance: Box::new(glance_full.clone()),
+            status: None,
+            runtime: Runtime::default(),
+            catchup: log[after_turn_one..].to_vec(),
+        },
+        None,
+        0,
+        0,
+    );
 
     // No extra Read needed, exact usage (no double-count), both turns present.
-    assert_eq!(mirror.want(false), None);
+    assert_eq!(mirror.want(&mut tag, false), WantStep::Idle);
     assert_eq!(mirror.glance.usage.prompt, 300);
     assert_eq!(mirror.glance.usage.completion, 130);
     assert_eq!(mirror.glance, glance_full);
@@ -621,19 +648,19 @@ fn mirror_catchup_preserves_usage_glance_and_history_and_resets_on_gap() {
     // Disconnect again with a gap exceeding catchup budget (empty catchup, head advanced):
     // Mirror resets records and requests a fresh backward page.
     mirror.lose();
-    mirror.apply(Event::Head {
-        next: log.len() as u64 + 50,
-        glance: Box::new(glance_full),
-        status: None,
-        runtime: Runtime::default(),
-        catchup: vec![],
-    });
-    assert!(mirror.history().nodes().is_empty());
-    assert_eq!(
-        mirror.want(false),
-        Some(Want::Read {
-            before: log.len() as u64 + 50,
-            limit: (log.len() + 50).min(128),
-        })
+    mirror.apply(
+        Event::Head {
+            next: log.len() as u64 + 50,
+            glance: Box::new(glance_full),
+            status: None,
+            runtime: Runtime::default(),
+            catchup: vec![],
+        },
+        None,
+        0,
+        0,
     );
+    assert!(mirror.history().nodes().is_empty());
+    let want = mirror.want(&mut tag, false);
+    assert_eq!(want, read(log.len() + 50, (log.len() + 50).min(128), 2));
 }

@@ -145,7 +145,7 @@ impl Coordinator {
         let Some(hot) = self.mirrors.get_mut(session) else {
             return;
         };
-        let session_profile = &hot.tracked.mirror().glance.profile;
+        let session_profile = &hot.tracked.glance.profile;
         let load = if self.loadable_profile.as_deref() == Some(session_profile.as_str()) {
             Loadable::mentioned(&text, &self.loadable)
         } else {
@@ -174,12 +174,12 @@ impl Coordinator {
             self.notice = Some("not sent: that prompt is of a session not on screen".into());
             return;
         }
-        self.tag = self.tag.saturating_add(1);
-        let (tag, generation) = (self.tag, self.generation);
+        let (mut tag, generation) = (self.tag, self.generation);
         let Some(hot) = self.mirrors.get_mut(&pending_session) else {
             return;
         };
-        if let Some(up) = hot.tracked.retry_prompt(tag, generation) {
+        if let Some(up) = hot.tracked.retry_prompt(&mut tag, generation) {
+            self.tag = tag;
             self.send(up);
         }
     }
@@ -274,16 +274,13 @@ impl Coordinator {
         let Some(hot) = self.mirrors.get_mut(session) else {
             return;
         };
-        if hot.tracked.reading().is_some() {
+        if hot.tracked.reading() {
             return;
         }
         if hot.projection_cut || !hot.tracked.earlier_fits() {
             self.notice = Some("earlier history is outside this window's limit".into());
             return;
         }
-        // One page of reading is one operation: the pages of the last are
-        // not this one's bound.
-        hot.tracked.reset_pages();
         hot.further = true;
     }
 
@@ -499,7 +496,7 @@ impl Coordinator {
                 self.notice = Some("there is no queued prompt to withdraw".into());
                 return;
             };
-            let Some(last) = hot.tracked.mirror().glance.queue.last() else {
+            let Some(last) = hot.tracked.glance.queue.last() else {
                 self.notice = Some("there is no queued prompt to withdraw".into());
                 return;
             };
@@ -597,7 +594,7 @@ impl Coordinator {
             .mirrors
             .values_mut()
             .find_map(|hot| {
-                let pending = hot.tracked.settle_failed(tag)?;
+                let pending = hot.tracked.settle(tag)?;
                 Some((hot.tracked.session().to_owned(), pending.text))
             })
             .or_else(|| {

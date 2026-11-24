@@ -66,10 +66,15 @@ fn compact_phases_stay_on_the_border() {
                 attempt: 2,
             });
         }
-        mirror.apply(Event::Status {
-            status: Some(owner),
-            runtime: Default::default(),
-        });
+        mirror.apply(
+            Event::Status {
+                status: Some(owner),
+                runtime: Default::default(),
+            },
+            None,
+            0,
+            0,
+        );
         let live = Live::new(&mirror, 1000);
 
         assert_eq!(live.phase(2000).as_deref(), expected, "{phase:?}");

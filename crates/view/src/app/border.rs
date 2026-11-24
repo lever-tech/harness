@@ -30,7 +30,7 @@ impl App {
     /// What the border says at its right: the answers where there are any,
     /// else the parts the file lists that fit after the identity.
     fn right(&self, identity: &Line, width: usize) -> Line {
-        let live = Live::new(self.view.mirror(), self.view.tracked.status_ms());
+        let live = Live::new(&self.view.mirror, self.view.mirror.status_ms());
         let phase = live.phase(self.now_ms);
 
         // The answers take the whole width: they are what the person is to
@@ -76,7 +76,7 @@ impl App {
 
         // A question can still be waiting without having the keys: the
         // key that reads it whole is said with it, where it fits.
-        if self.view.question().is_some() {
+        if self.view.mirror.unanswered().is_some() {
             let mut waiting = vec!["approval deferred".into()];
 
             if let Some(key) = chord(Action::Review, self.focus()) {
@@ -96,7 +96,7 @@ impl App {
     /// lists that has something to say. As a file that says nothing has it:
     /// what the session runs on, which is its profile, naming the model.
     fn runs(&self) -> Vec<String> {
-        let glance = &self.view.mirror().glance;
+        let glance = &self.view.mirror.glance;
 
         let says = |part: &Part| match part {
             Part::Zoom => (self.zoom != Zoom::Steps).then(|| self.zoom.name().to_owned()),
@@ -114,13 +114,13 @@ impl App {
     /// For how long the provider still has the context, to the minute, or
     /// that it has let go and what the next request costs for it.
     fn cache(&self) -> Option<String> {
-        crate::cache_warmth(self.view.mirror(), self.wall_ms())
+        crate::cache_warmth(&self.view.mirror, self.wall_ms())
     }
 
     /// For how long the provider still has the context: nothing once it
     /// has let go.
     fn held_ms(&self) -> Option<u64> {
-        crate::cache_held_ms(self.view.mirror(), self.wall_ms())
+        crate::cache_held_ms(&self.view.mirror, self.wall_ms())
     }
 
     /// When the border next changes with nothing happening: when a minute

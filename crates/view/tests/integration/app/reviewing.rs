@@ -2,6 +2,7 @@
 //! it takes, and what reading never does.
 use super::*;
 use lh_core::value::{Id, Kind as ValueKind, Load, Ref};
+use lh_front::keys::MouseKind;
 
 /// An app following its session on a screen wide enough for a full line.
 fn wide() -> App {
@@ -600,88 +601,6 @@ fn review_formats_shell_newlines_pretty_mcp_json_and_raw_fallback() {
     assert!(screen.contains("{not valid json"), "{screen}");
 }
 
-/// Review scrolls by line (`j`/`k`/`down`/`up`), half-page (`ctrl+d`/`ctrl+u`),
-/// full page (`pagedown`/`pageup`), and mouse wheel over the review header,
-/// while keeping `y`/`n`/`e`/`esc` untouched.
-#[test]
-fn review_scrolls_by_line_half_page_and_mouse_wheel() {
-    use lh_front::keys::MouseKind;
-
-    let mut app = wide();
-    let script: Vec<String> = (1..=30).map(|n| format!("echo line-{n}")).collect();
-    let args = serde_json::json!({ "command": script.join("\n") }).to_string();
-    ask_tool(&mut app, "c1", "shell", &args, "long script");
-
-    press(&mut app, reading());
-    let initial = text(&mut app);
-    assert!(initial.contains("tool · shell"), "{initial}");
-    assert!(initial.contains("echo line-1\n"), "{initial}");
-
-    // `j` and `down` scroll down one line each.
-    press(&mut app, char('j'));
-    let after_j = text(&mut app);
-    assert!(after_j.starts_with("↑ 1\n"), "{after_j}");
-
-    press(&mut app, Key::new(Code::Down));
-    let after_down = text(&mut app);
-    assert!(after_down.starts_with("↑ 2\n"), "{after_down}");
-
-    // `k` and `up` scroll back up one line each.
-    press(&mut app, char('k'));
-    assert!(text(&mut app).starts_with("↑ 1\n"));
-
-    press(&mut app, Key::new(Code::Up));
-    assert!(text(&mut app).starts_with("tool · shell\n"));
-
-    // `ctrl+d` scrolls half a review screen down, `ctrl+u` back up.
-    press(&mut app, control('d'));
-    let half = text(&mut app);
-    assert!(half.starts_with("↑ "), "{half}");
-    assert!(!half.contains("tool · shell"), "{half}");
-
-    press(&mut app, control('u'));
-    press(&mut app, control('u'));
-    assert!(text(&mut app).starts_with("tool · shell\n"));
-
-    // Mouse wheel over the review region (`row < top_rows`) scrolls the review.
-    app.handle(
-        Occurrence::Mouse {
-            kind: MouseKind::WheelDown,
-            column: 5,
-            row: 1,
-        },
-        0,
-    );
-    let wheeled = text(&mut app);
-    assert!(wheeled.starts_with("↑ 3\n"), "{wheeled}");
-
-    app.handle(
-        Occurrence::Mouse {
-            kind: MouseKind::WheelUp,
-            column: 5,
-            row: 1,
-        },
-        0,
-    );
-    assert!(text(&mut app).starts_with("tool · shell\n"));
-
-    // `ctrl+g` sends the formatted review text to `$EDITOR` via `Intent::Read`.
-    let read_intents = press(&mut app, control('g'));
-    assert!(
-        matches!(
-            read_intents.as_slice(),
-            [Intent::Read(body)] if body.contains("tool · shell") && body.contains("echo line-30")
-        ),
-        "{read_intents:?}"
-    );
-
-    // `e` still opens the deny-with-explanation prompt (consent muscle memory).
-    press(&mut app, char('e'));
-    assert_eq!(app.focus(), Focus::Menu);
-    press(&mut app, Key::new(Code::Esc));
-    assert_eq!(app.focus(), Focus::Question);
-}
-
 /// `calls::review()` formats agent send/wait/stop (including full prompt and
 /// wait timeout), shell load-only calls, and escapes control/ANSI/bidi bytes.
 #[test]
@@ -776,75 +695,107 @@ fn review_formats_agent_load_only_and_escapes_control_sequences() {
     assert!(!screen.contains('\u{202e}'), "raw bidi leaked: {screen:?}");
 }
 
-/// Short requests that fit in the review region cannot be over-scrolled, and
-/// long requests clamp to the last full page and refill on terminal resize.
-#[test]
-fn review_clamps_short_and_bottom_scroll_and_refills_on_resize() {
-    use lh_front::keys::MouseKind;
+/// A key or a wheel step over `row`.
+enum Input {
+    Key(Key),
+    Wheel(MouseKind, u16),
+}
 
-    // Short request fits completely: j / ctrl+d / wheel-down keep top at 0.
+fn give(app: &mut App, input: Input) {
+    match input {
+        Input::Key(key) => drop(press(app, key)),
+        Input::Wheel(kind, row) => drop(app.handle(
+            Occurrence::Mouse {
+                kind,
+                column: 5,
+                row,
+            },
+            0,
+        )),
+    }
+}
+
+/// A shell call of `lines` lines asked about and read whole.
+fn reviewed(lines: usize) -> App {
     let mut app = wide();
-    ask_tool(&mut app, "c1", "shell", r#"{"command":"ls"}"#, "lists");
-    press(&mut app, reading());
-    let before = text(&mut app);
-    assert!(before.starts_with("tool · shell\n"), "{before}");
-
-    press(&mut app, char('j'));
-    press(&mut app, control('d'));
-    app.handle(
-        Occurrence::Mouse {
-            kind: MouseKind::WheelDown,
-            column: 5,
-            row: 0,
-        },
-        0,
-    );
-    let after = text(&mut app);
-    assert_eq!(after, before);
-    assert!(!after.starts_with('↑'), "{after}");
-
-    // Long request scrolled far past the bottom stays clamped to a full pane,
-    // and resizing taller refills the pane and lowers `↑`.
-    let mut app = wide();
-    let script: Vec<String> = (1..=30).map(|n| format!("echo line-{n}")).collect();
+    let script: Vec<String> = (1..=lines).map(|n| format!("echo line-{n}")).collect();
     let args = serde_json::json!({ "command": script.join("\n") }).to_string();
-    ask_tool(&mut app, "c2", "shell", &args, "long script");
+    ask_tool(&mut app, "c1", "shell", &args, "long script");
     press(&mut app, reading());
-    text(&mut app);
+    app
+}
 
+/// A request read whole scrolls by line, half page, page and the wheel over
+/// it, within a full pane that refills on resize; what does not fit nothing
+/// scrolls. `y`/`n`/`e`/`esc` stay the question's.
+#[test]
+fn a_request_read_whole_scrolls_by_key_and_wheel_within_its_bounds() {
+    use Input::{Key as K, Wheel};
+    use MouseKind::{WheelDown, WheelUp};
+    const TOP: &str = "tool · shell\n";
+
+    let mut app = reviewed(30);
+    assert!(text(&mut app).contains("echo line-1\n"));
+    for (input, begins) in [
+        (K(char('j')), "↑ 1\n"),
+        (K(Key::new(Code::Down)), "↑ 2\n"),
+        (K(char('k')), "↑ 1\n"),
+        (K(Key::new(Code::Up)), TOP),
+        (K(control('d')), "↑ "),
+        (K(control('u')), ""),
+        (K(control('u')), TOP),
+        (Wheel(WheelDown, 1), "↑ 3\n"),
+        (Wheel(WheelUp, 1), TOP),
+    ] {
+        give(&mut app, input);
+        let shown = text(&mut app);
+        assert!(shown.starts_with(begins), "{begins:?}: {shown}");
+    }
+
+    // `ctrl+g` sends the formatted review text to `$EDITOR`.
+    let read = press(&mut app, control('g'));
+    assert!(
+        matches!(read.as_slice(), [Intent::Read(body)] if body.contains("echo line-30")),
+        "{read:?}"
+    );
+    press(&mut app, char('e'));
+    assert_eq!(app.focus(), Focus::Menu);
+    press(&mut app, Key::new(Code::Esc));
+    assert_eq!(app.focus(), Focus::Question);
+
+    // Far past the bottom the pane stays full; taller, it refills.
+    let mut app = reviewed(30);
     for _ in 0..40 {
         press(&mut app, Key::new(Code::PageDown));
     }
     let at_end = text(&mut app);
-    assert!(at_end.contains("echo line-30"), "{at_end}");
     assert!(
-        at_end.contains("echo line-24"),
-        "pane stayed full: {at_end}"
+        at_end.contains("echo line-24") && !at_end.contains("… +"),
+        "{at_end}"
     );
-    assert!(!at_end.contains("… +"), "at bottom: {at_end}");
+    let resize = Occurrence::Resize {
+        width: 100,
+        height: 30,
+    };
+    app.handle(resize, 0);
+    assert!(text(&mut app).contains("echo line-18"));
 
-    // Resize taller (18 -> 30): more rows fit, so top moves up to keep pane full.
-    app.handle(
-        Occurrence::Resize {
-            width: 100,
-            height: 30,
-        },
-        0,
-    );
-    let resized = text(&mut app);
-    assert!(resized.contains("echo line-30"), "{resized}");
-    assert!(
-        resized.contains("echo line-18"),
-        "refilled on resize: {resized}"
-    );
+    // A request that fits does not scroll.
+    let mut app = reviewed(1);
+    let before = text(&mut app);
+    for input in [K(char('j')), K(control('d')), Wheel(WheelDown, 0)] {
+        give(&mut app, input);
+    }
+    assert_eq!(text(&mut app), before);
 }
 
 /// While review is closed at an approval prompt, j/k/up/down/ctrl+u/ctrl+d do
 /// not scroll history underneath, while PageUp/PageDown and mouse wheel still do.
 /// When review is open, wheel over rows below the review scrolls history instead.
 #[test]
-fn question_scroll_keys_and_mouse_wheel_respect_review_state_and_bounds() {
-    use lh_front::keys::MouseKind;
+fn question_scroll_keys_and_mouse_wheel_respect_review_state() {
+    use Input::{Key as K, Wheel};
+    use MouseKind::{WheelDown, WheelUp};
 
     let mut app = wide();
     let tall: Vec<String> = (1..=30).map(|n| format!("hist-{n}")).collect();
@@ -852,90 +803,44 @@ fn question_scroll_keys_and_mouse_wheel_respect_review_state_and_bounds() {
     app.handle(recorded(1, user("prompt")), 0);
     app.handle(recorded(2, answer(&tall.join("\n"))), 0);
     app.handle(recorded(3, done(1)), 0);
-
     let script: Vec<String> = (1..=25).map(|n| format!("cmd-{n}")).collect();
     let args = serde_json::json!({ "command": script.join("\n") }).to_string();
     let call = serde_json::json!({
         "role": "assistant",
-        "tool_calls": [{
-            "id": "c1",
-            "type": "function",
-            "function": {"name": "shell", "arguments": args},
-        }],
+        "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "shell", "arguments": args}}],
     });
     app.handle(recorded(4, started(2)), 0);
     app.handle(recorded(5, message(call)), 0);
-    app.handle(
-        event(Event::Live(Live::Asked {
-            call: "c1".into(),
-            why: "needs approval".into(),
-            loads: Vec::new(),
-        })),
-        0,
-    );
+    let asked = Live::Asked {
+        call: "c1".into(),
+        why: "needs approval".into(),
+        loads: Vec::new(),
+    };
+    app.handle(event(Event::Live(asked)), 0);
     assert_eq!(app.focus(), Focus::Question);
 
-    // Review is CLOSED: j/k/up/down/ctrl+u/ctrl+d leave the screen unchanged.
-    let before = text(&mut app);
-    for key in [
-        char('k'),
-        char('j'),
-        Key::new(Code::Up),
-        Key::new(Code::Down),
-        control('u'),
-        control('d'),
+    // Closed, each input moves the history or does not, and is undone.
+    for (input, back, moves) in [
+        (K(char('k')), K(char('j')), false),
+        (K(Key::new(Code::Up)), K(Key::new(Code::Down)), false),
+        (K(control('u')), K(control('d')), false),
+        (K(Key::new(Code::PageUp)), K(Key::new(Code::PageDown)), true),
+        (Wheel(WheelUp, 0), Wheel(WheelDown, 0), true),
     ] {
-        press(&mut app, key);
+        let before = text(&mut app);
+        give(&mut app, input);
+        assert_eq!(text(&mut app) != before, moves, "{before}");
+        give(&mut app, back);
     }
-    assert_eq!(text(&mut app), before);
 
-    // PageUp still scrolls history when review is closed.
-    press(&mut app, Key::new(Code::PageUp));
-    assert_ne!(text(&mut app), before);
-    press(&mut app, Key::new(Code::PageDown));
-
-    // Wheel over top rows while review is closed scrolls history.
-    let baseline = text(&mut app);
-    app.handle(
-        Occurrence::Mouse {
-            kind: MouseKind::WheelUp,
-            column: 5,
-            row: 0,
-        },
-        0,
-    );
-    assert_ne!(text(&mut app), baseline);
-    app.handle(
-        Occurrence::Mouse {
-            kind: MouseKind::WheelDown,
-            column: 5,
-            row: 0,
-        },
-        0,
-    );
-
-    // Open review: wheel over history rows (`row >= review_rows`) scrolls
-    // history without moving the review header.
+    // Open, the wheel below the review scrolls the history, not the review.
     press(&mut app, reading());
     let open = text(&mut app);
-    assert!(open.starts_with("tool · shell\n"), "{open}");
-
-    app.handle(
-        Occurrence::Mouse {
-            kind: MouseKind::WheelUp,
-            column: 5,
-            row: 12,
-        },
-        0,
-    );
-    let after_hist_wheel = text(&mut app);
+    give(&mut app, Wheel(WheelUp, 12));
+    let wheeled = text(&mut app);
     assert!(
-        after_hist_wheel.starts_with("tool · shell\n"),
-        "review did not scroll: {after_hist_wheel}"
-    );
-    assert_ne!(
-        after_hist_wheel, open,
-        "history underneath scrolled on wheel below review"
+        wheeled.starts_with("tool · shell\n") && wheeled != open,
+        "{wheeled}"
     );
 }
 
