@@ -69,6 +69,59 @@ fn reasoning_effort_is_encoded_and_default_is_omitted() {
     assert!(body.get("reasoning_effort").is_none());
     // No limit is sent unless the profile sets one.
     assert!(body.get("max_tokens").is_none());
+
+    // Google takes the level in `thinking_config`, and thought summaries with it.
+    let gemini = |effort| {
+        let to = Target {
+            effort,
+            reasoning: Reasoning::Gemini,
+            ..model()
+        };
+        request(&to, tool(), &message).unwrap().body
+    };
+    let config = |effort| gemini(effort)["extra_body"]["google"]["thinking_config"].clone();
+    let thoughts = json!({"include_thoughts": true});
+    assert_eq!(config(None), thoughts);
+    assert_eq!(config(Some(Effort::Default)), thoughts);
+    let high = json!({"include_thoughts": true, "thinking_level": "high"});
+    assert_eq!(config(Some(Effort::High)), high);
+    assert!(gemini(Some(Effort::High)).get("reasoning_effort").is_none());
+    let off = gemini(Some(Effort::Disabled));
+    assert_eq!(off["reasoning_effort"], "none");
+    assert!(off.get("extra_body").is_none());
+}
+#[test]
+fn a_leading_thought_block_is_reasoning_on_gemini_however_it_is_split() {
+    let call = json!({"tool_calls":[{"id":"c","type":"function","function":{"name":"shell","arguments":"{\"command\":\"ls\"}"}}]});
+    let text = |chunks: &[&str]| -> Vec<Value> {
+        chunks.iter().map(|text| json!({"content": text})).collect()
+    };
+    let (gemini, other) = (Reasoning::Gemini, Reasoning::Text);
+    for (backend, mut deltas, called, content, reasoning) in [
+        (gemini, text(&["<thought>a", "b</thought>0"]), false, "0", "ab"),
+        (gemini, text(&["<tho", "ught>a</th", "ought>", "ans"]), false, "ans", "a"),
+        (gemini, text(&["", "<thought>", "a<", "/thought>b"]), false, "b", "a"),
+        (gemini, text(&["<thought>a</thought>"]), true, "", "a"),
+        (gemini, text(&["<thought>a</"]), true, "", "a</"),
+        (gemini, text(&["<tho"]), false, "<tho", ""),
+        (gemini, text(&["<", "b"]), false, "<b", ""),
+        (gemini, text(&["plain <thought>x</thought>"]), false, "plain <thought>x</thought>", ""),
+        (gemini, vec![json!({"reasoning": "r", "content": "<thought>t</thought>a"})], false, "a", "rt"),
+        (other, text(&["<thought>x"]), false, "<thought>x", ""),
+    ] {
+        deltas.extend(called.then(|| call.clone()));
+        let mut events: Vec<_> = (deltas.iter())
+            .map(|delta| json!({"choices":[{"index":0,"delta":delta}]}))
+            .collect();
+        events.push(json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}));
+        let mut decoder = Decoder::new(backend);
+        feed(&mut decoder, stream(&events).as_bytes(), 64).unwrap();
+        assert!(decoder.pending.len() < CLOSE.len());
+        let message = decoder.result().unwrap().message;
+        assert_eq!(message.content.as_deref(), Some(content), "{deltas:?}");
+        assert_eq!(message.reasoning.as_deref().unwrap_or(""), reasoning, "{deltas:?}");
+        assert_eq!(message.tool_calls.len(), usize::from(called));
+    }
 }
 #[test]
 fn files_follow_their_batch_of_calls_in_a_user_message() {
@@ -557,6 +610,9 @@ fn a_thinking_mode_backend_gets_its_reasoning_field_on_every_reply() {
     assert_eq!(messages[1]["reasoning"], "half");
     assert!(messages[1].get("reasoning_content").is_none());
     assert!(messages[2].get("reasoning").is_none());
+    // Google's thought summaries are not sent back.
+    let gemini = body(Reasoning::Gemini);
+    assert!(gemini["messages"][1].get("reasoning").is_none());
     // Nothing else in the request moves: only the reasoning field differs.
     let (mut before, mut after) = (content.clone(), text.clone());
     for body in [&mut before, &mut after] {

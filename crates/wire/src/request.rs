@@ -102,11 +102,13 @@ pub fn cache_key(digest: Digest, session: &[u8]) -> String {
 /// host. OpenCode's gateway runs thinking-mode models behind Chat
 /// Completions and checks each assistant message for `reasoning_content`, so
 /// there the field is sent even empty, which keeps a reply that streamed no
-/// thinking from failing the next request. Every other endpoint takes
-/// `reasoning`, as OpenAI-compatible servers stream it.
-pub(crate) fn reasoning(host: Option<&str>) -> Reasoning {
+/// thinking from failing the next request. Google's takes thinking in
+/// `thinking_config`, streams it as `<thought>` text and takes none back.
+/// Every other endpoint takes `reasoning`, as OpenAI-compatible servers stream it.
+pub fn reasoning(host: Option<&str>) -> Reasoning {
     match host {
         Some("opencode.ai") => Reasoning::Content,
+        Some("generativelanguage.googleapis.com") => Reasoning::Gemini,
         _ => Reasoning::Text,
     }
 }

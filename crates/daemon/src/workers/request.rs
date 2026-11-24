@@ -21,7 +21,7 @@ use lh_session::{
 use lh_wire::{
     self as wire,
     event::Event,
-    request::{backend_host, body, cache_key},
+    request::{backend_host, body, cache_key, reasoning},
     stream::{self, Head, Reply},
 };
 use std::{
@@ -29,9 +29,6 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{Arc, PoisonError},
 };
-
-/// A reasoning model may hold the head back until its first token.
-const HEAD_MS: u32 = 600_000;
 
 /// Starts a request worker; spawn failure is also one terminal reply.
 pub(super) fn start(
@@ -180,7 +177,6 @@ fn perform(
             body: &encoded.bytes,
             headers: &headers,
             response_limit: 256 * 1024 * 1024,
-            head_ms: Some(HEAD_MS),
             ..http::Request::default()
         },
         flag,
@@ -201,13 +197,14 @@ fn perform(
     };
     let decoded = match request.frame.wire {
         lh_core::model::Wire::ChatCompletions => {
-            stream::decode::<wire::chat::Decoder>(&mut reply, started)
+            let decoder = wire::chat::Decoder::new(reasoning(backend.as_deref()));
+            stream::decode(decoder, &mut reply, started)
         }
         lh_core::model::Wire::OpenaiResponses => {
-            stream::decode::<wire::responses::Decoder>(&mut reply, started)
+            stream::decode(wire::responses::Decoder::default(), &mut reply, started)
         }
         lh_core::model::Wire::AnthropicMessages => {
-            stream::decode::<wire::anthropic::Decoder>(&mut reply, started)
+            stream::decode(wire::anthropic::Decoder::default(), &mut reply, started)
         }
     };
     evidence.result = decoded.result.map_err(|error| {
@@ -410,11 +407,6 @@ mod tests {
     use super::*;
     use lh_session::record::VERSION;
     use serde_json::json;
-
-    #[test]
-    fn the_head_wait_fits_the_retry_budget() {
-        assert!(u64::from(HEAD_MS) <= retry::Budget::default().elapsed_ms);
-    }
 
     #[test]
     fn a_session_is_named_to_a_cache_by_how_its_log_begins() {

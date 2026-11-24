@@ -61,13 +61,12 @@ pub trait Reply: std::io::Read {
 }
 
 /// Reconciles one framed provider response and returns its evidence.
-pub fn decode<D: Decode + Default>(reply: &mut dyn Reply, started: Moment) -> Exchange {
+pub fn decode<D: Decode>(mut decoder: D, reply: &mut dyn Reply, started: Moment) -> Exchange {
     let head = reply.head();
     let retry_after = head
         .retry_after
         .filter(|_| matches!(head.status, 429 | 500..=599))
         .map(Duration::from_secs);
-    let mut decoder = D::default();
     let mut shown = (0, 0);
     let mut timed = Timed::default();
     let mut accounted = false;

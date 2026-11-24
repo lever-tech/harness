@@ -376,7 +376,7 @@ fn hung_tls_handshake_hits_the_connect_bound_not_the_idle_timeout() {
             socket.set_read_timeout(Some(lh_testkit::HANG)).unwrap();
             let mut hello = [0; 4096];
             assert!(socket.read(&mut hello).unwrap() > 0);
-            // Advance the test clock by CONNECT (15s), well below idle (120s).
+            // Advance the test clock by CONNECT (15s), well below idle (60s).
             clock.advance(CONNECT);
             until_closed(&mut socket, || {});
         });
@@ -575,7 +575,7 @@ fn response_header_lookup_is_case_insensitive_and_preserves_wire_order() {
 }
 
 #[test]
-fn the_head_waits_its_own_limit_and_a_sleep_cuts_what_was_open() {
+fn a_late_head_times_out_and_a_sleep_cuts_what_was_open() {
     let clock = Clock::test(None);
     let client = Client::new(None, false, clock.clone()).unwrap();
     let flag = Flag::new(false);
@@ -584,13 +584,13 @@ fn the_head_waits_its_own_limit_and_a_sleep_cuts_what_was_open() {
     let stalled: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n";
     let mut kept = None;
 
-    // What comes comes two seconds late, past the one-second idle limit;
-    // a peer that is not done then stalls.
-    for (head_ms, sleep, sent, expected) in [
-        (None, false, &b""[..], Some("RequestTimeout")),
-        (Some(3_000), true, b"", Some("Suspended")),
-        (Some(3_000), false, stalled, Some("RequestTimeout")),
-        (Some(3_000), false, KEPT, None),
+    // Nothing comes for two seconds, past the one-second idle limit, or a
+    // head comes at once and the body stalls, or the reply comes whole.
+    for (sleep, sent, expected) in [
+        (false, &b""[..], Some("RequestTimeout")),
+        (true, b"", Some("Suspended")),
+        (false, stalled, Some("RequestTimeout")),
+        (false, KEPT, None),
     ] {
         thread::scope(|scope| {
             let peer = scope.spawn(|| {
@@ -600,18 +600,18 @@ fn the_head_waits_its_own_limit_and_a_sleep_cuts_what_was_open() {
                 if sleep {
                     clock.suspend(Duration::from_secs(20));
                 }
-                clock.advance(late);
+                if sent.is_empty() {
+                    clock.advance(late);
+                }
                 socket.write_all(sent).unwrap();
                 if expected.is_some() {
                     until_closed(&mut socket, || clock.advance(late));
                 }
                 socket
             });
-            let request = Request {
-                head_ms,
-                ..timed(1_000)
-            };
-            let result = client.post(&url, request, &flag).and_then(Response::body);
+            let result = client
+                .post(&url, timed(1_000), &flag)
+                .and_then(Response::body);
             let error = result.err().map(|error| error.name().to_owned());
             assert_eq!(error.as_deref(), expected);
             kept = Some(peer.join().unwrap());

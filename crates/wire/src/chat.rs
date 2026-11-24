@@ -38,6 +38,10 @@ pub struct Decoder {
     retained: usize,
     /// Tool calls by index, built from fragments.
     calls: Vec<Option<Slot>>,
+    /// Where content stands against a leading `<thought>` block, and the
+    /// bytes held back that may be part of its tag.
+    phase: Phase,
+    pending: String,
     finish: Option<String>,
     done: bool,
     usage: Option<Usage>,
@@ -75,8 +79,15 @@ impl Decode for Decoder {
             // Missing [DONE] is retryable only without a semantic rejection.
             return Err(Error::new("IncompleteStream"));
         }
-        let mut message = Message::text(Role::Assistant, self.out.content.clone());
-        message.reasoning = (!self.out.reasoning.is_empty()).then(|| self.out.reasoning.clone());
+        let mut content = self.out.content.clone();
+        let mut reasoning = self.out.reasoning.clone();
+        let held = match self.phase {
+            Phase::Thought => &mut reasoning,
+            _ => &mut content,
+        };
+        append(held, &self.pending, conversation::TEXT_LIMIT)?;
+        let mut message = Message::text(Role::Assistant, content);
+        message.reasoning = (!reasoning.is_empty()).then_some(reasoning);
 
         let mut replaced = Vec::new();
         let mut extras = Vec::new();
@@ -121,6 +132,16 @@ impl Decode for Decoder {
     }
 }
 impl Decoder {
+    pub fn new(reasoning: Reasoning) -> Self {
+        let phase = match reasoning {
+            Reasoning::Gemini => Phase::Start,
+            _ => Phase::Answer,
+        };
+        Self {
+            phase,
+            ..Self::default()
+        }
+    }
     fn data(&mut self, bytes: &[u8]) -> Result<()> {
         if bytes == b"[DONE]" {
             if self.finish.is_none() {
@@ -208,7 +229,7 @@ impl Decoder {
         append_reasoning(&mut self.out.reasoning, delta)?;
         self.details(delta)?;
         if let Some(content) = optional(delta, "content")? {
-            append(&mut self.out.content, content, conversation::TEXT_LIMIT)?;
+            self.content(content)?;
         }
         if let Some(calls) = present(delta, "tool_calls") {
             for call in calls.as_array().ok_or(Error::new("InvalidToolCall"))? {
@@ -226,6 +247,44 @@ impl Decoder {
             self.finish = Some(reason.into());
         }
         Ok(())
+    }
+    /// Content, with a leading `<thought>…</thought>` block, as Google streams
+    /// its thought summaries, taken as reasoning. A tag split across chunks
+    /// waits in `pending`.
+    fn content(&mut self, text: &str) -> Result<()> {
+        let mut text = std::mem::take(&mut self.pending) + text;
+        if self.phase == Phase::Start {
+            if let Some(rest) = text.strip_prefix(OPEN) {
+                text = rest.into();
+                self.phase = Phase::Thought;
+            } else if OPEN.starts_with(&text) {
+                self.pending = text;
+                return Ok(());
+            } else {
+                self.phase = Phase::Answer;
+            }
+        }
+        if self.phase == Phase::Thought {
+            let Some(at) = text.find(CLOSE) else {
+                // The longest end that may begin the closing tag.
+                let keep = (1..CLOSE.len())
+                    .rev()
+                    .find(|&n| text.ends_with(&CLOSE[..n]))
+                    .unwrap_or(0);
+                let thought = &text[..text.len() - keep];
+                append(&mut self.out.reasoning, thought, conversation::TEXT_LIMIT)?;
+                self.pending = text[thought.len()..].into();
+                return Ok(());
+            };
+            append(
+                &mut self.out.reasoning,
+                &text[..at],
+                conversation::TEXT_LIMIT,
+            )?;
+            text.drain(..at + CLOSE.len());
+            self.phase = Phase::Answer;
+        }
+        append(&mut self.out.content, &text, conversation::TEXT_LIMIT)
     }
     /// Structured reasoning, kept to send back as it came: Claude's thinking
     /// carries a signature, without which the next request cannot return it. A
@@ -348,6 +407,16 @@ impl Decoder {
         }
         Ok(())
     }
+}
+const OPEN: &str = "<thought>";
+const CLOSE: &str = "</thought>";
+/// `Start` only on Gemini, where a reply may begin with a thought block.
+#[derive(Default, PartialEq)]
+enum Phase {
+    Start,
+    Thought,
+    #[default]
+    Answer,
 }
 /// Display-only reasoning carried by provider extensions. The normalized
 /// `reasoning`/`reasoning_content` string wins when both forms are present;
@@ -506,16 +575,16 @@ pub(crate) fn request(
                 }
             }
         }
-        let thought = match (!details.is_empty(), &message.reasoning) {
-            (true, _) => {
+        let thought = match (!details.is_empty(), &message.reasoning, reasoning.field()) {
+            (true, _, _) => {
                 value["reasoning_details"] = details.into();
                 message.reasoning.as_deref()
             }
-            (false, Some(text)) => {
-                value[reasoning.field()] = text.as_str().into();
+            (false, Some(text), Some(field)) => {
+                value[field] = text.as_str().into();
                 Some(text.as_str())
             }
-            (false, None) => {
+            (false, _, _) => {
                 if held.is_none() && state.is_some_and(|r| r.prefix.is_some()) {
                     unsent += 1;
                 }
@@ -526,7 +595,7 @@ pub(crate) fn request(
         // the field, so one that carried no reasoning says so with an empty
         // one rather than leaving it out.
         if reasoning == Reasoning::Content && message.role == Role::Assistant {
-            value[reasoning.field()] = thought.unwrap_or_default().into();
+            value["reasoning_content"] = thought.unwrap_or_default().into();
         }
         prefix.add(&value);
         wired.push(value);
@@ -544,7 +613,15 @@ pub(crate) fn request(
     if let Some(count) = max_tokens {
         request["max_tokens"] = count.into();
     }
-    if let Some(value) = effort.and_then(Effort::wire) {
+    // Google withholds the response head while it thinks unless asked for
+    // thought summaries, which `reasoning_effort` cannot be combined with.
+    if reasoning == Reasoning::Gemini && effort != Some(Effort::Disabled) {
+        let mut config = json!({"include_thoughts": true});
+        if let Some(level) = effort.and_then(Effort::wire) {
+            config["thinking_level"] = level.into();
+        }
+        request["extra_body"] = json!({"google": {"thinking_config": config}});
+    } else if let Some(value) = effort.and_then(Effort::wire) {
         request["reasoning_effort"] = value.into();
     }
     Ok(Request {
