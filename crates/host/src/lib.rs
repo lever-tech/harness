@@ -21,7 +21,7 @@ pub mod error;
 // The cancel flag and signals.
 pub mod cancel;
 
-// OS-native route and interface watcher.
+// Whether the host has a route out.
 pub mod network;
 
 // Real or test time.

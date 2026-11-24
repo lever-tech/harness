@@ -203,9 +203,19 @@ impl App {
             (Argument::Point, _) => match self.point().filter(|_| self.menus.is_empty()) {
                 Some((to, draft)) => rewind_confirm(to, draft),
                 None => {
-                    let mut items = Vec::new();
-                    prompts(self.view.mirror.history().nodes(), &mut items);
-                    items.reverse();
+                    let points = crate::prompts(self.view.mirror.history().nodes());
+                    let items: Vec<_> = points
+                        .into_iter()
+                        .map(|(to, text)| {
+                            let draft = Some(text.to_owned());
+                            let point = Choice::Point {
+                                to,
+                                draft,
+                                sure: false,
+                            };
+                            item(text, "", String::new(), point)
+                        })
+                        .collect();
 
                     if items.is_empty() {
                         return None;
@@ -663,25 +673,6 @@ fn rewind_confirm(to: Seq, draft: Option<String>) -> Stage {
     };
 
     confirm("rewind", name, about, String::new(), sure)
-}
-
-/// Every prompt the model got, in the order of the history.
-fn prompts(nodes: &[Node], items: &mut Vec<Item<Choice>>) {
-    for node in nodes {
-        if let Kind::User(said) = &node.kind
-            && let Some(text) = written(said)
-            && let Some(to) = node.id.seq.checked_sub(1)
-        {
-            let point = Choice::Point {
-                to,
-                draft: Some(text.clone()),
-                sure: false,
-            };
-            items.push(item(&text, "", String::new(), point));
-        }
-
-        prompts(&node.children, items);
-    }
 }
 
 /// What the person wrote of a prompt: the files sent along with it are
