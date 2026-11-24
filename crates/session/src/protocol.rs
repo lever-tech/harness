@@ -1,11 +1,10 @@
 //! What a session's owner tells its views, and what a view makes of it.
 //!
 //! A view is sent records by number, in order, each after it is on disk. It
-//! folds them with [`History`] and [`Glance`], the code the owner runs, so a
+//! folds them with [`History`](crate::history::History) and [`Glance`], the code the owner runs, so a
 //! view never holds a fact the log does not. What is not a record is small
 //! and passing: the reply as it streams, a question, the phase.
 use crate::{
-    history::History,
     machine::{Delta, Live},
     record::{Accepted, Record, Seq},
     roster::{Brief, Ended},
@@ -17,13 +16,13 @@ use lh_core::{
     model::{CacheTtl, Effort},
     policy::Approval,
     record::{Purpose, Switch},
-    status::{Phase, Status},
+    status::Status,
     text,
     usage::{Usage, UsageTotal},
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet},
     fmt,
     sync::Arc,
 };
@@ -91,29 +90,18 @@ impl WireError {
         Self::new(code.as_ref(), code.as_ref(), None)
     }
 
-    /// Constructs a bounded wire error from an [`Error`], keeping its name,
-    /// single-line summary, and full multi-line report when richer.
-    pub fn from_error(error: &Error) -> Self {
-        let summary = error.to_string();
-        let report = error.report(false);
-        Self::new(error.name(), &summary, Some(&report))
-    }
-
     /// Full multi-line detail when present, otherwise the single-line summary.
     pub fn display_detail(&self) -> &str {
         self.detail.as_deref().unwrap_or(&self.summary)
     }
 }
 
+/// Keeps the error's name, single-line summary, and full report when richer.
 impl From<&Error> for WireError {
     fn from(error: &Error) -> Self {
-        Self::from_error(error)
-    }
-}
-
-impl From<Error> for WireError {
-    fn from(error: Error) -> Self {
-        Self::from_error(&error)
+        let summary = error.to_string();
+        let report = error.report(false);
+        Self::new(error.name(), &summary, Some(&report))
     }
 }
 
@@ -728,212 +716,4 @@ pub struct Question {
     pub call: String,
     pub why: String,
     pub loads: Vec<lh_core::value::Load>,
-}
-
-/// What a view needs from its owner next.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Want {
-    /// Up to `limit` records ending at `before`, to hand to `Mirror::page`.
-    Read { before: Seq, limit: usize },
-    /// A record was missed or subscription has not begun: subscribe again.
-    Subscribe { after: Option<Seq> },
-}
-
-/// A session as one view holds it: a window of the log that ends at its
-/// head, and what the window means.
-pub struct Mirror {
-    /// Records `history.first()..history.next()`.
-    records: VecDeque<Arc<Record>>,
-    history: History,
-    pub glance: Glance,
-    pub status: Option<Status>,
-    pub runtime: Runtime,
-    pub stream: Stream,
-    pub question: Option<Question>,
-    pub fault: Option<WireError>,
-    /// Whether this mirror has received at least one `Head`.
-    has_head: bool,
-    /// An event came that does not follow the last: nothing is taken until
-    /// the next `Head`.
-    lost: bool,
-    /// The first record of the window a lost connection interrupted: after
-    /// the next `Head`, the window is read back at least this far again.
-    resume: Option<Seq>,
-    /// Records it reads back at a time.
-    page: usize,
-}
-
-impl Mirror {
-    pub fn new(page: usize) -> Self {
-        Self {
-            records: VecDeque::new(),
-            history: History::new(0),
-            glance: Glance::default(),
-            status: None,
-            runtime: Runtime::default(),
-            stream: Stream::default(),
-            question: None,
-            fault: None,
-            has_head: false,
-            lost: true,
-            resume: None,
-            page,
-        }
-    }
-
-    pub fn history(&self) -> &History {
-        &self.history
-    }
-
-    /// Whether an `Event::Head` at `next` with `catchup_len` records joins
-    /// cleanly onto the history already held by this mirror.
-    pub fn joins(&self, next: Seq, catchup_len: usize) -> bool {
-        self.has_head && self.history.next().checked_add(catchup_len as Seq) == Some(next)
-    }
-
-    pub fn apply(&mut self, event: Event) {
-        match event {
-            Event::Head {
-                next,
-                glance,
-                status,
-                runtime,
-                catchup,
-            } => {
-                // What was held is kept when nothing was missed, or when
-                // `catchup` bridges `self.history.next()..next` cleanly.
-                // `glance` is already at `next`, so `catchup` is never
-                // re-applied to `self.glance`.
-                let joins = self.joins(next, catchup.len());
-                if joins {
-                    for record in catchup {
-                        self.history.push(&record);
-                        self.records.push_back(record);
-                    }
-                } else {
-                    self.records.clear();
-                    self.history = History::new(next);
-                }
-                self.has_head = true;
-                self.lost = false;
-
-                self.glance = *glance;
-                self.runtime = runtime;
-                self.stream = Stream::default();
-                self.question = None;
-                self.fault = None;
-                self.set(status);
-            }
-
-            _ if self.lost => {}
-
-            Event::Record { seq, record } => {
-                if seq != self.history.next() {
-                    self.lost = true;
-                    return;
-                }
-
-                self.glance.apply(&record);
-                self.stream.record(&record);
-                self.history.push(&record);
-                self.records.push_back(record);
-            }
-
-            Event::Live(Live::Asked { call, why, loads }) => {
-                self.question = Some(Question { call, why, loads });
-            }
-            Event::Live(live) => self.stream.live(&live),
-
-            Event::Status { status, runtime } => {
-                self.runtime = runtime;
-                self.set(status);
-            }
-            Event::Fault(error) => self.fault = Some(error),
-        }
-    }
-
-    /// The connection to the owner went. The records are kept; what only a
-    /// live connection tells is not, and nothing more is taken until the
-    /// next `Head`.
-    pub fn lose(&mut self) {
-        self.lost = true;
-        self.resume = Some(self.history.first());
-        self.status = None;
-        self.runtime = Runtime::default();
-        self.stream = Stream::default();
-        self.question = None;
-    }
-
-    fn set(&mut self, status: Option<Status>) {
-        let asking = matches!(&status, Some(status) if status.phase == Phase::Approval);
-        if !asking {
-            self.question = None;
-        }
-        self.status = status;
-    }
-
-    /// What to ask the owner for. `more` says the user wants to see further
-    /// back than the tree goes; without it, a window is read back only until
-    /// it shows a turn.
-    pub fn want(&self, more: bool) -> Option<Want> {
-        if self.lost {
-            return Some(Want::Subscribe {
-                after: self.has_head.then_some(self.history.next()),
-            });
-        }
-
-        let first = self.history.first();
-        let shows = self.history.whole() && !self.history.nodes().is_empty();
-        // A reconnect reads back what the loss took from the screen, not
-        // only until some turn shows: that would drop the history the
-        // person already had.
-        let enough = shows && self.resume.is_none_or(|resume| first <= resume);
-        if first == 0 || (enough && !more) {
-            return None;
-        }
-
-        let limit = (first as usize).min(self.page);
-        Some(Want::Read {
-            before: first,
-            limit,
-        })
-    }
-
-    /// Takes records read back from `from`. They are kept if they end where
-    /// the window begins: anything else answers a question no longer asked.
-    pub fn page(&mut self, from: Seq, records: Vec<Arc<Record>>) {
-        let joins = from + records.len() as Seq == self.history.first();
-        if self.lost || !joins || records.is_empty() {
-            return;
-        }
-
-        for record in records.into_iter().rev() {
-            self.records.push_front(record);
-        }
-        self.history = History::of(from, self.records.make_contiguous());
-    }
-
-    /// Keeps only the records from `seq` on: a window that would hold more
-    /// than its owner may give up its beginning. `seq` is clamped to the
-    /// window: at or before its first record nothing goes, and at or past
-    /// its next the window is left empty there. Where the log is stays: the
-    /// next record, the glance, the status, the reply arriving and the
-    /// question are not read again from what went. The tree is folded from
-    /// what is kept, so a turn whose `started` went shows when a window
-    /// holds it whole, as any window shows only whole turns. A loss that
-    /// asked to read back to where its window began asks no further back
-    /// than what is kept.
-    pub fn trim_before(&mut self, seq: Seq) {
-        let first = self.history.first();
-        let keep = seq.clamp(first, self.history.next());
-        if keep == first {
-            return;
-        }
-
-        let gone = (keep - first) as usize;
-        self.records.drain(..gone);
-        self.history = History::of(keep, self.records.make_contiguous());
-
-        self.resume = self.resume.map(|resume| resume.max(keep));
-    }
 }

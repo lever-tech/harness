@@ -367,8 +367,9 @@ mod mirror {
     use super::*;
     use lh_core::status::{Phase, Status};
     use lh_session::{
+        client::{Mirror, WantStep},
         machine::{Delta, Live},
-        protocol::{Event, Glance, Mirror, Question, Runtime, Want},
+        protocol::{Event, Glance, Question, Runtime, Up},
     };
 
     fn head(next: u64) -> Event {
@@ -381,14 +382,41 @@ mod mirror {
         }
     }
 
-    /// Answers every read the mirror wants from `records`.
+    fn record(records: &[Arc<Record>], seq: u64) -> Event {
+        Event::Record {
+            seq,
+            record: records[seq as usize].clone(),
+        }
+    }
+
+    /// Applies `event` as one encoded byte.
+    fn apply(mirror: &mut Mirror, event: Event) {
+        mirror.apply(event, None, 0, 1);
+    }
+
+    fn subscribes(mirror: &mut Mirror) -> bool {
+        matches!(
+            mirror.want(&mut 0, false),
+            WantStep::Send(Up::Subscribe { .. })
+        )
+    }
+
+    /// Answers every read the mirror wants from `records`, a byte a record;
+    /// with `more`, one read.
     fn read(mirror: &mut Mirror, records: &[Arc<Record>], more: bool) -> Vec<(u64, usize)> {
         let mut reads = Vec::new();
+        let mut tag = 0;
 
-        while let Some(Want::Read { before, limit }) = mirror.want(more) {
+        while let WantStep::Send(Up::Read {
+            tag: asked,
+            before,
+            limit,
+            ..
+        }) = mirror.want(&mut tag, more)
+        {
             let from = before.saturating_sub(limit as u64);
             let page = records[from as usize..before as usize].to_vec();
-            mirror.page(from, page);
+            mirror.page(asked, from, page, None, limit);
             reads.push((from, limit));
 
             if more {
@@ -401,10 +429,10 @@ mod mirror {
     #[test]
     fn it_reads_back_until_it_shows_a_turn_and_further_when_asked() {
         let records = two_turns();
-        let mut mirror = Mirror::new(4);
+        let mut mirror = Mirror::new("s", 4);
 
-        assert!(matches!(mirror.want(false), Some(Want::Subscribe { .. })));
-        mirror.apply(head(20));
+        assert!(subscribes(&mut mirror));
+        apply(&mut mirror, head(20));
 
         // Records 16..20 hold no turn's start; 12..16 hold the second's.
         assert_eq!(read(&mut mirror, &records, false), [(16, 4), (12, 4)]);
@@ -419,7 +447,11 @@ mod mirror {
 
         assert_eq!(read(&mut mirror, &records, true), [(4, 4)]);
         assert_eq!(read(&mut mirror, &records, true), [(0, 4)]);
-        assert_eq!(mirror.want(true), None, "the window begins the log");
+        assert_eq!(
+            mirror.want(&mut 0, true),
+            WantStep::Idle,
+            "the window begins the log"
+        );
 
         let whole = History::of(0, &records);
         assert_eq!(outline(mirror.history().nodes()), outline(whole.nodes()));
@@ -428,41 +460,37 @@ mod mirror {
     #[test]
     fn a_missed_record_makes_it_subscribe_again_and_keep_what_still_follows() {
         let records = two_turns();
-        let mut mirror = Mirror::new(64);
+        let mut mirror = Mirror::new("s", 64);
 
-        mirror.apply(head(15));
+        apply(&mut mirror, head(15));
         read(&mut mirror, &records, false);
 
-        let record = |seq: u64| Event::Record {
-            seq,
-            record: records[seq as usize].clone(),
-        };
-        mirror.apply(record(15));
-        mirror.apply(record(17));
-        assert!(matches!(mirror.want(false), Some(Want::Subscribe { .. })));
+        apply(&mut mirror, record(&records, 15));
+        apply(&mut mirror, record(&records, 17));
+        assert!(subscribes(&mut mirror));
 
         // Nothing is taken until the owner says where it is.
-        mirror.apply(record(18));
+        apply(&mut mirror, record(&records, 18));
         assert_eq!(mirror.history().next(), 16);
 
         // It missed nothing it cannot have back: the window is dropped, and
         // read again from the head.
-        mirror.apply(head(20));
+        apply(&mut mirror, head(20));
         assert_eq!(mirror.history().first(), 20);
         read(&mut mirror, &records, false);
         assert_eq!(mirror.history().nodes().len(), 2);
 
         // A head that follows what it holds changes nothing.
-        mirror.apply(head(20));
+        apply(&mut mirror, head(20));
         assert_eq!(mirror.history().first(), 0);
     }
 
     #[test]
     fn a_head_that_follows_a_loss_keeps_the_window() {
         let records = two_turns();
-        let mut mirror = Mirror::new(4);
+        let mut mirror = Mirror::new("s", 4);
 
-        mirror.apply(head(20));
+        apply(&mut mirror, head(20));
         read(&mut mirror, &records, false);
         let first = mirror.history().first();
         assert!(first > 0, "a window, not the whole log");
@@ -470,14 +498,16 @@ mod mirror {
         // The connection went, but the log did not move: nothing is read
         // again, and the window is as it was.
         mirror.lose();
-        mirror.apply(head(20));
+        apply(&mut mirror, head(20));
 
         assert_eq!(mirror.history().first(), first);
-        assert_eq!(mirror.want(false), None);
+        assert_eq!(mirror.want(&mut 0, false), WantStep::Idle);
     }
 
-    /// A non-default glance and status, as a head brings them.
-    fn told() -> (Glance, Status) {
+    /// Records 12..20 as they came live, a byte each, after a head with a
+    /// non-default glance and status.
+    fn live(records: &[Arc<Record>]) -> Mirror {
+        let mut mirror = Mirror::new("s", 4);
         let glance = Glance {
             name: Some("review".into()),
             profile: "review".into(),
@@ -494,45 +524,53 @@ mod mirror {
             retry: None,
             call: Some("a".into()),
         };
+        let head = Event::Head {
+            next: 12,
+            glance: Box::new(glance),
+            status: Some(status),
+            runtime: Runtime::default(),
+            catchup: Vec::new(),
+        };
 
-        (glance, status)
+        apply(&mut mirror, head);
+        for seq in 12..20 {
+            apply(&mut mirror, record(records, seq));
+        }
+        mirror
     }
 
     #[test]
     fn a_trim_keeps_where_the_log_is_and_all_that_was_told() {
         let records = two_turns();
-        let (glance, status) = told();
-        let mut mirror = Mirror::new(4);
-
-        mirror.apply(Event::Head {
-            next: 20,
-            glance: Box::new(glance.clone()),
-            status: Some(status.clone()),
-            runtime: Runtime::default(),
-            catchup: Vec::new(),
-        });
-        read(&mut mirror, &records, false);
-        assert_eq!(mirror.history().first(), 12, "a window, not the whole log");
-        assert_eq!(mirror.history().next(), 20);
+        let mut mirror = live(&records);
 
         let question = Question {
             call: "c".into(),
             why: "ask".into(),
             loads: Vec::new(),
         };
-        mirror.apply(Event::Live(Live::Asked {
+        let asked = Live::Asked {
             call: question.call.clone(),
             why: question.why.clone(),
             loads: question.loads.clone(),
-        }));
-        mirror.apply(Event::Live(Live::Delta(Delta::Text("half a reply".into()))));
+        };
+        apply(&mut mirror, Event::Live(asked));
+        apply(
+            &mut mirror,
+            Event::Live(Live::Delta(Delta::Text("half a reply".into()))),
+        );
+        let (glance, status) = (mirror.glance.clone(), mirror.status.clone());
+        let shown = outline(mirror.history().nodes());
 
-        mirror.trim_before(15);
+        // A window that fits loses nothing.
+        assert!(!mirror.trim(8));
+        assert_eq!(outline(mirror.history().nodes()), shown);
 
+        assert!(mirror.trim(5));
         assert_eq!(mirror.history().first(), 15);
         assert_eq!(mirror.history().next(), 20, "the head is where it was");
         assert_eq!(mirror.glance, glance, "what only a record said is kept");
-        assert_eq!(mirror.status, Some(status));
+        assert_eq!(mirror.status, status);
         assert_eq!(mirror.question, Some(question));
         assert_eq!(mirror.stream.text, "half a reply");
         assert_eq!(
@@ -542,74 +580,36 @@ mod mirror {
     }
 
     #[test]
-    fn a_trim_at_or_before_the_window_takes_nothing_away() {
+    fn a_trim_of_everything_keeps_its_place_and_the_log_still_reads() {
         let records = two_turns();
-        let mut mirror = Mirror::new(4);
+        let mut mirror = live(&records);
 
-        mirror.apply(head(20));
-        read(&mut mirror, &records, false);
-        assert_eq!(mirror.history().first(), 12);
-        let shown = outline(mirror.history().nodes());
-
-        mirror.trim_before(0);
-        assert_eq!(
-            mirror.history().first(),
-            12,
-            "nothing is before the log's start"
-        );
-        mirror.trim_before(12);
-        assert_eq!(mirror.history().first(), 12, "the first record stays");
-        assert_eq!(mirror.history().next(), 20);
-        assert_eq!(outline(mirror.history().nodes()), shown);
-    }
-
-    #[test]
-    fn a_trim_past_the_window_keeps_its_place_and_the_log_still_reads() {
-        let records = two_turns();
-        let mut mirror = Mirror::new(4);
-
-        mirror.apply(head(20));
-        read(&mut mirror, &records, false);
-
-        mirror.trim_before(1_000);
-
-        assert_eq!(
-            (mirror.history().first(), mirror.history().next()),
-            (20, 20)
-        );
+        assert!(mirror.trim(0));
+        let window = (mirror.history().first(), mirror.history().next());
+        assert_eq!(window, (20, 20));
         assert!(mirror.history().nodes().is_empty());
-        assert_eq!(
-            mirror.want(false),
-            Some(Want::Read {
-                before: 20,
-                limit: 4
-            })
-        );
 
-        // The log itself went nowhere: what went reads back.
-        assert_eq!(read(&mut mirror, &records, false), [(16, 4), (12, 4)]);
+        // The log itself went nowhere: what went reads back when asked.
+        assert_eq!(read(&mut mirror, &records, true), [(16, 4)]);
+        assert_eq!(read(&mut mirror, &records, true), [(12, 4)]);
         assert_eq!(outline(mirror.history().nodes())[0], "15 turn 2 done");
     }
 
     #[test]
     fn a_trim_cuts_the_read_back_a_loss_asked_for() {
         let records = two_turns();
-        let mut mirror = Mirror::new(4);
-
-        mirror.apply(head(20));
-        read(&mut mirror, &records, false);
-        assert_eq!(mirror.history().first(), 12);
+        let mut mirror = live(&records);
 
         // A loss is not a trim, and a trim is not a connection.
         mirror.lose();
-        mirror.trim_before(15);
-        assert!(matches!(mirror.want(false), Some(Want::Subscribe { .. })));
+        mirror.trim(5);
+        assert!(subscribes(&mut mirror));
 
         // The window still shows a whole turn, so nothing below what is
         // kept is read again, though the loss reached further back.
-        mirror.apply(head(20));
+        apply(&mut mirror, head(20));
         assert_eq!(mirror.history().first(), 15);
-        assert_eq!(mirror.want(false), None);
+        assert_eq!(mirror.want(&mut 0, false), WantStep::Idle);
     }
 }
 

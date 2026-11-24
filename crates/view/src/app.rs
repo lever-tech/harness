@@ -312,6 +312,14 @@ impl App {
         let asked = self.asking().map(str::to_owned);
         let shown = self.view.session.clone();
 
+        // Any input cancels reading further back; what asks for it sets it again.
+        if matches!(
+            occurrence,
+            Occurrence::Key(_) | Occurrence::Paste(_) | Occurrence::Mouse { .. }
+        ) {
+            self.view.fetch = view::Fetch::None;
+        }
+
         match occurrence {
             Occurrence::Key(key) => self.key(key, &mut intents),
 
@@ -322,7 +330,6 @@ impl App {
                     (Focus::Question, _) => {}
                     (_, Some(stage)) => stage.menu.paste(&text),
                     _ => {
-                        self.view.fetch = view::Fetch::None;
                         self.view.base = Focus::Composer;
 
                         if self.view.composer.paste(&text).is_err() {
@@ -458,7 +465,7 @@ impl App {
         // between the transcript and the draft border.
         let above = height.saturating_sub(draft.lines.len());
         let most = above.min(height / 2);
-        let live = Live::new(self.view.mirror(), self.view.tracked.status_ms());
+        let live = Live::new(&self.view.mirror, self.view.mirror.status_ms());
         let mut facts = if self.review.is_some() {
             live.fault(width).into_iter().collect()
         } else {
@@ -475,7 +482,7 @@ impl App {
         let reading = self
             .review
             .as_mut()
-            .map(|review| review.region(self.view.mirror(), width, most));
+            .map(|review| review.region(&self.view.mirror, width, most));
         let read = reading.as_ref().map_or(0, |lines| lines.len());
         self.review_rows = read;
 
@@ -531,7 +538,7 @@ impl App {
         let blocks = self.blocks();
         // The block kinds and what they say are borrowed from the mirror
         // and the environment, so that the outline beneath is alone.
-        let content = Lines::new(self.view.tracked.mirror(), &self.env).at(self.now_ms);
+        let content = Lines::new(&self.view.mirror, &self.env).at(self.now_ms);
         let width = usize::from(self.width);
 
         self.view
@@ -544,14 +551,14 @@ impl App {
         let phase = self
             .menus
             .is_empty()
-            .then(|| Live::new(self.view.mirror(), self.view.tracked.status_ms()).due(now_ms));
+            .then(|| Live::new(&self.view.mirror, self.view.mirror.status_ms()).due(now_ms));
 
         phase
             .flatten()
             .into_iter()
             .chain(self.notice_until)
             .chain(self.again)
-            .chain(self.view.tracked.seen_due())
+            .chain(self.view.mirror.seen_due())
             .chain(self.border_due(now_ms))
             .min()
     }
@@ -600,7 +607,7 @@ impl App {
     /// over it takes the keys, not the question, so what is read of it and
     /// the answer it takes are there again when the menu closes.
     fn waiting_question(&self) -> Option<&str> {
-        let call = self.view.question()?;
+        let call = self.view.mirror.unanswered()?;
         let put_off = self.view.deferred.as_deref() == Some(call);
 
         (!put_off).then_some(call)
@@ -654,7 +661,7 @@ impl App {
     /// Answers the question that waits on this person. With a denial,
     /// `note` is what they tell the model instead.
     fn answer(&mut self, approval: Approval, note: Option<String>, intents: &mut Vec<Intent>) {
-        let Some(call) = self.view.question().map(str::to_owned) else {
+        let Some(call) = self.view.mirror.unanswered().map(str::to_owned) else {
             return;
         };
 
@@ -664,7 +671,7 @@ impl App {
             approval,
             note,
         }));
-        self.view.tracked.mark_answered(call);
+        self.view.mirror.mark_answered(call);
     }
 
     /// Takes owner updates and asks the surface to announce new needs out of focus.
@@ -686,7 +693,7 @@ impl App {
                 }
 
                 // Nothing more can be said to a question that is gone.
-                if shown && self.view.mirror().question.is_none() {
+                if shown && self.view.mirror.question.is_none() {
                     self.menus.retain(|stage| {
                         !matches!(stage.kind, menus::StageKind::Text(Action::Explain))
                     });
@@ -828,7 +835,7 @@ impl App {
 
     /// Continues a multi-page jump (`g g` or `[ [`) after an earlier page arrives.
     fn paged(&mut self) {
-        let first = self.view.mirror().history().first();
+        let first = self.view.mirror.history().first();
 
         match self.view.fetch {
             view::Fetch::None | view::Fetch::Page => {}
@@ -873,7 +880,7 @@ impl App {
     /// What a surface says of a question that waits on the person, with the
     /// key that reads it whole where one reaches it from `focus`.
     fn waits(&self, focus: Focus) -> Option<Line> {
-        self.view.question()?;
+        self.view.mirror.unanswered()?;
 
         let mut line = Line::new(Style::Ask, "approval waits");
 

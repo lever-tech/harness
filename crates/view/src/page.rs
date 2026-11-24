@@ -28,8 +28,9 @@ use crate::{
 };
 use lh_core::{conversation::Role, status::Phase};
 use lh_session::{
+    client::Mirror,
     history::{End, Id, Kind, Node, Part, Turn},
-    protocol::{Event, Mirror},
+    protocol::Event,
     record::Record,
 };
 use std::{

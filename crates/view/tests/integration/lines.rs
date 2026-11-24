@@ -398,10 +398,18 @@ fn footer_outcomes_and_unpriced_usage() {
 #[test]
 fn live_and_queued() {
     let mut mirror = mirror(vec![started(1), queued(8)]);
-    mirror.apply(Event::Live(Live::Delta(Delta::Reasoning(
-        "consider".into(),
-    ))));
-    mirror.apply(Event::Live(Live::Delta(Delta::Text("**answer**".into()))));
+    mirror.apply(
+        Event::Live(Live::Delta(Delta::Reasoning("consider".into()))),
+        None,
+        0,
+        0,
+    );
+    mirror.apply(
+        Event::Live(Live::Delta(Delta::Text("**answer**".into()))),
+        None,
+        0,
+        0,
+    );
     let env = Env::default();
     let lines = Lines::new(&mirror, &env);
 
@@ -816,7 +824,12 @@ fn a_turn_shows_rates_when_known_and_falls_back_to_observed_first_output() {
 #[test]
 fn reasoning_animates_until_the_owner_moves_on_to_the_message() {
     let mut mirror = mirror(vec![started(1), user("go")]);
-    mirror.apply(Event::Live(Live::Delta(Delta::Reasoning("hm".into()))));
+    mirror.apply(
+        Event::Live(Live::Delta(Delta::Reasoning("hm".into()))),
+        None,
+        0,
+        0,
+    );
     let env = Env::default();
 
     // No phase is reported: nothing is coming, so nothing turns.
@@ -825,13 +838,18 @@ fn reasoning_animates_until_the_owner_moves_on_to_the_message() {
         ["thinking · hm"]
     );
 
-    mirror.apply(Event::Status {
-        status: Some(lh_core::status::Status {
-            phase: lh_core::status::Phase::Thinking,
-            ..working()
-        }),
-        runtime: Default::default(),
-    });
+    mirror.apply(
+        Event::Status {
+            status: Some(lh_core::status::Status {
+                phase: lh_core::status::Phase::Thinking,
+                ..working()
+            }),
+            runtime: Default::default(),
+        },
+        None,
+        0,
+        0,
+    );
 
     assert_eq!(
         words(Lines::new(&mirror, &env).at(0).head(&Key::Thinking, 40)),
@@ -842,14 +860,24 @@ fn reasoning_animates_until_the_owner_moves_on_to_the_message() {
         ["thinking · hm ⠙"]
     );
 
-    mirror.apply(Event::Status {
-        status: Some(lh_core::status::Status {
-            phase: lh_core::status::Phase::Generating,
-            ..working()
-        }),
-        runtime: Default::default(),
-    });
-    mirror.apply(Event::Live(Live::Delta(Delta::Text("so".into()))));
+    mirror.apply(
+        Event::Status {
+            status: Some(lh_core::status::Status {
+                phase: lh_core::status::Phase::Generating,
+                ..working()
+            }),
+            runtime: Default::default(),
+        },
+        None,
+        0,
+        0,
+    );
+    mirror.apply(
+        Event::Live(Live::Delta(Delta::Text("so".into()))),
+        None,
+        0,
+        0,
+    );
     assert_eq!(
         words(Lines::new(&mirror, &env).at(0).head(&Key::Thinking, 40)),
         ["thinking · hm"]
@@ -871,10 +899,15 @@ fn reasoning_animates_until_the_owner_moves_on_to_the_message() {
     );
 
     // The owner went quiet: the mark goes with the work.
-    mirror.apply(Event::Status {
-        status: None,
-        runtime: Default::default(),
-    });
+    mirror.apply(
+        Event::Status {
+            status: None,
+            runtime: Default::default(),
+        },
+        None,
+        0,
+        0,
+    );
     assert_eq!(
         words(Lines::new(&mirror, &env).at(0).head(&Key::Thinking, 40)),
         ["thinking · hm"]

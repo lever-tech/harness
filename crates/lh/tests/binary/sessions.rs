@@ -6,7 +6,8 @@ use super::{
 use lh_daemon::client::Connection;
 use lh_host::file::{self, Directory};
 use lh_session::{
-    protocol::{Down, Mirror, Up},
+    client::Mirror,
+    protocol::{Down, Up},
     record::Outcome,
     roster::Brief,
 };
@@ -144,7 +145,7 @@ fn a_session_nothing_was_sent_to_is_not_listed_and_keeps_only_a_draft() {
     // The first prompt makes it, and the list shows it from then on.
     daemon::prompt(&mut connection, &session, 1);
     assert_eq!(
-        daemon::done(&connection, &mut Mirror::new(4)),
+        daemon::done(&connection, &mut Mirror::new("s", 4)),
         Outcome::Completed
     );
     assert!(path.join("log.jsonl").is_file());

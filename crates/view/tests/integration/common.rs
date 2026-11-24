@@ -1,7 +1,8 @@
 //! Records written by hand, shared by the page and its line snapshots.
 use lh_core::status::{Phase, Status};
 use lh_session::{
-    protocol::{Event, Glance, Mirror},
+    client::Mirror,
+    protocol::{Event, Glance},
     record::Record,
 };
 use serde_json::{Value, json};
@@ -85,21 +86,31 @@ pub fn working() -> Status {
 
 /// Fold handwritten records into a subscribed mirror.
 pub fn mirror(records: Vec<Value>) -> Mirror {
-    let mut mirror = Mirror::new(64);
+    let mut mirror = Mirror::new("s", 64);
 
-    mirror.apply(Event::Head {
-        next: 0,
-        glance: Box::new(Glance::default()),
-        status: None,
-        runtime: Default::default(),
-        catchup: Vec::new(),
-    });
+    mirror.apply(
+        Event::Head {
+            next: 0,
+            glance: Box::new(Glance::default()),
+            status: None,
+            runtime: Default::default(),
+            catchup: Vec::new(),
+        },
+        None,
+        0,
+        0,
+    );
     for (seq, record) in records.into_iter().enumerate() {
         let record: Record = serde_json::from_value(record).unwrap();
-        mirror.apply(Event::Record {
-            seq: seq as u64,
-            record: Arc::new(record),
-        });
+        mirror.apply(
+            Event::Record {
+                seq: seq as u64,
+                record: Arc::new(record),
+            },
+            None,
+            0,
+            0,
+        );
     }
 
     mirror

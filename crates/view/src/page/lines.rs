@@ -14,8 +14,8 @@ use crate::spinner;
 use lh_core::conversation::Message;
 use lh_front::{Line, line::Style, width::columns};
 use lh_session::{
+    client::Mirror,
     history::{End, Id, Kind, Tried, Turn},
-    protocol::Mirror,
 };
 use std::collections::BTreeMap;
 
