@@ -134,7 +134,7 @@ impl Config {
     /// picks; any error names the file.
     pub fn load(path: &Path, profile: Option<&str>) -> Result<Self> {
         let path = absolute(path)?;
-        let (tree, files) = tree_with_files(&path)?;
+        let (tree, files) = tree(&path)?;
         Self::parse(&path, profile, &tree, files)
     }
 
@@ -150,10 +150,9 @@ impl Config {
         tree: &Tree,
         mut files: LoadedFiles,
     ) -> Result<Self> {
-        let settings = settings::Config::parse(path, tree, profile, |file| {
-            read_prompts_tracked(file, &mut files)
-        })
-        .map_err(|error| root_place(error, path))?;
+        let settings =
+            settings::Config::parse(path, tree, profile, |file| read_prompts(file, &mut files))
+                .map_err(|error| root_place(error, path))?;
         Ok(Self {
             settings,
             variables: Arc::new(Variables::new(std::env::vars_os().collect())),
@@ -165,13 +164,13 @@ impl Config {
     /// its model to be usable yet; authentication can precede model setup.
     pub fn authentication(path: &Path) -> Result<(Option<PathBuf>, bool)> {
         let path = absolute(path)?;
-        settings::authentication(&tree(&path)?, confined)
+        settings::authentication(&tree(&path)?.0, confined)
     }
 
     /// Every listed profile from `path`, parsing the configuration tree once.
     pub fn load_listed(path: &Path) -> Result<Vec<Self>> {
         let path = absolute(path)?;
-        let (tree, files) = tree_with_files(&path)?;
+        let (tree, files) = tree(&path)?;
         let names = settings::Config::names(&tree).map_err(|error| root_place(error, &path))?;
         names
             .iter()
@@ -182,14 +181,14 @@ impl Config {
     /// The listed profiles, the default first.
     pub fn offered(path: &Path) -> Result<Vec<String>> {
         let path = absolute(path)?;
-        settings::Config::offered(&tree(&path)?)
+        settings::Config::offered(&tree(&path)?.0)
     }
 
     /// How the file at `path` says a client looks and notifies, the keys it
     /// binds, and what the border of the draft says of a session.
     pub fn looks(path: &Path) -> Result<Looks> {
         let path = absolute(path)?;
-        let looks = tree(&path).and_then(|tree| {
+        let looks = tree(&path).and_then(|(tree, _)| {
             let theme = lh_config::theme::theme(&tree)?;
             let border = lh_config::border::border(&tree)?;
             let notify = lh_config::notify::notify(&tree)?;
@@ -219,8 +218,11 @@ impl Config {
         validate_keys: impl FnOnce(&BTreeMap<String, String>) -> Result<()>,
     ) -> Result<lh_config::check::Check> {
         let path = absolute(path)?;
-        let checked =
-            tree(&path).and_then(|tree| lh_config::check::check(&path, &tree, read_prompts));
+        let checked = tree(&path).and_then(|(tree, _)| {
+            lh_config::check::check(&path, &tree, |file| {
+                read_prompts(file, &mut LoadedFiles::default())
+            })
+        });
         let mut checked = match checked {
             Ok(checked) => checked,
             Err(error) if error.name() == Error::FILE_NOT_FOUND && !path.exists() => {
@@ -243,7 +245,7 @@ impl Config {
     /// an inspection view, each field saying where its value comes from.
     pub fn show(path: &Path, profile: Option<&str>) -> Result<String> {
         let path = absolute(path)?;
-        let (tree, files) = tree_with_files(&path)?;
+        let (tree, files) = tree(&path)?;
         let cfg = Self::parse(&path, profile, &tree, files)?;
         lh_config::show::show(&cfg, &tree, crate::error::home)
     }
@@ -536,13 +538,9 @@ fn confined(paths: &[(PathBuf, PathBuf)]) -> Result<()> {
     Ok(())
 }
 
-/// The prompts the shared settings name, each from its files, else built in.
-fn read_prompts(file: &Profile) -> Result<Prompts> {
-    read_prompts_tracked(file, &mut LoadedFiles::default())
-}
-
-/// As [`read_prompts`], recording each prompt file's metadata before reading it.
-fn read_prompts_tracked(file: &Profile, files: &mut LoadedFiles) -> Result<Prompts> {
+/// The prompts the shared settings name, each from its files, else built in,
+/// recording each prompt file's metadata before reading it.
+fn read_prompts(file: &Profile, files: &mut LoadedFiles) -> Result<Prompts> {
     confined(&file.confined)?;
 
     let read_joined = |paths: &Option<Vec<PathBuf>>,
@@ -747,15 +745,11 @@ impl Paths {
     }
 }
 
-/// The host reader follows links and reports the canonical file identity.
-fn tree(path: &Path) -> Result<Tree> {
-    tree_with_files(path).map(|(tree, _)| tree)
-}
-
-/// As [`tree`], also recording the metadata of every opened file in the tree
-/// (under both its canonical path and its pre-canonical entry path so symlink
-/// retargets are detected without a stat/open race).
-fn tree_with_files(path: &Path) -> Result<(Tree, LoadedFiles)> {
+/// The host reader follows links and reports the canonical file identity,
+/// recording the metadata of every opened file in the tree under both its
+/// canonical and its entry path, so symlink retargets are detected without
+/// a stat/open race.
+fn tree(path: &Path) -> Result<(Tree, LoadedFiles)> {
     let mut files = LoadedFiles::default();
     let tree = Tree::load(path, &mut |path| {
         let entry = if path.is_dir() {

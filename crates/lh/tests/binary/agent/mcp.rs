@@ -3,10 +3,6 @@
 fn mcp_server() {
     lh_testkit::mcp_server();
 }
-fn tool_call(index: usize, id: &str, tool: &str, arguments: Value) -> Value {
-    let arguments = arguments.to_string();
-    json!({"index":index,"id":id,"type":"function","function":{"name":tool,"arguments":arguments}})
-}
 fn declared(captured: &lh_testkit::Captured) -> Vec<String> {
     let body = body(captured);
     let tools = body["tools"].as_array().unwrap().iter();
@@ -14,29 +10,6 @@ fn declared(captured: &lh_testkit::Captured) -> Vec<String> {
     tools
         .map(|tool| name(tool).trim_matches('"').to_owned())
         .collect()
-}
-fn items(captured: &lh_testkit::Captured) -> Vec<Value> {
-    let body = body(captured);
-    let items = body["messages"].as_array().or(body["input"].as_array());
-    let mut flat = Vec::new();
-    for item in items.unwrap() {
-        match (&body["system"], item["content"].as_array()) {
-            (Value::Array(_), Some(blocks)) => flat.extend(blocks.iter().cloned()),
-            _ => flat.push(item.clone()),
-        }
-    }
-    flat
-}
-fn tool_result(captured: &lh_testkit::Captured, id: &str) -> String {
-    let items = items(captured);
-    let found = items.iter().find(|item| {
-        item["tool_call_id"] == id
-            || (item["type"] == "function_call_output" && item["call_id"] == id)
-            || (item["type"] == "tool_result" && item["tool_use_id"] == id)
-    });
-    let found = found.unwrap_or_else(|| panic!("no result for {id}"));
-    let text = found.get("content").or(found.get("output")).unwrap();
-    text.as_str().unwrap().to_owned()
 }
 fn fake_mcp(dir: &Path) -> (PathBuf, Vec<String>) {
     let log = dir.join("mcp.log");

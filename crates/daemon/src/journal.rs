@@ -21,7 +21,7 @@ use lh_host::{
     file::{self, Directory, Open},
 };
 use lh_session::protocol::{Down, Event, Up};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::{
     collections::BTreeSet,
     fs::File,
@@ -128,27 +128,6 @@ impl Journal {
         }
     }
 
-    /// Keeps an `Event` sent to `client` for `session` when it says that
-    /// something could not be done, without cloning `event`.
-    pub fn told_event(&self, client: &str, session: &str, event: &Event) {
-        let Some(kept) = &self.kept else {
-            return;
-        };
-        if !refuses_event(event) {
-            return;
-        }
-
-        #[derive(Serialize)]
-        #[serde(tag = "type", rename_all = "snake_case")]
-        enum Wire<'a> {
-            Event { session: &'a str, event: &'a Event },
-        }
-
-        if let Ok(line) = serde_json::to_vec(&Wire::Event { session, event }) {
-            keep(&kept.file, &kept.clock, client, "down", &line);
-        }
-    }
-
     /// Keeps a fault of the protocol itself: a line that was no message, or
     /// one that could not be read whole. `client` is the one that sent it,
     /// where the connection was greeted first.
@@ -249,13 +228,9 @@ fn keep(file: &Mutex<File>, clock: &Clock, client: &str, name: &str, line: &[u8]
 fn refuses(down: &Down) -> bool {
     match down {
         Down::Failed { .. } => true,
-        Down::Event { event, .. } => refuses_event(event),
+        Down::Event { event, .. } => matches!(event, Event::Fault(_)),
         _ => false,
     }
-}
-
-fn refuses_event(event: &Event) -> bool {
-    matches!(event, Event::Fault(_))
 }
 
 /// Whether `up` only looks: it asks to be shown something, and nothing is

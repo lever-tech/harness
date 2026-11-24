@@ -16,7 +16,7 @@
 //! a session is followed by a mark, and the session counts as running until
 //! a report names the last mark.
 use crate::{
-    actor::{Broadcast, Handle, Mail, Report, Sink, Watcher},
+    actor::{Handle, Mail, Report, Sink, Watcher},
     log,
 };
 use agents::{Ask, Reply, Wait};
@@ -164,7 +164,7 @@ pub enum Post {
     },
     /// A client lists the sessions: all that are known at once, then each
     /// one again when it changes, and those that leave.
-    Watch(Broadcast<Down>),
+    Watch(Sink<Down>),
     /// Put the session `id` away, or bring it back: see `archive`.
     Archive {
         id: String,
@@ -237,14 +237,14 @@ pub struct Registry<H> {
     /// The sessions put away or deleted since this start: a word of the
     /// first look at the directory that comes after is of nothing here.
     away: BTreeSet<String>,
-    watchers: Vec<Broadcast<Down>>,
+    watchers: Vec<Sink<Down>>,
     lives: u64,
     used: u64,
     /// When the registry stops taking turns and closes what is left: a
     /// shutdown's deadline, and `None` until one begins.
     shutdown_at: Option<Moment>,
-    /// Tracked, bounded filesystem worker; cancelled and joined on drop.
-    fs: fs::FsWorker,
+    /// Bounded filesystem jobs; cancelled and joined on drop.
+    fs: fs::FsJobs,
 }
 
 fn unknown(id: &str) -> Error {
@@ -292,7 +292,7 @@ impl<H: Host> Registry<H> {
             lives: 0,
             used: 0,
             shutdown_at: None,
-            fs: fs::FsWorker::new(),
+            fs: fs::FsJobs::new(),
         };
         (registry, mailbox)
     }
@@ -748,16 +748,8 @@ impl<H: Host> Registry<H> {
 
     /// Tells every list, and forgets those nobody reads any more.
     fn tell(&mut self, down: &Down) {
-        if self.watchers.is_empty() {
-            return;
-        }
-
-        let bytes = crate::transport::encode(down, crate::transport::LINE_LIMIT)
-            .ok()
-            .map(Arc::from);
-
         self.watchers
-            .retain_mut(|watcher| watcher.send_encoded(down, bytes.as_ref()));
+            .retain_mut(|watcher| watcher.send(down.clone()));
     }
 
     fn read_seen(&self, id: &str) -> Option<Seq> {
@@ -820,46 +812,5 @@ impl<H: Host> Registry<H> {
                 }
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct NoopHost;
-    impl Host for NoopHost {
-        fn start(&mut self, _: Start<'_>) -> Result<Handle> {
-            Err(Error::new("Unused"))
-        }
-    }
-
-    #[test]
-    fn tell_pre_encodes_once_and_shares_arc_bytes_across_watchers() {
-        let dir = lh_testkit::tempdir();
-        let root = dir.path().join("sessions");
-        file::create_dir(&root).unwrap();
-        let (mut registry, _mailbox) = Registry::new(root, NoopHost, 4);
-
-        let (tx1, rx1) = channel::<Option<Arc<[u8]>>>();
-        let (tx2, rx2) = channel::<Option<Arc<[u8]>>>();
-        registry.watchers.push(Broadcast::new(move |_, bytes| {
-            tx1.send(bytes.cloned()).is_ok()
-        }));
-        registry.watchers.push(Broadcast::new(move |_, bytes| {
-            tx2.send(bytes.cloned()).is_ok()
-        }));
-
-        let down = Down::Gone {
-            sessions: vec!["s1".into()],
-        };
-        registry.tell(&down);
-
-        let first = rx1.recv().unwrap().expect("pre-encoded bytes");
-        let second = rx2.recv().unwrap().expect("pre-encoded bytes");
-        assert!(Arc::ptr_eq(&first, &second));
-
-        let expected = crate::transport::encode(&down, crate::transport::LINE_LIMIT).unwrap();
-        assert_eq!(&*first, &expected[..]);
     }
 }
