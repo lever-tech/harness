@@ -64,7 +64,9 @@ pub(super) fn along(
     load: &[String],
 ) -> Result<()> {
     if load.len() > LOAD_LIMIT {
-        return Err(invalid(over_loads()));
+        return Err(invalid(format!(
+            "at most {LOAD_LIMIT} files can be loaded with a prompt"
+        )));
     }
 
     let allowed = &settings.config.profile.media;
@@ -114,7 +116,9 @@ pub(super) fn along(
             return Err(invalid(over_file(name)));
         }
         if files.len() + attached.len() >= FILES_LIMIT {
-            return Err(invalid(over_files()));
+            return Err(invalid(format!(
+                "at most {FILES_LIMIT} files can be attached to a prompt"
+            )));
         }
 
         input
@@ -150,14 +154,6 @@ fn over_prompt(name: &str) -> String {
 
 fn over_file(name: &str) -> String {
     format!("load {name:?} is over {} MiB", FILE_LIMIT / (1024 * 1024))
-}
-
-fn over_files() -> String {
-    format!("at most {FILES_LIMIT} files can be attached to a prompt")
-}
-
-fn over_loads() -> String {
-    format!("at most {LOAD_LIMIT} files can be loaded with a prompt")
 }
 
 fn invalid(reason: String) -> Error {

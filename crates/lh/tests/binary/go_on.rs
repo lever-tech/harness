@@ -43,7 +43,7 @@ fn a_failed_turn_goes_on_over_the_socket_and_an_answer_has_nothing_to_go_on_with
     });
     let root = tempdir();
     daemon::settings(root.path(), &provider);
-    let (mut owner, mut client) = Owner::start(root.path());
+    let (_owner, mut client) = Owner::start(root.path());
     let session = daemon::create(&mut client, false);
     let going = |key| Up::Continue {
         tag: key,
@@ -77,7 +77,6 @@ fn a_failed_turn_goes_on_over_the_socket_and_an_answer_has_nothing_to_go_on_with
     }
 
     drop(client);
-    owner.stop(libc::SIGTERM);
 }
 
 /// What a flow does with a provider that failed: the same command until it

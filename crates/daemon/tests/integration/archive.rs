@@ -24,10 +24,16 @@ fn sessions(dir: &Dir) -> PathBuf {
 }
 
 fn owner(dir: &Dir) -> Sender<Post> {
+    owner_with(dir, 64)
+}
+
+/// An owner that runs `most` filesystem jobs at once.
+fn owner_with(dir: &Dir, most: usize) -> Sender<Post> {
     let root = sessions(dir);
     lh_host::file::create_dir(&root).unwrap();
 
-    let (registry, posts) = Registry::new(root, Threads, 8);
+    let (mut registry, posts) = Registry::new(root, Threads, 8);
+    registry.fs_most(most);
     let inbox = registry.inbox();
 
     thread::spawn(move || registry.run(posts, || Moment::from_millis(0)));
@@ -110,7 +116,8 @@ fn begun_named(inbox: &Sender<Post>, id: &str) -> (String, String) {
     begun_with(inbox, Some(id))
 }
 
-fn begun_with(inbox: &Sender<Post>, id: Option<&str>) -> (String, String) {
+/// A session with no turn yet.
+fn created(inbox: &Sender<Post>, id: Option<&str>) -> String {
     let (sender, made) = channel();
     let create = Post::Create {
         tree: None,
@@ -121,7 +128,12 @@ fn begun_with(inbox: &Sender<Post>, id: Option<&str>) -> (String, String) {
         reply: sender.into(),
     };
     inbox.send(create).ok().unwrap();
-    let root = heard(&made).unwrap();
+
+    heard(&made).unwrap()
+}
+
+fn begun_with(inbox: &Sender<Post>, id: Option<&str>) -> (String, String) {
+    let root = created(inbox, id);
 
     // An agent of it, which has answered.
     let (told, said) = reply();
@@ -170,6 +182,24 @@ fn leftovers_from_a_daemon_that_died_are_gone_at_the_next_start() {
     assert!(!half.exists());
     assert!(!trash.exists());
     assert!(other.is_dir());
+}
+
+#[test]
+fn past_the_filesystem_limit_nothing_on_disk_moves() {
+    let dir = Dir::new();
+    let inbox = owner_with(&dir, 0);
+    let (kept, away) = (created(&inbox, None), created(&inbox, None));
+    archive(&inbox, &away, false).unwrap();
+
+    assert_eq!(delete(&inbox, &kept).unwrap_err().name(), "FsBusy");
+    assert_eq!(fork(&inbox, &kept).unwrap_err().name(), "FsBusy");
+    assert_eq!(archive(&inbox, &away, true).unwrap_err().name(), "FsBusy");
+
+    let leftovers = std::fs::read_dir(dir.0.path()).unwrap();
+    assert_eq!(leftovers.count(), 2, "sessions and archive only");
+    assert!(sessions(&dir).join(&kept).is_dir());
+    assert!(dir.0.path().join("archive").join(&away).is_dir());
+    inbox.send(Post::Close).ok().unwrap();
 }
 
 #[test]

@@ -4,7 +4,7 @@ use super::daemon::{self, Owner};
 use lh_session::protocol::{Down, Up};
 use lh_testkit::{
     Captured, Peer, body, chat, default_shell, profile, response, sh, shell_entry, single, tempdir,
-    write,
+    tool_call, write,
 };
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -192,7 +192,7 @@ fn a_hidden_profile_is_left_out_of_the_list_and_started_by_its_name() {
     );
 
     // The list a person picks from is the profiles that do not say so.
-    let (mut owner, mut client) = Owner::start(root.path());
+    let (_owner, mut client) = Owner::start(root.path());
     client.send(&Up::Profiles { tag: 3 }).unwrap();
     let listed = loop {
         if let Down::Profiles { tag: 3, profiles } = daemon::next(&client) {
@@ -201,7 +201,6 @@ fn a_hidden_profile_is_left_out_of_the_list_and_started_by_its_name() {
     };
     assert_eq!(listed, ["shown"]);
     drop(client);
-    owner.stop(libc::SIGTERM);
 
     // Named, it is a profile as any other.
     let mut command = crate::lh(root.path());
@@ -226,11 +225,13 @@ fn a_hidden_profile_is_left_out_of_the_list_and_started_by_its_name() {
 fn a_hidden_profile_is_reached_by_an_agent_that_names_it() {
     let lead = Peer::start(vec![
         response(&chat(Some(json!([
-            json!({"index": 0, "id": "send", "type": "function", "function": {
-                "name": "agent",
-                "arguments": json!({"name": "w", "profile": "quiet", "prompt": "look"}).to_string()}}),
-            json!({"index": 1, "id": "wait", "type": "function", "function": {
-                "name": "agent", "arguments": json!({"wait": ["w"]}).to_string()}}),
+            tool_call(
+                0,
+                "send",
+                "agent",
+                json!({"name": "w", "profile": "quiet", "prompt": "look"})
+            ),
+            tool_call(1, "wait", "agent", json!({"wait": ["w"]})),
         ])))),
         response(&chat(None)),
     ]);

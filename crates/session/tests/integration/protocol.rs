@@ -485,7 +485,7 @@ fn a_live_question_keeps_its_frozen_loads() {
         }))
         .unwrap(),
     ];
-    let mut mirror = lh_session::client::Mirror::new("s", 4);
+    let mut mirror = lh_session::client::Mirror::new("s").paged(4);
     mirror.apply(
         Event::Head {
             next: 0,
@@ -577,7 +577,7 @@ fn mirror_catchup_preserves_usage_glance_and_history_and_resets_on_gap() {
     let log: Vec<Arc<Record>> = session.log.into_iter().map(Arc::new).collect();
 
     // Initial subscribe at after_turn_one, then page back to 0.
-    let mut mirror = Mirror::new("s", 128);
+    let mut mirror = Mirror::new("s").paged(128);
     let mut tag = 0;
     let subscribe = |after| {
         WantStep::Send(Up::Subscribe {

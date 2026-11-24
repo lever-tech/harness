@@ -31,6 +31,23 @@ fn prof(model: &str, endpoint: &str, extra: Value) -> Value {
     p
 }
 
+/// The parent's profile: the default shell and `agents`.
+fn lead(model: &str, url: &str, agents: Value) -> Value {
+    prof(
+        model,
+        url,
+        json!({"shells": default_shell(sh()), "agents": agents}),
+    )
+}
+
+/// A registry under `root` whose config holds `profiles`.
+fn configured(root: &Path, profiles: Value) -> Running {
+    let config = root.join("config.json");
+    write(&config, json!({ "profiles": profiles }));
+
+    Running::new(root, &config)
+}
+
 struct Running {
     inbox: Sender<Post>,
     thread: Option<JoinHandle<()>>,
@@ -224,20 +241,15 @@ fn delegate(
         response(&chat(None)),
     ]);
     let child = Peer::start(vec![says(answer)]);
-    let config = root.join("config.json");
-    write(
-        &config,
-        json!({"profiles":{
-            "parent": prof("parent-model", &parent.url, json!({
-                "shells": default_shell(sh()),
-                "agents": ["reviewer"],
-            })),
+    let running = configured(
+        root,
+        json!({
+            "parent": lead("parent-model", &parent.url, json!(["reviewer"])),
             "reviewer": prof("child-model", &child.url, json!({
                 "shells": [shell_entry("box", sh())],
             })),
-        }}),
+        }),
     );
-    let running = Running::new(root, &config);
     wait_completed(&running.prompt());
     drop(running);
 
@@ -320,18 +332,13 @@ fn stop_parent_releases_agent_wait_without_waiting_for_child() {
         started.send(()).unwrap();
         held.recv_timeout(lh_testkit::HANG).unwrap();
     });
-    let config = root.path().join("config.json");
-    write(
-        &config,
-        json!({"profiles":{
-            "parent": prof("m", &parent.url, json!({
-                "shells": default_shell(sh()),
-                "agents": ["reviewer"],
-            })),
+    let running = configured(
+        root.path(),
+        json!({
+            "parent": lead("m", &parent.url, json!(["reviewer"])),
             "reviewer": profile("m", &child.url),
-        }}),
+        }),
     );
-    let running = Running::new(root.path(), &config);
     let events = running.prompt();
     connected.recv_timeout(lh_testkit::HANG).unwrap();
     let mut stopped = false;
@@ -363,19 +370,14 @@ fn denied_profile_is_a_tool_error() {
         ),
         response(&chat(None)),
     ]);
-    let config = root.path().join("config.json");
-    write(
-        &config,
-        json!({"profiles":{
-            "parent": prof("m", &parent.url, json!({
-                "shells": default_shell(sh()),
-                "agents": ["reviewer"],
-            })),
+    let running = configured(
+        root.path(),
+        json!({
+            "parent": lead("m", &parent.url, json!(["reviewer"])),
             "reviewer": profile("m", "http://127.0.0.1:1"),
             "blocked": profile("m", "http://127.0.0.1:1"),
-        }}),
+        }),
     );
-    let running = Running::new(root.path(), &config);
     finished(&running.prompt(), |_| {});
     drop(running);
 
@@ -406,18 +408,13 @@ fn addressed_agent_load_is_appended_to_the_child_prompt() {
     ]);
     let parent = Peer::start(vec![response(&chat(Some(calls))), response(&chat(None))]);
     let child = Peer::start(vec![response(&chat(None))]);
-    let config = root.path().join("config.json");
-    write(
-        &config,
-        json!({"profiles":{
-            "parent": prof("m", &parent.url, json!({
-                "shells": default_shell(sh()),
-                "agents": ["reviewer"],
-            })),
+    let running = configured(
+        root.path(),
+        json!({
+            "parent": lead("m", &parent.url, json!(["reviewer"])),
             "reviewer": profile("m", &child.url),
-        }}),
+        }),
     );
-    let running = Running::new(root.path(), &config);
     wait_completed(&running.prompt());
     drop(running);
     let requests = child.finish();
@@ -455,18 +452,13 @@ fn oversized_agent_prompt_is_a_clear_error_and_never_starts_a_child() {
         ),
     ]);
     let parent = Peer::start(vec![response(&chat(Some(calls))), response(&chat(None))]);
-    let config = root.path().join("config.json");
-    write(
-        &config,
-        json!({"profiles":{
-            "parent": prof("m", &parent.url, json!({
-                "shells": default_shell(sh()),
-                "agents": ["reviewer"],
-            })),
+    let running = configured(
+        root.path(),
+        json!({
+            "parent": lead("m", &parent.url, json!(["reviewer"])),
             "reviewer": profile("m", "http://127.0.0.1:1"),
-        }}),
+        }),
     );
-    let running = Running::new(root.path(), &config);
     finished(&running.prompt(), |_| {});
     let (reply, answer) = mpsc::channel();
     running
@@ -694,20 +686,14 @@ fn multi_child_wait_exposes_parts_and_respects_known_given() {
 
     let alpha_peer = Peer::start(vec![says("alpha exact answer")]);
     let beta_peer = Peer::start(vec![says(&big_beta)]);
-    let config = root.path().join("config.json");
-    write(
-        &config,
-        json!({"profiles":{
-            "parent": prof("parent-model", &parent.url, json!({
-                "shells": default_shell(sh()),
-                "agents": ["a_prof", "b_prof"],
-            })),
+    let running = configured(
+        root.path(),
+        json!({
+            "parent": lead("parent-model", &parent.url, json!(["a_prof", "b_prof"])),
             "a_prof": profile("child-model", &alpha_peer.url),
             "b_prof": profile("child-model", &beta_peer.url),
-        }}),
+        }),
     );
-
-    let running = Running::new(root.path(), &config);
     let mut done_children = std::collections::BTreeSet::new();
     let watch = lh_daemon::actor::Sink::new(move |down: lh_session::protocol::Down| {
         if let lh_session::protocol::Down::Briefs { briefs } = down {
@@ -798,18 +784,13 @@ fn wait_store_without_value_leaves_name_unbound_and_refuses_later_load() {
         agent("stop_child", json!({"name":"review","stop":true})),
         response(&chat(None)),
     ]);
-    let config = root.path().join("config.json");
-    write(
-        &config,
-        json!({"profiles":{
-            "parent": prof("parent-model", &parent.url, json!({
-                "shells": default_shell(sh()),
-                "agents": ["reviewer"],
-            })),
+    let running = configured(
+        root.path(),
+        json!({
+            "parent": lead("parent-model", &parent.url, json!(["reviewer"])),
             "reviewer": profile("child-model", &child.url),
-        }}),
+        }),
     );
-    let running = Running::new(root.path(), &config);
     let events = running.prompt();
     connected.recv_timeout(lh_testkit::HANG).unwrap();
 
@@ -881,20 +862,14 @@ fn multi_child_wait_with_preface_exposes_only_finished_child_part() {
         stream.write_all(&replies[n]).unwrap();
     });
 
-    let config = root.path().join("config.json");
-    write(
-        &config,
-        json!({"profiles":{
-            "parent": prof("parent-model", &parent.url, json!({
-                "shells": default_shell(sh()),
-                "agents": ["a_prof", "b_prof"],
-            })),
+    let running = configured(
+        root.path(),
+        json!({
+            "parent": lead("parent-model", &parent.url, json!(["a_prof", "b_prof"])),
             "a_prof": profile("child-model", &alpha_peer.url),
             "b_prof": profile("child-model", &beta_peer.url),
-        }}),
+        }),
     );
-
-    let running = Running::new(root.path(), &config);
     let outcome = finished(&running.prompt(), |record| {
         if let Record::Message { message, .. } = record
             && message.tool_call_id.as_deref() == Some("stop_b")

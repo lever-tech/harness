@@ -429,7 +429,7 @@ mod mirror {
     #[test]
     fn it_reads_back_until_it_shows_a_turn_and_further_when_asked() {
         let records = two_turns();
-        let mut mirror = Mirror::new("s", 4);
+        let mut mirror = Mirror::new("s").paged(4);
 
         assert!(subscribes(&mut mirror));
         apply(&mut mirror, head(20));
@@ -460,7 +460,7 @@ mod mirror {
     #[test]
     fn a_missed_record_makes_it_subscribe_again_and_keep_what_still_follows() {
         let records = two_turns();
-        let mut mirror = Mirror::new("s", 64);
+        let mut mirror = Mirror::new("s").paged(64);
 
         apply(&mut mirror, head(15));
         read(&mut mirror, &records, false);
@@ -488,7 +488,7 @@ mod mirror {
     #[test]
     fn a_head_that_follows_a_loss_keeps_the_window() {
         let records = two_turns();
-        let mut mirror = Mirror::new("s", 4);
+        let mut mirror = Mirror::new("s").paged(4);
 
         apply(&mut mirror, head(20));
         read(&mut mirror, &records, false);
@@ -507,7 +507,7 @@ mod mirror {
     /// Records 12..20 as they came live, a byte each, after a head with a
     /// non-default glance and status.
     fn live(records: &[Arc<Record>]) -> Mirror {
-        let mut mirror = Mirror::new("s", 4);
+        let mut mirror = Mirror::new("s").paged(4);
         let glance = Glance {
             name: Some("review".into()),
             profile: "review".into(),

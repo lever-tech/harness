@@ -2117,19 +2117,19 @@ function loadDrafts(limit) {
 }
 
 function saveDrafts() {
-  const out = {};
+  const out = Object.create(null);
   let count = 0;
+  let size = 2;
 
   for (const [id, visit] of visits) {
     if (visit.draft === '') continue;
     if (count >= MAX_VISITED) break;
 
     // One that does not fit is not kept across a reload; the visits still hold it.
+    const entry = JSON.stringify(id).length + JSON.stringify(visit.draft).length + 2;
+    if (size + entry > DRAFTS_STORAGE_LIMIT) continue;
     out[id] = visit.draft;
-    if (JSON.stringify(out).length > DRAFTS_STORAGE_LIMIT) {
-      delete out[id];
-      continue;
-    }
+    size += entry;
     count += 1;
   }
 
@@ -2187,7 +2187,7 @@ function clearWarmthTick() {
 // The meta line says how long the cache stays warm, to the minute.
 function scheduleWarmthTick() {
   clearWarmthTick();
-  if (!bridge || fatal !== '' || !online(state) || !state?.meta?.includes('· warm ')) return;
+  if (!bridge || fatal !== '' || !online(state) || !/(^| · )warm /.test(state?.meta ?? '')) return;
   warmthTimer = setTimeout(() => {
     warmthTimer = 0;
     if (online(state)) syncSight(true);

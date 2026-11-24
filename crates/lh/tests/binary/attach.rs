@@ -482,7 +482,6 @@ fn attach_prompt_quit_and_reattach_keep_history_and_owner() {
     second.shown("finished");
     second.quit();
     assert!(owner.alive());
-    owner.stop(libc::SIGTERM);
     assert_eq!(provider.finish().len(), 1);
 }
 
@@ -490,7 +489,7 @@ fn attach_prompt_quit_and_reattach_keep_history_and_owner() {
 fn what_the_command_line_asks_for_is_done_in_the_session_it_opens() {
     let provider = Peer::start(vec![response(&chat(None))]);
     let root = fixture(&provider);
-    let (mut owner, connection) = Owner::start(root.path());
+    let (owner, connection) = Owner::start(root.path());
     drop(connection);
 
     let asked = ["--name", "errand", "--prompt", "said on the way in"];
@@ -518,7 +517,6 @@ fn what_the_command_line_asks_for_is_done_in_the_session_it_opens() {
         String::from_utf8_lossy(&refused.stderr)
     );
 
-    owner.stop(libc::SIGTERM);
     assert_eq!(provider.finish().len(), 1);
 }
 
@@ -539,7 +537,7 @@ fn attach_approval_allow_then_later_return_and_deny() {
         response(&chat(None)),
     ]);
     let root = fixture(&provider);
-    let (mut owner, connection) = Owner::start(root.path());
+    let (owner, connection) = Owner::start(root.path());
     drop(connection);
     let mut tty = Pty::attach(root.path(), &owner.state, None);
     let session = tty.session(&owner.state);
@@ -581,7 +579,6 @@ fn attach_approval_allow_then_later_return_and_deny() {
     );
     assert_eq!(policies[1].approval, Some(lh_core::policy::Approval::Deny));
     tty.quit();
-    owner.stop(libc::SIGTERM);
     assert_eq!(provider.finish().len(), 4);
 }
 
@@ -605,7 +602,7 @@ fn attach_pre_question_key_cannot_grant_approval() {
         }
     });
     let root = fixture(&provider);
-    let (mut owner, mut connection) = Owner::start(root.path());
+    let (owner, mut connection) = Owner::start(root.path());
     let mut tty = Pty::attach(root.path(), &owner.state, None);
     let session = tty.session(&owner.state);
     tty.send(b"go\r");
@@ -656,8 +653,6 @@ fn attach_pre_question_key_cannot_grant_approval() {
     tty.finished(&owner.state, &session, 1);
     assert!(!root.path().join("forbidden").exists());
     tty.quit();
-    drop(connection);
-    owner.stop(libc::SIGTERM);
     assert_eq!(provider.finish().len(), 2);
 }
 
@@ -815,7 +810,6 @@ fn an_unknown_session_on_a_pty_fails_before_changing_terminal_modes() {
     assert_eq!(after.c_cflag, tty.before.c_cflag);
     assert_eq!(after.c_cc, tty.before.c_cc);
     assert!(owner.alive());
-    owner.stop(libc::SIGTERM);
     assert!(provider.finish().is_empty());
 }
 
@@ -831,7 +825,7 @@ fn attach_rejects_invalid_keys_before_creating_a_daemon_session() {
         .insert("keys".into(), json!({"ctrl+i": "stop"}));
     write(&path, config);
 
-    let (mut owner, mut connection) = Owner::start(root.path());
+    let (owner, mut connection) = Owner::start(root.path());
     let mut tty = Pty::attach(root.path(), &owner.state, None);
     let mut status = None;
     tty.until("invalid-key exit", |tty| {
@@ -863,8 +857,6 @@ fn attach_rejects_invalid_keys_before_creating_a_daemon_session() {
         "attach created a session before validating keys: {briefs:?}"
     );
 
-    drop(connection);
-    owner.stop(libc::SIGTERM);
     assert!(provider.finish().is_empty());
 }
 

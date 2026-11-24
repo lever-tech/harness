@@ -259,6 +259,13 @@ fn create(dir: &Dir) -> Actor<Notes> {
     actor
 }
 
+/// A new session's actor, in a directory of its own.
+fn actor() -> (Dir, Actor<Notes>) {
+    let dir = Dir::new();
+    let actor = create(&dir);
+    (dir, actor)
+}
+
 fn open(dir: &Dir, ms: u64) -> Actor<Notes> {
     let path = dir.log();
     let (actor, _mailbox) = Actor::open(&dir.0, config(), Notes::at(&path), now(ms)).unwrap();
@@ -320,8 +327,7 @@ fn read_before(actor: &mut Actor<Notes>, before: u64, limit: usize) -> (u64, Vec
 
 #[test]
 fn nothing_leaves_before_it_is_written() {
-    let dir = Dir::new();
-    let mut actor = create(&dir);
+    let (dir, mut actor) = actor();
     let events = subscribe(&mut actor, 64);
 
     assert!(actor.deliver(prompt(1, "hello"), now(1_000)));
@@ -363,8 +369,7 @@ fn nothing_leaves_before_it_is_written() {
 
 #[test]
 fn a_view_pages_the_history() {
-    let dir = Dir::new();
-    let mut actor = create(&dir);
+    let (_dir, mut actor) = actor();
 
     actor.deliver(prompt(1, "hello"), now(1_000));
     actor.deliver(replied(1, answer("hi")), now(1_500));
@@ -386,9 +391,7 @@ fn a_view_pages_the_history() {
 
 #[test]
 fn a_reopened_session_goes_on() {
-    let dir = Dir::new();
-
-    let mut actor = create(&dir);
+    let (dir, mut actor) = actor();
     actor.deliver(prompt(1, "hello"), now(1_000));
     actor.deliver(replied(1, answer("hi")), now(1_500));
     drop(actor);
@@ -412,8 +415,7 @@ fn a_reopened_session_goes_on() {
 
 #[test]
 fn a_log_has_one_owner() {
-    let dir = Dir::new();
-    let actor = create(&dir);
+    let (dir, actor) = actor();
 
     let second = Log::open(&dir.0).map(|_| ());
     assert_eq!(second.unwrap_err().name(), "SessionBusy");
@@ -461,9 +463,7 @@ fn a_broken_line_inside_fails_the_open() {
 
 #[test]
 fn a_crash_inside_a_command_is_told_to_the_model() {
-    let dir = Dir::new();
-
-    let mut actor = create(&dir);
+    let (dir, mut actor) = actor();
     actor.deliver(prompt(1, "list"), now(1_000));
     actor.deliver(replied(1, calls(&[("a", "ls"), ("b", "pwd")])), now(1_500));
 
@@ -501,8 +501,7 @@ fn a_crash_inside_a_command_is_told_to_the_model() {
 
 #[test]
 fn a_view_that_falls_behind_is_dropped() {
-    let dir = Dir::new();
-    let mut actor = create(&dir);
+    let (_dir, mut actor) = actor();
 
     let slow = subscribe(&mut actor, 2);
     let fast = subscribe(&mut actor, 64);
@@ -605,11 +604,10 @@ fn catch_up(actor: &mut Actor<Notes>, events: &Receiver<Event>, mirror: &mut Mir
 
 #[test]
 fn a_view_that_joins_late_holds_what_one_there_from_the_start_does() {
-    let dir = Dir::new();
-    let mut actor = create(&dir);
+    let (_dir, mut actor) = actor();
 
     let early_events = subscribe(&mut actor, 64);
-    let mut early = Mirror::new("s", 4);
+    let mut early = Mirror::new("s").paged(4);
 
     actor.deliver(prompt(1, "hello"), now(1_000));
     actor.deliver(replied(1, answer("hi")), now(1_500));
@@ -626,7 +624,7 @@ fn a_view_that_joins_late_holds_what_one_there_from_the_start_does() {
 
     // It joins while the second reply streams, and reads back in pages.
     let late_events = subscribe(&mut actor, 64);
-    let mut late = Mirror::new("s", 4);
+    let mut late = Mirror::new("s").paged(4);
 
     actor.deliver(delta("llo"), now(2_300));
 
@@ -698,8 +696,7 @@ fn reopening_sweeps_only_unfinished_objects() {
 
 #[test]
 fn a_profile_is_read_by_the_workers_and_taken_up_only_once_the_session_has_it() {
-    let dir = Dir::new();
-    let mut actor = create(&dir);
+    let (dir, mut actor) = actor();
     let (taken, events) = channel();
     let profile = |name: &str| {
         let change = SettingsChange {
@@ -829,8 +826,7 @@ fn a_profile_is_read_by_the_workers_and_taken_up_only_once_the_session_has_it() 
 
 #[test]
 fn a_parent_hears_that_its_message_was_not_taken() {
-    let dir = Dir::new();
-    let mut actor = create(&dir);
+    let (dir, mut actor) = actor();
     let events = subscribe(&mut actor, 64);
     let (sender, taken) = channel();
 
@@ -871,8 +867,7 @@ fn a_parent_hears_that_its_message_was_not_taken() {
 
 #[test]
 fn a_prompt_sent_with_files_is_kept_with_their_text_or_refused() {
-    let dir = Dir::new();
-    let mut actor = create(&dir);
+    let (dir, mut actor) = actor();
     let events = subscribe(&mut actor, 64);
     let (sender, taken) = channel();
     let sent = |actor: &mut Actor<Notes>, key, load: &[&str]| {
@@ -921,8 +916,7 @@ fn a_prompt_sent_with_files_is_kept_with_their_text_or_refused() {
 
 #[test]
 fn profile_and_shell_switches_during_a_warm_are_refused_before_reading() {
-    let dir = Dir::new();
-    let mut actor = create(&dir);
+    let (_dir, mut actor) = actor();
     let (taken, events) = channel();
     let (warm_done, _warm_events) = channel();
 
@@ -985,8 +979,7 @@ fn profile_and_shell_switches_during_a_warm_are_refused_before_reading() {
 fn two_hundred_records_page_in_two_round_trips() {
     use lh_session::protocol::PAGE_RECORDS;
 
-    let dir = Dir::new();
-    let mut actor = create(&dir);
+    let (_dir, mut actor) = actor();
     let mut turn = 1u64;
     while actor.machine().state().next() < 200 {
         actor.deliver(prompt(turn, &format!("msg-{turn}")), now(turn * 100));
@@ -1002,7 +995,7 @@ fn two_hundred_records_page_in_two_round_trips() {
         "total={total}"
     );
     let events = subscribe(&mut actor, 64);
-    let mut mirror = Mirror::new("s", PAGE_RECORDS);
+    let mut mirror = Mirror::new("s");
     for event in events.try_iter() {
         mirror.apply(event, None, 0, 0);
     }
@@ -1099,11 +1092,10 @@ fn reconnect_subscribe_catchup_preserves_usage_glance_and_history_and_resets_whe
     use lh_core::usage::Usage;
     use lh_session::protocol::PAGE_RECORDS;
 
-    let dir = Dir::new();
-    let mut actor = create(&dir);
+    let (_dir, mut actor) = actor();
 
     let events_1 = subscribe(&mut actor, 64);
-    let mut mirror = Mirror::new("s", PAGE_RECORDS);
+    let mut mirror = Mirror::new("s");
     catch_up(&mut actor, &events_1, &mut mirror, true);
 
     let mut reply_1 = answer("first");
@@ -1193,8 +1185,7 @@ fn reconnect_subscribe_catchup_preserves_usage_glance_and_history_and_resets_whe
 fn event_status_publishes_runtime_transitions_for_pending_settings_rewind_and_compact() {
     use lh_core::model::Effort;
 
-    let dir = Dir::new();
-    let mut actor = create(&dir);
+    let (_dir, mut actor) = actor();
     let events = subscribe(&mut actor, 64);
     let _head: Vec<_> = events.try_iter().collect();
 

@@ -34,9 +34,10 @@ impl Coordinator {
             self.previous_selected = Some(old_id);
         }
         if let Some(old) = self.current_mut() {
-            old.tracked.forget_dwell();
+            old.mirror.forget_dwell();
         }
         self.stopping = false;
+        self.asking = None;
         self.selected = session;
         self.roster_dirty = true;
         self.blocks_dirty = true;
@@ -49,7 +50,7 @@ impl Coordinator {
             match self.mirrors.get_mut(&id) {
                 Some(hot) => {
                     hot.last_used = tick;
-                    hot.tracked.forget_dwell();
+                    hot.mirror.forget_dwell();
                 }
                 None => {
                     self.mirrors
@@ -70,7 +71,7 @@ impl Coordinator {
                 .mirrors
                 .iter()
                 .filter(|(id, hot)| {
-                    self.selected.as_deref() != Some(id.as_str()) && hot.tracked.pending().is_none()
+                    self.selected.as_deref() != Some(id.as_str()) && hot.mirror.pending().is_none()
                 })
                 .min_by_key(|(_, hot)| hot.last_used)
                 .map(|(id, _)| id.clone());
@@ -144,7 +145,7 @@ impl Coordinator {
         let Some(hot) = self.mirrors.get_mut(session) else {
             return;
         };
-        let session_profile = &hot.tracked.glance.profile;
+        let session_profile = &hot.mirror.glance.profile;
         let load = if self.loadable_profile.as_deref() == Some(session_profile.as_str()) {
             Loadable::mentioned(&text, &self.loadable)
         } else {
@@ -153,7 +154,7 @@ impl Coordinator {
         self.key = self.key.saturating_add(1);
         let (key, generation) = (self.key, self.generation);
         let up = hot
-            .tracked
+            .mirror
             .send_prompt(&mut self.tag, key, text, load, generation);
         self.send(up);
         self.submitted = true;
@@ -178,7 +179,7 @@ impl Coordinator {
         let Some(hot) = self.mirrors.get_mut(&pending_session) else {
             return;
         };
-        if let Some(up) = hot.tracked.retry_prompt(&mut tag, generation) {
+        if let Some(up) = hot.mirror.retry_prompt(&mut tag, generation) {
             self.tag = tag;
             self.send(up);
         }
@@ -235,7 +236,7 @@ impl Coordinator {
             note,
         });
         if let Some(hot) = self.mirrors.get_mut(session) {
-            hot.tracked.mark_answered(asking.wire);
+            hot.mirror.mark_answered(asking.wire);
         }
         self.stopping = false;
     }
@@ -273,10 +274,10 @@ impl Coordinator {
         let Some(hot) = self.mirrors.get_mut(session) else {
             return;
         };
-        if hot.tracked.reading() {
+        if hot.mirror.reading() {
             return;
         }
-        if hot.projection_cut || !hot.tracked.earlier_fits() {
+        if hot.projection_cut || !hot.mirror.earlier_fits() {
             self.notice = Some("earlier history is outside this window's limit".into());
             return;
         }
@@ -314,9 +315,9 @@ impl Coordinator {
                 return;
             };
             let eligible = eligible.filter(|seq| {
-                hot.visible_end == Some(*seq) && hot.tracked.seen() != Some(*seq) && ready
+                hot.visible_end == Some(*seq) && hot.mirror.seen() != Some(*seq) && ready
             });
-            hot.tracked.sample_seen(eligible, now_ms)
+            hot.mirror.sample_seen(eligible, now_ms)
         };
 
         if let Some(up) = up {
@@ -331,8 +332,8 @@ impl Coordinator {
             .mirrors
             .values_mut()
             .find_map(|hot| {
-                let pending = hot.tracked.settle(tag)?;
-                Some((hot.tracked.session().to_owned(), pending.text))
+                let pending = hot.mirror.settle(tag)?;
+                Some((hot.mirror.session().to_owned(), pending.text))
             })
             .or_else(|| {
                 let (session, pending) = self.stranded.take_if(|(_, p)| p.tag == tag)?;
