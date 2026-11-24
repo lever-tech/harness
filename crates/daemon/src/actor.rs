@@ -22,7 +22,7 @@ use lh_session::{
     machine::{
         Config, Effect, Input, Job, Machine, Now, Outside, Request, settings::SettingsChange,
     },
-    protocol::{Event, Glance, Runtime, Stream, WireError},
+    protocol::{Asked, Event, Glance, Runtime, Stream, WireError},
     record::{Record, Seq, VERSION},
     roster::Ended,
 };
@@ -230,6 +230,8 @@ pub struct Report {
     pub phase: Option<Phase>,
     /// The call that turn is at.
     pub call: Option<String>,
+    /// The call waiting on approval, whole, when the turn is in `Phase::Approval`.
+    pub asked: Option<Asked>,
     /// How the last turn ended, while no turn runs.
     pub ended: Option<Ended>,
     /// The last thing the model said in that turn.
@@ -306,6 +308,7 @@ fn read_brief(dir: &Directory, expected: BriefKey) -> Option<Report> {
         context_used: None,
         phase: None,
         call: None,
+        asked: None,
         ended: cached.ended,
         answer: cached.answer.map(Arc::from),
         views: 0,
@@ -354,6 +357,7 @@ impl Report {
             context_used: None,
             phase: None,
             call: None,
+            asked: None,
             ended: state.ended().cloned(),
             answer: state.last_answer().cloned(),
             views: 0,
@@ -425,8 +429,8 @@ pub struct Actor<W> {
     /// Whoever asked for the warm request that is out, until it ends.
     warming: Option<Sink<Taken>>,
     watcher: Option<Watcher>,
-    /// What the last report was about: records, phase, views, mark.
-    told: (Seq, Option<At>, usize, u64),
+    /// What the last report was about: records, phase, waiting approval, views, mark.
+    told: (Seq, Option<At>, Option<String>, usize, u64),
     mark: u64,
     fault: Option<String>,
     /// The directory each shell ran in before, by name: where a target of
@@ -550,7 +554,7 @@ impl<W: Workers> Actor<W> {
             shown,
             warming: None,
             watcher: None,
-            told: (0, None, 0, 0),
+            told: (0, None, None, 0, 0),
             mark: 0,
             fault: None,
             previous_cwd: BTreeMap::new(),
@@ -1071,7 +1075,17 @@ impl<W: Workers> Actor<W> {
             return;
         };
 
-        let about = (self.log.len(), at, self.subscribers.len(), self.mark);
+        let asked = (!gone && self.fault.is_none())
+            .then(|| self.machine.waiting_approval())
+            .flatten();
+        let asked_id = asked.as_ref().map(|asked| asked.call.id.clone());
+        let about = (
+            self.log.len(),
+            at,
+            asked_id,
+            self.subscribers.len(),
+            self.mark,
+        );
         if about == self.told && !gone && !always {
             return;
         }
@@ -1086,6 +1100,7 @@ impl<W: Workers> Actor<W> {
             context_used: self.machine.compaction_context(),
             phase,
             call: call.flatten(),
+            asked,
             ended: state.ended().cloned(),
             answer: state.last_answer().cloned(),
             views: self.subscribers.len(),

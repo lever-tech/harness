@@ -843,3 +843,6 @@ mod warming;
 
 /// Taking queued prompts back into the draft.
 mod withdrawing;
+
+/// Descendant approvals surface in every ancestor's approval queue.
+mod approvals;

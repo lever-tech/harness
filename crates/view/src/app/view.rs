@@ -48,8 +48,9 @@ pub(super) struct View {
     /// Where the keys go when no menu and no question takes them: the
     /// draft or the history.
     pub(super) base: Focus,
-    /// The call whose question the person put off.
-    pub(super) deferred: Option<String>,
+    /// Calls whose questions the person put off in this view, keyed by
+    /// asking session id (`session -> call_id`).
+    pub(super) deferred: BTreeMap<String, String>,
     /// A rewind asked for under this key, and the prompt that comes back
     /// to the draft once the session has gone back.
     pub(super) rewinding: Option<(u64, String)>,
@@ -78,7 +79,7 @@ impl View {
             zoom: page::Zoom::default(),
             composer: Composer::new(),
             base: Focus::Composer,
-            deferred: None,
+            deferred: BTreeMap::new(),
             rewinding: None,
             warming: None,
             withdrawing: BTreeSet::new(),
@@ -195,7 +196,7 @@ impl View {
         // A later call may bear the same name: only the question still
         // standing is the one answered or put off.
         if self.mirror.question.is_none() {
-            self.deferred = None;
+            self.deferred.remove(&self.session);
         }
 
         told

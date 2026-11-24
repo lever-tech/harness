@@ -230,12 +230,13 @@ impl Coordinator {
         }
 
         self.send(Up::Answer {
-            session: session.to_owned(),
+            session: asking.session.clone(),
             call: asking.wire.clone(),
             approval,
             note,
         });
-        if let Some(hot) = self.mirrors.get_mut(session) {
+        self.approvals.mark_answered(&asking.session, &asking.wire);
+        if let Some(hot) = self.mirrors.get_mut(&asking.session) {
             hot.mirror.mark_answered(asking.wire);
         }
         self.stopping = false;

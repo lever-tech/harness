@@ -202,6 +202,10 @@ impl App {
 
         for session in sessions {
             self.briefs.remove(session);
+            self.approvals.remove(session);
+            for view in self.views() {
+                view.deferred.remove(session);
+            }
 
             let held = self.hidden.remove(session).is_some();
             if held || *session == self.view.session {
@@ -263,8 +267,10 @@ impl App {
 
         // Only this one does, or none.
         if count == usize::from(here.is_some()) {
-            if self.view.deferred.take().is_none() {
+            if self.view.deferred.is_empty() {
                 self.tell("no other session needs you".into());
+            } else {
+                self.view.deferred.clear();
             }
             return;
         }
@@ -278,7 +284,7 @@ impl App {
         let session = needing[to].id.clone();
 
         self.show(&session);
-        self.view.deferred = None;
+        self.view.deferred.clear();
     }
 
     /// Asks for a new session of `profile`, or of the owner's default with

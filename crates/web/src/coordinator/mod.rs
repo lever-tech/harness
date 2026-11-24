@@ -110,8 +110,10 @@ impl HotMirror {
     }
 }
 
-/// The question a person is asked, with the name the answer must carry.
+/// The question a person is asked, with the session and call the answer
+/// must carry.
 struct Asking {
+    session: String,
     wire: String,
     out: QuestionOut,
 }
@@ -136,6 +138,8 @@ pub struct Coordinator {
     /// The next `briefs` is the whole list, not news of it.
     snapshot: bool,
     briefs: BTreeMap<String, Brief>,
+    /// Active approvals across the session tree, in arrival order.
+    approvals: lh_session::approvals::Approvals,
     selected: Option<String>,
     /// Session shown before the current one, for `Action::Before`.
     previous_selected: Option<String>,
@@ -203,6 +207,7 @@ impl Default for Coordinator {
             watched: false,
             snapshot: false,
             briefs: BTreeMap::new(),
+            approvals: lh_session::approvals::Approvals::default(),
             selected: None,
             previous_selected: None,
             mirrors: BTreeMap::new(),

@@ -227,3 +227,75 @@ fn direct_multiline_child_input_is_delivered_once_before_the_parent_wait_finishe
         queued
     );
 }
+
+#[test]
+fn child_approvals_are_queued_and_answered_from_the_root_session() {
+    let calls = json!([
+        lh_testkit::tool_call(
+            0,
+            "send-a",
+            "agent",
+            json!({"name": "a", "profile": "worker-a", "prompt": "run a"})
+        ),
+        lh_testkit::tool_call(
+            1,
+            "send-b",
+            "agent",
+            json!({"name": "b", "profile": "worker-b", "prompt": "run b"})
+        ),
+        lh_testkit::tool_call(2, "wait-a", "agent", json!({"wait": ["a"]})),
+        lh_testkit::tool_call(3, "wait-b", "agent", json!({"wait": ["b"]})),
+    ]);
+    let lead = Peer::start(vec![response(&chat(Some(calls))), response(&chat(None))]);
+    let worker_a = Peer::start(vec![
+        response(&chat(Some(json!([call(0, "call-a", "echo from-child-a")])))),
+        response(&chat(None).replace("finished", "alpha-done")),
+    ]);
+    let worker_b = Peer::start(vec![
+        response(&chat(Some(json!([call(0, "call-b", "echo from-child-b")])))),
+        response(&chat(None).replace("finished", "beta-done")),
+    ]);
+
+    let root = fixture(&lead);
+    let path = root.path().join("config.json");
+    let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    config["default"] = json!("fixture");
+    for (name, url) in [("worker-a", &worker_a.url), ("worker-b", &worker_b.url)] {
+        config["profiles"][name] = config["profiles"]["fixture"].clone();
+        config["profiles"][name]["model"]["provider"]["endpoint"] = json!(url);
+        config["profiles"][name]["policy"] = json!({"shell": "ask"});
+    }
+    config["profiles"]["fixture"]["agents"] = json!(["worker-a", "worker-b"]);
+    config["profiles"]["fixture"]["policy"] = json!({"agent": "allow"});
+    write(&path, config);
+
+    let (owner, connection) = Owner::start(root.path());
+    drop(connection);
+
+    let mut term = Pty::attach(root.path(), &owner.state, None);
+    let session = term.session(&owner.state);
+    term.send(b"delegate both\r");
+
+    // Both children ask for shell approval; both appear in the root's queue.
+    term.shown("allow (1/2)?");
+    term.shown(ANSWERS);
+
+    // Approve the first child directly from the root session.
+    term.send(b"y");
+    term.shown("allow? ");
+
+    // Approve the second child directly from the root session.
+    term.send(b"y");
+    term.finished(&owner.state, &session, 1);
+    term.quit();
+
+    assert_eq!(turns(&owner.state, &format!("{session}/a")), 1);
+    assert_eq!(turns(&owner.state, &format!("{session}/b")), 1);
+
+    let requests = lead.finish();
+    let waited = lh_testkit::body(&requests[1]).to_string();
+    assert!(waited.contains("alpha-done"), "{waited}");
+    assert!(waited.contains("beta-done"), "{waited}");
+    assert_eq!(worker_a.finish().len(), 2);
+    assert_eq!(worker_b.finish().len(), 2);
+}

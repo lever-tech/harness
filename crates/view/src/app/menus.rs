@@ -28,6 +28,11 @@ pub(super) enum StageKind {
     List,
     /// The command that what is typed is for, when the text is the choice.
     Text(Action),
+    /// A denial note bound to the specific waiting approval that opened it.
+    Explain {
+        session: String,
+        call: String,
+    },
     /// It lists files of a mount to send along with the prompt.
     Load,
     /// It lists the sessions, and is kept up to what is known of them.
@@ -150,12 +155,22 @@ impl App {
         Some(match (command.argument, command.action) {
             (Argument::None, _) => return None,
 
-            // There is nobody to tell.
-            (_, Action::Explain) if self.view.mirror.unanswered().is_none() => return None,
-
             (Argument::Text, Action::Name) => typed("name", glance.name.as_deref().unwrap_or("")),
             (Argument::Text, Action::Explain) => {
-                stage(Menu::new("deny · what to do instead", Vec::new()).multiline())
+                let (session, call) = self.waiting_target()?;
+                let title = match lh_session::approvals::relative_child(&self.view.session, session)
+                {
+                    Some(child) => format!("deny {child} · what to do instead"),
+                    None => "deny · what to do instead".into(),
+                };
+
+                Stage {
+                    menu: Menu::new(&title, Vec::new()).multiline(),
+                    kind: StageKind::Explain {
+                        session: session.to_owned(),
+                        call: call.to_owned(),
+                    },
+                }
             }
             (Argument::Text, Action::Compact) => {
                 stage(Menu::new(&default_title(), Vec::new()).multiline())
@@ -353,10 +368,23 @@ impl App {
         let chosen =
             chosen.filter(|_| !(typed && matches!(stage.kind, StageKind::Text(Action::Shell))));
 
+        if let StageKind::Explain { session, call } = &stage.kind
+            && chosen.is_none()
+        {
+            let (session, call) = (session.clone(), call.clone());
+            let text = stage.menu.query().trim().to_owned();
+            let note = (!text.is_empty()).then_some(text);
+
+            self.menus.clear();
+            self.answer_target(session, call, Approval::Deny, note, intents);
+            return;
+        }
+
         let text_action = match stage.kind {
             StageKind::Text(action) => Some(action),
             StageKind::Load => Some(Action::Load),
-            StageKind::List
+            StageKind::Explain { .. }
+            | StageKind::List
             | StageKind::Sessions
             | StageKind::Search { .. }
             | StageKind::Held(_) => None,
@@ -555,8 +583,6 @@ impl App {
             }
 
             Action::Shell => self.launch(&text.unwrap_or_default(), intents),
-
-            Action::Explain => self.answer(Approval::Deny, text, intents),
 
             // No profile is the owner's default.
             Action::New => self.create(text.unwrap_or_default(), intents),

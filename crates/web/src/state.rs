@@ -170,6 +170,17 @@ pub struct QuestionOut {
     /// What the answer of this exchange must say: it is about this call in
     /// this session on this connection, and no other.
     pub token: String,
+    /// The session whose call waits for approval (the selected session or a
+    /// descendant beneath it).
+    pub session: String,
+    /// Relative child path beneath the selected session, or `None` when the
+    /// selected session itself is asking.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    /// Total unanswered approvals queued in this subtree when more than one
+    /// waits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queued: Option<usize>,
     /// The tool as the model called it.
     pub tool: String,
     /// Its arguments, exactly as they were recorded.

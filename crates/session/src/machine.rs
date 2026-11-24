@@ -513,6 +513,14 @@ impl Machine {
         }
     }
 
+    /// The call waiting for approval, whole, for reports to watchers and ancestors.
+    pub fn waiting_approval(&self) -> Option<crate::protocol::Asked> {
+        match &self.stage {
+            Stage::Approval(reply) => reply.waiting(),
+            _ => None,
+        }
+    }
+
     pub fn fault(&self) -> Option<&Error> {
         self.fault.as_ref()
     }

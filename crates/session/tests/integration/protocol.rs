@@ -9,7 +9,7 @@ use lh_core::{
 };
 use lh_session::{
     machine::{Delta, Live},
-    protocol::{Down, Event, Glance, Launch, Loadable, Runtime, Up, VERSION, WireError},
+    protocol::{Asked, Down, Event, Glance, Launch, Loadable, Runtime, Up, VERSION, WireError},
     record::{Outcome, Record},
     roster::{Brief, Ended},
 };
@@ -414,6 +414,18 @@ fn every_message_down_reads_back_as_it_was() {
     });
     downs.push(Down::Deleted {
         sessions: vec!["abcd1234".into(), "abcd1234/review".into()],
+    });
+    downs.push(Down::Asked {
+        session: "abcd1234/review".into(),
+        asked: Some(Asked {
+            call: lh_core::conversation::Call::shell("c1".into(), r#"{"command":"ls"}"#.into()),
+            why: "no shell rule matches: ask".into(),
+            loads: Vec::new(),
+        }),
+    });
+    downs.push(Down::Asked {
+        session: "abcd1234/review".into(),
+        asked: None,
     });
 
     let written: Vec<Value> = downs.iter().map(written).collect();
