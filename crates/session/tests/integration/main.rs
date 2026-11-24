@@ -1,6 +1,7 @@
 //! Session integration tests share one executable and one common module.
 mod common;
 
+mod audit;
 mod calls;
 mod compaction;
 mod glance;

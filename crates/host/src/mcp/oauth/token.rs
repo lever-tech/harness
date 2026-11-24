@@ -24,7 +24,7 @@ fn exchange(
     client_id: &str,
     previous: Option<String>,
     scopes: &[String],
-    login_id: Option<String>,
+    login_id: String,
     until: Until<'_>,
 ) -> Result<std::result::Result<Token, u16>> {
     lh_config::layer::mcp_oauth_url(endpoint)?;
@@ -61,7 +61,7 @@ fn exchange(
         refresh_at_ms: issued.saturating_add(grant.expires_in * 900),
         scopes: received,
         client_id: client_id.into(),
-        token_endpoint: Some(endpoint.into()),
+        token_endpoint: endpoint.into(),
         login_id,
     };
     token.validate()?;
@@ -77,7 +77,7 @@ pub(super) fn grant(
     client_id: &str,
     previous: Option<String>,
     scopes: &[String],
-    login_id: Option<String>,
+    login_id: String,
     until: Until<'_>,
 ) -> Result<Token> {
     exchange(

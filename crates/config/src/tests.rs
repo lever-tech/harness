@@ -523,129 +523,80 @@ fn schema_docs_and_limits_agree_with_shared_constants() {
         MAX_RUNNING_AGENTS_DEFAULT, MAX_RUNNING_AGENTS_LIMIT, MCP_TIMEOUT_S, MODEL_ID_LIMIT,
         RETRY_BUDGET_S_DEFAULT, RETRY_BUDGET_S_LIMIT,
     };
-    use lh_core::{argv, conversation::TIMEOUT_LIMIT};
+    use lh_core::{
+        argv::{
+            ENV_BYTES_LIMIT, ENV_LIMIT, LAUNCHER_LIMIT, SHELL_LIMIT, SHELL_OUTPUT_BYTES,
+            SHELL_TIMEOUT_S,
+        },
+        conversation::TIMEOUT_LIMIT,
+    };
 
-    let field = |record: &str, name: &str| {
-        crate::schema::RECORDS
+    let timeout = Some(format!("1 to {TIMEOUT_LIMIT}"));
+    for (field, text, takes) in [
+        (
+            "Provider.api_key_command",
+            format!("at most {API_KEY_COMMAND_LIMIT} bytes"),
+            None,
+        ),
+        (
+            "Profile.compact_reserve",
+            format!("default {COMPACT_RESERVE_DEFAULT}"),
+            None,
+        ),
+        (
+            "Profile.max_running_agents",
+            format!("default {MAX_RUNNING_AGENTS_DEFAULT}"),
+            Some(format!("1 to {MAX_RUNNING_AGENTS_LIMIT}")),
+        ),
+        (
+            "Profile.retry_budget_s",
+            format!("default {RETRY_BUDGET_S_DEFAULT} seconds"),
+            Some(format!("0 to {RETRY_BUDGET_S_LIMIT}")),
+        ),
+        ("Model.id", format!("1 to {MODEL_ID_LIMIT} bytes"), None),
+        (
+            "Model.extra_body",
+            format!("at most {EXTRA_BODY_LIMIT} bytes"),
+            None,
+        ),
+        ("Profile.shells", format!("at most {SHELL_LIMIT}"), None),
+        (
+            "Shell.command",
+            format!("at most {LAUNCHER_LIMIT} bytes"),
+            None,
+        ),
+        (
+            "Shell.env",
+            format!("at most {ENV_LIMIT} and {ENV_BYTES_LIMIT} bytes"),
+            None,
+        ),
+        (
+            "Shell.timeout_s",
+            format!("default {SHELL_TIMEOUT_S} seconds"),
+            timeout.clone(),
+        ),
+        (
+            "Shell.output_bytes",
+            format!("default {SHELL_OUTPUT_BYTES} bytes"),
+            None,
+        ),
+        (
+            "Server.timeout_s",
+            format!("default {MCP_TIMEOUT_S} seconds"),
+            timeout,
+        ),
+    ] {
+        let (record, name) = field.split_once('.').unwrap();
+        let entry = crate::schema::RECORDS
             .iter()
             .find(|(record_name, _)| *record_name == record)
             .and_then(|(_, fields)| fields.iter().find(|entry| entry.name == name))
-            .expect("schema field")
-    };
-
-    let api_key = field("Provider", "api_key_command");
-    assert!(
-        api_key
-            .doc
-            .contains(&format!("at most {API_KEY_COMMAND_LIMIT} bytes")),
-        "{}",
-        api_key.doc
-    );
-
-    let reserve = field("Profile", "compact_reserve");
-    assert!(
-        reserve
-            .doc
-            .contains(&format!("default {COMPACT_RESERVE_DEFAULT}")),
-        "{}",
-        reserve.doc
-    );
-
-    let max_agents = field("Profile", "max_running_agents");
-    assert_eq!(max_agents.takes, format!("1 to {MAX_RUNNING_AGENTS_LIMIT}"));
-    assert!(
-        max_agents
-            .doc
-            .contains(&format!("default {MAX_RUNNING_AGENTS_DEFAULT}")),
-        "{}",
-        max_agents.doc
-    );
-
-    let retry = field("Profile", "retry_budget_s");
-    assert_eq!(retry.takes, format!("0 to {RETRY_BUDGET_S_LIMIT}"));
-    assert!(
-        retry
-            .doc
-            .contains(&format!("default {RETRY_BUDGET_S_DEFAULT} seconds")),
-        "{}",
-        retry.doc
-    );
-
-    let model_id = field("Model", "id");
-    assert!(
-        model_id
-            .doc
-            .contains(&format!("1 to {MODEL_ID_LIMIT} bytes")),
-        "{}",
-        model_id.doc
-    );
-
-    let extra_body = field("Model", "extra_body");
-    assert!(
-        extra_body
-            .doc
-            .contains(&format!("at most {EXTRA_BODY_LIMIT} bytes")),
-        "{}",
-        extra_body.doc
-    );
-
-    let shells = field("Profile", "shells");
-    assert!(
-        shells
-            .doc
-            .contains(&format!("at most {}", argv::SHELL_LIMIT)),
-        "{}",
-        shells.doc
-    );
-
-    let shell_cmd = field("Shell", "command");
-    assert!(
-        shell_cmd
-            .doc
-            .contains(&format!("at most {} bytes", argv::LAUNCHER_LIMIT)),
-        "{}",
-        shell_cmd.doc
-    );
-
-    let shell_env = field("Shell", "env");
-    assert!(
-        shell_env.doc.contains(&format!(
-            "at most {} and {} bytes",
-            argv::ENV_LIMIT,
-            argv::ENV_BYTES_LIMIT
-        )),
-        "{}",
-        shell_env.doc
-    );
-
-    let shell_timeout = field("Shell", "timeout_s");
-    assert_eq!(shell_timeout.takes, format!("1 to {TIMEOUT_LIMIT}"));
-    assert!(
-        shell_timeout
-            .doc
-            .contains(&format!("default {} seconds", argv::SHELL_TIMEOUT_S)),
-        "{}",
-        shell_timeout.doc
-    );
-
-    let shell_output = field("Shell", "output_bytes");
-    assert!(
-        shell_output
-            .doc
-            .contains(&format!("default {} bytes", argv::SHELL_OUTPUT_BYTES)),
-        "{}",
-        shell_output.doc
-    );
-
-    let server_timeout = field("Server", "timeout_s");
-    assert_eq!(server_timeout.takes, format!("1 to {TIMEOUT_LIMIT}"));
-    assert!(
-        server_timeout
-            .doc
-            .contains(&format!("default {MCP_TIMEOUT_S} seconds")),
-        "{}",
-        server_timeout.doc
-    );
+            .expect("schema field");
+        assert!(entry.doc.contains(&text), "{field}: {}", entry.doc);
+        if let Some(takes) = takes {
+            assert_eq!(entry.takes, takes, "{field}");
+        }
+    }
 
     // PROVIDER, MODEL, and PROFILE have disjoint field names so Record::owns is unambiguous.
     for (left, right) in [
