@@ -489,7 +489,7 @@ fn walk(units: &[Unit], depth: usize, zoom: Zoom, fresh: &Fresh, blocks: &mut Ve
             Unit::Work(node, steps) => {
                 work(node, &node.children, steps, depth, zoom, fresh, blocks)
             }
-            Unit::Arriving(arriving) => blocks.push(arrival(*arriving, depth, fresh)),
+            Unit::Arriving(arriving) => blocks.push(arrival(*arriving, depth, zoom, fresh)),
         }
     }
 }
@@ -511,13 +511,13 @@ fn work(
 
         // A step that stands alone keeps the place the list would have.
         ([only], []) => nodes(std::slice::from_ref(only), depth, zoom, &[], fresh, blocks),
-        ([], [only]) => blocks.push(arrival(*only, depth, fresh)),
+        ([], [only]) => blocks.push(arrival(*only, depth, zoom, fresh)),
 
         _ => {
             let mut within = Vec::new();
             nodes(steps, depth + 1, zoom, &[], fresh, &mut within);
             for item in tail {
-                within.push(arrival(*item, depth + 1, fresh));
+                within.push(arrival(*item, depth + 1, zoom, fresh));
             }
 
             // Its summary counts its steps and says how they stand, and
@@ -579,10 +579,12 @@ fn between(run: &[Unit], depth: usize, zoom: Zoom, fresh: &Fresh, blocks: &mut V
 }
 
 /// A block for a part of the reply that is no record yet.
-fn arrival(arriving: Arriving, depth: usize, fresh: &Fresh) -> Block<Key> {
+fn arrival(arriving: Arriving, depth: usize, zoom: Zoom, fresh: &Fresh) -> Block<Key> {
     let (shape, stamp) = match arriving {
         Arriving::Thought => (
-            Shape::Leaf { open: true },
+            Shape::Leaf {
+                open: zoom == Zoom::All,
+            },
             mark(fresh.reasoning, fresh.frame, fresh.thinking),
         ),
         // Its text stands as a message of its own, with nothing to fold.

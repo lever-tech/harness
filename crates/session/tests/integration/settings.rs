@@ -117,24 +117,14 @@ fn idle_changes_append_only_differences_then_fence_even_on_reissue() {
 }
 
 #[test]
-fn busy_refuses_each_idle_only_field_without_partially_taking_name() {
-    let source = Session::new(auto());
-    let frame = source.machine.state().frame().unwrap().clone();
+fn busy_refuses_unresolved_fields_atomically_without_partially_taking_name() {
     let changes = [
         SettingsChange {
             profile: Some("other".into()),
             ..named("not-taken")
         },
         SettingsChange {
-            shells: Some(shells("bash")),
-            ..named("not-taken")
-        },
-        SettingsChange {
-            frame: Some(frame),
-            ..named("not-taken")
-        },
-        SettingsChange {
-            config: Some(auto()),
+            shell: Some(("shell".into(), vec!["bash".into()])),
             ..named("not-taken")
         },
     ];
@@ -144,7 +134,7 @@ fn busy_refuses_each_idle_only_field_without_partially_taking_name() {
         session.prompt("busy");
         let end = session.log.len();
         change(&mut session, patch);
-        refused(&mut session, "SessionBusy");
+        refused(&mut session, "InvalidSettings");
         assert_eq!(session.log.len(), end);
         assert!(!session.machine.settings_pending());
         session.reply(answer("done"));
@@ -404,7 +394,7 @@ fn name_and_effort_wait_in_every_busy_stage_and_fence_after_done() {
     use lh_session::machine::Ruling;
 
     for stage in [
-        "request", "retry", "consult", "approval", "run", "stopping", "summary",
+        "request", "consult", "approval", "run", "stopping", "summary",
     ] {
         let cfg = match stage {
             "consult" => config(serde_json::json!({"shell": ["judge"]})),
@@ -474,24 +464,93 @@ fn name_and_effort_wait_in_every_busy_stage_and_fence_after_done() {
 }
 
 #[test]
-fn effort_does_not_change_any_request_until_the_turn_ends() {
+fn effort_profile_and_shells_apply_on_the_next_request_mid_turn() {
     use lh_core::conversation::Status;
 
     let mut session = Session::new(auto());
     session.prompt("busy");
-    change(&mut session, effort(Some(Effort::High)));
-    session.reply(calls(&[("c1", "ls")]));
-    session.ran("c1", Status::Exited);
-    let (id, request) = session.request_body();
-    assert_eq!(request.effort, None);
+
+    // Change effort, profile, and shells while the first request is in flight.
+    let mut frame = session.machine.state().frame().unwrap().clone();
+    frame.model = "next-model".into();
+    let mut next_config = auto();
+    next_config.grant.layers[0].profile = "next".into();
+    change(
+        &mut session,
+        SettingsChange {
+            profile: Some("next".into()),
+            effort: Some(Some(Effort::High)),
+            shells: Some(shells("bash")),
+            frame: Some(frame),
+            config: Some(next_config),
+            ..named("mid-turn")
+        },
+    );
     assert!(session.machine.settings_pending());
+
+    // Calls from the first reply still run before the next step settles settings.
+    session.reply(calls(&[("c1", "ls")]));
+    assert!(session.machine.settings_pending());
+
+    session.effects.clear();
+    session.ran("c1", Status::Exited);
+
+    // Settings commit, Effect::Adopt fires before Effect::Request, and the
+    // very next request in the same turn carries the new model, effort, and note.
+    let adopt_pos = session
+        .effects
+        .iter()
+        .position(|effect| matches!(effect, Effect::Adopt))
+        .expect("profile switch emits Effect::Adopt");
+    let req_pos = session
+        .effects
+        .iter()
+        .position(|effect| matches!(effect, Effect::Request { .. }))
+        .expect("step sends next request");
+    assert!(adopt_pos < req_pos, "Adopt must precede the next Request");
+
+    let (id, request) = session.request_body();
+    assert_eq!(request.effort, Some(Effort::High));
+    assert_eq!(request.frame.model, "next-model");
+    assert!(!session.machine.settings_pending());
+    assert_eq!(settings(&session).name.as_deref(), Some("mid-turn"));
+    assert_eq!(
+        session.machine.state().shell("shell"),
+        Some(&named_shell("shell", "bash"))
+    );
+
     session.feed(Input::Replied {
         request: id,
         exchange: Box::new(answer("done")),
     });
-    session.prompt("next turn");
+    assert!(session.machine.is_idle());
+}
+
+#[test]
+fn backoff_reply_applies_settings_immediately_and_delivers_queued_prompt_on_retry() {
+    let mut session = Session::new(auto());
+    session.prompt("first");
+    session.reply(failed("HttpStatus", 503));
+
+    // In reply backoff, settings apply immediately.
+    change(&mut session, effort(Some(Effort::High)));
+    assert!(!session.machine.settings_pending());
+    assert_eq!(settings(&session).effort, Some(Effort::High));
+
+    // A queued prompt during backoff enters the retry request.
+    session.prompt("follow up");
+    let due = session.machine.deadline().unwrap();
+    session.pass(due.since(session.now().at));
+    session.feed(Input::Tick);
     let (_, request) = session.request_body();
     assert_eq!(request.effort, Some(Effort::High));
+    assert!(
+        request
+            .messages
+            .iter()
+            .any(|msg| msg.content.as_deref() == Some("follow up")),
+        "queued prompt must be delivered on retry"
+    );
 }
 
 #[test]
@@ -996,9 +1055,10 @@ fn what_the_person_turned_off_is_not_there_for_this_conversation_and_its_grant_i
          [`agent` profiles: dev]"
     );
 
-    // Not during a turn.
+    // During a request, a switch defers until the next step, so calls from
+    // this reply still see the grant as it stood when the model was asked.
     change(&mut session, switched("mcp", "jira", false));
-    refused(&mut session, "SessionBusy");
+    assert!(session.machine.settings_pending());
 
     // A call of what is off is answered as one of what the grant lacks.
     let call = |id: &str, tool: &str, arguments: serde_json::Value| {
@@ -1040,10 +1100,11 @@ fn what_the_person_turned_off_is_not_there_for_this_conversation_and_its_grant_i
     let state = session.machine.state();
     let grant = state.grant().unwrap();
     assert!(grant.shows("slack", None) && grant.starts("ops"));
-    assert_eq!(state.has("mcp").unwrap(), ["jira"]);
+    assert!(state.has("mcp").unwrap().is_empty());
     assert_eq!(settings(&session).off["agent"].len(), 1);
 
     // On again, it is said once, and nothing is kept of a tool all on.
+    change(&mut session, switched("mcp", "jira", true));
     change(&mut session, switched("mcp", "slack", true));
     assert!(!settings(&session).off.contains_key("mcp"));
     session.prompt("second");
@@ -1052,7 +1113,11 @@ fn what_the_person_turned_off_is_not_there_for_this_conversation_and_its_grant_i
     let said = prompts(&session);
     assert_eq!(
         said[2..],
-        ["[`mcp` servers from now on: jira, slack]", "second"]
+        [
+            "[`mcp` servers from now on: none]",
+            "[`mcp` servers from now on: jira, slack]",
+            "second",
+        ]
     );
 
     // And a reader of the log alone knows the same.

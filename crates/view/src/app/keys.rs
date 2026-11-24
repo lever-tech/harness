@@ -352,9 +352,21 @@ impl App {
         }
     }
 
-    /// Sends the draft as a prompt.
+    /// Sends the draft as a prompt, or force-sends queued prompts when the
+    /// draft is empty.
     fn send(&mut self, intents: &mut Vec<Intent>) {
         if self.view.composer.is_empty() {
+            if !self.view.mirror.glance.queue.is_empty() {
+                if self.lost.is_some() {
+                    self.tell("not sent: there is no connection to lh yet".into());
+                    return;
+                }
+
+                intents.push(Intent::Send(Up::Steer {
+                    session: self.view.session.clone(),
+                }));
+                self.view.outline.follow();
+            }
             return;
         }
 
@@ -365,6 +377,7 @@ impl App {
         }
 
         let text = self.view.composer.take();
+        self.view.withdrawn_draft = false;
         let load = self.mentioned(&text);
 
         self.wrote(&text);
@@ -378,14 +391,73 @@ impl App {
         self.view.outline.follow();
     }
 
-    /// Stops the turn the owner runs, and nothing else: the draft is the
-    /// person's, and leaving has keys of its own.
+    /// Whether any descendant session under the shown session is currently running.
+    fn has_running_children(&self) -> bool {
+        let prefix = format!("{}/", self.view.session);
+        self.briefs
+            .iter()
+            .any(|(id, brief)| id.starts_with(&prefix) && brief.phase.is_some())
+    }
+
+    /// Staged Ctrl+C:
+    /// 1. Delete a withdrawn queued prompt sitting in the draft.
+    /// 2. Withdraw the latest queued prompt into the draft so the user can edit it.
+    /// 3. Stop only the primary session.
+    /// 4. On a subsequent press (or once primary is idle), stop running children too.
     fn stop(&mut self, intents: &mut Vec<Intent>) {
-        // Whether a turn runs is not known before the session is followed:
-        // a stop with nothing to stop does no harm.
-        if self.view.mirror.status.is_some() || self.view.mirror.head().is_none() {
+        if self.view.withdrawn_draft && !self.view.composer.is_empty() {
+            self.view.composer.clear();
+            self.view.withdrawn_draft = false;
+            return;
+        }
+        self.view.withdrawn_draft = false;
+
+        if !self.view.mirror.glance.queue.is_empty() {
+            if self.lost.is_some() {
+                self.tell("not withdrawn: there is no connection to lh yet".into());
+                return;
+            }
+            if !self.view.withdrawing.is_empty() {
+                return;
+            }
+            if let Some(last) = self.view.mirror.glance.queue.last() {
+                let id = last.id;
+                self.view.withdrawing.insert(id);
+                intents.push(Intent::Send(Up::Withdraw {
+                    session: self.view.session.clone(),
+                    inputs: vec![id],
+                }));
+            }
+            return;
+        }
+
+        let children_running = self.has_running_children();
+        if let Some(status) = &self.view.mirror.status {
+            let already_stopping = status.phase == lh_core::status::Phase::Stopping
+                || self.view.stopped_run == Some(status.run);
+            if already_stopping && children_running {
+                intents.push(Intent::Send(Up::Stop {
+                    session: self.view.session.clone(),
+                    children: true,
+                }));
+            } else {
+                self.view.stopped_run = Some(status.run);
+                intents.push(Intent::Send(Up::Stop {
+                    session: self.view.session.clone(),
+                    children: false,
+                }));
+            }
+        } else if children_running {
             intents.push(Intent::Send(Up::Stop {
                 session: self.view.session.clone(),
+                children: true,
+            }));
+        } else if self.view.mirror.head().is_none() {
+            // Whether a turn runs is not known before the session is followed:
+            // a stop with nothing to stop does no harm.
+            intents.push(Intent::Send(Up::Stop {
+                session: self.view.session.clone(),
+                children: false,
             }));
         }
     }
@@ -453,7 +525,7 @@ impl App {
             .rows()
             .iter()
             .filter(|row| row.part == Part::Head(0));
-        let blocks: Vec<page::Key> = heads.map(|row| row.key).collect();
+        let blocks: Vec<page::Key> = heads.filter_map(|row| row.key).collect();
         let at = blocks.iter().position(|key| Some(*key) == outline.cursor());
 
         let nodes = self.view.mirror.history().nodes();

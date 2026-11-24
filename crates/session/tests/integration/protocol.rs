@@ -67,7 +67,10 @@ fn every_message_up_reads_back_as_it_was() {
             session: session(),
             inputs: vec![4, 5],
         },
-        Up::Stop { session: session() },
+        Up::Stop {
+            session: session(),
+            children: false,
+        },
         Up::Answer {
             session: session(),
             call: "call-1".into(),
@@ -163,6 +166,7 @@ fn every_message_up_reads_back_as_it_was() {
             tag: 20,
             session: session(),
         },
+        Up::Steer { session: session() },
     ];
 
     for up in &ups {
@@ -206,6 +210,14 @@ fn every_message_up_reads_back_as_it_was() {
     assert_eq!(
         to_value(&ups[25]).unwrap(),
         json!({"type": "delete", "tag": 19, "session": "abcd1234"})
+    );
+    assert_eq!(
+        to_value(&ups[8]).unwrap(),
+        json!({"type": "stop", "session": "abcd1234/review", "children": false})
+    );
+    assert_eq!(
+        to_value(&ups[27]).unwrap(),
+        json!({"type": "steer", "session": "abcd1234/review"})
     );
     assert_eq!(
         to_value(&ups[26]).unwrap(),

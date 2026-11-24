@@ -218,7 +218,7 @@ fn line_row(rows: &[Row<page::Key, Line>], key: page::Key, text: &str) -> Option
     let mut found = None;
 
     for (at, row) in rows.iter().enumerate() {
-        if row.key != key {
+        if row.key != Some(key) {
             continue;
         }
         let Some(row) = row.line() else {
@@ -244,7 +244,7 @@ fn word_row(rows: &[Row<page::Key, Line>], key: page::Key, word: &str) -> Option
     }
 
     rows.iter().position(|row| {
-        row.key == key
+        row.key == Some(key)
             && row
                 .line()
                 .is_some_and(|line| line.text().to_lowercase().contains(word))

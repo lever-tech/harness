@@ -539,7 +539,8 @@ mod tests {
         use crate::actor::Workers as _;
         let state = lh_session::fold::State::replay(&opening).unwrap();
         host.remake("", &state).unwrap();
-        host.adopt(true);
+        host.accept_remake(true);
+        host.adopt();
         assert_eq!(*host.settings.affinity.lock().unwrap(), None);
     }
 

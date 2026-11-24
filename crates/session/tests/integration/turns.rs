@@ -754,3 +754,104 @@ fn gemini_broken_streams_drop_shown_output_on_retry_and_keep_only_text_on_stop()
     assert_eq!(kept.reasoning, None);
     assert!(lh_session::fold::State::replay(&session.log).is_ok());
 }
+
+#[test]
+fn steer_interrupts_active_step_and_delivers_queued_prompt_immediately() {
+    use lh_core::conversation::Status;
+    use lh_session::machine::{Exchange, Live};
+
+    // 1. Steer during in-flight request with streamed thinking only: drops live stream
+    //    and sends the queued prompt immediately on the next request.
+    let mut session = Session::new(auto());
+    session.prompt("first");
+    let first_req = session.request();
+    session.feed(Input::Delta {
+        request: first_req,
+        delta: Delta::Reasoning("thinking...".into()),
+    });
+    session.prompt("override now");
+    assert_eq!(session.machine.state().queue().len(), 1);
+
+    session.effects.clear();
+    session.feed(Input::Steer);
+    assert!(session.has(|e| matches!(e, Effect::Abort { id } if *id == first_req)));
+
+    session.effects.clear();
+    session.feed(Input::Replied {
+        request: first_req,
+        exchange: Box::new(Exchange {
+            reasoning: "thinking...".into(),
+            ..cancelled("")
+        }),
+    });
+    assert!(session.has(|e| matches!(e, Effect::Live(Live::Dropped))));
+    assert!(!session.machine.is_idle());
+    assert!(session.machine.state().queue().is_empty());
+    let (second_req, request) = session.request_body();
+    assert!(
+        request
+            .messages
+            .iter()
+            .any(|msg| msg.content.as_deref() == Some("override now"))
+    );
+
+    // 2. Steer with empty queue is a no-op (does not abort the active request).
+    session.effects.clear();
+    session.feed(Input::Steer);
+    assert!(session.effects.is_empty());
+
+    // 3. Steer during running tool calls kills the running call, marks remaining
+    //    calls NotRun, and sends the queued prompt immediately.
+    session.feed(Input::Replied {
+        request: second_req,
+        exchange: Box::new(calls(&[("c1", "sleep 99"), ("c2", "echo after")])),
+    });
+    session.prompt("skip tools");
+    session.effects.clear();
+    session.feed(Input::Steer);
+    assert!(session.has(|e| matches!(e, Effect::Kill { call } if call == "c1")));
+
+    session.effects.clear();
+    session.ran("c1", Status::Cancelled);
+    assert!(session.machine.state().queue().is_empty());
+    let (third_req, request) = session.request_body();
+    assert!(
+        request
+            .messages
+            .iter()
+            .any(|msg| msg.content.as_deref() == Some("skip tools"))
+    );
+
+    // 4. Steer during backoff skips waiting and delivers queued prompt right away.
+    session.feed(Input::Replied {
+        request: third_req,
+        exchange: Box::new(failed("HttpStatus", 503)),
+    });
+    session.prompt("now please");
+    session.effects.clear();
+    session.feed(Input::Steer);
+    let (fourth_req, request) = session.request_body();
+    assert!(
+        request
+            .messages
+            .iter()
+            .any(|msg| msg.content.as_deref() == Some("now please"))
+    );
+
+    // 5. Stop after Steer upgrades to full cancellation.
+    session.prompt("will be withdrawn");
+    session.feed(Input::Steer);
+    session.effects.clear();
+    session.feed(Input::Stop);
+    assert!(
+        !session.has(|e| matches!(e, Effect::Abort { .. })),
+        "Steer already aborted the request"
+    );
+    session.feed(Input::Replied {
+        request: fourth_req,
+        exchange: Box::new(cancelled("")),
+    });
+    assert_eq!(outcome(&session), Outcome::Cancelled);
+    assert!(session.machine.is_idle());
+    assert!(lh_session::fold::State::replay(&session.log).is_ok());
+}

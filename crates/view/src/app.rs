@@ -130,7 +130,7 @@ pub struct Origin {
     /// In a new session every call is allowed, and no rule is consulted.
     pub auto: bool,
     /// What the program calls itself, with its version: shown with its
-    /// mark where a session has not begun. Empty, neither is.
+    /// mark at the top of a conversation. Empty, neither is.
     pub program: String,
     /// What the border of the draft says of the session at its right, in
     /// this order.
@@ -430,6 +430,10 @@ impl App {
             self.review = None;
         }
 
+        if self.view.composer.is_empty() {
+            self.view.withdrawn_draft = false;
+        }
+
         self.regard(now_ms, &mut intents);
         self.want(&mut intents);
         intents
@@ -528,10 +532,6 @@ impl App {
         if let Some(reading) = reading {
             lines.splice(0..0, reading);
         }
-        let room = above.saturating_sub(lines.len()).min(height / 3);
-        if let Some(start) = self.start(width) {
-            lines.extend(live::fit(vec![start], width, room, room));
-        }
 
         self.top_rows = lines.len();
         let history = above.saturating_sub(self.top_rows);
@@ -578,10 +578,11 @@ impl App {
         // and the environment, so that the outline beneath is alone.
         let content = Lines::new(&self.view.mirror, &self.env).at(self.now_ms);
         let width = usize::from(self.width);
+        let banner = self.banner(width);
 
         self.view
             .outline
-            .lay(&blocks, &content, width, self.view.rows);
+            .lay_with(banner, &blocks, &content, width, self.view.rows);
     }
 
     /// When the screen next changes with nothing happening, if it does.

@@ -694,3 +694,41 @@ fn a_summary_attempt_does_not_retry_an_ordinary_failure() {
         [(1, true, false)]
     );
 }
+
+#[test]
+fn cancelled_attempt_does_not_create_a_duplicate_failure_node() {
+    let cancelled = Record::Attempt(Attempt {
+        attempt: 1,
+        error: Some("Cancelled".into()),
+        usage: Some(Usage {
+            prompt_tokens: 42,
+            completion_tokens: 7,
+            cached_tokens: None,
+            cache_write_tokens: None,
+            cache_write_1h_tokens: None,
+            reasoning_tokens: None,
+            cost_usd: None,
+        }),
+        ..Attempt::default()
+    });
+    let records = log(vec![
+        started(1),
+        user("go"),
+        cancelled,
+        Record::Done(Done {
+            turn: 1,
+            outcome: Outcome::Cancelled,
+            failure: None,
+            timing: Timing::default(),
+        }),
+    ]);
+    let history = History::of(0, &records);
+
+    // No Kind::Failure node for Cancelled; the turn footer carries the cancelled outcome.
+    assert!(attempts(history.nodes()).is_empty());
+    let Kind::Turn(turn) = &history.nodes()[0].kind else {
+        panic!("expected turn node");
+    };
+    assert_eq!(turn.usage.prompt, 42);
+    assert_eq!(turn.usage.completion, 7);
+}

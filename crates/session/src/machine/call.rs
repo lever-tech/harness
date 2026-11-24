@@ -7,7 +7,7 @@
 //!
 //! A stop, a policy program that fails, or an approval nobody can give halts
 //! the reply: the calls not yet decided get `not_run` and no policy line.
-use super::{Effect, Job, Live, Machine, Now, Outside, Ruling, Stage, ToolRequest};
+use super::{Effect, Interrupt, Job, Live, Machine, Now, Outside, Ruling, Stage, ToolRequest};
 use crate::{
     fold::Meaning,
     record::{Outcome, Record},
@@ -163,7 +163,7 @@ impl Machine {
     /// to freeze a file, for a program, for the user, or for its target.
     fn take(&mut self, mut reply: Calls, now: Now) -> Result<()> {
         while reply.next < reply.calls.len() {
-            if self.stopping {
+            if self.interrupt != Interrupt::None {
                 reply.halt.get_or_insert(Error::new(Error::CANCELLED));
             }
 
@@ -302,7 +302,7 @@ impl Machine {
         };
 
         // Stopped meanwhile: the call was not decided, and is not now.
-        if self.stopping {
+        if self.interrupt != Interrupt::None {
             return self.take(reply, now);
         }
 
@@ -402,7 +402,7 @@ impl Machine {
         };
 
         // Stopped meanwhile: the call was not decided, and is not now.
-        if self.stopping {
+        if self.interrupt != Interrupt::None {
             return self.take(reply, now);
         }
 
@@ -582,7 +582,11 @@ impl Machine {
 
     /// Every call of the reply has its result.
     fn end(&mut self, reply: Calls, now: Now) -> Result<()> {
-        if self.stopping {
+        if self.interrupt == Interrupt::Steer && !self.state.queue().is_empty() {
+            self.interrupt = Interrupt::None;
+            return self.step(now);
+        }
+        if self.interrupt != Interrupt::None {
             return self.finish(Outcome::Cancelled, None, now);
         }
 

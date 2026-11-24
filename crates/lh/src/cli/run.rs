@@ -289,7 +289,10 @@ fn stop(connection: &mut Connection, session: &str, mine: &Mine) -> Result<bool>
     let session = session.to_owned();
 
     match (mine.taken, mine.id) {
-        (true, _) => connection.send(&Up::Stop { session })?,
+        (true, _) => connection.send(&Up::Stop {
+            session,
+            children: true,
+        })?,
 
         (false, Some(id)) => connection.send(&Up::Withdraw {
             session,

@@ -99,7 +99,8 @@ pub enum Part {
 
 /// One row of the laid-out tree.
 pub struct Row<K, L> {
-    pub key: K,
+    /// The block this row belongs to, or `None` for a banner row above the tree.
+    pub key: Option<K>,
     pub part: Part,
     pub glyph: Glyph,
     /// Columns the indent and the glyph take on this screen.
@@ -139,6 +140,8 @@ enum Scroll<K> {
     Follow,
     /// This row is on screen row `at`, whatever changes around it.
     Pin { key: K, part: Part, at: usize },
+    /// Banner row `row` is at the top of the screen.
+    Top(usize),
 }
 
 struct Lines<L> {
@@ -192,24 +195,18 @@ impl<K: Copy + Ord, L> Outline<K, L> {
     }
 
     /// Retire a provisional block. Its successor, if any, takes its place
-    /// and fold even if the successor's default differs. Lines draw afresh.
-    pub(crate) fn finish(&mut self, from: K, to: Option<K>, flip_default: bool) {
-        let mut visible = false;
+    /// and fold. Lines draw afresh.
+    pub(crate) fn finish(&mut self, from: K, to: Option<K>) {
         self.rows.retain_mut(|row| {
-            if row.key != from {
+            if row.key != Some(from) {
                 return true;
             }
-            visible = true;
-            if let Some(to) = to {
-                row.key = to;
-            }
+            row.key = to;
             to.is_some()
         });
 
-        let toggled = self.toggled.remove(&from);
-        if let Some(to) = to
-            && (visible || toggled)
-            && toggled != flip_default
+        if self.toggled.remove(&from)
+            && let Some(to) = to
         {
             self.toggled.insert(to);
         }
@@ -232,6 +229,20 @@ impl<K: Copy + Ord, L> Outline<K, L> {
         width: usize,
         height: usize,
     ) {
+        self.lay_with(Vec::new(), blocks, content, width, height);
+    }
+
+    /// Lays `header` rows at the top of the scrollable tree, followed by
+    /// `blocks` for a screen of `width` by `height`. Header rows scroll with
+    /// the tree and are never selected or folded.
+    pub fn lay_with(
+        &mut self,
+        header: Vec<L>,
+        blocks: &[Block<K>],
+        content: &impl Content<K, Line = L>,
+        width: usize,
+        height: usize,
+    ) {
         // Where the pin holds now: the part it sits on may be about to go.
         let top = self.top();
         let held = self.held(top);
@@ -240,6 +251,20 @@ impl<K: Copy + Ord, L> Outline<K, L> {
 
         let mut kept = BTreeMap::new();
         let mut rows = Vec::new();
+
+        if !header.is_empty() {
+            let header: Rc<[L]> = header.into();
+            for line in 0..header.len() {
+                rows.push(Row {
+                    key: None,
+                    part: Part::Head(line),
+                    glyph: Glyph::None,
+                    gutter: 0,
+                    parent: None,
+                    lines: Some(header.clone()),
+                });
+            }
+        }
 
         // The group each depth is under, and the closed one that hides
         // everything deeper than it.
@@ -290,7 +315,7 @@ impl<K: Copy + Ord, L> Outline<K, L> {
 
             if std::mem::take(&mut apart) {
                 rows.push(Row {
-                    key: block.key,
+                    key: Some(block.key),
                     part: Part::Gap,
                     glyph: Glyph::None,
                     gutter: 0,
@@ -309,7 +334,7 @@ impl<K: Copy + Ord, L> Outline<K, L> {
 
             for line in 0..lines.head.len() {
                 rows.push(Row {
-                    key: block.key,
+                    key: Some(block.key),
                     part: Part::Head(line),
                     glyph: if line == 0 { first } else { further },
                     gutter,
@@ -321,7 +346,7 @@ impl<K: Copy + Ord, L> Outline<K, L> {
             if let (true, Some(body)) = (shows_body, &lines.body) {
                 for line in 0..body.len() {
                     rows.push(Row {
-                        key: block.key,
+                        key: Some(block.key),
                         part: Part::Body(line),
                         glyph: further,
                         gutter,
@@ -417,7 +442,7 @@ impl<K: Copy + Ord, L> Outline<K, L> {
     }
 
     fn index(&self, key: K, part: Part) -> Option<usize> {
-        (self.rows.iter()).position(|row| row.key == key && row.part == part)
+        (self.rows.iter()).position(|row| row.key == Some(key) && row.part == part)
     }
 
     /// Every row, top to bottom.
@@ -432,7 +457,8 @@ impl<K: Copy + Ord, L> Outline<K, L> {
     }
 
     fn last_top(&self) -> usize {
-        let gap = usize::from(self.tail_space && self.height > 1 && !self.rows.is_empty());
+        let has_blocks = self.rows.iter().any(|row| row.key.is_some());
+        let gap = usize::from(self.tail_space && self.height > 1 && has_blocks);
         self.rows
             .len()
             .saturating_add(gap)
@@ -445,6 +471,7 @@ impl<K: Copy + Ord, L> Outline<K, L> {
 
         match self.scroll {
             Scroll::Follow => most,
+            Scroll::Top(row) => row.min(most),
             Scroll::Pin { key, part, at } => {
                 let row = self.index(key, part).unwrap_or(most);
                 row.saturating_sub(at).min(most)
@@ -488,10 +515,13 @@ impl<K: Copy + Ord, L> Outline<K, L> {
     /// Keeps row `index` on screen row `at`.
     fn pin(&mut self, index: usize, at: usize) {
         if let Some(row) = self.rows.get(index) {
-            self.scroll = Scroll::Pin {
-                key: row.key,
-                part: row.part,
-                at,
+            self.scroll = match row.key {
+                Some(key) => Scroll::Pin {
+                    key,
+                    part: row.part,
+                    at,
+                },
+                None => Scroll::Top(index.saturating_sub(at)),
             };
         }
     }
@@ -515,6 +545,7 @@ impl<K: Copy + Ord, L> Outline<K, L> {
     /// What a click on screen row `y`, column `x` means.
     pub fn hit(&self, x: usize, y: usize) -> Option<Hit<K>> {
         let row = self.screen().get(y)?;
+        let key = row.key?;
         if row.part == Part::Gap {
             return None;
         }
@@ -523,11 +554,11 @@ impl<K: Copy + Ord, L> Outline<K, L> {
         let on_glyph = gutter >= 2 && (gutter - 2..gutter).contains(&x);
 
         if on_glyph && matches!(row.glyph, Glyph::Closed | Glyph::Open) {
-            return Some(Hit::Fold(row.key));
+            return Some(Hit::Fold(key));
         }
 
         Some(Hit::Block {
-            key: row.key,
+            key,
             part: row.part,
             column: x.saturating_sub(gutter),
         })
@@ -537,8 +568,11 @@ impl<K: Copy + Ord, L> Outline<K, L> {
     pub fn step(&mut self, step: Step) {
         let mut blocks: Vec<K> = Vec::new();
         for row in &self.rows {
-            if row.part != Part::Gap && blocks.last() != Some(&row.key) {
-                blocks.push(row.key);
+            if let Some(key) = row.key
+                && row.part != Part::Gap
+                && blocks.last() != Some(&key)
+            {
+                blocks.push(key);
             }
         }
         if blocks.is_empty() {
@@ -550,11 +584,16 @@ impl<K: Copy + Ord, L> Outline<K, L> {
             .and_then(|cursor| blocks.iter().position(|key| *key == cursor))
             .map(|at| at as isize);
         let edge = |from_top: bool| {
-            let row = match from_top {
-                true => self.screen().first(),
-                false => self.screen().last(),
+            let mut keys = self
+                .screen()
+                .iter()
+                .filter_map(|row| (row.part != Part::Gap).then_some(row.key).flatten());
+            let row = if from_top {
+                keys.next()
+            } else {
+                keys.next_back()
             };
-            let at = row.and_then(|row| blocks.iter().position(|key| *key == row.key));
+            let at = row.and_then(|row| blocks.iter().position(|key| *key == row));
             at.unwrap_or(0) as isize
         };
         let last = blocks.len() as isize - 1;
@@ -569,7 +608,7 @@ impl<K: Copy + Ord, L> Outline<K, L> {
             (Step::Out, at) => {
                 let from = at.unwrap_or(0).clamp(0, last) as usize;
                 let under = (self.rows.iter())
-                    .find(|row| row.key == blocks[from])
+                    .find(|row| row.key == Some(blocks[from]))
                     .and_then(|row| row.parent);
 
                 match under {
@@ -586,6 +625,12 @@ impl<K: Copy + Ord, L> Outline<K, L> {
 
         let key = blocks[to.clamp(0, last) as usize];
         self.go(key);
+        if step == Step::First
+            && self.top() > 0
+            && self.block_end(key).is_some_and(|end| end < self.height)
+        {
+            self.pin(0, 0);
+        }
     }
 
     /// Selects a visible block and brings it on screen; an unknown key does nothing.
@@ -596,14 +641,24 @@ impl<K: Copy + Ord, L> Outline<K, L> {
         }
     }
 
+    fn block_end(&self, key: K) -> Option<usize> {
+        let first = self.index(key, Part::Head(0))?;
+        let count = (self.rows.iter())
+            .filter(|row| row.key == Some(key) && row.part != Part::Gap)
+            .count();
+
+        Some(first + count.saturating_sub(1))
+    }
+
     /// Brings the head of `key` on screen, moving the rows as little as
     /// that takes.
     fn reveal(&mut self, key: K) {
         let Some(first) = self.index(key, Part::Head(0)) else {
             return;
         };
-        let rows = (self.rows.iter()).filter(|row| row.key == key && row.part != Part::Gap);
-        let last = first + rows.count().saturating_sub(1);
+        let Some(last) = self.block_end(key) else {
+            return;
+        };
 
         let top = self.top();
         let bottom = top + self.height.saturating_sub(1);

@@ -374,7 +374,11 @@ impl Connection {
             Up::Withdraw { session, inputs } => {
                 self.mail(session, Mail::Input(Input::Withdraw { inputs }));
             }
-            Up::Stop { session } => self.mail(session, Mail::Input(Input::Stop)),
+            Up::Steer { session } => self.mail(session, Mail::Input(Input::Steer)),
+            Up::Stop { session, children } => self.post(Post::Stop {
+                id: session,
+                children,
+            }),
             Up::Answer {
                 session,
                 call,

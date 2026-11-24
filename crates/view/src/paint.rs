@@ -16,7 +16,7 @@ pub fn paint<K: Copy + Ord>(outline: &Outline<K, Line>, height: usize, focused: 
         let glyph_width = if glyph.is_empty() { 0 } else { 2 };
         let indent = row.gutter().saturating_sub(glyph_width);
         let gutter = format!("{}{glyph}", " ".repeat(indent));
-        let selected = cursor == Some(row.key) && row.part != Part::Gap;
+        let selected = row.key.is_some() && cursor == row.key && row.part != Part::Gap;
         let ink = if selected {
             Style::Selection
         } else {

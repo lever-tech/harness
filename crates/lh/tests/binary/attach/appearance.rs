@@ -65,7 +65,7 @@ fn synchronized_frames_batch_keys_and_keep_terminal_modes_balanced() {
     let session = tty.session(&owner.state);
 
     // The session is known to be empty: nothing else is on its way.
-    tty.shown("every command");
+    tty.shown("lever harness");
 
     let before = tty.output.len();
     tty.send(&[b'x'; 100]);

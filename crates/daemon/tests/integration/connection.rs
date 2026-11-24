@@ -461,6 +461,7 @@ fn every_input_and_seen_goes_by_session_to_the_registry() {
     });
     stage.take(Up::Stop {
         session: session.clone(),
+        children: false,
     });
     stage.take(Up::Answer {
         session: session.clone(),

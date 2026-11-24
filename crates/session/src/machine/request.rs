@@ -1,7 +1,7 @@
 //! One model call: a request, the reply that streams back, and the retries
 //! of a transient failure inside the budget.
 use super::{
-    Delta, Effect, Exchange, Live, Machine, Now, Request, Sent, Stage,
+    Delta, Effect, Exchange, Interrupt, Live, Machine, Now, Request, Sent, Stage,
     compact::{CompactMode, Compacting, overflow, paused},
     warm::{self, cut},
 };
@@ -196,7 +196,7 @@ impl Machine {
         };
 
         let Some(since) = backoff.offline else {
-            return self.request(backoff.call, now);
+            return self.retry(backoff.call, now);
         };
 
         let Some(until) = self.pause_until(&backoff, since, now) else {
@@ -246,13 +246,25 @@ impl Machine {
 
                 Ok(())
             }
-            (true, Some(_)) => self.request(backoff.resume(now), now),
+            (true, Some(_)) => self.retry(backoff.resume(now), now),
             _ => {
                 self.stage = Stage::Backoff(backoff);
 
                 Ok(())
             }
         }
+    }
+
+    /// Sends a retry, settling any pending settings and queued prompts first
+    /// for reply retries so they enter the next request non-intrusively.
+    fn retry(&mut self, call: Call, now: Now) -> Result<()> {
+        if matches!(call.mode, RequestMode::Reply) {
+            self.settle_settings()?;
+            self.tell()?;
+            self.deliver()?;
+        }
+
+        self.request(call, now)
     }
 
     fn backoff_failed(&mut self, mode: RequestMode, error: Error, now: Now) -> Result<()> {
@@ -303,7 +315,7 @@ impl Machine {
             }),
             Purpose::Summary | Purpose::Warm => result,
         };
-        let result = match self.stopping {
+        let result = match self.interrupt != Interrupt::None {
             true => Err(Error::new(Error::CANCELLED)),
             false => result,
         };
@@ -388,7 +400,10 @@ impl Machine {
                     requesting.streamed || !content.trim().is_empty() || !reasoning.is_empty();
 
                 if cancelled {
-                    self.keep_shown(content)?;
+                    let kept = self.keep_shown(content)?;
+                    if !kept && shown && self.interrupt == Interrupt::Steer {
+                        self.effects.push(Effect::Live(Live::Dropped));
+                    }
                 } else if wait.is_some() && shown {
                     self.effects.push(Effect::Live(Live::Dropped));
                 }
@@ -406,7 +421,7 @@ impl Machine {
                 };
 
                 if wait == 0 {
-                    return self.request(call, now);
+                    return self.retry(call, now);
                 }
                 if let Some(ledger) = &mut self.ledger {
                     let retry = Retry {
@@ -435,7 +450,14 @@ impl Machine {
                 // provider kept the prompt either way.
                 RequestMode::Warm if cut_warm => self.warmed(None, now),
                 RequestMode::Warm => self.warmed(Some(error), now),
-                _ if cancelled => self.finish(Outcome::Cancelled, None, now),
+                _ if cancelled => {
+                    if self.interrupt == Interrupt::Steer && !self.state.queue().is_empty() {
+                        self.interrupt = Interrupt::None;
+                        self.step(now)
+                    } else {
+                        self.finish(Outcome::Cancelled, None, now)
+                    }
+                }
                 RequestMode::Reply
                     if overflow(&error)
                         && !self.summary_failed
@@ -489,11 +511,12 @@ impl Machine {
 
     /// Records a cancelled reply's shown answer text without calls or reasoning
     /// so a following user prompt sees what was read before stopping.
-    fn keep_shown(&mut self, content: String) -> Result<()> {
+    fn keep_shown(&mut self, content: String) -> Result<bool> {
         if content.trim().is_empty() {
-            return Ok(());
+            return Ok(false);
         }
 
-        self.message(Message::text(Role::Assistant, content))
+        self.message(Message::text(Role::Assistant, content))?;
+        Ok(true)
     }
 }
