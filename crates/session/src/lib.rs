@@ -14,6 +14,7 @@
 
 mod input;
 
+pub mod approvals;
 pub mod client;
 pub mod dwell;
 pub mod fold;

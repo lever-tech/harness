@@ -91,6 +91,17 @@ impl Calls {
         })
     }
 
+    /// The planned call waiting on approval, whole, for ancestors and watchers.
+    pub(super) fn waiting(&self) -> Option<crate::protocol::Asked> {
+        let taken = self.taken.as_ref()?;
+
+        Some(crate::protocol::Asked {
+            call: self.calls[self.next].clone(),
+            why: taken.decided.why.clone().unwrap_or_default(),
+            loads: taken.loads.clone(),
+        })
+    }
+
     /// Agents own the phase once no other tool's call is left.
     fn phase(&self) -> Phase {
         let remaining = &self.calls[self.next..];

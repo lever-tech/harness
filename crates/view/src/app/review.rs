@@ -1,20 +1,19 @@
 //! A request read whole: which question it reads, and how far in it is.
 //!
-//! What a request says is the owner's, in the mirror: the call is its
-//! record, and what it would be given is the question's. Nothing of that is
-//! copied here, so nothing here can go stale but the place in the text. The
-//! whole of it is reachable: a page of paging is the rows that show, and the
-//! marks say how much stands beyond them.
+//! What a request says is the owner's, in the mirror or approval queue:
+//! nothing of that is copied here, so nothing here can go stale but the
+//! place in the text. The whole of it is reachable: a page of paging is
+//! the rows that show, and the marks say how much stands beyond them.
 use super::App;
-use crate::page::lines::live::Live;
 use lh_front::{Line, line::Style};
-use lh_session::client::Mirror;
 
 pub(super) struct Review {
-    /// The session it was opened in, and the call it reads: another
-    /// question, or another session, is another request.
-    pub(super) session: String,
-    pub(super) call: String,
+    /// The session on screen when the review was opened, and the asking
+    /// session and call it reads: switching views or advancing to another
+    /// approval ends this review.
+    viewed: String,
+    session: String,
+    call: String,
     /// The first row of the request shown, and how many of its rows fit
     /// under the marks: a page of paging is that count.
     top: usize,
@@ -22,8 +21,9 @@ pub(super) struct Review {
 }
 
 impl Review {
-    pub(super) fn new(session: &str, call: &str) -> Self {
+    pub(super) fn new(viewed: &str, session: &str, call: &str) -> Self {
         Self {
+            viewed: viewed.into(),
             session: session.into(),
             call: call.into(),
             top: 0,
@@ -33,14 +33,13 @@ impl Review {
 
     /// Whether it reads the question that still waits in the session shown,
     /// whether or not a menu stands over it.
-    pub(super) fn stands(&self, session: &str, waiting: Option<&str>) -> bool {
-        self.session == session && waiting == Some(self.call.as_str())
+    pub(super) fn stands(&self, viewed: &str, waiting: Option<(&str, &str)>) -> bool {
+        self.viewed == viewed && waiting == Some((self.session.as_str(), self.call.as_str()))
     }
 
     /// The rows of the request that show in `room` rows, with a mark for
     /// what stands beyond them either way.
-    pub(super) fn region(&mut self, mirror: &Mirror, width: usize, room: usize) -> Vec<Line> {
-        let lines = Live::review(mirror, width);
+    pub(super) fn region(&mut self, lines: Vec<Line>, room: usize) -> Vec<Line> {
         if room == 0 || lines.is_empty() {
             self.rows = 0;
 
@@ -104,14 +103,14 @@ impl App {
     /// that was put off is come back to by reading it. Nothing here answers
     /// anything: reading is no consent, and closing is none either.
     pub(super) fn open_review(&mut self) {
-        let Some(call) = self.view.mirror.unanswered().map(str::to_owned) else {
+        if self.queued().is_empty() {
             return self.tell("no approval waits".into());
-        };
+        }
 
         let standing = self
             .review
             .as_ref()
-            .is_some_and(|review| review.stands(&self.view.session, self.waiting_question()));
+            .is_some_and(|review| review.stands(&self.view.session, self.waiting_target()));
 
         if self.menus.is_empty() && standing {
             self.review = None;
@@ -121,9 +120,15 @@ impl App {
         // A menu is a thing being typed in: a request is read where the
         // question's keys are, not under it.
         self.menus.clear();
-        self.view.deferred = None;
-        if !standing {
-            self.review = Some(Review::new(&self.view.session, &call));
+        if self.waiting_target().is_none() {
+            self.view.deferred.clear();
+        }
+        if !standing
+            && let Some((session, call)) = self
+                .waiting_target()
+                .map(|(session, call)| (session.to_owned(), call.to_owned()))
+        {
+            self.review = Some(Review::new(&self.view.session, &session, &call));
         }
     }
 

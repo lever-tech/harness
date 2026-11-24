@@ -76,8 +76,13 @@ impl App {
 
         // A question can still be waiting without having the keys: the
         // key that reads it whole is said with it, where it fits.
-        if self.view.mirror.unanswered().is_some() {
-            let mut waiting = vec!["approval deferred".into()];
+        let deferred = self.queued().len();
+        if deferred > 0 {
+            let label = match deferred {
+                1 => "approval deferred".into(),
+                n => format!("approval deferred ({n})"),
+            };
+            let mut waiting = vec![label];
 
             if let Some(key) = chord(Action::Review, self.focus()) {
                 waiting.push(format!("{key} review"));

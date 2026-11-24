@@ -26,8 +26,10 @@ impl App {
             None => "the connection to lh is gone: connecting again".into(),
         });
 
+        self.approvals.clear();
         for view in self.views() {
             view.lose();
+            view.deferred.clear();
         }
         self.creating = None;
         // A `Done` that answers the delete asked for is gone with the

@@ -189,6 +189,7 @@ pub(super) fn idle(mark: u64) -> Report {
         context_used: None,
         phase: None,
         call: None,
+        asked: None,
         ended: None,
         answer: None,
         views: 0,
@@ -1052,4 +1053,108 @@ fn a_prompt_held_during_retirement_keeps_its_open_failure_reply() {
     gone.gone = true;
     stage.says(&root, gone);
     assert!(refused.try_recv().unwrap().is_err());
+}
+
+#[test]
+fn watchers_receive_asked_approvals_in_arrival_order_on_change_and_watch() {
+    use lh_core::conversation::Call;
+    use lh_session::protocol::{Asked, LINE_LIMIT};
+
+    let mut stage = Stage::new(8);
+    let (tx, rx) = channel();
+    stage.post(Post::Watch(tx.into()));
+    assert!(matches!(rx.try_recv(), Ok(Down::Briefs { .. })));
+
+    let make_asked = |id: &str, cmd: &str| Asked {
+        call: Call::shell(id.into(), format!(r#"{{"command":"{cmd}"}}"#)),
+        why: "rule asks".into(),
+        loads: Vec::new(),
+    };
+    let asking_report = |asked: Asked| Report {
+        phase: Some(Phase::Approval),
+        call: Some(asked.call.id.clone()),
+        asked: Some(asked),
+        ..idle(1)
+    };
+
+    // Child b asks first, then child a asks second.
+    let asked_b = make_asked("cb", "echo b");
+    let asked_a = make_asked("ca", "echo a");
+    stage.post(Post::Report {
+        id: "root/b".into(),
+        life: 0,
+        report: Box::new(asking_report(asked_b)),
+    });
+    stage.post(Post::Report {
+        id: "root/a".into(),
+        life: 0,
+        report: Box::new(asking_report(asked_a)),
+    });
+
+    let mut live = Vec::new();
+    while let Ok(down) = rx.try_recv() {
+        if let Down::Asked { session, asked } = down {
+            live.push((session, asked.map(|a| a.call.id)));
+        }
+    }
+    assert_eq!(
+        live,
+        vec![
+            ("root/b".into(), Some("cb".into())),
+            ("root/a".into(), Some("ca".into())),
+        ]
+    );
+
+    // A late-joining watcher gets Briefs followed by Down::Asked in the same arrival order.
+    let (late_tx, late_rx) = channel();
+    stage.post(Post::Watch(late_tx.into()));
+    assert!(matches!(late_rx.try_recv(), Ok(Down::Briefs { .. })));
+    let mut snapshot = Vec::new();
+    while let Ok(down) = late_rx.try_recv() {
+        if let Down::Asked { session, asked } = down {
+            snapshot.push((session, asked.map(|a| a.call.id)));
+        }
+    }
+    assert_eq!(
+        snapshot,
+        vec![
+            ("root/b".into(), Some("cb".into())),
+            ("root/a".into(), Some("ca".into())),
+        ]
+    );
+
+    // Clearing root/b emits Down::Asked { asked: None }.
+    stage.post(Post::Report {
+        id: "root/b".into(),
+        life: 0,
+        report: Box::new(idle(2)),
+    });
+    let mut cleared = Vec::new();
+    while let Ok(down) = rx.try_recv() {
+        if let Down::Asked { session, asked } = down {
+            cleared.push((session, asked));
+        }
+    }
+    assert_eq!(cleared, vec![("root/b".into(), None)]);
+
+    // An oversized approval over LINE_LIMIT is omitted rather than poisoning watchers.
+    let huge = Asked {
+        call: Call::shell("chuge".into(), "x".repeat(LINE_LIMIT)),
+        why: "huge".into(),
+        loads: Vec::new(),
+    };
+    stage.post(Post::Report {
+        id: "root/huge".into(),
+        life: 0,
+        report: Box::new(asking_report(huge)),
+    });
+    let mut saw_huge = false;
+    while let Ok(down) = rx.try_recv() {
+        if let Down::Asked { session, .. } = down
+            && session == "root/huge"
+        {
+            saw_huge = true;
+        }
+    }
+    assert!(!saw_huge, "oversized Down::Asked must not be sent");
 }

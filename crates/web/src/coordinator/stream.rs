@@ -34,6 +34,7 @@ impl Coordinator {
         match down {
             Down::Hello { version } => self.on_hello(version),
             Down::Briefs { briefs } => self.on_briefs(briefs),
+            Down::Asked { session, asked } => self.approvals.set(session, asked),
             Down::Gone { sessions } => self.on_gone(sessions, "was put away"),
             Down::Deleted { sessions } => self.on_gone(sessions, "was deleted"),
             Down::Created { tag, session } => self.on_created(tag, session),

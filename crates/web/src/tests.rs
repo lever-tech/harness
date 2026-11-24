@@ -2288,3 +2288,102 @@ fn event_gap_on_selected_session_marks_blocks_dirty_and_clears_live_blocks() {
     assert!(gapped["state"].get("blocks").is_some());
     assert!(!blocks(&gapped).iter().any(|b| b["id"] == "saying"));
 }
+
+#[test]
+fn ancestor_sessions_queue_descendant_approvals_and_route_answers_to_each_child() {
+    let mut page = page([started(1)]);
+    let leaf1 = format!("{SESSION}/a/leaf1");
+    let leaf2 = format!("{SESSION}/b/leaf2");
+    let branch_b = format!("{SESSION}/b");
+    let sibling_prefix = format!("{SESSION}2/leaf");
+
+    page.down(&briefs(vec![
+        brief(SESSION),
+        brief(&branch_b),
+        brief(&leaf1),
+        brief(&leaf2),
+        brief(&sibling_prefix),
+    ]));
+    page.down(&status(Phase::Agents));
+
+    let ask_in = |session: &str, id: &str, cmd: &str, why: &str| Down::Asked {
+        session: session.into(),
+        asked: Some(lh_session::protocol::Asked {
+            call: lh_core::conversation::Call::shell(
+                id.into(),
+                json!({"command": cmd}).to_string(),
+            ),
+            why: why.into(),
+            loads: Vec::new(),
+        }),
+    };
+
+    // Unrelated prefix-similar session is ignored.
+    let unrelated = page.down(&ask_in(&sibling_prefix, "c0", "echo nope", "rule"));
+    assert_eq!(unrelated["state"]["question"], Value::Null);
+
+    // First descendant approval surfaces in root while keeping parent's phase.
+    let first = page.down(&ask_in(&leaf1, "c1", "rm -rf target", "writes disk"));
+    assert_eq!(first["state"]["phase"]["label"], "agents");
+    assert_eq!(first["state"]["question"]["session"], leaf1);
+    assert_eq!(first["state"]["question"]["from"], "a/leaf1");
+    assert!(first["state"]["question"].get("queued").is_none());
+    assert_eq!(first["state"]["question"]["tool"], "shell");
+    let tok1 = first["state"]["question"]["token"]
+        .as_str()
+        .expect("token")
+        .to_owned();
+
+    // Second descendant joins behind the first with queued count 2.
+    let second = page.down(&ask_in(&leaf2, "c2", "git push", "pushes"));
+    assert_eq!(second["state"]["question"]["session"], leaf1);
+    assert_eq!(second["state"]["question"]["from"], "a/leaf1");
+    assert_eq!(second["state"]["question"]["queued"], 2);
+    assert_eq!(second["state"]["question"]["token"], tok1);
+
+    // Answering routes to leaf1 and advances immediately to leaf2.
+    let answered = page.act(json!({
+        "type": "answer",
+        "session": SESSION,
+        "token": tok1,
+        "allow": true,
+    }));
+    let up = sent(&answered, "answer");
+    assert_eq!(up.len(), 1);
+    assert_eq!(up[0]["session"], leaf1);
+    assert_eq!(up[0]["call"], "c1");
+    assert_eq!(up[0]["approval"], "allow_once");
+    assert_eq!(answered["state"]["question"]["session"], leaf2);
+    assert_eq!(answered["state"]["question"]["from"], "b/leaf2");
+    assert!(answered["state"]["question"].get("queued").is_none());
+    let tok2 = answered["state"]["question"]["token"]
+        .as_str()
+        .expect("second token")
+        .to_owned();
+    assert_ne!(tok2, tok1);
+
+    // Reusing tok1 is rejected.
+    let stale = page.act(json!({
+        "type": "answer",
+        "session": SESSION,
+        "token": tok1,
+        "allow": true,
+    }));
+    assert!(sent(&stale, "answer").is_empty());
+
+    // Switching to intermediate branch shows leaf2 attributed relative to that branch.
+    let switched = page.act(json!({"type": "select", "session": branch_b}));
+    assert_eq!(switched["state"]["question"]["session"], leaf2);
+    assert_eq!(switched["state"]["question"]["from"], "leaf2");
+
+    // Losing connection while leaf1's answer is still unacknowledged warns and clears queue.
+    let lost = page.act(json!({"type": "lost"}));
+    assert!(
+        lost["state"]["notice"]
+            .as_str()
+            .is_some_and(|line| line.contains("answer was sent")),
+        "{}",
+        lost["state"]["notice"]
+    );
+    assert_eq!(lost["state"]["question"], Value::Null);
+}

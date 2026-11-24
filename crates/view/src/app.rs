@@ -26,15 +26,17 @@ use crate::{
         Zoom,
         lines::{
             Env, Lines,
-            live::{self, Fact, Live, Weight},
+            live::{self, Fact, Live, Waiting, Weight},
         },
     },
     paint, roster,
 };
-use lh_core::policy::Approval;
+use lh_core::{conversation::Call, policy::Approval, status::Phase, value::Load};
 use lh_front::keys::{Key, MouseKind};
 use lh_front::{Line, border::Part, line::Style};
 use lh_session::{
+    approvals::{Approvals, relative_child},
+    history::Called,
     protocol::{Down, Up},
     roster::{Attention, Brief},
 };
@@ -152,6 +154,8 @@ pub struct App {
     leavings: u64,
     /// Every session the owner has, by id.
     briefs: BTreeMap<String, Brief>,
+    /// Active approvals across the session tree, in arrival order.
+    approvals: Approvals,
     /// The owner was asked for its whole list and has not answered yet: the
     /// next `Briefs` is all of it, and what it leaves out is gone.
     watching: bool,
@@ -231,6 +235,7 @@ impl App {
             orphan: false,
             leavings: 0,
             briefs: BTreeMap::new(),
+            approvals: Approvals::default(),
             watching: false,
             origin,
             client,
@@ -313,7 +318,9 @@ impl App {
         self.now_ms = now_ms;
 
         let mut intents = Vec::new();
-        let asked = self.asking().map(str::to_owned);
+        let asked = self
+            .asking()
+            .map(|(session, call)| (session.to_owned(), call.to_owned()));
         let shown = self.view.session.clone();
 
         // Any input cancels reading further back; what asks for it sets it again.
@@ -387,10 +394,27 @@ impl App {
             }));
         }
 
+        // Nothing more can be said to a question that is gone or no longer
+        // in this session's subtree.
+        let waiting_explain: Vec<(String, String)> = self
+            .queued()
+            .into_iter()
+            .map(|q| (q.session.to_owned(), q.call_id.to_owned()))
+            .collect();
+        self.menus.retain(|stage| match &stage.kind {
+            menus::StageKind::Explain { session, call } => waiting_explain
+                .iter()
+                .any(|(s, c)| s == session && c == call),
+            _ => true,
+        });
+
         // A question that has just taken the keys takes none of those
         // typed before it was shown.
         let asking = self.asking();
-        if asking.is_some() && asking != asked.as_deref() {
+        let asked_ref = asked
+            .as_ref()
+            .map(|(session, call)| (session.as_str(), call.as_str()));
+        if asking.is_some() && asking != asked_ref {
             self.pending.clear();
             intents.push(Intent::DiscardInput);
         }
@@ -401,7 +425,7 @@ impl App {
         let stands = self
             .review
             .as_ref()
-            .is_none_or(|review| review.stands(&self.view.session, self.waiting_question()));
+            .is_none_or(|review| review.stands(&self.view.session, self.waiting_target()));
         if !stands {
             self.review = None;
         }
@@ -469,11 +493,12 @@ impl App {
         // between the transcript and the draft border.
         let above = height.saturating_sub(draft.lines.len());
         let most = above.min(height / 2);
+        let waiting_view = self.waiting_view();
         let live = Live::new(&self.view.mirror, self.view.mirror.status_ms());
         let mut facts = if self.review.is_some() {
             live.fault(width).into_iter().collect()
         } else {
-            live.facts(width)
+            live.facts_with(width, waiting_view.as_ref())
         };
         if let Some(notice) = self.notice.as_ref().or(self.lost.as_ref()) {
             let lines = Line::new(Style::Notice, notice).wrap(width);
@@ -483,10 +508,19 @@ impl App {
 
         // A request read whole stands where the question's rows stood: what
         // waits says all of itself there, in the rows the question had.
-        let reading = self
+        let review_lines = self
             .review
-            .as_mut()
-            .map(|review| review.region(&self.view.mirror, width, most));
+            .is_some()
+            .then(|| {
+                waiting_view
+                    .as_ref()
+                    .map(|waiting| Live::review(waiting, width))
+            })
+            .flatten();
+        let reading = match (self.review.as_mut(), review_lines) {
+            (Some(review), Some(lines)) => Some(review.region(lines, most)),
+            _ => None,
+        };
         let read = reading.as_ref().map_or(0, |lines| lines.len());
         self.review_rows = read;
 
@@ -596,25 +630,129 @@ impl App {
         }
     }
 
-    /// The call of the question that has the keys: one that waits, with no
-    /// menu over it.
-    fn asking(&self) -> Option<&str> {
+    /// Every unanswered approval in the shown session's subtree (itself and
+    /// all descendants), in stable arrival order.
+    fn queued(&self) -> Vec<Queued<'_>> {
+        let shown = self.view.session.as_str();
+        let own_live = self.view.mirror.head().is_some();
+        let own_unanswered = self.view.mirror.unanswered();
+        let mut own_included = false;
+        let mut list = Vec::new();
+
+        for entry in self.approvals.subtree(shown) {
+            if entry.session == shown {
+                let matches_own = if own_live {
+                    match &self.view.mirror.question {
+                        Some(question) => {
+                            question.call == entry.asked.call.id
+                                && own_unanswered == Some(question.call.as_str())
+                        }
+                        None => self
+                            .view
+                            .mirror
+                            .status
+                            .as_ref()
+                            .is_some_and(|status| status.phase == Phase::Approval),
+                    }
+                } else {
+                    true
+                };
+                if !matches_own {
+                    continue;
+                }
+                own_included = true;
+                list.push(Queued {
+                    session: &entry.session,
+                    call_id: &entry.asked.call.id,
+                    call: Some(&entry.asked.call),
+                    why: &entry.asked.why,
+                    loads: &entry.asked.loads,
+                    from: None,
+                });
+            } else {
+                list.push(Queued {
+                    session: &entry.session,
+                    call_id: &entry.asked.call.id,
+                    call: Some(&entry.asked.call),
+                    why: &entry.asked.why,
+                    loads: &entry.asked.loads,
+                    from: relative_child(shown, &entry.session),
+                });
+            }
+        }
+
+        if !own_included
+            && let Some(question) = &self.view.mirror.question
+            && own_unanswered == Some(question.call.as_str())
+            && !self.approvals.is_answered(shown, &question.call)
+        {
+            let call = self
+                .view
+                .mirror
+                .history()
+                .waiting(&question.call)
+                .map(Called::call);
+            list.push(Queued {
+                session: shown,
+                call_id: &question.call,
+                call,
+                why: &question.why,
+                loads: &question.loads,
+                from: None,
+            });
+        }
+
+        list
+    }
+
+    /// Whether `call_id` of `session` was put off in the current view.
+    fn is_deferred(&self, session: &str, call_id: &str) -> bool {
+        self.view.deferred.get(session).map(String::as_str) == Some(call_id)
+    }
+
+    /// Unanswered approvals in the shown subtree that were not put off.
+    fn active_queued(&self) -> Vec<Queued<'_>> {
+        self.queued()
+            .into_iter()
+            .filter(|q| !self.is_deferred(q.session, q.call_id))
+            .collect()
+    }
+
+    /// The `(session, call_id)` of the question that has the keys: one that
+    /// waits, with no menu over it.
+    fn asking(&self) -> Option<(&str, &str)> {
         if self.menus.is_empty() {
-            self.waiting_question()
+            self.waiting_target()
         } else {
             None
         }
     }
 
-    /// The call of the question that still waits on the person in the
-    /// session shown: one they neither answered nor put off. A menu opened
-    /// over it takes the keys, not the question, so what is read of it and
-    /// the answer it takes are there again when the menu closes.
-    fn waiting_question(&self) -> Option<&str> {
-        let call = self.view.mirror.unanswered()?;
-        let put_off = self.view.deferred.as_deref() == Some(call);
+    /// The `(session, call_id)` of the head active approval in the shown
+    /// subtree. A menu opened over it takes the keys, not the question, so
+    /// what is read of it and the answer it takes are there again when the
+    /// menu closes.
+    fn waiting_target(&self) -> Option<(&str, &str)> {
+        self.active_queued()
+            .into_iter()
+            .next()
+            .map(|q| (q.session, q.call_id))
+    }
 
-        (!put_off).then_some(call)
+    /// Display model for the head active approval, with queue count.
+    fn waiting_view(&self) -> Option<Waiting<'_>> {
+        let active = self.active_queued();
+        let total = active.len();
+        let head = active.into_iter().next()?;
+
+        Some(Waiting {
+            call_id: head.call_id,
+            call: head.call,
+            why: head.why,
+            loads: head.loads,
+            from: head.from,
+            total,
+        })
     }
 
     /// Folds or unfolds what the cursor is on: always, or only when it
@@ -662,20 +800,42 @@ impl App {
         }
     }
 
-    /// Answers the question that waits on this person. With a denial,
-    /// `note` is what they tell the model instead.
+    /// Answers the active question at the head of this subtree's queue.
     fn answer(&mut self, approval: Approval, note: Option<String>, intents: &mut Vec<Intent>) {
-        let Some(call) = self.view.mirror.unanswered().map(str::to_owned) else {
+        let Some((session, call)) = self
+            .waiting_target()
+            .map(|(session, call)| (session.to_owned(), call.to_owned()))
+        else {
             return;
         };
 
+        self.answer_target(session, call, approval, note, intents);
+    }
+
+    /// Answers a specific waiting `(session, call)` and deduplicates further
+    /// answers until the owner clears it.
+    fn answer_target(
+        &mut self,
+        session: String,
+        call: String,
+        approval: Approval,
+        note: Option<String>,
+        intents: &mut Vec<Intent>,
+    ) {
         intents.push(Intent::Send(Up::Answer {
-            session: self.view.session.clone(),
+            session: session.clone(),
             call: call.clone(),
             approval,
             note,
         }));
-        self.view.mirror.mark_answered(call);
+        self.approvals.mark_answered(&session, &call);
+        self.view.deferred.remove(&session);
+
+        if session == self.view.session {
+            self.view.mirror.mark_answered(call);
+        } else if let Some(view) = self.hidden.get_mut(&session) {
+            view.mirror.mark_answered(call);
+        }
     }
 
     /// Takes owner updates and asks the surface to announce new needs out of focus.
@@ -694,13 +854,6 @@ impl App {
 
                 if shown {
                     self.reheld();
-                }
-
-                // Nothing more can be said to a question that is gone.
-                if shown && self.view.mirror.question.is_none() {
-                    self.menus.retain(|stage| {
-                        !matches!(stage.kind, menus::StageKind::Text(Action::Explain))
-                    });
                 }
 
                 match told {
@@ -802,12 +955,32 @@ impl App {
                 self.tell(message);
             }
 
+            Down::Asked { session, asked } => {
+                for view in self.views() {
+                    let keep = asked
+                        .as_ref()
+                        .is_some_and(|asked| view.deferred.get(&session) == Some(&asked.call.id));
+                    if !keep {
+                        view.deferred.remove(&session);
+                    }
+                }
+                self.approvals.set(session, asked);
+            }
+
             Down::Briefs { briefs } => {
                 // A watch is answered with the whole list: what it leaves
                 // out is gone, and nothing of it is added back here. What
                 // comes without a watch is a change, and is merged.
                 if std::mem::take(&mut self.watching) {
                     self.briefs.clear();
+                    self.approvals.clear();
+                    for view in self.views() {
+                        let own_call = view.mirror.question.as_ref().map(|q| q.call.clone());
+                        let own_session = view.session.clone();
+                        view.deferred.retain(|session, call| {
+                            *session == own_session && own_call.as_deref() == Some(call.as_str())
+                        });
+                    }
                 }
 
                 for brief in briefs {
@@ -886,9 +1059,16 @@ impl App {
     /// What a surface says of a question that waits on the person, with the
     /// key that reads it whole where one reaches it from `focus`.
     fn waits(&self, focus: Focus) -> Option<Line> {
-        self.view.mirror.unanswered()?;
+        let count = self.queued().len();
+        if count == 0 {
+            return None;
+        }
 
-        let mut line = Line::new(Style::Ask, "approval waits");
+        let label = match count {
+            1 => "approval waits".to_owned(),
+            n => format!("{n} approvals wait"),
+        };
+        let mut line = Line::new(Style::Ask, &label);
 
         if let Some(key) = self.chord(Action::Review, focus) {
             line = line.and(Style::Muted, format!(" · {key} review"));
@@ -903,4 +1083,14 @@ impl App {
 
         self.keymap.keys(command, focus).into_iter().next()
     }
+}
+
+/// One unanswered approval in the currently shown session's subtree.
+struct Queued<'a> {
+    session: &'a str,
+    call_id: &'a str,
+    call: Option<&'a Call>,
+    why: &'a str,
+    loads: &'a [Load],
+    from: Option<&'a str>,
 }

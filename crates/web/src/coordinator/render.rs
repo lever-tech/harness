@@ -13,8 +13,9 @@ use crate::{
     blocks::{name, project},
     state::{Answer, BlockOut, PendingOut, PhaseOut, QuestionOut, RetryOut, Row, State},
 };
-use lh_core::status::Phase;
+use lh_core::{conversation::Call, status::Phase, value::Load};
 use lh_session::{
+    approvals::relative_child,
     record::Seq,
     roster::{self, Attention, Brief},
 };
@@ -108,46 +109,115 @@ impl Coordinator {
         ]))
     }
 
-    /// The call the person is asked about: the one recorded whole, with
-    /// everything it would be given, or nothing at all — a cut preview is
-    /// nothing to consent to.
+    /// The call the person is asked about — from the selected session or any
+    /// descendant beneath it, in stable arrival order — recorded whole with
+    /// everything it would be given, or nothing at all.
     pub(super) fn asking(&self) -> Option<Asking> {
-        let session = self.selected.as_ref()?;
-        let hot = self.current()?;
-        let head = hot.mirror.head()?;
-
         if self.connection != Connection::Online {
             return None;
         }
-        let call_id = hot.mirror.unanswered()?;
-        let mirror = &hot.mirror;
-        let question = mirror.question.as_ref()?;
-        let called = mirror.history().waiting(call_id)?;
-        let call = called.call();
-        let loads = question
+        let selected = self.selected.as_deref()?;
+        let hot = self.current();
+        let own_head = hot.and_then(|hot| hot.mirror.head());
+        let own_unanswered = hot.and_then(|hot| hot.mirror.unanswered());
+        let mut own_included = false;
+        struct PendingAsk<'a> {
+            session: &'a str,
+            call: &'a Call,
+            why: &'a str,
+            loads: &'a [Load],
+            from: Option<&'a str>,
+        }
+
+        let mut items: Vec<PendingAsk<'_>> = Vec::new();
+
+        for entry in self.approvals.subtree(selected) {
+            if entry.session == selected {
+                let matches_own = match (hot, own_head) {
+                    (Some(hot), Some(_)) => match &hot.mirror.question {
+                        Some(question) => {
+                            question.call == entry.asked.call.id
+                                && own_unanswered == Some(question.call.as_str())
+                        }
+                        None => hot
+                            .mirror
+                            .status
+                            .as_ref()
+                            .is_some_and(|status| status.phase == Phase::Approval),
+                    },
+                    _ => true,
+                };
+                if !matches_own {
+                    continue;
+                }
+                own_included = true;
+                items.push(PendingAsk {
+                    session: &entry.session,
+                    call: &entry.asked.call,
+                    why: &entry.asked.why,
+                    loads: &entry.asked.loads,
+                    from: None,
+                });
+            } else {
+                items.push(PendingAsk {
+                    session: &entry.session,
+                    call: &entry.asked.call,
+                    why: &entry.asked.why,
+                    loads: &entry.asked.loads,
+                    from: relative_child(selected, &entry.session),
+                });
+            }
+        }
+
+        if !own_included
+            && let Some(hot) = hot
+            && own_head.is_some()
+            && let Some(question) = &hot.mirror.question
+            && own_unanswered == Some(question.call.as_str())
+            && !self.approvals.is_answered(selected, &question.call)
+            && let Some(called) = hot.mirror.history().waiting(&question.call)
+        {
+            items.push(PendingAsk {
+                session: selected,
+                call: called.call(),
+                why: &question.why,
+                loads: &question.loads,
+                from: None,
+            });
+        }
+
+        let total = items.len();
+        let head_item = items.into_iter().next()?;
+        let loads = head_item
             .loads
             .iter()
             .map(format_load)
             .collect::<Vec<_>>()
             .join("\n");
+        let head = own_head.unwrap_or(0);
         let token = token(&[
             "ask",
             &self.generation.to_string(),
             &head.to_string(),
-            session,
-            &question.call,
-            &question.why,
+            selected,
+            head_item.session,
+            &head_item.call.id,
+            head_item.why,
             &loads,
-            &call.function.arguments,
+            &head_item.call.function.arguments,
         ]);
 
         Some(Asking {
-            wire: question.call.clone(),
+            session: head_item.session.to_owned(),
+            wire: head_item.call.id.clone(),
             out: QuestionOut {
                 token,
-                tool: call.function.name.clone(),
-                arguments: call.function.arguments.clone(),
-                why: question.why.clone(),
+                session: head_item.session.to_owned(),
+                from: head_item.from.map(str::to_owned),
+                queued: (total > 1).then_some(total),
+                tool: head_item.call.function.name.clone(),
+                arguments: head_item.call.function.arguments.clone(),
+                why: head_item.why.to_owned(),
                 loads,
             },
         })
@@ -212,7 +282,7 @@ impl Coordinator {
                 label: "Approval details unavailable".into(),
                 active: false,
             })
-        } else if question.is_some() {
+        } else if question.as_ref().is_some_and(|q| q.from.is_none()) {
             None
         } else {
             status.and_then(|status| {

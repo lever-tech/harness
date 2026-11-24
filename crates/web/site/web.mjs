@@ -100,6 +100,8 @@ const el = {
   partial: byId('partial-note'),
   blocks: byId('blocks'),
   approval: byId('approval'),
+  approvalHeading: byId('approval-heading'),
+  approvalFrom: byId('approval-from'),
   approvalTool: byId('approval-tool'),
   approvalArguments: byId('approval-arguments'),
   approvalWhy: byId('approval-why'),
@@ -1390,6 +1392,13 @@ function drawApproval(s) {
   }
 
   el.approval.hidden = false;
+  const queued = question.queued ?? 0;
+  setText(el.approvalHeading, queued > 1 ? `Tool approval (1 of ${queued})` : 'Tool approval');
+  const from = question.from ?? '';
+  setText(el.approvalFrom, from);
+  const noFrom = from === '';
+  el.approvalFrom.hidden = noFrom;
+  el.approvalFrom.previousElementSibling.hidden = noFrom;
   setText(el.approvalTool, question.tool ?? '');
   setText(el.approvalArguments, question.arguments ?? '');
   setText(el.approvalWhy, question.why ?? '');

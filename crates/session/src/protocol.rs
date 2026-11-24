@@ -29,7 +29,7 @@ use std::{
 
 /// The version of what goes over a connection: `Up`, `Down` and all they
 /// hold. Owner and client must agree on it.
-pub const VERSION: u32 = 21;
+pub const VERSION: u32 = 22;
 
 /// Reserved client id for a parent session submitting prompts to a child agent.
 pub const PARENT_CLIENT: &str = "0000000000000000";
@@ -393,6 +393,12 @@ pub enum Down {
     Briefs {
         briefs: Vec<Brief>,
     },
+    /// A session began waiting on an approval (`Some`), or is no longer (`None`).
+    /// Sent to watchers so ancestors can review and answer descendants' requests.
+    Asked {
+        session: String,
+        asked: Option<Asked>,
+    },
     /// Sessions that left the list: they were put away.
     Gone {
         sessions: Vec<String>,
@@ -715,5 +721,16 @@ impl Stream {
 pub struct Question {
     pub call: String,
     pub why: String,
+    pub loads: Vec<lh_core::value::Load>,
+}
+
+/// A waiting approval carried over the wire to watchers, whole enough to
+/// review and answer from any ancestor session without subscribing.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Asked {
+    pub call: lh_core::conversation::Call,
+    pub why: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub loads: Vec<lh_core::value::Load>,
 }

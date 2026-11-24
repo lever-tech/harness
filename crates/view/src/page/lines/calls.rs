@@ -3,7 +3,7 @@ use super::format;
 use lh_core::{
     argv::SHELL_NAME,
     conversation::{
-        self, AgentAction, AgentArguments, Arguments, McpArguments, Skip, Status, Tool,
+        self, AgentAction, AgentArguments, Arguments, Call, McpArguments, Skip, Status, Tool,
     },
     error::Result,
     policy::{self, Action},
@@ -143,18 +143,26 @@ fn label(tool: &Tool) -> String {
 
 /// A shell a profile named: its name says where a command runs. The one
 /// of every default says nothing.
-fn named(called: &Called) -> Option<&str> {
-    let name = called.call().function.name.as_str();
-    let shell = matches!(called.call().tool(true), Ok(Tool::Shell(_)));
+fn named_call(call: &Call) -> Option<&str> {
+    let name = call.function.name.as_str();
+    let shell = matches!(call.tool(true), Ok(Tool::Shell(_)));
 
     (shell && name != SHELL_NAME).then_some(name)
 }
 
-/// What a person is asked leave for: the call whole, and where it would run.
-pub(super) fn asked(called: &Called) -> String {
-    let text = source(called);
+fn named(called: &Called) -> Option<&str> {
+    named_call(called.call())
+}
 
-    match named(called) {
+/// What a person is asked leave for: the call whole, and where it would run.
+pub(super) fn asked_call(call: &Call) -> String {
+    let text = call
+        .tool(true)
+        .as_ref()
+        .map(label)
+        .unwrap_or_else(|_| call.function.name.clone());
+
+    match named_call(call) {
         Some(name) => format!("{name} {text}"),
         None => text,
     }
@@ -380,9 +388,7 @@ pub(super) fn detail(called: &Called) -> String {
 /// The whole request formatted for approval review: real shell newlines,
 /// pretty JSON for MCP arguments, the full prompt for an agent send, and raw
 /// arguments as a fallback when parsing fails.
-pub(super) fn review(called: &Called) -> String {
-    let call = called.call();
-
+pub(super) fn review_call(call: &Call) -> String {
     match call.tool(true) {
         Ok(Tool::Shell(args)) => {
             let (what, asks) = shell(&args);

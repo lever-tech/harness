@@ -264,7 +264,8 @@ impl App {
 
             Action::Read => {
                 let text = if self.review.is_some() || self.focus() == Focus::Question {
-                    Live::review_text(&self.view.mirror)
+                    self.waiting_view()
+                        .map(|waiting| Live::review_text(&waiting))
                 } else {
                     self.selected()
                 };
@@ -308,7 +309,14 @@ impl App {
 
             Action::Allow => self.answer(Approval::AllowOnce, None, intents),
             Action::Deny => self.answer(Approval::Deny, None, intents),
-            Action::Later => self.view.deferred = self.view.mirror.unanswered().map(str::to_owned),
+            Action::Later => {
+                if let Some((session, call)) = self
+                    .waiting_target()
+                    .map(|(session, call)| (session.to_owned(), call.to_owned()))
+                {
+                    self.view.deferred.insert(session, call);
+                }
+            }
 
             Action::Continue => {
                 self.tagged(|session, tag| Up::Continue { tag, session }, intents);

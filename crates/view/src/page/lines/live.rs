@@ -2,11 +2,12 @@
 use super::{calls, format};
 use crate::spinner;
 use lh_core::{
+    conversation::Call,
     status::{Phase, Status},
     value::{Kind as Shape, Load},
 };
 use lh_front::{Line, line::Style, width::columns};
-use lh_session::client::Mirror;
+use lh_session::{client::Mirror, history::Called};
 
 /// How much a fact matters where the rows are few: the first keeps its
 /// rows the longest.
@@ -32,6 +33,21 @@ impl Fact {
     pub fn new(weight: Weight, lines: Vec<Line>) -> Self {
         Self { weight, lines }
     }
+}
+
+/// One waiting approval to display: either the shown session's own or a
+/// descendant agent's surfaced in its ancestor's queue.
+pub(crate) struct Waiting<'a> {
+    pub(crate) call_id: &'a str,
+    pub(crate) call: Option<&'a Call>,
+    pub(crate) why: &'a str,
+    pub(crate) loads: &'a [Load],
+    /// Relative path beneath the shown session, or `None` for the shown
+    /// session itself.
+    pub(crate) from: Option<&'a str>,
+    /// Number of active (un-deferred) approvals in this queue; shown as
+    /// `(1/N)` when greater than 1.
+    pub(crate) total: usize,
 }
 
 /// The facts in the rows they may have, in the order given. What must be
@@ -95,27 +111,56 @@ impl<'a> Live<'a> {
 
     /// Faults and questions that need their own rows at the top.
     pub fn facts(&self, width: usize) -> Vec<Fact> {
+        let waiting = self.mirror.question.as_ref().map(|question| Waiting {
+            call_id: &question.call,
+            call: self
+                .mirror
+                .history()
+                .waiting(&question.call)
+                .map(Called::call),
+            why: &question.why,
+            loads: &question.loads,
+            from: None,
+            total: 1,
+        });
+
+        self.facts_with(width, waiting.as_ref())
+    }
+
+    /// Faults and the supplied waiting approval, if any.
+    pub(crate) fn facts_with(&self, width: usize, waiting: Option<&Waiting<'_>>) -> Vec<Fact> {
         let mut facts: Vec<Fact> = self.fault(width).into_iter().collect();
         let mut fact = |weight, text: &str, style| {
             facts.push(Fact::new(weight, format::text(text, style, width)));
         };
 
-        if let Some(question) = &self.mirror.question {
+        if let Some(waiting) = waiting {
             // Until the call's record is here, the status has its beginning.
-            let asked = self
-                .mirror
-                .history()
-                .waiting(&question.call)
-                .map(calls::asked);
-            let label = self
-                .mirror
-                .status
-                .as_ref()
-                .and_then(|status| status.call.as_deref());
-            let label = asked.as_deref().or(label).unwrap_or(&question.call);
+            let asked = waiting.call.map(calls::asked_call);
+            let status_call = waiting
+                .from
+                .is_none()
+                .then(|| {
+                    self.mirror
+                        .status
+                        .as_ref()
+                        .and_then(|status| status.call.as_deref())
+                })
+                .flatten();
+            let label = asked.as_deref().or(status_call).unwrap_or(waiting.call_id);
 
-            fact(Weight::Asked, &format!("allow? {label}"), Style::Ask);
-            fact(Weight::Aside, &question.why, Style::Muted);
+            let prefix = if waiting.total > 1 {
+                format!("allow (1/{})?", waiting.total)
+            } else {
+                "allow?".into()
+            };
+            let headline = match waiting.from {
+                Some(from) => format!("{prefix} {from} · {label}"),
+                None => format!("{prefix} {label}"),
+            };
+
+            fact(Weight::Asked, &headline, Style::Ask);
+            fact(Weight::Aside, waiting.why, Style::Muted);
         }
 
         facts
@@ -130,17 +175,22 @@ impl<'a> Live<'a> {
     }
 
     /// The pieces of a waiting request in display order, each with its style.
-    fn review_parts(mirror: &Mirror) -> Option<Vec<(Style, String)>> {
-        let question = mirror.question.as_ref()?;
-        let asked = mirror.history().waiting(&question.call);
-        let title = match asked {
-            Some(called) => format!("tool · {}", called.call().function.name),
-            None => format!("approval · {}", question.call),
+    fn review_parts(waiting: &Waiting<'_>) -> Vec<(Style, String)> {
+        let mut title = match waiting.call {
+            Some(call) => format!("tool · {}", call.function.name),
+            None => format!("approval · {}", waiting.call_id),
         };
-        let mut parts = vec![(Style::Ask, title), (Style::Muted, question.why.clone())];
+        if let Some(from) = waiting.from {
+            title.push_str(&format!(" · {from}"));
+        }
+        if waiting.total > 1 {
+            title.push_str(&format!(" (1/{})", waiting.total));
+        }
 
-        match asked {
-            Some(called) => parts.push((Style::Text, calls::review(called))),
+        let mut parts = vec![(Style::Ask, title), (Style::Muted, waiting.why.to_owned())];
+
+        match waiting.call {
+            Some(call) => parts.push((Style::Text, calls::review_call(call))),
 
             // Nothing recorded yet: the request itself will stand here when
             // the session writes it, and is not guessed at before.
@@ -150,23 +200,19 @@ impl<'a> Live<'a> {
             )),
         }
 
-        for load in &question.loads {
+        for load in waiting.loads {
             parts.push((Style::Muted, given(load)));
         }
 
-        Some(parts)
+        parts
     }
 
     /// The whole of what waits on the person: the call as it was recorded,
     /// formatted for reading, why it is asked, and every input it would be
     /// given. A call whose record is not here yet says so rather than nothing:
     /// what is not read is not what was asked.
-    pub(crate) fn review(mirror: &Mirror, width: usize) -> Vec<Line> {
-        let Some(parts) = Self::review_parts(mirror) else {
-            return Vec::new();
-        };
-
-        parts
+    pub(crate) fn review(waiting: &Waiting<'_>, width: usize) -> Vec<Line> {
+        Self::review_parts(waiting)
             .into_iter()
             .flat_map(|(style, text)| format::text(&text, style, width))
             .collect()
@@ -174,11 +220,16 @@ impl<'a> Live<'a> {
 
     /// The whole of what waits on the person as plain text, for reading in an
     /// external editor.
-    pub(crate) fn review_text(mirror: &Mirror) -> Option<String> {
-        let parts = Self::review_parts(mirror)?;
-        let lines: Vec<String> = parts.into_iter().map(|(_, text)| text).collect();
+    pub(crate) fn review_text(waiting: &Waiting<'_>) -> String {
+        let lines: Vec<String> = Self::review_parts(waiting)
+            .into_iter()
+            .map(|(_, text)| text)
+            .collect();
 
-        Some(lines.join("\n"))
+        lines.join(
+            "
+",
+        )
     }
 
     /// The phase in the composer border. Approval already has its own controls.

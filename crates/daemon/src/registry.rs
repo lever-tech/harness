@@ -30,7 +30,7 @@ use lh_host::{
     session::id,
 };
 use lh_session::{
-    protocol::{Down, Event, Loadable},
+    protocol::{Asked, Down, Event, Loadable},
     record::Seq,
     roster::Brief,
 };
@@ -213,6 +213,8 @@ struct Entry {
 
 struct Known {
     brief: Brief,
+    /// Waiting approval and the monotonic sequence when it started waiting.
+    asked: Option<(u64, Asked)>,
     answer: Option<Arc<str>>,
     views: usize,
     /// The `done` of a child that its parent was told of.
@@ -240,6 +242,7 @@ pub struct Registry<H> {
     watchers: Vec<Sink<Down>>,
     lives: u64,
     used: u64,
+    asked_seq: u64,
     /// When the registry stops taking turns and closes what is left: a
     /// shutdown's deadline, and `None` until one begins.
     shutdown_at: Option<Moment>,
@@ -291,6 +294,7 @@ impl<H: Host> Registry<H> {
             watchers: Vec::new(),
             lives: 0,
             used: 0,
+            asked_seq: 0,
             shutdown_at: None,
             fs: fs::FsJobs::new(),
         };
@@ -387,7 +391,27 @@ impl<H: Host> Registry<H> {
                 let briefs = self.known.values().map(|known| known.brief.clone());
                 let briefs = briefs.collect();
 
-                if watcher.send(Down::Briefs { briefs }) {
+                let mut pending: Vec<(u64, &str, &Asked)> = self
+                    .known
+                    .iter()
+                    .filter_map(|(id, known)| {
+                        known
+                            .asked
+                            .as_ref()
+                            .map(|(seq, asked)| (*seq, id.as_str(), asked))
+                    })
+                    .collect();
+                pending.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+
+                let ok = watcher.send(Down::Briefs { briefs })
+                    && pending.into_iter().all(|(_, id, asked)| {
+                        watcher.send(Down::Asked {
+                            session: id.to_owned(),
+                            asked: Some(asked.clone()),
+                        })
+                    });
+
+                if ok {
                     self.watchers.push(watcher);
                 }
             }
@@ -733,10 +757,40 @@ impl<H: Host> Registry<H> {
             self.publish(&brief);
         }
 
+        let next_asked = report.asked.filter(|asked| {
+            let down = Down::Asked {
+                session: id.to_owned(),
+                asked: Some(asked.clone()),
+            };
+            crate::transport::encode(&down, crate::transport::LINE_LIMIT).is_ok()
+        });
+
+        let previous_asked = self.known.get(id).and_then(|known| known.asked.as_ref());
+        let (asked, notify_asked) = match (previous_asked, next_asked) {
+            (Some((seq, prev)), Some(next)) if prev == &next => (Some((*seq, next)), None),
+            (Some((seq, prev)), Some(next)) if prev.call.id == next.call.id => {
+                (Some((*seq, next.clone())), Some(Some(next)))
+            }
+            (_, Some(next)) => {
+                self.asked_seq = self.asked_seq.saturating_add(1);
+                (Some((self.asked_seq, next.clone())), Some(Some(next)))
+            }
+            (Some(_), None) => (None, Some(None)),
+            (None, None) => (None, None),
+        };
+
+        if let Some(asked) = notify_asked {
+            self.tell(&Down::Asked {
+                session: id.to_owned(),
+                asked,
+            });
+        }
+
         let given = self.known.get(id).and_then(|known| known.given);
 
         let known = Known {
             brief,
+            asked,
             answer: report.answer,
             views: report.views,
             told,

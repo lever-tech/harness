@@ -96,7 +96,9 @@ impl Coordinator {
 
         let had_answered = self
             .current()
-            .is_some_and(|hot| hot.mirror.answered().is_some());
+            .is_some_and(|hot| hot.mirror.answered().is_some())
+            || self.approvals.has_answered();
+        self.approvals.clear();
 
         for hot in self.mirrors.values_mut() {
             hot.mirror.lose();
@@ -165,6 +167,7 @@ impl Coordinator {
                 .cloned()
                 .collect();
             self.briefs = listed;
+            self.approvals.clear();
             self.watched = true;
             self.settle();
             for id in &left {
@@ -207,6 +210,7 @@ impl Coordinator {
     /// kept, with the fact that it may have arrived.
     fn departed(&mut self, id: &str, how: &str) {
         self.briefs.remove(id);
+        self.approvals.remove(id);
         self.roster_dirty = true;
 
         if self.previous_selected.as_deref() == Some(id) {
