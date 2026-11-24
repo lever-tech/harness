@@ -158,8 +158,9 @@ fn slow_steady_stream_is_not_an_idle_timeout_but_a_stall_is() {
         let pieces = 8;
         let body = piece.repeat(pieces) + &chat(None);
         socket.write_all(streaming(body.len()).as_bytes()).unwrap();
+        let idle = u64::from(lh_config::settings::IDLE_TIMEOUT_S);
         // Past the idle limit, `IDLE_TIMEOUT_S`.
-        let silence = || lh_testkit::advance(tmp.path(), Duration::from_secs(121));
+        let silence = || lh_testkit::advance(tmp.path(), Duration::from_secs(idle + 1));
         if stall {
             socket.write_all(piece.as_bytes()).unwrap();
             lh_testkit::until_closed(&mut socket, silence);
@@ -167,8 +168,9 @@ fn slow_steady_stream_is_not_an_idle_timeout_but_a_stall_is() {
             drop(listener);
         } else {
             // Each gap is under the idle limit; all of them are far over it.
+            let gap = Duration::from_secs(idle / 2);
             for _ in 0..pieces {
-                lh_testkit::advance(tmp.path(), Duration::from_secs(20));
+                lh_testkit::advance(tmp.path(), gap);
                 socket.write_all(piece.as_bytes()).unwrap();
                 // The next gap starts once this piece is through.
                 let text = |line: &str| {

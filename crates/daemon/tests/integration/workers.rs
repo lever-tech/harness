@@ -226,6 +226,80 @@ fn abort_preserves_shown_prefix() {
     peer.finish();
 }
 
+/// Mid-stream silence under `IDLE_TIMEOUT_S` (e.g. a provider buffering a tool
+/// call after streaming reasoning) succeeds; silence past it fails with status
+/// 200 and preserves the reasoning already shown.
+#[test]
+fn mid_stream_silence_obeys_idle_timeout_and_preserves_reasoning() {
+    let idle = u64::from(lh_config::settings::IDLE_TIMEOUT_S);
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+    for stall in [false, true] {
+        let thought = events(&[json!({"choices":[{"index":0,"delta":{"reasoning":"plan"}}]})]);
+        let call = chat(Some(json!([lh_testkit::call(0, "c", "printf ok")])));
+        let (seen, waited) = mpsc::channel();
+        let peer = Peer::serve(1, move |_, stream| {
+            write!(stream, "{head}{thought}").unwrap();
+            stream.flush().unwrap();
+            waited.recv_timeout(lh_testkit::HANG).unwrap();
+            if !stall {
+                write!(stream, "{call}").unwrap();
+                stream.flush().unwrap();
+            } else {
+                lh_testkit::until_closed(stream, || {});
+            }
+        });
+
+        let mut session = Session::new(&peer.url);
+        session.request(1);
+        assert!(matches!(
+            session.receive(),
+            Mail::Input(Input::Delta {
+                delta: Delta::Reasoning(text),
+                ..
+            }) if text == "plan"
+        ));
+
+        if !stall {
+            session.clock.advance(Duration::from_secs(idle - 1));
+            seen.send(()).unwrap();
+            let exchange = loop {
+                match session.receive() {
+                    Mail::Input(Input::Delta {
+                        delta: Delta::Call, ..
+                    }) => {}
+                    Mail::Input(Input::Replied { exchange, .. }) => break exchange,
+                    _ => panic!("unexpected worker input"),
+                }
+            };
+            let reply = exchange.result.unwrap();
+            assert_eq!(exchange.status, 200);
+            assert_eq!(exchange.reasoning, "plan");
+            assert_eq!(reply.message.tool_calls.len(), 1);
+            assert_eq!(exchange.answer_ms.unwrap()[0], (idle - 1) * 1000);
+        } else {
+            let step = Duration::from_secs(idle + 1);
+            let mut waited = Duration::ZERO;
+            seen.send(()).unwrap();
+            let exchange = loop {
+                assert!(waited < lh_testkit::HANG, "request never timed out");
+                session.clock.advance(step);
+                match session.mailbox.recv_timeout(POLL) {
+                    Ok(Mail::Input(Input::Replied { exchange, .. })) => break exchange,
+                    Ok(_) => panic!("unexpected worker input"),
+                    Err(RecvTimeoutError::Timeout) => waited += POLL,
+                    Err(RecvTimeoutError::Disconnected) => panic!("worker channel closed"),
+                }
+            };
+            assert_eq!(exchange.result.unwrap_err().name(), "RequestTimeout");
+            assert_eq!(exchange.status, 200);
+            assert_eq!(exchange.reasoning, "plan");
+            assert!(exchange.answer_ms.is_none());
+        }
+
+        peer.finish();
+    }
+}
+
 /// A worker reports 503 evidence once; only a machine tick starts another request.
 #[test]
 fn service_unavailable_is_evidence_then_machine_retry() {

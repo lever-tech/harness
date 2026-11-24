@@ -749,4 +749,36 @@ mod tests {
         clock.advance(Duration::from_millis(5));
         assert_eq!(limits.wait(TICK).unwrap_err().name(), "RequestTimeout");
     }
+
+    #[test]
+    fn idle_timeout_fires_at_the_limit_and_not_before() {
+        let clock = Clock::test(None);
+        let flag = Flag::new(false);
+        let (mut stream, _peer) = pair(&clock, (&flag, None), None);
+        let idle = stream.idle;
+        let just_under = idle - Duration::from_millis(1);
+
+        // One tick short of `idle` keeps waiting until data arrives.
+        let mut waited = false;
+        let ok = stream
+            .retry(|_| {
+                if !waited {
+                    waited = true;
+                    clock.advance(just_under);
+                    return Err(io::Error::from(ErrorKind::WouldBlock));
+                }
+                Ok(1)
+            })
+            .unwrap();
+        assert_eq!(ok, 1);
+
+        // Reaching `idle` on a stalled wait ends the read with RequestTimeout.
+        let error = stream
+            .retry(|_| {
+                clock.advance(idle);
+                Err::<usize, _>(io::Error::from(ErrorKind::WouldBlock))
+            })
+            .unwrap_err();
+        assert_eq!(Error::from(error).name(), "RequestTimeout");
+    }
 }

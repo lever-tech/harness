@@ -27,9 +27,12 @@ use std::{
 
 /// Bytes of a configuration file.
 pub const LIMIT: usize = 1024 * 1024;
-/// The longest silence allowed while waiting for a response or its next
-/// chunk, in seconds.
-pub const IDLE_TIMEOUT_S: u32 = 120;
+/// The longest silence allowed on a live connection while waiting for a
+/// provider response or its next chunk, in seconds. Dead paths, dropped
+/// sends, and machine sleep fail much sooner via TCP keepalive, unacked-send
+/// limits, and sleep detection; this bound only governs a peer that keeps
+/// TCP alive while prefilling, thinking, or buffering tool calls.
+pub const IDLE_TIMEOUT_S: u32 = 300;
 /// The `mcp` tool's call limit when neither the call nor the server names
 /// one, in seconds.
 pub const MCP_TIMEOUT_S: u32 = 60;
