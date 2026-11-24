@@ -8,7 +8,7 @@
 use super::App;
 use crate::page::lines::live::Live;
 use lh_front::{Line, line::Style};
-use lh_session::protocol::Mirror;
+use lh_session::client::Mirror;
 
 pub(super) struct Review {
     /// The session it was opened in, and the call it reads: another
@@ -104,7 +104,7 @@ impl App {
     /// that was put off is come back to by reading it. Nothing here answers
     /// anything: reading is no consent, and closing is none either.
     pub(super) fn open_review(&mut self) {
-        let Some(call) = self.view.question().map(str::to_owned) else {
+        let Some(call) = self.view.mirror.unanswered().map(str::to_owned) else {
             return self.tell("no approval waits".into());
         };
 

@@ -1,9 +1,10 @@
 //! Which blocks a session is, from a log written by hand.
 use super::common::*;
 use lh_session::{
+    client::Mirror,
     history::Part,
     machine::{Delta, Live},
-    protocol::{Event, Mirror},
+    protocol::Event,
     record::Record,
 };
 use lh_view::{
@@ -82,10 +83,15 @@ fn a_lone_call_stands_for_itself_and_several_are_a_list() {
     let before = stamp(&mirror);
 
     let result: Record = serde_json::from_value(result("d")).unwrap();
-    mirror.apply(Event::Record {
-        seq: 9,
-        record: Arc::new(result),
-    });
+    mirror.apply(
+        Event::Record {
+            seq: 9,
+            record: Arc::new(result),
+        },
+        None,
+        0,
+        0,
+    );
     assert_ne!(stamp(&mirror), before);
 }
 
@@ -122,7 +128,7 @@ fn what_is_no_record_yet_comes_last() {
     let mut mirror = mirror(vec![started(1), user("go"), queued(1), queued(2)]);
 
     for delta in [Delta::Reasoning("hm".into()), Delta::Text("so".into())] {
-        mirror.apply(Event::Live(Live::Delta(delta)));
+        mirror.apply(Event::Live(Live::Delta(delta)), None, 0, 0);
     }
 
     assert_eq!(
@@ -318,7 +324,12 @@ fn what_is_no_record_yet_stands_where_its_record_will() {
         result("a"),
         result("b"),
     ]);
-    mirror.apply(Event::Live(Live::Delta(Delta::Reasoning("hm".into()))));
+    mirror.apply(
+        Event::Live(Live::Delta(Delta::Reasoning("hm".into()))),
+        None,
+        0,
+        0,
+    );
     let work = node(2, Part::Work(1));
 
     assert_eq!(
@@ -338,10 +349,15 @@ fn what_is_no_record_yet_stands_where_its_record_will() {
         "role": "assistant", "reasoning": "hm",
     })))
     .unwrap();
-    mirror.apply(Event::Record {
-        seq: 5,
-        record: Arc::new(said),
-    });
+    mirror.apply(
+        Event::Record {
+            seq: 5,
+            record: Arc::new(said),
+        },
+        None,
+        0,
+        0,
+    );
 
     assert_eq!(
         outline(&mirror),
@@ -373,7 +389,7 @@ fn the_arguments_of_a_call_that_is_no_record_yet_stand_for_themselves() {
         Delta::Text("so".into()),
         Delta::Call,
     ] {
-        mirror.apply(Event::Live(Live::Delta(delta)));
+        mirror.apply(Event::Live(Live::Delta(delta)), None, 0, 0);
     }
 
     assert_eq!(
@@ -407,18 +423,28 @@ fn a_work_a_tool_still_owes_turns_its_mark_until_the_result_is_here() {
     // Nothing is owed while the owner reports no phase.
     assert_eq!(stamp_at(&mirror, call, 0), stamp_at(&mirror, call, 125));
 
-    mirror.apply(Event::Status {
-        status: Some(working()),
-        runtime: Default::default(),
-    });
+    mirror.apply(
+        Event::Status {
+            status: Some(working()),
+            runtime: Default::default(),
+        },
+        None,
+        0,
+        0,
+    );
 
     assert_eq!(stamp_at(&mirror, call, 0), stamp_at(&mirror, call, 125));
 
     let allowed = serde_json::from_value(ruled("b", "allow", None)).unwrap();
-    mirror.apply(Event::Record {
-        seq: 4,
-        record: Arc::new(allowed),
-    });
+    mirror.apply(
+        Event::Record {
+            seq: 4,
+            record: Arc::new(allowed),
+        },
+        None,
+        0,
+        0,
+    );
 
     // The authorized call and its list turn; the undecided call did not.
     let slack = stamp_at(&mirror, call, 0).unwrap();
@@ -428,10 +454,15 @@ fn a_work_a_tool_still_owes_turns_its_mark_until_the_result_is_here() {
 
     // The result is here: nothing turns, whatever the clock says.
     let said: Record = serde_json::from_value(result("b")).unwrap();
-    mirror.apply(Event::Record {
-        seq: 5,
-        record: Arc::new(said),
-    });
+    mirror.apply(
+        Event::Record {
+            seq: 5,
+            record: Arc::new(said),
+        },
+        None,
+        0,
+        0,
+    );
 
     assert_eq!(stamp_at(&mirror, call, 0), stamp_at(&mirror, call, 125));
     assert_eq!(

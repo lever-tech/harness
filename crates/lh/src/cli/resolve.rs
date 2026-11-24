@@ -203,14 +203,12 @@ impl Wanted {
 
 /// Takes the initial inventory of a fresh watch.
 pub(super) fn watch(connection: &mut Connection) -> Result<Vec<Brief>> {
-    connection.send(&Up::Watch)?;
+    let take = |down| match down {
+        Down::Briefs { briefs } => Some(Ok(briefs)),
+        _ => Some(Err(Error::new("DaemonProtocol"))),
+    };
 
-    match connection.events.recv_timeout(client::WAIT) {
-        Ok(Down::Briefs { briefs }) => Ok(briefs),
-        Ok(_) => Err(Error::new("DaemonProtocol")),
-        Err(RecvTimeoutError::Timeout) => Err(Error::new("Timeout")),
-        Err(RecvTimeoutError::Disconnected) => Err(Error::new("DaemonClosed")),
-    }
+    ask(connection, &Up::Watch, Some(client::WAIT), |_| Ok(()), take)
 }
 
 /// An exact id wins; otherwise a unique beginning at the same tree depth names it.

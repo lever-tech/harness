@@ -6,8 +6,9 @@ use lh_daemon::{
 };
 use lh_host::{file::Directory, socket::Watch};
 use lh_session::{
+    client::{Mirror, WantStep},
     machine::Live,
-    protocol::{Down, Event, Mirror, Up, Want},
+    protocol::{Down, Event, Up},
     record::{Outcome, Record},
 };
 use lh_testkit::{
@@ -252,7 +253,7 @@ pub(super) fn done(connection: &Connection, mirror: &mut Mirror) -> Outcome {
             Event::Fault(error) => panic!("{error}"),
             _ => None,
         };
-        mirror.apply(event);
+        mirror.apply(event, None, 0, 0);
         if let Some(outcome) = outcome {
             return outcome;
         }
@@ -304,7 +305,7 @@ fn detach_mid_turn_then_head_and_pages_join_the_done_window() {
             after: None,
         })
         .unwrap();
-    let mut mirror = Mirror::new(PAGE_RECORDS);
+    let mut mirror = Mirror::new("s", PAGE_RECORDS);
     let Down::Event {
         event: head @ Event::Head { .. },
         ..
@@ -312,10 +313,11 @@ fn detach_mid_turn_then_head_and_pages_join_the_done_window() {
     else {
         panic!("head")
     };
-    mirror.apply(head);
+    mirror.apply(head, None, 0, 0);
     release.send(()).unwrap();
     assert_eq!(done(&second, &mut mirror), Outcome::Completed);
-    while let Some(Want::Read { before, limit }) = mirror.want(true) {
+    let mut tag = 0;
+    while let WantStep::Send(Up::Read { before, limit, .. }) = mirror.want(&mut tag, true) {
         second
             .send(&Up::Read {
                 tag: 2,
@@ -327,10 +329,12 @@ fn detach_mid_turn_then_head_and_pages_join_the_done_window() {
         loop {
             match next(&second) {
                 Down::Page { from, records, .. } => {
-                    mirror.page(from, records);
+                    mirror.page(tag, from, records, None, 0);
                     break;
                 }
-                Down::Event { event, .. } => mirror.apply(event),
+                Down::Event { event, .. } => {
+                    mirror.apply(event, None, 0, 0);
+                }
                 other => panic!("{other:?}"),
             }
         }
@@ -404,13 +408,16 @@ fn attended_answer_runs_the_call_but_unattended_ends_the_turn() {
             break;
         }
     }
-    assert_eq!(done(&connection, &mut Mirror::new(4)), Outcome::Completed);
+    assert_eq!(
+        done(&connection, &mut Mirror::new("s", 4)),
+        Outcome::Completed
+    );
     drop(connection);
     let mut connection = unattended;
     let alone = create(&mut connection, false);
     prompt(&mut connection, &alone, 2);
     assert_eq!(
-        done(&connection, &mut Mirror::new(4)),
+        done(&connection, &mut Mirror::new("s", 4)),
         Outcome::ApprovalRequired
     );
     drop(connection);
@@ -428,7 +435,10 @@ fn a_reopened_session_goes_on_with_its_profile_as_it_is_now() {
     let (mut owner, mut connection) = Owner::start(root.path());
     let session = create(&mut connection, true);
     prompt(&mut connection, &session, 1);
-    assert_eq!(done(&connection, &mut Mirror::new(4)), Outcome::Completed);
+    assert_eq!(
+        done(&connection, &mut Mirror::new("s", 4)),
+        Outcome::Completed
+    );
     drop(connection);
     owner.stop(libc::SIGTERM);
 
@@ -445,7 +455,10 @@ fn a_reopened_session_goes_on_with_its_profile_as_it_is_now() {
         })
         .unwrap();
     prompt(&mut connection, &session, 2);
-    assert_eq!(done(&connection, &mut Mirror::new(4)), Outcome::Completed);
+    assert_eq!(
+        done(&connection, &mut Mirror::new("s", 4)),
+        Outcome::Completed
+    );
     drop(connection);
     owner.stop(libc::SIGTERM);
 
@@ -529,7 +542,10 @@ fn reopened_root_keeps_the_saved_attended_tree() {
             _ => {}
         }
     }
-    assert_eq!(done(&connection, &mut Mirror::new(4)), Outcome::Completed);
+    assert_eq!(
+        done(&connection, &mut Mirror::new("s", 4)),
+        Outcome::Completed
+    );
     drop(connection);
     owner.stop(libc::SIGTERM);
     assert_eq!(provider.finish().len(), 2);
@@ -744,7 +760,10 @@ fn a_client_that_never_reads_cannot_delay_another_turn() {
             load: Vec::new(),
         })
         .unwrap();
-    assert_eq!(done(&connection, &mut Mirror::new(4)), Outcome::Completed);
+    assert_eq!(
+        done(&connection, &mut Mirror::new("s", 4)),
+        Outcome::Completed
+    );
 
     let directory = Directory::open(&owner.state.join("sessions").join(&session)).unwrap();
     let records = lh_daemon::log::read(&directory).unwrap();
@@ -780,7 +799,10 @@ fn a_client_that_never_reads_cannot_delay_another_turn() {
         }
     }
     prompt(&mut connection, &other, 1);
-    assert_eq!(done(&connection, &mut Mirror::new(4)), Outcome::Completed);
+    assert_eq!(
+        done(&connection, &mut Mirror::new("s", 4)),
+        Outcome::Completed
+    );
     drop(blocked);
     drop(connection);
     owner.stop(libc::SIGTERM);
@@ -943,7 +965,7 @@ fn a_run_hangup_detaches_but_interrupt_and_terminate_cancel() {
         } else {
             Outcome::Cancelled
         };
-        assert_eq!(done(&connection, &mut Mirror::new(8)), expected);
+        assert_eq!(done(&connection, &mut Mirror::new("s", 8)), expected);
         assert_eq!(lh_testkit::exited(&mut child), Some(130));
         child.wait().unwrap();
         let directory = Directory::open(&owner.state.join("sessions").join(session)).unwrap();
@@ -981,7 +1003,10 @@ fn startup_caps_oversized_logs_and_serves_cached_roster_immediately() {
             load: Vec::new(),
         })
         .unwrap();
-    assert_eq!(done(&connection, &mut Mirror::new(8)), Outcome::Completed);
+    assert_eq!(
+        done(&connection, &mut Mirror::new("s", 8)),
+        Outcome::Completed
+    );
     drop(connection);
     owner.stop(libc::SIGTERM);
     assert_eq!(provider.finish().len(), 1);

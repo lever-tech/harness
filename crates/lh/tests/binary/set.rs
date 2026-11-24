@@ -4,7 +4,8 @@
 use super::daemon::{self, Owner};
 use lh_daemon::{client::Connection, connection::PAGE_RECORDS};
 use lh_session::{
-    protocol::{Down, Event, Launch, Mirror, Up},
+    client::Mirror,
+    protocol::{Down, Event, Launch, Up},
     record::Outcome,
 };
 use lh_testkit::{
@@ -30,7 +31,7 @@ fn turn(client: &mut Connection, mirror: &mut Mirror, session: &str, key: u64) -
 
 /// Follows the session from its head on.
 pub(super) fn follow(client: &mut Connection, session: &str) -> Mirror {
-    let mut mirror = Mirror::new(PAGE_RECORDS);
+    let mut mirror = Mirror::new("s", PAGE_RECORDS);
     let follow = Up::Subscribe {
         session: session.into(),
         after: None,
@@ -41,7 +42,7 @@ pub(super) fn follow(client: &mut Connection, session: &str) -> Mirror {
         if let Down::Event { event, .. } = daemon::next(client)
             && matches!(event, Event::Head { .. })
         {
-            mirror.apply(event);
+            mirror.apply(event, None, 0, 0);
             return mirror;
         }
     }
@@ -90,7 +91,7 @@ fn settle(client: &Connection, mirror: &mut Mirror, ready: impl Fn(&Mirror) -> b
             panic!("{error}");
         }
 
-        mirror.apply(event);
+        mirror.apply(event, None, 0, 0);
     }
 }
 
@@ -153,7 +154,9 @@ fn a_profile_and_a_shell_asked_for_together_run_through_the_new_profiles_shell()
                 assert!(error.display_detail().contains("shell: shell"), "{error}");
                 break;
             }
-            Down::Event { event, .. } => mirror.apply(event),
+            Down::Event { event, .. } => {
+                mirror.apply(event, None, 0, 0);
+            }
             _ => {}
         }
     }

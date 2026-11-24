@@ -37,7 +37,6 @@ impl App {
                 Focus::Composer
                     if key == Key::new(Code::Char('/')) && self.view.composer.is_empty() =>
                 {
-                    self.view.fetch = Fetch::None;
                     self.menus.push(self.palette());
                 }
                 // And a file to send along as `@name`, where a word begins.
@@ -65,7 +64,6 @@ impl App {
 
         // What a command needs first, the menu asks for.
         if let Some(stage) = self.argument(command) {
-            self.view.fetch = Fetch::None;
             self.menus.push(stage);
 
             // The owner knows which profiles there are. Until it has said, and
@@ -114,19 +112,14 @@ impl App {
     pub(super) fn scroll(&mut self, lines: usize, way: Way) {
         let lines = isize::try_from(lines).unwrap_or(isize::MAX);
         match way {
-            Way::On => {
-                self.view.fetch = Fetch::None;
-                self.view.outline.scroll(lines);
-            }
+            Way::On => self.view.outline.scroll(lines),
             Way::Back => {
                 self.view.outline.scroll(-lines);
-                self.view.fetch = if self.view.outline.top() <= self.view.rows
-                    && self.view.mirror().history().first() > 0
+                if self.view.outline.top() <= self.view.rows
+                    && self.view.mirror.history().first() > 0
                 {
-                    Fetch::Page
-                } else {
-                    Fetch::None
-                };
+                    self.view.fetch = Fetch::Page;
+                }
             }
         }
     }
@@ -162,16 +155,13 @@ impl App {
             Action::Quit => intents.push(Intent::Quit),
 
             Action::Focus(focus) => {
-                self.view.fetch = Fetch::None;
                 self.view.base = focus;
             }
 
             Action::Palette => {
-                self.view.fetch = Fetch::None;
                 self.menus.push(self.palette());
             }
             Action::Help => {
-                self.view.fetch = Fetch::None;
                 self.menus.push(self.help());
             }
 
@@ -213,17 +203,16 @@ impl App {
 
             Action::Step(step) => {
                 self.view.outline.step(step);
-                let more = self.view.mirror().history().first() > 0;
+                let more = self.view.mirror.history().first() > 0;
 
-                self.view.fetch = match step {
-                    Step::First if more => Fetch::First,
-                    Step::Up if more && self.view.outline.top() <= self.view.rows => Fetch::Page,
-                    Step::Last => {
-                        self.view.outline.follow();
-                        Fetch::None
+                match step {
+                    Step::First if more => self.view.fetch = Fetch::First,
+                    Step::Up if more && self.view.outline.top() <= self.view.rows => {
+                        self.view.fetch = Fetch::Page;
                     }
-                    _ => Fetch::None,
-                };
+                    Step::Last => self.view.outline.follow(),
+                    _ => {}
+                }
             }
 
             Action::Scroll(Scroll::Page(way)) if !self.menus.is_empty() => {
@@ -275,7 +264,7 @@ impl App {
 
             Action::Read => {
                 let text = if self.review.is_some() || self.focus() == Focus::Question {
-                    Live::review_text(self.view.mirror())
+                    Live::review_text(&self.view.mirror)
                 } else {
                     self.selected()
                 };
@@ -291,12 +280,10 @@ impl App {
             }
 
             Action::Again(way) => {
-                self.view.fetch = Fetch::None;
                 self.again(way);
             }
 
             Action::Toggle => {
-                self.view.fetch = Fetch::None;
                 self.fold(None);
             }
 
@@ -305,12 +292,10 @@ impl App {
             // menu has no open of its own: the row is its choice.
             Action::Open => {
                 if self.menus.is_empty() {
-                    self.view.fetch = Fetch::None;
                     self.fold(Some(Glyph::Closed));
                 }
             }
             Action::Close => {
-                self.view.fetch = Fetch::None;
                 if !self.fold(Some(Glyph::Open)) {
                     self.view.outline.step(Step::Out);
                     self.lay();
@@ -323,7 +308,7 @@ impl App {
 
             Action::Allow => self.answer(Approval::AllowOnce, None, intents),
             Action::Deny => self.answer(Approval::Deny, None, intents),
-            Action::Later => self.view.deferred = self.view.question().map(str::to_owned),
+            Action::Later => self.view.deferred = self.view.mirror.unanswered().map(str::to_owned),
 
             Action::Continue => {
                 self.tagged(|session, tag| Up::Continue { tag, session }, intents);
@@ -333,7 +318,6 @@ impl App {
             Action::Withdraw => self.withdraw(intents),
 
             Action::Sessions => {
-                self.view.fetch = Fetch::None;
                 self.menus.push(self.sessions());
             }
             Action::Fork => self.fork(intents),
@@ -377,12 +361,11 @@ impl App {
 
         self.wrote(&text);
 
-        self.tag += 1;
         self.key += 1;
         let up = self
             .view
-            .tracked
-            .send_prompt(self.tag, self.key, text, load, 0);
+            .mirror
+            .send_prompt(&mut self.tag, self.key, text, load, 0);
         intents.push(Intent::Send(up));
         self.view.outline.follow();
     }
@@ -392,7 +375,7 @@ impl App {
     fn stop(&mut self, intents: &mut Vec<Intent>) {
         // Whether a turn runs is not known before the session is followed:
         // a stop with nothing to stop does no harm.
-        if self.view.mirror().status.is_some() || !self.view.follows() {
+        if self.view.mirror.status.is_some() || self.view.mirror.head().is_none() {
             intents.push(Intent::Send(Up::Stop {
                 session: self.view.session.clone(),
             }));
@@ -426,7 +409,7 @@ impl App {
             return;
         }
 
-        let queue = &self.view.mirror().glance.queue;
+        let queue = &self.view.mirror.glance.queue;
         let selected = (self.view.base == Focus::History)
             .then(|| self.view.outline.cursor())
             .flatten()
@@ -449,12 +432,8 @@ impl App {
     /// Goes to the prompt after the selected block, or the one before
     /// it, asking for earlier pages until one arrives when there is none before.
     fn prompt(&mut self, way: Way) {
-        if self.prompt_in(way) {
-            self.view.fetch = Fetch::None;
-        } else if way == Way::Back && self.view.mirror().history().first() > 0 {
+        if !self.prompt_in(way) && way == Way::Back && self.view.mirror.history().first() > 0 {
             self.view.fetch = Fetch::PrevPrompt;
-        } else {
-            self.view.fetch = Fetch::None;
         }
     }
 
@@ -469,7 +448,7 @@ impl App {
         let blocks: Vec<page::Key> = heads.map(|row| row.key).collect();
         let at = blocks.iter().position(|key| Some(*key) == outline.cursor());
 
-        let nodes = self.view.mirror().history().nodes();
+        let nodes = self.view.mirror.history().nodes();
         let prompt = |key: &&page::Key| match key {
             page::Key::Node(id) => {
                 let kind = menus::find(nodes, *id).map(|node| &node.kind);
