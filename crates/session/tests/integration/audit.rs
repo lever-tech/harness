@@ -34,7 +34,9 @@ fn the_auditor_knows_the_logs_version_types_and_transient_faults() {
     assert_eq!(quoted(constant("TYPES")), types);
 
     let names = quoted(constant("TRANSIENT"));
+    // A stopgap until retry.rs exports its names: its one constant arm.
     let candidates = names.iter().copied().chain(quoted(RETRY));
+    let candidates = candidates.chain([Error::EMPTY_RESPONSE]);
     let transient_names: BTreeSet<_> = candidates
         .filter(|&name| transient(&Error::new(name), 0))
         .collect();

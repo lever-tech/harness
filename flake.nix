@@ -121,9 +121,6 @@
                 fileset = pkgs.lib.fileset.unions [
                   ./scripts/audit-sessions.py
                   ./scripts/test-audit-sessions.py
-                  ./crates/session/src/record.rs
-                  ./crates/session/src/retry.rs
-                  ./crates/core/src/error.rs
                 ];
               };
             in

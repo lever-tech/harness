@@ -211,30 +211,18 @@ fn continuing_during_a_backoff_without_retry_after_wakes_the_request_now() {
     unattended.grant.tree.attended = false;
     let mut zero = failed("HttpStatus", 429);
     zero.retry_after_ms = Some(0);
-    for (config, failure, attended, phase, purpose) in [
-        (
-            auto(),
-            failed("ConnectLimit", 0),
-            false,
-            Phase::Requested,
-            Purpose::Reply,
-        ),
-        (
-            compact,
-            failed("HttpStatus", 503),
-            false,
-            Phase::Compacting,
-            Purpose::Summary,
-        ),
-        (
-            unattended,
-            failed("ConnectLimit", 0),
-            true,
-            Phase::Requested,
-            Purpose::Reply,
-        ),
-        (auto(), zero, false, Phase::Requested, Purpose::Reply),
+    let connect = || failed("ConnectLimit", 0);
+    for (config, failure, phase) in [
+        (auto(), connect(), Phase::Requested),
+        (compact, failed("HttpStatus", 503), Phase::Compacting),
+        (unattended, connect(), Phase::Requested),
+        (auto(), zero, Phase::Requested),
     ] {
+        let attended = !config.grant.tree.attended;
+        let purpose = match phase {
+            Phase::Compacting => Purpose::Summary,
+            _ => Purpose::Reply,
+        };
         let mut session = Session::new(config);
 
         session.prompt("p");
@@ -248,14 +236,17 @@ fn continuing_during_a_backoff_without_retry_after_wakes_the_request_now() {
 
         assert!(session.machine.deadline().is_none());
         assert_eq!(refusal(&mut session), None);
-        assert!(!attended || session.machine.state().grant().unwrap().tree.attended);
+        assert!(session.machine.state().grant().unwrap().tree.attended);
         let after = session.machine.status(session.now().at).unwrap();
         assert_eq!(after.phase, phase);
         assert!(after.retry.is_none());
         let (id, request) = session.request_body();
         assert_eq!((request.attempt, request.purpose), (2, purpose));
         let texts = texts(request.messages.iter().map(|message| &**message));
-        assert_eq!(texts[0], "p");
+        match purpose {
+            Purpose::Summary => assert_eq!(texts[0], "p"),
+            _ => assert_eq!(texts, ["p"]),
+        }
 
         // A late tick after waking does not send a duplicate request.
         session.feed(Input::Tick);

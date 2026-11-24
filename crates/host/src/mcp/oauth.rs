@@ -39,12 +39,12 @@ impl OAuth {
         }
     }
 
-    fn identity_for(&self, issuer: &str, client_id: String, login_id: String) -> super::Identity {
+    fn identity(&self, issuer: &str, token: &Token) -> super::Identity {
         super::Identity {
             binding: self.store.binding.clone(),
             issuer: issuer.into(),
-            client_id,
-            login_id,
+            client_id: token.client_id.clone(),
+            login_id: token.login_id.clone(),
         }
     }
 
@@ -71,7 +71,7 @@ impl OAuth {
             return Err(Error::new("LoginRequired"));
         }
         if old.refresh_at_ms > self.net.clock.wall_ms() {
-            let identity = self.identity_for(&oauth.issuer, old.client_id, old.login_id);
+            let identity = self.identity(&oauth.issuer, &old);
             self.generation = Some(record.generation);
             return Ok((old.access_token, identity));
         }
@@ -114,7 +114,7 @@ impl OAuth {
             .issuer
             .clone();
         let access = next.access_token.clone();
-        let identity = self.identity_for(&issuer, next.client_id.clone(), next.login_id.clone());
+        let identity = self.identity(&issuer, &next);
         let refresh_at = next.refresh_at_ms;
         let generation = held.put(Some(next), Some(expected))?;
         check(&self.net.clock, until)?;

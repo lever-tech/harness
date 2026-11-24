@@ -73,9 +73,15 @@ fn script(net: &mut net::Network, replies: Vec<Vec<u8>>) -> Sent {
     });
     sent
 }
-const ENDPOINT: &str = "https://issuer.invalid/token";
+pub(crate) const ENDPOINT: &str = "https://issuer.invalid/token";
 pub(crate) fn refreshed(access: &str) -> Vec<u8> {
-    let body = json!({"access_token":access, "refresh_token":"synthetic-next-refresh", "token_type":"Bearer", "expires_in":3600, "scope":"tools"});
+    let body = json!({
+        "access_token": access,
+        "refresh_token": "synthetic-next-refresh",
+        "token_type": "Bearer",
+        "expires_in": 3600,
+        "scope": "tools"
+    });
     response(200, "", body)
 }
 pub(crate) fn token(clock: &Clock, fresh: bool) -> Token {
@@ -107,10 +113,10 @@ pub(crate) fn seeded(
     let sent = script(&mut oauth.net, replies);
     (store, oauth, sent)
 }
-fn saved(store: &Store, clock: &Clock) -> Option<Token> {
+fn saved(store: &Store, clock: &Clock) -> super::super::store::Record {
     let (end, flag) = until(clock);
     let held = store.lock(clock, (end, &flag)).unwrap();
-    held.read().unwrap().unwrap().token
+    held.read().unwrap().unwrap()
 }
 fn until(clock: &Clock) -> (std::time::Instant, crate::cancel::Flag) {
     (
@@ -179,13 +185,7 @@ fn concurrent_refresh_and_refusal_use_generations_not_stale_snapshots() {
     let replies = vec![refreshed("synthetic-new-access")];
     let (store, mut first, sent) =
         seeded(tmp.path(), &remote, &clock, token(&clock, false), replies);
-    let old = store
-        .lock(&clock, (end, &flag))
-        .unwrap()
-        .read()
-        .unwrap()
-        .unwrap()
-        .generation;
+    let old = saved(&store, &clock).generation;
     assert_eq!(first.token((end, &flag)).unwrap().0, "synthetic-new-access");
     let mut second = OAuth::new(&remote, store.clone(), test_client(&clock), &clock);
     let no_network = script(&mut second.net, vec![]);
@@ -194,7 +194,7 @@ fn concurrent_refresh_and_refusal_use_generations_not_stale_snapshots() {
         "synthetic-new-access"
     );
     store.refuse(&old).unwrap();
-    assert!(saved(&store, &clock).is_some());
+    assert!(saved(&store, &clock).token.is_some());
     assert_eq!(sent.lock().unwrap().len(), 1);
     assert!(no_network.lock().unwrap().is_empty());
     second.refused();
@@ -305,7 +305,7 @@ fn failed_save_never_uses_the_fresh_token_and_keeps_the_tombstone() {
         oauth.token((end, &flag)).unwrap_err().name(),
         "InjectedSaveFailure"
     );
-    assert!(saved(&store, &clock).is_none());
+    assert!(saved(&store, &clock).token.is_none());
     assert_eq!(
         oauth.token((end, &flag)).unwrap_err().name(),
         "LoginRequired"
@@ -527,16 +527,10 @@ fn a_cached_token_endpoint_is_refreshed_directly_and_rediscovered_only_on_404_or
     const OLD: &str = "https://issuer.invalid/old-token";
     let not_found = || response(404, "", json!({}));
     let ok = || refreshed("synthetic-refreshed");
-    let found = |replies: &[Vec<Vec<u8>>]| replies.concat();
     let rediscovered = Some((ENDPOINT, "synthetic-next-refresh"));
     let invalid_grant = json!({"error":"invalid_grant","secret":"synthetic-refresh"});
-    let cases: [(
-        &str,
-        Vec<Vec<u8>>,
-        std::result::Result<&str, &str>,
-        usize,
-        Option<(&str, &str)>,
-    ); 8] = [
+    let retried = || [vec![not_found()], discovery_replies(), vec![ok()]].concat();
+    let cases = [
         (
             ENDPOINT,
             vec![ok()],
@@ -544,20 +538,15 @@ fn a_cached_token_endpoint_is_refreshed_directly_and_rediscovered_only_on_404_or
             1,
             rediscovered,
         ),
+        (OLD, retried(), Ok("synthetic-refreshed"), 5, rediscovered),
         (
             OLD,
-            found(&[vec![not_found()], discovery_replies(), vec![ok()]]),
-            Ok("synthetic-refreshed"),
-            5,
-            rediscovered,
-        ),
-        (
-            OLD,
-            found(&[
+            [
                 vec![response(405, "", json!({}))],
                 discovery_replies(),
                 vec![ok()],
-            ]),
+            ]
+            .concat(),
             Ok("synthetic-refreshed"),
             5,
             rediscovered,
@@ -578,18 +567,19 @@ fn a_cached_token_endpoint_is_refreshed_directly_and_rediscovered_only_on_404_or
         ),
         (
             ENDPOINT,
-            found(&[vec![not_found()], discovery_replies()]),
+            [vec![not_found()], discovery_replies()].concat(),
             Err("LoginRequired"),
             4,
             None,
         ),
         (
             OLD,
-            found(&[
+            [
                 vec![not_found()],
                 discovery_replies(),
                 vec![response(405, "", json!({}))],
-            ]),
+            ]
+            .concat(),
             Err("LoginRequired"),
             5,
             None,
@@ -611,40 +601,48 @@ fn a_cached_token_endpoint_is_refreshed_directly_and_rediscovered_only_on_404_or
         cached.token_endpoint = endpoint.into();
         let (store, mut oauth, sent) = seeded(tmp.path(), &remote, &clock, cached, replies);
         let got = oauth.token((end, &flag));
-        assert_eq!(
-            got.as_ref()
-                .map(|(access, _)| access.as_str())
-                .map_err(Error::name),
-            expected
-        );
+        let access = got.as_ref().map(|(access, _)| access.as_str());
+        assert_eq!(access.map_err(Error::name), expected);
         if let Ok((_, identity)) = got {
-            assert_eq!(identity.login_id, "synthetic-login-id");
-            assert_eq!(identity.binding, store.binding);
+            let expected = super::super::Identity {
+                binding: store.binding.clone(),
+                issuer: "https://issuer.invalid/tenant".into(),
+                client_id: "registered-client".into(),
+                login_id: "synthetic-login-id".into(),
+            };
+            assert_eq!(identity, expected);
         }
-        let kept_now = saved(&store, &clock);
-        assert_eq!(
-            kept_now.as_ref().map(|t| (
+        let kept_now = saved(&store, &clock).token;
+        let kept_now = kept_now.as_ref().map(|t| {
+            (
                 t.token_endpoint.as_str(),
-                t.refresh_token.as_deref().unwrap()
-            )),
-            kept
-        );
-        if kept.is_none() {
-            assert_eq!(
+                t.refresh_token.as_deref().unwrap(),
+            )
+        });
+        assert_eq!(kept_now, kept);
+        {
+            let sent = sent.lock().unwrap();
+            assert_eq!(sent.len(), requests);
+            assert_eq!((sent[0].0.as_str(), sent[0].1.as_str()), ("POST", endpoint));
+            assert!(sent[0].2.is_empty());
+            let body = String::from_utf8_lossy(&sent[0].3);
+            assert!(body.contains("resource=https%3A%2F%2Fresource.invalid%2Fmcp"));
+            if expected.is_ok() {
+                let last = &sent[requests - 1];
+                assert_eq!((last.0.as_str(), last.1.as_str()), ("POST", ENDPOINT));
+            }
+        }
+        // A tombstone is never refreshed again; a restored token still is.
+        match kept {
+            None => assert_eq!(
                 oauth.token((end, &flag)).unwrap_err().name(),
                 "LoginRequired"
-            );
-        }
-        let sent = sent.lock().unwrap();
-        assert_eq!(sent.len(), requests);
-        assert_eq!((sent[0].0.as_str(), sent[0].1.as_str()), ("POST", endpoint));
-        assert!(sent[0].2.is_empty());
-        assert!(
-            String::from_utf8_lossy(&sent[0].3)
-                .contains("resource=https%3A%2F%2Fresource.invalid%2Fmcp")
-        );
-        if expected.is_ok() {
-            assert_eq!(sent[requests - 1].1, ENDPOINT);
+            ),
+            Some(_) if expected.is_err() => {
+                script(&mut oauth.net, retried());
+                assert!(oauth.token((end, &flag)).is_ok());
+            }
+            Some(_) => {}
         }
     }
 }
@@ -661,6 +659,12 @@ fn token_endpoint_validation_rejects_insecure_or_malformed_urls() {
     ] {
         let mut t = token(&clock, true);
         t.token_endpoint = invalid.into();
+        assert!(t.validate().is_err());
+    }
+    let long = "a".repeat(129);
+    for login_id in ["", long.as_str(), "synthetic login", "synthetic\u{7f}"] {
+        let mut t = token(&clock, true);
+        t.login_id = login_id.into();
         assert!(t.validate().is_err());
     }
     assert!(token(&clock, true).validate().is_ok());
