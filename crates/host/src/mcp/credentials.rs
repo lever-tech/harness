@@ -118,7 +118,7 @@ impl Credentials for Native {
                     }
                     Ok((cached.as_ref().expect("filled").clone(), None))
                 }
-                Source::OAuth(oauth) => oauth.token(until),
+                Source::OAuth(oauth) => oauth.token(until).map(|(t, id)| (t, Some(id))),
             }
         })()
         .map_err(|error| failure(error, self.oauth_server.as_deref()))?;

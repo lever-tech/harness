@@ -39,21 +39,16 @@ impl OAuth {
         }
     }
 
-    fn identity_for(
-        &self,
-        issuer: &str,
-        client_id: String,
-        login_id: Option<String>,
-    ) -> Option<super::Identity> {
-        login_id.map(|login_id| super::Identity {
+    fn identity_for(&self, issuer: &str, client_id: String, login_id: String) -> super::Identity {
+        super::Identity {
             binding: self.store.binding.clone(),
             issuer: issuer.into(),
             client_id,
             login_id,
-        })
+        }
     }
 
-    pub(super) fn token(&mut self, until: Until<'_>) -> Result<(String, Option<super::Identity>)> {
+    pub(super) fn token(&mut self, until: Until<'_>) -> Result<(String, super::Identity)> {
         let held = self.store.lock(&self.net.clock, until)?;
         let record = held.read()?.ok_or(Error::new("LoginRequired"))?;
         let old = record.token.ok_or(Error::new("LoginRequired"))?;
@@ -83,34 +78,20 @@ impl OAuth {
         if old.refresh_token.is_none() {
             return Err(Error::new("LoginRequired"));
         }
-        let (pending, endpoint) = if let Some(endpoint) = old.token_endpoint.as_deref() {
-            // Serialize, reread, then durably tombstone before the single-use refresh.
-            let pending = held.put(None, Some(&record.generation))?;
-            if let Some(next) = token::refresh(&mut self.net, &self.remote, endpoint, &old, until)?
-            {
-                return self.save(&held, next, &pending, until);
+        // Serialize, reread, then durably tombstone before the single-use refresh.
+        let pending = held.put(None, Some(&record.generation))?;
+        let cached = old.token_endpoint.as_str();
+        if let Some(next) = token::refresh(&mut self.net, &self.remote, cached, &old, until)? {
+            return self.save(&held, next, &pending, until);
+        }
+        // 404/405: the cached endpoint did not exist, so the refresh token was not consumed.
+        let endpoint = match discovery::discover(&self.remote, oauth, &mut self.net, until) {
+            Ok(meta) if meta.token_endpoint == cached => return Err(Error::new("LoginRequired")),
+            Ok(meta) => meta.token_endpoint,
+            Err(error) => {
+                let _ = held.put(Some(old), Some(&pending));
+                return Err(error);
             }
-            // 404/405: cached endpoint did not exist, so the refresh token was not consumed.
-            let meta = match discovery::discover(&self.remote, oauth, &mut self.net, until) {
-                Ok(meta) => meta,
-                Err(error) => {
-                    let restored = Token {
-                        token_endpoint: None,
-                        ..old
-                    };
-                    let _ = held.put(Some(restored), Some(&pending));
-                    return Err(error);
-                }
-            };
-            if meta.token_endpoint == endpoint {
-                return Err(Error::new("LoginRequired"));
-            }
-            (pending, meta.token_endpoint)
-        } else {
-            let meta = discovery::discover(&self.remote, oauth, &mut self.net, until)?;
-            // Serialize, reread, then durably tombstone before the single-use refresh.
-            let pending = held.put(None, Some(&record.generation))?;
-            (pending, meta.token_endpoint)
         };
         let next = token::refresh(&mut self.net, &self.remote, &endpoint, &old, until)?
             .ok_or(Error::new("LoginRequired"))?;
@@ -123,7 +104,7 @@ impl OAuth {
         next: Token,
         expected: &str,
         until: Until<'_>,
-    ) -> Result<(String, Option<super::Identity>)> {
+    ) -> Result<(String, super::Identity)> {
         check(&self.net.clock, until)?;
         let issuer = self
             .remote
@@ -218,7 +199,7 @@ impl OAuth {
             &client_id,
             None,
             &meta.scopes,
-            Some(login_id),
+            login_id,
             until,
         )?;
         self.save(&held, next, &initial, until)?;
@@ -255,12 +236,5 @@ fn safe(error: Error) -> Error {
 }
 
 #[cfg(test)]
-impl OAuth {
-    pub(crate) fn script_net(&mut self, replies: Vec<Vec<u8>>) -> tests::Sent {
-        tests::script(&mut self.net, replies)
-    }
-}
-
-#[cfg(test)]
 #[path = "tests/oauth.rs"]
-mod tests;
+pub(super) mod tests;
