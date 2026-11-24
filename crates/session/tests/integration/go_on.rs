@@ -198,40 +198,70 @@ fn nothing_goes_on_after_an_answer_or_during_a_turn_and_nothing_is_written() {
 }
 
 #[test]
-fn continuing_during_non_retry_after_backoff_wakes_immediately() {
-    let mut session = Session::new(auto());
+fn continuing_during_a_backoff_without_retry_after_wakes_the_request_now() {
+    let compact = Config {
+        compact_threshold: Some(1),
+        compaction: Policy {
+            tail_tokens: 0,
+            ..Policy::default()
+        },
+        ..auto()
+    };
+    let mut unattended = auto();
+    unattended.grant.tree.attended = false;
+    let mut zero = failed("HttpStatus", 429);
+    zero.retry_after_ms = Some(0);
+    let connect = || failed("ConnectLimit", 0);
+    for (config, failure, phase) in [
+        (auto(), connect(), Phase::Requested),
+        (compact, failed("HttpStatus", 503), Phase::Compacting),
+        (unattended, connect(), Phase::Requested),
+        (auto(), zero, Phase::Requested),
+    ] {
+        let attended = !config.grant.tree.attended;
+        let purpose = match phase {
+            Phase::Compacting => Purpose::Summary,
+            _ => Purpose::Reply,
+        };
+        let mut session = Session::new(config);
 
-    session.prompt("p");
-    session.reply(failed("ConnectLimit", 0));
-    assert!(session.machine.deadline().is_some());
-    let before = session.machine.status(session.now().at).unwrap();
-    assert_eq!(before.phase, Phase::Retrying);
-    assert_eq!(before.retry.unwrap().attempt, 2);
+        session.prompt("p");
+        session.reply(failure);
+        let before = session.machine.status(session.now().at).unwrap();
+        assert_eq!(before.phase, Phase::Retrying);
+        assert_eq!(before.retry.unwrap().attempt, 2);
 
-    go_on(&mut session);
+        session.effects.clear();
+        session.feed(Input::Continue { attended });
 
-    assert!(session.machine.deadline().is_none());
-    assert_eq!(refusal(&mut session), None);
-    let after = session.machine.status(session.now().at).unwrap();
-    assert_eq!(after.phase, Phase::Requested);
-    assert!(after.retry.is_none());
-    let (id, request) = session.request_body();
-    assert_eq!(request.attempt, 2);
-    assert_eq!(
-        texts(request.messages.iter().map(|message| &**message)),
-        ["p"]
-    );
+        assert!(session.machine.deadline().is_none());
+        assert_eq!(refusal(&mut session), None);
+        assert!(session.machine.state().grant().unwrap().tree.attended);
+        let after = session.machine.status(session.now().at).unwrap();
+        assert_eq!(after.phase, phase);
+        assert!(after.retry.is_none());
+        let (id, request) = session.request_body();
+        assert_eq!((request.attempt, request.purpose), (2, purpose));
+        let texts = texts(request.messages.iter().map(|message| &**message));
+        match purpose {
+            Purpose::Summary => assert_eq!(texts[0], "p"),
+            _ => assert_eq!(texts, ["p"]),
+        }
 
-    // A late tick after waking does not send a duplicate request.
-    session.feed(Input::Tick);
-    assert!(!session.has(|effect| matches!(effect, Effect::Request { .. })));
+        // A late tick after waking does not send a duplicate request.
+        session.feed(Input::Tick);
+        assert!(!session.has(|effect| matches!(effect, Effect::Request { .. })));
 
-    session.feed(Input::Replied {
-        request: id,
-        exchange: Box::new(answer("a")),
-    });
-    assert_eq!(outcome(&session), Outcome::Completed);
-    assert!(State::replay(&session.log).is_ok());
+        session.feed(Input::Replied {
+            request: id,
+            exchange: Box::new(answer("a")),
+        });
+        if purpose == Purpose::Summary {
+            session.reply(answer("done"));
+        }
+        assert_eq!(outcome(&session), Outcome::Completed);
+        assert!(State::replay(&session.log).is_ok());
+    }
 }
 
 #[test]
@@ -272,96 +302,6 @@ fn waking_backoff_preserves_retry_progression_on_repeat_failure() {
     });
     assert_eq!(outcome(&session), Outcome::Completed);
     assert!(State::replay(&session.log).is_ok());
-}
-
-#[test]
-fn continuing_during_compaction_backoff_wakes_summary_immediately() {
-    let compact = Config {
-        compact_threshold: Some(1),
-        compaction: Policy {
-            tail_tokens: 0,
-            ..Policy::default()
-        },
-        ..auto()
-    };
-    let mut session = Session::new(compact);
-
-    session.prompt("task");
-    session.reply(failed("HttpStatus", 503));
-    assert!(session.machine.deadline().is_some());
-    let before = session.machine.status(session.now().at).unwrap();
-    assert_eq!(before.phase, Phase::Retrying);
-    assert_eq!(before.retry.unwrap().attempt, 2);
-
-    go_on(&mut session);
-
-    assert!(session.machine.deadline().is_none());
-    assert_eq!(refusal(&mut session), None);
-    let after = session.machine.status(session.now().at).unwrap();
-    assert_eq!(after.phase, Phase::Compacting);
-    assert!(after.retry.is_none());
-    let (id, request) = session.request_body();
-    assert_eq!(request.purpose, Purpose::Summary);
-    assert_eq!(request.attempt, 2);
-
-    session.feed(Input::Replied {
-        request: id,
-        exchange: Box::new(answer("summary")),
-    });
-    session.reply(answer("done"));
-    assert_eq!(outcome(&session), Outcome::Completed);
-    assert!(State::replay(&session.log).is_ok());
-}
-
-#[test]
-fn continuing_with_attended_during_backoff_promotes_grant() {
-    let mut cfg = auto();
-    cfg.grant.tree.attended = false;
-    let mut session = Session::new(cfg);
-    assert!(!session.machine.state().grant().unwrap().tree.attended);
-
-    session.prompt("p");
-    session.reply(failed("ConnectLimit", 0));
-    assert!(session.machine.deadline().is_some());
-
-    session.effects.clear();
-    session.feed(Input::Continue { attended: true });
-
-    assert!(session.machine.state().grant().unwrap().tree.attended);
-    assert!(session.machine.deadline().is_none());
-    let (id, request) = session.request_body();
-    assert_eq!(request.attempt, 2);
-
-    session.feed(Input::Replied {
-        request: id,
-        exchange: Box::new(answer("a")),
-    });
-    assert_eq!(outcome(&session), Outcome::Completed);
-    assert!(State::replay(&session.log).is_ok());
-}
-
-#[test]
-fn continuing_during_retry_after_zero_wakes_immediately() {
-    let mut session = Session::new(auto());
-
-    session.prompt("p");
-    let mut exchange = failed("HttpStatus", 429);
-    exchange.retry_after_ms = Some(0);
-    session.reply(exchange);
-    assert!(session.machine.deadline().is_some());
-
-    go_on(&mut session);
-
-    assert!(session.machine.deadline().is_none());
-    assert_eq!(refusal(&mut session), None);
-    let (id, request) = session.request_body();
-    assert_eq!(request.attempt, 2);
-
-    session.feed(Input::Replied {
-        request: id,
-        exchange: Box::new(answer("a")),
-    });
-    assert_eq!(outcome(&session), Outcome::Completed);
 }
 
 #[test]

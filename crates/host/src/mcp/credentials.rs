@@ -118,7 +118,7 @@ impl Credentials for Native {
                     }
                     Ok((cached.as_ref().expect("filled").clone(), None))
                 }
-                Source::OAuth(oauth) => oauth.token(until),
+                Source::OAuth(oauth) => oauth.token(until).map(|(t, id)| (t, Some(id))),
             }
         })()
         .map_err(|error| failure(error, self.oauth_server.as_deref()))?;
@@ -255,7 +255,7 @@ pub(super) fn failure(error: Error, oauth_server: Option<&str>) -> Failure {
     match error.name() {
         Error::CANCELLED => Failure::Cancelled,
         "RequestTimeout" => Failure::Timeout,
-        "LoginRequired" => sign_in(oauth_server),
+        "LoginRequired" | "InvalidCredentialStore" => sign_in(oauth_server),
         _ => Failure::Failed("MCP credentials unavailable".into()),
     }
 }
