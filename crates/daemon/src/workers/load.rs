@@ -54,8 +54,9 @@ pub(super) fn append(
 
 /// Ends `prompt` with the files a person sends along, in their order: text
 /// is appended, media is stored in `objects/` and attached to `files` when
-/// `profile.media` takes it. All or nothing; any mount of the profile gives
-/// them, including `private_mounts`.
+/// `profile.media` takes it. `prompt` and `files` change all or not at all,
+/// though objects of earlier files may remain: they are content-addressed.
+/// Any mount of the profile gives them, including `private_mounts`.
 pub(super) fn along(
     settings: &Settings,
     prompt: &mut String,
@@ -80,25 +81,36 @@ pub(super) fn along(
         let root = (settings.config.profile.mounts.get(mount))
             .ok_or_else(|| unknown(format!("no mount is named {mount:?}")))?;
 
-        let mut input = file::within(&root.dir, path.as_ref())
-            .map_err(|error| error.with(Fact::Reason(format!("load {name:?} cannot be read"))))?;
+        let reason = || Fact::Reason(format!("load {name:?} cannot be read"));
+        let unreadable = |error: std::io::Error| Error::from(error).with(reason());
+
+        let mut input =
+            file::within(&root.dir, path.as_ref()).map_err(|error| error.with(reason()))?;
 
         let mut bytes = Vec::new();
-        (&mut input).take(12).read_to_end(&mut bytes)?;
+        (&mut input)
+            .take(12)
+            .read_to_end(&mut bytes)
+            .map_err(unreadable)?;
 
         match media::magic(&bytes) {
             None => {
-                input.rewind()?;
+                input.rewind().map_err(unreadable)?;
                 append(&mut whole, input, name).map_err(invalid)?;
                 continue;
             }
-            Some(_) if allowed.is_empty() => {
-                return Err(invalid(format!("load {name:?} is not text")));
+            Some(kind) if !allowed.contains(&kind) => {
+                let why = if allowed.is_empty() {
+                    format!("load {name:?} is not text")
+                } else {
+                    media::detect(&bytes, allowed, name).unwrap_err()
+                };
+                return Err(invalid(why));
             }
             Some(_) => {}
         }
 
-        if input.metadata()?.len() > FILE_LIMIT as u64 {
+        if input.metadata().map_err(unreadable)?.len() > FILE_LIMIT as u64 {
             return Err(invalid(over_file(name)));
         }
         if files.len() + attached.len() >= FILES_LIMIT {
@@ -107,7 +119,8 @@ pub(super) fn along(
 
         input
             .take((FILE_LIMIT + 1 - bytes.len()) as u64)
-            .read_to_end(&mut bytes)?;
+            .read_to_end(&mut bytes)
+            .map_err(unreadable)?;
         if bytes.len() > FILE_LIMIT {
             return Err(invalid(over_file(name)));
         }

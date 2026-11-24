@@ -746,8 +746,9 @@ impl Paths {
 }
 
 /// The host reader follows links and reports the canonical file identity,
-/// recording the metadata of every opened file in the tree (under both its canonical path and its pre-canonical entry path so symlink
-/// retargets are detected without a stat/open race).
+/// recording the metadata of every opened file in the tree under both its
+/// canonical and its entry path, so symlink retargets are detected without
+/// a stat/open race.
 fn tree(path: &Path) -> Result<(Tree, LoadedFiles)> {
     let mut files = LoadedFiles::default();
     let tree = Tree::load(path, &mut |path| {

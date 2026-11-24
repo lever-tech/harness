@@ -127,7 +127,6 @@ fn render_wait(
 
                 // Past `PARTS_LIMIT` an answer is not stored: only `wait` gives it.
                 let stored = parts.len() < PARTS_LIMIT;
-                let reference = format!("{number}/{}", section.name);
                 if stored {
                     let value = put(&mut objects, directory, answer.as_bytes(), VALUE_LIMIT)?;
                     parts.push(Part {
@@ -145,11 +144,11 @@ fn render_wait(
                         answer.len(),
                         section.name
                     ));
-                } else if share < MIN_INLINE_SHARE {
-                    text.push_str(&view(answer, 0, &reference));
                 } else {
-                    remaining = remaining.saturating_sub(share);
-                    text.push_str(&view(answer, share, &reference));
+                    let reference = format!("{number}/{}", section.name);
+                    let keep = if share < MIN_INLINE_SHARE { 0 } else { share };
+                    remaining -= keep;
+                    text.push_str(&view(answer, keep, &reference));
                 }
             }
         }
@@ -169,7 +168,8 @@ fn render_single_wait(
     let mut text = section.header.clone();
     let value = match &section.body {
         Some(Body::Answer(answer)) => {
-            let value = put(&mut None, directory, answer.as_bytes(), VALUE_LIMIT)?;
+            let value =
+                Objects::open(directory)?.put(answer.as_bytes(), VALUE_LIMIT, Kind::Bytes)?;
             let run = run(answer, keep);
             text.push('\n');
             match store {
@@ -366,13 +366,13 @@ mod tests {
         );
         // No replacement characters from broken UTF-8 cuts.
         assert!(!text.contains('\u{FFFD}'));
-        // Beyond PARTS_LIMIT: middle-cut preserves both head and tail, no broken part ref,
-        // and no stray blank line before the omission notice.
-        assert!(text.contains("omitted; {\"wait\": [\"child_16\"]} gives the whole answer]"));
-        assert!(!text.contains("\n\n["));
-        assert!(!text.contains("\"7/child_16\""));
-        assert!(text.contains("HEAD_🚀_MARKER"));
-        assert!(text.contains("TAIL_🚀_MARKER"));
+        // Beyond PARTS_LIMIT an answer is only a pointer to `wait`.
+        let child_16 = format!(
+            "\n\nchild_16 (reviewer): done · 1 turn\n\
+             [{} bytes omitted; {{\"wait\": [\"child_16\"]}} gives the whole answer]\n\n",
+            big.len()
+        );
+        assert!(text.contains(&child_16), "{text}");
     }
 
     #[test]

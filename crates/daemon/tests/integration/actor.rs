@@ -1030,13 +1030,14 @@ fn reads_keep_to_their_byte_budget_record_limit_and_line_limit() {
         log.append(record).unwrap();
     }
 
-    // One record past `PAGE_BYTES`, then two that pass it together, though
-    // far fewer than `PAGE_RECORDS`.
+    // One record near `RECORD_LIMIT`, far past `PAGE_BYTES`, then two that
+    // pass it together, though far fewer than `PAGE_RECORDS`.
     let text = |fill: &str, bytes: usize| Record::Message {
         input: None,
         message: Box::new(Message::text(Role::User, fill.repeat(bytes))),
     };
-    log.append(&text("a", PAGE_BYTES + 1024)).unwrap();
+    log.append(&text("a", lh_daemon::log::RECORD_LIMIT - (1 << 20)))
+        .unwrap();
     log.append(&text("b", PAGE_BYTES / 2 + 1024)).unwrap();
     log.append(&text("c", PAGE_BYTES / 2 + 1024)).unwrap();
     let len = log.len();
