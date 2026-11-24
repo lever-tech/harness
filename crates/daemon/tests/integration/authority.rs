@@ -12,18 +12,12 @@ use lh_session::{
     protocol::Event,
     record::{Outcome, Record},
 };
-use lh_testkit::{Peer, chat, default_shell, profile, response, sh, tempdir, write};
-use serde_json::{Value, json};
+use lh_testkit::{Peer, chat, default_shell, profile, response, sh, tempdir, tool_call, write};
+use serde_json::json;
 use std::{
     sync::{Arc, mpsc},
     thread,
 };
-
-fn call(index: usize, id: &str, tool: &str, arguments: Value) -> Value {
-    json!({"index": index, "id": id, "type": "function", "function": {
-        "name": tool, "arguments": arguments.to_string()
-    }})
-}
 
 fn grant(records: &[Record]) -> &Grant {
     records
@@ -40,13 +34,13 @@ fn grant(records: &[Record]) -> &Grant {
 fn child_authority() {
     let root = tempdir();
     let parent = Peer::start(vec![
-        response(&chat(Some(json!([call(
+        response(&chat(Some(json!([tool_call(
             0,
             "send",
             "agent",
             json!({"name":"child","profile":"child","prompt":"work"})
         )])))),
-        response(&chat(Some(json!([call(
+        response(&chat(Some(json!([tool_call(
             0,
             "wait",
             "agent",
@@ -56,20 +50,20 @@ fn child_authority() {
     ]);
     let child = Peer::start(vec![
         response(&chat(Some(json!([
-            call(
+            tool_call(
                 0,
                 "parent-denies",
                 "shell",
                 json!({"command":"parent-only"})
             ),
-            call(1, "child-denies", "shell", json!({"command":"child-only"})),
-            call(
+            tool_call(1, "child-denies", "shell", json!({"command":"child-only"})),
+            tool_call(
                 2,
                 "private-server",
                 "mcp",
                 json!({"server":"private","tool":"lookup","arguments":{}})
             ),
-            call(
+            tool_call(
                 3,
                 "hidden-tool",
                 "mcp",

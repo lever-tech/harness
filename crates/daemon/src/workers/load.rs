@@ -1,16 +1,19 @@
 //! Files whose text or media ends a prompt: what a model loads for a child,
 //! and what a person sends along.
-use super::Settings;
+use super::{Settings, output::put};
 use lh_core::{
     conversation::{PROMPT_LIMIT, mounted},
     error::{Error, Fact, Result},
-    media::{FILE_LIMIT, FILES_LIMIT, Kind as MediaKind, Media},
+    media::{FILE_LIMIT, FILES_LIMIT, Media},
     text,
-    value::Kind as ValueKind,
 };
-use lh_host::{file, media, objects::Objects};
+use lh_host::{file, media};
 use lh_session::protocol::LOAD_LIMIT;
-use std::{fs::File, io::Read, path::Path};
+use std::{
+    fs::File,
+    io::{Read, Seek},
+    path::Path,
+};
 
 /// Ends `prompt` with what `input` holds, an empty line before it. The
 /// file's size is asked before it is read, and no more is read than fits.
@@ -49,20 +52,11 @@ pub(super) fn append(
     Ok(())
 }
 
-struct Opened<'a> {
-    name: &'a str,
-    path: &'a str,
-    input: File,
-    len: u64,
-    head: [u8; 12],
-    head_len: usize,
-    magic: Option<MediaKind>,
-}
-
-/// Ends `prompt` with the files a person sends along, in their order. UTF-8
-/// text is appended to `prompt`; non-UTF-8 media (and PDFs when permitted) is
-/// detected against `profile.media`, stored in `objects/`, and attached to
-/// `files`. Any mount of the profile gives them, including `private_mounts`.
+/// Ends `prompt` with the files a person sends along, in their order: text
+/// is appended, media is stored in `objects/` and attached to `files` when
+/// `profile.media` takes it. `prompt` and `files` change all or not at all,
+/// though objects of earlier files may remain: they are content-addressed.
+/// Any mount of the profile gives them, including `private_mounts`.
 pub(super) fn along(
     settings: &Settings,
     prompt: &mut String,
@@ -74,12 +68,9 @@ pub(super) fn along(
     }
 
     let allowed = &settings.config.profile.media;
-
-    // Pass 1: validate mounts, open files, inspect leading bytes, and enforce
-    // `FILE_LIMIT`, `FILES_LIMIT`, and `profile.media` allowlists before
-    // reading large payloads or writing any object to disk.
-    let mut opened = Vec::with_capacity(load.len());
-    let mut predicted_files = files.len();
+    let mut whole = prompt.clone();
+    let mut attached = Vec::new();
+    let mut objects = None;
 
     for name in load {
         let unknown = |reason: String| Error::new("UnknownMount").with(Fact::Reason(reason));
@@ -90,225 +81,63 @@ pub(super) fn along(
         let root = (settings.config.profile.mounts.get(mount))
             .ok_or_else(|| unknown(format!("no mount is named {mount:?}")))?;
 
-        let mut input = file::within(&root.dir, path.as_ref())
-            .map_err(|error| error.with(Fact::Reason(format!("load {name:?} cannot be read"))))?;
+        let reason = || Fact::Reason(format!("load {name:?} cannot be read"));
+        let unreadable = |error: std::io::Error| Error::from(error).with(reason());
 
-        let len = input
-            .metadata()
-            .map_err(|error| invalid(error.to_string()))?
-            .len();
+        let mut input =
+            file::within(&root.dir, path.as_ref()).map_err(|error| error.with(reason()))?;
 
-        let mut head = [0u8; 12];
-        let mut head_len = 0;
-        while head_len < head.len() {
-            match input.read(&mut head[head_len..]) {
-                Ok(0) => break,
-                Ok(n) => head_len += n,
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(invalid(error.to_string())),
-            }
-        }
-        let prefix = &head[..head_len];
-        let kind = media::magic(prefix);
+        let mut bytes = Vec::new();
+        (&mut input)
+            .take(12)
+            .read_to_end(&mut bytes)
+            .map_err(unreadable)?;
 
-        if let Some(kind) = kind
-            && !allowed.is_empty()
-        {
-            if !allowed.contains(&kind) {
-                return Err(invalid(media::detect(prefix, allowed, name).unwrap_err()));
-            }
-            if len > FILE_LIMIT as u64 {
-                return Err(invalid(over_file(name)));
-            }
-            if predicted_files >= FILES_LIMIT {
-                return Err(invalid(over_files()));
-            }
-            predicted_files += 1;
-        }
-
-        opened.push(Opened {
-            name,
-            path,
-            input,
-            len,
-            head,
-            head_len,
-            magic: kind,
-        });
-    }
-
-    // Pass 2: read text or full media payloads, detect structure, and publish
-    // media to `objects/`. Content-addressed objects are immutable and
-    // idempotent if a later file fails structural detection.
-    let mut whole = prompt.clone();
-    let mut attached = Vec::new();
-    let mut objects: Option<Objects> = None;
-
-    for mut item in opened {
-        let prefix = &item.head[..item.head_len];
-        let left = PROMPT_LIMIT
-            .checked_sub(whole.len())
-            .and_then(|n| n.checked_sub(2));
-
-        if let Some(left) = left
-            && item.len <= left as u64
-        {
-            let mut bytes = prefix.to_vec();
-            if item.head_len <= left {
-                let extra = left.saturating_sub(item.head_len);
-                (&mut item.input)
-                    .take(extra as u64 + 1)
-                    .read_to_end(&mut bytes)
-                    .map_err(|error| invalid(error.to_string()))?;
-            }
-
-            if bytes.len() > left {
-                if let Some(kind) = media::magic(&bytes)
-                    && !allowed.is_empty()
-                {
-                    preflight_media(
-                        kind,
-                        allowed,
-                        files.len() + attached.len(),
-                        &bytes,
-                        item.name,
-                    )?;
-                    let rest = read_more(bytes, item.input, item.name)?;
-                    attach_media(
-                        settings,
-                        &mut objects,
-                        files.len() + attached.len(),
-                        &rest,
-                        item.name,
-                        item.path,
-                        &mut attached,
-                    )?;
-                    continue;
-                }
-                return Err(invalid(over_prompt(item.name)));
-            }
-
-            let is_pdf = item.magic == Some(MediaKind::Pdf);
-            if !is_pdf
-                && let Ok(text) = std::str::from_utf8(&bytes)
-                && text::valid(text, left)
-            {
-                whole.push_str("\n\n");
-                whole.push_str(text);
-                if !text::valid(&whole, PROMPT_LIMIT) {
-                    return Err(invalid(over_prompt(item.name)));
-                }
+        match media::magic(&bytes) {
+            None => {
+                input.rewind().map_err(unreadable)?;
+                append(&mut whole, input, name).map_err(invalid)?;
                 continue;
             }
-
-            if allowed.is_empty() {
-                return Err(invalid(format!("load {:?} is not text", item.name)));
+            Some(kind) if !allowed.contains(&kind) => {
+                let why = if allowed.is_empty() {
+                    format!("load {name:?} is not text")
+                } else {
+                    media::detect(&bytes, allowed, name).unwrap_err()
+                };
+                return Err(invalid(why));
             }
-
-            attach_media(
-                settings,
-                &mut objects,
-                files.len() + attached.len(),
-                &bytes,
-                item.name,
-                item.path,
-                &mut attached,
-            )?;
-            continue;
+            Some(_) => {}
         }
 
-        if let Some(kind) = item.magic
-            && !allowed.is_empty()
-        {
-            preflight_media(
-                kind,
-                allowed,
-                files.len() + attached.len(),
-                prefix,
-                item.name,
-            )?;
-            if item.len > FILE_LIMIT as u64 {
-                return Err(invalid(over_file(item.name)));
-            }
-
-            let bytes = read_more(prefix.to_vec(), item.input, item.name)?;
-            attach_media(
-                settings,
-                &mut objects,
-                files.len() + attached.len(),
-                &bytes,
-                item.name,
-                item.path,
-                &mut attached,
-            )?;
-            continue;
+        if input.metadata().map_err(unreadable)?.len() > FILE_LIMIT as u64 {
+            return Err(invalid(over_file(name)));
+        }
+        if files.len() + attached.len() >= FILES_LIMIT {
+            return Err(invalid(over_files()));
         }
 
-        return Err(invalid(over_prompt(item.name)));
+        input
+            .take((FILE_LIMIT + 1 - bytes.len()) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(unreadable)?;
+        if bytes.len() > FILE_LIMIT {
+            return Err(invalid(over_file(name)));
+        }
+
+        let mut media = media::detect(&bytes, allowed, name).map_err(invalid)?;
+        media.name = Path::new(path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| lh_core::media::name(n))
+            .map(str::to_owned);
+
+        put(&mut objects, &settings.directory, &bytes, FILE_LIMIT as u64)?;
+        attached.push(media);
     }
 
     *prompt = whole;
     files.extend(attached);
-    Ok(())
-}
-
-fn preflight_media(
-    kind: MediaKind,
-    allowed: &[MediaKind],
-    count: usize,
-    prefix: &[u8],
-    name: &str,
-) -> Result<()> {
-    if !allowed.contains(&kind) {
-        return Err(invalid(media::detect(prefix, allowed, name).unwrap_err()));
-    }
-    if count >= FILES_LIMIT {
-        return Err(invalid(over_files()));
-    }
-    Ok(())
-}
-
-fn read_more(mut bytes: Vec<u8>, input: File, name: &str) -> Result<Vec<u8>> {
-    let remaining = FILE_LIMIT.saturating_sub(bytes.len());
-    input
-        .take(remaining as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| invalid(error.to_string()))?;
-
-    if bytes.len() > FILE_LIMIT {
-        return Err(invalid(over_file(name)));
-    }
-    Ok(bytes)
-}
-
-fn attach_media(
-    settings: &Settings,
-    objects: &mut Option<Objects>,
-    count: usize,
-    bytes: &[u8],
-    name: &str,
-    path: &str,
-    attached: &mut Vec<Media>,
-) -> Result<()> {
-    if count >= FILES_LIMIT {
-        return Err(invalid(over_files()));
-    }
-
-    let mut media = media::detect(bytes, &settings.config.profile.media, name).map_err(invalid)?;
-
-    media.name = Path::new(path)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|n| lh_core::media::name(n))
-        .map(str::to_owned);
-
-    let store = match objects {
-        Some(store) => store,
-        None => objects.insert(Objects::open(&settings.directory)?),
-    };
-    store.put(bytes, FILE_LIMIT as u64, ValueKind::Bytes)?;
-
-    attached.push(media);
     Ok(())
 }
 

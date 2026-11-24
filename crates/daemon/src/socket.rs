@@ -1,7 +1,8 @@
 //! Local Up/Down: private Unix sockets, newline JSON, a byte-bounded backlog
 //! per client. Sinks encode without waiting; only socket threads do I/O.
 use crate::{
-    connection::{Connection, DownSink, House},
+    actor::Sink,
+    connection::{Connection, House},
     journal::Journal,
     log::RECORD_LIMIT,
     registry::Post,
@@ -253,7 +254,7 @@ impl Control {
 
 pub struct Peer {
     control: Arc<Control>,
-    queue: Sender<Option<Arc<[u8]>>>,
+    queue: Sender<Option<Vec<u8>>>,
     reader: Option<JoinHandle<()>>,
     writer: Option<JoinHandle<()>>,
 }
@@ -352,61 +353,43 @@ impl Drop for Peer {
     }
 }
 
-fn enqueue(control: &Control, delivery: &Sender<Option<Arc<[u8]>>>, line: Arc<[u8]>) -> bool {
-    let length = line.len();
-    if control
-        .queued
-        .try_update(Ordering::AcqRel, Ordering::Acquire, |queued| {
-            queued
-                .checked_add(length)
-                .filter(|total| queued == 0 || *total <= BACKLOG)
-        })
-        .is_err()
-    {
-        control.stop();
-        return false;
-    }
+fn queue_sink(control: &Arc<Control>, delivery: Sender<Option<Vec<u8>>>) -> Sink<Down> {
+    let weak = Arc::downgrade(control);
+    Sink::new(move |down| {
+        let Some(control) = weak.upgrade() else {
+            return false;
+        };
+        if !control.alive.load(Ordering::Acquire) {
+            return false;
+        }
+        let Ok(line) = encode(&down, LINE_LIMIT) else {
+            control.stop();
+            return false;
+        };
+        let length = line.len();
+        if control
+            .queued
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |queued| {
+                queued
+                    .checked_add(length)
+                    .filter(|total| queued == 0 || *total <= BACKLOG)
+            })
+            .is_err()
+        {
+            control.stop();
+            return false;
+        }
 
-    if delivery.send(Some(line)).is_err() {
-        control.queued.fetch_sub(length, Ordering::AcqRel);
-        control.stop();
-        return false;
-    }
-    true
+        if delivery.send(Some(line)).is_err() {
+            control.queued.fetch_sub(length, Ordering::AcqRel);
+            control.stop();
+            return false;
+        }
+        true
+    })
 }
 
-fn queue_sink(control: &Arc<Control>, delivery: Sender<Option<Arc<[u8]>>>) -> DownSink {
-    let weak_down = Arc::downgrade(control);
-    let delivery_down = delivery.clone();
-    let weak_bytes = Arc::downgrade(control);
-
-    DownSink::with_bytes(
-        move |down| {
-            let Some(control) = weak_down.upgrade() else {
-                return false;
-            };
-            if !control.alive.load(Ordering::Acquire) {
-                return false;
-            }
-            let Ok(line) = encode(&down, LINE_LIMIT) else {
-                control.stop();
-                return false;
-            };
-            enqueue(&control, &delivery_down, Arc::from(line))
-        },
-        move |line| {
-            let Some(control) = weak_bytes.upgrade() else {
-                return false;
-            };
-            if !control.alive.load(Ordering::Acquire) {
-                return false;
-            }
-            enqueue(&control, &delivery, line)
-        },
-    )
-}
-
-fn write_replies(writer: &mut impl Write, replies: Receiver<Option<Arc<[u8]>>>, control: &Control) {
+fn write_replies(writer: &mut impl Write, replies: Receiver<Option<Vec<u8>>>, control: &Control) {
     while let Ok(Some(line)) = replies.recv() {
         if !control.alive.load(Ordering::Acquire) {
             break;
@@ -693,26 +676,5 @@ mod tests {
         );
         assert_eq!(std::fs::metadata(&prev).unwrap().len(), LOG_MAX_BYTES + 1);
         assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
-    }
-
-    #[test]
-    fn pre_encoded_bytes_preserve_backlog_accounting() {
-        let (control, _remote) = control();
-        let (queue, replies) = channel();
-        let mut down = queue_sink(&control, queue);
-
-        let half: Arc<[u8]> = Arc::from(encode(&sized_down(BACKLOG / 2), LINE_LIMIT).unwrap());
-        assert!(down.send_bytes(Arc::clone(&half)));
-        assert!(down.send_bytes(Arc::clone(&half)));
-        assert_eq!(control.queued.load(Ordering::Acquire), BACKLOG);
-
-        let extra: Arc<[u8]> = Arc::from(encode(&Down::Hello { version: 1 }, LINE_LIMIT).unwrap());
-        assert!(!down.send_bytes(extra));
-        assert!(!control.alive.load(Ordering::Acquire));
-
-        let first = replies.recv().unwrap().unwrap();
-        let second = replies.recv().unwrap().unwrap();
-        assert!(Arc::ptr_eq(&first, &half));
-        assert!(Arc::ptr_eq(&second, &half));
     }
 }

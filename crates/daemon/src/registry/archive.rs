@@ -12,7 +12,7 @@ use crate::actor::{Mail, Sink};
 use lh_core::error::{Error, Fact, Result};
 use lh_host::{file, session::id};
 use lh_session::protocol::Down;
-use std::{ffi::OsStr, path::PathBuf};
+use std::{ffi::OsStr, path::PathBuf, sync::mpsc::Sender};
 
 /// The directory beside the sessions that holds those put away.
 const ARCHIVE: &str = "archive";
@@ -93,22 +93,18 @@ impl<H: Host> Registry<H> {
 
     /// Deletes the session `id`, with all beneath it. One in which anything
     /// runs stays: it is stopped first. The directory leaves the list by a
-    /// rename; the tracked FS worker removes it and answers `reply`.
+    /// rename; a filesystem job removes it and answers `reply`.
     pub(super) fn delete(&mut self, id: &str, mut reply: Sink<Result<()>>) {
-        if let Err(error) = self.fs.check_ready() {
-            let _ = reply.send(Err(error));
-            return;
-        }
+        let taken = (self.fs.reserve()).and_then(|slot| Ok((slot, self.take_out(id)?.0)));
 
-        let (trash, _) = match self.take_out(id) {
-            Ok(taken) => taken,
+        match taken {
+            Ok((slot, trash)) => {
+                let _ = slot.send(FsJob::Delete { trash, reply });
+            }
             Err(error) => {
                 let _ = reply.send(Err(error));
-                return;
             }
-        };
-
-        self.fs.submit(FsJob::Delete { trash, reply });
+        }
     }
 
     /// Moves the session `id` out of the list, then tells every list.
@@ -161,15 +157,10 @@ impl<H: Host> Registry<H> {
     }
 
     /// Brings back the session `id` that was put away. The rename runs here;
-    /// scanning the restored session runs on the tracked FS worker so it never
-    /// blocks the registry thread.
+    /// scanning the restored session is a filesystem job so it never blocks
+    /// the registry thread.
     pub(super) fn restore(&mut self, id: &str, mut reply: Sink<Result<()>>) {
-        if let Err(error) = self.fs.check_ready() {
-            let _ = reply.send(Err(error));
-            return;
-        }
-
-        let moved = (|| -> Result<String> {
+        let moved = (|| -> Result<(Sender<FsJob>, String)> {
             root(id)?;
             if !id::valid_id(id) {
                 return Err(unknown(id));
@@ -181,13 +172,14 @@ impl<H: Host> Registry<H> {
                 .ok_or_else(|| unknown(id))?
                 .to_owned();
 
+            let slot = self.fs.reserve()?;
             file::move_dir(&path, &self.root.join(&name))?;
             self.away.remove(&name);
-            Ok(name)
+            Ok((slot, name))
         })();
 
-        let name = match moved {
-            Ok(name) => name,
+        let (slot, name) = match moved {
+            Ok(moved) => moved,
             Err(error) => {
                 let _ = reply.send(Err(error));
                 return;
@@ -200,6 +192,6 @@ impl<H: Host> Registry<H> {
             inbox: self.inbox.clone(),
             reply,
         };
-        self.fs.submit(job);
+        let _ = slot.send(job);
     }
 }
